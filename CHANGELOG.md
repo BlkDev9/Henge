@@ -60,6 +60,12 @@ Every change keeps its original author in the git history.
 - A draw or compute dispatch that the replay drops because no pipeline is set now says so in the
   log, per tag, instead of leaving the target's previous contents (often the guest's magenta
   clear, which is what a purple region on screen turns out to be) with no explanation.
+- **Large surfaces and GPU write ordering**: above 64 MiB a surface's pages are a two-level
+  directory, which was read as a flat list, so a 6016×6016 wallpaper's GPU writes could land
+  outside the image and corrupt unrelated guest memory; unmaps were also acknowledged before
+  queued GPU writes finished, so the guest could reuse pages too early. Both are fixed, with
+  portable page-list and mapper-ordering tests and a Metal lifecycle test.
+  — [clyecao](https://github.com/clyecao)
 
 ## 0.2.0 (100)
 
