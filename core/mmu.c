@@ -600,20 +600,21 @@ static void stash_drop(HvPerCpu *p, int asid);
    that must follow, after a full fence, is write_guard's last two lines. */
 static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
-    uint64_t mine = code + 1, old = __atomic_load_n(hint, __ATOMIC_RELAXED), now = old;
+    uint64_t mine = code + 1, old = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    if (old & HV_WHINT_MANY) return;
+    /* A restored entry often already has its hint. */
+    for (int k = 0; k < 3; k++)
+        if (((old >> (16 * k)) & 0xffff) == mine) return;
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
-    if (!(old & HV_WHINT_MANY)) {
-        /* Up to three entries: this one, in a free place or one whose entry maps
-           something else by now; beyond that the protector scans. */
-        int have = 0, place = -1;
-        for (int k = 0; k < 3; k++) {
-            uint64_t c = old >> (16 * k) & 0xffff;
-            if (c == mine) have = 1;
-            else if (place < 0 && (!c || !maps_writable(&cpu->tlb[0] + (c - 1), host_page))) place = k;
+    for (int k = 0; k < 3; k++) {
+        uint64_t c = (old >> (16 * k)) & 0xffff;
+        if (!c || !maps_writable(&cpu->tlb[c - 1], host_page)) {
+            uint64_t now = (old & ~(0xffffull << (16 * k))) | (mine << (16 * k));
+            __atomic_store_n(hint, now, __ATOMIC_RELAXED);
+            return;
         }
-        if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
-        if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
     }
+    __atomic_store_n(hint, HV_WHINT_MANY, __ATOMIC_RELAXED);
 }
 
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
@@ -1311,7 +1312,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         }
         /* Writable entries: all their hints, one fence, then each page's code check (write_guard, batched: one fence per
            switch instead of one per entry; every entry is in place before the fence and checked after it). */
-        uint16_t pend[HV_STASH_CAP];
+        struct { const uint8_t *code_page; HvTlbEntry *entry; } pend[HV_STASH_CAP];
         uint32_t npend = 0;
         for (uint32_t j = 0; j < r->n; j++) {
             const HvTlbEntry *from = &r->ent[j];
@@ -1324,16 +1325,18 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
                 HvRam *ram = ram_of_host(m, host);
                 if (!ram) e->write_tag = HV_TLB_INVALID;
-                else write_hint(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j]), pend[npend++] = (uint16_t)j;
+                else {
+                    uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
+                    write_hint(cpu, ram, pg, r->slot[j]);
+                    pend[npend].code_page = &ram->code_pages[pg];
+                    pend[npend++].entry = e;
+                }
             }
         }
         if (npend) __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (uint32_t q = 0; q < npend; q++) {
-            const HvTlbEntry *from = &r->ent[pend[q]];
-            const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
-            HvRam *ram = ram_of_host(m, host);
-            if (ram && __atomic_load_n(&ram->code_pages[(uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
-                (&cpu->tlb[0] + r->slot[pend[q]])->write_tag = HV_TLB_INVALID;
+            if (__atomic_load_n(pend[q].code_page, __ATOMIC_RELAXED))
+                pend[q].entry->write_tag = HV_TLB_INVALID;
         }
         if (m->stats_interval) hv_cpu_stats(cpu)->stash_hits++, hv_cpu_stats(cpu)->stash_entries += r->n;
         break;

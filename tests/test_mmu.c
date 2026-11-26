@@ -509,6 +509,53 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
+    /* A process comes back after a shared page became code. Its aliases still read the
+       page, but none may write it directly. An unrelated data page stays writable. */
+    {
+        HvRam *ram = &m.ram[0];
+        uint64_t a = (11ull << 48) | PT_PA, b = (12ull << 48) | PT_PA;
+        for (int aliases = 1; aliases <= 4; aliases++) {
+            hv_cpu_reset(&cpu, &m);
+            cpu.ttbr0_el1 = a;
+            ram->whint[2] = ram->whint[3] = 0;
+            ram->code_pages[2] = ram->code_pages[3] = 0;
+            for (int i = 0; i <= aliases; i++) {
+                uint64_t va = 0x120000000ull + ((uint64_t)i << HV_TLB_PAGE_BITS);
+                uint32_t slot = hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+                uint8_t *host_page = ram->host + ((i == aliases ? 3 : 2) << HV_TLB_PAGE_BITS);
+                HvTlbEntry *e = &cpu.tlb[slot];
+                e->read_tag = e->write_tag = va - HV_TLB_ADJ;
+                e->addend = (int64_t)((uintptr_t)host_page - va);
+                cpu.user_fills[cpu.nuser_fills++] = (uint16_t)slot;
+            }
+            for (int pass = 0; pass < 3; pass++) {
+                cpu.ttbr0_el1 = b;
+                hv_tlb_switch_user(&cpu, a, b);
+                if (pass == 1) {
+                    ram->code_pages[2] = 1;
+                    hv_tlb_protect_code_page(&cpu, ram, 2);
+                }
+                cpu.ttbr0_el1 = a;
+                hv_tlb_switch_user(&cpu, b, a);
+                for (int i = 0; i <= aliases; i++) {
+                    uint64_t va = 0x120000000ull + ((uint64_t)i << HV_TLB_PAGE_BITS);
+                    HvTlbEntry *e = hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+                    uint64_t write = pass && i < aliases ? HV_TLB_INVALID : va - HV_TLB_ADJ;
+                    checks++;
+                    if (e->read_tag != va - HV_TLB_ADJ || e->write_tag != write) {
+                        printf("  FAIL restored permissions for alias %d of %d, pass %d\n", i, aliases, pass);
+                        failures++;
+                    }
+                }
+                if (!pass) {
+                    checks++;
+                    if (!!(ram->whint[2] & HV_WHINT_MANY) != (aliases > 3))
+                        printf("  FAIL write hints after restoring %d aliases\n", aliases), failures++;
+                }
+            }
+        }
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
