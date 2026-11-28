@@ -233,16 +233,29 @@ static NSUInteger pixel_bytes(MTLPixelFormat f) {
 }
 
 /* Metal aborts the app, rather than failing, on a linear texture whose rows don't hold its width or don't fit the buffer.
-   A view the guest makes in another format, or a surface read with the wrong description, can ask for one. */
+   A view the guest makes in another format, or a surface read with the wrong description, can ask for one.
+
+   Only whole rows are needed up to the LAST row: that row holds the texture's width, not its stride. Metal's own check, measured
+   against an M2 Pro with MTL_DEBUG_LAYER=1, accepts a texture whose last row ends exactly at the buffer's end ("Length required by
+   texture offset, bytes per row, height and array length"), and asserts one byte short. Asking for whole rows throughout refused
+   textures that fit: a 72x72 BGRA8 icon on 1440-byte rows at offset 11952 in a 114688-byte buffer needs 114480 bytes, and a whole
+   last row would run 944 bytes past the end, so the icon was drawn empty (issue 137). The alignment checks do abort in release
+   Metal too, so those stay. */
 static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
     NSUInteger bpp = pixel_bytes(t.pixelFormat);
     if (!bpp) return YES; /* not checked: as before */
     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
-    BOOL ok = row >= t.width * bpp && (!align || (row % align == 0 && offset % align == 0)) && offset + row * t.height <= length;
+    uint64_t slices = (uint64_t)(t.arrayLength ? t.arrayLength : 1) * (uint64_t)(t.depth ? t.depth : 1);
+    uint64_t rows = (uint64_t)t.height * slices;
+    uint64_t last = rows ? rows - 1 : 0;
+    uint64_t width = (uint64_t)t.width * bpp;
+    uint64_t needed = offset + row * last + width;
+    BOOL ok = row >= width && (!align || (row % align == 0 && offset % align == 0)) && needed <= length;
     if (!ok) {
         static int told;
-        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu: left empty\n",
-                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, offset, (unsigned long)length);
+        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu (%llu needed): left empty\n",
+                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long long)row,
+                                (unsigned long long)offset, (unsigned long)length, (unsigned long long)needed);
     }
     return ok;
 }
@@ -1414,7 +1427,14 @@ typedef struct {
 
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162;
-    if (!pipeline_set && draw) return;
+    if (!pipeline_set && draw) {
+        /* Dropped outright: the target keeps what it already held, which is often the guest's own
+           magenta clear, so the app shows a purple region where it drew nothing (upstream issue 118).
+           Named per tag so the log can tell "the guest drew nothing" from "we dropped its draw";
+           why the pipeline is missing (library, function, descriptor) is logged where it failed. */
+        [self complain:[NSString stringWithFormat:@"draw %u dropped: no pipeline in the encoder", tag]];
+        return;
+    }
     if (tracing && draw) fprintf(stderr, "trace:  draw tag %u\n", tag);
     switch (tag) {
     case 24: { /* {fence, stages} */
@@ -1796,7 +1816,12 @@ typedef struct {
 
 /* Compute calls. Tags start at 200. */
 - (void)compute:(id<MTLComputeCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
-    if (!pipeline_set && (tag == 200 || tag == 202)) return;
+    if (!pipeline_set && (tag == 200 || tag == 202)) {
+        /* The compute side of the dropped draw above: a dispatch with no pipeline leaves its
+           target untouched, which is just as invisible without a line in the log. */
+        [self complain:[NSString stringWithFormat:@"dispatch %u dropped: no pipeline in the encoder", tag]];
+        return;
+    }
     switch (tag) {
     case 209: {
         MTLRegion region;

@@ -51,6 +51,16 @@ Every change keeps its original author in the git history.
   (four times the pixels, and four times the GPU work). Before, 16:9 was always 1920×1080 at 1x,
   and 2x only came with an iPad's screen ratio.
 
+### Graphics
+- **Icons and pictures near the end of a buffer** are drawn again: a linear texture needs only its
+  last row to hold its width, not its whole stride, and asking for whole rows refused textures
+  that fit (a 72×72 BGRA8 icon on 1440-byte rows, 114480 of 114688 bytes, came out empty).
+  Metal's own rule, measured with `MTL_DEBUG_LAYER=1`, is what the check now follows
+  (upstream issue 137).
+- A draw or compute dispatch that the replay drops because no pipeline is set now says so in the
+  log, per tag, instead of leaving the target's previous contents (often the guest's magenta
+  clear, which is what a purple region on screen turns out to be) with no explanation.
+
 ## 0.2.0 (100)
 
 Based on upstream `main` at b744a78.
