@@ -29,13 +29,11 @@ enum Device {
         let n = UIScreen.main.nativeBounds.size
         return (Int(max(n.width, n.height)) / 8 * 8, Int(min(n.width, n.height)) / 8 * 8)
     }
-    /// A 16:9 screen at Retina density: as wide as this device's panel is long, and declared at the
-    /// same 264 ppi, so macOS draws it at 2x (Settings for a Mac: "16:9 Retina"). Its pixels stay
-    /// near the panel's own count, where 16:9 doubled to 3840×2160 would be four times them.
-    static var retinaWidescreen: (width: Int, height: Int) {
-        let width = retinaScreen.width
-        return (width, (width * 9 / 16 + 4) / 8 * 8)
-    }
+    /// A 16:9 screen at Retina density: 16:9 is 1920×1080, so its Retina form is exactly twice
+    /// that in each direction, 3840×2160, declared at 264 ppi so macOS draws the same 1920×1080
+    /// desktop at 2x (Settings for a Mac: "16:9 Retina"). Four times the pixels of 16:9, and so
+    /// four times the GPU work per frame.
+    static var retinaWidescreen: (width: Int, height: Int) { (3840, 2160) }
     static var retinaMM: (width: Int, height: Int) { mmAt264(retinaScreen) }
     static var retinaWidescreenMM: (width: Int, height: Int) { mmAt264(retinaWidescreen) }
 

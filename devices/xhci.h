@@ -91,6 +91,9 @@ typedef struct HvXhci {
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
     int pointer_mode;  /* HV_XHCI_POINTER_*: what port 2 is (kept across a guest reset) */
     int native_touch;  /* touch screen: 1 the guest delivers the contacts itself, 0 its mouse face does */
+    int ts_x, ts_y;    /* touch screen: where its mouse face has the pointer, 0..HV_TS_UNITS; kept
+                          when no contact is down, since an absolute pointer sent 0,0 parks
+                          the cursor in the top-left corner */
     uint64_t tp_delivered;
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
@@ -106,9 +109,9 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
 void hv_xhci_set_pointer_mode(HvXhci *x, int mode);
 int hv_xhci_pointer_mode(HvXhci *x);
 /* Any thread, touch screen mode: 1 once the guest's own touch engine is delivering the
-   digitizer's contacts, 0 while the screen's mouse face has to move the pointer and
-   click. Reports go out on one path or the other, never both: a finger counted twice
-   would click twice. */
+   digitizer's contacts, 0 while the screen's mouse face has to move the pointer (the
+   session's own mouse device makes the clicks). Reports go out on one path or the other,
+   never both: a finger counted twice would click twice. */
 void hv_xhci_set_native_touch(HvXhci *x, int native);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);

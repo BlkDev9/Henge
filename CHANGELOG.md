@@ -28,7 +28,8 @@ Every change keeps its original author in the git history.
   that second USB port instead of the pad. It is a standard precision-touch digitizer (usage
   page 0x0D, usage 0x04, ten contacts, X and Y in 0..32767) that macOS 27's HID event driver
   reads through CoreHID, so a tap clicks where it lands and a held finger drags; an
-  absolute-mouse collection beside it moves the pointer and clicks on any macOS. A
+  absolute-mouse collection beside it moves the pointer on any macOS, while the session's
+  own mouse device makes the clicks. A
   two-finger tap still right-clicks, the volume-button modes give way to the screen's own
   taps, and the choice applies the next time a Mac starts. macOS 27 gates generic external
   digitizers behind a private feature flag and only associates one with a display when the
@@ -37,11 +38,18 @@ Every change keeps its original author in the git history.
   contacts once macOS takes them, the screen's mouse face until then (never both, which would
   click twice), and the session's Details show which one is live. The pointer and its clicks
   work either way.
+- Two fixes on that pointer face: its last report, with no contact on the glass, sent X and Y 0,
+  which parked the cursor in the top-left corner and turned every tap into a drag to the corner
+  (so its clicks landed nowhere). It now keeps the pointer where the last contact left it, and
+  two fingers leave it alone: they scroll the window under it, and a two-finger tap right-clicks.
+  Clicks come from the session's own mouse device, not the touch screen's buttons, so a gesture
+  that starts with one finger and grows to two never clicks on its way into a scroll.
 
 ### Screen
-- **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device — as wide
-  as the device's panel and drawn at 2x, so it is as sharp as *Retina* without the panel's own
-  shape. Before, 16:9 was always 1920×1080 at 1x, and 2x only came with an iPad's screen ratio.
+- **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device: 3840×2160,
+  exactly twice 16:9's 1920×1080 in each direction, so it is the same 1920×1080 desktop at 2x
+  (four times the pixels, and four times the GPU work). Before, 16:9 was always 1920×1080 at 1x,
+  and 2x only came with an iPad's screen ratio.
 
 ## 0.2.0 (100)
 

@@ -105,7 +105,7 @@ struct MacSettingsView: View {
                         Text("16:9").tag("wide")
                     }
                     .pickerStyle(.segmented)
-                    Text("\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x: sharper than 16:9 and slower. \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
+                    Text("\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 .padding(17)

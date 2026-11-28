@@ -1140,10 +1140,16 @@ static int ts_build_report(HvXhci *x, uint8_t *out) {
     return 4 + 6 * n;
 }
 
-/* The same fingers as an absolute pointer, the screen's mouse collection: the first
-   contact moves the pointer, and the left button is down while exactly one finger
-   rests on the glass, so a tap clicks and a held finger drags. Two fingers are a
-   gesture, not a click. */
+/* The same fingers as an absolute pointer, the screen's mouse collection: one contact
+   moves the pointer to where it is, and more than one leaves it alone, because two
+   fingers are a scroll gesture and not a drag of the pointer. The buttons stay up:
+   the session's own mouse device makes the clicks (the app sends them, as it does on
+   the pad), so a gesture that starts with one finger and grows to two never clicks on
+   its way into a scroll, and a tap cannot click twice once the Mac reads the touches
+   itself. And an absolute pointer has no "no position": a report with X and Y 0 as
+   the last finger lifts drove the cursor into the top-left corner, which turned every
+   tap into a drag to the corner and is why its clicks went nowhere -- so with no
+   contact the pointer stays where the last one left it. */
 static int ts_build_mouse(HvXhci *x, uint8_t *out) {
     const struct HvTpFinger *first = NULL;
     int n = 0;
@@ -1152,15 +1158,16 @@ static int ts_build_mouse(HvXhci *x, uint8_t *out) {
         if (!first) first = &x->tp_fingers[i];
         n++;
     }
+    if (n == 1) {
+        x->ts_x = first->x;
+        x->ts_y = first->y;
+    }
     memset(out, 0, 7);
     out[0] = 0x08;
-    out[1] = n == 1 ? 0x01 : 0x00;
-    if (first) {
-        out[2] = (uint8_t)(first->x & 0xff);
-        out[3] = (uint8_t)((first->x >> 8) & 0x7f);
-        out[4] = (uint8_t)(first->y & 0xff);
-        out[5] = (uint8_t)((first->y >> 8) & 0x7f);
-    }
+    out[2] = (uint8_t)(x->ts_x & 0xff);
+    out[3] = (uint8_t)((x->ts_x >> 8) & 0x7f);
+    out[4] = (uint8_t)(x->ts_y & 0xff);
+    out[5] = (uint8_t)((x->ts_y >> 8) & 0x7f);
     return 7;
 }
 
@@ -1276,6 +1283,7 @@ void hv_xhci_set_pointer_mode(HvXhci *x, int mode) {
     x->pointer_mode = mode == HV_XHCI_POINTER_TOUCHSCREEN ? HV_XHCI_POINTER_TOUCHSCREEN : HV_XHCI_POINTER_TRACKPAD;
     /* The other device knows nothing of these fingers. */
     memset(x->tp_fingers, 0, sizeof x->tp_fingers);
+    x->ts_x = x->ts_y = HV_TS_UNITS / 2;
     x->tp_button = 0;
     x->tp_rhead = x->tp_rtail = 0;
     pthread_mutex_unlock(&x->mu);
@@ -1302,6 +1310,8 @@ void hv_xhci_set_native_touch(HvXhci *x, int native) {
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
+    /* A pointer has to be somewhere before the first touch: the middle of the screen. */
+    x->ts_x = x->ts_y = HV_TS_UNITS / 2;
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);

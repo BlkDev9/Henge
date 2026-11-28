@@ -75,7 +75,9 @@ Settings › The Mac's Pointer can put a touch screen on that port instead
 (`HV_XHCI_POINTER_TOUCHSCREEN`, picked before the Mac starts): a standard
 precision-touch digitizer (usage page 0x0D, usage 0x04, ten contacts, X and Y in
 0..32767), which macOS 27's own HID event driver reads through CoreHID, with an
-absolute-mouse collection beside it for the pointer and its clicks. macOS 27 gates
+absolute-mouse collection beside it that moves the pointer (the session's own mouse
+device makes the clicks, so a gesture that grows from one finger to two never clicks
+on its way into a scroll). macOS 27 gates
 generic external digitizers behind a private `SupportExternalTouchscreen` feature
 flag, and only associates one with a display when the HID service carries a
 `displayUUID`. The helper in the guest (`tools/henge-agent.m`) looks for that property

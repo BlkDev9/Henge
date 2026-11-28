@@ -14,6 +14,11 @@ import UIKit
 ///    down so moving drags. These go out as mouse buttons alongside the pad's fingers.
 ///  - Volume buttons: the surface only points and gestures; the clicks live on the
 ///    volume keys (VolumeClicks), so a tap here does nothing.
+///  - Touch screen: one finger moves the Mac's pointer (the touch screen's own pointer
+///    face), a two-finger drag scrolls the window under it, and the surface clicks and
+///    right-clicks until macOS takes the digitizer's contacts itself (27, which the
+///    guest's helper reports); then the Mac's own touch engine makes the clicks, and a
+///    click here too would be a double click.
 /// Only fingers count: a real trackpad or mouse goes through HardwareMouse.
 struct Trackpad: UIViewRepresentable {
     /// Four fingers tapped together: the session shows its hidden controls.
@@ -29,6 +34,7 @@ struct Trackpad: UIViewRepresentable {
         private static let holdTime: TimeInterval = 0.4
         private static let tapTime: TimeInterval = 0.3
         private static let tapDistance: CGFloat = 8
+        private static let scrollStep: CGFloat = 12 /* points of finger travel a wheel line */
 
         private struct Finger { var touch: UITouch; var id: Int32 }
 
@@ -39,12 +45,25 @@ struct Trackpad: UIViewRepresentable {
         private var mostFingers = 0
         private var touchesLogged = 0
 
-        /* Touchscreen-mode clicking. */
+        /* Touchscreen-mode clicking and scrolling. */
         private var holding = false
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
-        /// A touch screen clicks from its own contacts, so clicking here is for the pad only.
-        private var tapsClick: Bool { MacPointer.current != .touchscreen && VolumeClicks.inputMode == .touchscreen }
+        private var scrollRest: CGFloat = 0 /* wheel lines not yet whole */
+        private var scrollY: CGFloat = 0    /* where the two fingers were, for the scroll */
+        /// Clicks come from here whenever the Mac is not making them itself. On the pad that is
+        /// the Touchscreen input mode. On the touch screen it is until macOS takes the digitizer's
+        /// contacts (27's own touch engine, which the guest's helper reports): after that a tap
+        /// clicks in the Mac itself, and a click here as well would be a double click.
+        private var tapsClick: Bool {
+            if MacPointer.current == .touchscreen { return !Sharing.nativeTouch }
+            return VolumeClicks.inputMode == .touchscreen
+        }
+        /// Two fingers on the touch screen while the Mac is only using its pointer face: that
+        /// is a scroll, not a drag of the pointer (the engine keeps the pointer still).
+        private var scrolls: Bool {
+            MacPointer.current == .touchscreen && !Sharing.nativeTouch && fingers.count >= 2
+        }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -87,6 +106,7 @@ struct Trackpad: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             let touches = touches.filter { $0.type != .indirectPointer }
             guard !touches.isEmpty else { return }
+            scrollY = 0 /* a new finger: measure the scroll from where it lands */
             if fingers.isEmpty {
                 started = Date()
                 travelled = 0
@@ -118,6 +138,7 @@ struct Trackpad: UIViewRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if scrolls { scroll(touches); return }
             var moved = false
             let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
             for t in touches where t.type != .indirectPointer {
@@ -175,6 +196,23 @@ struct Trackpad: UIViewRepresentable {
             henge_vm_mouse_button(button, 1)
             henge_vm_mouse_button(button, 0)
             buzz.impactOccurred()
+        }
+
+        /// Two fingers as the Mac's scroll wheel: the page follows them, one line for every
+        /// scrollStep points they travel, the same wheel a mouse sends. Their motion is not
+        /// passed on as touches, so the pointer stays where the first finger left it.
+        private func scroll(_ touches: Set<UITouch>) {
+            let ys = fingers.map { $0.touch.location(in: self).y }
+            guard ys.count >= 2 else { return }
+            let y = ys.reduce(0, +) / CGFloat(ys.count)
+            let moved = scrollY == 0 ? 0 : y - scrollY
+            scrollY = y
+            guard moved != 0 else { return }
+            scrollRest += moved / Self.scrollStep
+            let lines = scrollRest.rounded(.towardZero)
+            guard lines != 0 else { return }
+            scrollRest -= lines
+            henge_vm_mouse_scroll(0, Int32(Double(lines)))
         }
 
         /// A finger that stays put presses the left button down, so moving it drags.
