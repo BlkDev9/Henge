@@ -50,7 +50,8 @@ struct Trackpad: UIViewRepresentable {
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
         private var scrollRest: CGFloat = 0 /* wheel lines not yet whole */
-        private var scrollY: CGFloat = 0    /* where the two fingers were, for the scroll */
+        private var scrollX: CGFloat = 0    /* where the two fingers were, for the scroll */
+        private var scrollY: CGFloat = 0
         /// Clicks come from here whenever the Mac is not making them itself. On the pad that is
         /// the Touchscreen input mode. On the touch screen it is until macOS takes the digitizer's
         /// contacts (27's own touch engine, which the guest's helper reports): after that a tap
@@ -106,7 +107,8 @@ struct Trackpad: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             let touches = touches.filter { $0.type != .indirectPointer }
             guard !touches.isEmpty else { return }
-            scrollY = 0 /* a new finger: measure the scroll from where it lands */
+            scrollX = 0 /* a new finger: measure the scroll from where it lands */
+            scrollY = 0
             if fingers.isEmpty {
                 started = Date()
                 travelled = 0
@@ -202,13 +204,19 @@ struct Trackpad: UIViewRepresentable {
         /// scrollStep points they travel, the same wheel a mouse sends. Their motion is not
         /// passed on as touches, so the pointer stays where the first finger left it.
         private func scroll(_ touches: Set<UITouch>) {
-            let ys = fingers.map { $0.touch.location(in: self).y }
-            guard ys.count >= 2 else { return }
-            let y = ys.reduce(0, +) / CGFloat(ys.count)
-            let moved = scrollY == 0 ? 0 : y - scrollY
+            let points = fingers.map { $0.touch.location(in: self) }
+            guard points.count >= 2 else { return }
+            let x = points.map(\.x).reduce(0, +) / CGFloat(points.count)
+            let y = points.map(\.y).reduce(0, +) / CGFloat(points.count)
+            let movedY = scrollY == 0 ? 0 : y - scrollY
+            let movedX = scrollX == 0 ? 0 : x - scrollX
+            scrollX = x
             scrollY = y
-            guard moved != 0 else { return }
-            scrollRest += moved / Self.scrollStep
+            /* A scroll is a gesture, never a tap: without this a quick flick would still
+               count as two fingers down and up, and right-click. */
+            travelled += abs(movedX) + abs(movedY)
+            guard movedY != 0 else { return }
+            scrollRest += movedY / Self.scrollStep
             let lines = scrollRest.rounded(.towardZero)
             guard lines != 0 else { return }
             scrollRest -= lines
