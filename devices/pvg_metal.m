@@ -241,17 +241,48 @@ static NSUInteger pixel_bytes(MTLPixelFormat f) {
    texture offset, bytes per row, height and array length"), and asserts one byte short. Asking for whole rows throughout refused
    textures that fit: a 72x72 BGRA8 icon on 1440-byte rows at offset 11952 in a 114688-byte buffer needs 114480 bytes, and a whole
    last row would run 944 bytes past the end, so the icon was drawn empty (issue 137). The alignment checks do abort in release
-   Metal too, so those stay. */
-static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
+   Metal too, so those stay.
+
+   The guest lays its rows on ITS device's alignment, which is 16 bytes (the Mac GPU it believes it is driving), while this
+   host's Metal asks for its own: 256 bytes for R8Unorm, 64 for most others. A 36x32 BGRA8 icon arrives on 160-byte rows and a
+   210x210 texture on 848-byte ones, both multiples of 16 and neither a multiple of 64, so every icon and every render pass with
+   such an attachment was left empty on an iPad (macOS 27's UI: missing app icons, purple where a skipped pass never drew).
+   Those get a private texture of their own and the guest's rows blitted in and out around the GPU's work (`page:toGuest:`,
+   the way a heap's or a private texture's bytes already travel): see makeLinearTexture. */
+static BOOL linear_rows_fit(MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
     NSUInteger bpp = pixel_bytes(t.pixelFormat);
     if (!bpp) return YES; /* not checked: as before */
+    uint64_t slices = (uint64_t)(t.arrayLength ? t.arrayLength : 1) * (uint64_t)(t.depth ? t.depth : 1);
+    uint64_t rows = (uint64_t)t.height * slices;
+    uint64_t last = rows ? rows - 1 : 0;
+    uint64_t width = (uint64_t)t.width * bpp;
+    return row >= width && offset + row * last + width <= length;
+}
+
+/* Whether every row lies wholly inside the buffer, stride and all (what a blit in or out of a whole texture needs). */
+static BOOL linear_rows_whole(MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
+    NSUInteger bpp = pixel_bytes(t.pixelFormat);
+    if (!bpp) return YES;
+    uint64_t slices = (uint64_t)(t.arrayLength ? t.arrayLength : 1) * (uint64_t)(t.depth ? t.depth : 1);
+    uint64_t rows = (uint64_t)t.height * slices;
+    return row >= (uint64_t)t.width * bpp && offset + row * rows <= length;
+}
+
+/* The host's row alignment for this format: a linear texture whose rows are on another alignment is refused. */
+static BOOL linear_rows_aligned(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row) {
+    if (!pixel_bytes(t.pixelFormat)) return YES;
     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
+    return !align || (row % align == 0 && offset % align == 0);
+}
+
+static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
+    NSUInteger bpp = pixel_bytes(t.pixelFormat);
     uint64_t slices = (uint64_t)(t.arrayLength ? t.arrayLength : 1) * (uint64_t)(t.depth ? t.depth : 1);
     uint64_t rows = (uint64_t)t.height * slices;
     uint64_t last = rows ? rows - 1 : 0;
     uint64_t width = (uint64_t)t.width * bpp;
     uint64_t needed = offset + row * last + width;
-    BOOL ok = row >= width && (!align || (row % align == 0 && offset % align == 0)) && needed <= length;
+    BOOL ok = linear_rows_fit(t, offset, row, length) && linear_rows_aligned(device, t, offset, row);
     if (!ok) {
         static int told;
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu (%llu needed): left empty\n",
@@ -769,6 +800,33 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     o->parent = b;
     o->follows = b, o->follows_generation = b->generation;
     if (linear_texture_fits(device, t, h.offset, h.row, buffer.length)) o->object = [buffer newTextureWithDescriptor:t offset:h.offset bytesPerRow:h.row];
+    /* The guest's rows hold the texture and fit the buffer: it is only this host's row alignment that refuses them
+       (see linear_rows_aligned). A private texture of the texture's own, and the guest's rows blitted in before the
+       GPU first reads it and back out when the guest asks for what it drew, so its bytes stay the guest's. */
+    else if (b && b->vpage && b->length && linear_rows_whole(t, h.offset, h.row, buffer.length) && t.sampleCount <= 1 &&
+             t.mipmapLevelCount <= 1 && t.textureType == MTLTextureType2D && t.depth <= 1) {
+        MTLTextureDescriptor *m = [t copy];
+        m.storageMode = MTLStorageModePrivate;
+        o->object = [device newTextureWithDescriptor:m];
+        if (o->object) {
+            uint32_t tw = (uint32_t)m.width, th = (uint32_t)m.height, one = 1;
+            uint64_t off = h.offset, row = h.row;
+            o->tex_mips = 1, o->tex_slices = 1, o->tex_base = 0, o->tex_stride = 0, o->tex_block_h = 0;
+            o->tex_layout = calloc(1, 36);
+            memcpy(o->tex_layout, &off, 8);                     /* first row in the buffer */
+            memcpy(o->tex_layout + 0x10, &row, 8);              /* the guest's row stride */
+            memcpy(o->tex_layout + 0x18, &tw, 4);
+            memcpy(o->tex_layout + 0x1c, &th, 4);
+            memcpy(o->tex_layout + 0x20, &one, 4);              /* one image */
+            o->vpage = b->vpage, o->length = b->length; /* its bytes are that buffer's guest memory */
+            o->guest_backed = YES;                      /* so page:toGuest: moves them and synchronize asks for them */
+            o->host_valid = NO;                         /* read the guest's copy before the GPU's first use */
+            static int told;
+            if (told++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: linear texture format %lu row %llu: rows on the guest's alignment, so a private copy\n",
+                        (unsigned long)t.pixelFormat, (unsigned long long)h.row);
+        }
+    }
     if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed", (unsigned long)t.pixelFormat, h.row]];
 }
 

@@ -60,6 +60,12 @@ Every change keeps its original author in the git history.
 - A draw or compute dispatch that the replay drops because no pipeline is set now says so in the
   log, per tag, instead of leaving the target's previous contents (often the guest's magenta
   clear, which is what a purple region on screen turns out to be) with no explanation.
+- **Textures whose rows sit on the guest's 16-byte alignment** are no longer left empty. This host's Metal wants
+  rows on its own, coarser alignment (256 bytes for R8Unorm, 64 for most), and the guest lays them out on 16 — so a
+  36x32 BGRA8 app icon on 160-byte rows and a 210x210 surface on 848-byte rows were refused outright, taking every
+  render pass that used one as an attachment with them (missing icons; a pass skipped is a region that never draws,
+  which shows as purple). Those textures now get host memory of their own and the guest's rows are copied in and out
+  around the GPU's work, the way a heap's bytes already travel, so their bytes stay the guest's.
 - **Large surfaces and GPU write ordering**: above 64 MiB a surface's pages are a two-level
   directory, which was read as a flat list, so a 6016×6016 wallpaper's GPU writes could land
   outside the image and corrupt unrelated guest memory; unmaps were also acknowledged before
