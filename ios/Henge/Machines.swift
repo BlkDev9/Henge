@@ -18,14 +18,24 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screenHeight: Int?
     /// m4 fork: the iPad's own panel at Retina density. On by default on iPad, for Macs that never chose.
     var retina: Bool?
+    /// 16:9 at Retina density instead of the panel's shape: any device, and never together with `retina`.
+    var retinaWide: Bool?
     /// About This Mac reports the device Henge runs on (its name and chip) instead of the
     /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
     var reportHostIdentity: Bool?
     /// With reportHostIdentity: also report the device's model identifier (hw.model).
     /// Experimental — it may bring the device's icon, and may confuse macOS.
     var reportHostModelID: Bool?
-    var isRetina: Bool { Device.isPad && (retina ?? false) }
-    var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
+    var isRetina: Bool { retinaWide == true || (Device.isPad && (retina ?? false)) }
+    var screen: (width: Int, height: Int) {
+        if retinaWide == true { return Device.retinaWidescreen }
+        return isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080)
+    }
+    /// What macOS is told the screen measures. (0, 0) leaves it to the resolution: no Retina mode.
+    var displayMM: (width: Int, height: Int) {
+        if retinaWide == true { return Device.retinaWidescreenMM }
+        return isRetina ? Device.retinaMM : (0, 0)
+    }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
     var directory: URL { Machines.directory(for: id) }

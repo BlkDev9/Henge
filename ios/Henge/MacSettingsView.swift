@@ -74,39 +74,42 @@ struct MacSettingsView: View {
                 .padding(17)
                 .deskCard()
 
-                if Device.fittingScreen.height != 1080 {
-                    DeskHeading("Screen")
-                    VStack(alignment: .leading, spacing: 12) {
-                        Picker("Screen", selection: Binding(get: {
-                            if mac.isRetina { return "retina" }
-                            if mac.screen.width == Device.performanceScreen.width,
-                               mac.screen.height == Device.performanceScreen.height { return "performance" }
-                            if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-                            return "fit"
-                        }, set: { choice in
-                            mac.retina = choice == "retina"
-                            switch choice {
-                            case "retina": break
-                            case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-                            case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
-                            default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
-                            }
-                            save()
-                        })) {
-                            if Device.isPad {
-                                Text("Retina").tag("retina")
-                                Text("Performance").tag("performance")
-                            }
-                            Text("Fit this \(Device.name)").tag("fit")
-                            Text("16:9").tag("wide")
+                DeskHeading("Screen")
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Screen", selection: Binding(get: {
+                        if mac.retinaWide == true { return "wideRetina" }
+                        if mac.isRetina { return "retina" }
+                        if mac.screen.width == Device.performanceScreen.width,
+                           mac.screen.height == Device.performanceScreen.height { return "performance" }
+                        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
+                        return "fit"
+                    }, set: { choice in
+                        mac.retinaWide = choice == "wideRetina"
+                        mac.retina = choice == "retina"
+                        switch choice {
+                        case "retina", "wideRetina": break
+                        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
+                        case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+                        default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
                         }
-                        .pickerStyle(.segmented)
-                        Text("\(mac.screen.width) × \(mac.screen.height). \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                        save()
+                    })) {
+                        if Device.isPad {
+                            Text("Retina").tag("retina")
+                        }
+                        Text("16:9 Retina").tag("wideRetina")
+                        if Device.isPad {
+                            Text("Performance").tag("performance")
+                            Text("Fit this \(Device.name)").tag("fit")
+                        }
+                        Text("16:9").tag("wide")
                     }
-                    .padding(17)
-                    .deskCard()
+                    .pickerStyle(.segmented)
+                    Text("\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x: sharper than 16:9 and slower. \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
+                .padding(17)
+                .deskCard()
 
                 DeskHeading("Storage")
                 VStack(spacing: 11) {

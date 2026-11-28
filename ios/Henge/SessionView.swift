@@ -606,11 +606,8 @@ struct SessionView: View {
         MacPointer.apply()
         HengeLog.log("session", "the Mac's pointer: \(MacPointer.current.rawValue)")
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
-        if mac.isRetina {
-            henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
-        } else {
-            henge_vm_set_display_mm(0, 0)
-        }
+        let mm = mac.displayMM
+        henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
         if mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)

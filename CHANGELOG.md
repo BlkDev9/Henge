@@ -38,6 +38,11 @@ Every change keeps its original author in the git history.
   click twice), and the session's Details show which one is live. The pointer and its clicks
   work either way.
 
+### Screen
+- **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device — as wide
+  as the device's panel and drawn at 2x, so it is as sharp as *Retina* without the panel's own
+  shape. Before, 16:9 was always 1920×1080 at 1x, and 2x only came with an iPad's screen ratio.
+
 ## 0.2.0 (100)
 
 Based on upstream `main` at b744a78.

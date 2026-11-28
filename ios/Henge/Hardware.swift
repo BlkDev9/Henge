@@ -29,9 +29,20 @@ enum Device {
         let n = UIScreen.main.nativeBounds.size
         return (Int(max(n.width, n.height)) / 8 * 8, Int(min(n.width, n.height)) / 8 * 8)
     }
-    static var retinaMM: (width: Int, height: Int) {
-        let s = retinaScreen
-        return (Int((Double(s.width) / 264 * 25.4).rounded()), Int((Double(s.height) / 264 * 25.4).rounded()))
+    /// A 16:9 screen at Retina density: as wide as this device's panel is long, and declared at the
+    /// same 264 ppi, so macOS draws it at 2x (Settings for a Mac: "16:9 Retina"). Its pixels stay
+    /// near the panel's own count, where 16:9 doubled to 3840×2160 would be four times them.
+    static var retinaWidescreen: (width: Int, height: Int) {
+        let width = retinaScreen.width
+        return (width, (width * 9 / 16 + 4) / 8 * 8)
+    }
+    static var retinaMM: (width: Int, height: Int) { mmAt264(retinaScreen) }
+    static var retinaWidescreenMM: (width: Int, height: Int) { mmAt264(retinaWidescreen) }
+
+    /// What a 2x screen of these pixels measures. 264 ppi — every iPad with an M chip — is what makes
+    /// macOS choose its Retina mode and draw half as many points as there are pixels.
+    private static func mmAt264(_ s: (width: Int, height: Int)) -> (width: Int, height: Int) {
+        (Int((Double(s.width) / 264 * 25.4).rounded()), Int((Double(s.height) / 264 * 25.4).rounded()))
     }
 
     /// How much memory to suggest for a new Mac: what leaves this device room for iOS.
