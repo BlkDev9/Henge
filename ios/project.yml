@@ -118,6 +118,14 @@ targets:
         script: |
           set -e
           cd "$SRCROOT/.."
+          # Xcode hands its build scripts SDKROOT=…/iPhoneOS27.1.sdk. The rules that want the iOS SDK name
+          # it themselves (make ios-lib's -isysroot, tools/build_ios_restore.sh), but the ones that produce
+          # Mac programs take the SDK from the environment: build/tl-samples.dmg runs `make -C tl`, whose
+          # xcrun clang compiles tl/tests/fnd.m, swifty.swift and fwapp.m for arm64-apple-macos13 against
+          # whatever SDKROOT says. With the inherited value that is the iPhoneOS SDK, and its Foundation
+          # needs ios/compat's NSURLHandle.h — the build dies in the prebuild phase with that fatal error,
+          # after make ios-lib and the restore stack have already succeeded outside Xcode.
+          unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET
           make ios-lib build/henge-agent.gz build/tl-samples.dmg
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false

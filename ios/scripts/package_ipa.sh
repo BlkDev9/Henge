@@ -25,6 +25,11 @@ xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk ip
     # Which file included a missing header, and which step failed: the lines above each error say that,
     # the error line alone does not.
     grep -E -B4 "fatal error:|error:" "$DD.buildlog" | head -120
+    # And the tool invocation itself: xcodebuild logs it as one very long line some way above the
+    # diagnostic, out of reach of the four lines above, and its --sdk/-target/-isysroot say which SDK
+    # compiled the file.
+    n=$(grep -n -m1 -E "fatal error:|error:" "$DD.buildlog" | cut -d: -f1)
+    if [ -n "$n" ]; then sed -n "$(( n > 40 ? n - 40 : 1 )),$(( n + 1 ))p" "$DD.buildlog"; fi
     echo "==> the build failed; nothing packaged" >&2
     exit 1
 }
