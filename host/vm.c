@@ -43,6 +43,9 @@ static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
 static int dt_fixup_on;
+/* What the USB bus offers as its pointer (hv_vm_set_pointer_mode): kept here so it can
+   be chosen before the machine exists, and applied as the machine is built. */
+static int pointer_mode;
 static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
@@ -742,10 +745,6 @@ static void wheel(uint16_t axis, int amount) {
 
 void hv_vm_mouse_wheel(int dy) { wheel(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel(HV_REL_HWHEEL, dx); }
-
-/* What the USB bus offers as its pointer (hv_vm_set_pointer_mode): kept here so it can
-   be chosen before the machine exists, and applied as the machine is built. */
-static int pointer_mode;
 
 void hv_vm_set_pointer_mode(int mode) {
     pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
