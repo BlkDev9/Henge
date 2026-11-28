@@ -2,8 +2,7 @@
 // keeps the shared folder mounted, and tells the device whether macOS is taking the touch screen's contacts
 // itself. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
-#import <IOKit/hid/IOHIDEventSystemClient.h>
-#import <IOKit/hid/IOHIDServiceClient.h>
+#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -66,8 +65,34 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
 // digitizer with a display when its HID service carries a displayUUID, so that property is the
 // answer. With it the system has the touch screen; without it nothing receives the contacts, and
 // the device must use the screen's mouse face instead (the engine sends one path or the other).
+//
+// macOS 27's SDK no longer ships the HID event system's headers, and those functions were never in
+// IOKit's public interface anyway, so they are looked up at run time. If the system does not offer
+// them, nothing is reading the digitizer as far as this can tell, and the answer is the safe one:
+// no native touch, so the engine keeps the screen's mouse face.
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+typedef IOHIDEventSystemClientRef (*HIDEventSystemCreate)(CFAllocatorRef);
+typedef CFArrayRef (*HIDEventSystemCopyServices)(IOHIDEventSystemClientRef);
+typedef CFTypeRef (*HIDServiceCopyProperty)(IOHIDServiceClientRef, CFStringRef);
+
+static HIDEventSystemCreate hidEventSystemCreate;
+static HIDEventSystemCopyServices hidEventSystemCopyServices;
+static HIDServiceCopyProperty hidServiceCopyProperty;
+
+static void loadHIDEventSystem(void) {
+    static int loaded;
+    if (loaded) return;
+    loaded = 1;
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!iokit) return;
+    hidEventSystemCreate = (HIDEventSystemCreate)dlsym(iokit, "IOHIDEventSystemClientCreate");
+    hidEventSystemCopyServices = (HIDEventSystemCopyServices)dlsym(iokit, "IOHIDEventSystemClientCopyServices");
+    hidServiceCopyProperty = (HIDServiceCopyProperty)dlsym(iokit, "IOHIDServiceClientCopyProperty");
+}
+
 static BOOL serviceNumberIs(IOHIDServiceClientRef service, CFStringRef key, long want) {
-    CFTypeRef value = IOHIDServiceClientCopyProperty(service, key);
+    CFTypeRef value = hidServiceCopyProperty(service, key);
     if (!value) return NO;
     long n = -1;
     BOOL is = CFGetTypeID(value) == CFNumberGetTypeID() &&
@@ -77,16 +102,18 @@ static BOOL serviceNumberIs(IOHIDServiceClientRef service, CFStringRef key, long
 }
 
 static int nativeTouch(void) {
+    loadHIDEventSystem();
+    if (!hidEventSystemCreate || !hidEventSystemCopyServices || !hidServiceCopyProperty) return 0;
     int native = 0;
-    IOHIDEventSystemClientRef system = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    IOHIDEventSystemClientRef system = hidEventSystemCreate(kCFAllocatorDefault);
     if (!system) return 0;
-    CFArrayRef services = IOHIDEventSystemClientCopyServices(system);
+    CFArrayRef services = hidEventSystemCopyServices(system);
     for (CFIndex i = 0; services && i < CFArrayGetCount(services) && !native; i++) {
         IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
         if (!serviceNumberIs(service, CFSTR("PrimaryUsagePage"), 0x0d) ||
             !serviceNumberIs(service, CFSTR("PrimaryUsage"), 0x04))
             continue;
-        CFTypeRef uuid = IOHIDServiceClientCopyProperty(service, CFSTR("displayUUID"));
+        CFTypeRef uuid = hidServiceCopyProperty(service, CFSTR("displayUUID"));
         native = uuid != NULL;
         if (uuid) CFRelease(uuid);
     }
