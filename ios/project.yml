@@ -55,6 +55,9 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
         HEADER_SEARCH_PATHS:
+          # Foundation/NSURLHandle.h, which the iPhoneOS 27.1 SDK's NSURL.h imports but no longer
+          # ships (compat/include/Foundation/NSURLHandle.h, an empty stand-in).
+          - "$(SRCROOT)/compat/include"
           - "$(SRCROOT)/../core"
           - "$(SRCROOT)/../host"
           - "$(SRCROOT)/../devices"
@@ -170,6 +173,9 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"
+        # Foundation's module needs the stand-in header too (compat/include/Foundation/NSURLHandle.h).
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/compat/include"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../../Frameworks"

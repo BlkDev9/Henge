@@ -15,11 +15,15 @@ if [ "$1" = mac ]; then
     SDKNAME=macosx
     CC=(xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0)
     CMAKE_TARGET=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
+    COMPAT=() # the Mac SDK still has NSURLHandle.h
 else
     BUILD="$ROOT/build/ios"
     SDKNAME=iphoneos
     CC=(xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0)
     CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0)
+    # iOS SDK 27.1's Foundation/NSURL.h imports <Foundation/NSURLHandle.h> but no longer ships it
+    # (the empty stand-in is in ios/compat/include).
+    COMPAT=(-I"$ROOT/ios/compat/include")
 fi
 OUT="$BUILD/restore"
 DEPS="$BUILD/deps"
@@ -74,7 +78,7 @@ compile idr -I"$TP/idevicerestore/src" -DIDEVICERESTORE_NOMAIN -DPACKAGE_NAME='"
     "$TP"/idevicerestore/src/*.c
 compile henge -std=c11 -I"$ROOT/core" -I"$ROOT/host" -I"$ROOT/devices" -- \
     "$ROOT/host/libusb_shim.c" "$ROOT/host/install.c"
-compile hengeobjc -fobjc-arc -- "$ROOT/host/curl_shim.m"
+compile hengeobjc -fobjc-arc "${COMPAT[@]}" -- "$ROOT/host/curl_shim.m"
 
 rm -f "$BUILD/libhengerestore.a"
 xcrun --sdk $SDKNAME libtool -static -no_warning_for_no_symbols -o "$BUILD/libhengerestore.a" \
