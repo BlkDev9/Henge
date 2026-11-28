@@ -5,6 +5,9 @@ cd "$(dirname "$0")/../.."
 OUT="build/display-check"
 mkdir -p "$OUT"
 IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+# Foundation/NSURLHandle.h, which the iPhoneOS 27.1 SDK's NSURL.h imports but no longer ships (an empty
+# stand-in in ios/compat/include, as for the app itself).
+COMPAT=(-Iios/compat/include)
 SOURCES=()
 while IFS= read -r source; do SOURCES+=("$source"); done < <(find ios/Henge -name '*.swift' -print | sort)
 SOURCES+=(ios/HengeJITHelper/HengeJITMessages.swift)
@@ -13,13 +16,13 @@ SOURCES+=(ios/HengeJITHelper/HengeJITMessages.swift)
 # Linking/package export still require the dependencies described in ios/README.md.
 xcrun swiftc -emit-object -whole-module-optimization -swift-version 5 \
   -target arm64-apple-ios17.0 -sdk "$IOS_SDK" \
-  -import-objc-header ios/Henge/HengeBridge.h -Ihost -Icore -Idevices \
+  -import-objc-header ios/Henge/HengeBridge.h -Ihost -Icore -Idevices -Xcc "${COMPAT[0]}" \
   "${SOURCES[@]}" -o "$OUT/Henge.o"
 
 # Compile the renderer for both consumers. Suppress only warnings already present upstream.
 COMMON=(-std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations -Wno-shadow-ivar -fobjc-arc -Icore -Ihost -Idevices)
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot "$IOS_SDK" \
-  "${COMMON[@]}" -c devices/pvg_metal.m -o "$OUT/pvg-ios.o"
+  "${COMMON[@]}" "${COMPAT[@]}" -c devices/pvg_metal.m -o "$OUT/pvg-ios.o"
 xcrun --sdk macosx clang -arch arm64 "${COMMON[@]}" \
   -c devices/pvg_metal.m -o "$OUT/pvg-mac.o"
 make test-display-routing
@@ -28,7 +31,7 @@ make test-display-routing
 for source in devices/pvg_lite.c host/vm.c; do
   name=$(basename "$source" .c)
   xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot "$IOS_SDK" \
-    -std=c11 -Wall -Wextra -Werror -Icore -Ihost -Idevices \
+    -std=c11 -Wall -Wextra -Werror -Icore -Ihost -Idevices "${COMPAT[@]}" \
     -c "$source" -o "$OUT/$name-ios.o"
   xcrun --sdk macosx clang -arch arm64 -std=c11 -Wall -Wextra -Werror \
     -Icore -Ihost -Idevices -c "$source" -o "$OUT/$name-mac.o"

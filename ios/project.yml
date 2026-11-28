@@ -61,6 +61,11 @@ targets:
           - "$(SRCROOT)/../core"
           - "$(SRCROOT)/../host"
           - "$(SRCROOT)/../devices"
+        # Swift imports Foundation as a Clang module: hand it the shared path directly too, since the
+        # module build is what reads NSURL.h.
+        OTHER_SWIFT_FLAGS:
+          - "-Xcc"
+          - "-I$(SRCROOT)/compat/include"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/../build/ios"
@@ -176,6 +181,9 @@ targets:
         # Foundation's module needs the stand-in header too (compat/include/Foundation/NSURLHandle.h).
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/compat/include"
+        OTHER_SWIFT_FLAGS:
+          - "-Xcc"
+          - "-I$(SRCROOT)/compat/include"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../../Frameworks"

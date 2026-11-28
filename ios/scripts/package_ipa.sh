@@ -13,13 +13,18 @@ OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else 
 [ "$TROLLSTORE" = true ] && OUT="$HOME/Desktop/Henge.tipa"
 [ -d "$IOS/deps/StikJIT.xcframework" ] || "$IOS/scripts/fetch_deps.sh"
 cd "$IOS"
+# Which code and which Xcode produced the log below: a failure is only worth chasing on the build you meant to make.
+echo "==> building $(git -C "$IOS/.." rev-parse --short=12 HEAD 2>/dev/null || echo unknown) with $(xcodebuild -version | head -1)"
 xcodegen generate >/dev/null
 DD="$IOS/build/DerivedData"
 mkdir -p "$IOS/build"
 xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
     -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > "$DD.buildlog" 2>&1 || {
     # Never package what an older build left behind.
-    grep -E "error:|BUILD" "$DD.buildlog" | sort -u
+    grep -E "error:|FAILED:|\*\* BUILD|Error [0-9]" "$DD.buildlog" | sort -u
+    # Which file included a missing header, and which step failed: the lines above each error say that,
+    # the error line alone does not.
+    grep -E -B4 "fatal error:|error:" "$DD.buildlog" | head -120
     echo "==> the build failed; nothing packaged" >&2
     exit 1
 }
