@@ -315,6 +315,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     if (root) b->root_blk = hv_virtio_blk_create(m, b->pcie, root, HV_VBLK_ROOT);
     if (mac) b->net = hv_virtio_net_create(m, b->pcie, mac);
     b->usb = hv_xhci_create(m, b->pcie);
+    /* HV_TOUCHSCREEN (experiment): the Mac sees a touch screen instead of a Magic Trackpad 2. */
+    if (getenv("HV_TOUCHSCREEN")) hv_xhci_set_pointer_mode(b->usb, HV_XHCI_POINTER_TOUCHSCREEN);
     /* HV_INPUT_ORDER (experiment): "keyboard" = keyboard only, "swap" = mouse first. */
     const char *order = getenv("HV_INPUT_ORDER");
     if (order && !strcmp(order, "swap")) b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_MOUSE);

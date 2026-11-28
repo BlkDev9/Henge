@@ -6,12 +6,12 @@
 #include "pcie.h"
 
 /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
-   INTx) with two USB HID devices: a boot keyboard on port 1 and a Magic
-   Trackpad 2 on port 2: what Virtualization.framework gives a macOS guest as
-   its "Virtual USB Keyboard", plus Apple's multitouch pad, so the guest's
-   own gesture engine sees a real trackpad. Changes come from the host UI on
-   any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
-   (hv_xhci_poll). */
+   INTx) with two USB HID devices: a boot keyboard on port 1 and, on port 2, the
+   host's pointer device: a Magic Trackpad 2, so the guest's own gesture engine
+   sees a real trackpad, or a touch screen (a standard HID digitizer). What
+   Virtualization.framework gives a macOS guest as its "Virtual USB Keyboard",
+   plus the pad or the screen. Changes come from the host UI on any thread
+   (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them (hv_xhci_poll). */
 #define HV_XHCI_SLOTS 8
 #define HV_XHCI_PORTS 2
 #define HV_XHCI_DEVICES 2
@@ -26,6 +26,18 @@
 #define HV_TP_FINGERS 10
 #define HV_TP_REPORTS 64
 #define HV_TP_REPORT_LEN (12 + 9 * HV_TP_FINGERS) /* report ID 2: 12-byte prefix, N x 9-byte fingers */
+
+/* What the guest sees on the bus's pointer device (port 2): HV_XHCI_POINTER_*,
+   chosen by the host before the guest enumerates it. */
+enum { HV_XHCI_POINTER_TRACKPAD = 0, HV_XHCI_POINTER_TOUCHSCREEN = 1 };
+
+/* The touch screen: a precision-touch digitizer with ten contacts, X and Y in
+   0..32767 as those panels report them. hv_xhci_touch takes these units in touch
+   screen mode. Its input report is a contact count, a scan time and six bytes a
+   contact (tip switch, contact identifier, X, Y). */
+#define HV_TS_CONTACTS 10
+#define HV_TS_UNITS 32767
+#define HV_TS_REPORT_LEN (4 + 6 * HV_TS_CONTACTS) /* report ID 0x0d */
 
 typedef struct HvXhciRing {
     uint64_t dequeue; /* guest PA of the next TRB */
@@ -77,6 +89,8 @@ typedef struct HvXhci {
     uint8_t tp_rlen[HV_TP_REPORTS];
     uint32_t tp_rhead, tp_rtail;
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
+    int pointer_mode;  /* HV_XHCI_POINTER_*: what port 2 is (kept across a guest reset) */
+    int native_touch;  /* touch screen: 1 the guest delivers the contacts itself, 0 its mouse face does */
     uint64_t tp_delivered;
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
@@ -86,12 +100,23 @@ typedef struct HvXhci {
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
+/* Any thread: what the guest finds on port 2, HV_XHCI_POINTER_TRACKPAD or
+   HV_XHCI_POINTER_TOUCHSCREEN. Before the guest enumerates it: a guest that has
+   already seen a pad keeps it until it next starts. */
+void hv_xhci_set_pointer_mode(HvXhci *x, int mode);
+int hv_xhci_pointer_mode(HvXhci *x);
+/* Any thread, touch screen mode: 1 once the guest's own touch engine is delivering the
+   digitizer's contacts, 0 while the screen's mouse face has to move the pointer and
+   click. Reports go out on one path or the other, never both: a finger counted twice
+   would click twice. */
+void hv_xhci_set_native_touch(HvXhci *x, int native);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
-/* Any thread: a Magic Trackpad 2 touch. phase: 0 down, 1 move, 2 up. id: a
-   stable 1..15 for this touch; x, y in sensor units (HV_TP_SENSOR_*). Down and up
+/* Any thread: a touch on the pointer device. phase: 0 down, 1 move, 2 up. id: a
+   stable 1..15 for this touch; x, y in sensor units (HV_TP_SENSOR_*), or in
+   0..HV_TS_UNITS when port 2 is the touch screen. Down and up
    report at once; a move only updates the finger, and hv_xhci_touch_frame commits
    one report for all the fingers that moved together. ts_ms is the touch sample's
    own clock (ms); the guest divides position deltas by timestamp deltas to get
@@ -100,7 +125,8 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
 /* Any thread: send one frame with every finger's current state (ends a move batch),
    stamped with the touch sample's own clock (ms). */
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
-/* Any thread: the pad's full press (a click), down or up. */
+/* Any thread: the pad's full press (a click), down or up. A touch screen's taps
+   are its own clicks, so this does nothing in touch screen mode. */
 void hv_xhci_touch_button(HvXhci *x, int down);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);

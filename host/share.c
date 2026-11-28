@@ -70,6 +70,18 @@ long hv_share_agent_seen(void) {
     return ago;
 }
 
+/* ---- the touch screen's path ----
+
+   macOS only associates a HID digitizer with a display when its HID service carries a
+   displayUUID, and that is what makes the system deliver touches itself. The helper inside
+   macOS checks for it and reports it here (/.henge/touch), so the engine can send a touch
+   screen's fingers down one path: the digitizer's contacts when the system takes them, its
+   mouse face otherwise. Both at once would click twice wherever the two agree. */
+
+static int native_touch;
+
+int hv_share_native_touch(void) { return __atomic_load_n(&native_touch, __ATOMIC_RELAXED); }
+
 /* ---- connections ---- */
 
 typedef struct Conn {
@@ -707,6 +719,25 @@ static int clipboard_put(Conn *c, Request *r) {
     return respond_empty(c, r, 204, "No Content");
 }
 
+/* GET says which path the touch screen is on; PUT 0|1 is the helper's word about it. */
+static int touch_get(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    const char *body = hv_share_native_touch() ? "1" : "0";
+    return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", body, 1);
+}
+
+static int touch_put(Conn *c, Request *r) {
+    size_t len = 0;
+    char *text = body_small(c, r, &len);
+    if (!text) return -1;
+    __atomic_store_n(&native_touch, text[0] == '1', __ATOMIC_RELAXED);
+    free(text);
+    pthread_mutex_lock(&clip_mu);
+    agent_seen = time(NULL); /* the helper is alive: reporting the touch path counts */
+    pthread_mutex_unlock(&clip_mu);
+    return respond_empty(c, r, 204, "No Content");
+}
+
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
@@ -718,6 +749,8 @@ static int serve_henge(Conn *c, Request *r) {
         const char *s = what[0] == 'l' ? lighten_script : unlighten_script;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", s, strlen(s));
     }
+    if (!strcmp(what, "touch") && !strcmp(r->method, "GET")) return touch_get(c, r);
+    if (!strcmp(what, "touch") && !strcmp(r->method, "PUT")) return touch_put(c, r);
     if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_agent(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);

@@ -4,7 +4,9 @@ import UIKit
 /// A surface that works like a Mac's trackpad — it is one: the engine presents it on
 /// the Mac's USB bus as a Magic Trackpad 2, so the Mac's own multitouch engine sees
 /// the fingers: two scroll, three swipe between Spaces and to Mission Control, four
-/// show the session's hidden controls.
+/// show the session's hidden controls. Or, in touch screen mode (Settings > The Mac's
+/// Pointer), the Mac sees a HID touch screen instead and its own touch engine reads the
+/// fingers: a tap clicks where it lands and a held finger drags, both without help here.
 ///
 /// Clicking depends on the input mode (Settings > Trackpad):
 ///  - Touchscreen: the surface itself clicks. A quick tap is a left click, a quick
@@ -41,7 +43,8 @@ struct Trackpad: UIViewRepresentable {
         private var holding = false
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
-        private var tapsClick: Bool { VolumeClicks.inputMode == .touchscreen }
+        /// A touch screen clicks from its own contacts, so clicking here is for the pad only.
+        private var tapsClick: Bool { MacPointer.current != .touchscreen && VolumeClicks.inputMode == .touchscreen }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -55,14 +58,19 @@ struct Trackpad: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("made in code") }
 
-        /// Where the finger is on the pad's sensor, in its units.
-        private func sensor(_ t: UITouch) -> (Int32, Int32) {
+        /// Where the finger is on the pointer device, in its units: on the pad's sensor for a
+        /// trackpad, or at the screen position it is over for a touch screen.
+        private func point(_ t: UITouch) -> (Int32, Int32) {
             let p = t.location(in: self)
+            let w = max(Double(bounds.width), 1), h = max(Double(bounds.height), 1)
+            if MacPointer.current == .touchscreen { /* the whole screen: a finger lands where it is */
+                return (Int32(min(max(Double(p.x) / w, 0), 1) * 32767),
+                        Int32(min(max(Double(p.y) / h, 0), 1) * 32767))
+            }
             // One scale for both axes. The view and the pad's sensor are different
             // shapes, so stretching the view to fill the sensor would make a finger
             // move the pointer further on one axis than the other. Map the view to a
             // centred part of the sensor at a single scale instead.
-            let w = max(Double(bounds.width), 1), h = max(Double(bounds.height), 1)
             let scale = min(Double(Self.sensorW) / w, Double(Self.sensorH) / h)
             let x = (Double(p.x) - w / 2) * scale + Double(Self.sensorW) / 2
             let y = (Double(p.y) - h / 2) * scale + Double(Self.sensorH) / 2
@@ -89,7 +97,7 @@ struct Trackpad: UIViewRepresentable {
                 guard let id = freeIds.min() else { break }
                 freeIds.remove(id)
                 fingers.append(Finger(touch: t, id: id))
-                let (x, y) = sensor(t)
+                let (x, y) = point(t)
                 henge_vm_touch(id, 0, x, y, Self.ms(t.timestamp))
                 if touchesLogged < 12 {
                     touchesLogged += 1
@@ -116,7 +124,7 @@ struct Trackpad: UIViewRepresentable {
                 guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
                 let now = t.location(in: self), before = t.previousLocation(in: self)
                 travelled += abs(now.x - before.x) + abs(now.y - before.y)
-                let (x, y) = sensor(t)
+                let (x, y) = point(t)
                 henge_vm_touch(fingers[i].id, 1, x, y, ts)
                 moved = true
             }
@@ -143,7 +151,7 @@ struct Trackpad: UIViewRepresentable {
             for id in lifted { henge_vm_touch(id, 2, 0, 0, ts) }
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */
             /* The whole gesture is over. */
-            if tapsClick {
+            if tapsClick || MacPointer.current == .touchscreen {
                 cancelHold()
                 let quick = Date().timeIntervalSince(started) < Self.tapTime
                 let still = travelled < Self.tapDistance
@@ -151,8 +159,9 @@ struct Trackpad: UIViewRepresentable {
                     holding = false
                     henge_vm_mouse_button(0, 0) /* let go of the drag */
                 } else if quick && still {
-                    if mostFingers == 1 { click(0) }      /* a tap is a left click */
-                    else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
+                    if mostFingers == 1 {
+                        if tapsClick { click(0) } /* a tap is a left click (a touch screen clicks itself) */
+                    } else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
                 }
             }
             if mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
@@ -185,6 +194,22 @@ struct Trackpad: UIViewRepresentable {
             holdTimer?.invalidate()
             holdTimer = nil
         }
+    }
+}
+
+/// What the Mac sees the touch surface as on its USB bus (Settings > The Mac's Pointer):
+/// a Magic Trackpad 2, whose own multitouch engine turns fingers into pointing, scrolling
+/// and gestures, or a touch screen, which macOS 27 handles itself — CoreHID reads the
+/// digitizer's contacts, so a tap clicks where it lands and a held finger drags. A Mac
+/// that has started keeps the device it started with.
+enum MacPointer: String, CaseIterable {
+    case trackpad, touchscreen
+    static let key = "henge.mac.pointer"
+    static var current: MacPointer { MacPointer(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .trackpad }
+
+    /// Before a Mac starts (SessionView).
+    static func apply() {
+        henge_vm_set_pointer_mode(current == .touchscreen ? Int32(HENGE_POINTER_TOUCHSCREEN) : Int32(HENGE_POINTER_TRACKPAD))
     }
 }
 

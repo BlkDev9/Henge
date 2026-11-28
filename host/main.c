@@ -654,7 +654,8 @@ static void *input_thread(void *unused) {
                         for (int e = 1; e < HV_XHCI_EPS; e++) if (x->slots[sl].ep_running[e]) fprintf(stderr, " %d", e);
                         fprintf(stderr, ";");
                     }
-                fprintf(stderr, " kbd reports %u..%u tp reports %u..%u tp_mt %d\n", x->rtail, x->rhead, x->tp_rtail, x->tp_rhead, x->tp_mt);
+                fprintf(stderr, " kbd reports %u..%u tp reports %u..%u tp_mt %d pointer %s\n", x->rtail, x->rhead,
+                        x->tp_rtail, x->tp_rhead, x->tp_mt, x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN ? "touchscreen" : "trackpad");
             }
         }
         else if (sscanf(line, "pause %d", &x) == 1) { /* paused for x seconds, then on (as Henge in the background, not killed) */
@@ -1043,7 +1044,7 @@ static void *cpu_thread(void *unused) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: hengevm --rom FILE --disk FILE --aux FILE --ecid N [--seed N] [--ram MB] [--log N] [--trace 1] [--screenshot PNG] [--watch VA] [--stats SECONDS [--profile 1]] [--cpus N] [--window] [--no-pvg] [--no-chain] [--break PC [--break-hits N]] [--dump PA LEN FILE] [--aux-offset BYTES] [--install IPSW] [--serial S] [--model S] [--soc-name S] [--product-name S] [--model-id S]\n");
+    fprintf(stderr, "usage: hengevm --rom FILE --disk FILE --aux FILE --ecid N [--seed N] [--ram MB] [--log N] [--trace 1] [--screenshot PNG] [--watch VA] [--stats SECONDS [--profile 1]] [--cpus N] [--window] [--no-pvg] [--no-chain] [--touchscreen [--native-touch 0|1]] [--break PC [--break-hits N]] [--dump PA LEN FILE] [--aux-offset BYTES] [--install IPSW] [--serial S] [--model S] [--soc-name S] [--product-name S] [--model-id S]\n");
     exit(2);
 }
 
@@ -1095,6 +1096,10 @@ int main(int argc, char **argv) {
             no_chain = 1;
             continue;
         }
+        if (!strcmp(argv[i], "--touchscreen")) { /* the Mac sees a touch screen, not a Magic Trackpad 2 */
+            setenv("HV_TOUCHSCREEN", "1", 1);
+            continue;
+        }
         if (i + 1 >= argc) usage();
         if (!strcmp(argv[i], "--rom")) rom = argv[++i];
         else if (!strcmp(argv[i], "--share")) { /* FOLDER: the guest reaches it at http://10.0.2.4/ */
@@ -1127,6 +1132,7 @@ int main(int argc, char **argv) {
             dump_path = argv[++i];
         }
         else if (!strcmp(argv[i], "--aux-offset")) aux_offset = strtoull(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--native-touch")) setenv("HV_NATIVE_TOUCH", argv[++i], 1); /* testing: which path carries a touch screen */
         else if (!strcmp(argv[i], "--install")) install_ipsw = argv[++i];
         else if (!strcmp(argv[i], "--model")) model = argv[++i];
         else if (!strcmp(argv[i], "--soc-name")) soc_name = argv[++i];

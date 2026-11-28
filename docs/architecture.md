@@ -71,6 +71,20 @@ buttons' job on iPhone (`VolumeClicks.swift`): up left, down right, hold to drag
 The format follows the Linux kernel's
 `hid-magicmouse` MT2 support and VoodooInput's Magic Trackpad II emulation.
 
+Settings › The Mac's Pointer can put a touch screen on that port instead
+(`HV_XHCI_POINTER_TOUCHSCREEN`, picked before the Mac starts): a standard
+precision-touch digitizer (usage page 0x0D, usage 0x04, ten contacts, X and Y in
+0..32767), which macOS 27's own HID event driver reads through CoreHID, with an
+absolute-mouse collection beside it for the pointer and its clicks. macOS 27 gates
+generic external digitizers behind a private `SupportExternalTouchscreen` feature
+flag, and only associates one with a display when the HID service carries a
+`displayUUID`. The helper in the guest (`tools/henge-agent.m`) looks for that property
+on the digitizer's HID service and reports it over the share socket (`/.henge/touch`),
+and the engine sends a touch down one path only: the digitizer's contacts once the
+system takes them, the mouse collection until then (both at once would click twice
+wherever the two agree). The Mac's own pointer mode is chosen per boot, so the pad is
+still there for every other macOS.
+
 ## The boot ROM
 
 The first code a virtual Mac runs is Apple's AVPBooter, which starts macOS or, for an

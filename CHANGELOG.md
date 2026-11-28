@@ -24,6 +24,19 @@ Every change keeps its original author in the git history.
 - `devices/xhci.c` generalises the xHCI host to two USB devices (the keyboard and the
   trackpad). The report format follows the Linux kernel's `hid-magicmouse` MT2 support and
   VoodooInput's Magic Trackpad II emulation.
+- **Touch screen (macOS 27)**: Settings > The Mac's Pointer can put a HID touch screen on
+  that second USB port instead of the pad. It is a standard precision-touch digitizer (usage
+  page 0x0D, usage 0x04, ten contacts, X and Y in 0..32767) that macOS 27's HID event driver
+  reads through CoreHID, so a tap clicks where it lands and a held finger drags; an
+  absolute-mouse collection beside it moves the pointer and clicks on any macOS. A
+  two-finger tap still right-clicks, the volume-button modes give way to the screen's own
+  taps, and the choice applies the next time a Mac starts. macOS 27 gates generic external
+  digitizers behind a private feature flag and only associates one with a display when the
+  HID service carries a `displayUUID`. The helper in the guest looks for that property and
+  reports it to the engine, which sends each touch down one path only: the digitizer's
+  contacts once macOS takes them, the screen's mouse face until then (never both, which would
+  click twice), and the session's Details show which one is live. The pointer and its clicks
+  work either way.
 
 ## 0.2.0 (100)
 

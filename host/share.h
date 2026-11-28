@@ -15,5 +15,8 @@ void hv_share_set_clipboard(const char *text);
 char *hv_share_take_clipboard(void);
 /* Seconds since the helper in macOS was last heard from, or -1 if it never has been. */
 long hv_share_agent_seen(void);
+/* 1 once the helper in macOS reports that the system is delivering the touch screen's
+   contacts itself, 0 while it is not (or before the helper has said, or with none). */
+int hv_share_native_touch(void);
 
 #endif

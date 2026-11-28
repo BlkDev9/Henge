@@ -1,6 +1,9 @@
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
+// keeps the shared folder mounted, and tells the device whether macOS is taking the touch screen's contacts
+// itself. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
+#import <IOKit/hid/IOHIDEventSystemClient.h>
+#import <IOKit/hid/IOHIDServiceClient.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -57,6 +60,50 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (found.location != NSNotFound && seq) *seq = strtoul(headers.UTF8String + NSMaxRange(found), NULL, 10);
     NSUInteger start = NSMaxRange(end);
     return [all subdataWithRange:NSMakeRange(start, all.length - start)];
+}
+
+// Whether macOS is delivering a touch screen's contacts itself: WindowServer only associates a
+// digitizer with a display when its HID service carries a displayUUID, so that property is the
+// answer. With it the system has the touch screen; without it nothing receives the contacts, and
+// the device must use the screen's mouse face instead (the engine sends one path or the other).
+static BOOL serviceNumberIs(IOHIDServiceClientRef service, CFStringRef key, long want) {
+    CFTypeRef value = IOHIDServiceClientCopyProperty(service, key);
+    if (!value) return NO;
+    long n = -1;
+    BOOL is = CFGetTypeID(value) == CFNumberGetTypeID() &&
+              CFNumberGetValue((CFNumberRef)value, kCFNumberLongType, &n) && n == want;
+    CFRelease(value);
+    return is;
+}
+
+static int nativeTouch(void) {
+    int native = 0;
+    IOHIDEventSystemClientRef system = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (!system) return 0;
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(system);
+    for (CFIndex i = 0; services && i < CFArrayGetCount(services) && !native; i++) {
+        IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+        if (!serviceNumberIs(service, CFSTR("PrimaryUsagePage"), 0x0d) ||
+            !serviceNumberIs(service, CFSTR("PrimaryUsage"), 0x04))
+            continue;
+        CFTypeRef uuid = IOHIDServiceClientCopyProperty(service, CFSTR("displayUUID"));
+        native = uuid != NULL;
+        if (uuid) CFRelease(uuid);
+    }
+    if (services) CFRelease(services);
+    CFRelease(system);
+    return native;
+}
+
+// Which path carries the touch screen, when it changes (/.henge/touch, host/share.c).
+static void reportTouch(void) {
+    static int told = -1;
+    int native = nativeTouch();
+    if (native == told) return;
+    int status = 0;
+    NSString *text = [NSString stringWithFormat:@"%d", native];
+    request(@"PUT", @"/.henge/touch", [text dataUsingEncoding:NSUTF8StringEncoding], &status, NULL);
+    if (status == 204) told = native;
 }
 
 static NSInteger lastChange;
@@ -122,6 +169,12 @@ int main(void) {
     @autoreleasepool {
         lastChange = NSPasteboard.generalPasteboard.changeCount;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            for (;;) {
+                reportTouch();
+                sleep(10);
+            }
+        });
         keepMounted();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];

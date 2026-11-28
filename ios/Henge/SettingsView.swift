@@ -6,6 +6,7 @@ struct SettingsView: View {
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
+    @AppStorage(MacPointer.key) private var macPointer = MacPointer.trackpad
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
@@ -63,6 +64,23 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                Section("The Mac's Pointer") {
+                    Picker("Mac sees", selection: $macPointer) {
+                        Text("Magic Trackpad 2").tag(MacPointer.trackpad)
+                        Text("Touch screen").tag(MacPointer.touchscreen)
+                    }
+                    .pickerStyle(.menu)
+                    if macPointer == .touchscreen {
+                        Text("The screen is a HID touch screen, so macOS 27's own touch engine (CoreHID) reads the fingers: a tap clicks where it lands, a held finger drags, and apps that react to touches get them. A macOS that doesn't use it still gets the pointer and its clicks. Two-finger taps right-click.\n\nThe Mac's helper checks which of the two macOS is doing (the session's Details show it); until the helper is set up the screen stays on its pointer-and-clicks path.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("The screen is a Magic Trackpad 2, and the Mac's own multitouch engine does the pointing, scrolling and gestures.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Text("Applies the next time a Mac starts.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 if Device.isPad {
                     Section("Mouse and Trackpad") {
                         VStack(alignment: .leading, spacing: 4) {
@@ -84,22 +102,27 @@ struct SettingsView: View {
                 }
                 if !Device.isPad {
                     Section("Trackpad") {
-                        Picker("Input mode", selection: $inputMode) {
-                            Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
-                            Text("Volume buttons").tag(VolumeClicks.InputMode.volumeButtons)
-                        }
-                        .pickerStyle(.menu)
-                        if inputMode == .volumeButtons {
-                            Picker("Button mode", selection: $volumeMode) {
-                                Text("Delay hold").tag(VolumeClicks.Mode.delayHold)
-                                Text("Tap then drag").tag(VolumeClicks.Mode.tapThenDrag)
-                                Text("Camera intercept").tag(VolumeClicks.Mode.intercept)
+                        if macPointer == .trackpad {
+                            Picker("Input mode", selection: $inputMode) {
+                                Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
+                                Text("Volume buttons").tag(VolumeClicks.InputMode.volumeButtons)
                             }
                             .pickerStyle(.menu)
-                            Toggle("Swap buttons", isOn: $swapButtons)
+                            if inputMode == .volumeButtons {
+                                Picker("Button mode", selection: $volumeMode) {
+                                    Text("Delay hold").tag(VolumeClicks.Mode.delayHold)
+                                    Text("Tap then drag").tag(VolumeClicks.Mode.tapThenDrag)
+                                    Text("Camera intercept").tag(VolumeClicks.Mode.intercept)
+                                }
+                                .pickerStyle(.menu)
+                                Toggle("Swap buttons", isOn: $swapButtons)
+                            }
+                            Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Text("The Mac sees a touch screen, so the surface's own taps click where they land and the volume buttons stay volume buttons. Two-finger taps right-click.")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
-                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     .listRowBackground(Desk.card)
                 }
