@@ -129,7 +129,9 @@ int main(void) {
 
     static const TestProgram sf = TEST_PROGRAM(p_sysreg_fast);
     m.stats_interval = 1000000;
-    uint64_t mrs0 = m.stats.helper[HV_OP_MRS], msr0 = m.stats.helper[HV_OP_MSR];
+    HvStats st;
+    hv_stats_total(&m, &st);
+    uint64_t mrs0 = st.helper[HV_OP_MRS], msr0 = st.helper[HV_OP_MSR];
     uint64_t f2 = m.stats.flush_why[2], f3 = m.stats.flush_why[3];
     if (!run(&sf, &c, 0)) {
         m.stats_interval = 0;
@@ -152,8 +154,9 @@ int main(void) {
         check("sysreg_fast", "NZCV preserved", c.x[19], 0xa0000000);
         check("sysreg_fast", "SCTLR WXN slow", c.x[20], c.x[18] | (1ull << 19));
         check("sysreg_fast", "TTBR1 changed slow", c.x[21], c.x[16] ^ 0x1000);
-        check("sysreg_fast", "0 MRS traps", m.stats.helper[HV_OP_MRS] - mrs0, 0);
-        check("sysreg_fast", "only 2 slow MSR traps (WXN + TTBR1)", m.stats.helper[HV_OP_MSR] - msr0, 2);
+        hv_stats_total(&m, &st);
+        check("sysreg_fast", "0 MRS traps", st.helper[HV_OP_MRS] - mrs0, 0);
+        check("sysreg_fast", "only 2 slow MSR traps (WXN + TTBR1)", st.helper[HV_OP_MSR] - msr0, 2);
         check("sysreg_fast", "SCTLR WXN TLB flush", m.stats.flush_why[2] - f2, 1);
         check("sysreg_fast", "TTBR1 changed TLB flush", m.stats.flush_why[3] - f3, 1);
     }

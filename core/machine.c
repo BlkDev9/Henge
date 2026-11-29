@@ -409,6 +409,25 @@ void hv_machine_wake(HvMachine *m) {
     if (m->cpu) hv_cpu_wake(m->cpu);
 }
 
+void hv_stats_total(const HvMachine *m, HvStats *out) {
+    _Static_assert(sizeof(HvStats) % sizeof(uint64_t) == 0, "HvStats is all counters");
+    *out = m->stats;
+    uint64_t *sum = (uint64_t *)out;
+    for (int i = 0; i < HV_MAX_CPUS; i++) {
+        const uint64_t *own = (const uint64_t *)&m->percpu[i].stats;
+        for (size_t k = 0; k < sizeof(HvStats) / sizeof(uint64_t); k++) sum[k] += __atomic_load_n(&own[k], __ATOMIC_RELAXED);
+    }
+    /* Keyed by address, not counts: only the machine's copy has them. */
+    memcpy(out->small_at, m->stats.small_at, sizeof out->small_at);
+    memcpy(out->flush_pc, m->stats.flush_pc, sizeof out->flush_pc);
+}
+
+uint64_t hv_stats_blocks(const HvMachine *m) {
+    uint64_t n = m->stats.blocks;
+    for (int i = 0; i < HV_MAX_CPUS; i++) n += __atomic_load_n(&m->percpu[i].stats.blocks, __ATOMIC_RELAXED);
+    return n;
+}
+
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
@@ -429,6 +448,8 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
         free(m->percpu[i].cid_chunks);
+        free(m->percpu[i].reg_hist);
+        m->percpu[i].reg_hist = NULL;
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);

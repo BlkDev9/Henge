@@ -43,8 +43,8 @@ void hv_pstate_set(HvCpu *cpu, uint64_t spsr) {
 }
 
 void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set_far, uint64_t ret) {
-    if (type == HV_EXC_SYNC) cpu->m->stats.exceptions++;
-    else cpu->m->stats.interrupts++;
+    if (type == HV_EXC_SYNC) hv_cpu_stats(cpu)->exceptions++;
+    else hv_cpu_stats(cpu)->interrupts++;
     uint64_t spsr = hv_pstate_get(cpu);
     {
         HvPerCpu *p = &cpu->m->percpu[cpu->index];

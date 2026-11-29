@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "mmu.h"
+#include "translate.h"
 
 DECLARE_PROGRAM(single);
 DECLARE_PROGRAM(stolen_mem);
@@ -193,8 +194,12 @@ int main(void) {
             run_native(p, &init, &native, reset_data);
             memcpy(native_data, data, DATA_SIZE);
             reset_data();
-            m.stat_slow_mem = 0;
+            m.stats_interval = 1000000; /* counts helper calls; never long enough to print */
+            HvStats before, after;
+            hv_stats_total(&m, &before);
             int bad = run_jit(&m, p, &init, &jit, mode == 2 ? mmu_on : mode == 3 ? mmu_on_el0 : NULL);
+            hv_stats_total(&m, &after);
+            m.stats_interval = 0;
             if (!bad) bad = compare_cpus(p->name, &native, &jit);
             for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
                 if (memcmp(native_data + off, data + off, 8) != 0) {
@@ -206,7 +211,7 @@ int main(void) {
                     bad = 1;
                 }
             printf("%-11s %-18s: %-4s (%llu slow-path accesses)\n", p->name, mode_names[mode], bad ? "FAIL" : "ok",
-                   (unsigned long long)m.stat_slow_mem);
+                   (unsigned long long)(after.helper[HV_OP_MEM] - before.helper[HV_OP_MEM]));
             failed += bad != 0;
         }
     }

@@ -218,6 +218,12 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    /* --stats counters this CPU bumps from its own thread (hv_cpu_stats), apart from the other CPUs': one shared copy
+       had every CPU take the same cache lines from the others, millions of times a second on an idle iPad desktop.
+       print_stats adds them up (hv_stats_total). reg_hist likewise: MRS/MSR/SYS by encoding (reads low, writes high
+       32 bits), made on first use. */
+    HvStats stats __attribute__((aligned(128)));
+    uint64_t *reg_hist;
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -259,7 +265,6 @@ typedef struct HvMachine {
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
-    uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
     uint64_t watch_pa;   /* debugging: the same by physical address */
@@ -324,6 +329,16 @@ typedef struct HvMachine {
        still starting up: its window server never drew. */
     uint64_t cntvoff;
 } HvMachine;
+
+/* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */
+static inline HvStats *hv_cpu_stats(HvCpu *cpu) {
+    return cpu->pc_state ? &cpu->pc_state->stats : &cpu->m->stats;
+}
+
+/* The machine's counters plus every CPU's own (the keyed tables small_at and flush_pc are the machine's alone). */
+void hv_stats_total(const HvMachine *m, HvStats *out);
+/* Blocks entered so far, every CPU's. */
+uint64_t hv_stats_blocks(const HvMachine *m);
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
