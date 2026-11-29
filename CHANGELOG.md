@@ -89,6 +89,12 @@ Every change keeps its original author in the git history.
   memory), and only then can a stale mark make it valid; a `Load` that would read an unwritten copy reads the
   guest's rows first. A blit that reads a copy with nothing in it says so: "blit reads ref ... its private copy was
   never filled".
+- **A pass that loads a texture nothing has ever written now says so.** Not every texture has guest memory behind it:
+  a heap's, or one the guest asked to be private, is filled by passes and by nothing else. Until a pass stores into
+  one, what a load reads there is private Metal memory, which is undefined -- a window's shadow or an icon's plate
+  drawn out of one is the rainbow of blocks. Nothing here can supply those bytes, and nothing named them either: the
+  check for an unfilled copy climbs to the object that is copied from memory, and these have none. A pass that loads
+  one is now named once, and traces stop after 4000 lines, so `Documents/trace-on` left in place cannot fill the log.
 - **A private copy of a surface's rows is kept current**: the guest goes on drawing into that surface through its
   own mapping, and nothing tells the texture the copy was made for, so it kept whatever it caught before the
   guest drew — the magenta clear behind a close button, the desktop picture's square: the purple that survived

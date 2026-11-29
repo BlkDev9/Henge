@@ -1555,9 +1555,30 @@ typedef struct {
         uint32_t at = i == -2 ? 0 : i == -1 ? 0x28 : 0x4c + (uint32_t)i * 0x3c;
         if (at + 4 > r.size) continue;
         uint32_t ref = U32(at);
-        HvObject *o = ref ? [self object:ref task:task] : nil;
+        HvObject *direct = ref ? [self object:ref task:task] : nil; /* the texture itself, not what a view of one copies from */
+        HvObject *o = direct;
         while (o && !o->copied_rows) o = o->parent;
-        if (!o || drawn_count >= 32) continue;
+        MTLRenderPassAttachmentDescriptor *kept = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
+                                                : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
+        if (!o) {
+            /* A texture with no guest memory behind it (a heap's, or one the guest made private outright) is filled by
+               passes and by nothing else: until one stores into it, a load there reads private Metal memory, which is
+               undefined -- the rainbow of blocks a window's shadow or an icon's plate shows. There are no rows to read
+               in from anywhere, so the only thing to do is name the pass that loads it before anything wrote it. */
+            if (direct && direct->object) {
+                if (kept.loadAction == MTLLoadActionLoad && !direct->gpu_wrote) {
+                    static int told_nothing;
+                    if (told_nothing++ < 20)
+                        [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu): a texture with no memory behind it, and nothing has written it",
+                                                                 ref, (unsigned long)[(id<MTLTexture>)direct->object width],
+                                                                 (unsigned long)[(id<MTLTexture>)direct->object height],
+                                                                 (unsigned long)[(id<MTLTexture>)direct->object pixelFormat]]];
+                }
+                if (kept.storeAction != MTLStoreActionDontCare || kept.resolveTexture) direct->gpu_wrote = YES;
+            }
+            continue;
+        }
+        if (drawn_count >= 32) continue;
         BOOL seen = NO;
         for (uint32_t k = 0; k < drawn_count; k++) seen |= drawn[k] == o;
         if (seen) continue;
@@ -1576,8 +1597,6 @@ typedef struct {
         }
         /* A pass that stores what it draws is the GPU putting its own bytes into the copy, and only from here on is
            the copy the newer side of this object's memory. */
-        MTLRenderPassAttachmentDescriptor *kept = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
-                                                : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
         if (kept.storeAction != MTLStoreActionDontCare || kept.resolveTexture) o->gpu_wrote = YES;
         drawn[drawn_count++] = o;
     }
@@ -2359,6 +2378,10 @@ typedef struct {
     const uint32_t *res = a + 3;
     const uint8_t *bufs = (const uint8_t *)(res + nres * 2);
     tracing = hv_pvg_trace_on() != 0;
+    /* A trace is for one moment, not a session: 4000 lines is a few frames, so a Documents/trace-on left behind
+       cannot fill the log. */
+    static uint32_t traced;
+    if (tracing && traced++ >= 4000) tracing = NO;
     if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
     double t_begin = now_seconds();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
