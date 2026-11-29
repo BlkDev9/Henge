@@ -745,15 +745,22 @@ static int wait_for_interrupt(HvCpu *cpu) {
         }
         __asm__ volatile("clrex" ::: "memory");
     }
-    pthread_mutex_lock(&p->wake_mu);
-    __atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST); /* before looking at wake_pending: see hv_cpu_wake */
-    if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
-        struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
-        pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+    if (hv_wfi_on_address()) {
+        __atomic_store_n(&p->sleeping, HV_SLEEP_ADDRESS, __ATOMIC_SEQ_CST); /* before looking at wake_pending: see hv_cpu_wake */
+        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) hv_wfi_sleep_on_address(p, wait_ticks);
+        __atomic_store_n(&p->sleeping, HV_SLEEP_NONE, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
+    } else {
+        pthread_mutex_lock(&p->wake_mu);
+        __atomic_store_n(&p->sleeping, HV_SLEEP_CONDVAR, __ATOMIC_SEQ_CST); /* before looking at wake_pending: see hv_cpu_wake */
+        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
+            struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
+            pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+        }
+        __atomic_store_n(&p->sleeping, HV_SLEEP_NONE, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&p->wake_mu);
     }
-    __atomic_store_n(&p->sleeping, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
     hv_big_lock(m);
     hv_cpu_stats(cpu)->wfi++;
@@ -1099,12 +1106,12 @@ static void wait_while_off(HvCpu *cpu) {
     park(cpu);
     pthread_mutex_lock(&p->wake_mu);
     __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST); /* a halt wakes it through hv_cpu_wake */
+    __atomic_store_n(&p->sleeping, HV_SLEEP_CONDVAR, __ATOMIC_SEQ_CST); /* a halt wakes it through hv_cpu_wake */
     while (__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) && !cpu->halted) {
         __atomic_store_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
         pthread_cond_wait(&p->wake_cv, &p->wake_mu);
     }
-    __atomic_store_n(&p->sleeping, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->sleeping, HV_SLEEP_NONE, __ATOMIC_SEQ_CST);
     __atomic_store_n(&cpu->parked_off, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);

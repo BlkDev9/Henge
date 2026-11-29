@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <os/os_sync_wait_on_address.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -374,10 +375,35 @@ void hv_cpu_wake(HvCpu *cpu) {
     if (cpu == hv_self) return;
     HvPerCpu *p = cpu->pc_state;
     __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST)) return;
+    int asleep = __atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST);
+    if (!asleep) return;
+    if (asleep == HV_SLEEP_ADDRESS) {
+        /* Waking before it is in the kernel's wait is fine: the wait only sleeps while wake_pending is still 0. */
+        if (__builtin_available(macOS 14.4, iOS 17.4, *))
+            os_sync_wake_by_address_any(&p->wake_pending, sizeof p->wake_pending, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        return;
+    }
     pthread_mutex_lock(&p->wake_mu);
     pthread_cond_signal(&p->wake_cv);
     pthread_mutex_unlock(&p->wake_mu);
+}
+
+int hv_wfi_on_address(void) {
+    static int on = -1;
+    if (on < 0) {
+        int ok = 0;
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) ok = !getenv("HV_WFI_CONDVAR");
+        on = ok;
+    }
+    return on;
+}
+
+/* At most ticks (24 MHz) asleep, until hv_cpu_wake sets wake_pending; the caller has set sleeping to HV_SLEEP_ADDRESS
+   and seen wake_pending clear. */
+void hv_wfi_sleep_on_address(HvPerCpu *p, uint64_t ticks) {
+    if (__builtin_available(macOS 14.4, iOS 17.4, *))
+        os_sync_wait_on_address_with_timeout(&p->wake_pending, 0, sizeof p->wake_pending, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                             OS_CLOCK_MACH_ABSOLUTE_TIME, ticks * 125 / 3);
 }
 
 void hv_machine_kick_all(HvMachine *m) {

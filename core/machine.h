@@ -194,7 +194,7 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
-    int sleeping;                /* waiting on wake_cv (WFI, CPU_OFF): only then does a wake need to signal it */
+    int sleeping;                /* HV_SLEEP_*: only a CPU asleep needs a wake to reach the kernel */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
@@ -225,6 +225,14 @@ typedef struct HvPerCpu {
     HvStats stats __attribute__((aligned(128)));
     uint64_t *reg_hist;
 } HvPerCpu;
+
+/* How a CPU sleeps (HvPerCpu.sleeping), so a wake knows how to end it: on wake_cv (CPU_OFF, or WFI on a host
+   without os_sync_wait_on_address), or in WFI on the wake_pending word itself (hv_wfi_on_address). */
+enum { HV_SLEEP_NONE, HV_SLEEP_CONDVAR, HV_SLEEP_ADDRESS };
+/* WFI sleeps with os_sync_wait_on_address on wake_pending (macOS 14.4, iOS 17.4; HV_WFI_CONDVAR=1: never): one system
+   call to sleep and one to wake, with no mutex for the two sides to hand back and forth. */
+int hv_wfi_on_address(void);
+void hv_wfi_sleep_on_address(HvPerCpu *p, uint64_t ticks);
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
