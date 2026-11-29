@@ -221,12 +221,19 @@ static void show_frame(void) {
     present();
 }
 
+static void save_current(void);
+
 static void new_frame(void) {
     atomic_fetch_add(&frames, 1);
     if (window_layer) show_frame();
     double now = [NSDate timeIntervalSinceReferenceDate];
     if (!shot_path || now - last_shot < (shot_every < 3.0 ? shot_every : 3.0)) return;
     last_shot = now;
+    save_current();
+}
+
+/* The screen as the guest last drew it, saved as the latest screenshot (and the named one if due), on the main queue. */
+static void save_current(void) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:width
                                                                                  height:height
@@ -432,6 +439,22 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     }
     (void)io_done;
     [iosfc mmioWriteAtOffset:off value:v];
+}
+
+/* Where the guest's pointer is on the screen (-1 until it has one). */
+int hv_pvg_cursor(int *x, int *y) {
+    if (!pgdisp) return -1;
+    PGDisplayCoord_t at = pgdisp.cursorPosition;
+    if (at.x == 0xffff) return -1;
+    *x = at.x, *y = at.y;
+    return 0;
+}
+
+/* A screenshot now, of a screen that may not have changed for a while (a static one presents no frames). */
+void hv_pvg_shot_now(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (shot_path && pgdisp && width && height) save_current();
+    });
 }
 
 void hv_pvg_poll(void) {

@@ -255,9 +255,19 @@ static void prof_dump(const char *path) {
    it is, in small steps as a hand makes: macOS accelerates big ones past the target. */
 static void pointer_to(int x, int y) {
     const uint8_t *page = hv_pvg_lite_display_page(board.pvg);
-    for (int i = 0; page && i < 1500; i++) {
-        uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
-        int dx = x - (int)(at & 0xffff), dy = y - (int)(at >> 16);
+    for (int i = 0; i < 1500; i++) {
+        int px, py;
+        if (page) {
+            uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
+            px = (int)(at & 0xffff), py = (int)(at >> 16);
+        } else if (hv_pvg_cursor(&px, &py) != 0) { /* the Mac's PVG: where the framework says the cursor is, */
+            if (i >= 100) break;                    /* once the pointer has moved at all: nudge it */
+            hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, i & 1 ? -2 : 2);
+            hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+            usleep(30000);
+            continue;
+        }
+        int dx = x - px, dy = y - py;
         if (abs(dx) < 3 && abs(dy) < 3) break;
         int sx = dx > 16 ? 16 : dx < -16 ? -16 : dx, sy = dy > 16 ? 16 : dy < -16 ? -16 : dy;
         hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, sx);
@@ -561,6 +571,7 @@ static void *input_thread(void *unused) {
         else if (!strncmp(line, "pointer", 7)) {
             int px = -1, py = -1;
             int rc = hv_vm_pointer(&px, &py);
+            if (rc != 0) rc = hv_pvg_cursor(&px, &py);
             fprintf(stderr, "hengevm: pointer %d: %d, %d\n", rc, px, py);
         }
         else if (!strncmp(line, "snapshot ", 9)) { /* FILE, a 32-bit BMP of what hv_vm_snapshot gives the app */
@@ -584,6 +595,7 @@ static void *input_thread(void *unused) {
                 fclose(bf);
             }
         }
+        else if (!strcmp(line, "shot")) hv_pvg_shot_now(); /* the --screenshot PNG now, though the screen is static */
         else if (!strncmp(line, "save ", 5)) save_now(line + 5, 0);
         else if (!strncmp(line, "saveexit ", 9)) save_now(line + 9, 1);
         else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap();

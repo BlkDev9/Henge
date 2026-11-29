@@ -19,5 +19,8 @@ void hv_pvg_window_run(void);
 
 /* Called from the CPU thread: delivers interrupts the framework raised. */
 void hv_pvg_poll(void);
+/* Mac: the screen now, as the --screenshot PNG, even when the guest has not drawn since (testing). */
+void hv_pvg_shot_now(void);
+int hv_pvg_cursor(int *x, int *y);
 
 #endif
