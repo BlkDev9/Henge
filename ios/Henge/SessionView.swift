@@ -21,6 +21,11 @@ struct SessionView: View {
     @State private var thermalState = ProcessInfo.processInfo.thermalState
     @State private var bootSound = true
     @State private var bootRAM: UInt64 = 0 /* what the Mac was started with, which a save is for */
+    @State private var bootCPUs = 0
+    @State private var pausing = false
+    @State private var pauseWanted = false /* the Home Screen's Pause Mac, until Henge is in the foreground */
+    @State private var pauseError: String?
+    @State private var resumeNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
     @AppStorage("henge.matchScreenColors") private var matchScreenColors = true
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
@@ -109,7 +114,19 @@ struct SessionView: View {
                             .transition(.opacity)
                             .allowsHitTesting(false)
                     }
-                    if showWallpaperTip && !showRevealHint {
+                    if let resumeNote, !showRevealHint {
+                        Label(resumeNote, systemImage: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: min(full.width - 40, 520))
+                            .padding(.horizontal, 18).padding(.vertical, 12)
+                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .position(x: full.width / 2, y: insets.top + 56)
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
+                    if showWallpaperTip && !showRevealHint && resumeNote == nil {
                         Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
@@ -122,13 +139,14 @@ struct SessionView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                if state == 2 {
+                if state == 2 && !pausing {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                                    start: { bootAttempt += 1 }, close: close)
                         .frame(width: min(layout.touch.width - 32, 360))
                         .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
                 }
                 if let error { errorCard(error, layout) }
+                if pausing { pausingCard(full) }
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -138,6 +156,8 @@ struct SessionView: View {
             .animation(.easeInOut(duration: 0.25), value: controlsHidden)
             .animation(.easeInOut(duration: 0.25), value: showRevealHint)
             .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
+            .animation(.easeInOut(duration: 0.25), value: resumeNote)
+            .animation(.easeInOut(duration: 0.2), value: pausing)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
                 controlsHidden = false
                 showRevealHint = false
@@ -159,9 +179,19 @@ struct SessionView: View {
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
         .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Pause Instead") { pauseTapped() }
             Button("Shut Down", role: .destructive) { finish() }
         } message: {
-            Text("This turns the Mac off at once. Anything not saved on it is lost.")
+            Text("Shutting down turns the Mac off at once; anything not saved on it is lost. Pausing saves it as it is, to pick up where you left off.")
+        }
+        .alert("\(mac.name) could not be paused", isPresented: Binding(get: { pauseError != nil }, set: { if !$0 { pauseError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("\(pauseError ?? ""). The Mac keeps running.")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: QuickActions.pauseRequested)) { _ in
+            pauseWanted = true
+            Task { await pauseOnceInForeground() }
         }
         .onChange(of: zoomed) { on in
             zoomFollowing?.cancel()
@@ -171,14 +201,14 @@ struct SessionView: View {
         .onChange(of: scenePhase) { phase in
             guard phase != .active else {
                 display.refresh()
-                InstantResume.cameBack(mac)
+                if !pauseWanted && !pausing { InstantResume.cameBack(mac) } /* Pause Mac: it is saved and closed instead */
                 return
             }
             HardwareKeys.releaseAll()
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
-            if phase == .inactive { InstantResume.pause() }
-            if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus, sound: bootSound) }
+            if phase == .inactive && !pausing { InstantResume.pause() }
+            if phase == .background && bootRAM > 0 && !pausing { InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) }
         }
         .onChange(of: showDetails) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
@@ -193,6 +223,7 @@ struct SessionView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            QuickActions.clear()
             zoomFollowing?.cancel()
             StickyKeys.shared.releaseAll()
             HardwareKeys.releaseAll()
@@ -205,7 +236,7 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil }
+    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
 
     // MARK: Layout
 
@@ -290,6 +321,8 @@ struct SessionView: View {
                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
                 Spacer()
                 tool("info.circle", "Details") { showDetails = true }
+                Spacer()
+                tool("pause.fill", "Pause") { pauseTapped() }
                 Spacer()
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
             }
@@ -376,13 +409,14 @@ struct SessionView: View {
     @ViewBuilder private func floatingControls(_ layout: Layout) -> some View {
         let landscape = layout.touch.width > layout.touch.height
         let top = layout.insets.top + (landscape ? 8 : 6)
-        let pill = HStack(spacing: 4) {
+        let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
             pasteTool
             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
+            tool("pause.fill", "Pause", tint: .white) { pauseTapped() }
             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
         }
         .padding(.horizontal, 8)
@@ -484,7 +518,7 @@ struct SessionView: View {
         NavigationStack {
             List {
                 Section(phase) {
-                    LabeledContent("CPUs on", value: "\(cpusOn) of \(cpus)")
+                    LabeledContent("CPUs on", value: "\(cpusOn) of \(bootCPUs > 0 ? bootCPUs : cpus)")
                     LabeledContent("Temperature", value: Self.thermalLabel(thermalState))
                     LabeledContent("Translated blocks", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
                     LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
@@ -582,6 +616,8 @@ struct SessionView: View {
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
+        resumeNote = nil
+        pausing = false
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -615,25 +651,38 @@ struct SessionView: View {
         }
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
-        if InstantResume.enabled, let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
-            bootSound = saved.sound
-            henge_vm_set_sound_device(bootSound ? 1 : 0)
-            HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(saved.at))) s ago")
-            let t0 = Date()
-            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
-                                 InstantResume.file(for: mac).path, saved.id, &buffer, buffer.count)
-            if rc == 0 {
-                HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
+        var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
+        if InstantResume.hasSave(for: mac) {
+            if let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
+                bootSound = saved.sound
+                bootCPUs = saved.cpus
+                henge_vm_set_sound_device(bootSound ? 1 : 0)
+                HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(saved.at))) s ago, \(saved.cpus) CPUs")
+                let t0 = Date()
+                rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(saved.cpus),
+                                     InstantResume.file(for: mac).path, saved.id, &buffer, buffer.count)
+                if rc == 0 {
+                    HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
+                } else {
+                    notResumed = String(cString: buffer)
+                    HengeLog.log("resume", "could not resume (\(notResumed!)); starting it from cold")
+                    buffer = [CChar](repeating: 0, count: 256)
+                }
             } else {
-                HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
-                buffer = [CChar](repeating: 0, count: 256)
+                notResumed = "It was saved by another version of Henge, or with another memory size."
+                HengeLog.log("resume", "the saved Mac is not for this build or memory size (\(ram) MB); starting it from cold")
             }
         }
         InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
         if rc != 0 {
             bootSound = preferredSound
+            bootCPUs = cpus
             henge_vm_set_sound_device(bootSound ? 1 : 0)
             rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            if rc == 0, let notResumed {
+                resumeNote = "This Mac could not pick up where it was paused, so it is starting up. \(notResumed)"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { resumeNote = nil }
+            }
         }
         if rc != 0 {
             error = String(cString: buffer)
@@ -641,6 +690,7 @@ struct SessionView: View {
         }
         HengeLog.log("session", "virtual sound device \(bootSound ? "on" : "off")")
         bootRAM = ram
+        QuickActions.offerPause(for: mac)
         started = Date()
         var used = mac
         used.lastUsed = started
@@ -666,7 +716,9 @@ struct SessionView: View {
                 thermalState = heat
                 HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
             }
+            if state == 2 && pausing { break } /* paused and released: the session closes */
             if state == 2 {
+                QuickActions.clear()
                 typing = false
                 showDetails = false
                 confirmStop = false
@@ -708,6 +760,67 @@ struct SessionView: View {
 
     private func stopTapped() {
         if state == 1 { confirmStop = true } else { close() }
+    }
+
+    /// Saves the Mac as it is and closes it; starting it again picks it up there (InstantResume.pauseAndRelease).
+    private func pauseTapped() {
+        pauseWanted = false
+        let now = henge_vm_state()
+        guard (now == 1 || now == 4) && bootRAM > 0 && !pausing else { return }
+        pausing = true
+        typing = false
+        showDetails = false
+        confirmStop = false
+        zoomFollowing?.cancel()
+        StickyKeys.shared.releaseAll()
+        HardwareKeys.releaseAll()
+        HardwareMouse.shared.releaseButtons()
+        MacPreview.saveNow(for: mac)
+        InstantResume.pauseAndRelease(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) { reason in
+            if let reason {
+                pausing = false
+                pauseError = reason
+                return
+            }
+            QuickActions.clear()
+            var used = mac
+            used.lastUsed = Date()
+            Machines.shared.update(used) /* and the Home screen, which cannot see the save, shows Resume */
+            close()
+        }
+    }
+
+    /// The Home Screen's Pause Mac arrives while Henge comes to the foreground; pausing needs it there (the GPU).
+    private func pauseOnceInForeground() async {
+        for _ in 0..<50 where UIApplication.shared.applicationState == .background {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard pauseWanted else { return }
+        if UIApplication.shared.applicationState == .background {
+            pauseWanted = false
+            HengeLog.log("resume", "Pause Mac: Henge did not come to the foreground")
+            return
+        }
+        pauseTapped()
+    }
+
+    private func pausingCard(_ full: CGSize) -> some View {
+        ZStack {
+            Color.black.opacity(0.45).contentShape(Rectangle()).onTapGesture {} /* nothing reaches the Mac meanwhile */
+            VStack(spacing: 12) {
+                ProgressView().tint(.white).controlSize(.large)
+                Text("Pausing \(mac.name)…").font(.headline)
+                Text("Saving its memory to storage, so it picks up right here next time.")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+            }
+            .foregroundStyle(.white)
+            .padding(24)
+            .frame(maxWidth: 340)
+            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22))
+        }
+        .frame(width: full.width, height: full.height)
+        .transition(.opacity)
+        .accessibilityIdentifier("pausing-mac")
     }
 
     private func finish() {
