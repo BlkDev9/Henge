@@ -1362,7 +1362,9 @@ static BOOL has_guest_pages(HvObject *o) {
     id<MTLTexture> tex = o->object;
     if (!tex || !o->tex_layout || tex.sampleCount > 1 || tex.isFramebufferOnly) return NO;
     NSUInteger faces = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray ? 6 : 1;
-    if (!*blit) *blit = [cb blitCommandEncoder];
+    /* Whether any image was encoded at all: a layout whose every image runs past the buffer's end would otherwise be
+       reported as moved, and its caller would call an empty private texture filled (which is the rainbow again). */
+    BOOL moved = NO;
     for (uint32_t s = 0; s < o->tex_slices * faces; s++)
         for (uint32_t m = 0; m < o->tex_mips; m++) {
             const uint8_t *mip = o->tex_layout + m * 36;
@@ -1373,6 +1375,8 @@ static BOOL has_guest_pages(HvObject *o) {
             uint64_t from = o->tex_base + o->tex_stride * s + off;
             uint64_t image = row * ((h + bh - 1) / bh);
             if (from + image * d > o->length) continue;
+            if (!*blit) *blit = [cb blitCommandEncoder];
+            moved = YES;
             if (down)
                 [*blit copyFromTexture:tex sourceSlice:s sourceLevel:m sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, d)
                               toBuffer:copy destinationOffset:from destinationBytesPerRow:row destinationBytesPerImage:image];
@@ -1380,7 +1384,7 @@ static BOOL has_guest_pages(HvObject *o) {
                 [*blit copyFromBuffer:copy sourceOffset:from sourceBytesPerRow:row sourceBytesPerImage:image
                            sourceSize:MTLSizeMake(w, h, d) toTexture:tex destinationSlice:s destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
-    return YES;
+    return moved;
 }
 
 /* The guest asks to see what the GPU made: {task, count, refs}. */
@@ -1416,7 +1420,11 @@ static BOOL has_guest_pages(HvObject *o) {
         if (e[6]) o->guest_stale = YES;
         if (e[7]) o->guest_stale = NO;
         if (e[4]) o->host_valid = NO;
-        if (e[5]) o->host_valid = YES;
+        /* "Host valid" says the guest's memory is the up-to-date side. For a private copy that means its rows have to
+           be read again: the texture is a copy OF that memory, never the GPU's own newest bytes. Taking it as "this
+           texture already holds them" left a copy that had never been filled (a symbol just made, an icon's plate)
+           bound as an empty private texture, and what the GPU draws from one is uninitialised memory: the rainbow. */
+        if (e[5]) o->host_valid = o->copied_rows ? NO : YES;
         if (e[7] && o->copied_rows) o->host_valid = NO; /* memory is current: read it again */
     }
 }
@@ -1559,6 +1567,26 @@ typedef struct {
             }
         }
         drawn[drawn_count++] = o;
+    }
+    /* A pass that LOADS an attachment whose private copy was never filled draws from whatever private Metal memory
+       that texture was given, which is the rainbow of uninitialised memory. Name it in the log, once each, rather
+       than leaving it for the screen to show: a copy that waits (`waits:`) says so already. */
+    for (int i = -2; i < 8; i++) {
+        uint32_t at = i == -2 ? 0 : i == -1 ? 0x28 : 0x4c + (uint32_t)i * 0x3c;
+        if (at + 4 > r.size) continue;
+        uint32_t ref = U32(at);
+        HvObject *o = ref ? [self object:ref task:task] : nil;
+        while (o && !o->copied_rows) o = o->parent;
+        if (!o || o->host_valid || o->guest_stale || o->rows_missing) continue;
+        MTLRenderPassAttachmentDescriptor *a = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
+                                              : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
+        if (a.loadAction != MTLLoadActionLoad) continue;
+        static int told_unfilled;
+        if (told_unfilled++ < 20)
+            [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu row %llu): its private copy was never filled", ref,
+                                                     (unsigned long)[(id<MTLTexture>)o->object width], (unsigned long)[(id<MTLTexture>)o->object height],
+                                                     (unsigned long)[(id<MTLTexture>)o->object pixelFormat],
+                                                     (unsigned long long)(o->tex_layout ? *(const uint64_t *)(o->tex_layout + 0x10) : 0)]];
     }
     if (tracing) {
         id<MTLTexture> c0 = d.colorAttachments[0].texture;

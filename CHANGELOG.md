@@ -72,6 +72,14 @@ Every change keeps its original author in the git history.
   private Metal memory had: noise of uninitialised memory, which a pass that draws into it then hands to the guest.
   Such an object is left invalid, asked again on the next exec, and named once: "private copy of format ... row ...
   waits: no guest bytes to read yet".
+- **A private copy is no longer called valid without its bytes**, in the two places that still could. An
+  `invalidate` that says the guest's memory is the current side now makes a private copy read that memory again,
+  instead of holding the texture valid: a copy is of memory and never the GPU's own newest bytes, and one made that
+  way (a symbol just created, an icon's plate) was left bound as an empty private texture, which draws whatever
+  private Metal memory it was given — uninitialised memory, the rainbow. And `page:toGuest:` reports that it moved
+  nothing when no image of a texture's layout lies inside its buffer, so a caller cannot take an empty texture for a
+  filled one. A pass that loads an attachment whose copy was never filled now names it in the log ("its private copy
+  was never filled"), so a rainbow region can be traced to what reads it.
 - **A private copy of a surface's rows is kept current**: the guest goes on drawing into that surface through its
   own mapping, and nothing tells the texture the copy was made for, so it kept whatever it caught before the
   guest drew — the magenta clear behind a close button, the desktop picture's square: the purple that survived
