@@ -515,11 +515,7 @@ struct SessionView: View {
                     LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
                     if !helperRunning {
                         Button("Type the Set Up Command") {
-                            showDetails = false
-                            Task {
-                                try? await Task.sleep(nanoseconds: 600_000_000)
-                                await Sharing.typeSetUpCommand()
-                            }
+                            typeDetailsCommand(Sharing.setUpCommand)
                         }
                     }
                     Text(helperRunning
@@ -529,22 +525,15 @@ struct SessionView: View {
                 }
                 Section("Lighter macOS") {
                     Button("Type the Lighter macOS Command") {
-                        showDetails = false
-                        Task {
-                            try? await Task.sleep(nanoseconds: 600_000_000)
-                            await Keys.typeSlowly(Sharing.lightenCommand)
-                        }
+                        typeDetailsCommand(Sharing.lightenCommand)
                     }
                     Button("Type the Undo Command") {
-                        showDetails = false
-                        Task {
-                            try? await Task.sleep(nanoseconds: 600_000_000)
-                            await Keys.typeSlowly(Sharing.unlightenCommand)
-                        }
+                        typeDetailsCommand(Sharing.unlightenCommand)
                     }
                     Text("Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go. Open Terminal on the Mac, tap the button and press Return, then log out and back in. Also turn on Reduce Motion and Reduce Transparency in the Mac's System Settings, Accessibility. Undo puts it back, apart from the wallpaper. Needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                SequoiaAudioSection(typeCommand: typeDetailsCommand)
                 Section("Log") {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(log.enumerated()), id: \.offset) { _, line in
@@ -555,6 +544,15 @@ struct SessionView: View {
             }
             .navigationTitle("Details")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    // The sheet needs time to close before typing. The user presses Return in the guest.
+    private func typeDetailsCommand(_ command: String) {
+        showDetails = false
+        Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await Keys.typeSlowly(command)
         }
     }
 

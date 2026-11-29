@@ -1143,7 +1143,7 @@ int main(int argc, char **argv) {
     if (share_folder) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
-        if (hv_share_start(share_folder, sock, getenv("HV_AGENT")) == 0) hv_net_set_share_socket(sock);
+        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), NULL) == 0) hv_net_set_share_socket(sock);
     }
     if (hv_vm_create(&vc, err, sizeof err) != 0) {
         fprintf(stderr, "hengevm: %s\n", err);

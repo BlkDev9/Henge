@@ -13,12 +13,19 @@ enum Sharing {
     static let lightenCommand = "curl -s http://10.0.2.4/.henge/lighten | sh"
     static let unlightenCommand = "curl -s http://10.0.2.4/.henge/unlighten | sh"
 
+    // The audio tool reopens its script under lockf. Download a private copy before asking for sudo.
+    private static let runAudioTool = #"sh -c 'f=$(mktemp) || exit 1; cleanup() { rm -f "$f"; }; trap cleanup 0; "# +
+        #"curl --noproxy "*" -fsS http://10.0.2.4/.henge/audio-routing -o "$f" && sudo /bin/sh "$f" "$1"' sh "#
+    static let applyAudioCommand = runAudioTool + "apply"
+    static let restoreAudioCommand = runAudioTool + "restore"
+
     /// Before a Mac starts.
     static func prepare() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // A Unix socket's path can't be long, so the short temporary folder.
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
-        henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"))
+        henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"),
+                       Bundle.main.path(forResource: "guest-audio-routing", ofType: "sh"))
     }
 
     /// The helper asks the server for news at most 25 s apart.
@@ -50,13 +57,5 @@ enum Sharing {
                 await Keys.typeSlowly(text)
             }
         }
-    }
-
-    /// Types the set up command at the Mac's cursor, and stops there: the person using the Mac presses Return.
-    /// Henge can't see what has the keyboard, so it must not submit anything by itself. Opening Terminal for them
-    /// through Spotlight was tried: when Spotlight was slow the text went to a web search, and it could as easily
-    /// have gone to a chat.
-    static func typeSetUpCommand() async {
-        await Keys.typeSlowly(setUpCommand)
     }
 }

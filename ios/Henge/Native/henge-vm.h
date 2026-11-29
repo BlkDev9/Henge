@@ -70,9 +70,9 @@ int henge_vm_cpus_on(void);                /* CPUs the guest has started */
 int henge_vm_guest_el0(void);              /* any CPU running user code right now */
 
 /* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */
-/* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent may be NULL.
+/* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent and audio_tool may be NULL.
    henge_share_take_clipboard returns what the guest copied, once: a malloc'd string, or NULL. */
-void henge_vm_share(const char *folder, const char *socket_path, const char *agent);
+void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);

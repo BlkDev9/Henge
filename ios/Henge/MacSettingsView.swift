@@ -66,7 +66,7 @@ struct MacSettingsView: View {
                     if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
                         DisclosureGroup("Keep sound on in Sequoia") {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("Automatic Bluetooth audio switching can keep Sequoia busy while idle. This experimental tool turns it off inside the virtual Mac. Leave Mac audio output on.")
+                                Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
                                 Button("Copy audio tool to Shared") { copyAudioTool(tool) }
                                 if let audioToolMessage {
                                     Text(audioToolMessage)

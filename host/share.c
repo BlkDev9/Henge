@@ -36,6 +36,7 @@
 
 static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
+static char audio_tool_path[PATH_MAX];
 
 /* ---- the clipboard ---- */
 
@@ -653,9 +654,9 @@ static const char unlighten_script[] =
     "echo 'Back as it was, apart from the wallpaper (System Settings, Wallpaper).'\n"
     "echo 'Log out and back in (or restart) for all of it to take effect.'\n";
 
-static int serve_agent(Conn *c, Request *r) {
+static int serve_resource(Conn *c, Request *r, const char *path) {
     if (body_discard(c, r) != 0) return -1;
-    int fd = agent_path[0] ? open(agent_path, O_RDONLY) : -1;
+    int fd = path[0] ? open(path, O_RDONLY) : -1;
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
@@ -718,7 +719,8 @@ static int serve_henge(Conn *c, Request *r) {
         const char *s = what[0] == 'l' ? lighten_script : unlighten_script;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", s, strlen(s));
     }
-    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_agent(c, r);
+    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_resource(c, r, agent_path);
+    if (!strcmp(what, "audio-routing") && !strcmp(r->method, "GET")) return serve_resource(c, r, audio_tool_path);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);
     if (body_discard(c, r) != 0) return -1;
@@ -878,11 +880,12 @@ static void *listener(void *arg) {
     return NULL;
 }
 
-int hv_share_start(const char *folder, const char *socket_path, const char *agent) {
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     static int started;
     if (started) return 0;
     if (!realpath(folder, root)) return -1;
-    if (agent) snprintf(agent_path, sizeof agent_path, "%s", agent);
+    snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
+    snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (strlen(socket_path) >= sizeof addr.sun_path) {
         fprintf(stderr, "hengevm: share: socket path too long: %s\n", socket_path);
