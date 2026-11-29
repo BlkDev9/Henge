@@ -114,6 +114,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL copied_rows;
     uint64_t rows_written;
     id<MTLBuffer> rows_from;
+    uint64_t rows_hash;  /* what guest memory held at the last read of these rows */
+    double rows_checked; /* when that check ran (see exec: it is done at most twenty times a second) */
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -150,7 +152,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableSet<NSString *> *complaints;
     uint64_t execs, draws, failed, heap_bytes, synced, remaps;
     /* Rows handed back to guest memory by a private texture's copy (see exec). */
-    uint64_t guest_writes, row_handbacks;
+    uint64_t guest_writes, row_handbacks, row_uploads;
+    /* Every surface texture that is a private copy of the guest's rows, checked against memory in exec. Weak:
+       the tasks' tables own them. */
+    NSHashTable<HvObject *> *copied;
     /* What this exec's render passes draw into, as private copies of the guest's rows, for that hand-back.
        The tasks' table owns them and the exec does not outlive it. */
     __unsafe_unretained HvObject *drawn[32];
@@ -910,6 +915,19 @@ static uint64_t hash_bytes(const uint8_t *from, uint64_t len) {
     return hash;
 }
 
+/* The same, over a range of any size: at most ~65536 samples, so even a 60 MB surface costs a fraction of a
+   millisecond. Coarser than every 64th byte for a big one, which is what a redrawn picture changes. */
+static uint64_t hash_sample(const uint8_t *from, uint64_t len, uint64_t step) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    if (step < 8) step = 8;
+    for (uint64_t i = 0; i + 8 <= len; i += step) {
+        uint64_t v;
+        memcpy(&v, from + i, 8);
+        hash = (hash ^ v) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
 static uint64_t guest_hash(HvObject *s) { return hash_bytes(s->mapped + s->first, s->alloc); }
 
 /* Plane i of a multi-plane surface in the guest's memory, or 0 bytes if its layout does not fit the allocation. */
@@ -1219,6 +1237,7 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
             o->host_valid = NO;
             o->copied_rows = YES;
             o->rows_written = guest_writes;
+            [copied addObject:o];
             static int told_surface;
             if (told_surface++ < 8)
                 fprintf(stderr, "hengevm: pvg-metal: surface %llu format %lu row %llu: rows on the guest's alignment, so a private copy\n",
@@ -2266,6 +2285,34 @@ typedef struct {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
+    /* A private copy of a surface's rows is a snapshot, and the guest goes on drawing into that surface through
+       its own mapping: another texture, another view, WindowServer's own pass. None of them tells this texture,
+       and guest memory is the copy they all share, so it is compared with what the last read took (a sample of
+       it, at most twenty times a second) and the rows are read again when it differs. Without this the copy
+       keeps whatever it caught before the guest drew: the magenta clear behind a close button, the desktop
+       picture's square. */
+    double now = now_seconds();
+    for (HvObject *o in copied) {
+        if (!o->guest_backed || !o->rows_from || !o->rows_from.contents) continue;
+        if (o->guest_stale) continue; /* the GPU's copy is newer, and goes back to memory at the end of this exec */
+        id<MTLTexture> tex = o->object;
+        if (!tex || tex.sampleCount > 1 || tex.isFramebufferOnly) continue;
+        /* Twenty checks a second for a picture, two for something as big as a desktop picture: each change costs
+           the whole of it in a blit, and a moving one at 20 Hz would cost more than the frame it is in. */
+        double every = o->length > (8u << 20) ? 0.5 : 0.05;
+        if (o->host_valid && now - o->rows_checked < every) continue;
+        uint64_t step = o->length / 65536;
+        step = step < 64 ? 64 : step > 4096 ? 4096 : step;
+        uint64_t hash = hash_sample((const uint8_t *)o->rows_from.contents, o->length, step);
+        o->rows_checked = now;
+        BOOL same = o->host_valid && hash == o->rows_hash;
+        o->rows_hash = hash;
+        if (same) continue;
+        [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+        o->host_valid = YES;
+        o->rows_written = guest_writes;
+        row_uploads++;
+    }
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
@@ -2286,7 +2333,7 @@ typedef struct {
         if (o->guest_backed && !o->host_valid) {
             if (!o->guest_stale) {
                 [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
-                if (o->copied_rows) o->rows_written = guest_writes;
+                if (o->copied_rows) o->rows_written = guest_writes, row_uploads++;
             }
             o->host_valid = YES;
         }
@@ -2413,7 +2460,7 @@ typedef struct {
     if (++execs % 2000 == 0) {
         static double t0;
         if (!t0) t0 = now_seconds();
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)row_handbacks, now_seconds() - t0, encode_time, gpu_wait_time);
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)row_handbacks, (unsigned long long)row_uploads, now_seconds() - t0, encode_time, gpu_wait_time);
         encode_time = gpu_wait_time = 0;
     }
     return YES;
@@ -2893,6 +2940,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->planar_uses = [NSMutableDictionary new];
         r->planar_hashes = [NSMutableDictionary new];
         r->complaints = [NSMutableSet new];
+        r->copied = [NSHashTable weakObjectsHashTable];
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
 #if !TARGET_OS_IPHONE

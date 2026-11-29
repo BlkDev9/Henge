@@ -66,6 +66,12 @@ Every change keeps its original author in the git history.
   render pass that used one as an attachment with them (missing icons; a pass skipped is a region that never draws,
   which shows as purple). Those textures now get host memory of their own and the guest's rows are copied in and out
   around the GPU's work, the way a heap's bytes already travel, so their bytes stay the guest's.
+- **A private copy of a surface's rows is kept current**: the guest goes on drawing into that surface through its
+  own mapping, and nothing tells the texture the copy was made for, so it kept whatever it caught before the
+  guest drew — the magenta clear behind a close button, the desktop picture's square: the purple that survived
+  the private copies themselves. Guest memory is now compared with the copy's last upload (a sample of it, twenty
+  times a second; twice a second above 8 MB, where a change costs the whole picture in a blit) and the rows are
+  read again when it differs. The stats line counts both directions (`row uploads`, `row hand-backs`).
 - **A surface's own pixels get a private copy too**, not only a texture over a buffer: the desktop picture is
   a 3842×3842 BGRA surface on 15696-byte rows, which the host's alignment refused as "not possible"
   (`surface 12: format 80 row 15696 not possible`) and bound as an empty private texture — the purple
