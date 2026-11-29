@@ -78,6 +78,12 @@ Every change keeps its original author in the git history.
   the private copies themselves. Guest memory is now compared with the copy's last upload (a sample of it, twenty
   times a second; twice a second above 8 MB, where a change costs the whole picture in a blit) and the rows are
   read again when it differs. The stats line counts both directions (`row uploads`, `row hand-backs`).
+- **A private copy of a texture's rows is kept current too**, not only one of a surface's: a texture over a buffer
+  (an icon or symbol atlas) is written by one task and read by another through its own texture, and the second
+  one's copy was never compared with memory again — the writing task's "I wrote it" bit is on its own object, not
+  this one. So a symbol whose rows first read as zero stayed missing and a region whose picture arrived later stayed
+  purple, however many fixes the copy paths got. Those copies now read the buffer's own bytes (as a surface copy
+  does) and join the set exec keeps current; a copy whose buffer was remapped is passed over until it is made again.
 - **A surface's own pixels get a private copy too**, not only a texture over a buffer: the desktop picture is
   a 3842×3842 BGRA surface on 15696-byte rows, which the host's alignment refused as "not possible"
   (`surface 12: format 80 row 15696 not possible`) and bound as an empty private texture — the purple

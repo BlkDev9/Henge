@@ -827,6 +827,13 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
             memcpy(o->tex_layout + 0x1c, &th, 4);
             memcpy(o->tex_layout + 0x20, &one, 4);              /* one image */
             o->vpage = b->vpage, o->length = b->length; /* its bytes are that buffer's guest memory */
+            /* The rows are read from the buffer's own bytes, the way a surface's are (rows_from), so a copy can be
+               read again without knowing the task -- and it joins the set exec keeps current. Another task writing
+               that memory does not set this object's guest-wrote bit, so without that the copy would stay at what it
+               first read: an empty first read is a symbol or an icon that never appears, a stale one a purple region
+               where what drew there never arrived. */
+            o->rows_from = buffer;
+            [copied addObject:o];
             o->guest_backed = YES;                      /* so page:toGuest: moves them and synchronize asks for them */
             o->host_valid = NO;                         /* read the guest's copy before the GPU's first use */
             o->copied_rows = YES;                       /* and give them back as soon as the GPU writes them */
@@ -2299,6 +2306,9 @@ typedef struct {
     for (HvObject *o in copied) {
         if (!o->guest_backed || !o->rows_from || !o->rows_from.contents) continue;
         if (o->guest_stale) continue; /* the GPU's copy is newer, and goes back to memory at the end of this exec */
+        /* A texture over a buffer whose guest pages were remapped has a buffer that is no longer that memory: it is
+           made again on its next use (object:), and until then its rows_from is not what the guest sees. */
+        if (o->follows && o->follows->generation != o->follows_generation) continue;
         id<MTLTexture> tex = o->object;
         if (!tex || tex.sampleCount > 1 || tex.isFramebufferOnly) continue;
         /* Twenty checks a second for a picture, two for something as big as a desktop picture: each change costs
