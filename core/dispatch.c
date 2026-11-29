@@ -447,13 +447,68 @@ flush:
    instead: the host core sleeps in its own WFE on the host copy of the word,
    which wakes when another core writes it (or at the event stream, about every
    microsecond). A request for this CPU (an interrupt, a TLBI) ends the wait, and
-   so does a short timeout, so its timer and devices are seen to. Without a
-   monitor to watch it leaves at once, as before. HV_WFE_SPIN: always that. */
+   so does a short timeout, so its timer and devices are seen to. With nothing
+   monitored, see wfe_unmonitored. HV_WFE_SPIN: every WFE leaves at once. */
+
+/* The host's WFE wakes at its event stream (about every microsecond on the
+   Mac); if it does not come back that soon (no event stream), spin instead. */
+static int host_wfe_wakes(void) {
+    static int sleep_ok = -1;
+    if (sleep_ok < 0) {
+        __asm__ volatile("sevl; wfe" ::: "memory"); /* clear the event register */
+        uint64_t t0 = mach_absolute_time();
+        __asm__ volatile("wfe" ::: "memory");
+        sleep_ok = mach_absolute_time() - t0 < 24 * 20;
+    }
+    return sleep_ok;
+}
+
+/* WFE with nothing monitored: xnu waiting for an interrupt when its next timer is
+   too close to sleep for (cpu_idle's wfe_to_deadline_or_interrupt), and its delay
+   loops. Leaving for the dispatcher at once made such a loop spin through it,
+   ticking the timer and the devices under their locks, as fast as the host could.
+   Wait here as long as the hardware would: an interrupt pending (masked or not), a
+   request for this CPU and this CPU's timer firing end the wait, and the guest's
+   event stream bounds it (CNTKCTL_EL1.EVNTEN; xnu asks for about a million events
+   a second). The wait never leaves the block, so nothing translated can go away
+   under it. HV_WFE_LEAVE: leave at once, as before. */
+static uint32_t wfe_unmonitored(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    HvPerCpu *p = cpu->pc_state;
+    if (p->irq_line || p->fiq_line) return 0;
+    uint64_t now = mach_absolute_time();
+    /* The next event: a transition of virtual count bit EVNTI, 0 to 1, or 1 to 0
+       with EVNTDIR. Without the event stream, as if it ran at xnu's rate. */
+    uint64_t k = cpu->cntkctl_el1;
+    uint32_t bit = (k & 4) ? (uint32_t)(k >> 4) & 15 : 4;
+    uint64_t period = 2ull << bit, at = (k & 8) ? 0 : period >> 1;
+    uint64_t gap = (at - (now - cpu->cntvoff)) & (period - 1);
+    uint64_t until = now + (gap ? gap : period);
+    uint64_t due = cpu->timer_due;
+    if (m->stats_interval) m->stats.wfe_idle++;
+    for (;;) {
+        /* Whoever raises a line or asks for this CPU also sends a host SEV, which ends the WFE below. */
+        if (p->irq_line || p->fiq_line || __atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED)) break;
+        if (due && now >= due) {
+            if (m->timer_tick) cpu->timer_due = m->timer_tick(m, cpu); /* its line, for the ISR_EL1 read after */
+            break;
+        }
+        if (now >= until) break;
+        if (host_wfe_wakes()) __asm__ volatile("wfe" ::: "memory");
+        else __asm__ volatile("yield" ::: "memory");
+        now = mach_absolute_time();
+    }
+    return 0;
+}
+
 static uint32_t wfe(HvCpu *cpu) {
-    static int spin = -1;
+    static int spin = -1, leave = -1;
     if (spin < 0) spin = getenv("HV_WFE_SPIN") != NULL;
+    if (leave < 0) leave = getenv("HV_WFE_LEAVE") != NULL;
     uint64_t va = cpu->excl_addr;
     uint32_t size = cpu->excl_size;
+    /* The big lock (debugging) lets no other CPU run while this one waits in place. */
+    if (!spin && !leave && va == ~0ull && cpu->pc_state && !cpu->m->big_lock_on) return wfe_unmonitored(cpu);
     const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
     uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     if (spin || va == ~0ull || (size != 1 && size != 2 && size != 4 && size != 8) || (va & (size - 1)) ||
@@ -463,15 +518,7 @@ static uint32_t wfe(HvCpu *cpu) {
     }
     const void *host = (const void *)(uintptr_t)(va + (uint64_t)e->addend);
     uint64_t want = cpu->excl_val[0] & (size == 8 ? ~0ull : (1ull << (8 * size)) - 1);
-    /* The host's WFE wakes at its event stream (about every microsecond on the
-       Mac); if it does not come back that soon (no event stream), spin instead. */
-    static int sleep_ok = -1;
-    if (sleep_ok < 0) {
-        __asm__ volatile("sevl; wfe" ::: "memory"); /* clear the event register */
-        uint64_t t0 = mach_absolute_time();
-        __asm__ volatile("wfe" ::: "memory");
-        sleep_ok = mach_absolute_time() - t0 < 24 * 20;
-    }
+    int sleep_ok = host_wfe_wakes();
     uint64_t deadline = mach_absolute_time() + 24 * 50; /* 50 us at 24 MHz */
     if (cpu->m->stats_interval) cpu->m->stats.wfe_waits++;
     for (;;) {
@@ -678,13 +725,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
        thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
     int spin_us = hv_knob[HV_K_WFI_SPIN];
     if (spin_us) {
-        static int sleep_ok = -1; /* does the host's WFE come back soon by itself? (see wfe()) */
-        if (sleep_ok < 0) {
-            __asm__ volatile("sevl; wfe" ::: "memory");
-            uint64_t t = mach_absolute_time();
-            __asm__ volatile("wfe" ::: "memory");
-            sleep_ok = mach_absolute_time() - t < 24 * 20;
-        }
+        int sleep_ok = host_wfe_wakes();
         uint64_t until = mach_absolute_time() + (uint64_t)spin_us * 24;
         for (;;) {
             uint32_t v;
@@ -915,8 +956,8 @@ static void print_stats(HvCpu *cpu) {
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
-        fprintf(stderr, "  WFE waits in place %.0f/s; exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n", RATE(wfe_waits),
-                RATE(chained_early), RATE(fast_resumes));
+        fprintf(stderr, "  WFE waits in place %.0f/s (nothing monitored %.0f/s); exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n",
+                RATE(wfe_waits), RATE(wfe_idle), RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,

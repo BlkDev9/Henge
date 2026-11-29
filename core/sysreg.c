@@ -101,6 +101,10 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 10, 3, 0): *v = cpu->amair_el1; return 0;
     case R(3, 0, 12, 0, 0): *v = cpu->vbar_el1; return 0;
     case R(3, 0, 12, 1, 0): /* ISR_EL1: interrupts pending at the CPU, masked or not */
+        /* This CPU's own timer raises its line at the dispatcher's ticks. xnu's idle loop, when the next timer is
+           too close to sleep for, polls this register with interrupts masked inside chained blocks, which reach no
+           tick: on an iPad it polled millions of times a second until the 1 ms kicker came. */
+        if (cpu->timer_due && m->timer_tick && now >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
         *v = (cpu->pc_state && cpu->pc_state->irq_line ? 1u << 7 : 0) | (cpu->pc_state && cpu->pc_state->fiq_line ? 1u << 6 : 0);
         return 0;
     case R(3, 0, 13, 0, 1): *v = cpu->contextidr_el1; return 0;
