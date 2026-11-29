@@ -108,6 +108,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
     id<MTLBuffer> guest_copy;
     BOOL host_valid, guest_stale;
+    /* Whether the GPU has ever put bytes into this object's own copy: a pass that stores into it, a blit that writes
+       it, or rows read in from the guest's memory. Until something has, "the GPU's copy is the newer side" is false
+       of it however the guest marked it, and its private Metal memory is still whatever was there before. */
+    BOOL gpu_wrote;
     /* A texture whose rows are a private copy of the guest's (see makeLinearTexture and makeMappedTexture),
        how many hand-backs to guest memory had happened when its rows last matched what memory holds, and the
        buffer those rows belong to when they are a surface's rather than a page list of its own. */
@@ -1357,6 +1361,7 @@ static BOOL has_guest_pages(HvObject *o) {
         NSUInteger bytes = MIN(copy.length, o->heap_whole.length);
         if (down) [*blit copyFromBuffer:o->heap_whole sourceOffset:0 toBuffer:copy destinationOffset:0 size:bytes];
         else [*blit copyFromBuffer:copy sourceOffset:0 toBuffer:o->heap_whole destinationOffset:0 size:bytes];
+        if (!down) o->gpu_wrote = YES; /* the GPU's copy now holds real bytes, so it may be the newer side */
         return YES;
     }
     id<MTLTexture> tex = o->object;
@@ -1384,6 +1389,7 @@ static BOOL has_guest_pages(HvObject *o) {
                 [*blit copyFromBuffer:copy sourceOffset:from sourceBytesPerRow:row sourceBytesPerImage:image
                            sourceSize:MTLSizeMake(w, h, d) toTexture:tex destinationSlice:s destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
+    if (moved && !down) o->gpu_wrote = YES;
     return moved;
 }
 
@@ -1558,7 +1564,9 @@ typedef struct {
         /* A pass that loads what the guest left there needs it before it draws: read the rows in first, or
            Metal would start from an undefined texture and the hand-back at the end of the exec would put
            that into guest memory. */
-        if (!o->host_valid && !o->guest_stale && o->guest_backed) {
+        /* `guest_stale` alone does not make the copy the newer side: only bytes the GPU has actually put there do,
+           and a copy it has never written is still undefined private memory (see gpu_wrote). */
+        if (!o->host_valid && (!o->guest_stale || !o->gpu_wrote) && o->guest_backed) {
             id<MTLBlitCommandEncoder> up = nil;
             if ([self page:o toGuest:NO task:task blit:&up commandBuffer:cb]) {
                 [up endEncoding];
@@ -1566,6 +1574,11 @@ typedef struct {
                 o->rows_written = guest_writes;
             }
         }
+        /* A pass that stores what it draws is the GPU putting its own bytes into the copy, and only from here on is
+           the copy the newer side of this object's memory. */
+        MTLRenderPassAttachmentDescriptor *kept = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
+                                                : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
+        if (kept.storeAction != MTLStoreActionDontCare || kept.resolveTexture) o->gpu_wrote = YES;
         drawn[drawn_count++] = o;
     }
     /* A pass that LOADS an attachment whose private copy was never filled draws from whatever private Metal memory
@@ -1577,7 +1590,8 @@ typedef struct {
         uint32_t ref = U32(at);
         HvObject *o = ref ? [self object:ref task:task] : nil;
         while (o && !o->copied_rows) o = o->parent;
-        if (!o || o->host_valid || o->guest_stale || o->rows_missing) continue;
+        if (!o || o->host_valid || o->rows_missing) continue;
+        if (o->guest_stale && o->gpu_wrote) continue; /* the GPU's bytes really are the newer side */
         MTLRenderPassAttachmentDescriptor *a = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
                                               : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
         if (a.loadAction != MTLLoadActionLoad) continue;
@@ -2130,6 +2144,26 @@ typedef struct {
     }
 }
 
+/* A blit that reads a private copy before its rows were ever read in takes undefined private Metal memory, and
+   whatever comes out of it lands in the guest's own bytes: the rainbow, in a buffer the screen is built from. */
+- (void)blitSource:(uint32_t)ref task:(uint32_t)task {
+    HvObject *o = [self object:ref task:task];
+    while (o && !o->copied_rows) o = o->parent;
+    if (!o || !o->object || o->host_valid || (o->guest_stale && o->gpu_wrote)) return;
+    static int told;
+    if (told++ < 20)
+        [self complain:[NSString stringWithFormat:@"blit reads ref %u (%lux%lu format %lu): its private copy was never filled", ref,
+                                                 (unsigned long)[(id<MTLTexture>)o->object width], (unsigned long)[(id<MTLTexture>)o->object height],
+                                                 (unsigned long)[(id<MTLTexture>)o->object pixelFormat]]];
+}
+
+/* A blit that writes a private copy is the GPU putting its own bytes there (see gpu_wrote). */
+- (void)blitWrote:(uint32_t)ref task:(uint32_t)task {
+    HvObject *o = [self object:ref task:task];
+    while (o && !o->copied_rows) o = o->parent;
+    if (o) o->gpu_wrote = YES;
+}
+
 /* Blit calls. Tags start at 300. */
 - (void)blit:(id<MTLBlitCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     switch (tag) {
@@ -2150,6 +2184,7 @@ typedef struct {
         MTLSize size;
         MTLOrigin origin;
         memcpy(&size, r.p + 0x20, sizeof size), memcpy(&origin, r.p + 0x38, sizeof origin);
+        [self blitWrote:U32(4) task:task];
         [e copyFromBuffer:b sourceOffset:(NSUInteger)U64(8) sourceBytesPerRow:(NSUInteger)U64(0x10) sourceBytesPerImage:(NSUInteger)U64(0x18) sourceSize:size
                 toTexture:t destinationSlice:U16(0x50) destinationLevel:U16(0x52) destinationOrigin:origin options:(MTLBlitOption)U32(0x54)];
         break;
@@ -2166,6 +2201,7 @@ typedef struct {
         MTLOrigin origin;
         MTLSize size;
         memcpy(&origin, r.p + 8, sizeof origin), memcpy(&size, r.p + 0x20, sizeof size);
+        [self blitSource:U32(0) task:task];
         [e copyFromTexture:t sourceSlice:U16(0x50) sourceLevel:U16(0x52) sourceOrigin:origin sourceSize:size toBuffer:b
             destinationOffset:(NSUInteger)U64(0x38) destinationBytesPerRow:(NSUInteger)U64(0x40) destinationBytesPerImage:(NSUInteger)U64(0x48) options:(MTLBlitOption)U16(0x54)];
         break;
@@ -2176,6 +2212,8 @@ typedef struct {
         MTLOrigin from, to;
         MTLSize size;
         memcpy(&from, r.p + 8, sizeof from), memcpy(&size, r.p + 0x20, sizeof size), memcpy(&to, r.p + 0x38, sizeof to);
+        [self blitSource:U32(0) task:task];
+        [self blitWrote:U32(4) task:task];
         [e copyFromTexture:a sourceSlice:U16(0x50) sourceLevel:U16(0x52) sourceOrigin:from sourceSize:size
                  toTexture:b destinationSlice:U16(0x54) destinationLevel:U16(0x56) destinationOrigin:to];
         break;
@@ -2187,7 +2225,9 @@ typedef struct {
     }
     case 307: {
         id<MTLTexture> t = [self get:U32(0) task:task];
-        if (t) [e generateMipmapsForTexture:t];
+        if (!t) break;
+        [self blitWrote:U32(0) task:task]; /* the GPU writes every level but the first */
+        [e generateMipmapsForTexture:t];
         break;
     }
     case 308: case 309: case 310: case 311: case 314: case 315: /* hints, and syncing memory Apple GPUs share */
@@ -2373,7 +2413,10 @@ typedef struct {
            another texture over the same buffer, say): what memory holds is what every other view of it sees. */
         if (o->copied_rows && !o->guest_stale && o->rows_written != guest_writes) o->host_valid = NO;
         if (o->guest_backed && !o->host_valid) {
-            if (o->guest_stale) o->host_valid = YES; /* the GPU's copy is the newer one: nothing to read */
+            /* Only when the GPU has actually written it: a copy marked stale that never got a byte holds undefined
+               private Metal memory, and calling that valid is the rainbow (a blit out of one even puts it into the
+               guest's own buffer, where every later view of it reads it back). */
+            if (o->guest_stale && o->gpu_wrote) o->host_valid = YES; /* the GPU's copy is the newer one: nothing to read */
             else {
                 BOOL moved = [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
                 if (moved && o->copied_rows) o->rows_written = guest_writes, row_uploads++;

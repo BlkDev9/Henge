@@ -80,6 +80,15 @@ Every change keeps its original author in the git history.
   nothing when no image of a texture's layout lies inside its buffer, so a caller cannot take an empty texture for a
   filled one. A pass that loads an attachment whose copy was never filled now names it in the log ("its private copy
   was never filled"), so a rainbow region can be traced to what reads it.
+- **A copy marked stale is the newer side only if the GPU ever wrote it**, and a blit through a private copy is now
+  watched as well. The guest marks a texture "this exec writes it", and the copy was then called valid with nothing
+  uploaded: true when a pass really stored into it, false when nothing ever did — and a copy that never got a byte
+  holds undefined private Metal memory, which is the rainbow; a blit reading one puts that straight into the guest's
+  own buffer, where every later view of it (a surface, a composite, the screen) reads it back. A private copy now
+  records whether the GPU has ever put bytes into it (a pass that stores, a blit that writes, rows read in from
+  memory), and only then can a stale mark make it valid; a `Load` that would read an unwritten copy reads the
+  guest's rows first. A blit that reads a copy with nothing in it says so: "blit reads ref ... its private copy was
+  never filled".
 - **A private copy of a surface's rows is kept current**: the guest goes on drawing into that surface through its
   own mapping, and nothing tells the texture the copy was made for, so it kept whatever it caught before the
   guest drew — the magenta clear behind a close button, the desktop picture's square: the purple that survived
