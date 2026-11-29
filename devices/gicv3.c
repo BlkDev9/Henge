@@ -77,6 +77,19 @@ static int hppi(HvGic *g, int c, int masked) {
     return best;
 }
 
+/* CPUs whose line this thread raised under the GIC's lock. Waking one can mean a system call (it
+   may be asleep in WFI), so it happens once the lock is let go: every other CPU's acknowledge,
+   EOI, IPI and timer change waited behind it before, and the iPad sent tens of thousands of IPIs
+   a second. Every way in that can raise a line unlocks through gic_unlock. */
+static _Thread_local uint32_t wake_after_unlock;
+
+static void gic_unlock(HvGic *g) {
+    uint32_t w = wake_after_unlock;
+    wake_after_unlock = 0;
+    pthread_mutex_unlock(&g->mu);
+    for (; w; w &= w - 1) hv_cpu_wake(g->m->cpus[__builtin_ctz(w)]);
+}
+
 static void update_cpu_line(HvGic *g, int c) {
     int i = hppi(g, c, 1);
     HvPerCpu *p = &g->m->percpu[c];
@@ -84,7 +97,7 @@ static void update_cpu_line(HvGic *g, int c) {
     int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
     p->irq_line = irq;
     p->fiq_line = fiq;
-    if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
+    if (raised && g->m->cpus[c] && g->m->ncpus > 1) wake_after_unlock |= 1u << c; /* it may be asleep in WFI, or running */
 }
 
 static void update_all_lines(HvGic *g) {
@@ -406,13 +419,13 @@ static void redist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned s
 void hv_gicv3_update(HvGic *g) {
     pthread_mutex_lock(&g->mu);
     update_all_lines(g);
-    pthread_mutex_unlock(&g->mu);
+    gic_unlock(g);
 }
 
 void hv_gicv3_set_irq(HvGic *g, int intid, int level) {
     pthread_mutex_lock(&g->mu);
     hv_gicv3_set_irq_body(g, intid, level);
-    pthread_mutex_unlock(&g->mu);
+    gic_unlock(g);
 }
 
 void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
@@ -423,52 +436,52 @@ void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
         return;
     pthread_mutex_lock(&g->mu);
     hv_gicv3_set_ppi_body(g, c, intid, level);
-    pthread_mutex_unlock(&g->mu);
+    gic_unlock(g);
 }
 
 void hv_gicv3_pend(HvGic *g, int intid) {
     pthread_mutex_lock(&g->mu);
     hv_gicv3_pend_body(g, intid);
-    pthread_mutex_unlock(&g->mu);
+    gic_unlock(g);
 }
 
 static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
     pthread_mutex_lock(&((HvGic *)m->gic)->mu);
     uint64_t v_ = icc_read_body(m, cpu, reg);
-    pthread_mutex_unlock(&((HvGic *)m->gic)->mu);
+    gic_unlock(m->gic);
     return v_;
 }
 
 static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
     pthread_mutex_lock(&((HvGic *)m->gic)->mu);
     icc_write_body(m, cpu, reg, v);
-    pthread_mutex_unlock(&((HvGic *)m->gic)->mu);
+    gic_unlock(m->gic);
 }
 
 static uint64_t dist_read(void *opaque, uint64_t off, unsigned size) {
     pthread_mutex_lock(&((HvGic *)opaque)->mu);
     uint64_t v_ = dist_read_body(opaque, off, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(opaque);
     return v_;
 }
 
 static void dist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     pthread_mutex_lock(&((HvGic *)opaque)->mu);
     dist_write_body(opaque, off, v, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(opaque);
 }
 
 static uint64_t redist_read(void *opaque, uint64_t off, unsigned size) {
     pthread_mutex_lock(&((HvGic *)opaque)->mu);
     uint64_t v_ = redist_read_body(opaque, off, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(opaque);
     return v_;
 }
 
 static void redist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     pthread_mutex_lock(&((HvGic *)opaque)->mu);
     redist_write_body(opaque, off, v, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(opaque);
 }
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {

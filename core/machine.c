@@ -362,13 +362,20 @@ void hv_ret_clear(HvCpu *cpu) {
     cpu->ret_salt[0] = cpu->ret_salt[1] = 1ull << 48;
 }
 
+/* Most wakes find the CPU running, and exit_req is all it needs: the lock and the signal are only
+   for one asleep on wake_cv. The sleeper marks itself before it looks at wake_pending, and this
+   sets wake_pending before it looks at the mark (both sequentially consistent), so one of the two
+   always sees the other. A CPU waking itself (its own timer's line, raised at its tick) is running,
+   and leaves no wake_pending behind to end its next WFI at once. */
 void hv_cpu_wake(HvCpu *cpu) {
     __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
+    if (cpu == hv_self) return;
     HvPerCpu *p = cpu->pc_state;
+    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST)) return;
     pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
     pthread_cond_signal(&p->wake_cv);
     pthread_mutex_unlock(&p->wake_mu);
 }
