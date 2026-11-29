@@ -116,6 +116,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLBuffer> rows_from;
     uint64_t rows_hash;  /* what guest memory held at the last read of these rows */
     double rows_checked; /* when that check ran (see exec: it is done at most twenty times a second) */
+    BOOL rows_missing;   /* a read was asked for and there were no guest bytes: said once */
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -1337,19 +1338,22 @@ static BOOL has_guest_pages(HvObject *o) {
     return NO;
 }
 
-/* Between guest memory and the GPU's own copy, in the layout the guest was told. */
-- (void)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb {
+/* Between guest memory and the GPU's own copy, in the layout the guest was told. Returns NO when it had nothing
+   to move -- no guest bytes yet, or nothing the GPU could copy into -- so that a caller never calls a texture
+   valid on the strength of a copy that never happened: an unfilled private texture holds whatever private Metal
+   memory happened to be there, which is the flickering noise of uninitialised memory. */
+- (BOOL)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb {
     id<MTLBuffer> copy = o->rows_from ? o->rows_from : guest_copy(self, task, o);
-    if (!copy || (!o->rows_from && !has_guest_pages(o))) return;
+    if (!copy || (!o->rows_from && !has_guest_pages(o))) return NO;
     if (o->heap_whole) {
         if (!*blit) *blit = [cb blitCommandEncoder];
         NSUInteger bytes = MIN(copy.length, o->heap_whole.length);
         if (down) [*blit copyFromBuffer:o->heap_whole sourceOffset:0 toBuffer:copy destinationOffset:0 size:bytes];
         else [*blit copyFromBuffer:copy sourceOffset:0 toBuffer:o->heap_whole destinationOffset:0 size:bytes];
-        return;
+        return YES;
     }
     id<MTLTexture> tex = o->object;
-    if (!tex || !o->tex_layout || tex.sampleCount > 1 || tex.isFramebufferOnly) return;
+    if (!tex || !o->tex_layout || tex.sampleCount > 1 || tex.isFramebufferOnly) return NO;
     NSUInteger faces = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray ? 6 : 1;
     if (!*blit) *blit = [cb blitCommandEncoder];
     for (uint32_t s = 0; s < o->tex_slices * faces; s++)
@@ -1369,6 +1373,7 @@ static BOOL has_guest_pages(HvObject *o) {
                 [*blit copyFromBuffer:copy sourceOffset:from sourceBytesPerRow:row sourceBytesPerImage:image
                            sourceSize:MTLSizeMake(w, h, d) toTexture:tex destinationSlice:s destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
+    return YES;
 }
 
 /* The guest asks to see what the GPU made: {task, count, refs}. */
@@ -1540,8 +1545,7 @@ typedef struct {
            that into guest memory. */
         if (!o->host_valid && !o->guest_stale && o->guest_backed) {
             id<MTLBlitCommandEncoder> up = nil;
-            [self page:o toGuest:NO task:task blit:&up commandBuffer:cb];
-            if (up) {
+            if ([self page:o toGuest:NO task:task blit:&up commandBuffer:cb]) {
                 [up endEncoding];
                 o->host_valid = YES;
                 o->rows_written = guest_writes;
@@ -2305,13 +2309,13 @@ typedef struct {
         step = step < 64 ? 64 : step > 4096 ? 4096 : step;
         uint64_t hash = hash_sample((const uint8_t *)o->rows_from.contents, o->length, step);
         o->rows_checked = now;
-        BOOL same = o->host_valid && hash == o->rows_hash;
-        o->rows_hash = hash;
-        if (same) continue;
-        [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
-        o->host_valid = YES;
-        o->rows_written = guest_writes;
-        row_uploads++;
+        if (o->host_valid && hash == o->rows_hash) continue;
+        if ([self page:o toGuest:NO task:task blit:&blit commandBuffer:cb]) {
+            o->rows_hash = hash;
+            o->host_valid = YES;
+            o->rows_written = guest_writes;
+            row_uploads++;
+        }
     }
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
@@ -2331,11 +2335,18 @@ typedef struct {
            another texture over the same buffer, say): what memory holds is what every other view of it sees. */
         if (o->copied_rows && !o->guest_stale && o->rows_written != guest_writes) o->host_valid = NO;
         if (o->guest_backed && !o->host_valid) {
-            if (!o->guest_stale) {
-                [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
-                if (o->copied_rows) o->rows_written = guest_writes, row_uploads++;
+            if (o->guest_stale) o->host_valid = YES; /* the GPU's copy is the newer one: nothing to read */
+            else {
+                BOOL moved = [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+                if (moved && o->copied_rows) o->rows_written = guest_writes, row_uploads++;
+                if (moved) o->host_valid = YES;
+                else if (o->copied_rows && !o->rows_missing) {
+                    o->rows_missing = YES;
+                    fprintf(stderr, "hengevm: pvg-metal: private copy of format %lu row %llu waits: no guest bytes to read yet\n",
+                            (unsigned long)[(id<MTLTexture>)o->object pixelFormat],
+                            (unsigned long long)(o->tex_layout ? *(const uint64_t *)(o->tex_layout + 0x10) : 0));
+                }
             }
-            o->host_valid = YES;
         }
         if (res[i * 2 + 1] & 4) sync_after = YES;
     }
@@ -3202,7 +3213,7 @@ int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **pixels, uint32_t *w, uint3
 }
 
 @interface HvReplay (Resume)
-- (void)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb;
+- (BOOL)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb;
 @end
 
 /* Instant resume: the CPUs are stopped. Finish what the guest handed over, then copy what only the GPU holds (it drew

@@ -66,6 +66,12 @@ Every change keeps its original author in the git history.
   render pass that used one as an attachment with them (missing icons; a pass skipped is a region that never draws,
   which shows as purple). Those textures now get host memory of their own and the guest's rows are copied in and out
   around the GPU's work, the way a heap's bytes already travel, so their bytes stay the guest's.
+- **A private copy is only called valid once its bytes arrived**: `page:toGuest:` now returns whether it moved
+  anything, and the upload path no longer marks a copy valid on the strength of a copy that never happened -- when
+  an object's buffer has no guest pages yet it has nothing to read, and the unfilled private texture holds whatever
+  private Metal memory had: noise of uninitialised memory, which a pass that draws into it then hands to the guest.
+  Such an object is left invalid, asked again on the next exec, and named once: "private copy of format ... row ...
+  waits: no guest bytes to read yet".
 - **A private copy of a surface's rows is kept current**: the guest goes on drawing into that surface through its
   own mapping, and nothing tells the texture the copy was made for, so it kept whatever it caught before the
   guest drew — the magenta clear behind a close button, the desktop picture's square: the purple that survived
