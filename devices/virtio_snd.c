@@ -137,8 +137,9 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
             d->running = 1;
             d->clock_start_ns = now_ns();
             d->clock_start_consumed = atomic_load(&d->consumed);
-            if (d->backend.start && d->backend.start(d->backend.opaque, d->channels, d->format, d->rate_hz) != 0)
-                d->backend.start = NULL; /* the host cannot play it: drain by the clock instead */
+            int (*start_fn)(void *, unsigned, unsigned, unsigned) = __atomic_load_n(&d->backend.start, __ATOMIC_ACQUIRE);
+            if (start_fn && start_fn(d->backend.opaque, d->channels, d->format, d->rate_hz) != 0)
+                __atomic_store_n(&d->backend.start, NULL, __ATOMIC_RELEASE); /* the host cannot play it: drain by the clock instead */
         }
         break;
     case R_PCM_STOP:
@@ -228,7 +229,7 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
     if (!d) return;
     HvVirtio *v = &d->vio;
     /* No backend: the stream plays at its rate by the wall clock. */
-    if (d->running && !d->backend.start && d->frame_bytes) {
+    if (d->running && !__atomic_load_n(&d->backend.start, __ATOMIC_ACQUIRE) && d->frame_bytes) {
         uint64_t now = now_ns();
         uint64_t target = d->clock_start_consumed +
                           (now - d->clock_start_ns) * d->rate_hz / 1000000000ull * d->frame_bytes;
@@ -238,7 +239,9 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
             d->clock_start_ns = now;
             d->clock_start_consumed = w;
         }
-        if (target > atomic_load(&d->consumed)) atomic_store(&d->consumed, target);
+        /* Only ever forward: a host render that was still finishing may have moved it on. */
+        uint64_t c = atomic_load(&d->consumed);
+        while (target > c && !atomic_compare_exchange_weak(&d->consumed, &c, target)) {}
     }
     uint64_t refill_at = take_tx(d);
     uint64_t c = atomic_load_explicit(&d->consumed, memory_order_acquire);
@@ -333,6 +336,7 @@ void hv_virtio_snd_resume(HvVirtioSnd *d) {
     atomic_store(&d->wake_at, 0); /* the first pull can wake the CPU before its first poll */
     d->clock_start_ns = now_ns();
     d->clock_start_consumed = atomic_load(&d->consumed);
-    if (d->running && d->backend.start && d->backend.start(d->backend.opaque, d->channels, d->format, d->rate_hz) != 0)
-        d->backend.start = NULL;
+    int (*start_fn)(void *, unsigned, unsigned, unsigned) = __atomic_load_n(&d->backend.start, __ATOMIC_ACQUIRE);
+    if (d->running && start_fn && start_fn(d->backend.opaque, d->channels, d->format, d->rate_hz) != 0)
+        __atomic_store_n(&d->backend.start, NULL, __ATOMIC_RELEASE);
 }

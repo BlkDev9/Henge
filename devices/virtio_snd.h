@@ -26,7 +26,9 @@
 #define HV_VSND_RATE_48000 7
 
 typedef struct HvVirtioSndBackend {
-    /* Called on the CPU thread. Return 0 if the host can play this. */
+    /* Called on a guest CPU holding the device lock, so they must not wait on the host's audio server.
+       Return 0 if the host can play this. A backend that finds out later clears start (atomically), and
+       the ring then drains by the clock. */
     int (*start)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
     void (*stop)(void *opaque);
     void *opaque;
