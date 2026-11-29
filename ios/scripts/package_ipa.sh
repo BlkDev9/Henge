@@ -30,6 +30,10 @@ xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk ip
     # compiled the file.
     n=$(grep -n -m1 -E "fatal error:|error:" "$DD.buildlog" | cut -d: -f1)
     if [ -n "$n" ]; then sed -n "$(( n > 40 ? n - 40 : 1 )),$(( n + 1 ))p" "$DD.buildlog"; fi
+    # A run script that fails without an "error:" of its own (hdiutil, a make target, a cp) matches neither grep
+    # above, and the summary is then only "** BUILD FAILED **" plus the make line: the log's tail has the command
+    # that failed and what it said.
+    if [ -z "$n" ]; then tail -80 "$DD.buildlog"; fi
     echo "==> the build failed; nothing packaged" >&2
     exit 1
 }
