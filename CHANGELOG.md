@@ -66,6 +66,17 @@ Every change keeps its original author in the git history.
   render pass that used one as an attachment with them (missing icons; a pass skipped is a region that never draws,
   which shows as purple). Those textures now get host memory of their own and the guest's rows are copied in and out
   around the GPU's work, the way a heap's bytes already travel, so their bytes stay the guest's.
+- **A surface's own pixels get a private copy too**, not only a texture over a buffer: the desktop picture is
+  a 3842×3842 BGRA surface on 15696-byte rows, which the host's alignment refused as "not possible"
+  (`surface 12: format 80 row 15696 not possible`) and bound as an empty private texture — the purple
+  wallpaper, and the same undefined private memory is the flickering rainbow in Spotlight. Such a texture now
+  copies its rows to and from the surface's own buffer.
+- **A private copy's rows go back to the guest's memory as soon as a pass draws them**, not only when the
+  guest later asks for them back. Every other view of that buffer (another texture in the same task, or the
+  task that composites it, WindowServer) reads memory, not this texture, so until the rows went back the
+  buffer still held the guest's magenta clear: that is the purple where a close button or a wallpaper's
+  picture had drawn. A copy also reads its rows again once anything else has written memory, and a pass that
+  loads what the guest left there reads it before it draws rather than starting from an undefined texture.
 - **Large surfaces and GPU write ordering**: above 64 MiB a surface's pages are a two-level
   directory, which was read as a flat list, so a 6016×6016 wallpaper's GPU writes could land
   outside the image and corrupt unrelated guest memory; unmaps were also acknowledged before

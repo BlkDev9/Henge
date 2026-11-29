@@ -108,6 +108,12 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
     id<MTLBuffer> guest_copy;
     BOOL host_valid, guest_stale;
+    /* A texture whose rows are a private copy of the guest's (see makeLinearTexture and makeMappedTexture),
+       how many hand-backs to guest memory had happened when its rows last matched what memory holds, and the
+       buffer those rows belong to when they are a surface's rather than a page list of its own. */
+    BOOL copied_rows;
+    uint64_t rows_written;
+    id<MTLBuffer> rows_from;
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -143,6 +149,12 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
     NSMutableSet<NSString *> *complaints;
     uint64_t execs, draws, failed, heap_bytes, synced, remaps;
+    /* Rows handed back to guest memory by a private texture's copy (see exec). */
+    uint64_t guest_writes, row_handbacks;
+    /* What this exec's render passes draw into, as private copies of the guest's rows, for that hand-back.
+       The tasks' table owns them and the exec does not outlive it. */
+    __unsafe_unretained HvObject *drawn[32];
+    uint32_t drawn_count;
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
@@ -275,21 +287,11 @@ static BOOL linear_rows_aligned(id<MTLDevice> device, MTLTextureDescriptor *t, u
     return !align || (row % align == 0 && offset % align == 0);
 }
 
+/* Whether the texture can be a view of the buffer's own bytes. A refusal is not a texture left empty: the caller
+   says what it did instead (makeLinearTexture gives it a private copy, the scanout and mapped-texture paths say why
+   they have none). */
 static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
-    NSUInteger bpp = pixel_bytes(t.pixelFormat);
-    uint64_t slices = (uint64_t)(t.arrayLength ? t.arrayLength : 1) * (uint64_t)(t.depth ? t.depth : 1);
-    uint64_t rows = (uint64_t)t.height * slices;
-    uint64_t last = rows ? rows - 1 : 0;
-    uint64_t width = (uint64_t)t.width * bpp;
-    uint64_t needed = offset + row * last + width;
-    BOOL ok = linear_rows_fit(t, offset, row, length) && linear_rows_aligned(device, t, offset, row);
-    if (!ok) {
-        static int told;
-        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu (%llu needed): left empty\n",
-                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long long)row,
-                                (unsigned long long)offset, (unsigned long)length, (unsigned long long)needed);
-    }
-    return ok;
+    return linear_rows_fit(t, offset, row, length) && linear_rows_aligned(device, t, offset, row);
 }
 
 static double now_seconds(void) {
@@ -821,13 +823,16 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
             o->vpage = b->vpage, o->length = b->length; /* its bytes are that buffer's guest memory */
             o->guest_backed = YES;                      /* so page:toGuest: moves them and synchronize asks for them */
             o->host_valid = NO;                         /* read the guest's copy before the GPU's first use */
+            o->copied_rows = YES;                       /* and give them back as soon as the GPU writes them */
+            o->rows_written = guest_writes;
             static int told;
             if (told++ < 8)
                 fprintf(stderr, "hengevm: pvg-metal: linear texture format %lu row %llu: rows on the guest's alignment, so a private copy\n",
                         (unsigned long)t.pixelFormat, (unsigned long long)h.row);
         }
     }
-    if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed", (unsigned long)t.pixelFormat, h.row]];
+    if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed: %llu bytes at %llu, rows of %llu",
+                                       (unsigned long)t.pixelFormat, h.row, (unsigned long long)buffer.length, (unsigned long long)h.offset, h.row]];
 }
 
 /* A multi-plane surface as a real IOSurface, laid out as the guest laid it out.
@@ -1187,6 +1192,39 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
     }
     else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
         o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+    /* The guest lays a surface's rows out on ITS device's 16-byte alignment; this host's Metal asks for 64 or 256.
+       The desktop picture is exactly this: 3842x3842 BGRA on 15696-byte rows in a 60 MB surface, refused as "not
+       possible" and bound as an empty texture, so the wallpaper drew as the guest's magenta clear (purple). Its
+       rows fit the surface, so it gets a private texture and the rows travel to and from the surface's own buffer
+       (rows_from) the way a heap's do: in before the GPU reads them, back after a pass draws them. */
+    else if (!surface->iosurface && ((id<MTLBuffer>)surface->object).length && t.sampleCount <= 1 && t.mipmapLevelCount <= 1 &&
+             t.textureType == MTLTextureType2D && t.depth <= 1 &&
+             linear_rows_whole(t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length)) {
+        MTLTextureDescriptor *m = [t copy];
+        m.storageMode = MTLStorageModePrivate;
+        o->object = [device newTextureWithDescriptor:m];
+        if (o->object) {
+            uint32_t tw = (uint32_t)m.width, th = (uint32_t)m.height, one = 1;
+            uint64_t off = surface->first, row = surface->row;
+            o->tex_mips = 1, o->tex_slices = 1, o->tex_base = 0, o->tex_stride = 0, o->tex_block_h = 0;
+            o->tex_layout = calloc(1, 36);
+            memcpy(o->tex_layout, &off, 8);
+            memcpy(o->tex_layout + 0x10, &row, 8);
+            memcpy(o->tex_layout + 0x18, &tw, 4);
+            memcpy(o->tex_layout + 0x1c, &th, 4);
+            memcpy(o->tex_layout + 0x20, &one, 4);
+            o->rows_from = (id<MTLBuffer>)surface->object;
+            o->length = o->rows_from.length;
+            o->guest_backed = YES;
+            o->host_valid = NO;
+            o->copied_rows = YES;
+            o->rows_written = guest_writes;
+            static int told_surface;
+            if (told_surface++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: surface %llu format %lu row %llu: rows on the guest's alignment, so a private copy\n",
+                        h.mapping, (unsigned long)t.pixelFormat, (unsigned long long)surface->row);
+        }
+    }
     if (!o->object) {
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModePrivate;
@@ -1282,8 +1320,8 @@ static BOOL has_guest_pages(HvObject *o) {
 
 /* Between guest memory and the GPU's own copy, in the layout the guest was told. */
 - (void)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb {
-    id<MTLBuffer> copy = guest_copy(self, task, o);
-    if (!copy || !has_guest_pages(o)) return;
+    id<MTLBuffer> copy = o->rows_from ? o->rows_from : guest_copy(self, task, o);
+    if (!copy || (!o->rows_from && !has_guest_pages(o))) return;
     if (o->heap_whole) {
         if (!*blit) *blit = [cb blitCommandEncoder];
         NSUInteger bytes = MIN(copy.length, o->heap_whole.length);
@@ -1348,6 +1386,7 @@ static BOOL has_guest_pages(HvObject *o) {
         if (e[7]) o->guest_stale = NO;
         if (e[4]) o->host_valid = NO;
         if (e[5]) o->host_valid = YES;
+        if (e[7] && o->copied_rows) o->host_valid = NO; /* memory is current: read it again */
     }
 }
 
@@ -1465,6 +1504,32 @@ typedef struct {
         return nil;
     }
     if (!named && !d.defaultRasterSampleCount) d.defaultRasterSampleCount = 1;
+    /* What this pass draws into: a private copy of the guest's rows has to give them back at the end of the
+       exec, whether or not the guest listed the attachment as a resource (see exec). */
+    for (int i = -2; i < 8; i++) {
+        uint32_t at = i == -2 ? 0 : i == -1 ? 0x28 : 0x4c + (uint32_t)i * 0x3c;
+        if (at + 4 > r.size) continue;
+        uint32_t ref = U32(at);
+        HvObject *o = ref ? [self object:ref task:task] : nil;
+        while (o && !o->copied_rows) o = o->parent;
+        if (!o || drawn_count >= 32) continue;
+        BOOL seen = NO;
+        for (uint32_t k = 0; k < drawn_count; k++) seen |= drawn[k] == o;
+        if (seen) continue;
+        /* A pass that loads what the guest left there needs it before it draws: read the rows in first, or
+           Metal would start from an undefined texture and the hand-back at the end of the exec would put
+           that into guest memory. */
+        if (!o->host_valid && !o->guest_stale && o->guest_backed) {
+            id<MTLBlitCommandEncoder> up = nil;
+            [self page:o toGuest:NO task:task blit:&up commandBuffer:cb];
+            if (up) {
+                [up endEncoding];
+                o->host_valid = YES;
+                o->rows_written = guest_writes;
+            }
+        }
+        drawn[drawn_count++] = o;
+    }
     if (tracing) {
         id<MTLTexture> c0 = d.colorAttachments[0].texture;
         MTLClearColor cc = d.colorAttachments[0].clearColor;
@@ -2215,8 +2280,14 @@ typedef struct {
             }
         }
         if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
+        /* A private copy is read again once anything has put new bytes in the guest's memory (a hand-back from
+           another texture over the same buffer, say): what memory holds is what every other view of it sees. */
+        if (o->copied_rows && !o->guest_stale && o->rows_written != guest_writes) o->host_valid = NO;
         if (o->guest_backed && !o->host_valid) {
-            if (!o->guest_stale) [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+            if (!o->guest_stale) {
+                [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+                if (o->copied_rows) o->rows_written = guest_writes;
+            }
             o->host_valid = YES;
         }
         if (res[i * 2 + 1] & 4) sync_after = YES;
@@ -2230,6 +2301,7 @@ typedef struct {
         }
     id e = nil; /* the open encoder */
     uint32_t etype = 0;
+    drawn_count = 0;
     for (uint32_t b = 0; b < nbuf; b++) {
         uint64_t off, blen;
         memcpy(&off, bufs + b * 16, 8);
@@ -2303,6 +2375,34 @@ typedef struct {
             if (!o || !o->guest_backed) continue;
             [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
             o->guest_stale = NO;
+            if (o->copied_rows) o->rows_written = ++guest_writes;
+        }
+        [back endEncoding];
+    }
+    /* A private copy holds what a pass drew until its rows go back to the guest's memory, and every other view of
+       that buffer (another texture in this task, or one in the task that composites it) reads memory, not this
+       texture. A pass that wrote one hands its rows back here rather than only when the guest later asks for them:
+       until it does, the buffer still holds the guest's magenta clear, which the screen shows as a purple region
+       where the pass drew (the close button, a wallpaper's picture). */
+    {
+        id<MTLBlitCommandEncoder> back = nil;
+        for (uint32_t i = 0; i < drawn_count; i++) { /* what this exec's passes drew into */
+            HvObject *o = drawn[i];
+            if (!o->guest_backed || !o->host_valid) continue;
+            [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
+            o->guest_stale = NO;
+            o->rows_written = ++guest_writes;
+            row_handbacks++;
+        }
+        for (uint32_t i = 0; i < nres; i++) { /* and anything else it wrote, a storage texture say */
+            if (!(res[i * 2 + 1] & 2)) continue;
+            HvObject *o = [self object:res[i * 2] task:task];
+            while (o && !o->copied_rows) o = o->parent; /* a view of one writes through it */
+            if (!o || !o->guest_backed || !o->guest_stale) continue;
+            [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
+            o->guest_stale = NO;
+            o->rows_written = ++guest_writes;
+            row_handbacks++;
         }
         [back endEncoding];
     }
@@ -2313,7 +2413,7 @@ typedef struct {
     if (++execs % 2000 == 0) {
         static double t0;
         if (!t0) t0 = now_seconds();
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, now_seconds() - t0, encode_time, gpu_wait_time);
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)row_handbacks, now_seconds() - t0, encode_time, gpu_wait_time);
         encode_time = gpu_wait_time = 0;
     }
     return YES;
