@@ -261,7 +261,9 @@ typedef struct HvMachine {
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
     uint64_t watch_pa;   /* debugging: the same by physical address */
-    HvStats stats;
+    HvStats stats, last_stats;
+    uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
+    uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */

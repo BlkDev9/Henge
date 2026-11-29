@@ -652,6 +652,7 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_raise_undef(cpu, pc);
         return 1;
     }
+    if (cpu->m->stats_interval && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
     int el = op.unpriv ? 0 : (int)cpu->el;
     uint64_t base = op.mode == HV_ADDR_LITERAL ? pc : base_reg(cpu, op.rn);
     uint64_t va = base;
