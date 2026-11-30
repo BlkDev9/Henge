@@ -106,6 +106,7 @@ typedef struct HvStats {
     uint64_t chained_early;   /* exits chained as their block was placed */
     uint64_t wfe_waits;       /* WFEs that waited on the monitored word in place */
     uint64_t wfe_idle;        /* WFEs with nothing monitored that waited in place for an interrupt or event */
+    uint64_t isr_waits;       /* ISR_EL1 reads that found nothing pending and waited as such a WFE would */
     uint64_t kind_insns[16], kind_words[16]; /* --stats: inline words by instruction kind (HvInsnKind), as translated */
     uint64_t posted_kind[4];
     uint64_t race_kind[3];    /* remote drops that raced: walk under way, cache fill under way, either during the drop */
@@ -495,6 +496,8 @@ void hv_machine_kick_all(HvMachine *m);
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);
 /* Wake one CPU out of WFI (and make it leave its block). */
 void hv_cpu_wake(HvCpu *cpu);
+/* CPU thread: an ISR_EL1 read found nothing pending; wait as a WFE with nothing monitored would (dispatch.c). */
+void hv_isr_poll_wait(HvCpu *cpu);
 /* Make it leave its block at the next checked exit, without waking it from WFI. */
 void hv_cpu_kick(HvCpu *cpu);
 

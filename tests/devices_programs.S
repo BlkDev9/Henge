@@ -152,6 +152,33 @@ PROGRAM p_timer_wfe
     msr cntkctl_el1, xzr
 END p_timer_wfe
 
+// xnu's wait with WFE turned off (cpu_idle's poll on this platform): ISR_EL1
+// alone, with an event stream slower than the timer (EVNTI 15). A read that
+// finds nothing pending waits as a WFE would, so the loop polls a few times, not
+// thousands. x14 counts the polls.
+PROGRAM p_isr_poll_wait
+    timer_ppi_setup
+    mov x2, #(15 << 4 | 4)          // EVNTI 15, EVNTEN
+    msr cntkctl_el1, x2
+    mrs x10, cntvct_el0
+    mov x2, #24000
+    msr cntv_tval_el0, x2
+    mov x2, #1
+    msr cntv_ctl_el0, x2
+    movz x3, #0x24, lsl #16
+    mov x14, #0
+2:  add x14, x14, #1
+    mrs x0, isr_el1
+    cbnz x0, 3f
+    mrs x11, cntvct_el0
+    sub x4, x11, x10
+    cmp x4, x3
+    b.lo 2b
+3:  mrs x11, cntvct_el0
+    msr cntv_ctl_el0, xzr
+    msr cntkctl_el1, xzr
+END p_isr_poll_wait
+
 // A thousand WFEs with nothing monitored, no interrupt and no event stream (as
 // in early boot): each must still come back about as soon as an event would.
 PROGRAM p_wfe_stream

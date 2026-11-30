@@ -293,6 +293,10 @@ int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint64_t v;
     if (is_pauth_key(reg)) v = 0;
     else if (read_reg(cpu, reg, &v) != 0) return undefined(cpu, pc);
+    if (reg == R(3, 0, 12, 1, 0) && !v) { /* ISR_EL1, nothing pending: xnu polling in its idle path */
+        hv_isr_poll_wait(cpu);
+        read_reg(cpu, reg, &v);
+    }
     if (cpu->m->log >= 3)
         fprintf(stderr, "mrs S%u_%u_C%u_C%u_%u = %llx pc %llx el%u\n", reg >> 14, (reg >> 11) & 7, (reg >> 7) & 15,
                 (reg >> 3) & 15, reg & 7, (unsigned long long)v, (unsigned long long)pc, cpu->el);

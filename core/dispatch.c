@@ -472,7 +472,28 @@ static int host_wfe_wakes(void) {
    event stream bounds it (CNTKCTL_EL1.EVNTEN; xnu asks for about a million events
    a second). The wait never leaves the block, so nothing translated can go away
    under it. HV_WFE_LEAVE: leave at once, as before. */
+static int wait_for_event(HvCpu *cpu);
+
 static uint32_t wfe_unmonitored(HvCpu *cpu) {
+    if (wait_for_event(cpu) && cpu->m->stats_interval) hv_cpu_stats(cpu)->wfe_idle++;
+    return 0;
+}
+
+/* An ISR_EL1 read that found nothing pending (sysreg.c). xnu reads it only in its idle paths, waiting for an
+   interrupt: when its next timer is too close to sleep for, it polls with interrupts masked, and on this
+   platform it does so without WFE, a few million reads a second through the helper on a busy iPad. The read
+   takes as long as that WFE would have: it ends at once for an interrupt, a request or this CPU's timer, and
+   otherwise at the guest's next event-stream tick, so a poll with a deadline of its own overshoots by at most
+   that (about a microsecond). Off with HV_WFE_SPIN, HV_WFE_LEAVE or HV_ISR_NO_WAIT. */
+void hv_isr_poll_wait(HvCpu *cpu) {
+    static int off = -1;
+    if (off < 0) off = getenv("HV_WFE_SPIN") || getenv("HV_WFE_LEAVE") || getenv("HV_ISR_NO_WAIT");
+    if (off || !cpu->pc_state || cpu->m->big_lock_on) return;
+    if (wait_for_event(cpu) && cpu->m->stats_interval) hv_cpu_stats(cpu)->isr_waits++;
+}
+
+/* Returns 0 at once if a line is up, else 1 once it has waited. */
+static int wait_for_event(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
     if (p->irq_line || p->fiq_line) return 0;
@@ -485,7 +506,6 @@ static uint32_t wfe_unmonitored(HvCpu *cpu) {
     uint64_t gap = (at - (now - cpu->cntvoff)) & (period - 1);
     uint64_t until = now + (gap ? gap : period);
     uint64_t due = cpu->timer_due;
-    if (m->stats_interval) hv_cpu_stats(cpu)->wfe_idle++;
     for (;;) {
         /* Whoever raises a line or asks for this CPU also sends a host SEV, which ends the WFE below. */
         if (p->irq_line || p->fiq_line || __atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED)) break;
@@ -498,7 +518,7 @@ static uint32_t wfe_unmonitored(HvCpu *cpu) {
         else __asm__ volatile("yield" ::: "memory");
         now = mach_absolute_time();
     }
-    return 0;
+    return 1;
 }
 
 static uint32_t wfe(HvCpu *cpu) {
@@ -976,8 +996,8 @@ static void print_stats(HvCpu *cpu) {
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
-        fprintf(stderr, "  WFE waits in place %.0f/s (nothing monitored %.0f/s); exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n",
-                RATE(wfe_waits), RATE(wfe_idle), RATE(chained_early), RATE(fast_resumes));
+        fprintf(stderr, "  WFE waits in place %.0f/s (nothing monitored %.0f/s, ISR_EL1 polls %.0f/s); exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n",
+                RATE(wfe_waits), RATE(wfe_idle), RATE(isr_waits), RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,

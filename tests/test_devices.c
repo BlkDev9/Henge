@@ -12,6 +12,7 @@
 DECLARE_PROGRAM(p_timer_irq);
 DECLARE_PROGRAM(p_timer_poll);
 DECLARE_PROGRAM(p_timer_wfe);
+DECLARE_PROGRAM(p_isr_poll_wait);
 DECLARE_PROGRAM(p_wfe_stream);
 DECLARE_PROGRAM(p_uart);
 extern const char devices_programs_begin[], devices_programs_finish[];
@@ -886,6 +887,18 @@ static void test_guest_programs(void) {
         check("WFE loop waited for the timer", cpu.x[11] - cpu.x[10] >= 24000, 1);
         check("WFE loop soon after it (< 20 ms)", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
         check("WFE waited in place for the timer (fewer than 8 WFEs)", cpu.x[14] < 8, 1);
+        check("no exception taken while masked", cpu.x[23], 0);
+    } else {
+        failures++;
+    }
+    static const TestProgram isr_wait = TEST_PROGRAM(p_isr_poll_wait);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 6, VMAPPLE_MEM + 0x10000);
+    if (run_jit(&m, &isr_wait, &init, &cpu, NULL) == 0) {
+        check("ISR_EL1 poll sees the masked timer IRQ", cpu.x[0], 1u << 7);
+        check("ISR_EL1 poll waited for the timer", cpu.x[11] - cpu.x[10] >= 24000, 1);
+        check("ISR_EL1 poll soon after it (< 20 ms)", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
+        check("an empty ISR_EL1 read waits as WFE would (fewer than 8 polls)", cpu.x[14] < 8, 1);
         check("no exception taken while masked", cpu.x[23], 0);
     } else {
         failures++;
