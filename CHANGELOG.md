@@ -51,6 +51,13 @@ Every change keeps its original author in the git history.
   (four times the pixels, and four times the GPU work). Before, 16:9 was always 1920×1080 at 1x,
   and 2x only came with an iPad's screen ratio.
 
+### A Mac's memory
+- **A Mac now gets its RAM on every device.** The sizes were measured against the address space while 60 of the 64 GB
+  iOS gives the app were still held for a Mac app's large reservations, so the free space was left in pieces smaller
+  than any Mac's RAM and `GuestMemory.prepare()` cut every Mac down to nothing: "There is not room for this Mac's
+  memory", or the engine's "not enough memory for the guest's RAM" (upstream issue 221). Those blocks are given back
+  just before the measurement now (`henge_ios_release_high_room()`), as they already were at QEMU's start.
+
 ### Graphics
 - **Icons and pictures near the end of a buffer** are drawn again: a linear texture needs only its
   last row to hold its width, not its whole stride, and asking for whole rows refused textures

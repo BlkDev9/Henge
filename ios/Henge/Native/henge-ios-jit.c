@@ -556,6 +556,29 @@ static void henge_ios_release_high_hold(void)
         }
 }
 
+/*
+ * Give the held high blocks back before the guest's RAM is sized (#221).
+ *
+ * GuestMemory.prepare() asks henge_largest_mapping_mb() how much address space it can reserve in one piece, and a Mac
+ * gets as much RAM as that allows. The blocks held above cover 60 of the 64 GB iOS gives an app with extended virtual
+ * addressing, so the free high space is left in pieces of a few hundred MB, the measurement finds nothing worth having,
+ * and every device was told it had no room for a Mac -- although the holds are given back at QEMU's start anyway. This
+ * does the same thing a little earlier, so the measurement sees the whole space; `tl_loader` handing the blocks over
+ * means they belong to a Mac app's allocators and they stay.
+ */
+HENGE_EXPORT void henge_ios_release_high_room(void)
+{
+    size_t held = 0;
+    for (int i = 0; i < 3; i++)
+        if (g_high_hold[i]) held += (size_t)g_high_parts[i].bytes;
+    if (g_high_hold_given) {
+        HENGE_LOG("the high room belongs to a Mac app's allocators; the guest is sized without it");
+        return;
+    }
+    henge_ios_release_high_hold();
+    HENGE_LOG("gave back %zu GB of high room before sizing the guest's memory", held >> 30);
+}
+
 /* The held blocks, once, for the translation layer to place large reservations in (they stay held: those are mapped
    over them). Returns how many (0 if none). */
 HENGE_EXPORT int henge_ios_take_high_room(void **base, size_t *bytes)
@@ -999,6 +1022,7 @@ HengeDualMapping henge_ios_jit_allocate(size_t bytes)
     return henge_ios_jit_allocate_real(bytes);
 }
 int henge_ios_take_high_room(void **base, size_t *bytes) { (void)base, (void)bytes; return 0; }
+void henge_ios_release_high_room(void) {}
 bool henge_ios_jit_prewarm(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_prewarm_self(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_reserve_bottom(size_t end) { (void)end; return true; }

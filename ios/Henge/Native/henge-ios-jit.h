@@ -87,6 +87,9 @@ HENGE_EXPORT bool henge_ios_jit_prewarm(size_t bytes);
 /* The high address blocks held for a Mac app's large reservations (Chromium's allocators), handed out once into
    base[3]/bytes[3]: how many, 0 if none. */
 int henge_ios_take_high_room(void **base, size_t *bytes);
+/* Give the high blocks back before the guest's RAM is measured against the address space: held, they leave the free
+   space in pieces too small for a Mac's RAM, which made every device look too small (#221). */
+HENGE_EXPORT void henge_ios_release_high_room(void);
 HENGE_EXPORT bool henge_ios_jit_prewarm_self(size_t bytes);
 
 /*

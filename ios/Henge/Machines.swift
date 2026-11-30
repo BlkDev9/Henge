@@ -55,6 +55,10 @@ enum GuestMemory {
         let free = (try? mac.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? 0
         let room = free > 0 ? UInt64(max(free - (2 << 30), 0)) >> 20 : UInt64.max
+        // The blocks held for a Mac app's large reservations (henge-ios-jit.c) sit in 60 of the 64 GB the high space
+        // offers, leaving the rest in pieces too small to measure, so every device looked like it had no room for a
+        // Mac (#221). They are given back when QEMU starts in any case; this gives them back before the measurement.
+        henge_ios_release_high_room()
         let reach = henge_largest_mapping_mb()
         let ram = min(UInt64(mac.ramMB), room, reach > 512 ? reach - 512 : 0) / 512 * 512
         HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach))")
