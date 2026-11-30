@@ -184,6 +184,10 @@ final class HardwareMouse {
 
     private var observers: [NSObjectProtocol] = []
     private var mice: [GCMouse] = []
+    /// For the log: motion reports from GameController, the steps of it sent to the Mac, and button changes, since
+    /// the session started; and the moves at the last pointer lock change, to say whether any came in between.
+    private(set) var movesIn = 0, stepsOut = 0, buttonsIn = 0
+    private var movesAtLockChange = 0, buttonsAtLockChange = 0
     private var buttons = PhysicalMouseButtons(swapsRightAndMiddle: false)
     private var buttonsLogged = 0
     private var restX: Float = 0, restY: Float = 0
@@ -225,13 +229,38 @@ final class HardwareMouse {
             self.releaseButtons()
             self.mice.removeAll { $0 === mouse }
         })
-        observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { note in
+        observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { [weak self] note in
             // The scene comes in the user info: the notification's object isn't it.
             let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIScene
             let locked = scene?.pointerLockState?.isLocked ?? false
-            HengeLog.log("input", "pointer lock: \(locked ? "on" : "off")")
+            guard let self else { return }
+            HengeLog.log("input", "pointer lock: \(locked ? "on" : "off") (\(self.mice.count) mice; since the last change \(self.movesIn - self.movesAtLockChange) moves, \(self.buttonsIn - self.buttonsAtLockChange) button changes)")
+            self.movesAtLockChange = self.movesIn
+            self.buttonsAtLockChange = self.buttonsIn
+            // The lock changes how iPadOS hands the trackpad over: take up any mouse it presents anew.
+            self.refresh()
         })
         PointerLock.set(true)
+    }
+
+    /// Back in front, or the pointer lock changed: attach any mouse GameController has now that this hasn't seen (its
+    /// connect notice can go by while Henge is in the background), and set every mouse's handlers again.
+    func refresh() {
+        guard !observers.isEmpty else { return }
+        let before = mice.count
+        mice.removeAll { mouse in !GCMouse.mice().contains { $0 === mouse } }
+        let gone = before - mice.count
+        let current = GCMouse.mice()
+        var added = 0
+        for mouse in current where !mice.contains(where: { $0 === mouse }) {
+            attach(mouse)
+            added += 1
+        }
+        for mouse in mice { bind(mouse) }
+        if added > 0 || gone > 0 {
+            HengeLog.log("input", "mice: \(added) new, \(gone) gone, \(mice.count) attached")
+            if gone > 0 { releaseButtons() }
+        }
     }
 
     func stop() {
@@ -263,6 +292,11 @@ final class HardwareMouse {
         guard let input = mouse.mouseInput, !mice.contains(where: { $0 === mouse }) else { return }
         mice.append(mouse)
         HengeLog.log("input", "mouse: \(mouse.vendorName ?? "?"), right button \(input.rightButton != nil), middle \(input.middleButton != nil)")
+        bind(mouse)
+    }
+
+    private func bind(_ mouse: GCMouse) {
+        guard let input = mouse.mouseInput else { return }
         input.mouseMovedHandler = { [weak self] _, dx, dy in self?.moved(dx, dy) }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(0, pressed) }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(1, pressed) }
@@ -282,6 +316,7 @@ final class HardwareMouse {
     /// GameController's Y runs upward. What doesn't make a whole step yet waits for the next move.
     /// While iPadOS won't lock the pointer, the Mac's pointer follows the iPad's (AbsolutePointer) instead.
     private func moved(_ dx: Float, _ dy: Float) {
+        movesIn += 1
         guard !AbsolutePointer.inUse else { return }
         restX += dx * speed
         restY -= dy * speed
@@ -301,6 +336,7 @@ final class HardwareMouse {
             // A drag after all: the held motion goes now, in the steps it came in.
             dragging = true
             for held in heldSteps { henge_vm_mouse_move(held.x, held.y) }
+            stepsOut += heldSteps.count
             heldSteps.removeAll()
             return
         }
@@ -308,6 +344,7 @@ final class HardwareMouse {
         recentSteps.append((now, x, y))
         recentSteps.removeAll { now - $0.t > Self.undoWindow }
         henge_vm_mouse_move(x, y)
+        stepsOut += 1
     }
 
     /// At a press: take back the last few steps if they add up to only a nudge, the finger rolling as it pressed.
@@ -322,6 +359,7 @@ final class HardwareMouse {
     }
 
     private func button(_ physicalButton: Int32, _ pressed: Bool) {
+        buttonsIn += 1
         let wasUp = buttons.held.isEmpty
         guard let guestButton = buttons.event(physicalButton, pressed: pressed) else { return }
         if buttonsLogged < 32 {

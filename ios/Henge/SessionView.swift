@@ -202,6 +202,15 @@ struct SessionView: View {
             guard phase != .active else {
                 display.refresh()
                 if !pauseWanted && !pausing { InstantResume.cameBack(mac) } /* Pause Mac: it is saved and closed instead */
+                /* iPadOS asks again for the lock only when told to: back from the background, the Mac's pointer followed
+                   the iPad's for the rest of a session (25 minutes on 2026-11-29). Ask now and once the window has
+                   settled, since it can still be on its way back to full screen. */
+                HardwareMouse.shared.refresh()
+                PointerLock.set(!pointerNeeded)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    guard UIApplication.shared.applicationState == .active else { return }
+                    PointerLock.set(!pointerNeeded)
+                }
                 return
             }
             HardwareKeys.releaseAll()
@@ -740,10 +749,16 @@ struct SessionView: View {
                 var sentBytes: UInt64 = 0, receivedBytes: UInt64 = 0
                 henge_vm_net_bytes(&sentBytes, &receivedBytes)
                 let cpuMilliseconds = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) / 1_000_000
+                var mouseQueued: UInt64 = 0, mouseDelivered: UInt64 = 0, mouseDropped: UInt64 = 0
+                var mouseWaiting: UInt32 = 0, mouseBuffers: UInt32 = 0
+                henge_vm_mouse_counts(&mouseQueued, &mouseDelivered, &mouseDropped, &mouseWaiting, &mouseBuffers)
+                let mouse = HardwareMouse.shared
                 HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
                              + "network tx \(sent), rx \(received), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
                              + "thermal \(Self.thermalLabel(heat)), network bytes tx \(sentBytes), rx \(receivedBytes), process CPU ms \(cpuMilliseconds), "
-                             + HengeLog.processPowerCounters())
+                             + HengeLog.processPowerCounters()
+                             + ", mouse moves in \(mouse.movesIn) out \(mouse.stepsOut) buttons \(mouse.buttonsIn) locked \(PointerLock.isLocked ? 1 : 0)"
+                             + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)")
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()
             }

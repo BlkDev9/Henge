@@ -106,6 +106,9 @@ void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_
 void henge_vm_touch_button(int down); /* the pad's full press (a click) */
 /* Put the Mac's pointer at x, y, each 0..1 across its screen: for an iPad pointer iPadOS won't lock. */
 void henge_vm_pointer_at(double x, double y);
+/* The Mac's relative mouse, for the log: events queued, delivered, dropped, still waiting, and event buffers the
+   guest has posted. All zero when no Mac runs. */
+void henge_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers);
 /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
 int henge_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */

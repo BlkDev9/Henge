@@ -37,7 +37,7 @@ typedef struct HvVirtioInput {
     pthread_mutex_t mu;
     HvInputEvent ring[HV_VINPUT_RING];
     uint32_t head, tail; /* under mu */
-    uint64_t delivered, dropped;
+    uint64_t queued, delivered, dropped;
 } HvVirtioInput;
 
 HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind);
@@ -49,5 +49,10 @@ void hv_virtio_input_send_events(HvVirtioInput *d, const HvInputEvent *events, u
 void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy);
 /* CPU thread: hand queued events to the guest's buffers. */
 void hv_virtio_input_poll(HvVirtioInput *d);
+/* Any thread, for the log: events queued, handed to the guest and lost to a full ring since the device was made,
+   those still waiting, and the event buffers the guest has posted that are not filled yet (none while events
+   wait means the guest's driver has stopped taking them). */
+void hv_virtio_input_counts(HvVirtioInput *d, uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting,
+                            uint32_t *buffers);
 
 #endif

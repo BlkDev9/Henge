@@ -478,6 +478,13 @@ void henge_vm_pointer_at(double x, double y) {
     hv_vm_pointer_at(x, y);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers) {
+    *queued = *delivered = *dropped = 0;
+    *waiting = *buffers = 0;
+    if (!lock_running()) return;
+    hv_vm_mouse_counts(queued, delivered, dropped, waiting, buffers);
+    pthread_rwlock_unlock(&api_lock);
+}
 void henge_vm_set_display_layer(void *layer) {
     /* vm.c serializes this with unpublishing the old display before free.
        Main-thread layer detachment need not wait for disk/GPU teardown. */

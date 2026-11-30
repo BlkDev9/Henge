@@ -112,6 +112,9 @@ void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t t
 void hv_vm_touch_button(int down); /* the pad's full press (a click) */
 /* The absolute pointer on the USB bus: put the guest's pointer at x, y, each 0..1 across its screen. */
 void hv_vm_pointer_at(double x, double y);
+/* For the log: the relative mouse's events queued, delivered to the guest, dropped, still waiting, and the event
+   buffers the guest has posted (hv_virtio_input_counts). */
+void hv_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers);
 /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
 int hv_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */
