@@ -427,6 +427,11 @@ enum HengeLog {
         #if arch(arm64)
         if info.task_energy > 0 {
             fields += ", estimated process CPU energy mJ \(info.task_energy / 1_000_000)"
+            var timebase = mach_timebase_info_data_t()
+            mach_timebase_info(&timebase)
+            if timebase.denom > 0 {
+                fields += ", CPU ms on performance cores \(info.task_ptime * UInt64(timebase.numer) / UInt64(timebase.denom) / 1_000_000)"
+            }
         }
         #endif
         return fields

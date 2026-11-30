@@ -812,6 +812,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
         pthread_mutex_unlock(&p->wake_mu);
     }
     unpark(cpu);
+    hv_qos_check(cpu);
     hv_big_lock(m);
     hv_cpu_stats(cpu)->wfi++;
     hv_cpu_stats(cpu)->wfi_ticks += mach_absolute_time() - t0;
@@ -933,6 +934,16 @@ static void print_stats(HvCpu *cpu) {
         if (busy >= m->stats_last_busy)
             fprintf(stderr, "  cpu thread ran %.0f%% of the interval\n", (double)(busy - m->stats_last_busy) / (dt * 1e7));
         m->stats_last_busy = busy;
+        if (m->qos.on) {
+            HvQos *q = &m->qos;
+            static uint64_t last_t[3], last_sw;
+            double t[3], all = 0;
+            for (int k = 0; k < 3; k++) all += t[k] = (double)(q->ticks[k] - last_t[k]), last_t[k] = q->ticks[k];
+            if (all <= 0) all = 1;
+            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f; switches %llu, thread moves %.0f/s\n",
+                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
+            last_sw = q->switches;
+        }
         if (m->ncpus > 1) {
             fprintf(stderr, "  cpus:");
             for (int i = 0; i < m->ncpus; i++)
@@ -1237,7 +1248,10 @@ static void stop_the_world(HvCpu *cpu) {
 }
 
 int hv_run(HvCpu *cpu) {
-    if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
+    if (cpu->pc_state) {
+        cpu->pc_state->thread = mach_thread_self();
+        cpu->pc_state->qos_have = HV_QOS_FAST; /* a new thread (a resume makes them anew) starts with the base class */
+    }
     hv_big_lock(cpu->m);
     hv_fp_enter(cpu);
     int r = run(cpu, 0);
@@ -1319,6 +1333,7 @@ static int run_loop(HvCpu *cpu, int one) {
             since_tick = 0;
             next_due = m->tick(m, cpu);
             cpu->timer_due = next_due;
+            hv_qos_check(cpu); /* a busy CPU never sleeps: look here too */
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
         if (hv_check_interrupts(cpu)) {

@@ -107,6 +107,7 @@ typedef struct HvStats {
     uint64_t wfe_waits;       /* WFEs that waited on the monitored word in place */
     uint64_t wfe_idle;        /* WFEs with nothing monitored that waited in place for an interrupt or event */
     uint64_t isr_waits;       /* ISR_EL1 reads that found nothing pending and waited as such a WFE would */
+    uint64_t qos_moves;       /* this CPU's thread changing its class (HvQos) */
     uint64_t kind_insns[16], kind_words[16]; /* --stats: inline words by instruction kind (HvInsnKind), as translated */
     uint64_t posted_kind[4];
     uint64_t race_kind[3];    /* remote drops that raced: walk under way, cache fill under way, either during the drop */
@@ -229,7 +230,32 @@ typedef struct HvPerCpu {
        clears it when print_stats has read it (reg_site_gen), so a site that goes quiet leaves. */
     struct HvRegSite *reg_sites;
     uint32_t reg_site_gen;
+    int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: the class this CPU's thread last asked for */
 } HvPerCpu;
+
+/* Efficiency cores (hv_qos_check). An iPad runs a thread of the guest's CPUs on a performance core at full clock: the
+   iPad logs of builds 150-156 show the process drawing 5-6 W whether the Mac used one core or six, about 4 J per
+   CPU-second at one core against 0.4 on the efficiency cores at the login window. So with no input for a while and
+   the CPUs lightly loaded, their threads ask for a class the host keeps on its efficiency cores; input, or more load
+   than those cores carry, brings them back. */
+enum { HV_QOS_FAST, HV_QOS_SLOW };
+typedef struct HvQos {
+    int on;                      /* 0: the CPUs keep the fast class */
+    int slow;                    /* qos_class_t when slow (fast: hv_qos_base) */
+    uint64_t hold, period, settle; /* ticks: input keeps them fast this long; evaluation period; how long below down */
+    double up, down;             /* busy CPU threads (smoothed) above which they go fast without input, below which back */
+    uint64_t input_at;           /* the last user input (hv_qos_input) */
+    uint64_t grace, grace_until; /* fast for the start, whatever the load */
+    uint64_t eval_at, last_eval, low_since;
+    uint64_t cpu_ns[8];          /* each CPU thread's CPU time at the last evaluation */
+    double busy;                 /* busy CPU threads, smoothed over about half a second */
+    int want;                    /* HV_QOS_* */
+    int why;                     /* while fast: 0 input (or the start), 1 load */
+    uint64_t ticks[3];           /* --stats: time wanting fast for input, fast for load, slow */
+    uint64_t switches;
+} HvQos;
+/* The state machine on its own (tests): what to want now, given busy CPU threads and whether input is recent. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input);
 
 /* One guest instruction's MRS/MSR/SYS count: reg is the encoding, with bit 16 set for a write. */
 typedef struct HvRegSite {
@@ -350,6 +376,7 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    HvQos qos;           /* efficiency cores: see HvQos */
 } HvMachine;
 
 /* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */
@@ -509,6 +536,20 @@ void hv_machine_kick_all(HvMachine *m);
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);
 /* Wake one CPU out of WFI (and make it leave its block). */
 void hv_cpu_wake(HvCpu *cpu);
+/* Efficiency cores (HvQos): the class the host gave the CPU threads (hv_vm_cpu_qos sets it before they start), user
+   input (any thread), and each CPU thread's own look at whether to change class (it may only change its own). */
+extern int hv_qos_base;
+uint64_t mach_absolute_time(void);
+void hv_qos_input(HvMachine *m);
+void hv_qos_follow(HvCpu *cpu, uint64_t now);
+static inline void hv_qos_check(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    if (!m->qos.on || !cpu->pc_state) return;
+    uint64_t now = mach_absolute_time();
+    if (now >= __atomic_load_n(&m->qos.eval_at, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != cpu->pc_state->qos_have)
+        hv_qos_follow(cpu, now);
+}
 /* CPU thread: an ISR_EL1 read found nothing pending; wait as a WFE with nothing monitored would (dispatch.c). */
 void hv_isr_poll_wait(HvCpu *cpu);
 /* Make it leave its block at the next checked exit, without waking it from WFI. */

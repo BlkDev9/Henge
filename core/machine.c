@@ -3,6 +3,8 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
+#include <pthread/qos.h>
+#include <TargetConditionals.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -63,7 +65,103 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     return init_rest(m);
 }
 
+/* Efficiency cores (HvQos). HV_EFFICIENCY=background (the default on iOS) | utility | off (the default on the Mac
+   tool): the class the CPU threads take when nobody is using the Mac and it is not busy. HV_EFFICIENCY_HOLD_MS: how
+   long input keeps them fast (3000). HV_EFFICIENCY_UP / _DOWN: busy CPU threads, smoothed, at which they go fast
+   without input (4.0: on efficiency cores the same work takes about twice the CPU time) and below which they go back
+   (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). */
+int hv_qos_base = QOS_CLASS_DEFAULT;
+
+static void qos_init(HvMachine *m) {
+    HvQos *q = &m->qos;
+    const char *e = getenv("HV_EFFICIENCY");
+#if TARGET_OS_IPHONE
+    if (!e) e = "background";
+#endif
+    q->on = 1;
+    if (e && !strcmp(e, "background")) q->slow = QOS_CLASS_BACKGROUND;
+    else if (e && !strcmp(e, "utility")) q->slow = QOS_CLASS_UTILITY;
+    else q->on = 0;
+    const char *v;
+    q->hold = (uint64_t)((v = getenv("HV_EFFICIENCY_HOLD_MS")) ? atoi(v) : 3000) * 24000;
+    q->settle = (uint64_t)((v = getenv("HV_EFFICIENCY_SETTLE_MS")) ? atoi(v) : 2000) * 24000;
+    q->period = 100 * 24000; /* 100 ms */
+    q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 4.0;
+    q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 1.5;
+    /* Fast for the start (HV_EFFICIENCY_GRACE_S, 90): a boot is busy from the start, and long stretches of it run on
+       one CPU, which never looks busy enough to go fast for load. */
+    q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
+    q->want = HV_QOS_FAST;
+}
+
+/* Slow -> fast: input, the start (grace), or more busy CPU threads than the efficiency cores carry (up, measured
+   there). Fast -> slow: no input, and busy below down (measured on the performance cores) for settle. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input) {
+    if (now < q->grace_until) input = 1;
+    if (busy >= q->down) q->low_since = 0; /* input does not restart it: idle through an input's hold, slow at its end */
+    else if (!q->low_since) q->low_since = now;
+    if (q->want == HV_QOS_SLOW) {
+        if (input || busy >= q->up) q->want = HV_QOS_FAST;
+    } else if (!input && q->low_since && now - q->low_since >= q->settle) {
+        q->want = HV_QOS_SLOW;
+    }
+    if (q->want == HV_QOS_FAST) q->why = input ? 0 : 1;
+    return q->want;
+}
+
+/* One CPU at a time (eval_at taken with a compare-and-swap) measures how busy the CPU threads were; each CPU thread
+   then moves itself, as only a thread can (pthread_set_qos_class_self_np). */
+void hv_qos_follow(HvCpu *cpu, uint64_t now) {
+    HvMachine *m = cpu->m;
+    HvQos *q = &m->qos;
+    uint64_t due = __atomic_load_n(&q->eval_at, __ATOMIC_RELAXED);
+    if (now >= due && __atomic_compare_exchange_n(&q->eval_at, &due, now + q->period, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        uint64_t dt = q->last_eval ? now - q->last_eval : 0;
+        double busy_ns = 0;
+        for (int i = 0; i < m->ncpus && i < 8; i++) {
+            mach_port_t t = m->percpu[i].thread;
+            if (!t) continue;
+            thread_basic_info_data_t ti;
+            mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
+            uint64_t ns = ((uint64_t)ti.user_time.seconds + (uint64_t)ti.system_time.seconds) * 1000000000ull +
+                          ((uint64_t)ti.user_time.microseconds + (uint64_t)ti.system_time.microseconds) * 1000ull;
+            if (q->cpu_ns[i] && ns >= q->cpu_ns[i]) busy_ns += (double)(ns - q->cpu_ns[i]);
+            q->cpu_ns[i] = ns;
+        }
+        if (!q->last_eval) q->grace_until = now + q->grace;
+        q->last_eval = now;
+        if (dt) {
+            double busy = busy_ns / ((double)dt * 125.0 / 3.0); /* 24 MHz ticks to ns */
+            double a = (double)dt / (12000000.0 + (double)dt); /* about half a second */
+            q->busy += (busy - q->busy) * a;
+            int before = q->want, why = q->why;
+            q->ticks[before == HV_QOS_SLOW ? 2 : why] += dt;
+            int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
+            if (hv_qos_decide(q, now, q->busy, input) != before) q->switches++;
+        }
+    }
+    int want = __atomic_load_n(&q->want, __ATOMIC_RELAXED);
+    HvPerCpu *p = cpu->pc_state;
+    if (want != p->qos_have) {
+        pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : (qos_class_t)hv_qos_base, 0);
+        p->qos_have = want;
+        hv_cpu_stats(cpu)->qos_moves++;
+    }
+}
+
+/* Any thread, on every input event: the CPUs go fast as each next looks (an input's interrupt wakes one at once). */
+void hv_qos_input(HvMachine *m) {
+    if (!m->qos.on) return;
+    __atomic_store_n(&m->qos.input_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST) {
+        m->qos.why = 0;
+        __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
+    }
+}
+
 static int init_rest(HvMachine *m) {
+    qos_init(m);
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;

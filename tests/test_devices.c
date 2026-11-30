@@ -1083,6 +1083,30 @@ static void test_gic_private_sources(void) {
     }
 }
 
+/* Efficiency cores: input keeps the CPUs fast for its hold; with none, they go slow unless busy beyond what the
+   efficiency cores carry, and come back only after settling below the lower mark. */
+static void test_qos_policy(void) {
+    uint64_t s = 24000000ull;
+    HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .want = HV_QOS_FAST, .grace_until = 5 * s};
+    check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0), HV_QOS_FAST);
+    check("qos: busy start stays fast", hv_qos_decide(&q, 4 * s, 4.5, 0), HV_QOS_FAST);
+    check("qos: busy after the start stays fast", hv_qos_decide(&q, 6 * s, 2.0, 0), HV_QOS_FAST);
+    check("qos: for load", (uint64_t)q.why, 1);
+    check("qos: not before settling", hv_qos_decide(&q, 7 * s, 1.0, 0), HV_QOS_FAST);
+    check("qos: settled goes slow", hv_qos_decide(&q, 9 * s, 1.0, 0), HV_QOS_SLOW);
+    check("qos: light load stays slow", hv_qos_decide(&q, 10 * s, 3.5, 0), HV_QOS_SLOW);
+    check("qos: input goes fast", hv_qos_decide(&q, 11 * s, 0.2, 1), HV_QOS_FAST);
+    check("qos: for input", (uint64_t)q.why, 0);
+    check("qos: idle during input stays fast", hv_qos_decide(&q, 13 * s, 0.2, 1), HV_QOS_FAST);
+    check("qos: idle long enough after input goes slow", hv_qos_decide(&q, 14 * s, 0.2, 0), HV_QOS_SLOW);
+    check("qos: heavy load goes fast", hv_qos_decide(&q, 20 * s, 4.2, 0), HV_QOS_FAST);
+    check("qos: moderate load stays fast", hv_qos_decide(&q, 25 * s, 2.0, 0), HV_QOS_FAST);
+    check("qos: low but not settled", hv_qos_decide(&q, 26 * s, 1.2, 0), HV_QOS_FAST);
+    check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0), HV_QOS_FAST);
+    check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0), HV_QOS_FAST);
+    check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0), HV_QOS_SLOW);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (hv_machine_init(&m, 4 << 20) != 0) return 1;
@@ -1118,6 +1142,7 @@ int main(void) {
     test_mouse_report();
     test_virtio_balloon();
     test_aes();
+    test_qos_policy();
     /* MSI frame: valid type register, doorbell pends the INTID */
     check("msi type valid", rd32(VMAPPLE_GIC_MSI + 8) >> 31, 1);
     check("msi base", (rd32(VMAPPLE_GIC_MSI + 8) >> 16) & 0x1fff, VMAPPLE_MSI_BASE);
