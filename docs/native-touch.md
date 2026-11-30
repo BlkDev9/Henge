@@ -21,6 +21,20 @@ The setting is saved. The USB path needs neither Accessibility nor Input
 Monitoring permission. Details reports connection failures and falls back to
 trackpad mode. Transport timeouts retry after the helper reconnects.
 
+## When it does not connect
+
+Details › Touch input names the last state, and Henge's log carries every change as a
+`native touch:` line with the helper's epoch. If it says the touch helper did not
+respond, the sharing agent is running but its companion is not: run the Helper Update
+Command again, then log out and back in so the LaunchAgent starts the new bundle (or
+`launchctl kickstart -k gui/$(id -u)/com.henge.agent`). If it says the Mac could not
+connect its touchscreen, the USB half failed: in the Mac,
+`log show --last 5m --predicate 'process == "henge-touch-agent"'` has the helper's own
+reason (`setup failed: …`), and the engine's side is in Henge's log as
+`hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
+that show the guest enumerating the device. A setup that times out is retried three
+times before the state stays put.
+
 ## Behaviour
 
 Contacts are normalized to the displayed guest image, including zoom. The

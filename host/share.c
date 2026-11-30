@@ -757,6 +757,11 @@ static int serve_henge(Conn *c, Request *r) {
         free(body);
         if (!valid) return respond_empty(c, r, 400, "Bad Request");
         int accepted = action == 2 ? hv_native_touch_usb_mapped(generation) : hv_native_touch_usb_connect(generation, action);
+        /* The helper's half of the negotiation, in the same log as the engine's: a refusal
+           here (an expired epoch, or touch just turned off) is why nothing follows. */
+        fprintf(stderr, "hengevm: native touch: %s %s (gen %u, epoch %u, status %d)\n",
+                action == 2 ? "mapping" : action ? "connect" : "disconnect", accepted ? "accepted" : "refused",
+                generation, hv_native_touch_epoch(), hv_native_touch_status());
         if (!accepted) return respond_empty(c, r, 409, "Conflict");
         return respond_empty(c, r, 204, "No Content");
     }
@@ -766,8 +771,15 @@ static int serve_henge(Conn *c, Request *r) {
         if (!body) return -1;
         if (length != 36) { free(body); return respond_empty(c, r, 400, "Bad Request"); }
         uint32_t generation = (uint32_t)body[0] | (uint32_t)body[1] << 8 | (uint32_t)body[2] << 16 | (uint32_t)body[3] << 24;
+        uint8_t contacts = body[4 + 31];
         int accepted = hv_native_touch_usb_report(generation, body + 4);
         free(body);
+        static int reports_logged;
+        if (reports_logged < 4) { /* then at 60-120 a second it would fill the log */
+            reports_logged++;
+            fprintf(stderr, "hengevm: native touch: report %s, %d contacts (gen %u)\n",
+                    accepted ? "accepted" : "refused", (int)contacts, generation);
+        }
         return accepted ? respond_empty(c, r, 204, "No Content") : respond_empty(c, r, 409, "Conflict");
     }
     if (!strcmp(what, "native-touch") && !strcmp(r->method, "GET")) {

@@ -10,22 +10,36 @@ final class NativeTouchSession {
     private(set) var ready = false
     private(set) var status: Int32 = 0
     private static let preferenceKey = "nativeTouchRequested"
+    /// A setup that runs out of time is tried again this many times: the Mac has to
+    /// enumerate the USB device inside the helper's window, and an emulated macOS
+    /// that is busy can miss it once. Permission and version failures are not retried.
+    private static let setupRetries = 3
     private let defaults: UserDefaults
     private let now: () -> TimeInterval
     private var attempted = false
     private var wasActive = false
     private var retryAfter: TimeInterval?
+    private var retries = 0
+    /// What the log has already been told, so a status that does not change is said once.
+    private var toldStatus: Int32 = -1
+    private var toldRequest: Bool?
 
     init(defaults: UserDefaults = .standard,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
         self.now = now
         requested = defaults.bool(forKey: Self.preferenceKey)
+        // The companion travels in the app bundle, and the helper update command installs it
+        // from there. Without it the Mac's helper has nothing to launch, and nothing else says so.
+        let package = Bundle.main.path(forResource: "henge-touch-agent.tar", ofType: "gz")
+        HengeLog.log("input", "native touch: requested \(requested), helper package \(package == nil ? "missing" : "present")")
     }
 
     func changedRequest() {
         stop()
         status = 0
+        retries = 0
+        HengeLog.log("input", "native touch: \(requested ? "on" : "off")")
     }
 
     func poll(active: Bool, helperRunning: Bool) {
@@ -41,6 +55,7 @@ final class NativeTouchSession {
             if attempted { stop() }
             wasActive = true
             status = 1
+            logStatus(status, "the Mac's sharing helper is not connected")
             return
         }
         if let retryAfter {
@@ -50,13 +65,20 @@ final class NativeTouchSession {
         }
         if !attempted {
             attempted = true
-            hv_native_touch_enable(1)
+            let epoch = hv_native_touch_enable(1)
+            HengeLog.log("input", "native touch: asked the Mac's helper, epoch \(epoch)")
         }
         status = hv_native_touch_status()
         ready = status == 2
-        // Only transport timeouts are transient. Permission and device errors
+        if status == 2 { retries = 0 }
+        // Only timeouts are transient. Permission and device errors
         // remain visible until the user changes the setup or reconnects.
         if status == 6 { retryAfter = now() + 2 }
+        if status == 5, retries < Self.setupRetries {
+            retries += 1
+            retryAfter = now() + 3
+        }
+        logStatus(status)
     }
 
     func stop() {
@@ -65,5 +87,27 @@ final class NativeTouchSession {
         attempted = false
         wasActive = false
         retryAfter = nil
+    }
+
+    /// The guest's helper is otherwise invisible: a status that never changes looks the
+    /// same as a helper that never started, so every change goes to the log with its epoch.
+    private func logStatus(_ status: Int32, _ note: String? = nil) {
+        guard status != toldStatus || requested != toldRequest else { return }
+        toldStatus = status
+        toldRequest = requested
+        HengeLog.log("input", "native touch: \(Self.describe(status)) (epoch \(hv_native_touch_epoch())\(note.map { "; \($0)" } ?? ""))")
+    }
+
+    private static func describe(_ status: Int32) -> String {
+        switch status {
+        case 0: return "off"
+        case 1: return "waiting for the Mac's helper"
+        case 2: return "ready"
+        case 3: return "the Mac is older than 27.2"
+        case 4: return "Accessibility is not allowed in the Mac"
+        case 5: return "the Mac could not connect its touchscreen"
+        case 6: return "the Mac's touch helper did not answer"
+        default: return "status \(status)"
+        }
     }
 }
