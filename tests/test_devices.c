@@ -1087,24 +1087,34 @@ static void test_gic_private_sources(void) {
    efficiency cores carry, and come back only after settling below the lower mark. */
 static void test_qos_policy(void) {
     uint64_t s = 24000000ull;
-    HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .want = HV_QOS_FAST, .grace_until = 5 * s};
-    check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0), HV_QOS_FAST);
-    check("qos: busy start stays fast", hv_qos_decide(&q, 4 * s, 4.5, 0), HV_QOS_FAST);
-    check("qos: busy after the start stays fast", hv_qos_decide(&q, 6 * s, 2.0, 0), HV_QOS_FAST);
+    HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
+    check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy start stays fast", hv_qos_decide(&q, 4 * s, 4.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy after the start stays fast", hv_qos_decide(&q, 6 * s, 2.0, 0.0, 0), HV_QOS_FAST);
     check("qos: for load", (uint64_t)q.why, 1);
-    check("qos: not before settling", hv_qos_decide(&q, 7 * s, 1.0, 0), HV_QOS_FAST);
-    check("qos: settled goes slow", hv_qos_decide(&q, 9 * s, 1.0, 0), HV_QOS_SLOW);
-    check("qos: light load stays slow", hv_qos_decide(&q, 10 * s, 3.5, 0), HV_QOS_SLOW);
-    check("qos: input goes fast", hv_qos_decide(&q, 11 * s, 0.2, 1), HV_QOS_FAST);
+    check("qos: not before settling", hv_qos_decide(&q, 7 * s, 1.0, 0.0, 0), HV_QOS_FAST);
+    check("qos: settled goes slow", hv_qos_decide(&q, 9 * s, 1.0, 0.0, 0), HV_QOS_SLOW);
+    check("qos: light load stays slow", hv_qos_decide(&q, 10 * s, 3.5, 0.0, 0), HV_QOS_SLOW);
+    check("qos: input goes fast", hv_qos_decide(&q, 11 * s, 0.2, 0.0, 1), HV_QOS_FAST);
     check("qos: for input", (uint64_t)q.why, 0);
-    check("qos: idle during input stays fast", hv_qos_decide(&q, 13 * s, 0.2, 1), HV_QOS_FAST);
-    check("qos: idle long enough after input goes slow", hv_qos_decide(&q, 14 * s, 0.2, 0), HV_QOS_SLOW);
-    check("qos: heavy load goes fast", hv_qos_decide(&q, 20 * s, 4.2, 0), HV_QOS_FAST);
-    check("qos: moderate load stays fast", hv_qos_decide(&q, 25 * s, 2.0, 0), HV_QOS_FAST);
-    check("qos: low but not settled", hv_qos_decide(&q, 26 * s, 1.2, 0), HV_QOS_FAST);
-    check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0), HV_QOS_FAST);
-    check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0), HV_QOS_FAST);
-    check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0), HV_QOS_SLOW);
+    check("qos: idle during input stays fast", hv_qos_decide(&q, 13 * s, 0.2, 0.0, 1), HV_QOS_FAST);
+    check("qos: idle long enough after input goes slow", hv_qos_decide(&q, 14 * s, 0.2, 0.0, 0), HV_QOS_SLOW);
+    check("qos: heavy load goes fast", hv_qos_decide(&q, 20 * s, 4.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: moderate load stays fast", hv_qos_decide(&q, 25 * s, 2.0, 0.0, 0), HV_QOS_FAST);
+    check("qos: low but not settled", hv_qos_decide(&q, 26 * s, 1.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0.0, 0), HV_QOS_FAST);
+    check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0.0, 0), HV_QOS_SLOW);
+    /* A foreground thread filling a CPU: back from slow at once, held fast until it drops below thread_keep. */
+    HvQos r = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_SLOW};
+    check("qos thread: a thread at half a CPU stays slow", hv_qos_decide(&r, 1 * s, 0.8, 0.5, 0), HV_QOS_SLOW);
+    check("qos thread: a thread filling a CPU goes fast", hv_qos_decide(&r, 2 * s, 1.0, 0.95, 0), HV_QOS_FAST);
+    check("qos thread: for load", (uint64_t)r.why, 1);
+    check("qos thread: held while above keep", hv_qos_decide(&r, 10 * s, 0.6, 0.4, 0), HV_QOS_FAST);
+    check("qos thread: below keep, not settled", hv_qos_decide(&r, 11 * s, 0.6, 0.2, 0), HV_QOS_FAST);
+    check("qos thread: below keep and settled goes slow", hv_qos_decide(&r, 13 * s, 0.6, 0.2, 0), HV_QOS_SLOW);
+    hv_qos_decide(&r, 14 * s, 0.6, 0.92, 1);
+    check("qos thread: filling a CPU while fast holds it", hv_qos_decide(&r, 30 * s, 0.6, 0.5, 0), HV_QOS_FAST);
     /* The guest thread's QoS: thep_qos (effective_policy bits 16..14) when set, else from the base priority. */
     check("guest qos: background policy", (uint64_t)hv_guest_qos(2u << 14 | 0x6, 81), 2);
     check("guest qos: utility policy", (uint64_t)hv_guest_qos(3u << 14, 4), 3);

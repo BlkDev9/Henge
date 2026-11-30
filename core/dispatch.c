@@ -946,8 +946,9 @@ static void print_stats(HvCpu *cpu) {
             double t[3], all = 0;
             for (int k = 0; k < 3; k++) all += t[k] = (double)(q->ticks[k] - last_t[k]), last_t[k] = q->ticks[k];
             if (all <= 0) all = 1;
-            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f, in foreground work %.2f; switches %llu, thread moves %.0f/s\n",
-                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, q->busy_fg, (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
+            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f, in foreground work %.2f, busiest foreground thread %.0f%% of a CPU%s; switches %llu, thread moves %.0f/s\n",
+                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, q->busy_fg, q->top_pm / 10.0, q->held ? " (holding fast)" : "",
+                    (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
             last_sw = q->switches;
         }
         if (m->ncpus > 1) {

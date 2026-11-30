@@ -278,9 +278,18 @@ typedef struct HvQos {
     uint64_t qos_seen[8];        /* at the last evaluation */
     double fg_w, all_w;          /* foreground and all samples per evaluation, smoothed like busy */
     double busy_fg;              /* busy times the foreground share: what the decision uses */
+    /* One foreground guest thread running nearly all the time (a video decoder, a script, a compile step) is work
+       someone waits for, however few CPUs are busy: it brings the CPUs back from the efficiency cores, and keeps
+       them fast while it stays above thread_keep. The kicker measures each guest thread's share of a second. */
+    double thread_up, thread_keep; /* HV_EFFICIENCY_THREAD_UP (0.9) / _KEEP (0.35): of one CPU */
+    int held;                    /* fast for such a thread */
+    uint32_t top_pm;             /* the busiest foreground guest thread in the last second, per mille (kicker) */
+    uint64_t sampled_at, win_start; /* kicker: the last sampling round, the start of this second */
+    struct { uint64_t thread, ticks; } thr[64]; /* kicker: foreground time per guest thread this second */
 } HvQos;
-/* The state machine on its own (tests): what to want now, given busy CPU threads and whether input is recent. */
-int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input);
+/* The state machine on its own (tests): what to want now, given busy CPU threads, the busiest foreground guest
+   thread's share of a CPU and whether input is recent. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input);
 
 /* One guest instruction's MRS/MSR/SYS count: reg is the encoding, with bit 16 set for a write. */
 typedef struct HvRegSite {

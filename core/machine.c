@@ -72,7 +72,8 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
    (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). Busy counts only the guest's foreground work, the share of the
    CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
    chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
-   on a Mac they would run on its efficiency cores too. 0 counts everything. */
+   on a Mac they would run on its efficiency cores too. 0 counts everything. HV_EFFICIENCY_THREAD_UP / _KEEP: see
+   HvQos.thread_up. */
 int hv_qos_base = QOS_CLASS_DEFAULT;
 
 static void qos_init(HvMachine *m) {
@@ -95,17 +96,22 @@ static void qos_init(HvMachine *m) {
        one CPU, which never looks busy enough to go fast for load. */
     q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
     q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
+    q->thread_up = (v = getenv("HV_EFFICIENCY_THREAD_UP")) ? atof(v) : 0.9;
+    q->thread_keep = (v = getenv("HV_EFFICIENCY_THREAD_KEEP")) ? atof(v) : 0.35;
     q->want = HV_QOS_FAST;
 }
 
-/* Slow -> fast: input, the start (grace), or more busy CPU threads than the efficiency cores carry (up, measured
-   there). Fast -> slow: no input, and busy below down (measured on the performance cores) for settle. */
-int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input) {
+/* Slow -> fast: input, the start (grace), more busy CPU threads than the efficiency cores carry (up, measured
+   there), or a foreground guest thread running nearly all the time (thread_up). Fast -> slow: no input, busy below
+   down (measured on the performance cores) for settle, and no such thread still above thread_keep. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input) {
     if (now < q->grace_until) input = 1;
-    if (busy >= q->down) q->low_since = 0; /* input does not restart it: idle through an input's hold, slow at its end */
+    if (top >= q->thread_up) q->held = 1; /* fast or slow: a thread that fills a CPU */
+    else if (top < q->thread_keep) q->held = 0;
+    if (busy >= q->down || q->held) q->low_since = 0; /* input does not restart it: idle through an input's hold, slow at its end */
     else if (!q->low_since) q->low_since = now;
     if (q->want == HV_QOS_SLOW) {
-        if (input || busy >= q->up) q->want = HV_QOS_FAST;
+        if (input || busy >= q->up || q->held) q->want = HV_QOS_FAST;
     } else if (!input && q->low_since && now - q->low_since >= q->settle) {
         q->want = HV_QOS_SLOW;
     }
@@ -152,7 +158,8 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             int before = q->want, why = q->why;
             q->ticks[before == HV_QOS_SLOW ? 2 : why] += dt;
             int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
-            if (hv_qos_decide(q, now, q->busy_fg, input) != before) q->switches++;
+            double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
+            if (hv_qos_decide(q, now, q->busy_fg, top, input) != before) q->switches++;
         }
     }
     int want = __atomic_load_n(&q->want, __ATOMIC_RELAXED);
@@ -195,7 +202,8 @@ static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
     return 0;
 }
 
-static void proc_sample(HvCpu *cpu) {
+/* w: the time since the last sampling round (ticks), which this sample stands for. */
+static void proc_sample(HvCpu *cpu, uint64_t w) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
     static uint64_t offs[5];
@@ -239,8 +247,19 @@ static void proc_sample(HvCpu *cpu) {
             qos = hv_guest_qos(policy, base_pri);
     }
     if (!idle) { /* only the kicker writes these */
-        uint64_t *c = &cpu->m->qos.qos_n[qos];
+        HvQos *q = &cpu->m->qos;
+        uint64_t *c = &q->qos_n[qos];
         __atomic_store_n(c, *c + 1, __ATOMIC_RELAXED);
+        if ((!qos || qos >= q->fg_qos) && thread >> 48 == 0xffff) { /* this foreground thread's time this second */
+            uint32_t h = (uint32_t)((thread >> 4) * 0x9e3779b97f4a7c15ull >> 58);
+            for (int k = 0; k < 64; k++) {
+                int i = (int)((h + (uint32_t)k) & 63);
+                if (q->thr[i].thread == thread || !q->thr[i].thread) {
+                    q->thr[i].thread = thread, q->thr[i].ticks += w;
+                    break;
+                }
+            }
+        }
     }
     if (name[0] == '?') proc = 0;
     int el1 = cpu->el != 0, low = qos >= 1 && qos <= 3;
@@ -263,8 +282,24 @@ static void proc_sample(HvCpu *cpu) {
 }
 
 void hv_proc_sample_all(HvMachine *m) {
+    HvQos *q = &m->qos;
+    uint64_t now = mach_absolute_time();
+    /* Each sample stands for the time since the last round; after the kicker slept (every CPU idle), 10 ms at most. */
+    uint64_t w = q->sampled_at ? now - q->sampled_at : 4 * 24000;
+    if (w > 10 * 24000) w = 10 * 24000;
+    q->sampled_at = now;
     for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i]);
+        if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i], w);
+    if (!q->win_start) q->win_start = now;
+    if (now - q->win_start >= 24000000) { /* a second: publish its busiest foreground thread, start the next */
+        uint64_t top = 0;
+        for (int i = 0; i < 64; i++)
+            if (q->thr[i].ticks > top) top = q->thr[i].ticks;
+        uint64_t pm = top * 1000 / (now - q->win_start);
+        __atomic_store_n(&q->top_pm, (uint32_t)(pm > 1000 ? 1000 : pm), __ATOMIC_RELAXED);
+        memset(q->thr, 0, sizeof q->thr);
+        q->win_start = now;
+    }
 }
 
 /* Any thread, on every input event: the CPUs go fast as each next looks (an input's interrupt wakes one at once). */
