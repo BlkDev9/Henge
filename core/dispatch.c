@@ -475,7 +475,9 @@ static int host_wfe_wakes(void) {
 static int wait_for_event(HvCpu *cpu);
 
 static uint32_t wfe_unmonitored(HvCpu *cpu) {
+    cpu->pc_state->in_wait = 1;
     if (wait_for_event(cpu) && cpu->m->stats_interval) hv_cpu_stats(cpu)->wfe_idle++;
+    cpu->pc_state->in_wait = 0;
     return 0;
 }
 
@@ -489,7 +491,9 @@ void hv_isr_poll_wait(HvCpu *cpu) {
     static int off = -1;
     if (off < 0) off = getenv("HV_WFE_SPIN") || getenv("HV_WFE_LEAVE") || getenv("HV_ISR_NO_WAIT");
     if (off || !cpu->pc_state || cpu->m->big_lock_on) return;
+    cpu->pc_state->in_wait = 1;
     if (wait_for_event(cpu) && cpu->m->stats_interval) hv_cpu_stats(cpu)->isr_waits++;
+    cpu->pc_state->in_wait = 0;
 }
 
 /* Returns 0 at once if a line is up, else 1 once it has waited. */
@@ -541,6 +545,7 @@ static uint32_t wfe(HvCpu *cpu) {
     int sleep_ok = host_wfe_wakes();
     uint64_t deadline = mach_absolute_time() + 24 * 50; /* 50 us at 24 MHz */
     if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wfe_waits++;
+    if (cpu->pc_state) cpu->pc_state->in_wait = 1;
     for (;;) {
         uint64_t v;
         switch (size) { /* LDAXR arms the host monitor too, so the WFE below wakes on a write */
@@ -557,6 +562,7 @@ static uint32_t wfe(HvCpu *cpu) {
         if (sleep_ok) __asm__ volatile("wfe" ::: "memory");
         else __asm__ volatile("yield" ::: "memory");
     }
+    if (cpu->pc_state) cpu->pc_state->in_wait = 0;
     __asm__ volatile("clrex" ::: "memory");
     return 0;
 }
@@ -1119,6 +1125,43 @@ static void print_stats(HvCpu *cpu) {
         sites[bi].n = 0;
     }
     if (nsites) fputc('\n', stderr);
+    {
+        /* Which guest processes the CPUs ran (hv_proc_sample), by name, all CPUs together. */
+        static HvProcSample all[HV_MAX_CPUS * HV_PROC_SLOTS];
+        int nall = 0;
+        uint64_t total = 0;
+        for (int i = 0; i < HV_MAX_CPUS; i++) {
+            const HvProcSample *t = __atomic_load_n(&m->percpu[i].procs, __ATOMIC_ACQUIRE);
+            for (int k = 0; t && k < HV_PROC_SLOTS; k++) {
+                uint32_t n = __atomic_load_n(&t[k].n, __ATOMIC_ACQUIRE);
+                if (!n) continue;
+                int j = 0;
+                while (j < nall && strncmp(all[j].name, t[k].name, sizeof all[j].name)) j++;
+                if (j == nall) {
+                    memcpy(all[nall].name, t[k].name, sizeof all[nall].name);
+                    all[nall].name[sizeof all[nall].name - 1] = 0;
+                    all[nall].n = all[nall].el1 = 0;
+                    nall++;
+                }
+                all[j].n += n, all[j].el1 += t[k].el1;
+                total += n;
+            }
+        }
+        __atomic_fetch_add(&m->proc_gen, 1, __ATOMIC_RELAXED);
+        if (total) {
+            fprintf(stderr, "   guest processes running (%.0f samples/s, about 4 CPU-ms each):", (double)total / dt);
+            for (int k = 0; k < 10; k++) {
+                int bi = -1;
+                for (int j = 0; j < nall; j++)
+                    if (all[j].n && (bi < 0 || all[j].n > all[bi].n)) bi = j;
+                if (bi < 0) break;
+                fprintf(stderr, "%s %s %.0f%% (kernel %.0f%%)", k ? "," : "", all[bi].name, 100.0 * all[bi].n / (double)total,
+                        100.0 * all[bi].el1 / (double)all[bi].n);
+                all[bi].n = 0;
+            }
+            fputc('\n', stderr);
+        }
+    }
     *last = *s;
     m->stats_last = now;
     hv_fp_enter(cpu);

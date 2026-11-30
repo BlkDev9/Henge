@@ -375,7 +375,11 @@ static void *kicker_thread(void *unused) {
             if (atomic_load(&kicker_stopped)) break;
         }
         usleep(1000);
-        if (any_cpu_active()) hv_machine_kick_all(&m);
+        if (any_cpu_active()) {
+            hv_machine_kick_all(&m);
+            static unsigned kicks;
+            if (m.stats_interval && !(++kicks & 3)) hv_proc_sample_all(&m); /* --stats: which guest processes the CPUs run */
+        }
     }
     return NULL;
 }

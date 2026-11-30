@@ -231,7 +231,21 @@ typedef struct HvPerCpu {
     struct HvRegSite *reg_sites;
     uint32_t reg_site_gen;
     int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: the class this CPU's thread last asked for */
+    /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
+    struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
+    uint32_t proc_gen;
+    int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
 } HvPerCpu;
+
+/* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel. */
+typedef struct HvProcSample {
+    uint64_t proc;
+    char name[24];
+    uint32_t n, el1;
+} HvProcSample;
+#define HV_PROC_SLOTS 32
+/* --stats: the kicker, about once a millisecond: which guest process each running CPU has (not one asleep in WFI). */
+void hv_proc_sample_all(struct HvMachine *m);
 
 /* Efficiency cores (hv_qos_check). An iPad runs a thread of the guest's CPUs on a performance core at full clock: the
    iPad logs of builds 150-156 show the process drawing 5-6 W whether the Mac used one core or six, about 4 J per
@@ -318,6 +332,7 @@ typedef struct HvMachine {
     HvStats stats, last_stats;
     uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
     uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
+    uint32_t proc_gen;        /* the same for the CPUs' procs */
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */

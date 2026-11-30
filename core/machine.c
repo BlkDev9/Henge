@@ -150,6 +150,88 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
     }
 }
 
+/* --stats: which guest process each CPU is running, sampled by the kicker every fourth millisecond while the CPU is
+   active (one asleep in WFI is not: the samples are the CPUs' running time). xnu keeps the current thread in
+   TPIDR_EL1; from it thread->t_tro->tro_proc->p_name. HV_PROC_OFFS=t_tro,tro_proc,p_name: the offsets, macOS 15.6.1
+   (24G90) by default (current_thread_ro, current_proc and proc_selfname there). A name that is not plain text counts
+   as "?": other versions need their own offsets. */
+static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
+    uint8_t *o = out;
+    while (n) {
+        HvWalk w;
+        hv_mmu_walk(cpu, va, HV_ACC_READ, 1, &w);
+        if (w.fsc) return -1;
+        HvRam *ram = hv_ram_lookup(cpu->m, w.pa);
+        size_t in_page = (size_t)(0x4000 - (va & 0x3fff));
+        size_t k = n < in_page ? n : in_page;
+        if (!ram || w.pa < ram->pa || w.pa - ram->pa + k > ram->size) return -1;
+        memcpy(o, ram->host + (w.pa - ram->pa), k);
+        o += k, va += k, n -= k;
+    }
+    return 0;
+}
+
+static void proc_sample(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    static uint64_t offs[3];
+    static int got;
+    if (!got) {
+        offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd;
+        const char *e = getenv("HV_PROC_OFFS");
+        if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&offs[0], (long long *)&offs[1], (long long *)&offs[2]);
+        got = 1;
+    }
+    HvProcSample *t = p->procs;
+    if (!t) {
+        if (!(t = calloc(HV_PROC_SLOTS, sizeof *t))) return;
+        __atomic_store_n(&p->procs, t, __ATOMIC_RELEASE);
+    }
+    uint32_t gen = __atomic_load_n(&cpu->m->proc_gen, __ATOMIC_RELAXED);
+    if (p->proc_gen != gen) {
+        for (int i = 0; i < HV_PROC_SLOTS; i++) __atomic_store_n(&t[i].n, 0, __ATOMIC_RELAXED), t[i].el1 = 0, t[i].proc = 0;
+        p->proc_gen = gen;
+    }
+    uint64_t thread = cpu->tpidr_el1, tro = 0, proc = 0;
+    char name[24] = "?";
+    if (__atomic_load_n(&p->in_wait, __ATOMIC_RELAXED)) {
+        strlcpy(name, "(idle wait)", sizeof name); /* the guest's idle loop, waiting in place */
+        proc = 1;
+    } else if (cpu->sctlr_el1 & 1 && thread >> 48 == 0xffff && !read_kva(cpu, thread + offs[0], &tro, 8) && tro >> 48 == 0xffff &&
+        !read_kva(cpu, tro + offs[1], &proc, 8) && proc >> 48 == 0xffff) {
+        char raw[24];
+        if (!read_kva(cpu, proc + offs[2], raw, sizeof raw - 1)) {
+            raw[sizeof raw - 1] = 0;
+            int ok = raw[0] != 0;
+            for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
+            if (ok) memcpy(name, raw, sizeof name);
+        }
+    }
+    if (name[0] == '?') proc = 0;
+    int el1 = cpu->el != 0;
+    uint32_t slot = (uint32_t)((proc >> 4) * 0x9e3779b97f4a7c15ull >> 59);
+    for (int k = 0; k < HV_PROC_SLOTS; k++) {
+        HvProcSample *s = &t[(slot + k) % HV_PROC_SLOTS];
+        if (s->n && s->proc == proc) {
+            __atomic_store_n(&s->n, s->n + 1, __ATOMIC_RELAXED);
+            s->el1 += el1;
+            return;
+        }
+        if (!s->n) {
+            s->proc = proc;
+            memcpy(s->name, name, sizeof s->name);
+            s->el1 = el1;
+            __atomic_store_n(&s->n, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+void hv_proc_sample_all(HvMachine *m) {
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i]);
+}
+
 /* Any thread, on every input event: the CPUs go fast as each next looks (an input's interrupt wakes one at once). */
 void hv_qos_input(HvMachine *m) {
     if (!m->qos.on) return;
@@ -576,6 +658,8 @@ void hv_machine_free(HvMachine *m) {
         m->percpu[i].reg_hist = NULL;
         free(m->percpu[i].reg_sites);
         m->percpu[i].reg_sites = NULL;
+        free(m->percpu[i].procs);
+        m->percpu[i].procs = NULL;
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);
