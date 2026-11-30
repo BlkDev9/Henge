@@ -225,7 +225,19 @@ typedef struct HvPerCpu {
        32 bits), made on first use. */
     HvStats stats __attribute__((aligned(128)));
     uint64_t *reg_hist;
+    /* --stats: where in the guest those MRS/MSR/SYS come from (a few hundred sites, made on first use). This CPU
+       clears it when print_stats has read it (reg_site_gen), so a site that goes quiet leaves. */
+    struct HvRegSite *reg_sites;
+    uint32_t reg_site_gen;
 } HvPerCpu;
+
+/* One guest instruction's MRS/MSR/SYS count: reg is the encoding, with bit 16 set for a write. */
+typedef struct HvRegSite {
+    uint64_t pc;
+    uint32_t reg;
+    uint32_t n;
+} HvRegSite;
+#define HV_REG_SITES 256
 
 /* How a CPU sleeps (HvPerCpu.sleeping), so a wake knows how to end it: on wake_cv (CPU_OFF, or WFI on a host
    without os_sync_wait_on_address), or in WFI on the wake_pending word itself (hv_wfi_on_address). */
@@ -279,6 +291,7 @@ typedef struct HvMachine {
     uint64_t watch_pa;   /* debugging: the same by physical address */
     HvStats stats, last_stats;
     uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
+    uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */

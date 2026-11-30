@@ -476,6 +476,8 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].cid_chunks);
         free(m->percpu[i].reg_hist);
         m->percpu[i].reg_hist = NULL;
+        free(m->percpu[i].reg_sites);
+        m->percpu[i].reg_sites = NULL;
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);

@@ -604,6 +604,36 @@ static void count_reg(HvCpu *cpu, const HvHelperInfo *info) {
         __atomic_store_n(&p->reg_hist, h, __ATOMIC_RELEASE);
     }
     h[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
+    /* Which guest instruction it was. Only this CPU writes its table, and it starts afresh once print_stats has
+       read it: what this CPU counts in between is lost (it is for finding the hot spots, not for totals). */
+    HvRegSite *t = p->reg_sites;
+    if (!t) {
+        if (!(t = calloc(HV_REG_SITES, sizeof *t))) return;
+        __atomic_store_n(&p->reg_sites, t, __ATOMIC_RELEASE);
+    }
+    uint32_t gen = __atomic_load_n(&cpu->m->reg_site_gen, __ATOMIC_RELAXED);
+    if (p->reg_site_gen != gen) {
+        for (int i = 0; i < HV_REG_SITES; i++) __atomic_store_n(&t[i].pc, 0, __ATOMIC_RELAXED);
+        p->reg_site_gen = gen;
+    }
+    uint32_t reg = (info->insn >> 5) & 0xffff;
+    if (info->op == HV_OP_MSR) reg |= 1u << 16;
+    else if (info->op == HV_OP_SYS) reg |= 2u << 16;
+    uint32_t slot = (uint32_t)((info->pc >> 2) * 0x9e3779b97f4a7c15ull >> 56);
+    for (int k = 0; k < 8; k++) {
+        HvRegSite *s = &t[(slot + k) % HV_REG_SITES];
+        uint64_t at = __atomic_load_n(&s->pc, __ATOMIC_RELAXED);
+        if (at == info->pc) {
+            __atomic_store_n(&s->n, s->n + 1, __ATOMIC_RELAXED);
+            return;
+        }
+        if (!at) {
+            s->reg = reg;
+            __atomic_store_n(&s->n, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->pc, info->pc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 }
 
 /* Could this TLBI (just done) change the mapping of pc's page? A page or range
@@ -1050,6 +1080,34 @@ static void print_stats(HvCpu *cpu) {
         reg_hist[bi] = 0;
     }
     memset(reg_hist, 0, sizeof reg_hist);
+    /* Where the busiest of them are in the guest: the same instruction on every CPU counts once. */
+    static HvRegSite sites[HV_MAX_CPUS * HV_REG_SITES];
+    int nsites = 0;
+    for (int i = 0; i < HV_MAX_CPUS; i++) {
+        const HvRegSite *t = __atomic_load_n(&m->percpu[i].reg_sites, __ATOMIC_ACQUIRE);
+        for (int k = 0; t && k < HV_REG_SITES; k++) {
+            uint64_t at = __atomic_load_n(&t[k].pc, __ATOMIC_ACQUIRE);
+            if (!at) continue;
+            uint32_t n = __atomic_load_n(&t[k].n, __ATOMIC_RELAXED);
+            int j = 0;
+            while (j < nsites && sites[j].pc != at) j++;
+            if (j == nsites) sites[nsites++] = (HvRegSite){at, t[k].reg, 0};
+            sites[j].n += n;
+        }
+    }
+    __atomic_fetch_add(&m->reg_site_gen, 1, __ATOMIC_RELAXED);
+    for (int k = 0; k < 8 && nsites; k++) {
+        int bi = 0;
+        for (int j = 1; j < nsites; j++)
+            if (sites[j].n > sites[bi].n) bi = j;
+        if (!sites[bi].n) break;
+        uint32_t r = sites[bi].reg & 0xffff;
+        const char *how = sites[bi].reg >> 17 ? "op" : sites[bi].reg >> 16 ? "write" : "read";
+        fprintf(stderr, "%s S%u_%u_C%u_C%u_%u %s at %llx %.0f/s", k ? "," : "   busiest sites:", r >> 14, (r >> 11) & 7,
+                (r >> 7) & 15, (r >> 3) & 15, r & 7, how, (unsigned long long)sites[bi].pc, (double)sites[bi].n / dt);
+        sites[bi].n = 0;
+    }
+    if (nsites) fputc('\n', stderr);
     *last = *s;
     m->stats_last = now;
     hv_fp_enter(cpu);
