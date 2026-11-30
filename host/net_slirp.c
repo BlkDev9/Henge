@@ -385,9 +385,12 @@ void hv_net_detach(void) {
         net->transmit = NULL;
         if (machine->stats_interval && net->rx_frames)
             fprintf(stderr, "hengevm: network delivered %llu Ethernet frames in %llu guest receive buffers, "
-                    "peak %d host sockets, reused subscriptions for %llu of %llu waits\n",
+                    "peak %d host sockets, reused subscriptions for %llu of %llu waits; sent %llu frames, "
+                    "%llu checksummed here, %llu of many segments\n",
                     (unsigned long long)net->rx_frames, (unsigned long long)net->rx_buffers, wait_stats.peak_sockets,
-                    (unsigned long long)wait_stats.reused, (unsigned long long)wait_stats.waits);
+                    (unsigned long long)wait_stats.reused, (unsigned long long)wait_stats.waits,
+                    (unsigned long long)net->tx_frames, (unsigned long long)net->tx_checksums,
+                    (unsigned long long)net->tx_joined);
     }
     if (slirp) slirp_cleanup(slirp);
     slirp = NULL;

@@ -65,6 +65,8 @@ long henge_vm_balloon(long target_mb);
 uint64_t henge_vm_blocks(void);            /* blocks the CPUs entered */
 uint64_t henge_vm_net_frames(int sent);    /* Ethernet frames out (sent = 1) and in */
 void henge_vm_net_bytes(uint64_t *sent, uint64_t *received); /* byte counts for the running Mac */
+/* Sends the Mac left the checksum of to Henge, and those of many TCP segments it passed on whole. */
+void henge_vm_net_send_offload(uint64_t *checksummed, uint64_t *joined);
 uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
 int henge_vm_cpus_on(void);                /* CPUs the guest has started */
 int henge_vm_guest_el0(void);              /* any CPU running user code right now */

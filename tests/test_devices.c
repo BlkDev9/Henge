@@ -694,6 +694,70 @@ static void test_tcp_receive_offload(int slot, uint64_t bar, uint64_t ring, uint
     check("ordinary packet still intact", memcmp(ram(buf + 12), first, sizeof first), 0);
 }
 
+/* One's complement sum of big-endian 16-bit words, folded. */
+static uint32_t ones_sum(const uint8_t *p, uint32_t n, uint32_t sum) {
+    for (uint32_t i = 0; i + 1 < n; i += 2) sum += (uint32_t)p[i] << 8 | p[i + 1];
+    if (n & 1) sum += (uint32_t)p[n - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return sum;
+}
+
+/* A TCP or UDP checksum over IPv4 that checks out. */
+static int l4_valid(const uint8_t *f, uint32_t len, uint32_t proto) {
+    return ones_sum(f + 34, len - 34, ones_sum(f + 26, 8, proto + len - 34)) == 0xffff;
+}
+
+static void put_ipv4(uint8_t *f, uint8_t proto, uint16_t ip_len) {
+    static const uint8_t eth[14] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x56, 0x08, 0x00};
+    static const uint8_t addrs[8] = {10, 0, 2, 15, 93, 184, 216, 34};
+    memcpy(f, eth, 14);
+    f[14] = 0x45, f[16] = (uint8_t)(ip_len >> 8), f[17] = (uint8_t)ip_len, f[20] = 0x40, f[22] = 64, f[23] = proto;
+    memcpy(f + 26, addrs, 8);
+}
+
+static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8); }
+
+/* The guest leaves its checksums (F_CSUM) and the cutting up of a TCP send (F_HOST_TSO4) to the device. The
+   send goes on whole, its IPv4 length and header checksum and its TCP checksum made right for all of it. */
+static void test_tcp_send_offload(int slot, uint64_t bar, uint64_t ring, uint64_t buf) {
+    setup_virtio_features(slot, bar, ring, 1u | (1u << 11));
+    check("driver negotiated send offload", (board.net->vio.driver_features & 0x801) == 0x801, 1);
+    uint64_t txq = ring + 0x4000, joined = board.net->tx_joined, summed = board.net->tx_checksums;
+    uint8_t *h = ram(buf), *f = h + 12;
+    const uint32_t len = 54 + 1800;
+    memset(h, 0, 12 + len);
+    h[0] = 1, h[1] = 1; /* NEEDS_CSUM, GSO_TCPV4 */
+    put_le16(h + 2, 54), put_le16(h + 4, 1000), put_le16(h + 6, 34), put_le16(h + 8, 16);
+    put_ipv4(f, 6, 0); /* the length of one segment or none: the device sets it */
+    f[34] = 0xc3, f[35] = 0x50, f[36] = 0x01, f[37] = 0xbb, f[41] = 7, f[46] = 0x50, f[47] = 0x18, f[48] = 0x08;
+    f[50] = 0x12, f[51] = 0x34; /* not the checksum */
+    for (uint32_t i = 0; i < 1800; i++) f[54 + i] = (uint8_t)(i * 7 + 3);
+    put_desc(txq, 0, buf, 12 + len, 0, 0);
+    offer(txq, 0);
+    wr16(bar + 0x3000 + 4, 1);
+    check("whole send handed on", sent_len, len);
+    check("IPv4 length of the whole send", sent[16] * 256 + sent[17], len - 14);
+    check("IPv4 header checksum", ones_sum(sent + 14, 20, 0), 0xffff);
+    check("TCP checksum over the whole send", l4_valid(sent, len, 6), 1);
+    check("payload untouched", sent[54 + 1799], (uint8_t)(1799 * 7 + 3));
+    check("counted as many segments", board.net->tx_joined - joined, 1);
+
+    const uint32_t ulen = 42 + 11;
+    memset(h, 0, 12 + ulen);
+    h[0] = 1;
+    put_le16(h + 6, 34), put_le16(h + 8, 6);
+    put_ipv4(f, 17, (uint16_t)(ulen - 14));
+    f[34] = 0xd4, f[35] = 0x31, f[37] = 53, f[39] = (uint8_t)(ulen - 34), f[40] = 0xab;
+    memcpy(f + 42, "hello world", 11);
+    put_desc(txq, 1, buf, 12 + ulen, 0, 0);
+    offer(txq, 1);
+    wr16(bar + 0x3000 + 4, 1);
+    check("UDP datagram handed on", sent_len, ulen);
+    check("UDP checksum finished", l4_valid(sent, ulen, 17), 1);
+    check("a single datagram joins nothing", board.net->tx_joined - joined, 1);
+    check("both checksums finished here", board.net->tx_checksums - summed, 2);
+}
+
 static void test_virtio_net(void) {
     int slot = (int)find_slot(0x1af4, 0x1041, 0);
     check("virtio-net enumerated", slot >= 0 && slot < 32, 1);
@@ -738,6 +802,7 @@ static void test_virtio_net(void) {
     check("RX used length", used_len, 76);
     check("RX byte count", board.net->rx_bytes, 64);
     test_tcp_receive_offload(slot, bar, ring, buf);
+    test_tcp_send_offload(slot, bar, ring, buf);
 }
 
 /* The memory balloon: a new target reaches the driver (config change interrupt), inflated 16 KB pages go back

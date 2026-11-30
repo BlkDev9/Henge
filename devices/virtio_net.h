@@ -13,6 +13,7 @@ typedef struct HvVirtioNet {
     uint64_t tx_frames, rx_frames, rx_dropped;
     uint64_t tx_bytes, rx_bytes; /* Ethernet frames, excluding the virtio header */
     uint64_t rx_buffers;         /* completed receive chains carrying Ethernet data */
+    uint64_t tx_checksums, tx_joined; /* sends whose checksum the device finished, and those of many segments */
     uint8_t rx_group[14 + 65535]; /* scratch for one negotiated IPv4 receive offload */
 } HvVirtioNet;
 
