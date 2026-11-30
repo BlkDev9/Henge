@@ -53,6 +53,8 @@ typedef struct {
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+    uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
+    uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -108,6 +110,7 @@ typedef struct {
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
     uint32_t cur_i;
     uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after copied instructions */
+    uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
     int overflow;
@@ -224,7 +227,8 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
 /* ldr xR, =value. The pool sits after the cold code, so a hot block's literal is a load from a line the data
    cache rarely holds (5% of translated-code samples on the Mac): values that take at most three MOVZ/MOVN/MOVK
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
-   (off: no measured gain on the Mac mix, 2026-11-08). */
+   (off: no measured gain on the Mac mix, 2026-11-08; on the lab desktop's benchmark, 2026-11-30, 20-70% slower, one
+   JavaScriptCore run 11x). */
 static void put_lit(Emit *e, int reg, uint64_t value) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
     e->pool[e->npool] = value;
@@ -976,7 +980,16 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
 }
 
+/* HV_LIVE_BASE=0: load every x6/x7/x15 base from the HvCpu as before (A/B). */
+static int getenv_live_off(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("HV_LIVE_BASE") && !atoi(getenv("HV_LIVE_BASE"));
+    return off;
+}
+
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
+    uint32_t mem_live = e->mem_live;
+    e->mem_live = 0; /* consumed: translate_excl's own accesses come after it has used x6 and x15 */
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
@@ -1014,6 +1027,17 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (!hv_knob[HV_K_TEST3]) used &= ~(1u << 6 | 1u << 7 | 1u << 15);
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);
+    /* A base of x6, x7 or x15 that the instructions copied just before left in its own host register (copy_live): that
+       register is A, as it is, with no load from the HvCpu (a store and its reload on the way to every address); the
+       refill's way back loads it (emit_ool), and the helper reads the HvCpu. Grouped accesses never have such a base. */
+    int live_base = !literal && op.rn != 31 && is_free(op.rn) && (mem_live & (1u << op.rn)) && is_free(s[0]) &&
+                    is_free(s[1]) && is_free(s[2]) && !hv_knob[HV_K_TEST3] && !getenv_live_off();
+    if (live_base) {
+        uint8_t p[3] = {s[0], s[1], s[2]};
+        int o = 1;
+        s[0] = (uint8_t)op.rn;
+        for (int i = 0; i < 3; i++) if (p[i] != op.rn) s[o++] = p[i];
+    }
     int A = s[0], T = s[1], U = s[2];
     uint32_t retry = e->n; /* a refilled TLB miss runs the access again from here */
     spill(e, s, 3);
@@ -1073,7 +1097,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_lit(e, A, pc + op.imm);
     } else {
         if (base_stolen) {
-            put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+            if (!live_base || role) put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
             base = A;
         }
         switch (op.mode) {
@@ -1125,7 +1149,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
+                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
+                     .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
     put(e, LDR_X(U, T, tlb + 24));
     }
@@ -1780,6 +1805,7 @@ static int is_fp_insn(uint32_t insn) {
 /* Returns 1 if the instruction ends the block. */
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     HvInsnKind kind = hv_classify(insn);
+    e->mem_live = e->copy_live;
     if (kind != HV_INSN_COPY) e->copy_live = 0;
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         put_helper(e, pc, insn, HV_OP_FPTRAP);
@@ -1981,10 +2007,11 @@ static void emit_ool(Emit *e) {
         Ool *o = &e->ool[i];
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
-        if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
+            if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
             put(e, B_OP);
-            plink(e, retry, 1, o->retry, 0);
+            plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
@@ -2146,6 +2173,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         if (!g->live || g->first >= ntrans) continue;
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
+        e->copy_live = 0; /* entered from the group's check out of line: x6, x7 and x15 hold nothing of the guest's */
         for (uint32_t i = g->first; i <= end; i++) {
             if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
             e->cur_pc = va + 4ull * i;

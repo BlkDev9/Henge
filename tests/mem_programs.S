@@ -87,6 +87,19 @@ PROGRAM stolen_mem
     ldr x12, [x28]
     add x13, x6, x15
     add x14, x13, x7
+    // A base x6, x7 or x15 just written by a copied instruction is used as it is (no reload), also across a TLB
+    // miss (the refill's way back loads it), as the load's own destination, and with an offset register.
+    add x7, x0, #0x800
+    ldr x9, [x7, #8]
+    add x15, x0, #0x4000
+    str x9, [x15, #16]
+    add x7, x0, #0x900
+    ldr x7, [x7, #-0x100]
+    add x6, x0, #0x40
+    mov x3, #0x3f00
+    ldr x10, [x6, x3]
+    add x15, x0, #0xa00
+    ldp x16, x17, [x15, #-16]
 END stolen_mem
 
 PROGRAM pairs
