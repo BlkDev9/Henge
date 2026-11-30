@@ -219,13 +219,18 @@ $(B)/tl-samples.dmg: tests/tl/exit3.c tl/tests/hello.c tl/tests/fnd.m tl/tests/s
 	ditto tl/build/FW.app "$(B)/tl-samples/Framework sample.app"
 # hdiutil now and then returns 1 on a CI runner (the image's devices are still settling) with nothing to fix in the
 # inputs, and -quiet hid the reason: a failed IPA build said only "make: *** [build/tl-samples.dmg] Error 1". Three
-# tries, each cleaning up what the last one left, and it says why when it really cannot make the image.
+# tries, each detaching and removing what the last one left, and it says why when it really cannot make the image.
+#
+# The retry lines say "error:" so package_ipa.sh's failure greps show them with hdiutil's own message just above.
+# Printed plainly they matched no grep at all, and the 4ae5f47 run's printed tail showed only xcodebuild's summary:
+# nothing said which step of this recipe failed or what hdiutil answered.
 	@for try in 1 2 3; do \
+	  hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
 	  rm -f "$@"; \
 	  if hdiutil create -srcfolder "$(B)/tl-samples" -volname "Henge Samples" -fs HFS+ -format UDZO "$@"; then break; fi; \
-	  echo "hdiutil create failed (try $$try of 3)" >&2; sleep 3; \
+	  echo "error: hdiutil create failed (try $$try of 3)" >&2; sleep 3; \
 	done
-	@test -f "$@"
+	@test -f "$@" || { echo "error: $(B)/tl-samples.dmg was not created" >&2; exit 1; }
 	xattr -c $@ # codesign refuses an app holding a file with Finder information
 
 $(B)/tl-exit3: tests/tl/exit3.c | $(B)
