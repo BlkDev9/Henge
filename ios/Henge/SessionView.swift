@@ -748,8 +748,8 @@ struct SessionView: View {
                 let sent = henge_vm_net_frames(1), received = henge_vm_net_frames(0)
                 var sentBytes: UInt64 = 0, receivedBytes: UInt64 = 0
                 henge_vm_net_bytes(&sentBytes, &receivedBytes)
-                var sendsChecksummed: UInt64 = 0, sendsWhole: UInt64 = 0
-                henge_vm_net_send_offload(&sendsChecksummed, &sendsWhole)
+                var sendsChecksummed: UInt64 = 0, sendsWhole: UInt64 = 0, receiveBuffers: UInt64 = 0
+                henge_vm_net_offload(&sendsChecksummed, &sendsWhole, &receiveBuffers)
                 let cpuMilliseconds = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) / 1_000_000
                 var mouseQueued: UInt64 = 0, mouseDelivered: UInt64 = 0, mouseDropped: UInt64 = 0
                 var mouseWaiting: UInt32 = 0, mouseBuffers: UInt32 = 0
@@ -757,7 +757,7 @@ struct SessionView: View {
                 let mouse = HardwareMouse.shared
                 HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
                              + "network tx \(sent), rx \(received), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
-                             + "thermal \(Self.thermalLabel(heat)), network bytes tx \(sentBytes), rx \(receivedBytes), sends checksummed here \(sendsChecksummed), of many segments \(sendsWhole), process CPU ms \(cpuMilliseconds), "
+                             + "thermal \(Self.thermalLabel(heat)), network bytes tx \(sentBytes), rx \(receivedBytes), sends checksummed here \(sendsChecksummed), of many segments \(sendsWhole), guest receive buffers \(receiveBuffers), process CPU ms \(cpuMilliseconds), "
                              + HengeLog.processPowerCounters()
                              + ", mouse moves in \(mouse.movesIn) out \(mouse.stepsOut) buttons \(mouse.buttonsIn) locked \(PointerLock.isLocked ? 1 : 0)"
                              + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)")

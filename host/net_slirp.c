@@ -114,13 +114,34 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The network thread wakes CPU 0 once its round is over rather than at its first frame for the guest. Woken at
+   once, CPU 0 took the first few of a burst libslirp was still writing (3 to 10 frames a wake in a 73 MB/s download
+   on the iPad), and each batch became a receive buffer of its own: an interrupt and a pass through the guest's
+   driver and TCP. HV_NET_RX_NOW=1: wake at the first frame, as before. */
+static __thread int on_net_thread;
+static int rx_wake_deferred; /* network thread only */
+
+static int rx_wake_now(void) {
+    static int now = -1;
+    if (now < 0) now = getenv("HV_NET_RX_NOW") != NULL;
+    return now;
+}
+
 /* One outstanding wake is enough to get CPU 0 to poll the receive queue. */
 static void enqueue_to_guest(const uint8_t *data, uint32_t len) {
     pthread_mutex_lock(&to_guest.mu);
     int wake = push_locked(&to_guest, data, len) && !rx_wake_pending;
     if (wake) rx_wake_pending = 1;
     pthread_mutex_unlock(&to_guest.mu);
-    if (wake) hv_machine_wake(machine);
+    if (!wake) return;
+    if (on_net_thread && !rx_wake_now()) rx_wake_deferred = 1;
+    else hv_machine_wake(machine);
+}
+
+static void wake_for_round(void) {
+    if (!rx_wake_deferred) return;
+    rx_wake_deferred = 0;
+    hv_machine_wake(machine);
 }
 
 /* ---- slirp callbacks (all on the network thread) ---- */
@@ -231,6 +252,7 @@ static const SlirpCb callbacks = {
 
 static void *net_thread(void *unused) {
     (void)unused;
+    on_net_thread = 1;
     while (!atomic_load(&stopping)) {
         uint32_t timeout = 1000;
         int64_t now = now_ms();
@@ -269,6 +291,7 @@ static void *net_thread(void *unused) {
             slirp_input(slirp, f.data, (int)f.len);
             free(f.data);
         }
+        wake_for_round();
     }
     return NULL;
 }
@@ -292,7 +315,7 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
 
 void hv_net_poll(void) {
     if (!net) return;
-    enum { BATCH = 32 };
+    enum { BATCH = 64 }; /* more than a 64 KB receive buffer's worth of full segments, so a burst fills one */
     for (;;) {
         const uint8_t *frames[BATCH];
         uint8_t *ptrs[BATCH];

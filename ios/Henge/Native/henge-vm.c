@@ -379,8 +379,8 @@ void henge_vm_net_bytes(uint64_t *sent, uint64_t *received) {
     }
     pthread_rwlock_unlock(&api_lock);
 }
-void henge_vm_net_send_offload(uint64_t *checksummed, uint64_t *joined) {
-    *checksummed = *joined = 0;
+void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers) {
+    *checksummed = *joined = *receive_buffers = 0;
     if (!lock_running()) return;
     HvVirtioNet *net = hv_vm_board()->net;
     if (net) {
@@ -388,6 +388,7 @@ void henge_vm_net_send_offload(uint64_t *checksummed, uint64_t *joined) {
         hv_dev_lock(m);
         *checksummed = net->tx_checksums;
         *joined = net->tx_joined;
+        *receive_buffers = net->rx_buffers;
         hv_dev_unlock(m);
     }
     pthread_rwlock_unlock(&api_lock);
