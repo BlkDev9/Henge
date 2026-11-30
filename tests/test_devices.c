@@ -1105,6 +1105,17 @@ static void test_qos_policy(void) {
     check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0), HV_QOS_FAST);
     check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0), HV_QOS_FAST);
     check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0), HV_QOS_SLOW);
+    /* The guest thread's QoS: thep_qos (effective_policy bits 16..14) when set, else from the base priority. */
+    check("guest qos: background policy", (uint64_t)hv_guest_qos(2u << 14 | 0x6, 81), 2);
+    check("guest qos: utility policy", (uint64_t)hv_guest_qos(3u << 14, 4), 3);
+    check("guest qos: user interactive policy", (uint64_t)hv_guest_qos(6u << 14, 4), 6);
+    check("guest qos: none, kernel thread priority", (uint64_t)hv_guest_qos(0x6, 81), 6);
+    check("guest qos: none, priority 37", (uint64_t)hv_guest_qos(0, 37), 5);
+    check("guest qos: none, priority 31", (uint64_t)hv_guest_qos(0, 31), 4);
+    check("guest qos: none, priority 30", (uint64_t)hv_guest_qos(0, 30), 3);
+    check("guest qos: none, priority 20", (uint64_t)hv_guest_qos(0, 20), 3);
+    check("guest qos: none, priority 4", (uint64_t)hv_guest_qos(0, 4), 2);
+    check("guest qos: none, priority 0", (uint64_t)hv_guest_qos(0, 0), 1);
 }
 
 int main(void) {

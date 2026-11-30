@@ -237,15 +237,19 @@ typedef struct HvPerCpu {
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
 } HvPerCpu;
 
-/* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel. */
+/* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel, of them in a
+   thread of utility QoS or lower. */
 typedef struct HvProcSample {
     uint64_t proc;
     char name[24];
-    uint32_t n, el1;
+    uint32_t n, el1, low;
 } HvProcSample;
 #define HV_PROC_SLOTS 32
 /* --stats: the kicker, about once a millisecond: which guest process each running CPU has (not one asleep in WFI). */
 void hv_proc_sample_all(struct HvMachine *m);
+/* The QoS class xnu gives a guest thread (1 maintenance .. 6 user interactive), from its effective policy and base
+   priority as thread_get_ipc_propagate_attr reads them. */
+int hv_guest_qos(uint32_t effective_policy, int base_pri);
 
 /* Efficiency cores (hv_qos_check). An iPad runs a thread of the guest's CPUs on a performance core at full clock: the
    iPad logs of builds 150-156 show the process drawing 5-6 W whether the Mac used one core or six, about 4 J per
@@ -267,6 +271,13 @@ typedef struct HvQos {
     int why;                     /* while fast: 0 input (or the start), 1 load */
     uint64_t ticks[3];           /* --stats: time wanting fast for input, fast for load, slow */
     uint64_t switches;
+    /* Only foreground guest work counts as load: the kicker samples the QoS of the guest thread each running CPU
+       has (hv_proc_sample_all), and busy is scaled by the smoothed share of samples at fg_qos or above. */
+    int fg_qos;                  /* HV_EFFICIENCY_FG_QOS: the lowest guest QoS that is foreground (0: all of it) */
+    uint64_t qos_n[8];           /* samples by guest QoS: 0 not read, 1 maintenance .. 6 user interactive */
+    uint64_t qos_seen[8];        /* at the last evaluation */
+    double fg_w, all_w;          /* foreground and all samples per evaluation, smoothed like busy */
+    double busy_fg;              /* busy times the foreground share: what the decision uses */
 } HvQos;
 /* The state machine on its own (tests): what to want now, given busy CPU threads and whether input is recent. */
 int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input);

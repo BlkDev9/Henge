@@ -946,8 +946,8 @@ static void print_stats(HvCpu *cpu) {
             double t[3], all = 0;
             for (int k = 0; k < 3; k++) all += t[k] = (double)(q->ticks[k] - last_t[k]), last_t[k] = q->ticks[k];
             if (all <= 0) all = 1;
-            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f; switches %llu, thread moves %.0f/s\n",
-                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
+            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f, in foreground work %.2f; switches %llu, thread moves %.0f/s\n",
+                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, q->busy_fg, (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
             last_sw = q->switches;
         }
         if (m->ncpus > 1) {
@@ -1140,10 +1140,10 @@ static void print_stats(HvCpu *cpu) {
                 if (j == nall) {
                     memcpy(all[nall].name, t[k].name, sizeof all[nall].name);
                     all[nall].name[sizeof all[nall].name - 1] = 0;
-                    all[nall].n = all[nall].el1 = 0;
+                    all[nall].n = all[nall].el1 = all[nall].low = 0;
                     nall++;
                 }
-                all[j].n += n, all[j].el1 += t[k].el1;
+                all[j].n += n, all[j].el1 += t[k].el1, all[j].low += t[k].low;
                 total += n;
             }
         }
@@ -1155,10 +1155,28 @@ static void print_stats(HvCpu *cpu) {
                 for (int j = 0; j < nall; j++)
                     if (all[j].n && (bi < 0 || all[j].n > all[bi].n)) bi = j;
                 if (bi < 0) break;
-                fprintf(stderr, "%s %s %.0f%% (kernel %.0f%%)", k ? "," : "", all[bi].name, 100.0 * all[bi].n / (double)total,
+                fprintf(stderr, "%s %s %.0f%% (kernel %.0f%%", k ? "," : "", all[bi].name, 100.0 * all[bi].n / (double)total,
                         100.0 * all[bi].el1 / (double)all[bi].n);
+                if (all[bi].low) fprintf(stderr, ", utility QoS or lower %.0f%%", 100.0 * all[bi].low / (double)all[bi].n);
+                fputc(')', stderr);
                 all[bi].n = 0;
             }
+            fputc('\n', stderr);
+        }
+        /* The same samples by the guest thread's QoS (hv_guest_qos). */
+        static uint64_t shown[8];
+        uint64_t d[8], qn = 0;
+        for (int k = 0; k < 8; k++) {
+            uint64_t c = __atomic_load_n(&m->qos.qos_n[k], __ATOMIC_RELAXED);
+            qn += d[k] = c - shown[k];
+            shown[k] = c;
+        }
+        if (qn) {
+            static const char *names[8] = {"not read", "maintenance", "background", "utility", "default", "user initiated", "user interactive", "7"};
+            fprintf(stderr, "   guest threads running by QoS:");
+            for (int k = 6, first = 1; k >= 0; k--)
+                if (d[k]) fprintf(stderr, "%s %s %.0f%%", first ? "" : ",", names[k], 100.0 * d[k] / (double)qn), first = 0;
+            if (d[7]) fprintf(stderr, ", 7 %.0f%%", 100.0 * d[7] / (double)qn);
             fputc('\n', stderr);
         }
     }

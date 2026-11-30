@@ -69,7 +69,10 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
    tool): the class the CPU threads take when nobody is using the Mac and it is not busy. HV_EFFICIENCY_HOLD_MS: how
    long input keeps them fast (3000). HV_EFFICIENCY_UP / _DOWN: busy CPU threads, smoothed, at which they go fast
    without input (4.0: on efficiency cores the same work takes about twice the CPU time) and below which they go back
-   (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). */
+   (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). Busy counts only the guest's foreground work, the share of the
+   CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
+   chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
+   on a Mac they would run on its efficiency cores too. 0 counts everything. */
 int hv_qos_base = QOS_CLASS_DEFAULT;
 
 static void qos_init(HvMachine *m) {
@@ -91,6 +94,7 @@ static void qos_init(HvMachine *m) {
     /* Fast for the start (HV_EFFICIENCY_GRACE_S, 90): a boot is busy from the start, and long stretches of it run on
        one CPU, which never looks busy enough to go fast for load. */
     q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
+    q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
     q->want = HV_QOS_FAST;
 }
 
@@ -131,14 +135,24 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
         }
         if (!q->last_eval) q->grace_until = now + q->grace;
         q->last_eval = now;
+        uint64_t fg = 0, all = 0; /* guest-thread samples since the last evaluation (an unread QoS counts as foreground) */
+        for (int k = 0; k < 8; k++) {
+            uint64_t c = __atomic_load_n(&q->qos_n[k], __ATOMIC_RELAXED), d = c - q->qos_seen[k];
+            q->qos_seen[k] = c;
+            all += d;
+            if (!k || k >= q->fg_qos) fg += d;
+        }
         if (dt) {
             double busy = busy_ns / ((double)dt * 125.0 / 3.0); /* 24 MHz ticks to ns */
             double a = (double)dt / (12000000.0 + (double)dt); /* about half a second */
             q->busy += (busy - q->busy) * a;
+            q->fg_w += ((double)fg - q->fg_w) * a;
+            q->all_w += ((double)all - q->all_w) * a;
+            q->busy_fg = q->busy * (q->all_w >= 0.5 ? q->fg_w / q->all_w : 1.0); /* too few samples: all of it */
             int before = q->want, why = q->why;
             q->ticks[before == HV_QOS_SLOW ? 2 : why] += dt;
             int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
-            if (hv_qos_decide(q, now, q->busy, input) != before) q->switches++;
+            if (hv_qos_decide(q, now, q->busy_fg, input) != before) q->switches++;
         }
     }
     int want = __atomic_load_n(&q->want, __ATOMIC_RELAXED);
@@ -150,11 +164,21 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
     }
 }
 
-/* --stats: which guest process each CPU is running, sampled by the kicker every fourth millisecond while the CPU is
-   active (one asleep in WFI is not: the samples are the CPUs' running time). xnu keeps the current thread in
-   TPIDR_EL1; from it thread->t_tro->tro_proc->p_name. HV_PROC_OFFS=t_tro,tro_proc,p_name: the offsets, macOS 15.6.1
-   (24G90) by default (current_thread_ro, current_proc and proc_selfname there). A name that is not plain text counts
-   as "?": other versions need their own offsets. */
+/* Which guest process and QoS each CPU is running, sampled by the kicker every fourth millisecond while the CPU is
+   active (one asleep in WFI is not: the samples are the CPUs' running time), for --stats and the efficiency cores.
+   xnu keeps the current thread in TPIDR_EL1; from it thread->t_tro->tro_proc->p_name. HV_PROC_OFFS=t_tro,tro_proc,
+   p_name: the offsets, macOS 15.6.1 (24G90) by default (current_thread_ro, current_proc and proc_selfname there). A
+   name that is not plain text counts as "?": other versions need their own offsets, and their QoS is not read.
+   HV_THREAD_QOS_OFFS=effective_policy,base_pri: the thread's fields thread_get_ipc_propagate_attr reads (24G90:
+   0x4b0, 0x1e6). */
+int hv_guest_qos(uint32_t effective_policy, int base_pri) {
+    int qos = (int)(effective_policy >> 14 & 7); /* thep_qos */
+    if (qos) return qos;
+    /* None set (kernel threads, fixed-priority ones like WindowServer's): what thread_user_promotion_qos_for_pri
+       makes of the base priority. */
+    return base_pri > 45 ? 6 : base_pri > 36 ? 5 : base_pri > 30 ? 4 : base_pri > 19 ? 3 : base_pri >= 4 ? 2 : 1;
+}
+
 static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
     uint8_t *o = out;
     while (n) {
@@ -174,12 +198,13 @@ static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
 static void proc_sample(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
-    static uint64_t offs[3];
+    static uint64_t offs[5];
     static int got;
     if (!got) {
-        offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd;
+        offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd, offs[3] = 0x4b0, offs[4] = 0x1e6;
         const char *e = getenv("HV_PROC_OFFS");
         if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&offs[0], (long long *)&offs[1], (long long *)&offs[2]);
+        if ((e = getenv("HV_THREAD_QOS_OFFS"))) sscanf(e, "%lli,%lli", (long long *)&offs[3], (long long *)&offs[4]);
         got = 1;
     }
     HvProcSample *t = p->procs;
@@ -189,12 +214,13 @@ static void proc_sample(HvCpu *cpu) {
     }
     uint32_t gen = __atomic_load_n(&cpu->m->proc_gen, __ATOMIC_RELAXED);
     if (p->proc_gen != gen) {
-        for (int i = 0; i < HV_PROC_SLOTS; i++) __atomic_store_n(&t[i].n, 0, __ATOMIC_RELAXED), t[i].el1 = 0, t[i].proc = 0;
+        for (int i = 0; i < HV_PROC_SLOTS; i++) __atomic_store_n(&t[i].n, 0, __ATOMIC_RELAXED), t[i].el1 = t[i].low = 0, t[i].proc = 0;
         p->proc_gen = gen;
     }
     uint64_t thread = cpu->tpidr_el1, tro = 0, proc = 0;
     char name[24] = "?";
-    if (__atomic_load_n(&p->in_wait, __ATOMIC_RELAXED)) {
+    int qos = 0, idle = __atomic_load_n(&p->in_wait, __ATOMIC_RELAXED);
+    if (idle) {
         strlcpy(name, "(idle wait)", sizeof name); /* the guest's idle loop, waiting in place */
         proc = 1;
     } else if (cpu->sctlr_el1 & 1 && thread >> 48 == 0xffff && !read_kva(cpu, thread + offs[0], &tro, 8) && tro >> 48 == 0xffff &&
@@ -206,21 +232,30 @@ static void proc_sample(HvCpu *cpu) {
             for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
             if (ok) memcpy(name, raw, sizeof name);
         }
+        uint32_t policy;
+        int16_t base_pri;
+        /* Only where the name read right: the offsets fit this kernel. */
+        if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
+            qos = hv_guest_qos(policy, base_pri);
+    }
+    if (!idle) { /* only the kicker writes these */
+        uint64_t *c = &cpu->m->qos.qos_n[qos];
+        __atomic_store_n(c, *c + 1, __ATOMIC_RELAXED);
     }
     if (name[0] == '?') proc = 0;
-    int el1 = cpu->el != 0;
+    int el1 = cpu->el != 0, low = qos >= 1 && qos <= 3;
     uint32_t slot = (uint32_t)((proc >> 4) * 0x9e3779b97f4a7c15ull >> 59);
     for (int k = 0; k < HV_PROC_SLOTS; k++) {
         HvProcSample *s = &t[(slot + k) % HV_PROC_SLOTS];
         if (s->n && s->proc == proc) {
             __atomic_store_n(&s->n, s->n + 1, __ATOMIC_RELAXED);
-            s->el1 += el1;
+            s->el1 += el1, s->low += low;
             return;
         }
         if (!s->n) {
             s->proc = proc;
             memcpy(s->name, name, sizeof s->name);
-            s->el1 = el1;
+            s->el1 = el1, s->low = low;
             __atomic_store_n(&s->n, 1, __ATOMIC_RELEASE);
             return;
         }
