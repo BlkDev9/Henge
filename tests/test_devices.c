@@ -956,6 +956,32 @@ static void test_gic_routing(void) {
         check("deactivation exposes level on new route", m.percpu[0].irq_line, 1);
         hv_gicv3_set_irq(board.gic, 48, 0);
     }
+
+    /* A private line (the virtual timer, PPI 27) moves its own CPU's interrupt line and no other's. */
+    for (int c = 0; c < 2; c++) {
+        uint64_t bank = VMAPPLE_GIC_REDIST + (c << 17) + 0x10000;
+        wr32(bank + 0x80, 1u << 5 | 1u << 27);
+        wr32(bank + 0x100, 1u << 27);
+    }
+    wr64(route, 0);
+    hv_gicv3_set_irq(board.gic, 48, 1);
+    check("SPI holds the first CPU's line", m.percpu[0].irq_line, 1);
+    check("second CPU starts quiet", m.percpu[1].irq_line, 0);
+    hv_gicv3_set_ppi(board.gic, 1, 27, 1);
+    check("second CPU's timer raises its line", m.percpu[1].irq_line, 1);
+    check("first CPU keeps its SPI line", m.percpu[0].irq_line, 1);
+    hv_gicv3_set_ppi(board.gic, 1, 27, 0);
+    check("second CPU's timer drops its line", m.percpu[1].irq_line, 0);
+    check("first CPU's line stays up", m.percpu[0].irq_line, 1);
+    hv_gicv3_set_irq(board.gic, 48, 0);
+    check("first CPU's line drops with its SPI", m.percpu[0].irq_line, 0);
+    hv_gicv3_set_ppi(board.gic, 0, 27, 1);
+    check("first CPU's timer raises its line", m.percpu[0].irq_line, 1);
+    check("second CPU stays quiet", m.percpu[1].irq_line, 0);
+    check("first CPU acknowledges its timer", m.icc_read(&m, &cpu, ICC_IAR1), 27);
+    m.icc_write(&m, &cpu, ICC_EOIR1, 27);
+    hv_gicv3_set_ppi(board.gic, 0, 27, 0);
+    check("first CPU's timer line clears", m.percpu[0].irq_line, 0);
 }
 
 static void test_gic_private_sources(void) {

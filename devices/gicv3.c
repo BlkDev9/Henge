@@ -120,7 +120,10 @@ static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
     if (k->level[intid] == level) return; /* the timer re-asserts every tick */
     if (k->edge[intid] && level) k->latch[intid] = 1;
     k->level[intid] = (uint8_t)level;
-    update_all_lines(g);
+    /* A private interrupt reaches only its own CPU: the others' lines cannot change. xnu's idle path moves
+       its timer line up and down hundreds of thousands of times a second under load, each time under the
+       lock every CPU's acknowledge, EOI and IPI share. */
+    update_cpu_line(g, c);
 }
 
 static void hv_gicv3_pend_body(HvGic *g, int intid) {
