@@ -1,14 +1,15 @@
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// keeps the shared folder mounted, and tells the device whether macOS is taking the touch screen's contacts
-// itself. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
+// and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
-#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <errno.h>
 
 #define HOST "10.0.2.4"
 
@@ -24,18 +25,24 @@ static int send_all(int fd, const void *p, size_t n) {
 
 // One request on its own connection. A plain socket: the server is ours, and URLSession refuses plain HTTP.
 static NSData *request(NSString *method, NSString *path, NSData *body, int *status, unsigned long *seq) {
+    static _Atomic int lastConnectionError;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
-    struct timeval timeout = {.tv_sec = 40};
+    struct timeval timeout = {.tv_sec = [path hasPrefix:@"/.henge/native-touch"] ? 1 : 40};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(80)};
     inet_pton(AF_INET, HOST, &addr.sin_addr);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        int error = errno;
+        if (atomic_exchange(&lastConnectionError, error) != error)
+            NSLog(@"Henge sharing connection failed: %d (%s)", error, strerror(error));
         close(fd);
         return nil;
     }
+    atomic_store(&lastConnectionError, 0);
     NSString *head = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: " HOST "\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n", method, path,
                                                 (unsigned long)body.length];
     const char *text = head.UTF8String;
@@ -59,78 +66,6 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (found.location != NSNotFound && seq) *seq = strtoul(headers.UTF8String + NSMaxRange(found), NULL, 10);
     NSUInteger start = NSMaxRange(end);
     return [all subdataWithRange:NSMakeRange(start, all.length - start)];
-}
-
-// Whether macOS is delivering a touch screen's contacts itself: WindowServer only associates a
-// digitizer with a display when its HID service carries a displayUUID, so that property is the
-// answer. With it the system has the touch screen; without it nothing receives the contacts, and
-// the device must use the screen's mouse face instead (the engine sends one path or the other).
-//
-// macOS 27's SDK no longer ships the HID event system's headers, and those functions were never in
-// IOKit's public interface anyway, so they are looked up at run time. If the system does not offer
-// them, nothing is reading the digitizer as far as this can tell, and the answer is the safe one:
-// no native touch, so the engine keeps the screen's mouse face.
-typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
-typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
-typedef IOHIDEventSystemClientRef (*HIDEventSystemCreate)(CFAllocatorRef);
-typedef CFArrayRef (*HIDEventSystemCopyServices)(IOHIDEventSystemClientRef);
-typedef CFTypeRef (*HIDServiceCopyProperty)(IOHIDServiceClientRef, CFStringRef);
-
-static HIDEventSystemCreate hidEventSystemCreate;
-static HIDEventSystemCopyServices hidEventSystemCopyServices;
-static HIDServiceCopyProperty hidServiceCopyProperty;
-
-static void loadHIDEventSystem(void) {
-    static int loaded;
-    if (loaded) return;
-    loaded = 1;
-    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!iokit) return;
-    hidEventSystemCreate = (HIDEventSystemCreate)dlsym(iokit, "IOHIDEventSystemClientCreate");
-    hidEventSystemCopyServices = (HIDEventSystemCopyServices)dlsym(iokit, "IOHIDEventSystemClientCopyServices");
-    hidServiceCopyProperty = (HIDServiceCopyProperty)dlsym(iokit, "IOHIDServiceClientCopyProperty");
-}
-
-static BOOL serviceNumberIs(IOHIDServiceClientRef service, CFStringRef key, long want) {
-    CFTypeRef value = hidServiceCopyProperty(service, key);
-    if (!value) return NO;
-    long n = -1;
-    BOOL is = CFGetTypeID(value) == CFNumberGetTypeID() &&
-              CFNumberGetValue((CFNumberRef)value, kCFNumberLongType, &n) && n == want;
-    CFRelease(value);
-    return is;
-}
-
-static int nativeTouch(void) {
-    loadHIDEventSystem();
-    if (!hidEventSystemCreate || !hidEventSystemCopyServices || !hidServiceCopyProperty) return 0;
-    int native = 0;
-    IOHIDEventSystemClientRef system = hidEventSystemCreate(kCFAllocatorDefault);
-    if (!system) return 0;
-    CFArrayRef services = hidEventSystemCopyServices(system);
-    for (CFIndex i = 0; services && i < CFArrayGetCount(services) && !native; i++) {
-        IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
-        if (!serviceNumberIs(service, CFSTR("PrimaryUsagePage"), 0x0d) ||
-            !serviceNumberIs(service, CFSTR("PrimaryUsage"), 0x04))
-            continue;
-        CFTypeRef uuid = hidServiceCopyProperty(service, CFSTR("displayUUID"));
-        native = uuid != NULL;
-        if (uuid) CFRelease(uuid);
-    }
-    if (services) CFRelease(services);
-    CFRelease(system);
-    return native;
-}
-
-// Which path carries the touch screen, when it changes (/.henge/touch, host/share.c).
-static void reportTouch(void) {
-    static int told = -1;
-    int native = nativeTouch();
-    if (native == told) return;
-    int status = 0;
-    NSString *text = [NSString stringWithFormat:@"%d", native];
-    request(@"PUT", @"/.henge/touch", [text dataUsingEncoding:NSUTF8StringEncoding], &status, NULL);
-    if (status == 204) told = native;
 }
 
 static NSInteger lastChange;
@@ -192,20 +127,89 @@ static void keepMounted(void) {
     [task launchAndReturnError:NULL];
 }
 
+// The companion shares this helper's existing private connection. Keep its
+// protocol bounded and forward only touch endpoints; it never needs its own
+// network access, listening socket, or restricted HID entitlement.
+static void launchTouchCompanion(NSString *companion) {
+    NSTask *touch = [NSTask new];
+    NSPipe *commands = [NSPipe pipe], *replies = [NSPipe pipe];
+    touch.executableURL = [NSURL fileURLWithPath:companion];
+    touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()], @"--stdio"];
+    touch.standardInput = replies;
+    touch.standardOutput = commands;
+    if (![touch launchAndReturnError:NULL]) return;
+    [commands.fileHandleForWriting closeAndReturnError:NULL];
+    [replies.fileHandleForReading closeAndReturnError:NULL];
+    NSLock *outputLock = [NSLock new];
+    NSFileHandle *input = commands.fileHandleForReading, *output = replies.fileHandleForWriting;
+    [NSThread detachNewThreadWithBlock:^{
+        NSMutableData *buffer = [NSMutableData data];
+        NSData *newline = [NSData dataWithBytes:"\n" length:1];
+        for (;;) { @autoreleasepool {
+            NSData *chunk = input.availableData;
+            if (!chunk.length) break;
+            [buffer appendData:chunk];
+            if (buffer.length > 16384) { [touch terminate]; break; }
+            for (;;) {
+                NSRange end = [buffer rangeOfData:newline options:0 range:NSMakeRange(0, buffer.length)];
+                if (end.location == NSNotFound) break;
+                NSData *line = [buffer subdataWithRange:NSMakeRange(0, end.location)];
+                [buffer replaceBytesInRange:NSMakeRange(0, NSMaxRange(end)) withBytes:NULL length:0];
+                id decoded = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                if (![decoded isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *message = decoded;
+                NSNumber *identifier = message[@"id"];
+                NSString *method = message[@"method"], *path = message[@"path"];
+                NSString *encodedBody = message[@"body"];
+                if (![identifier isKindOfClass:NSNumber.class]) continue;
+                BOOL valid = [message[@"version"] isEqual:@1] &&
+                    ([method isEqual:@"GET"] || [method isEqual:@"PUT"]) &&
+                    ([path isEqual:@"/.henge/native-touch"] || [path isEqual:@"/.henge/native-touch-usb"] ||
+                     [path isEqual:@"/.henge/native-touch-usb/report"]) &&
+                    (!encodedBody || ([encodedBody isKindOfClass:NSString.class] && encodedBody.length <= 128));
+                NSData *body = valid && encodedBody ? [[NSData alloc] initWithBase64EncodedString:encodedBody options:0] : nil;
+                valid = valid && (!encodedBody || body) && body.length <= 64;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+                    int status = valid ? 0 : 400;
+                    NSData *data = valid ? request(method, path, body, &status, NULL) : nil;
+                    NSDictionary *response = @{@"version":@1, @"id":identifier, @"status":@(status),
+                        @"body":[(data ?: [NSData data]) base64EncodedStringWithOptions:0]};
+                    NSMutableData *encoded = [[NSJSONSerialization dataWithJSONObject:response options:0 error:NULL] mutableCopy];
+                    [encoded appendData:newline];
+                    [outputLock lock];
+                    @try { [output writeData:encoded]; } @catch (NSException *exception) { (void)exception; }
+                    [outputLock unlock];
+                }});
+            }
+        }}
+        [outputLock lock];
+        [output closeAndReturnError:NULL];
+        [outputLock unlock];
+    }];
+}
+
 int main(void) {
     @autoreleasepool {
+        signal(SIGPIPE, SIG_IGN);
+        NSApplication *application = NSApplication.sharedApplication;
+        [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [application finishLaunching];
+        // The optional companion binds USB touch to the display and encodes
+        // contact lifecycles. Old guests keep the original sharing helper.
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
+        NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
+        if (@available(macOS 15.0, *)) {
+            if ([NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
+                launchTouchCompanion(companion);
+            }
+        }
         lastChange = NSPasteboard.generalPasteboard.changeCount;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            for (;;) {
-                reportTouch();
-                sleep(10);
-            }
-        });
         keepMounted();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
-        [NSRunLoop.mainRunLoop run];
+        [application run];
     }
     return 0;
 }

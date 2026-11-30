@@ -75,10 +75,6 @@ void henge_vm_share(const char *folder, const char *socket_path, const char *age
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
-/* 1 once the helper in macOS reports that the system is taking the touch screen's contacts
-   itself, 0 while the screen's mouse face has to move the pointer (the engine sends one or
-   the other, never both). */
-int henge_share_native_touch(void);
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
@@ -95,19 +91,12 @@ void henge_vm_mouse_move(int dx, int dy);
 void henge_vm_mouse_button(int button, int down);
 /* Wheel units: dy > 0 up, dx > 0 right. */
 void henge_vm_mouse_scroll(int dx, int dy);
-/* What the Mac sees as its pointer on its USB bus, before it starts: a Magic Trackpad 2,
-   whose own multitouch engine does the pointing, scrolling and gestures, or a touch screen
-   (a HID digitizer that macOS 27 handles itself). A Mac that has started keeps what it
-   booted with. */
-enum { HENGE_POINTER_TRACKPAD = 0, HENGE_POINTER_TOUCHSCREEN = 1 };
-void henge_vm_set_pointer_mode(int mode);
-/* The pointer device: a finger on it. phase: 0 down, 1 move, 2 up; finger a stable 1..15 per
-   touch; x, y sensor units 0..8134, 0..5206 (trackpad) or 0..32767 (touch screen). ts_ms is
-   the touch sample's own clock in ms, so the guest computes finger speed from real sample
-   timing. */
+/* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+   finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
+   sample's own clock in ms, so the guest computes finger speed from real sample timing. */
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms);
 void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
-void henge_vm_touch_button(int down); /* the pad's full press (a click); nothing on a touch screen */
+void henge_vm_touch_button(int down); /* the pad's full press (a click) */
 /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
 int henge_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */

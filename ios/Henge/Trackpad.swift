@@ -4,9 +4,7 @@ import UIKit
 /// A surface that works like a Mac's trackpad — it is one: the engine presents it on
 /// the Mac's USB bus as a Magic Trackpad 2, so the Mac's own multitouch engine sees
 /// the fingers: two scroll, three swipe between Spaces and to Mission Control, four
-/// show the session's hidden controls. Or, in touch screen mode (Settings > The Mac's
-/// Pointer), the Mac sees a HID touch screen instead and its own touch engine reads the
-/// fingers: a tap clicks where it lands and a held finger drags, both without help here.
+/// show the session's hidden controls.
 ///
 /// Clicking depends on the input mode (Settings > Trackpad):
 ///  - Touchscreen: the surface itself clicks. A quick tap is a left click, a quick
@@ -14,11 +12,6 @@ import UIKit
 ///    down so moving drags. These go out as mouse buttons alongside the pad's fingers.
 ///  - Volume buttons: the surface only points and gestures; the clicks live on the
 ///    volume keys (VolumeClicks), so a tap here does nothing.
-///  - Touch screen: one finger moves the Mac's pointer (the touch screen's own pointer
-///    face), a two-finger drag scrolls the window under it, and the surface clicks and
-///    right-clicks until macOS takes the digitizer's contacts itself (27, which the
-///    guest's helper reports); then the Mac's own touch engine makes the clicks, and a
-///    click here too would be a double click.
 /// Only fingers count: a real trackpad or mouse goes through HardwareMouse.
 struct Trackpad: UIViewRepresentable {
     /// Four fingers tapped together: the session shows its hidden controls.
@@ -34,7 +27,6 @@ struct Trackpad: UIViewRepresentable {
         private static let holdTime: TimeInterval = 0.4
         private static let tapTime: TimeInterval = 0.3
         private static let tapDistance: CGFloat = 8
-        private static let scrollStep: CGFloat = 12 /* points of finger travel a wheel line */
 
         private struct Finger { var touch: UITouch; var id: Int32 }
 
@@ -45,26 +37,11 @@ struct Trackpad: UIViewRepresentable {
         private var mostFingers = 0
         private var touchesLogged = 0
 
-        /* Touchscreen-mode clicking and scrolling. */
+        /* Touchscreen-mode clicking. */
         private var holding = false
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
-        private var scrollRest: CGFloat = 0 /* wheel lines not yet whole */
-        private var scrollX: CGFloat = 0    /* where the two fingers were, for the scroll */
-        private var scrollY: CGFloat = 0
-        /// Clicks come from here whenever the Mac is not making them itself. On the pad that is
-        /// the Touchscreen input mode. On the touch screen it is until macOS takes the digitizer's
-        /// contacts (27's own touch engine, which the guest's helper reports): after that a tap
-        /// clicks in the Mac itself, and a click here as well would be a double click.
-        private var tapsClick: Bool {
-            if MacPointer.current == .touchscreen { return !Sharing.nativeTouch }
-            return VolumeClicks.inputMode == .touchscreen
-        }
-        /// Two fingers on the touch screen while the Mac is only using its pointer face: that
-        /// is a scroll, not a drag of the pointer (the engine keeps the pointer still).
-        private var scrolls: Bool {
-            MacPointer.current == .touchscreen && !Sharing.nativeTouch && fingers.count >= 2
-        }
+        private var tapsClick: Bool { VolumeClicks.inputMode == .touchscreen }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -78,19 +55,14 @@ struct Trackpad: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("made in code") }
 
-        /// Where the finger is on the pointer device, in its units: on the pad's sensor for a
-        /// trackpad, or at the screen position it is over for a touch screen.
-        private func point(_ t: UITouch) -> (Int32, Int32) {
+        /// Where the finger is on the pad's sensor, in its units.
+        private func sensor(_ t: UITouch) -> (Int32, Int32) {
             let p = t.location(in: self)
-            let w = max(Double(bounds.width), 1), h = max(Double(bounds.height), 1)
-            if MacPointer.current == .touchscreen { /* the whole screen: a finger lands where it is */
-                return (Int32(min(max(Double(p.x) / w, 0), 1) * 32767),
-                        Int32(min(max(Double(p.y) / h, 0), 1) * 32767))
-            }
             // One scale for both axes. The view and the pad's sensor are different
             // shapes, so stretching the view to fill the sensor would make a finger
             // move the pointer further on one axis than the other. Map the view to a
             // centred part of the sensor at a single scale instead.
+            let w = max(Double(bounds.width), 1), h = max(Double(bounds.height), 1)
             let scale = min(Double(Self.sensorW) / w, Double(Self.sensorH) / h)
             let x = (Double(p.x) - w / 2) * scale + Double(Self.sensorW) / 2
             let y = (Double(p.y) - h / 2) * scale + Double(Self.sensorH) / 2
@@ -107,8 +79,6 @@ struct Trackpad: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             let touches = touches.filter { $0.type != .indirectPointer }
             guard !touches.isEmpty else { return }
-            scrollX = 0 /* a new finger: measure the scroll from where it lands */
-            scrollY = 0
             if fingers.isEmpty {
                 started = Date()
                 travelled = 0
@@ -119,7 +89,7 @@ struct Trackpad: UIViewRepresentable {
                 guard let id = freeIds.min() else { break }
                 freeIds.remove(id)
                 fingers.append(Finger(touch: t, id: id))
-                let (x, y) = point(t)
+                let (x, y) = sensor(t)
                 henge_vm_touch(id, 0, x, y, Self.ms(t.timestamp))
                 if touchesLogged < 12 {
                     touchesLogged += 1
@@ -140,14 +110,13 @@ struct Trackpad: UIViewRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            if scrolls { scroll(touches); return }
             var moved = false
             let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
             for t in touches where t.type != .indirectPointer {
                 guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
                 let now = t.location(in: self), before = t.previousLocation(in: self)
                 travelled += abs(now.x - before.x) + abs(now.y - before.y)
-                let (x, y) = point(t)
+                let (x, y) = sensor(t)
                 henge_vm_touch(fingers[i].id, 1, x, y, ts)
                 moved = true
             }
@@ -174,7 +143,7 @@ struct Trackpad: UIViewRepresentable {
             for id in lifted { henge_vm_touch(id, 2, 0, 0, ts) }
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */
             /* The whole gesture is over. */
-            if tapsClick || MacPointer.current == .touchscreen {
+            if tapsClick {
                 cancelHold()
                 let quick = Date().timeIntervalSince(started) < Self.tapTime
                 let still = travelled < Self.tapDistance
@@ -182,9 +151,8 @@ struct Trackpad: UIViewRepresentable {
                     holding = false
                     henge_vm_mouse_button(0, 0) /* let go of the drag */
                 } else if quick && still {
-                    if mostFingers == 1 {
-                        if tapsClick { click(0) } /* a tap is a left click (a touch screen clicks itself) */
-                    } else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
+                    if mostFingers == 1 { click(0) }      /* a tap is a left click */
+                    else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
                 }
             }
             if mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
@@ -198,29 +166,6 @@ struct Trackpad: UIViewRepresentable {
             henge_vm_mouse_button(button, 1)
             henge_vm_mouse_button(button, 0)
             buzz.impactOccurred()
-        }
-
-        /// Two fingers as the Mac's scroll wheel: the page follows them, one line for every
-        /// scrollStep points they travel, the same wheel a mouse sends. Their motion is not
-        /// passed on as touches, so the pointer stays where the first finger left it.
-        private func scroll(_ touches: Set<UITouch>) {
-            let points = fingers.map { $0.touch.location(in: self) }
-            guard points.count >= 2 else { return }
-            let x = points.map(\.x).reduce(0, +) / CGFloat(points.count)
-            let y = points.map(\.y).reduce(0, +) / CGFloat(points.count)
-            let movedY = scrollY == 0 ? 0 : y - scrollY
-            let movedX = scrollX == 0 ? 0 : x - scrollX
-            scrollX = x
-            scrollY = y
-            /* A scroll is a gesture, never a tap: without this a quick flick would still
-               count as two fingers down and up, and right-click. */
-            travelled += abs(movedX) + abs(movedY)
-            guard movedY != 0 else { return }
-            scrollRest += movedY / Self.scrollStep
-            let lines = scrollRest.rounded(.towardZero)
-            guard lines != 0 else { return }
-            scrollRest -= lines
-            henge_vm_mouse_scroll(0, Int32(Double(lines)))
         }
 
         /// A finger that stays put presses the left button down, so moving it drags.
@@ -240,22 +185,6 @@ struct Trackpad: UIViewRepresentable {
             holdTimer?.invalidate()
             holdTimer = nil
         }
-    }
-}
-
-/// What the Mac sees the touch surface as on its USB bus (Settings > The Mac's Pointer):
-/// a Magic Trackpad 2, whose own multitouch engine turns fingers into pointing, scrolling
-/// and gestures, or a touch screen, which macOS 27 handles itself — CoreHID reads the
-/// digitizer's contacts, so a tap clicks where it lands and a held finger drags. A Mac
-/// that has started keeps the device it started with.
-enum MacPointer: String, CaseIterable {
-    case trackpad, touchscreen
-    static let key = "henge.mac.pointer"
-    static var current: MacPointer { MacPointer(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .trackpad }
-
-    /// Before a Mac starts (SessionView).
-    static func apply() {
-        henge_vm_set_pointer_mode(current == .touchscreen ? Int32(HENGE_POINTER_TOUCHSCREEN) : Int32(HENGE_POINTER_TRACKPAD))
     }
 }
 

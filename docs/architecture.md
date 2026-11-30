@@ -71,21 +71,17 @@ buttons' job on iPhone (`VolumeClicks.swift`): up left, down right, hold to drag
 The format follows the Linux kernel's
 `hid-magicmouse` MT2 support and VoodooInput's Magic Trackpad II emulation.
 
-Settings › The Mac's Pointer can put a touch screen on that port instead
-(`HV_XHCI_POINTER_TOUCHSCREEN`, picked before the Mac starts): a standard
-precision-touch digitizer (usage page 0x0D, usage 0x04, ten contacts, X and Y in
-0..32767), which macOS 27's own HID event driver reads through CoreHID, with an
-absolute-mouse collection beside it that moves the pointer (the session's own mouse
-device makes the clicks, so a gesture that grows from one finger to two never clicks
-on its way into a scroll). macOS 27 gates
-generic external digitizers behind a private `SupportExternalTouchscreen` feature
-flag, and only associates one with a display when the HID service carries a
-`displayUUID`. The helper in the guest (`tools/henge-agent.m`) looks for that property
-on the digitizer's HID service and reports it over the share socket (`/.henge/touch`),
-and the engine sends a touch down one path only: the digitizer's contacts once the
-system takes them, the mouse collection until then (both at once would click twice
-wherever the two agree). The Mac's own pointer mode is chosen per boot, so the pad is
-still there for every other macOS.
+Port 3 is an optional native touch screen (Details › Touch input, macOS 27.2 or
+later): a standard precision-touch digitizer (usage page 0x0D, usage 0x04, five
+finger collections, X and Y in 0..32767), which macOS reads through CoreHID. macOS
+only routes a digitizer to the desktop when its HID service carries a `displayUUID`
+matching a display, and the property has to be there when the service is created.
+The guest's touch helper (`tools/henge-touch-agent.swift`) takes the main display's
+UUID with `CGDisplayCreateUUIDFromDisplayID`, watches the USB device's publication
+and writes the UUID onto it; the controller holds the Digitizer Report Rate feature
+reply until the helper acknowledges the mapping, so the event service is created
+already associated. The pad on port 2 stays the fallback, and a guest older than
+27.2 or without the helper never notices port 3.
 
 ## The boot ROM
 

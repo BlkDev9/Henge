@@ -24,26 +24,17 @@ Every change keeps its original author in the git history.
 - `devices/xhci.c` generalises the xHCI host to two USB devices (the keyboard and the
   trackpad). The report format follows the Linux kernel's `hid-magicmouse` MT2 support and
   VoodooInput's Magic Trackpad II emulation.
-- **Touch screen (macOS 27)**: Settings > The Mac's Pointer can put a HID touch screen on
-  that second USB port instead of the pad. It is a standard precision-touch digitizer (usage
-  page 0x0D, usage 0x04, ten contacts, X and Y in 0..32767) that macOS 27's HID event driver
-  reads through CoreHID, so a tap clicks where it lands and a held finger drags; an
-  absolute-mouse collection beside it moves the pointer on any macOS, while the session's
-  own mouse device makes the clicks. A
-  two-finger tap still right-clicks, the volume-button modes give way to the screen's own
-  taps, and the choice applies the next time a Mac starts. macOS 27 gates generic external
-  digitizers behind a private feature flag and only associates one with a display when the
-  HID service carries a `displayUUID`. The helper in the guest looks for that property and
-  reports it to the engine, which sends each touch down one path only: the digitizer's
-  contacts once macOS takes them, the screen's mouse face until then (never both, which would
-  click twice), and the session's Details show which one is live. The pointer and its clicks
-  work either way.
-- Two fixes on that pointer face: its last report, with no contact on the glass, sent X and Y 0,
-  which parked the cursor in the top-left corner and turned every tap into a drag to the corner
-  (so its clicks landed nowhere). It now keeps the pointer where the last contact left it, and
-  two fingers leave it alone: they scroll the window under it, and a two-finger tap right-clicks.
-  Clicks come from the session's own mouse device, not the touch screen's buttons, so a gesture
-  that starts with one finger and grows to two never clicks on its way into a scroll.
+- **Native touch (macOS 27.2 or later, experimental)**: Details > Touch input sends up to five
+  direct finger contacts to the Mac through a standard USB HID touchscreen on a third xHCI
+  port (usage page 0x0D, usage 0x04, five finger collections, X and Y in 0..32767). macOS only
+  routes a digitizer to the desktop when its HID service carries a `displayUUID` matching a
+  display, and that property has to exist when the service is created. The guest's touch
+  helper takes the main display's UUID with `CGDisplayCreateUUIDFromDisplayID`, watches for
+  the USB device's publication and writes the UUID onto it; the controller holds the digitizer
+  report-rate query until the helper acknowledges, so the event service is created already
+  associated. No virtual-HID entitlement, provisioning profile, SIP change or feature flag is
+  involved. The screen stays a trackpad until a helper is ready, falls back to it whenever
+  native touch is unavailable, and Details names the reason.
 
 ### Screen
 - **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device: 3840×2160,

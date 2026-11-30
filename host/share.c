@@ -5,10 +5,12 @@
    10.0.2.4:80 to a Unix socket in the app's own storage: no TCP port is open, so other apps can't reach this.
 
    /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-agent.m)
-   waits for the device's clipboard and sends the guest's, and what it takes to install that helper.
+   waits for the device's clipboard and sends the guest's, what installs the helpers, and the
+   optional native-touch companion's input/status exchange.
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
+#include "native_touch.h"
 
 #include <copyfile.h>
 #include <dirent.h>
@@ -69,18 +71,6 @@ long hv_share_agent_seen(void) {
     pthread_mutex_unlock(&clip_mu);
     return ago;
 }
-
-/* ---- the touch screen's path ----
-
-   macOS only associates a HID digitizer with a display when its HID service carries a
-   displayUUID, and that is what makes the system deliver touches itself. The helper inside
-   macOS checks for it and reports it here (/.henge/touch), so the engine can send a touch
-   screen's fingers down one path: the digitizer's contacts when the system takes them, its
-   mouse face otherwise. Both at once would click twice wherever the two agree. */
-
-static int native_touch;
-
-int hv_share_native_touch(void) { return __atomic_load_n(&native_touch, __ATOMIC_RELAXED); }
 
 /* ---- connections ---- */
 
@@ -600,12 +590,26 @@ static const char install_script[] =
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
     "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
+    "A=\"$D/henge-agent\"\n"
+    "if [ -x \"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$D/Henge Sharing Agent.app\"; then A=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"; fi\n"
+    "T=$(mktemp -d \"$D/touch-update.XXXXXX\") || exit 1\n"
+    "if curl -fsS http://" HV_SHARE_ADDR "/.henge/touch-agent -o \"$T/helper.tar.gz\" && tar -xzf \"$T/helper.tar.gz\" -C \"$T\" && codesign --verify --strict \"$T/Henge Touch Agent.app\" && { [ ! -d \"$T/Henge Sharing Agent.app\" ] || codesign --verify --strict \"$T/Henge Sharing Agent.app\"; }; then\n"
+    "  rm -rf \"$D/Henge Touch Agent.app\"\n"
+    "  mv \"$T/Henge Touch Agent.app\" \"$D/Henge Touch Agent.app\"\n"
+    "  rm -f \"$D/henge-touch-agent\"\n"
+    "  if [ -d \"$T/Henge Sharing Agent.app\" ] && codesign --verify --strict \"$T/Henge Sharing Agent.app\"; then\n"
+    "    rm -rf \"$D/Henge Sharing Agent.app\"\n"
+    "    mv \"$T/Henge Sharing Agent.app\" \"$D/Henge Sharing Agent.app\"\n"
+    "    A=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"\n"
+    "  fi\n"
+    "else echo \"Touch helper update failed; keeping the previous helper.\"; fi\n"
+    "rm -rf \"$T\"\n"
     "cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>\n"
     "<key>Label</key><string>com.henge.agent</string>\n"
-    "<key>ProgramArguments</key><array><string>$D/henge-agent</string></array>\n"
+    "<key>ProgramArguments</key><array><string>$A</string></array>\n"
     "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n"
     "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
     "<key>ProcessType</key><string>Background</string>\n"
@@ -665,9 +669,16 @@ static const char unlighten_script[] =
     "echo 'Back as it was, apart from the wallpaper (System Settings, Wallpaper).'\n"
     "echo 'Log out and back in (or restart) for all of it to take effect.'\n";
 
-static int serve_agent(Conn *c, Request *r) {
+static int serve_agent(Conn *c, Request *r, int touch) {
     if (body_discard(c, r) != 0) return -1;
-    int fd = agent_path[0] ? open(agent_path, O_RDONLY) : -1;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s", agent_path);
+    if (touch) {
+        char *slash = strrchr(path, '/');
+        if (!slash || (size_t)(slash-path)+32 >= sizeof path) return respond_empty(c, r, 404, "Not Found");
+        strcpy(slash+1, "henge-touch-agent.tar.gz");
+    }
+    int fd = path[0] ? open(path, O_RDONLY) : -1;
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
@@ -719,25 +730,6 @@ static int clipboard_put(Conn *c, Request *r) {
     return respond_empty(c, r, 204, "No Content");
 }
 
-/* GET says which path the touch screen is on; PUT 0|1 is the helper's word about it. */
-static int touch_get(Conn *c, Request *r) {
-    if (body_discard(c, r) != 0) return -1;
-    const char *body = hv_share_native_touch() ? "1" : "0";
-    return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", body, 1);
-}
-
-static int touch_put(Conn *c, Request *r) {
-    size_t len = 0;
-    char *text = body_small(c, r, &len);
-    if (!text) return -1;
-    __atomic_store_n(&native_touch, text[0] == '1', __ATOMIC_RELAXED);
-    free(text);
-    pthread_mutex_lock(&clip_mu);
-    agent_seen = time(NULL); /* the helper is alive: reporting the touch path counts */
-    pthread_mutex_unlock(&clip_mu);
-    return respond_empty(c, r, 204, "No Content");
-}
-
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
@@ -749,9 +741,52 @@ static int serve_henge(Conn *c, Request *r) {
         const char *s = what[0] == 'l' ? lighten_script : unlighten_script;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", s, strlen(s));
     }
-    if (!strcmp(what, "touch") && !strcmp(r->method, "GET")) return touch_get(c, r);
-    if (!strcmp(what, "touch") && !strcmp(r->method, "PUT")) return touch_put(c, r);
-    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_agent(c, r);
+    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_agent(c, r, 0);
+    if (!strcmp(what, "touch-agent") && !strcmp(r->method, "GET")) return serve_agent(c, r, 1);
+    if (!strcmp(what, "native-touch-usb") && !strcmp(r->method, "GET")) {
+        if (body_discard(c, r) != 0) return -1;
+        char json[160]; size_t n = hv_native_touch_usb_state(json, sizeof json);
+        return respond(c, r, 200, "OK", "Content-Type: application/json\r\n", json, n);
+    }
+    if (!strcmp(what, "native-touch-usb") && !strcmp(r->method, "PUT")) {
+        if (r->chunked || r->length < 0 || r->length > 64) { r->close = 1; return respond_empty(c, r, 400, "Bad Request"); }
+        size_t length; char *body = body_small(c, r, &length);
+        unsigned generation; int action; char extra;
+        if (!body) return -1;
+        int valid = sscanf(body, "%u %d %c", &generation, &action, &extra) == 2 && action >= 0 && action <= 2;
+        free(body);
+        if (!valid) return respond_empty(c, r, 400, "Bad Request");
+        int accepted = action == 2 ? hv_native_touch_usb_mapped(generation) : hv_native_touch_usb_connect(generation, action);
+        if (!accepted) return respond_empty(c, r, 409, "Conflict");
+        return respond_empty(c, r, 204, "No Content");
+    }
+    if (!strcmp(what, "native-touch-usb/report") && !strcmp(r->method, "PUT")) {
+        if (r->chunked || r->length != 36) { r->close = 1; return respond_empty(c, r, 400, "Bad Request"); }
+        size_t length; uint8_t *body = (uint8_t *)body_small(c, r, &length);
+        if (!body) return -1;
+        if (length != 36) { free(body); return respond_empty(c, r, 400, "Bad Request"); }
+        uint32_t generation = (uint32_t)body[0] | (uint32_t)body[1] << 8 | (uint32_t)body[2] << 16 | (uint32_t)body[3] << 24;
+        int accepted = hv_native_touch_usb_report(generation, body + 4);
+        free(body);
+        return accepted ? respond_empty(c, r, 204, "No Content") : respond_empty(c, r, 409, "Conflict");
+    }
+    if (!strcmp(what, "native-touch") && !strcmp(r->method, "GET")) {
+        if (body_discard(c, r) != 0) return -1;
+        char json[1024]; size_t n = hv_native_touch_next(json, sizeof json);
+        return respond(c, r, 200, "OK", "Content-Type: application/json\r\n", json, n);
+    }
+    if (!strcmp(what, "native-touch") && !strcmp(r->method, "PUT")) {
+        if (r->chunked || r->length < 0 || r->length > 64) { r->close = 1; return respond_empty(c, r, 400, "Bad Request"); }
+        size_t length; char *body = body_small(c, r, &length);
+        unsigned generation; int state; char extra;
+        if (!body) return -1;
+        int valid = sscanf(body, "%u %d %c", &generation, &state, &extra) == 2 &&
+                    state >= HV_TOUCH_READY && state <= HV_TOUCH_DEVICE;
+        free(body);
+        if (!valid) return respond_empty(c, r, 400, "Bad Request");
+        hv_native_touch_report(generation, state);
+        return respond_empty(c, r, 204, "No Content");
+    }
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);
     if (body_discard(c, r) != 0) return -1;

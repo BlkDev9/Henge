@@ -71,8 +71,7 @@ static const uint8_t kbd_config_desc[34] = {
 
 static const char *const kbd_strings[] = {NULL, "HengeVM", "HengeVM USB Keyboard", "1"};
 
-/* Port 2: an Apple Magic Trackpad 2 (vendor 0x05AC, product 0x0265) in trackpad mode.
-   The report
+/* Port 2: an Apple Magic Trackpad 2 (vendor 0x05AC, product 0x0265). The report
    descriptor is the real device's: a boot-mouse face (report ID 2), a 16-byte
    vendor data channel (report 0x3f) and a 1387-byte vendor blob (report 0x44).
    The multitouch report is NOT declared anywhere: after the guest sends
@@ -127,60 +126,40 @@ static const uint8_t tp_config_desc[34] = {
 
 static const char *const tp_strings[] = {NULL, "Apple Inc.", "Magic Trackpad 2", "HengeVM"};
 
-/* Port 2 in touch screen mode: a standard Windows-Precision-Touch panel. macOS 27's
-   own HID event driver (CoreHID) reads the digitizer collection -- usage page 0x0D,
-   usage 0x04 -- and turns its contacts into touches: a tap clicks where it lands, a
-   held finger drags, and apps that react to touches get them. The mouse collection
-   beside it is what a macOS that does not use the digitizer sees instead: the primary
-   contact as an absolute pointer, exactly as a real panel presents itself. Neither
-   report is vendor-specific, so the guest's generic HID stack does the work. */
-#define TS_FINGER                                                                                      \
-    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,                            /* digitizer / finger, collection (logical) */ \
-    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, /* tip switch: on the glass */   \
-    0x75, 0x07, 0x95, 0x01, 0x81, 0x03,                            /* the rest of the byte */                   \
-    0x09, 0x51, 0x15, 0x00, 0x25, 0x0f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* contact identifier, 0..15 */   \
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x00, 0x26, 0xff, 0x7f,                            \
-    0x75, 0x10, 0x95, 0x02, 0x81, 0x02,                            /* X, Y: 0..32767 */                          \
-    0xc0
-
+/* Port 3: standard HID Digitizers/Touch Screen, five parallel Finger collections.
+   Confidence (TouchValid) remains set in lift reports so macOS classifies them
+   as fingers. No Apple vendor identity or guest userspace virtual HID is used. */
+#define TS_FINGER \
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, \
+    0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2, \
+    0x75, 6, 0x95, 1, 0x81, 3, \
+    0x09, 0x51, 0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 2, \
+    0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x16, 0, 0, 0x26, 0xff, 0x7f, \
+    0x75, 16, 0x95, 2, 0x81, 2, 0xc0
 static const uint8_t ts_report_desc[] = {
-    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,       /* digitizer / touch screen, collection (application) */
-    0x85, 0x0a, 0x09, 0x55, 0x15, 0x00, 0x25, HV_TS_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x02,
-                                              /* report 0x0a: contact count maximum, a feature */
-    0x85, 0x0d,                               /* report 0x0d: the contacts */
-    0x09, 0x54, 0x15, 0x00, 0x25, HV_TS_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* contact count */
-    0x09, 0x56, 0x16, 0x00, 0x00, 0x26, 0xff, 0xff, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* scan time */
+    0x05, 0x0d, 0x09, 4, 0xa1, 1, 0x85, 1,
     TS_FINGER, TS_FINGER, TS_FINGER, TS_FINGER, TS_FINGER,
-    TS_FINGER, TS_FINGER, TS_FINGER, TS_FINGER, TS_FINGER,
-    0xc0,
-    /* The mouse face, beside the digitizer: the primary contact as an absolute pointer. */
-    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,       /* generic desktop / mouse, collection (application) */
-    0x09, 0x01, 0xa1, 0x00,                   /* pointer, collection (physical) */
-    0x85, 0x08,                               /* report 0x08 */
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
-                                              /* buttons 1-3 */
-    0x95, 0x01, 0x75, 0x05, 0x81, 0x03,       /* the rest of the byte */
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02,
-    0x81, 0x02,                               /* X, Y: 0..32767 */
-    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, /* wheel */
-    0xc0, 0xc0,
+    0x05, 0x0d, 0x09, 0x54, 0x15, 0, 0x25, HV_TS_FINGERS,
+    0x75, 8, 0x95, 1, 0x81, 2,
+    0x85, 2, 0x09, 0x55, 0x75, 8, 0x95, 1, 0xb1, 2,
+    /* Read during HID event-driver initialization; its reply waits for UUID binding. */
+    0x85, 3, 0x09, 0xa1, 0x16, 0, 0, 0x26, 0xe8, 3,
+    0x75, 16, 0x95, 1, 0xb1, 2, 0xc0,
 };
-
+#undef TS_FINGER
 static const uint8_t ts_device_desc[18] = {
-    18, 1, 0x00, 0x02, 0, 0, 0, 64, /* USB 2.0, class per interface, EP0 64 bytes */
-    0xac, 0x05, 0x00, 0x83,         /* vendor Apple, product 0x8300 (a Henge touch screen) */
-    0x00, 0x01, 1, 2, 3, 1,         /* bcdDevice 1.00, strings 1-3, one configuration */
+    18, 1, 0, 2, 0, 0, 0, 64,
+    0x09, 0x12, 0x07, 0xd0, /* experimental 0x1209:0xd007 */
+    0, 1, 1, 2, 3, 1,
 };
-
 static const uint8_t ts_config_desc[34] = {
-    9, 2, 34, 0, 1, 1, 0, 0xa0, 50,           /* one interface, remote wakeup, 100 mA */
-    9, 4, 0, 0, 1, 3, 0, 1, 0,                /* interface 0: HID, no boot subclass, no protocol */
-    9, 0x21, 0x11, 0x01, 0, 1, 0x22, sizeof ts_report_desc & 0xff, sizeof ts_report_desc >> 8,
-                                              /* HID 1.11, the report descriptor's length (over 255) */
-    7, 5, 0x81, 3, 64, 0, 4,                  /* EP1 IN, interrupt, 64 bytes, every 4 ms */
+    9, 2, 34, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 1, 3, 0, 0, 0, /* HID, no boot mouse/keyboard protocol */
+    9, 0x21, 0x11, 1, 0, 1, 0x22,
+    sizeof ts_report_desc & 0xff, sizeof ts_report_desc >> 8,
+    7, 5, 0x81, 3, HV_TS_REPORT_LEN, 0, 4,
 };
-
-static const char *const ts_strings[] = {NULL, "Apple Inc.", "HengeVM Touch Screen", "HengeVM"};
+static const char *const ts_strings[] = {NULL, "Henge", "Henge touchscreen", "HengeTouch1"};
 
 struct HvXhciDev {
     const char *const *strings;
@@ -189,21 +168,11 @@ struct HvXhciDev {
     const uint8_t *report_desc;
     unsigned report_desc_len;
 };
-static const struct HvXhciDev kbd_dev = {
-    kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc,
+static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+    {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+    {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+    {ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc},
 };
-static const struct HvXhciDev trackpad_dev = {
-    tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc,
-};
-static const struct HvXhciDev touchscreen_dev = {
-    ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc,
-};
-
-/* The device in a slot: the keyboard, or whichever pointer device the host picked. */
-static const struct HvXhciDev *device(const HvXhci *x, int dev) {
-    if (dev != 1) return &kbd_dev;
-    return x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN ? &touchscreen_dev : &trackpad_dev;
-}
 
 static int xlog(void) {
     static int on = -1;
@@ -322,8 +291,6 @@ static void set_ep_state(HvXhci *x, int slot, int dci, uint32_t state) {
 /* ---- endpoint 0: the devices' control requests ---- */
 
 static int tp_build_report(HvXhci *x, uint8_t *out);
-static int ts_build_report(HvXhci *x, uint8_t *out);
-static int ts_build_mouse(HvXhci *x, uint8_t *out);
 
 /* The Magic Trackpad 2's surface, in 0.01 mm (160.0 x 114.9 mm). The guest's driver
    reads it out of the sensor-surface register to scale touches into millimetres. */
@@ -388,7 +355,7 @@ static void tp_select(HvXhci *x, int reg) {
 /* Answer a SETUP on endpoint 0. Returns the reply length (data to send for IN
    requests), or -1 to stall. */
 static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, int max) {
-    const struct HvXhciDev *d = device(x, x->slots[slot].dev);
+    const struct HvXhciDev *d = &devs[x->slots[slot].dev];
     uint8_t type = setup[0], req = setup[1];
     uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
     if (xlog()) fprintf(stderr, "xhci: request %02x %02x value %04x len %u\n", type, req, value, setup[6] | setup[7] << 8);
@@ -400,6 +367,9 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
         fprintf(stderr, "hengevm: xhci: tp request %02x %02x value %04x index %04x len %u\n",
                 type, req, value, setup[4] | setup[5] << 8, setup[6] | setup[7] << 8);
     }
+    if (x->slots[slot].dev == 2 && x->ts_reqs++ < 32)
+        fprintf(stderr, "hengevm: xhci: touchscreen request %02x %02x value %04x len %u\n",
+                type, req, value, setup[6] | setup[7] << 8);
     const uint8_t *src = NULL;
     int len = 0;
     uint8_t tmp[HV_TP_REPORT_LEN + 8];
@@ -442,7 +412,24 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
         src = tmp, len = 1;
     } else if (type == 0xa1 && req == 1) { /* GET_REPORT: wValue is (type << 8) | report ID */
         if (x->slots[slot].dev == 0) src = x->state, len = 8;
-        else {
+        else if (x->slots[slot].dev == 2) {
+            if (value == 0x0302) {
+                tmp[0] = 2; tmp[1] = HV_TS_FINGERS;
+                src = tmp; len = 2;
+            } else if (value == 0x0303) {
+                pthread_mutex_lock(&x->mu);
+                int mapped = x->ts_mapped;
+                pthread_mutex_unlock(&x->mu);
+                if (!mapped) return -2; /* leave the setup TRB pending, not stalled */
+                tmp[0] = 3; tmp[1] = 60; tmp[2] = 0;
+                src = tmp; len = 3;
+            } else if (value == 0x0101) {
+                pthread_mutex_lock(&x->mu);
+                memcpy(tmp, x->ts_state, HV_TS_REPORT_LEN);
+                pthread_mutex_unlock(&x->mu);
+                src = tmp; len = HV_TS_REPORT_LEN;
+            } else return -1;
+        } else {
             int rtype = value >> 8, rid = value & 0xff;
             if (rtype == 3) { /* feature: the sensor-configuration registers */
                 if (rid == 0x01) { /* the header for the register just selected */
@@ -460,21 +447,11 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
                     if (!len) return -1;
                     src = tmp;
                 }
-            } else if (x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN && (rid == 0x08 || rid == 0x0d)) {
-                /* input: the touch screen's contacts (0x0d) or its pointer (0x08) */
-                pthread_mutex_lock(&x->mu);
-                len = rid == 0x08 ? ts_build_mouse(x, tmp) : ts_build_report(x, tmp);
-                pthread_mutex_unlock(&x->mu);
-                src = tmp;
-            } else if (rid == 0x02) { /* input: the pad's current touch state */
+            } else if (rid == 0x02) { /* input: the current touch state */
                 pthread_mutex_lock(&x->mu);
                 len = tp_build_report(x, tmp);
                 pthread_mutex_unlock(&x->mu);
                 src = tmp;
-            } else if (rid == 0x0a && x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN) {
-                tmp[0] = 0x0a; /* the touch screen's contact count maximum */
-                tmp[1] = HV_TS_CONTACTS;
-                src = tmp; len = 2;
             } else if (rid == 0x3f) { /* the vendor data channel: nothing on it */
                 memset(tmp, 0, 16);
                 len = 16;
@@ -508,7 +485,7 @@ static void run_ep0(HvXhci *x, int slot) {
     HvXhciRing *r = &x->slots[slot].ep[1];
     uint32_t trb[4];
     uint64_t at;
-    uint8_t setup[8], reply[1024]; /* a report descriptor can be long: the touch screen's is over 255 bytes */
+    uint8_t setup[8], reply[512];
     int reply_len = 0, stalled = 0;
     while (ring_peek(x, r, trb, &at)) {
         int type = (trb[3] >> 10) & 0x3f;
@@ -517,6 +494,10 @@ static void run_ep0(HvXhci *x, int slot) {
             memcpy(setup, trb, 8);
             uint16_t wlen = (uint16_t)(setup[6] | setup[7] << 8);
             reply_len = control(x, slot, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
+            if (reply_len == -2) {
+                x->ts_ep0_waiting |= 1u << slot;
+                return;
+            }
             stalled = reply_len < 0;
             ring_advance(r);
             if (stalled) {
@@ -586,7 +567,7 @@ static void run_ep_in(HvXhci *x, int slot) {
             x->delivered++;
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
-    } else {
+    } else if (s->dev == 1) {
         while (x->tp_rhead != x->tp_rtail && ring_peek(x, r, trb, &at)) {
             int type = (trb[3] >> 10) & 0x3f;
             ring_advance(r);
@@ -600,7 +581,7 @@ static void run_ep_in(HvXhci *x, int slot) {
             x->tp_rhead++;
             x->tp_delivered++;
             if (x->tp_delivered <= 16) fprintf(stderr, "hengevm: xhci: trackpad: %u bytes to the guest (delivered %llu)\n", n, (unsigned long long)x->tp_delivered);
-            if (x->pointer_mode == HV_XHCI_POINTER_TRACKPAD && len >= 30 && x->tp_multi_logs < 40) { /* two fingers or more: dump the frame so we can watch them move */
+            if (len >= 30 && x->tp_multi_logs < 40) { /* two fingers or more: dump the frame so we can watch them move */
                 x->tp_multi_logs++;
                 int nf = (int)((len - 12) / 9);
                 fprintf(stderr, "hengevm: xhci: trackpad: %d fingers:", nf);
@@ -612,6 +593,22 @@ static void run_ep_in(HvXhci *x, int slot) {
                 }
                 fprintf(stderr, "\n");
             }
+            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+        }
+    }
+    if (s->dev == 2) {
+        while (x->ts_rhead != x->ts_rtail && ring_peek(x, r, trb, &at)) {
+            ring_advance(r);
+            if (((trb[3] >> 10) & 0x3f) != TRB_NORMAL) continue;
+            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+            uint32_t want = trb[2] & 0x1ffff;
+            uint32_t n = want < HV_TS_REPORT_LEN ? want : HV_TS_REPORT_LEN;
+            const uint8_t *report = x->ts_reports[x->ts_rhead++ % HV_TS_REPORTS];
+            wr(x, buf, report, n);
+            if (n == HV_TS_REPORT_LEN) memcpy(x->ts_device_state, report, n);
+            x->ts_delivered++;
+            if (x->ts_delivered <= 8)
+                fprintf(stderr, "hengevm: xhci: touchscreen: %u bytes delivered (%llu)\n", n, (unsigned long long)x->ts_delivered);
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
     }
@@ -636,7 +633,7 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     rd(x, input + 64, ep0, 32);
     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
     int dev = port - 1;
-    if (dev < 0 || dev >= HV_XHCI_DEVICES) return CC_TRB_ERROR;
+    if (dev < 0 || dev >= HV_XHCI_DEVICES || (dev == 2 && !x->ts_enabled)) return CC_TRB_ERROR;
     x->slots[slot].dev = dev;
     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
     memcpy(slot_ctx + 12, &dw3, 4);
@@ -779,12 +776,13 @@ static void run_commands(HvXhci *x) {
 
 /* ---- ports ---- */
 
-/* Port 1 is the full-speed keyboard; port 2 is the high-speed pointer device, as the real
-   Magic Trackpad 2 is (a touch screen answers at the same speed). */
+/* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
+   Magic Trackpad 2 is. */
 static void port_connect(HvXhci *x) {
     for (int p = 0; p < HV_XHCI_PORTS; p++) {
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
-        port_event(x, p);
+        if (p == 2 && !x->ts_connected) x->portsc[p] = PORT_PP;
+        else port_event(x, p);
     }
 }
 
@@ -839,8 +837,18 @@ static void reset(HvXhci *x) {
     x->tp_db = 0;
     x->tp_multi_logs = 0;
     x->tp_f1_len = 0;
+    x->ts_rhead = x->ts_rtail = x->ts_reqs = 0;
+    x->ts_delivered = 0;
+    x->ts_deadline_ns = 0;
+    x->ts_release_phase = 0;
+    x->ts_release_at_ns = x->ts_release_limit_ns = 0;
+    x->ts_ep0_waiting = 0;
+    x->ts_mapped = x->ts_unmanaged;
+    memset(x->ts_state, 0, sizeof x->ts_state); x->ts_state[0] = 1;
+    memset(x->ts_device_state, 0, sizeof x->ts_device_state); x->ts_device_state[0] = 1;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        x->portsc[p] = p == 2 && !x->ts_connected ? PORT_PP :
+            PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
 }
 
@@ -853,9 +861,9 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (n++ < 60) fprintf(stderr, "xhci: read +%llx (%u)\n", (unsigned long long)off, size);
     }
     if (off < CAPLENGTH) {
-        static const uint32_t cap[8] = {
+        const uint32_t cap[8] = {
             CAPLENGTH | 0x0100u << 16,                           /* CAPLENGTH, HCIVERSION 1.0 */
-            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)HV_XHCI_PORTS << 24, /* slots, interrupters, ports */
+            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)(x->ts_enabled ? 3 : 2) << 24, /* slots, interrupters, ports */
             1u << 4,                                             /* ERST max 2 segments */
             0,
             1u | (uint32_t)(XECP / 4) << 16,                     /* 64-bit addressing, extended caps */
@@ -868,7 +876,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
         v >>= 8 * (off & 3);
     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
-        static const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | ((1u << HV_XHCI_PORTS) - 1u) << 8, 0};
+        const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | (uint32_t)(x->ts_enabled ? 3 : 2) << 8, 0};
         uint32_t i = (uint32_t)(off - XECP) / 4;
         v = ext[i];
         if (size == 8 && i + 1 < 4) v |= (uint64_t)ext[i + 1] << 32;
@@ -1010,6 +1018,79 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
     }
 }
 
+static uint64_t touchscreen_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+int hv_xhci_touchscreen_report(HvXhci *x, const uint8_t report[HV_TS_REPORT_LEN]) {
+    if (!x || !x->ts_enabled || !report || report[0] != 1 || report[31] > HV_TS_FINGERS) return 0;
+    unsigned count = report[31];
+    for (unsigned i = 0; i < HV_TS_FINGERS; i++) {
+        const uint8_t *finger = report + 1 + 6 * i;
+        if (i >= count) {
+            for (int j = 0; j < 6; j++) if (finger[j]) return 0;
+            continue;
+        }
+        if ((finger[0] != 2 && finger[0] != 3) || !finger[1] || finger[1] > 127 ||
+            finger[3] > 127 || finger[5] > 127) return 0;
+        for (unsigned j = 0; j < i; j++) if (report[2 + 6 * j] == finger[1]) return 0;
+    }
+    pthread_mutex_lock(&x->mu);
+    if (!x->ts_connected || x->ts_release_phase || (x->ts_connection_pending && !x->ts_wanted)) {
+        pthread_mutex_unlock(&x->mu);
+        return 0;
+    }
+    int accepted = x->ts_rtail - x->ts_rhead < HV_TS_REPORTS;
+    if (accepted) {
+        memcpy(x->ts_state, report, HV_TS_REPORT_LEN);
+        memcpy(x->ts_reports[x->ts_rtail++ % HV_TS_REPORTS], report, HV_TS_REPORT_LEN);
+    }
+    else {
+        x->ts_rhead = x->ts_rtail = 0;
+        x->ts_wanted = 0; x->ts_connection_pending = 1;
+    }
+    x->ts_deadline_ns = touchscreen_now() + 700000000ull;
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return accepted;
+}
+
+int hv_xhci_touchscreen_connect(HvXhci *x, int connected) {
+    if (!x || !x->ts_enabled || (connected != 0 && connected != 1)) return 0;
+    pthread_mutex_lock(&x->mu);
+    x->ts_wanted = connected;
+    x->ts_connection_pending = 1;
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return 1;
+}
+
+int hv_xhci_touchscreen_connected(HvXhci *x) {
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    int connected = x->ts_connected;
+    pthread_mutex_unlock(&x->mu); return connected;
+}
+
+void hv_xhci_touchscreen_keepalive(HvXhci *x) {
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    x->ts_deadline_ns = touchscreen_now() + 700000000ull;
+    pthread_mutex_unlock(&x->mu);
+}
+
+int hv_xhci_touchscreen_mapped(HvXhci *x) {
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    int accepted = x->ts_connected && x->ts_wanted && !x->ts_release_phase;
+    if (accepted) x->ts_mapped = 1;
+    pthread_mutex_unlock(&x->mu);
+    if (accepted) hv_machine_wake(x->m);
+    return accepted;
+}
+
 /* ---- the keyboard's reports ---- */
 
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
@@ -1111,91 +1192,20 @@ static uint32_t tp_now_ms(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
 }
 
-/* ---- the touch screen's reports ---- */
-
-/* The contacts as a precision-touch digitizer report: report ID, the contact count,
-   the scan time (100 us units, from the sample clock), then six bytes a contact:
-   the tip switch, the contact identifier (both from the app's stable finger id) and
-   X and Y in 0..32767. */
-static int ts_build_report(HvXhci *x, uint8_t *out) {
-    int n = 0;
-    memset(out, 0, HV_TS_REPORT_LEN);
-    out[0] = 0x0d;
-    for (int i = 0; i < HV_TP_FINGERS && n < HV_TS_CONTACTS; i++) {
-        const struct HvTpFinger *f = &x->tp_fingers[i];
-        if (!f->in) continue;
-        uint8_t *b = out + 4 + 6 * n;
-        b[0] = 1; /* tip switch: the finger is on the glass */
-        b[1] = (uint8_t)(f->id & 0xf);
-        b[2] = (uint8_t)(f->x & 0xff);
-        b[3] = (uint8_t)((f->x >> 8) & 0x7f);
-        b[4] = (uint8_t)(f->y & 0xff);
-        b[5] = (uint8_t)((f->y >> 8) & 0x7f);
-        n++;
-    }
-    out[1] = (uint8_t)n;
-    uint32_t scan = x->tp_ts * 10;
-    out[2] = (uint8_t)(scan & 0xff);
-    out[3] = (uint8_t)((scan >> 8) & 0xff);
-    return 4 + 6 * n;
-}
-
-/* The same fingers as an absolute pointer, the screen's mouse collection: one contact
-   moves the pointer to where it is, and more than one leaves it alone, because two
-   fingers are a scroll gesture and not a drag of the pointer. The buttons stay up:
-   the session's own mouse device makes the clicks (the app sends them, as it does on
-   the pad), so a gesture that starts with one finger and grows to two never clicks on
-   its way into a scroll, and a tap cannot click twice once the Mac reads the touches
-   itself. And an absolute pointer has no "no position": a report with X and Y 0 as
-   the last finger lifts drove the cursor into the top-left corner, which turned every
-   tap into a drag to the corner and is why its clicks went nowhere -- so with no
-   contact the pointer stays where the last one left it. */
-static int ts_build_mouse(HvXhci *x, uint8_t *out) {
-    const struct HvTpFinger *first = NULL;
-    int n = 0;
-    for (int i = 0; i < HV_TP_FINGERS; i++) {
-        if (!x->tp_fingers[i].in) continue;
-        if (!first) first = &x->tp_fingers[i];
-        n++;
-    }
-    if (n == 1) {
-        x->ts_x = first->x;
-        x->ts_y = first->y;
-    }
-    memset(out, 0, 7);
-    out[0] = 0x08;
-    out[2] = (uint8_t)(x->ts_x & 0xff);
-    out[3] = (uint8_t)((x->ts_x >> 8) & 0x7f);
-    out[4] = (uint8_t)(x->ts_y & 0xff);
-    out[5] = (uint8_t)((x->ts_y >> 8) & 0x7f);
-    return 7;
-}
-
-/* One report onto the pointer device's ring. */
-static void tp_enqueue(HvXhci *x, const uint8_t *r, int len) {
-    if (x->tp_rtail - x->tp_rhead < HV_TP_REPORTS) {
-        unsigned at = x->tp_rtail % HV_TP_REPORTS;
-        memcpy(x->tp_reports[at], r, (size_t)len);
-        x->tp_rlen[at] = (uint8_t)len;
-        x->tp_rtail++;
-    }
-}
-
 /* Queue the current state as a report, stamped with the touch sample's clock (ms);
-   ts_ms 0 falls back to the current time (the physical button). A touch screen goes down
-   one path only: the digitizer's contacts once the guest's own touch engine takes them
-   (hv_xhci_set_native_touch), its mouse face otherwise. */
+   ts_ms 0 falls back to the current time (the physical button). */
 static void tp_queue(HvXhci *x, uint32_t ts_ms) {
     uint8_t r[HV_TP_REPORT_LEN];
     /* Strictly increasing: two frames with the same timestamp would give the guest a
        zero time delta (speed = distance / 0) and it can throw the frame away. */
     uint32_t now = ts_ms ? ts_ms : tp_now_ms();
     x->tp_ts = now > x->tp_ts ? now : x->tp_ts + 1;
-    if (x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN) {
-        if (x->native_touch) tp_enqueue(x, r, ts_build_report(x, r));
-        else tp_enqueue(x, r, ts_build_mouse(x, r));
-    } else {
-        tp_enqueue(x, r, tp_build_report(x, r));
+    int len = tp_build_report(x, r);
+    if (x->tp_rtail - x->tp_rhead < HV_TP_REPORTS) {
+        unsigned at = x->tp_rtail % HV_TP_REPORTS;
+        memcpy(x->tp_reports[at], r, (size_t)len);
+        x->tp_rlen[at] = (uint8_t)len;
+        x->tp_rtail++;
     }
 }
 
@@ -1228,19 +1238,11 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
                 /* no report yet: the caller commits one frame holding every finger that
                    moved, so the guest sees them move together instead of one at a time */
             } else {
-                if (x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN) {
-                    /* A touch screen has no button of its own: the finger that leaves is
-                       simply gone from the next frame, and the mouse face sees it. */
-                    f->in = 0;
-                    f->state = 0;
-                    tp_queue(x, ts_ms);
-                } else {
-                    f->state = 7; /* stop */
-                    tp_queue(x, ts_ms);
-                    f->in = 0;
-                    f->state = 0; /* none */
-                    tp_queue(x, ts_ms);
-                }
+                f->state = 7; /* stop */
+                tp_queue(x, ts_ms);
+                f->in = 0;
+                f->state = 0; /* none */
+                tp_queue(x, ts_ms);
             }
             break;
         }
@@ -1260,8 +1262,7 @@ void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms) {
 }
 
 void hv_xhci_touch_button(HvXhci *x, int down) {
-    /* A touch screen's taps are its own clicks, made from its contacts. */
-    if (!x || x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN) return;
+    if (!x) return;
     pthread_mutex_lock(&x->mu);
     if (x->tp_button != (down & 1)) {
         x->tp_button = down & 1;
@@ -1273,45 +1274,93 @@ void hv_xhci_touch_button(HvXhci *x, int down) {
 
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
+    int changed = 0;
+    pthread_mutex_lock(&x->mu);
+    uint64_t now = touchscreen_now();
+    if (x->ts_connected && !x->ts_release_phase && x->ts_deadline_ns && now >= x->ts_deadline_ns) {
+        for (unsigned i = 0; i < HV_TS_FINGERS; i++) {
+            if (!(x->ts_state[1 + 6*i] & 1) && !(x->ts_device_state[1 + 6*i] & 1)) continue;
+            x->ts_wanted = 0; x->ts_connection_pending = 1;
+            break;
+        }
+    }
+    if (x->ts_connection_pending && !x->ts_release_phase) {
+        if (x->ts_connected && !x->ts_wanted && x->ts_device_state[31]) {
+            /* macOS does not reliably send an app a cancellation on USB
+               removal. Deliver explicit lifts, then a neutral frame first. */
+            x->ts_rhead = x->ts_rtail = 0;
+            memcpy(x->ts_state, x->ts_device_state, sizeof x->ts_state);
+            for (unsigned i = 0; i < x->ts_state[31]; i++) x->ts_state[1 + 6*i] = 2;
+            memcpy(x->ts_reports[x->ts_rtail++ % HV_TS_REPORTS], x->ts_state, HV_TS_REPORT_LEN);
+            x->ts_release_phase = 1;
+            x->ts_release_at_ns = now + 60000000ull;
+            x->ts_release_limit_ns = now + 500000000ull;
+        } else {
+            x->ts_connection_pending = 0;
+            if (x->ts_connected != x->ts_wanted) {
+                x->ts_connected = x->ts_wanted;
+                x->ts_mapped = x->ts_unmanaged;
+                x->ts_ep0_waiting = 0;
+                x->ts_rhead = x->ts_rtail = 0;
+                x->ts_deadline_ns = 0;
+                memset(x->ts_state, 0, sizeof x->ts_state); x->ts_state[0] = 1;
+                memset(x->ts_device_state, 0, sizeof x->ts_device_state); x->ts_device_state[0] = 1;
+                changed = 1;
+            }
+        }
+    }
+    if (x->ts_release_phase &&
+        ((now >= x->ts_release_at_ns && x->ts_rhead == x->ts_rtail) || now >= x->ts_release_limit_ns)) {
+        if (x->ts_release_phase == 1 && now < x->ts_release_limit_ns) {
+            memset(x->ts_state, 0, sizeof x->ts_state); x->ts_state[0] = 1;
+            memcpy(x->ts_reports[x->ts_rtail++ % HV_TS_REPORTS], x->ts_state, HV_TS_REPORT_LEN);
+            x->ts_release_phase = 2;
+            x->ts_release_at_ns = now + 60000000ull;
+        } else {
+            x->ts_release_phase = 0;
+            x->ts_connected = 0;
+            x->ts_mapped = 0;
+            x->ts_ep0_waiting = 0;
+            x->ts_connection_pending = x->ts_wanted;
+            x->ts_rhead = x->ts_rtail = 0;
+            x->ts_deadline_ns = 0;
+            memset(x->ts_state, 0, sizeof x->ts_state); x->ts_state[0] = 1;
+            memset(x->ts_device_state, 0, sizeof x->ts_device_state); x->ts_device_state[0] = 1;
+            changed = 1;
+        }
+    }
+    int mapped = x->ts_mapped;
+    pthread_mutex_unlock(&x->mu);
+    if (changed) {
+        x->portsc[2] = PORT_PP | PORT_CSC;
+        if (x->ts_connected)
+            x->portsc[2] |= PORT_CCS | SPEED_HIGH << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        else for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+            if (x->slots[slot].dev != 2) continue;
+            memset(x->slots[slot].ep_running, 0, sizeof x->slots[slot].ep_running);
+        }
+        port_event(x, 2);
+    }
+    if (mapped && x->ts_ep0_waiting) {
+        for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+            if (!(x->ts_ep0_waiting & (1u << slot))) continue;
+            x->ts_ep0_waiting &= ~(1u << slot);
+            if (x->slots[slot].dev == 2 && x->slots[slot].ep_running[1]) run_ep0(x, slot);
+        }
+    }
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
-}
-
-void hv_xhci_set_pointer_mode(HvXhci *x, int mode) {
-    if (!x) return;
-    pthread_mutex_lock(&x->mu);
-    x->pointer_mode = mode == HV_XHCI_POINTER_TOUCHSCREEN ? HV_XHCI_POINTER_TOUCHSCREEN : HV_XHCI_POINTER_TRACKPAD;
-    /* The other device knows nothing of these fingers. */
-    memset(x->tp_fingers, 0, sizeof x->tp_fingers);
-    x->ts_x = x->ts_y = HV_TS_UNITS / 2;
-    x->tp_button = 0;
-    x->tp_rhead = x->tp_rtail = 0;
-    pthread_mutex_unlock(&x->mu);
-}
-
-int hv_xhci_pointer_mode(HvXhci *x) {
-    return x && x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN ? HV_XHCI_POINTER_TOUCHSCREEN : HV_XHCI_POINTER_TRACKPAD;
-}
-
-void hv_xhci_set_native_touch(HvXhci *x, int native) {
-    if (!x) return;
-    pthread_mutex_lock(&x->mu);
-    native = native != 0;
-    if (x->native_touch != native) {
-        x->native_touch = native;
-        /* What the other path queued has not gone out yet: drop it, so a switch in the middle
-           of a gesture cannot deliver a click from both. */
-        x->tp_rhead = x->tp_rtail = 0;
-        fprintf(stderr, "hengevm: xhci: touch screen: %s\n", native ? "native touch" : "pointer and clicks");
-    }
-    pthread_mutex_unlock(&x->mu);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
-    /* A pointer has to be somewhere before the first touch: the middle of the screen. */
-    x->ts_x = x->ts_y = HV_TS_UNITS / 2;
+    const char *touchscreen = getenv("HV_USB_TOUCHSCREEN");
+    x->ts_enabled = !touchscreen || strcmp(touchscreen, "0");
+    /* The ordinary helper installs its UUID observer before attaching touch.
+       Research runs can still request immediate attachment explicitly. */
+    x->ts_unmanaged = touchscreen && !strcmp(touchscreen, "1") && !getenv("HV_USB_TOUCHSCREEN_DELAYED");
+    x->ts_connected = x->ts_wanted = x->ts_unmanaged;
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);
