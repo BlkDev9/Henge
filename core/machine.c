@@ -73,7 +73,8 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
    CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
    chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
    on a Mac they would run on its efficiency cores too. 0 counts everything. HV_EFFICIENCY_THREAD_UP / _KEEP: see
-   HvQos.thread_up. HV_EFFICIENCY_POINTER=default|utility: see HvQos.pointer_class (off by default). */
+   HvQos.thread_up. HV_EFFICIENCY_POINTER=default|utility|off: see HvQos.pointer_class (default on iOS, off on the
+   Mac tool, like HV_EFFICIENCY). */
 int hv_qos_base = QOS_CLASS_DEFAULT;
 
 static void qos_init(HvMachine *m) {
@@ -98,7 +99,11 @@ static void qos_init(HvMachine *m) {
     q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
     q->thread_up = (v = getenv("HV_EFFICIENCY_THREAD_UP")) ? atof(v) : 0.9;
     q->thread_keep = (v = getenv("HV_EFFICIENCY_THREAD_KEEP")) ? atof(v) : 0.35;
-    if ((v = getenv("HV_EFFICIENCY_POINTER")) && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
+    v = getenv("HV_EFFICIENCY_POINTER");
+#if TARGET_OS_IPHONE
+    if (!v) v = "default"; /* an iPad left idle while only the pointer moved ran cooler and drew less battery (build 162) */
+#endif
+    if (v && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
     else if (v && !strcmp(v, "utility")) q->pointer_class = QOS_CLASS_UTILITY;
     q->want = q->apply = HV_QOS_FAST;
 }

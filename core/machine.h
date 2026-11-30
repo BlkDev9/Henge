@@ -287,9 +287,9 @@ typedef struct HvQos {
     uint32_t top_pm;             /* the busiest foreground guest thread in the last second, per mille (kicker) */
     uint64_t sampled_at, win_start; /* kicker: the last sampling round, the start of this second */
     struct { uint64_t thread, ticks; } thr[64]; /* kicker: foreground time per guest thread this second */
-    /* Pointer moves alone (HV_EFFICIENCY_POINTER=default|utility, off by default: then they are input like any
-       other): from slow they take this middle class instead of the fast one, for the hold; clicks, keys, scrolling,
-       touches and real load still make the CPUs fast. */
+    /* Pointer moves alone (HV_EFFICIENCY_POINTER=default|utility|off; default on iOS, off on the Mac tool, where
+       they are input like any other): from slow they take this middle class instead of the fast one, for the hold;
+       clicks, keys, scrolling, touches and real load still make the CPUs fast. */
     int pointer_class;           /* qos_class_t, 0 when off */
     uint64_t pointer_at;         /* the last pointer move (hv_qos_pointer) */
 } HvQos;
