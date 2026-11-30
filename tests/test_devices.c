@@ -1115,6 +1115,16 @@ static void test_qos_policy(void) {
     check("qos thread: below keep and settled goes slow", hv_qos_decide(&r, 13 * s, 0.6, 0.2, 0), HV_QOS_SLOW);
     hv_qos_decide(&r, 14 * s, 0.6, 0.92, 1);
     check("qos thread: filling a CPU while fast holds it", hv_qos_decide(&r, 30 * s, 0.6, 0.5, 0), HV_QOS_FAST);
+    /* Pointer moves alone (HV_EFFICIENCY_POINTER): the pointer class from slow, fast once the Mac works. */
+    HvQos u = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_SLOW};
+    check("qos pointer: idle and pointing takes the pointer class", hv_qos_apply(&u, 1 * s, 0.3, 0.1, 0, 1), HV_QOS_POINTER);
+    check("qos pointer: still slow underneath", u.want, HV_QOS_SLOW);
+    check("qos pointer: idle without pointing is slow", hv_qos_apply(&u, 2 * s, 0.3, 0.1, 0, 0), HV_QOS_SLOW);
+    check("qos pointer: pointing while busy goes fast", hv_qos_apply(&u, 3 * s, 1.6, 0.4, 0, 1), HV_QOS_FAST);
+    check("qos pointer: pointing as the work stops, not settled", hv_qos_apply(&u, 6 * s, 0.4, 0.1, 0, 1), HV_QOS_FAST);
+    check("qos pointer: then pointing over a settled idle Mac", hv_qos_apply(&u, 9 * s, 0.4, 0.1, 0, 1), HV_QOS_POINTER);
+    check("qos pointer: a click goes fast", hv_qos_apply(&u, 10 * s, 0.4, 0.1, 1, 1), HV_QOS_FAST);
+    check("qos pointer: a busy thread goes fast", (hv_qos_apply(&u, 20 * s, 0.4, 0.1, 0, 0), hv_qos_apply(&u, 21 * s, 0.9, 0.95, 0, 1)), HV_QOS_FAST);
     /* The guest thread's QoS: thep_qos (effective_policy bits 16..14) when set, else from the base priority. */
     check("guest qos: background policy", (uint64_t)hv_guest_qos(2u << 14 | 0x6, 81), 2);
     check("guest qos: utility policy", (uint64_t)hv_guest_qos(3u << 14, 4), 3);

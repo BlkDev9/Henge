@@ -256,7 +256,7 @@ int hv_guest_qos(uint32_t effective_policy, int base_pri);
    CPU-second at one core against 0.4 on the efficiency cores at the login window. So with no input for a while and
    the CPUs lightly loaded, their threads ask for a class the host keeps on its efficiency cores; input, or more load
    than those cores carry, brings them back. */
-enum { HV_QOS_FAST, HV_QOS_SLOW };
+enum { HV_QOS_FAST, HV_QOS_SLOW, HV_QOS_POINTER };
 typedef struct HvQos {
     int on;                      /* 0: the CPUs keep the fast class */
     int slow;                    /* qos_class_t when slow (fast: hv_qos_base) */
@@ -267,9 +267,10 @@ typedef struct HvQos {
     uint64_t eval_at, last_eval, low_since;
     uint64_t cpu_ns[8];          /* each CPU thread's CPU time at the last evaluation */
     double busy;                 /* busy CPU threads, smoothed over about half a second */
-    int want;                    /* HV_QOS_* */
+    int want;                    /* HV_QOS_FAST or HV_QOS_SLOW: the state hv_qos_decide keeps */
+    int apply;                   /* what the CPU threads take: want, or HV_QOS_POINTER while slow and the pointer moves */
     int why;                     /* while fast: 0 input (or the start), 1 load */
-    uint64_t ticks[3];           /* --stats: time wanting fast for input, fast for load, slow */
+    uint64_t ticks[4];           /* --stats: time fast for input, fast for load, slow, in the pointer class */
     uint64_t switches;
     /* Only foreground guest work counts as load: the kicker samples the QoS of the guest thread each running CPU
        has (hv_proc_sample_all), and busy is scaled by the smoothed share of samples at fg_qos or above. */
@@ -286,10 +287,18 @@ typedef struct HvQos {
     uint32_t top_pm;             /* the busiest foreground guest thread in the last second, per mille (kicker) */
     uint64_t sampled_at, win_start; /* kicker: the last sampling round, the start of this second */
     struct { uint64_t thread, ticks; } thr[64]; /* kicker: foreground time per guest thread this second */
+    /* Pointer moves alone (HV_EFFICIENCY_POINTER=default|utility, off by default: then they are input like any
+       other): from slow they take this middle class instead of the fast one, for the hold; clicks, keys, scrolling,
+       touches and real load still make the CPUs fast. */
+    int pointer_class;           /* qos_class_t, 0 when off */
+    uint64_t pointer_at;         /* the last pointer move (hv_qos_pointer) */
 } HvQos;
 /* The state machine on its own (tests): what to want now, given busy CPU threads, the busiest foreground guest
    thread's share of a CPU and whether input is recent. */
 int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input);
+/* The class to apply (HV_QOS_*): hv_qos_decide, with a recent pointer move (pointer) taking the pointer class where
+   that says slow, and counting as input once busy reaches down. */
+int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int pointer);
 
 /* One guest instruction's MRS/MSR/SYS count: reg is the encoding, with bit 16 set for a write. */
 typedef struct HvRegSite {
@@ -576,13 +585,14 @@ void hv_cpu_wake(HvCpu *cpu);
 extern int hv_qos_base;
 uint64_t mach_absolute_time(void);
 void hv_qos_input(HvMachine *m);
+void hv_qos_pointer(HvMachine *m); /* a pointer move: hv_qos_input unless HV_EFFICIENCY_POINTER */
 void hv_qos_follow(HvCpu *cpu, uint64_t now);
 static inline void hv_qos_check(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     if (!m->qos.on || !cpu->pc_state) return;
     uint64_t now = mach_absolute_time();
     if (now >= __atomic_load_n(&m->qos.eval_at, __ATOMIC_RELAXED) ||
-        __atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != cpu->pc_state->qos_have)
+        __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != cpu->pc_state->qos_have)
         hv_qos_follow(cpu, now);
 }
 /* CPU thread: an ISR_EL1 read found nothing pending; wait as a WFE with nothing monitored would (dispatch.c). */

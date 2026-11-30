@@ -73,7 +73,7 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
    CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
    chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
    on a Mac they would run on its efficiency cores too. 0 counts everything. HV_EFFICIENCY_THREAD_UP / _KEEP: see
-   HvQos.thread_up. */
+   HvQos.thread_up. HV_EFFICIENCY_POINTER=default|utility: see HvQos.pointer_class (off by default). */
 int hv_qos_base = QOS_CLASS_DEFAULT;
 
 static void qos_init(HvMachine *m) {
@@ -98,7 +98,9 @@ static void qos_init(HvMachine *m) {
     q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
     q->thread_up = (v = getenv("HV_EFFICIENCY_THREAD_UP")) ? atof(v) : 0.9;
     q->thread_keep = (v = getenv("HV_EFFICIENCY_THREAD_KEEP")) ? atof(v) : 0.35;
-    q->want = HV_QOS_FAST;
+    if ((v = getenv("HV_EFFICIENCY_POINTER")) && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
+    else if (v && !strcmp(v, "utility")) q->pointer_class = QOS_CLASS_UTILITY;
+    q->want = q->apply = HV_QOS_FAST;
 }
 
 /* Slow -> fast: input, the start (grace), more busy CPU threads than the efficiency cores carry (up, measured
@@ -117,6 +119,12 @@ int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input) {
     }
     if (q->want == HV_QOS_FAST) q->why = input ? 0 : 1;
     return q->want;
+}
+
+int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int pointer) {
+    if (pointer && busy >= q->down) input = 1; /* pointing while the Mac works: as any input */
+    int want = hv_qos_decide(q, now, busy, top, input);
+    return want == HV_QOS_SLOW && pointer ? HV_QOS_POINTER : want;
 }
 
 /* One CPU at a time (eval_at taken with a compare-and-swap) measures how busy the CPU threads were; each CPU thread
@@ -155,17 +163,21 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             q->fg_w += ((double)fg - q->fg_w) * a;
             q->all_w += ((double)all - q->all_w) * a;
             q->busy_fg = q->busy * (q->all_w >= 0.5 ? q->fg_w / q->all_w : 1.0); /* too few samples: all of it */
-            int before = q->want, why = q->why;
-            q->ticks[before == HV_QOS_SLOW ? 2 : why] += dt;
+            int before = q->apply, why = q->why;
+            q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why] += dt;
             int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
+            int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
             double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
-            if (hv_qos_decide(q, now, q->busy_fg, top, input) != before) q->switches++;
+            int apply = hv_qos_apply(q, now, q->busy_fg, top, input, pointer);
+            if (apply != before) q->switches++;
+            __atomic_store_n(&q->apply, apply, __ATOMIC_RELAXED);
         }
     }
-    int want = __atomic_load_n(&q->want, __ATOMIC_RELAXED);
+    int want = __atomic_load_n(&q->apply, __ATOMIC_RELAXED);
     HvPerCpu *p = cpu->pc_state;
     if (want != p->qos_have) {
-        pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : (qos_class_t)hv_qos_base, 0);
+        pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : want == HV_QOS_POINTER ? (qos_class_t)q->pointer_class
+                                                                                                        : (qos_class_t)hv_qos_base, 0);
         p->qos_have = want;
         hv_cpu_stats(cpu)->qos_moves++;
     }
@@ -306,10 +318,23 @@ void hv_proc_sample_all(HvMachine *m) {
 void hv_qos_input(HvMachine *m) {
     if (!m->qos.on) return;
     __atomic_store_n(&m->qos.input_at, mach_absolute_time(), __ATOMIC_RELAXED);
-    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST) {
+    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST || __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != HV_QOS_FAST) {
         m->qos.why = 0;
         __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->qos.apply, HV_QOS_FAST, __ATOMIC_RELAXED);
     }
+}
+
+/* A pointer move: with HV_EFFICIENCY_POINTER, the middle class at once if the CPUs are slow, and nothing more. */
+void hv_qos_pointer(HvMachine *m) {
+    if (!m->qos.on) return;
+    if (!m->qos.pointer_class) {
+        hv_qos_input(m);
+        return;
+    }
+    __atomic_store_n(&m->qos.pointer_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    int slow = HV_QOS_SLOW;
+    __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
 static int init_rest(HvMachine *m) {

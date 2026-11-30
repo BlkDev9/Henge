@@ -562,8 +562,9 @@ static void *input_thread(void *unused) {
         at = ftell(f);
         line[strcspn(line, "\n")] = 0;
         int x, y;
-        if (sscanf(line, "click %d %d", &x, &y) == 2) pointer_to(x, y), click_here();
-        else if (sscanf(line, "move %d %d", &x, &y) == 2) pointer_to(x, y);
+        /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
+        if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
+        else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
         else if (sscanf(line, "scroll %d %d", &x, &y) == 2) {
             if (y) hv_vm_mouse_wheel(y);
             if (x) hv_vm_mouse_hwheel(x);

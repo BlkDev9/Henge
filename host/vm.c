@@ -730,7 +730,7 @@ static void move_now(void *ctx) {
 }
 
 void hv_vm_mouse_move(int dx, int dy) {
-    hv_qos_input(&m);
+    hv_qos_pointer(&m);
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
@@ -835,7 +835,7 @@ void hv_vm_touch_button(int down) {
 }
 
 void hv_vm_pointer_at(double x, double y) {
-    hv_qos_input(&m);
+    hv_qos_pointer(&m);
     hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
 }
 
