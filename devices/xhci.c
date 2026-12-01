@@ -398,7 +398,7 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
         fprintf(stderr, "hengevm: xhci: tp request %02x %02x value %04x index %04x len %u\n",
                 type, req, value, setup[4] | setup[5] << 8, setup[6] | setup[7] << 8);
     }
-    if (x->slots[slot].dev == 2 && x->ts_reqs++ < 32)
+    if (x->slots[slot].dev == 3 && x->ts_reqs++ < 32)
         fprintf(stderr, "hengevm: xhci: touchscreen request %02x %02x value %04x len %u\n",
                 type, req, value, setup[6] | setup[7] << 8);
     const uint8_t *src = NULL;
@@ -890,7 +890,7 @@ static void reset(HvXhci *x) {
     memset(x->ptr_report, 0, sizeof x->ptr_report);
     x->ptr_pending = 0;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     x->ts_rhead = x->ts_rtail = x->ts_reqs = 0;
     x->ts_delivered = 0;
     x->ts_deadline_ns = 0;
@@ -1421,20 +1421,20 @@ void hv_xhci_poll(HvXhci *x) {
     int mapped = x->ts_mapped;
     pthread_mutex_unlock(&x->mu);
     if (changed) {
-        x->portsc[2] = PORT_PP | PORT_CSC;
+        x->portsc[3] = PORT_PP | PORT_CSC;
         if (x->ts_connected)
-            x->portsc[2] |= PORT_CCS | SPEED_HIGH << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+            x->portsc[3] |= PORT_CCS | SPEED_HIGH << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
         else for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
-            if (x->slots[slot].dev != 2) continue;
+            if (x->slots[slot].dev != 3) continue;
             memset(x->slots[slot].ep_running, 0, sizeof x->slots[slot].ep_running);
         }
-        port_event(x, 2);
+        port_event(x, 3);
     }
     if (mapped && x->ts_ep0_waiting) {
         for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
             if (!(x->ts_ep0_waiting & (1u << slot))) continue;
             x->ts_ep0_waiting &= ~(1u << slot);
-            if (x->slots[slot].dev == 2 && x->slots[slot].ep_running[1]) run_ep0(x, slot);
+            if (x->slots[slot].dev == 3 && x->slots[slot].ep_running[1]) run_ep0(x, slot);
         }
     }
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
