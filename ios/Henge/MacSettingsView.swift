@@ -116,24 +116,7 @@ struct MacSettingsView: View {
 
                 DeskHeading("Screen")
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("Screen", selection: Binding(get: {
-                        if mac.retinaWide == true { return "wideRetina" }
-                        if mac.isRetina { return "retina" }
-                        if mac.screen.width == Device.performanceScreen.width,
-                           mac.screen.height == Device.performanceScreen.height { return "performance" }
-                        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-                        return "fit"
-                    }, set: { choice in
-                        mac.retinaWide = choice == "wideRetina"
-                        mac.retina = choice == "retina"
-                        switch choice {
-                        case "retina", "wideRetina": break
-                        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-                        case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
-                        default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
-                        }
-                        save()
-                    })) {
+                    Picker("Screen", selection: screenChoice) {
                         if Device.isPad {
                             Text("Retina").tag("retina")
                         }
@@ -279,6 +262,34 @@ struct MacSettingsView: View {
             .padding(.vertical, 14)
             .contentShape(Rectangle())
         }
+    }
+
+    /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
+    /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
+    /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
+    private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
+
+    /// Which segment the Mac's screen is on: the value side of screenChoice.
+    private var selectedScreen: String {
+        if mac.retinaWide == true { return "wideRetina" }
+        if mac.isRetina { return "retina" }
+        if mac.screen.width == Device.performanceScreen.width,
+           mac.screen.height == Device.performanceScreen.height { return "performance" }
+        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
+        return "fit"
+    }
+
+    /// What choosing a Screen segment writes: the retina flags, then the size the segment names.
+    private func setScreen(_ choice: String) {
+        mac.retinaWide = choice == "wideRetina"
+        mac.retina = choice == "retina"
+        switch choice {
+        case "retina", "wideRetina": break
+        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
+        case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+        default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
+        }
+        save()
     }
 
     /// "The Mac says it is <name>[ with the <chip> chip]. Changes apply the next time this Mac starts." Built here,
