@@ -47,7 +47,9 @@ static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
 static int secondary_started[HV_MAX_CPUS], kicker_started;
-static _Atomic int kicker_stopped;
+static _Atomic int kicker_stopped, kicker_waiting;
+static pthread_mutex_t kicker_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t kicker_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t primary_thread;
 static int primary_started, cpu0_ours, sound_on;
 /* Instant resume: a pause stops the CPUs and quiets the devices without taking the machine apart. */
@@ -160,13 +162,13 @@ static struct sigaction prior_ill, prior_bus, prior_segv;
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
-    uint64_t used = (uint64_t)m.jit.used * 4;
+    uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
     if (sig == SIGILL || in_rx || fetch) {
-        fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, lr %llx, addr %p\n",
+        fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
-                (unsigned long long)m.stats.block_flushes, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
+                (unsigned long long)m.stats.block_flushes, (unsigned long long)m.stats.evictions, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
         for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
         fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
@@ -288,7 +290,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
-                       .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+                       .omit_sound_device = c->omit_sound_device, .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
@@ -353,11 +355,44 @@ void hv_vm_destroy(void) {
     machine_created = 0;
 }
 
+static int any_cpu_active(void) {
+    for (int i = 0; i < ncpus; i++)
+        if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_SEQ_CST)) return 1;
+    return 0;
+}
+
+static void wake_kicker(void) {
+    if (!atomic_load(&kicker_waiting)) return;
+    pthread_mutex_lock(&kicker_mu);
+    pthread_cond_signal(&kicker_cv);
+    pthread_mutex_unlock(&kicker_mu);
+}
+
+static void stop_kicker(void) {
+    atomic_store(&kicker_stopped, 1);
+    wake_kicker();
+}
+
 static void *kicker_thread(void *unused) {
     (void)unused;
     while (!atomic_load(&kicker_stopped)) {
+        if (!any_cpu_active()) {
+            pthread_mutex_lock(&kicker_mu);
+            /* Publish before checking again so a CPU leaving WFI cannot miss this waiter. */
+            atomic_store(&kicker_waiting, 1);
+            while (!any_cpu_active() && !atomic_load(&kicker_stopped))
+                pthread_cond_wait(&kicker_cv, &kicker_mu);
+            atomic_store(&kicker_waiting, 0);
+            pthread_mutex_unlock(&kicker_mu);
+            if (atomic_load(&kicker_stopped)) break;
+        }
         usleep(1000);
-        hv_machine_kick_all(&m);
+        if (any_cpu_active()) {
+            hv_machine_kick_all(&m);
+            static unsigned kicks;
+            /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
+            if ((m.stats_interval || m.qos.on) && !(++kicks & 3)) hv_proc_sample_all(&m);
+        }
     }
     return NULL;
 }
@@ -406,6 +441,7 @@ void hv_vm_cpu_qos(void) {
     else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
     else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
     if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
+    hv_qos_base = c; /* what the CPUs go back to from the efficiency cores (HvQos) */
 }
 
 /* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
@@ -473,7 +509,7 @@ static int all_saving(void) {
 }
 
 int hv_vm_finish_pause(void) {
-    atomic_store(&kicker_stopped, 1);
+    stop_kicker();
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     if (kicker_started) pthread_join(kicker, NULL);
@@ -583,7 +619,7 @@ static void *cpu0_thread(void *unused) {
     /* Finish CPU activity before flushing or telling the UI the Mac stopped.
        CPU 0 can also leave for a fatal execution error. */
     hv_machine_halt(&m, HV_HALT_HOST);
-    atomic_store(&kicker_stopped, 1);
+    stop_kicker();
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     if (kicker_started) pthread_join(kicker, NULL);
@@ -612,6 +648,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
+    m.cpu_became_active = wake_kicker;
     atomic_store(&kicker_stopped, 0);
     /* Publish all join handles before CPU 0 can reach its exit callback. */
     for (int i = 1; i < ncpus; i++) {
@@ -629,7 +666,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
 failed:
     pthread_attr_destroy(&attr);
     hv_machine_halt(&m, HV_HALT_HOST);
-    atomic_store(&kicker_stopped, 1);
+    stop_kicker();
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     memset(secondary_started, 0, sizeof secondary_started);
@@ -680,11 +717,13 @@ static void rctrl_hold(int *owner, int down) {
 }
 
 void hv_vm_key(uint16_t code, int down) {
+    hv_qos_input(&m);
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
 }
 
 void hv_vm_key_hid(uint8_t usage, int down) {
+    hv_qos_input(&m);
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
 }
@@ -693,22 +732,34 @@ static void move_now(void *ctx) {
     if (atomic_load(&input_stopping)) return;
     int64_t packed = (int64_t)(intptr_t)ctx;
     int32_t dx = (int32_t)(packed >> 32), dy = (int32_t)packed;
-    if (dx) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, dx);
-    if (dy) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, dy);
-    hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+    /* Always both axes. macOS's virtio mouse keeps the last value of an axis a report leaves out,
+       so a report without X or Y moved the pointer by the previous amount again (the pointer kept drifting the
+       last way it went while a page scrolled). */
+    const HvInputEvent report[] = {
+        {HV_EV_REL, HV_REL_X, (uint32_t)dx}, {HV_EV_REL, HV_REL_Y, (uint32_t)dy}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_send_events(board.mouse, report, 3);
 }
 
 void hv_vm_mouse_move(int dx, int dy) {
+    hv_qos_pointer(&m);
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
+}
+
+/* Include both zero deltas on a stationary click or scroll, as for motion above. */
+static void mouse_action(uint16_t type, uint16_t code, int value) {
+    const HvInputEvent report[] = {
+        {HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}, {type, code, (uint32_t)value}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_send_events(board.mouse, report, 4);
 }
 
 static void left_update(void) {
     int down = left_user || left_click;
     if (down == left_sent) return;
     left_sent = down;
-    hv_virtio_input_send(board.mouse, HV_EV_KEY, HV_BTN_LEFT, down);
-    hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+    mouse_action(HV_EV_KEY, HV_BTN_LEFT, down);
 }
 
 static void button_now(void *ctx) {
@@ -730,12 +781,12 @@ static void button_now(void *ctx) {
             rctrl_hold(&rctrl_click, 0);
         }
     } else if (button == 2) {
-        hv_virtio_input_send(board.mouse, HV_EV_KEY, HV_BTN_MIDDLE, down);
-        hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+        mouse_action(HV_EV_KEY, HV_BTN_MIDDLE, down);
     }
 }
 
 void hv_vm_mouse_button(int button, int down) {
+    hv_qos_input(&m);
     if (button < 0 || button > 2) return;
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)(button << 1 | !!down), button_now);
 }
@@ -744,16 +795,38 @@ void hv_vm_mouse_button(int button, int down) {
 static void wheel(uint16_t axis, int amount) {
     while (amount) {
         int piece = amount > 100 ? 100 : amount < -100 ? -100 : amount;
-        hv_virtio_input_send(board.mouse, HV_EV_REL, axis, piece);
-        hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+        mouse_action(HV_EV_REL, axis, piece);
         amount -= piece;
     }
 }
 
-void hv_vm_mouse_wheel(int dy) { wheel(HV_REL_WHEEL, dy); }
-void hv_vm_mouse_hwheel(int dx) { wheel(HV_REL_HWHEEL, dx); }
+/* The wheel goes through the pointer queue too, so its events stay in order with motion and buttons. */
+static void wheel_now(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    int64_t packed = (int64_t)(intptr_t)ctx;
+    wheel((uint16_t)(packed & 0xffff), (int32_t)(packed >> 32));
+}
+static void wheel_async(uint16_t axis, int amount) {
+    hv_qos_input(&m);
+    int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
+    dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
+}
+void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
+void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
+
+void hv_vm_scroll_step(int dx, int dy) {
+    hv_qos_input(&m);
+    /* The pointer queue orders wheel steps with clicks. A delayed click can hold
+       the queue for 50 ms; discard steps older than one wheel interval. */
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_async(pointer_queue(), ^{
+        if (!atomic_load(&input_stopping) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - now < NSEC_PER_SEC / 24)
+            hv_virtio_input_scroll_step(board.mouse, dx, dy);
+    });
+}
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
+    hv_qos_input(&m);
     if (x < 0) x = 0;
     if (x > HV_TP_SENSOR_X) x = HV_TP_SENSOR_X;
     if (y < 0) y = 0;
@@ -763,7 +836,24 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
 
 void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
 
-void hv_vm_touch_button(int down) { hv_xhci_touch_button(board.usb, down); }
+void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
+    hv_qos_input(&m);
+    hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);
+}
+
+void hv_vm_touch_button(int down) {
+    hv_qos_input(&m);
+    hv_xhci_touch_button(board.usb, down);
+}
+
+void hv_vm_pointer_at(double x, double y) {
+    hv_qos_pointer(&m);
+    hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
+}
+
+void hv_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers) {
+    hv_virtio_input_counts(board.mouse, queued, delivered, dropped, waiting, buffers);
+}
 
 int hv_vm_pointer(int *x, int *y) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);

@@ -77,6 +77,29 @@ PROGRAM stolen_mem
     ldp x28, x18, [x18, #32]
     stp x28, x18, [sp, #-32]!
     ldp x9, x10, [sp], #32
+    // x28 borrows a scratch register, and the load uses scratch for its address.
+    mov x6, #17
+    mov x7, #33
+    mov x15, #65
+    add x28, x0, #64
+    eor x11, x6, x7
+    movk x15, #2, lsl #16
+    ldr x12, [x28]
+    add x13, x6, x15
+    add x14, x13, x7
+    // A base x6, x7 or x15 just written by a copied instruction is used as it is (no reload), also across a TLB
+    // miss (the refill's way back loads it), as the load's own destination, and with an offset register.
+    add x7, x0, #0x800
+    ldr x9, [x7, #8]
+    add x15, x0, #0x4000
+    str x9, [x15, #16]
+    add x7, x0, #0x900
+    ldr x7, [x7, #-0x100]
+    add x6, x0, #0x40
+    mov x3, #0x3f00
+    ldr x10, [x6, x3]
+    add x15, x0, #0xa00
+    ldp x16, x17, [x15, #-16]
 END stolen_mem
 
 PROGRAM pairs
@@ -353,6 +376,26 @@ PROGRAM groups
     ldp x16, x17, [x12, #-16]
     // Base overwritten by a load in the group.
     ldr x12, [x12, #-8]
+    // A byte before the base makes the distant pair's group displacement
+    // unencodable. The next accesses still use the original checked address.
+    add x12, x0, #0x800
+    mov x15, x12
+    strb w1, [x15]
+    sturb w1, [x12, #-1]
+    stp x2, x3, [x12, #504]
+    ldp x4, x5, [x12, #504]
+    ldrh w6, [x12, #3]!
+    str x28, [x12], #8
+    ldrb w10, [x12]
+
+    // An inner group crosses a page. Its plain copy rejoins before the
+    // outer group stores the loaded values on its own page.
+    add x12, x0, #0x800
+    add x13, x0, #0x4000
+    str x2, [x12, #32]
+    ldur x3, [x13, #-8]
+    ldr x4, [x13, #8]
+    stp x3, x4, [x12, #48]
 END groups
 
 PROGRAM mmio

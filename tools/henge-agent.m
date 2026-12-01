@@ -227,11 +227,17 @@ int main(void) {
                 NSLog(@"Henge sharing: no touch companion next to %@", directory);
             }
         }
-        lastChange = NSPasteboard.generalPasteboard.changeCount;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
-        keepMounted();
-        [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
-        [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
+        // Henge Helper, the menu bar app, does the clipboard and the shared folder. When it is
+        // installed this helper is here for one thing: the touch companion above. Both clipboard
+        // pumps at once would each write back what the other one just set.
+        NSString *menuBar = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/Henge Helper.app/Contents/MacOS/Henge Helper"];
+        if (![NSFileManager.defaultManager isExecutableFileAtPath:menuBar]) {
+            lastChange = NSPasteboard.generalPasteboard.changeCount;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
+            keepMounted();
+            [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
+            [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
+        }
         [application run];
     }
     return 0;

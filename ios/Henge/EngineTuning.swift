@@ -15,6 +15,7 @@ enum EngineTuning {
     /// What the extra settings set last time: a line deleted in Settings is unset for the next Mac,
     /// not left in the environment for the rest of the app's life.
     private static var extraApplied: Set<String> = []
+    static let groupsKey = "henge.perf.groups"
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -22,14 +23,20 @@ enum EngineTuning {
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+        // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
+        "HV_GROUPS": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_STATS_HASH": "0",  // 1 also walks the full translated-block table on the guest CPU thread
+        "HV_SCROLL_TRACE": "0", // 1 records displayed frame gaps and kernel scan time during hardware scrolling
     ]
 
     static func apply() {
         var env = defaults
         let d = UserDefaults.standard
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
-        if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
+        // Superblocks default ON (ship posture): only an explicit stored off turns it off.
+        if d.object(forKey: superblocksKey) == nil || d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
+        if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

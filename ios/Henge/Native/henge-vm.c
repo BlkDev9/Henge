@@ -19,6 +19,7 @@
 #include "vm.h"
 #include "install.h"
 #include "snapshot.h"
+#include "scroll_trace.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -30,11 +31,15 @@ static int exit_reason, exit_outcome;
 static pthread_rwlock_t api_lock = PTHREAD_RWLOCK_INITIALIZER;
 static _Atomic uint64_t generation;
 static int installer_session;
+static int trace_scroll;
 static uint64_t stopped_blocks, stopped_tx, stopped_rx;
 static const char *exit_description(void);
 static int lock_running(void);
 /* A Mac app ran through the translation layer in this launch (henge-tl.c): it may have remapped part of the JIT region. */
 _Atomic int henge_tl_ran;
+
+static int omit_sound_device;
+void henge_vm_set_sound_device(int enabled) { omit_sound_device = !enabled; }
 
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
 static char identity_soc[32], identity_name[32], identity_model[32];
@@ -57,7 +62,7 @@ static void on_exit(int reason) {
     case HV_HALT_HOST: exit_outcome = HENGE_VM_OUTCOME_HOST_STOP; break;
     case HV_HALT_PANIC: exit_outcome = HENGE_VM_OUTCOME_PANIC; break;
     }
-    stopped_blocks = hv_vm_machine()->stats.blocks;
+    stopped_blocks = hv_stats_blocks(hv_vm_machine());
     stopped_tx = hv_net_tx_frames;
     stopped_rx = hv_net_rx_frames;
     /* The restore stack owns separate USB workers for the installer session.
@@ -83,6 +88,9 @@ static int begin_start(char *err, size_t errlen) {
         pthread_rwlock_unlock(&api_lock);
         return -1;
     }
+    hv_scroll_trace_cancel();
+    const char *trace = getenv("HV_SCROLL_TRACE");
+    trace_scroll = trace && !strcmp(trace, "1");
     state = 3;
     return 0;
 }
@@ -196,7 +204,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
-                    .soc_name = identity_soc[0] ? identity_soc : NULL,
+                    .omit_sound_device = omit_sound_device, .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .product_name = identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
@@ -348,7 +356,7 @@ int henge_vm_knob(const char *name, int value) {
 }
 uint64_t henge_vm_blocks(void) {
     pthread_rwlock_rdlock(&api_lock);
-    uint64_t result = state == 1 ? hv_vm_machine()->stats.blocks : stopped_blocks;
+    uint64_t result = state == 1 ? hv_stats_blocks(hv_vm_machine()) : stopped_blocks;
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
@@ -357,6 +365,46 @@ uint64_t henge_vm_net_frames(int sent) {
     uint64_t result = state == 1 ? (sent ? hv_net_tx_frames : hv_net_rx_frames) : (sent ? stopped_tx : stopped_rx);
     pthread_rwlock_unlock(&api_lock);
     return result;
+}
+void henge_vm_net_bytes(uint64_t *sent, uint64_t *received) {
+    *sent = *received = 0;
+    if (!lock_running()) return;
+    HvVirtioNet *net = hv_vm_board()->net;
+    if (net) {
+        HvMachine *m = hv_vm_machine();
+        hv_dev_lock(m);
+        *sent = net->tx_bytes;
+        *received = net->rx_bytes;
+        hv_dev_unlock(m);
+    }
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers) {
+    *checksummed = *joined = *receive_buffers = 0;
+    if (!lock_running()) return;
+    HvVirtioNet *net = hv_vm_board()->net;
+    if (net) {
+        HvMachine *m = hv_vm_machine();
+        hv_dev_lock(m);
+        *checksummed = net->tx_checksums;
+        *joined = net->tx_joined;
+        *receive_buffers = net->rx_buffers;
+        hv_dev_unlock(m);
+    }
+    pthread_rwlock_unlock(&api_lock);
+}
+/* Efficiency cores (HvQos): milliseconds the Mac's CPUs wanted to be slow, fast for input, fast for load, in the
+   pointer class (HV_EFFICIENCY_POINTER); switches. */
+void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches) {
+    *slow_ms = *input_ms = *load_ms = *pointer_ms = *switches = 0;
+    if (!lock_running()) return;
+    HvQos *q = &hv_vm_machine()->qos;
+    *slow_ms = q->ticks[2] / 24000;
+    *input_ms = q->ticks[0] / 24000;
+    *load_ms = q->ticks[1] / 24000;
+    *pointer_ms = q->ticks[3] / 24000;
+    *switches = q->switches;
+    pthread_rwlock_unlock(&api_lock);
 }
 int henge_vm_cpus_on(void) {
     if (!lock_running()) return 0;
@@ -375,14 +423,31 @@ int henge_vm_guest_el0(void) {
     return found;
 }
 
-void henge_vm_share(const char *folder, const char *socket_path, const char *agent) {
-    if (hv_share_start(folder, socket_path, agent) == 0) hv_net_set_share_socket(socket_path);
+void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
+    if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);
 }
+void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
+void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
+void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
+long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
+void henge_share_set_status(const char *json) { hv_share_set_status(json); }
+unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
+
+/* Efficiency cores (HvQos): the class the Mac's CPUs are in: 0 fast, 1 efficiency cores, 2 the pointer class; -1 when
+   the policy is off or no Mac runs. */
+int henge_vm_cpu_class(void) {
+    if (!lock_running()) return -1;
+    HvQos *q = &hv_vm_machine()->qos;
+    int c = q->on ? __atomic_load_n(&q->apply, __ATOMIC_RELAXED) : -1;
+    pthread_rwlock_unlock(&api_lock);
+    return c;
+}
 
 void henge_vm_set_display(uint32_t width, uint32_t height) { hv_pvg_lite_set_mode(width, height); }
+void henge_vm_display_size(uint32_t *width, uint32_t *height) { hv_pvg_lite_mode(width, height); }
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lite_set_size_mm(width_mm, height_mm); }
 
 void henge_vm_key(uint16_t code, int down) {
@@ -411,6 +476,12 @@ void henge_vm_mouse_scroll(int dx, int dy) {
     if (dx) hv_vm_mouse_hwheel(dx);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_scroll_step(int dx, int dy) {
+    if (!lock_running()) return;
+    if (trace_scroll) hv_scroll_trace_begin();
+    hv_vm_scroll_step(dx, dy);
+    pthread_rwlock_unlock(&api_lock);
+}
 int henge_vm_pointer(int *x, int *y) {
     if (!lock_running()) return -1;
     int result = hv_vm_pointer(x, y);
@@ -433,9 +504,28 @@ void henge_vm_touch_frame(uint32_t ts_ms) {
     hv_vm_touch_frame(ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
+    if (!lock_running()) return;
+    if (trace_scroll && phase != 2) hv_scroll_trace_begin();
+    hv_vm_scroll_pair(id, phase, left, right, y, ts_ms);
+    pthread_rwlock_unlock(&api_lock);
+}
+
 void henge_vm_touch_button(int down) {
     if (!lock_running()) return;
     hv_vm_touch_button(down);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_pointer_at(double x, double y) {
+    if (!lock_running()) return;
+    hv_vm_pointer_at(x, y);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers) {
+    *queued = *delivered = *dropped = 0;
+    *waiting = *buffers = 0;
+    if (!lock_running()) return;
+    hv_vm_mouse_counts(queued, delivered, dropped, waiting, buffers);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_set_display_layer(void *layer) {

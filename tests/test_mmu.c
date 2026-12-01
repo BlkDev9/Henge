@@ -242,6 +242,41 @@ int main(void) {
         }
     }
 
+    /* Unaligned ranges can wrap the slot index or end at the top of the VA space.
+       Populate each access tag alone so the test also covers execute-only pages. */
+    {
+        const uint64_t page = 1ull << HV_TLB_PAGE_BITS;
+        const uint64_t bases[] = {0xfffffe0040000000ull - 3 * page, 0ull - 8192 * page};
+        int layout = hv_tlb_tmajor;
+        for (int tmajor = 0; tmajor <= 1; tmajor++) {
+            hv_tlb_tmajor = tmajor;
+            for (unsigned b = 0; b < sizeof bases / sizeof *bases; b++) {
+                const int offsets[] = {-1, 0, 4, 8191, 8192};
+                for (unsigned k = 0; k < sizeof offsets / sizeof *offsets; k++) {
+                    uint64_t va = bases[b] + offsets[k] * page;
+                    uint64_t tag = (va & 0x00ffffffffffffffull) | 0xb400000000000000ull;
+                    for (int table = 0; table < 3; table++) {
+                        HvTlbEntry *e = hv_tlb_ent(&cpu, (va / page) & (HV_TLB_SIZE - 1), table);
+                        memset(e, 0x80, sizeof *e);
+                        e->addend = 0x100000;
+                        if (table == 0) e->read_tag = tag - HV_TLB_ADJ;
+                        if (table == 1) e->write_tag = tag - HV_TLB_ADJ;
+                        if (table == 2) e->exec_tag = hv_exec_key(tag, e->addend);
+                        hv_tlb_flush_kernel_range(&cpu, bases[b] + 4096, 8192 * page - 4096);
+                        int gone = e->read_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID;
+                        checks++;
+                        if (gone != (offsets[k] >= 0 && offsets[k] < 8192)) {
+                            printf("  FAIL kernel range at %llx, offset %d, table %d, layout %d\n",
+                                   (unsigned long long)bases[b], offsets[k], table, tmajor);
+                            failures++;
+                        }
+                    }
+                }
+            }
+        }
+        hv_tlb_tmajor = layout;
+    }
+
     /* A TLBI by VA and ASID forgets the indirect-branch cache entries of that page
        for that address space, and nothing else. Entries are filled the way the dispatcher does it. */
     {
@@ -357,7 +392,7 @@ int main(void) {
         for (uint32_t i = 0; i < 4; i++) {
             uint32_t idx = base + i, pg = pages[i];
             m.slots[idx] = 0x1000 + i;
-            m.slot_site[idx] = NULL;
+            m.slot_site[idx] = 0;
             m.slot_xpa[idx] = (r->pa + ((uint64_t)pg << 14)) | 1;
             m.slot_xnext[idx] = r->xhead[pg];
             r->xhead[pg] = idx + 1;
@@ -472,6 +507,53 @@ int main(void) {
             }
         }
         hv_knob[HV_K_WALKLOG] = 1;
+    }
+
+    /* A process comes back after a shared page became code. Its aliases still read the
+       page, but none may write it directly. An unrelated data page stays writable. */
+    {
+        HvRam *ram = &m.ram[0];
+        uint64_t a = (11ull << 48) | PT_PA, b = (12ull << 48) | PT_PA;
+        for (int aliases = 1; aliases <= 4; aliases++) {
+            hv_cpu_reset(&cpu, &m);
+            cpu.ttbr0_el1 = a;
+            ram->whint[2] = ram->whint[3] = 0;
+            ram->code_pages[2] = ram->code_pages[3] = 0;
+            for (int i = 0; i <= aliases; i++) {
+                uint64_t va = 0x120000000ull + ((uint64_t)i << HV_TLB_PAGE_BITS);
+                uint32_t slot = hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+                uint8_t *host_page = ram->host + ((i == aliases ? 3 : 2) << HV_TLB_PAGE_BITS);
+                HvTlbEntry *e = &cpu.tlb[slot];
+                e->read_tag = e->write_tag = va - HV_TLB_ADJ;
+                e->addend = (int64_t)((uintptr_t)host_page - va);
+                cpu.user_fills[cpu.nuser_fills++] = (uint16_t)slot;
+            }
+            for (int pass = 0; pass < 3; pass++) {
+                cpu.ttbr0_el1 = b;
+                hv_tlb_switch_user(&cpu, a, b);
+                if (pass == 1) {
+                    ram->code_pages[2] = 1;
+                    hv_tlb_protect_code_page(&cpu, ram, 2);
+                }
+                cpu.ttbr0_el1 = a;
+                hv_tlb_switch_user(&cpu, b, a);
+                for (int i = 0; i <= aliases; i++) {
+                    uint64_t va = 0x120000000ull + ((uint64_t)i << HV_TLB_PAGE_BITS);
+                    HvTlbEntry *e = hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+                    uint64_t write = pass && i < aliases ? HV_TLB_INVALID : va - HV_TLB_ADJ;
+                    checks++;
+                    if (e->read_tag != va - HV_TLB_ADJ || e->write_tag != write) {
+                        printf("  FAIL restored permissions for alias %d of %d, pass %d\n", i, aliases, pass);
+                        failures++;
+                    }
+                }
+                if (!pass) {
+                    checks++;
+                    if (!!(ram->whint[2] & HV_WHINT_MANY) != (aliases > 3))
+                        printf("  FAIL write hints after restoring %d aliases\n", aliases), failures++;
+                }
+            }
+        }
     }
 
     printf("%d checks, %d failures\n", checks, failures);

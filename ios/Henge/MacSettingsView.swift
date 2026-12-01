@@ -11,7 +11,8 @@ struct MacSettingsView: View {
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
     // 3 was markedly quicker in use.  The host keeps a core for translating and drawing.
     @AppStorage("henge.cpus") private var cpus = 3
-
+    @State private var audioToolMessage: String?
+    
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
 
     var body: some View {
@@ -56,6 +57,39 @@ struct MacSettingsView: View {
                 .deskCard()
                 Text("3 is the quickest on an iPad: a fourth and fifth CPU thread each leave their translated code for the host a thousand times a second and mostly take time from the cores that translate and draw. More CPUs only help work that keeps several cores busy at once.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
+
+                DeskHeading("Sound")
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { mac.soundEnabled ?? true }, set: {
+                        mac.soundEnabled = $0
+                        save()
+                    })) {
+                        Text("Mac audio output").font(.system(size: 16))
+                    }
+                    Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
+                        DisclosureGroup("Keep sound on in Sequoia") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
+                                Button("Copy audio tool to Shared") { copyAudioTool(tool) }
+                                if let audioToolMessage {
+                                    Text(audioToolMessage)
+                                }
+                                Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
+                                Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh apply")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Text("To undo, run the same command with restore in place of apply and restart.")
+                            }
+                            .padding(.top, 8)
+                            .font(.footnote)
+                        }
+                        .font(.system(size: 15))
+                    }
+                }
+                .padding(17)
+                .deskCard()
 
                 DeskHeading("About This Mac")
                 VStack(alignment: .leading, spacing: 12) {
@@ -152,6 +186,25 @@ struct MacSettingsView: View {
             }
         } message: {
             Text("Its disk is removed from this \(Device.name).")
+        }
+    }
+
+    private func copyAudioTool(_ tool: URL) {
+        let fm = FileManager.default
+        let destination = Sharing.folder.appendingPathComponent(tool.lastPathComponent)
+        do {
+            try fm.createDirectory(at: Sharing.folder, withIntermediateDirectories: true)
+            do {
+                try fm.copyItem(at: tool, to: destination)
+            } catch CocoaError.fileWriteFileExists {
+                guard fm.contentsEqual(atPath: tool.path, andPath: destination.path) else {
+                    audioToolMessage = "A different file named guest-audio-routing.sh is in Shared. Rename it in Files, then copy the tool again."
+                    return
+                }
+            }
+            audioToolMessage = "Audio tool is ready in Shared."
+        } catch {
+            audioToolMessage = "Couldn’t copy the audio tool. \(error.localizedDescription)"
         }
     }
 

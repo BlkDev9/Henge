@@ -71,7 +71,11 @@ buttons' job on iPhone (`VolumeClicks.swift`): up left, down right, hold to drag
 The format follows the Linux kernel's
 `hid-magicmouse` MT2 support and VoodooInput's Magic Trackpad II emulation.
 
-Port 3 is an optional native touch screen (Details › Touch input, macOS 27.2 or
+Port 3 is an absolute pointer (QEMU's usb-tablet report, three buttons and X, Y in
+0..32767): "Pointer" in Settings hands the Mac's pointer a place on the screen
+when the app cannot lock the device's own pointer.
+
+Port 4 is an optional native touch screen (Details › Touch input, macOS 27.2 or
 later): a standard precision-touch digitizer (usage page 0x0D, usage 0x04, five
 finger collections, X and Y in 0..32767), which macOS reads through CoreHID. macOS
 only routes a digitizer to the desktop when its HID service carries a `displayUUID`
@@ -81,7 +85,7 @@ UUID with `CGDisplayCreateUUIDFromDisplayID`, watches the USB device's publicati
 and writes the UUID onto it; the controller holds the Digitizer Report Rate feature
 reply until the helper acknowledges the mapping, so the event service is created
 already associated. The pad on port 2 stays the fallback, and a guest older than
-27.2 or without the helper never notices port 3.
+27.2 or without the helper never notices port 4.
 
 ## The boot ROM
 

@@ -78,6 +78,119 @@ PROGRAM p_timer_irq
     mrs x12, icc_rpr_el1            // idle again after EOI
 END p_timer_irq
 
+// The GIC as p_timer_irq brings it up, for the virtual timer's PPI 27 alone.
+.macro timer_ppi_setup
+    adr x9, dvectors
+    msr vbar_el1, x9
+    mov x23, #0
+    movz x0, #0x1000, lsl #16       // GICD
+    mov w2, #3
+    str w2, [x0]
+    movz x1, #0x1001, lsl #16       // GICR RD_base
+    str wzr, [x1, #0x14]
+1:  ldr w2, [x1, #0x14]
+    tbnz w2, #2, 1b
+    add x1, x1, #0x10000            // SGI_base
+    mov w2, #(1 << 27)
+    str w2, [x1, #0x80]
+    str w2, [x1, #0x100]
+    mov w2, #0x80
+    strb w2, [x1, #0x41b]
+    mov x2, #0xff
+    msr icc_pmr_el1, x2
+    mov x2, #1
+    msr icc_igrpen1_el1, x2
+.endm
+
+// xnu's idle wait when its next timer is too close to sleep for: interrupts
+// masked, polling ISR_EL1 in a loop of chained blocks that never reaches the
+// dispatcher. The timer must show up there by itself. Gives up after ~100 ms.
+PROGRAM p_timer_poll
+    timer_ppi_setup
+    mrs x10, cntvct_el0             // before the timer counts from now
+    mov x2, #24000                  // 1 ms
+    msr cntv_tval_el0, x2
+    mov x2, #1
+    msr cntv_ctl_el0, x2
+    movz x3, #0x24, lsl #16         // ~100 ms
+2:  mrs x0, isr_el1
+    cbnz x0, 3f
+    mrs x11, cntvct_el0
+    sub x4, x11, x10
+    cmp x4, x3
+    b.lo 2b
+3:  mrs x11, cntvct_el0
+    mrs x15, icc_hppir1_el1         // which interrupt it is
+    msr cntv_ctl_el0, xzr           // timer off: the line drops
+    mrs x12, isr_el1
+END p_timer_poll
+
+// The same wait with WFE in it, as xnu's wfe_to_deadline_or_interrupt has, and
+// an event stream slower than the timer (EVNTI 15: one event per 2.7 ms). With
+// nothing monitored the WFE waits for the timer instead of looping. x14 counts WFEs.
+PROGRAM p_timer_wfe
+    timer_ppi_setup
+    mov x2, #(15 << 4 | 4)          // EVNTI 15, EVNTEN
+    msr cntkctl_el1, x2
+    mrs x10, cntvct_el0
+    mov x2, #24000
+    msr cntv_tval_el0, x2
+    mov x2, #1
+    msr cntv_ctl_el0, x2
+    movz x3, #0x24, lsl #16
+    mov x14, #0
+2:  mrs x0, isr_el1
+    cbnz x0, 3f
+    wfe
+    add x14, x14, #1
+    mrs x11, cntvct_el0
+    sub x4, x11, x10
+    cmp x4, x3
+    b.lo 2b
+3:  mrs x11, cntvct_el0
+    msr cntv_ctl_el0, xzr
+    msr cntkctl_el1, xzr
+END p_timer_wfe
+
+// xnu's wait with WFE turned off (cpu_idle's poll on this platform): ISR_EL1
+// alone, with an event stream slower than the timer (EVNTI 15). A read that
+// finds nothing pending waits as a WFE would, so the loop polls a few times, not
+// thousands. x14 counts the polls.
+PROGRAM p_isr_poll_wait
+    timer_ppi_setup
+    mov x2, #(15 << 4 | 4)          // EVNTI 15, EVNTEN
+    msr cntkctl_el1, x2
+    mrs x10, cntvct_el0
+    mov x2, #24000
+    msr cntv_tval_el0, x2
+    mov x2, #1
+    msr cntv_ctl_el0, x2
+    movz x3, #0x24, lsl #16
+    mov x14, #0
+2:  add x14, x14, #1
+    mrs x0, isr_el1
+    cbnz x0, 3f
+    mrs x11, cntvct_el0
+    sub x4, x11, x10
+    cmp x4, x3
+    b.lo 2b
+3:  mrs x11, cntvct_el0
+    msr cntv_ctl_el0, xzr
+    msr cntkctl_el1, xzr
+END p_isr_poll_wait
+
+// A thousand WFEs with nothing monitored, no interrupt and no event stream (as
+// in early boot): each must still come back about as soon as an event would.
+PROGRAM p_wfe_stream
+    msr cntkctl_el1, xzr
+    mrs x10, cntvct_el0
+    mov x13, #1000
+2:  wfe
+    subs x13, x13, #1
+    b.ne 2b
+    mrs x11, cntvct_el0
+END p_wfe_stream
+
 PROGRAM p_uart
     movz x0, #0x2001, lsl #16       // PL011
     adr x1, uart_msg

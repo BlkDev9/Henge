@@ -64,20 +64,38 @@ long henge_vm_balloon(long target_mb);
 /* Progress, for the session screen. */
 uint64_t henge_vm_blocks(void);            /* blocks the CPUs entered */
 uint64_t henge_vm_net_frames(int sent);    /* Ethernet frames out (sent = 1) and in */
+void henge_vm_net_bytes(uint64_t *sent, uint64_t *received); /* byte counts for the running Mac */
+/* Sends the Mac left the checksum of to Henge, those of many TCP segments it passed on whole, and the receive
+   buffers the Mac got frames in (several consecutive TCP segments can share one). */
+void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers);
+void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches);
 uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
 int henge_vm_cpus_on(void);                /* CPUs the guest has started */
 int henge_vm_guest_el0(void);              /* any CPU running user code right now */
 
 /* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */
-/* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent may be NULL.
+/* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent and audio_tool may be NULL.
    henge_share_take_clipboard returns what the guest copied, once: a malloc'd string, or NULL. */
-void henge_vm_share(const char *folder, const char *socket_path, const char *agent);
+void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
+/* The menu bar helper (tools/henge-helper.m): its package and version for the Mac to download, when it was last heard
+   from and its version, the status its menu shows (JSON), the clipboard as typed items (host/share.h), and what it asked
+   for (HV_SHARE_PAUSE = 1). */
+void henge_vm_share_helper(const char *path, const char *version);
+long henge_share_helper_seen(char *version, size_t n);
+void henge_share_set_status(const char *json);
+unsigned henge_share_take_requests(void);
+void henge_share_set_clipboard_items(const void *items, size_t n);
+void *henge_share_take_clipboard_items(size_t *n);
+int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
+void henge_vm_display_size(uint32_t *width, uint32_t *height);
+/* Attach the virtual sound card on the next boot or resume. Enabled by default. */
+void henge_vm_set_sound_device(int enabled);
 /* What the guest's About This Mac says, for the next boot (NULL leaves the vmapple
    identity): the chip's name, the product name, and — experimental — the model
    identifier (hw.model). The chip goes through the config region; the other two
@@ -91,12 +109,20 @@ void henge_vm_mouse_move(int dx, int dy);
 void henge_vm_mouse_button(int button, int down);
 /* Wheel units: dy > 0 up, dx > 0 right. */
 void henge_vm_mouse_scroll(int dx, int dy);
+void henge_vm_scroll_step(int dx, int dy);
 /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
    sample's own clock in ms, so the guest computes finger speed from real sample timing. */
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms);
 void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
+void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
+
 void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+/* Put the Mac's pointer at x, y, each 0..1 across its screen: for an iPad pointer iPadOS won't lock. */
+void henge_vm_pointer_at(double x, double y);
+/* The Mac's relative mouse, for the log: events queued, delivered, dropped, still waiting, and event buffers the
+   guest has posted. All zero when no Mac runs. */
+void henge_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers);
 /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
 int henge_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */

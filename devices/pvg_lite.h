@@ -36,7 +36,7 @@ int hv_pvg_lite_old_driver(HvPvgLite *p);
 /* A surface's descriptor (1 KB), or NULL if the mapper has none for it. */
 const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping);
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
-/* Complete this mapper batch only after earlier GPU work has finished. */
+/* Once everything handed to Metal so far has run and the GPU has finished it: hv_pvg_lite_mapper_done(lite, index). */
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index);
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index);
 void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
@@ -44,6 +44,7 @@ void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m);
 void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out);
+int hv_pvg_lite_task_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *saved);
 void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer);
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p);
 void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
@@ -58,6 +59,7 @@ int hv_pvg_trace_on(void);
 
 /* The size macOS is told its screen is. Set before the machine starts; default 1920 x 1080. */
 void hv_pvg_lite_set_mode(uint32_t width, uint32_t height);
+void hv_pvg_lite_mode(uint32_t *width, uint32_t *height);
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
 
 /* Instant resume (host/snapshot.c). State blobs: called with out NULL they return the size needed. */

@@ -5,10 +5,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pvg_lite.h"
 #include "sysreg.h"
 #include "vmapple.h"
 
 DECLARE_PROGRAM(p_timer_irq);
+DECLARE_PROGRAM(p_timer_poll);
+DECLARE_PROGRAM(p_timer_wfe);
+DECLARE_PROGRAM(p_isr_poll_wait);
+DECLARE_PROGRAM(p_wfe_stream);
 DECLARE_PROGRAM(p_uart);
 extern const char devices_programs_begin[], devices_programs_finish[];
 
@@ -34,9 +39,66 @@ static void check(const char *what, uint64_t got, uint64_t want) {
     }
 }
 
+static void test_scroll_pair(void) {
+    HvXhci *x = board.usb;
+    hv_xhci_touch(x, 1, 0, 500, 500, 100); /* touchscreen contact throughout the scroll */
+    uint32_t first = x->tp_rtail;
+    hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 110);
+    hv_xhci_scroll_pair(x, 14, 1, 2050, 3150, 1030, 118);
+    hv_xhci_scroll_pair(x, 14, 2, 2050, 3150, 1030, 126);
+    check("paired contact report count", x->tp_rtail - first, 4);
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned slot = (first + i) % HV_TP_REPORTS;
+        const uint8_t *r = x->tp_reports[slot];
+        check("touchscreen finger present", r[20] & 15, 1);
+        check("both scroll fingers together", x->tp_rlen[slot], i == 3 ? 21 : 39);
+        if (i < 3) {
+            check("left scroll id", r[29] & 15, 14);
+            check("right scroll id", r[38] & 15, 15);
+            check("left scroll state", r[24] >> 5, i == 2 ? 7 : 4);
+            check("right scroll state", r[33] >> 5, i == 2 ? 7 : 4);
+        }
+    }
+    hv_xhci_touch(x, 1, 2, 0, 0, 130);
+
+    /* While the guest is busy, a long swipe leaves the landing, two positions
+       and both lift reports. The next contact must not overwrite that lift. */
+    x->tp_rhead = x->tp_rtail;
+    first = x->tp_rtail;
+    hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 200);
+    for (int i = 1; i <= 120; i++)
+        hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1000 + i, 200 + 8 * i);
+    hv_xhci_scroll_pair(x, 14, 2, 2000, 3100, 1120, 1170);
+    hv_xhci_scroll_pair(x, 12, 0, 1000, 2100, 2000, 1200);
+    check("queued scroll backlog and transitions", x->tp_rtail - first, 6);
+    const uint32_t stamps[] = {200, 208, 1160, 1170, 1171, 1200};
+    for (unsigned i = 0; i < 6; i++) {
+        const uint8_t *r = x->tp_reports[(first + i) % HV_TP_REPORTS];
+        check("scroll backlog timestamps", (r[9] >> 3) | r[10] << 5 | r[11] << 13, stamps[i]);
+    }
+    check("scroll backlog keeps lift", x->tp_reports[(first + 3) % HV_TP_REPORTS][15] >> 5, 7);
+    check("scroll backlog keeps empty report", x->tp_rlen[(first + 4) % HV_TP_REPORTS], 12);
+    check("scroll backlog keeps new contact", x->tp_reports[(first + 5) % HV_TP_REPORTS][20] & 15, 12);
+    /* A touchscreen contact change is also a boundary between coalescible moves. */
+    hv_xhci_touch(x, 1, 0, 500, 500, 1210);
+    hv_xhci_scroll_pair(x, 12, 1, 1010, 2110, 2020, 1220);
+    hv_xhci_scroll_pair(x, 12, 1, 1020, 2120, 2030, 1230);
+    hv_xhci_touch(x, 1, 2, 500, 500, 1240);
+    hv_xhci_scroll_pair(x, 12, 1, 1030, 2130, 2040, 1250);
+    check("touchscreen lifecycle splits queued motion", x->tp_rtail - first, 12);
+    check("touchscreen release delivered", x->tp_reports[(first + 9) % HV_TP_REPORTS][33] >> 5, 7);
+    hv_xhci_scroll_pair(x, 12, 2, 1030, 2130, 2040, 1260);
+    x->tp_rhead = x->tp_rtail;
+}
+
 static uint32_t rd32(uint64_t pa) {
     uint32_t v = 0;
     hv_phys_read(&m, pa, &v, 4);
+    return v;
+}
+static uint16_t rd16(uint64_t pa) {
+    uint16_t v = 0;
+    hv_phys_read(&m, pa, &v, sizeof v);
     return v;
 }
 static uint8_t rd8(uint64_t pa) {
@@ -238,7 +300,17 @@ static uint64_t find_slot(uint16_t vendor, uint16_t device, int nth) {
     return ~0ull;
 }
 
-static uint64_t setup_virtio(int slot, uint64_t bar, uint64_t ring) {
+static void setup_queue(uint64_t bar, uint64_t qr, unsigned q) {
+    memset(ram(qr), 0, 0x4000);
+    wr16(bar + 0x16, (uint16_t)q);
+    wr16(bar + 0x18, 16);
+    wr64(bar + 0x20, qr);
+    wr64(bar + 0x28, qr + 0x1000);
+    wr64(bar + 0x30, qr + 0x2000);
+    wr16(bar + 0x1c, 1);
+}
+
+static uint64_t setup_virtio_features(int slot, uint64_t bar, uint64_t ring, uint32_t low) {
     uint64_t cfg = VMAPPLE_PCIE_ECAM + ((uint64_t)slot << 15);
     wr32(cfg + 0x20, 0xffffffff);
     check("BAR4 size 16 KB, 64-bit", rd32(cfg + 0x20), 0xffffc004);
@@ -257,22 +329,19 @@ static uint64_t setup_virtio(int slot, uint64_t bar, uint64_t ring) {
     wr8(bar + 0x14, 1 | 2); /* ACKNOWLEDGE, DRIVER */
     wr32(bar + 0x00, 1);
     check("VERSION_1 offered", rd32(bar + 0x04) & 1, 1);
+    wr32(bar + 0x08, 0);
+    wr32(bar + 0x0c, low);
     wr32(bar + 0x08, 1);
     wr32(bar + 0x0c, 1);
     wr8(bar + 0x14, 1 | 2 | 8);
     check("FEATURES_OK", rd8(bar + 0x14) & 8, 8);
-    for (int q = 0; q < 2; q++) {
-        uint64_t qr = ring + (uint64_t)q * 0x4000;
-        memset(ram(qr), 0, 0x4000);
-        wr16(bar + 0x16, (uint16_t)q);
-        wr16(bar + 0x18, 16);
-        wr64(bar + 0x20, qr);
-        wr64(bar + 0x28, qr + 0x1000);
-        wr64(bar + 0x30, qr + 0x2000);
-        wr16(bar + 0x1c, 1);
-    }
+    for (int q = 0; q < 2; q++) setup_queue(bar, ring + (uint64_t)q * 0x4000, q);
     wr8(bar + 0x14, 1 | 2 | 8 | 4);
     return ring;
+}
+
+static uint64_t setup_virtio(int slot, uint64_t bar, uint64_t ring) {
+    return setup_virtio_features(slot, bar, ring, 0);
 }
 
 static void put_desc(uint64_t table, int i, uint64_t addr, uint32_t len, uint16_t flags, uint16_t next) {
@@ -291,6 +360,56 @@ static void offer(uint64_t ring, uint16_t head) {
 
 static uint16_t used_idx(uint64_t ring) {
     return ((uint16_t *)ram(ring + 0x2000))[1];
+}
+
+static void test_sound_wakes(void) {
+    HvVirtioSnd *d = board.snd;
+    if (!d) return;
+    uint64_t bar = VMAPPLE_PCIE_MMIO + 0x500000, ring = VMAPPLE_MEM + 0x1400000;
+    setup_virtio(d->vio.pci.slot, bar, ring);
+    ring += 0x8000;
+    setup_queue(bar, ring, 2); /* transmit queue */
+    uint64_t data = ring + 0x4000, status = data + HV_VSND_RING + 0x4000;
+    uint32_t first = HV_VSND_RING - 4096;
+    put_desc(ring, 0, data, first + 4, 1, 1);
+    put_desc(ring, 1, status, 8, 2, 0);
+    put_desc(ring, 2, data + HV_VSND_RING, 8192 + 4, 1, 3);
+    put_desc(ring, 3, status + 8, 8, 2, 0);
+    offer(ring, 0);
+    offer(ring, 2);
+    wr16(bar + 0x3008, 2);
+    check("only first sound buffer fits", d->xfers, 1);
+
+    int interval = m.stats_interval;
+    m.stats_interval = 1;
+    uint64_t wakes = m.stats.kick_src[3];
+    static uint8_t out[HV_VSND_RING];
+    check("partial audio pull", hv_virtio_snd_pull(d, out, 2048), 2048);
+    check("early pull lets CPU sleep", m.stats.kick_src[3], wakes);
+    hv_virtio_snd_pull(d, out, 2048);
+    check("enough room for waiting audio wakes CPU", m.stats.kick_src[3], wakes + 1);
+    hv_virtio_snd_poll(d);
+    check("second sound buffer copied", d->xfers, 2);
+    check("refill returns no buffer early", used_idx(ring), 0);
+    hv_virtio_snd_pull(d, out, first - 4097);
+    check("one byte before completion lets CPU sleep", m.stats.kick_src[3], wakes + 1);
+    hv_virtio_snd_pull(d, out, 1);
+    hv_virtio_snd_poll(d);
+    check("completed first sound buffer", used_idx(ring), 1);
+    check("completion woke CPU", m.stats.kick_src[3], wakes + 2);
+    hv_virtio_snd_pull(d, out, 8192);
+    hv_virtio_snd_poll(d);
+    check("completed second sound buffer", used_idx(ring), 2);
+    check("empty pull", hv_virtio_snd_pull(d, out, 8), 0);
+    check("empty pull lets CPU sleep", m.stats.kick_src[3], wakes + 3);
+    put_desc(ring, 4, data, 4, 1, 5); /* stream header with no PCM */
+    put_desc(ring, 5, status + 16, 8, 2, 0);
+    offer(ring, 4);
+    wr16(bar + 0x3008, 2);
+    check("empty sound buffer needs no further render", m.stats.kick_src[3], wakes + 4);
+    hv_virtio_snd_poll(d);
+    check("empty sound buffer returned", used_idx(ring), 3);
+    m.stats_interval = interval;
 }
 
 static void test_virtio_blk(HvDisk *aux) {
@@ -367,6 +486,146 @@ static void test_virtio_blk(HvDisk *aux) {
     hv_virtio_blk_drain(board.aux_blk); /* requests complete on the worker thread */
     check("unknown request UNSUPP", ram(status)[0], 2);
     check("four requests used", used_idx(ring), 4);
+
+    /* The last buffer can hold both payload and status. Leave gaps so a read
+       into the wrong guest page or beyond the status byte is visible. */
+    h[0] = 0;
+    h[2] = 5;
+    memcpy(ram(hdr), h, sizeof h);
+    const uint64_t pages[] = {data + 0x8000, data + 0x10000, data + 0x6000};
+    const uint32_t parts[] = {301, 366, 357};
+    put_desc(ring, 0, hdr, 16, 1, 1);
+    for (int i = 0; i < 3; i++) {
+        memset(ram(pages[i] - 1), 0xaa, parts[i] + 3);
+        put_desc(ring, i + 1, pages[i], parts[i] + (i == 2), i == 2 ? 2 : 3, i + 2);
+    }
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("scattered read completed", used_idx(ring), 5);
+    check("scattered read used length", rd32(ring + 0x2000 + 8 + 4 * 8), 1025);
+    for (int i = 0, pos = 0; i < 3; i++) {
+        check("scattered read data", memcmp(ram(pages[i]), want + pos, parts[i]), 0);
+        check("scattered read leading guard", ram(pages[i] - 1)[0], 0xaa);
+        check("scattered read trailing guard", ram(pages[i])[parts[i] + (i == 2)], 0xaa);
+        pos += parts[i];
+    }
+    check("scattered read inline status", ram(pages[2])[parts[2]], 0);
+
+    h[0] = 1;
+    h[2] = 12;
+    memcpy(ram(hdr), h, sizeof h);
+    for (int i = 0; i < 3; i++)
+        put_desc(ring, i + 1, pages[i], parts[i], 1, i + 2);
+    put_desc(ring, 4, status, 1, 2, 0);
+    ram(status)[0] = 0xff;
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("scattered write status", ram(status)[0], 0);
+    check("scattered write used length", rd32(ring + 0x2000 + 8 + 5 * 8), 1);
+    uint8_t actual[1024];
+    check("read scattered write back", hv_disk_read(aux, 12 * 512, actual, sizeof actual), 0);
+    check("scattered write data", memcmp(actual, want, sizeof actual), 0);
+    rd8(bar + 0x1000);
+}
+
+static void test_gpu_task_pages(void) {
+    const uint64_t base = VMAPPLE_MEM + 0x1400000;
+    const uint32_t page = (uint32_t)(base >> 14);
+    uint32_t root_cmd[] = {0x38, 28, 1, 0, 0, 0, page + 1};
+    memcpy(ram(base + 128), root_cmd, sizeof root_cmd);
+    wr32(VMAPPLE_GFX + 0x1030, page);
+    wr32(VMAPPLE_GFX + 0x1010, 128);
+    wr32(VMAPPLE_GFX + 0x1004, 0x4000);
+    wr32(VMAPPLE_GFX + 0x1008, sizeof root_cmd);
+
+    uint32_t *root = (uint32_t *)ram(base + 0x4000), *top = (uint32_t *)ram(base + 0x8000);
+    uint32_t *left = (uint32_t *)ram(base + 0xc000), *right = (uint32_t *)ram(base + 0x10000);
+    root[0] = page + 2;
+    root[1] = 2;
+    top[0] = page + 3;
+    top[1] = page + 4;
+    left[4095] = (page + 5) | 0x80000000u;
+    right[0] = 0;
+    right[1] = page + 6;
+
+    uint32_t saved[3], expected[] = {page + 5, 0, page + 6};
+    hv_pvg_lite_task_pages(board.pvg, 0, 4095, 3, saved);
+    check("GPU pages cross a leaf and preserve a hole", memcmp(saved, expected, sizeof saved), 0);
+    left[4095] &= 0x7fffffffu;
+    check("GPU mapping ignores flag changes", hv_pvg_lite_task_pages_match(board.pvg, 0, 4095, 3, saved), 1);
+    right[0] = page + 7;
+    check("GPU mapping notices a filled hole", hv_pvg_lite_task_pages_match(board.pvg, 0, 4095, 3, saved), 0);
+    top[1] = 0;
+    check("GPU mapping notices a removed leaf", hv_pvg_lite_task_pages_match(board.pvg, 0, 4095, 3, saved), 0);
+    saved[2] = 0;
+    check("missing GPU leaf represents zero pages", hv_pvg_lite_task_pages_match(board.pvg, 0, 4095, 3, saved), 1);
+    uint32_t *outer = (uint32_t *)ram(base + 0x14000);
+    outer[0] = (page + 2) | 0x80000000u;
+    root[0] = page + 5;
+    root[1] = 3;
+    check("GPU mapping follows a third level", hv_pvg_lite_task_pages_match(board.pvg, 0, 4095, 3, saved), 1);
+    root[1] = UINT32_MAX;
+    hv_pvg_lite_task_pages(board.pvg, 0, 4095, 3, saved);
+    check("invalid GPU root clears all pages", saved[0] | saved[1] | saved[2], 0);
+}
+
+static void test_mouse_report(void) {
+    HvVirtioInput *mouse = board.mouse;
+    uint64_t bar = VMAPPLE_PCIE_MMIO + 0x400000;
+    uint64_t q = setup_virtio(mouse->vio.pci.slot, bar, VMAPPLE_MEM + 0x1200000);
+    uint64_t data = q + 0x8000;
+    const HvInputEvent events[] = {
+        {HV_EV_REL, HV_REL_X, (uint32_t)-5}, {HV_EV_REL, HV_REL_Y, 7}, {HV_EV_SYN, 0, 0}
+    };
+    for (int i = 0; i < 3; i++) put_desc(q, i, data + 8 * i, 8, 2, 0);
+    offer(q, 0);
+    hv_virtio_input_send_events(mouse, events, 3);
+    hv_virtio_input_poll(mouse);
+    check("mouse consumes available buffer", used_idx(q), 1);
+    offer(q, 1);
+    offer(q, 2);
+    hv_virtio_input_poll(mouse);
+    check("mouse finishes report when buffers return", used_idx(q), 3);
+    check("mouse reports both axes followed by sync", memcmp(ram(data), events, sizeof events), 0);
+
+    /* Stall the guest, then post fresh buffers. Horizontal input and a click must
+       still arrive in order while repeated vertical input is being discarded. */
+    const HvInputEvent click[] = {{HV_EV_KEY, HV_BTN_LEFT, 1}, {HV_EV_SYN, 0, 0}};
+    const HvInputEvent stalled[] = {
+        {HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}, {HV_EV_REL, HV_REL_WHEEL, 1}, {HV_EV_SYN, 0, 0},
+        {HV_EV_KEY, HV_BTN_LEFT, 1}, {HV_EV_SYN, 0, 0},
+        {HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}, {HV_EV_REL, HV_REL_HWHEEL, (uint32_t)-1}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_scroll_step(mouse, 0, 99);
+    hv_virtio_input_send_events(mouse, click, 2);
+    for (int i = 0; i < 1000; i++) hv_virtio_input_scroll_step(mouse, -5, 7);
+    check("wheel stall retains one tick per axis and click", mouse->tail - mouse->head, 10);
+    for (int i = 0; i < 10; i++) {
+        put_desc(q, i, data + 8 * i, 8, 2, 0);
+        offer(q, i);
+    }
+    hv_virtio_input_poll(mouse);
+    check("guest received bounded wheel reports", used_idx(q), 13);
+    check("wheel caps signed steps and preserves click order", memcmp(ram(data), stalled, sizeof stalled), 0);
+
+    const HvInputEvent diagonal[] = {
+        {HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}, {HV_EV_REL, HV_REL_HWHEEL, 1},
+        {HV_EV_REL, HV_REL_WHEEL, (uint32_t)-1}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_scroll_step(mouse, 42, -42);
+    for (int i = 0; i < 5; i++) offer(q, i);
+    hv_virtio_input_poll(mouse);
+    check("guest can reverse after reading wheel", memcmp(ram(data), diagonal, sizeof diagonal), 0);
+    check("guest consumed diagonal report", used_idx(q), 18);
+
+    for (unsigned i = 0; i < HV_VINPUT_RING - 3; i++) hv_virtio_input_send(mouse, HV_EV_SYN, 0, 0);
+    uint32_t before = mouse->tail;
+    hv_virtio_input_scroll_step(mouse, 1, 0);
+    check("no partial wheel report in a full ring", mouse->tail, before);
+    check("wheel preserves existing input in a full ring", mouse->tail - mouse->head, HV_VINPUT_RING - 3);
+    mouse->head = mouse->tail;
     rd8(bar + 0x1000);
 }
 
@@ -376,6 +635,127 @@ static void capture_tx(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     memcpy(sent, frame, len < sizeof sent ? len : sizeof sent);
     sent_len = len;
+}
+
+/* Two in-order TCP segments with known IP and TCP checksums. The second ends a push. */
+static void test_tcp_receive_offload(int slot, uint64_t bar, uint64_t ring, uint64_t buf) {
+    static const uint8_t first[] = {
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x38, 0x00, 0x0a, 0x40, 0x00, 0x40, 0x06,
+        0x22, 0xa6, 0x0a, 0x00, 0x02, 0x02, 0x0a, 0x00, 0x02, 0x0f, 0x04, 0x01,
+        0x08, 0xae, 0x00, 0x00, 0x0b, 0xb8, 0x00, 0x00, 0x1f, 0x40, 0x50, 0x10,
+        0x04, 0x00, 0x18, 0xc2, 0x00, 0x00, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70
+    };
+    uint8_t second[] = {
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x00, 0x45, 0x00, 0x00, 0x34, 0x00, 0x0b, 0x40, 0x00, 0x40, 0x06,
+        0x22, 0xa9, 0x0a, 0x00, 0x02, 0x02, 0x0a, 0x00, 0x02, 0x0f, 0x04, 0x01,
+        0x08, 0xae, 0x00, 0x00, 0x0b, 0xc8, 0x00, 0x00, 0x1f, 0x40, 0x50, 0x18,
+        0x04, 0x00, 0xef, 0x87, 0x00, 0x00, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
+        0x77, 0x78, 0x79, 0x7a, 0x21, 0x21
+    };
+    const uint8_t *frames[] = {first, second};
+    const uint32_t lens[] = {sizeof first, sizeof second};
+    setup_virtio_features(slot, bar, ring, (1u << 1) | (1u << 7));
+    check("driver negotiated receive offload", (board.net->vio.driver_features & 0x82) == 0x82, 1);
+
+    /* One descriptor holds the virtio header and another holds the Ethernet frame. */
+    put_desc(ring, 0, buf, 12, 3, 1);
+    put_desc(ring, 1, buf + 0x1000, 512, 2, 0);
+    offer(ring, 0);
+    uint64_t prior = board.net->rx_bytes;
+    uint64_t buffers = board.net->rx_buffers;
+    check("two segments received", hv_virtio_net_receive_batch(board.net, frames, lens, 2), 2);
+    check("one receive buffer used", used_idx(ring), 1);
+    check("one completed receive chain", board.net->rx_buffers - buffers, 1);
+    check("partial checksum and TCPv4", rd16(buf), 0x0101);
+    check("receive header length", rd16(buf + 2), 54);
+    check("first TCP payload size", rd16(buf + 4), 16);
+    check("checksum start", rd16(buf + 6), 34);
+    check("checksum offset", rd16(buf + 8), 16);
+    check("one buffer chain", rd16(buf + 10), 1);
+    const uint8_t *f = ram(buf + 0x1000);
+    check("joined IPv4 length", f[16] * 256 + f[17], 68);
+    check("last packet push retained", f[47], 0x18);
+    check("combined TCP checksum seed", f[50] * 256 + f[51], 0x1847);
+    check("combined payload", memcmp(f + 54, "abcdefghijklmnopqrstuvwxyz!!", 28), 0);
+    check("original Ethernet byte count", board.net->rx_bytes - prior, sizeof first + sizeof second);
+
+    put_desc(ring, 2, buf, 12 + sizeof first, 2, 0);
+    offer(ring, 2);
+    check("small receive buffer takes one packet", hv_virtio_net_receive_batch(board.net, frames, lens, 2), 1);
+    check("small buffer gets ordinary header", rd16(buf), 0);
+
+    second[sizeof second - 1] ^= 1;
+    put_desc(ring, 3, buf, 512, 2, 0);
+    offer(ring, 3);
+    check("bad checksum ends a group", hv_virtio_net_receive_batch(board.net, frames, lens, 2), 1);
+    check("ordinary packet still intact", memcmp(ram(buf + 12), first, sizeof first), 0);
+}
+
+/* One's complement sum of big-endian 16-bit words, folded. */
+static uint32_t ones_sum(const uint8_t *p, uint32_t n, uint32_t sum) {
+    for (uint32_t i = 0; i + 1 < n; i += 2) sum += (uint32_t)p[i] << 8 | p[i + 1];
+    if (n & 1) sum += (uint32_t)p[n - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return sum;
+}
+
+/* A TCP or UDP checksum over IPv4 that checks out. */
+static int l4_valid(const uint8_t *f, uint32_t len, uint32_t proto) {
+    return ones_sum(f + 34, len - 34, ones_sum(f + 26, 8, proto + len - 34)) == 0xffff;
+}
+
+static void put_ipv4(uint8_t *f, uint8_t proto, uint16_t ip_len) {
+    static const uint8_t eth[14] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x56, 0x08, 0x00};
+    static const uint8_t addrs[8] = {10, 0, 2, 15, 93, 184, 216, 34};
+    memcpy(f, eth, 14);
+    f[14] = 0x45, f[16] = (uint8_t)(ip_len >> 8), f[17] = (uint8_t)ip_len, f[20] = 0x40, f[22] = 64, f[23] = proto;
+    memcpy(f + 26, addrs, 8);
+}
+
+static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8); }
+
+/* The guest leaves its checksums (F_CSUM) and the cutting up of a TCP send (F_HOST_TSO4) to the device. The
+   send goes on whole, its IPv4 length and header checksum and its TCP checksum made right for all of it. */
+static void test_tcp_send_offload(int slot, uint64_t bar, uint64_t ring, uint64_t buf) {
+    setup_virtio_features(slot, bar, ring, 1u | (1u << 11));
+    check("driver negotiated send offload", (board.net->vio.driver_features & 0x801) == 0x801, 1);
+    uint64_t txq = ring + 0x4000, joined = board.net->tx_joined, summed = board.net->tx_checksums;
+    uint8_t *h = ram(buf), *f = h + 12;
+    const uint32_t len = 54 + 1800;
+    memset(h, 0, 12 + len);
+    h[0] = 1, h[1] = 1; /* NEEDS_CSUM, GSO_TCPV4 */
+    put_le16(h + 2, 54), put_le16(h + 4, 1000), put_le16(h + 6, 34), put_le16(h + 8, 16);
+    put_ipv4(f, 6, 0); /* the length of one segment or none: the device sets it */
+    f[34] = 0xc3, f[35] = 0x50, f[36] = 0x01, f[37] = 0xbb, f[41] = 7, f[46] = 0x50, f[47] = 0x18, f[48] = 0x08;
+    f[50] = 0x12, f[51] = 0x34; /* not the checksum */
+    for (uint32_t i = 0; i < 1800; i++) f[54 + i] = (uint8_t)(i * 7 + 3);
+    put_desc(txq, 0, buf, 12 + len, 0, 0);
+    offer(txq, 0);
+    wr16(bar + 0x3000 + 4, 1);
+    check("whole send handed on", sent_len, len);
+    check("IPv4 length of the whole send", sent[16] * 256 + sent[17], len - 14);
+    check("IPv4 header checksum", ones_sum(sent + 14, 20, 0), 0xffff);
+    check("TCP checksum over the whole send", l4_valid(sent, len, 6), 1);
+    check("payload untouched", sent[54 + 1799], (uint8_t)(1799 * 7 + 3));
+    check("counted as many segments", board.net->tx_joined - joined, 1);
+
+    const uint32_t ulen = 42 + 11;
+    memset(h, 0, 12 + ulen);
+    h[0] = 1;
+    put_le16(h + 6, 34), put_le16(h + 8, 6);
+    put_ipv4(f, 17, (uint16_t)(ulen - 14));
+    f[34] = 0xd4, f[35] = 0x31, f[37] = 53, f[39] = (uint8_t)(ulen - 34), f[40] = 0xab;
+    memcpy(f + 42, "hello world", 11);
+    put_desc(txq, 1, buf, 12 + ulen, 0, 0);
+    offer(txq, 1);
+    wr16(bar + 0x3000 + 4, 1);
+    check("UDP datagram handed on", sent_len, ulen);
+    check("UDP checksum finished", l4_valid(sent, ulen, 17), 1);
+    check("a single datagram joins nothing", board.net->tx_joined - joined, 1);
+    check("both checksums finished here", board.net->tx_checksums - summed, 2);
 }
 
 static void test_virtio_net(void) {
@@ -395,6 +775,14 @@ static void test_virtio_net(void) {
     wr16(bar + 0x3000 + 4, 1);
     check("TX frame length", sent_len, 60);
     check("TX frame bytes", sent[59], 59);
+    check("TX byte count", board.net->tx_bytes, 60);
+    check("TX completion interrupt", rd8(bar + 0x1000) & 1, 1);
+    wr16(txq + 0x1000, 1); /* driver polls the TX used ring */
+    offer(txq, 0);
+    wr16(bar + 0x3000 + 4, 1);
+    check("polled TX completion returned", used_idx(txq), 2);
+    check("polled TX frame transmitted", board.net->tx_bytes, 120);
+    check("polled TX skips interrupt", rd8(bar + 0x1000) & 1, 0);
     /* receive */
     uint8_t frame[64];
     for (int i = 0; i < 64; i++) frame[i] = (uint8_t)(0xa0 + i);
@@ -403,10 +791,18 @@ static void test_virtio_net(void) {
     offer(rxq, 0);
     wr16(bar + 0x3000, 0);
     check("RX delivered", hv_virtio_net_receive(board.net, frame, 64), 1);
+    check("RX can interrupt while TX polls", rd8(bar + 0x1000) & 1, 1);
+    wr16(txq + 0x1000, 0);
+    offer(txq, 0);
+    wr16(bar + 0x3000 + 4, 1);
+    check("reenabled TX interrupts", rd8(bar + 0x1000) & 1, 1);
     check("RX bytes", memcmp(ram(buf + 0x1000 + 12), frame, 64), 0);
     uint32_t used_len;
     memcpy(&used_len, ram(rxq + 0x2000 + 8), 4);
     check("RX used length", used_len, 76);
+    check("RX byte count", board.net->rx_bytes, 64);
+    test_tcp_receive_offload(slot, bar, ring, buf);
+    test_tcp_send_offload(slot, bar, ring, buf);
 }
 
 /* The memory balloon: a new target reaches the driver (config change interrupt), inflated 16 KB pages go back
@@ -535,6 +931,50 @@ static void test_guest_programs(void) {
         failures++;
     }
 
+    /* A masked timer interrupt seen by polling ISR_EL1, with no tick in between. */
+    static const TestProgram poll = TEST_PROGRAM(p_timer_poll), wfe = TEST_PROGRAM(p_timer_wfe), stream = TEST_PROGRAM(p_wfe_stream);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 5, VMAPPLE_MEM + 0x10000);
+    if (run_jit(&m, &poll, &init, &cpu, NULL) == 0) {
+        check("polled ISR_EL1 shows the masked timer IRQ", cpu.x[0], 1u << 7);
+        check("the pending IRQ is the timer's (INTID 27)", cpu.x[15], 27);
+        check("not before the timer (counter delta >= 24000)", cpu.x[11] - cpu.x[10] >= 24000, 1);
+        check("soon after it (< 20 ms)", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
+        check("ISR_EL1 clear once the timer is off", cpu.x[12], 0);
+        check("no exception taken while masked", cpu.x[23], 0);
+    } else {
+        failures++;
+    }
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 6, VMAPPLE_MEM + 0x10000);
+    if (run_jit(&m, &wfe, &init, &cpu, NULL) == 0) {
+        check("WFE loop sees the masked timer IRQ", cpu.x[0], 1u << 7);
+        check("WFE loop waited for the timer", cpu.x[11] - cpu.x[10] >= 24000, 1);
+        check("WFE loop soon after it (< 20 ms)", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
+        check("WFE waited in place for the timer (fewer than 8 WFEs)", cpu.x[14] < 8, 1);
+        check("no exception taken while masked", cpu.x[23], 0);
+    } else {
+        failures++;
+    }
+    static const TestProgram isr_wait = TEST_PROGRAM(p_isr_poll_wait);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 6, VMAPPLE_MEM + 0x10000);
+    if (run_jit(&m, &isr_wait, &init, &cpu, NULL) == 0) {
+        check("ISR_EL1 poll sees the masked timer IRQ", cpu.x[0], 1u << 7);
+        check("ISR_EL1 poll waited for the timer", cpu.x[11] - cpu.x[10] >= 24000, 1);
+        check("ISR_EL1 poll soon after it (< 20 ms)", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
+        check("an empty ISR_EL1 read waits as WFE would (fewer than 8 polls)", cpu.x[14] < 8, 1);
+        check("no exception taken while masked", cpu.x[23], 0);
+    } else {
+        failures++;
+    }
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 7, VMAPPLE_MEM + 0x10000);
+    if (run_jit(&m, &stream, &init, &cpu, NULL) == 0)
+        check("1000 unmonitored WFEs take under 20 ms", cpu.x[11] - cpu.x[10] < 24000 * 20, 1);
+    else
+        failures++;
+
     board.uart->output = capture_uart;
     memset(&init, 0, sizeof init);
     seed_cpu(&init, 4, VMAPPLE_MEM + 0x10000);
@@ -544,6 +984,158 @@ static void test_guest_programs(void) {
     } else {
         failures++;
     }
+}
+
+/* Run after the uniprocessor tests, with a second CPU attached to the same GIC. */
+static void test_gic_routing(void) {
+    static HvCpu second;
+    hv_cpu_reset_index(&second, &m, 1);
+    second.mpidr = 1;
+    HvCpu *cpus[] = {&cpu, &second};
+    wr32(VMAPPLE_GIC_DIST, 2);
+    for (int i = 32; i < HV_GIC_NUM_IRQS; i += 32)
+        wr32(VMAPPLE_GIC_DIST + 0x180 + i / 8, UINT32_MAX);
+    for (int c = 0; c < 2; c++) {
+        uint64_t bank = VMAPPLE_GIC_REDIST + (c << 17) + 0x10000;
+        wr32(bank + 0x180, UINT32_MAX);
+        wr32(bank + 0x80, 1u << 5);
+        wr32(bank + 0x100, 1u << 5);
+        m.icc_write(&m, cpus[c], ICC_PMR, 0xff);
+        m.icc_write(&m, cpus[c], ICC_IGRPEN1, 1);
+    }
+    m.icc_write(&m, &cpu, ICC_SGI1R, 5ull << 24 | 3);
+    check("SGI reaches both named targets", m.percpu[0].irq_line && m.percpu[1].irq_line, 1);
+    check("second CPU acknowledges its SGI", m.icc_read(&m, &second, ICC_IAR1), 5);
+    m.icc_write(&m, &second, ICC_EOIR1, 5);
+    check("first CPU still has its SGI", m.percpu[0].irq_line, 1);
+    check("second CPU finished its SGI", m.percpu[1].irq_line, 0);
+    check("first CPU acknowledges its SGI", m.icc_read(&m, &cpu, ICC_IAR1), 5);
+    m.icc_write(&m, &cpu, ICC_EOIR1, 5);
+
+    const uint64_t route = VMAPPLE_GIC_DIST + 0x6000 + 8 * 48;
+    wr32(VMAPPLE_GIC_DIST + 0x84, 1u << 16);
+    wr32(VMAPPLE_GIC_DIST + 0x104, 1u << 16);
+    for (int split = 0; split <= 1; split++) {
+        wr64(route, 0);
+        m.icc_write(&m, &second, ICC(3, 0, 12, 12, 4), split << 1);
+        hv_gicv3_set_irq(board.gic, 48, 1);
+        check("pending SPI starts on first CPU", m.percpu[0].irq_line, 1);
+        wr64(route, 1);
+        check("pending SPI leaves old route", m.percpu[0].irq_line, 0);
+        check("pending SPI raises new route", m.percpu[1].irq_line, 1);
+        check("second CPU acknowledges SPI", m.icc_read(&m, &second, ICC_IAR1), 48);
+        wr64(route, 0);
+        check("active SPI stays masked on new route", m.percpu[0].irq_line, 0);
+        m.icc_write(&m, &second, ICC_EOIR1, 48);
+        if (split) {
+            check("priority drop keeps SPI active", m.percpu[0].irq_line, 0);
+            m.icc_write(&m, &second, ICC(3, 0, 12, 11, 1), 48);
+        }
+        check("deactivation exposes level on new route", m.percpu[0].irq_line, 1);
+        hv_gicv3_set_irq(board.gic, 48, 0);
+    }
+
+    /* A private line (the virtual timer, PPI 27) moves its own CPU's interrupt line and no other's. */
+    for (int c = 0; c < 2; c++) {
+        uint64_t bank = VMAPPLE_GIC_REDIST + (c << 17) + 0x10000;
+        wr32(bank + 0x80, 1u << 5 | 1u << 27);
+        wr32(bank + 0x100, 1u << 27);
+    }
+    wr64(route, 0);
+    hv_gicv3_set_irq(board.gic, 48, 1);
+    check("SPI holds the first CPU's line", m.percpu[0].irq_line, 1);
+    check("second CPU starts quiet", m.percpu[1].irq_line, 0);
+    hv_gicv3_set_ppi(board.gic, 1, 27, 1);
+    check("second CPU's timer raises its line", m.percpu[1].irq_line, 1);
+    check("first CPU keeps its SPI line", m.percpu[0].irq_line, 1);
+    hv_gicv3_set_ppi(board.gic, 1, 27, 0);
+    check("second CPU's timer drops its line", m.percpu[1].irq_line, 0);
+    check("first CPU's line stays up", m.percpu[0].irq_line, 1);
+    hv_gicv3_set_irq(board.gic, 48, 0);
+    check("first CPU's line drops with its SPI", m.percpu[0].irq_line, 0);
+    hv_gicv3_set_ppi(board.gic, 0, 27, 1);
+    check("first CPU's timer raises its line", m.percpu[0].irq_line, 1);
+    check("second CPU stays quiet", m.percpu[1].irq_line, 0);
+    check("first CPU acknowledges its timer", m.icc_read(&m, &cpu, ICC_IAR1), 27);
+    m.icc_write(&m, &cpu, ICC_EOIR1, 27);
+    hv_gicv3_set_ppi(board.gic, 0, 27, 0);
+    check("first CPU's timer line clears", m.percpu[0].irq_line, 0);
+}
+
+static void test_gic_private_sources(void) {
+    uint64_t bank = VMAPPLE_GIC_REDIST + 0x10000;
+    wr32(bank + 0x80, UINT32_MAX);
+    wr32(bank + 0x100, UINT32_MAX);
+    wr32(bank + 0xc04, 0); /* all PPIs level-triggered */
+    for (int id = 0; id < 32; id++) {
+        wr32(bank + 0x200, 1u << id);
+        check("private software-pending ID", m.icc_read(&m, &cpu, ICC_IAR1), id);
+        m.icc_write(&m, &cpu, ICC_EOIR1, id);
+        check("private latch consumed", m.percpu[0].irq_line, 0);
+    }
+    for (int id = 16; id < 32; id++) {
+        hv_gicv3_set_ppi(board.gic, 0, id, 1);
+        check("asserted PPI with no latch", m.icc_read(&m, &cpu, ICC_IAR1), id);
+        m.icc_write(&m, &cpu, ICC_EOIR1, id);
+        check("level PPI repends", m.percpu[0].irq_line, 1);
+        hv_gicv3_set_ppi(board.gic, 0, id, 0);
+        check("deasserted PPI clears", m.percpu[0].irq_line, 0);
+    }
+}
+
+/* Efficiency cores: input keeps the CPUs fast for its hold; with none, they go slow unless busy beyond what the
+   efficiency cores carry, and come back only after settling below the lower mark. */
+static void test_qos_policy(void) {
+    uint64_t s = 24000000ull;
+    HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
+    check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy start stays fast", hv_qos_decide(&q, 4 * s, 4.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy after the start stays fast", hv_qos_decide(&q, 6 * s, 2.0, 0.0, 0), HV_QOS_FAST);
+    check("qos: for load", (uint64_t)q.why, 1);
+    check("qos: not before settling", hv_qos_decide(&q, 7 * s, 1.0, 0.0, 0), HV_QOS_FAST);
+    check("qos: settled goes slow", hv_qos_decide(&q, 9 * s, 1.0, 0.0, 0), HV_QOS_SLOW);
+    check("qos: light load stays slow", hv_qos_decide(&q, 10 * s, 3.5, 0.0, 0), HV_QOS_SLOW);
+    check("qos: input goes fast", hv_qos_decide(&q, 11 * s, 0.2, 0.0, 1), HV_QOS_FAST);
+    check("qos: for input", (uint64_t)q.why, 0);
+    check("qos: idle during input stays fast", hv_qos_decide(&q, 13 * s, 0.2, 0.0, 1), HV_QOS_FAST);
+    check("qos: idle long enough after input goes slow", hv_qos_decide(&q, 14 * s, 0.2, 0.0, 0), HV_QOS_SLOW);
+    check("qos: heavy load goes fast", hv_qos_decide(&q, 20 * s, 4.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: moderate load stays fast", hv_qos_decide(&q, 25 * s, 2.0, 0.0, 0), HV_QOS_FAST);
+    check("qos: low but not settled", hv_qos_decide(&q, 26 * s, 1.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0.0, 0), HV_QOS_FAST);
+    check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0.0, 0), HV_QOS_FAST);
+    check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0.0, 0), HV_QOS_SLOW);
+    /* A foreground thread filling a CPU: back from slow at once, held fast until it drops below thread_keep. */
+    HvQos r = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_SLOW};
+    check("qos thread: a thread at half a CPU stays slow", hv_qos_decide(&r, 1 * s, 0.8, 0.5, 0), HV_QOS_SLOW);
+    check("qos thread: a thread filling a CPU goes fast", hv_qos_decide(&r, 2 * s, 1.0, 0.95, 0), HV_QOS_FAST);
+    check("qos thread: for load", (uint64_t)r.why, 1);
+    check("qos thread: held while above keep", hv_qos_decide(&r, 10 * s, 0.6, 0.4, 0), HV_QOS_FAST);
+    check("qos thread: below keep, not settled", hv_qos_decide(&r, 11 * s, 0.6, 0.2, 0), HV_QOS_FAST);
+    check("qos thread: below keep and settled goes slow", hv_qos_decide(&r, 13 * s, 0.6, 0.2, 0), HV_QOS_SLOW);
+    hv_qos_decide(&r, 14 * s, 0.6, 0.92, 1);
+    check("qos thread: filling a CPU while fast holds it", hv_qos_decide(&r, 30 * s, 0.6, 0.5, 0), HV_QOS_FAST);
+    /* Pointer moves alone (HV_EFFICIENCY_POINTER): the pointer class from slow, fast once the Mac works. */
+    HvQos u = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_SLOW};
+    check("qos pointer: idle and pointing takes the pointer class", hv_qos_apply(&u, 1 * s, 0.3, 0.1, 0, 1), HV_QOS_POINTER);
+    check("qos pointer: still slow underneath", u.want, HV_QOS_SLOW);
+    check("qos pointer: idle without pointing is slow", hv_qos_apply(&u, 2 * s, 0.3, 0.1, 0, 0), HV_QOS_SLOW);
+    check("qos pointer: pointing while busy goes fast", hv_qos_apply(&u, 3 * s, 1.6, 0.4, 0, 1), HV_QOS_FAST);
+    check("qos pointer: pointing as the work stops, not settled", hv_qos_apply(&u, 6 * s, 0.4, 0.1, 0, 1), HV_QOS_FAST);
+    check("qos pointer: then pointing over a settled idle Mac", hv_qos_apply(&u, 9 * s, 0.4, 0.1, 0, 1), HV_QOS_POINTER);
+    check("qos pointer: a click goes fast", hv_qos_apply(&u, 10 * s, 0.4, 0.1, 1, 1), HV_QOS_FAST);
+    check("qos pointer: a busy thread goes fast", (hv_qos_apply(&u, 20 * s, 0.4, 0.1, 0, 0), hv_qos_apply(&u, 21 * s, 0.9, 0.95, 0, 1)), HV_QOS_FAST);
+    /* The guest thread's QoS: thep_qos (effective_policy bits 16..14) when set, else from the base priority. */
+    check("guest qos: background policy", (uint64_t)hv_guest_qos(2u << 14 | 0x6, 81), 2);
+    check("guest qos: utility policy", (uint64_t)hv_guest_qos(3u << 14, 4), 3);
+    check("guest qos: user interactive policy", (uint64_t)hv_guest_qos(6u << 14, 4), 6);
+    check("guest qos: none, kernel thread priority", (uint64_t)hv_guest_qos(0x6, 81), 6);
+    check("guest qos: none, priority 37", (uint64_t)hv_guest_qos(0, 37), 5);
+    check("guest qos: none, priority 31", (uint64_t)hv_guest_qos(0, 31), 4);
+    check("guest qos: none, priority 30", (uint64_t)hv_guest_qos(0, 30), 3);
+    check("guest qos: none, priority 20", (uint64_t)hv_guest_qos(0, 20), 3);
+    check("guest qos: none, priority 4", (uint64_t)hv_guest_qos(0, 4), 2);
+    check("guest qos: none, priority 0", (uint64_t)hv_guest_qos(0, 0), 1);
 }
 
 int main(void) {
@@ -578,8 +1170,10 @@ int main(void) {
     test_bdif(&root, &aux);
     test_virtio_blk(&aux);
     test_virtio_net();
+    test_mouse_report();
     test_virtio_balloon();
     test_aes();
+    test_qos_policy();
     /* MSI frame: valid type register, doorbell pends the INTID */
     check("msi type valid", rd32(VMAPPLE_GIC_MSI + 8) >> 31, 1);
     check("msi base", (rd32(VMAPPLE_GIC_MSI + 8) >> 16) & 0x1fff, VMAPPLE_MSI_BASE);
@@ -595,6 +1189,11 @@ int main(void) {
     wr32(VMAPPLE_GPIO + 0x41c, 1u << 3);
     check("gpio interrupt cleared", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 0);
     test_guest_programs();
+    test_gic_routing();
+    test_gic_private_sources();
+    test_gpu_task_pages();
+    test_scroll_pair();
+    test_sound_wakes();
 
     hv_disk_close(&root);
     hv_disk_close(&aux);

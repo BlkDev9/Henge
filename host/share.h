@@ -5,15 +5,39 @@
 
 /* What the Mac and the device share: a folder and the clipboard (see share.c). The guest reaches this
    at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
-   can't be made. agent is the gzipped helper that runs inside macOS, served to the guest; it may be NULL. */
+   can't be made. agent and audio_tool are optional paths to the bundled guest helper and audio script. */
 #define HV_SHARE_ADDR "10.0.2.4"
-int hv_share_start(const char *folder, const char *socket_path, const char *agent);
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
 
-/* The device's clipboard, for the guest to pick up. */
+/* A clipboard travels as a list of items: each a type name ("text" UTF-8, "rtf", "png", "url"), a NUL, its length in
+   decimal, a NUL, then that many bytes. */
+#define HV_CLIP_ITEMS "application/x-henge-clipboard"
+int hv_clip_valid(const void *items, size_t n); /* well formed, with at least one item */
+int hv_clip_find(const void *items, size_t n, const char *type, const char **data, size_t *len);
+char *hv_clip_add(char *items, size_t *n, const char *type, const void *data, size_t len); /* realloc'd list */
+
+/* The device's clipboard, for the guest to pick up: items, or just text. */
+void hv_share_set_clipboard_items(const void *items, size_t n);
 void hv_share_set_clipboard(const char *text);
-/* What the guest last copied, once: a malloc'd string, or NULL if nothing is new. */
+/* What the guest last copied, once (malloc'd), or NULL if nothing is new: its items, or just its text. */
+void *hv_share_take_clipboard_items(size_t *n);
 char *hv_share_take_clipboard(void);
-/* Seconds since the helper in macOS was last heard from, or -1 if it never has been. */
+/* Seconds since a helper in macOS was last heard from (the menu bar app or the first, clipboard-only one), or -1. */
 long hv_share_agent_seen(void);
+/* The same for the menu bar app alone, with the version it said it was. */
+long hv_share_helper_seen(char *version, size_t n);
+
+/* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
+void hv_share_set_status(const char *json);
+/* What the helper asked for since the last call (bits), once: pause the Mac; show or hide Henge's controls on the
+   device; hide them by themselves whenever the helper runs, or not. */
+#define HV_SHARE_PAUSE 1u
+#define HV_SHARE_SHOW_CONTROLS 2u
+#define HV_SHARE_HIDE_CONTROLS 4u
+#define HV_SHARE_AUTOHIDE_ON 8u
+#define HV_SHARE_AUTOHIDE_OFF 16u
+unsigned hv_share_take_requests(void);
+/* The menu bar app as the guest downloads it (a .tar.gz of Henge Helper.app) and its version. */
+void hv_share_set_helper(const char *path, const char *version);
 
 #endif

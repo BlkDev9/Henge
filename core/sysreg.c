@@ -21,10 +21,10 @@
 #define ID_AA64MMFR0 0x0000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules */
 #define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
-#define MIDR         0x611f0220ull         /* Apple; a configuration constant for now */
-#define CTR_EL0      0x9444c004ull         /* 64-byte lines, PIPT I-cache, IDC */
+#define MIDR         HV_MIDR               /* Apple; a configuration constant for now */
+#define CTR_EL0      HV_CTR_EL0            /* 64-byte lines, PIPT I-cache, IDC */
 #define CLIDR        0x0a200023ull         /* L1 split, L2 unified */
-#define CNTFRQ       24000000ull
+#define CNTFRQ       HV_CNTFRQ
 
 static uint64_t counter(void) {
     return mach_absolute_time(); /* 24 MHz on Apple silicon */
@@ -101,6 +101,10 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 10, 3, 0): *v = cpu->amair_el1; return 0;
     case R(3, 0, 12, 0, 0): *v = cpu->vbar_el1; return 0;
     case R(3, 0, 12, 1, 0): /* ISR_EL1: interrupts pending at the CPU, masked or not */
+        /* This CPU's own timer raises its line at the dispatcher's ticks. xnu's idle loop, when the next timer is
+           too close to sleep for, polls this register with interrupts masked inside chained blocks, which reach no
+           tick: on an iPad it polled millions of times a second until the 1 ms kicker came. */
+        if (cpu->timer_due && m->timer_tick && now >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
         *v = (cpu->pc_state && cpu->pc_state->irq_line ? 1u << 7 : 0) | (cpu->pc_state && cpu->pc_state->fiq_line ? 1u << 6 : 0);
         return 0;
     case R(3, 0, 13, 0, 1): *v = cpu->contextidr_el1; return 0;
@@ -252,7 +256,8 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     }
     /* Timer outputs follow their registers at once, as in hardware: a masked
        timer must drop its line before the handler's EOI. */
-    if (m->tick) m->tick(m, cpu);
+    if (m->timer_tick) cpu->timer_due = m->timer_tick(m, cpu);
+    else if (m->tick) cpu->timer_due = m->tick(m, cpu);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */
@@ -288,6 +293,10 @@ int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint64_t v;
     if (is_pauth_key(reg)) v = 0;
     else if (read_reg(cpu, reg, &v) != 0) return undefined(cpu, pc);
+    if (reg == R(3, 0, 12, 1, 0) && !v) { /* ISR_EL1, nothing pending: xnu polling in its idle path */
+        hv_isr_poll_wait(cpu);
+        read_reg(cpu, reg, &v);
+    }
     if (cpu->m->log >= 3)
         fprintf(stderr, "mrs S%u_%u_C%u_C%u_%u = %llx pc %llx el%u\n", reg >> 14, (reg >> 11) & 7, (reg >> 7) & 15,
                 (reg >> 3) & 15, reg & 7, (unsigned long long)v, (unsigned long long)pc, cpu->el);
@@ -304,7 +313,7 @@ static void irq_check(HvCpu *cpu) {
     (void)m;
     if (p && ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F)))) {
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
-        if (m->stats_interval) m->stats.kick_src[4]++;
+        if (m->stats_interval) hv_cpu_stats(cpu)->kick_src[4]++;
     }
 }
 
@@ -487,6 +496,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
            it to its own TLB, and this one waits until they have (a TLBI has
            finished for everyone once the DSB after it completes). */
         HvMachine *m = cpu->m;
+        hv_kw_tlbi(op1, crn, crm, op2, xt);
         hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
         if (broadcast) {
@@ -533,7 +543,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                     if (r < 0) why = 3;
                 }
                 if (done) continue;
-                if (m->stats_interval) m->stats.posted_kind[why]++;
+                if (m->stats_interval) hv_cpu_stats(cpu)->posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
             for (int i = 0; i < m->ncpus; i++)

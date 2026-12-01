@@ -41,16 +41,17 @@ typedef struct HvMmio {
 } HvMmio;
 
 typedef struct HvBlock {
-    uint32_t jit_gen; /* full flushes when it was made */
     uint64_t va, pa;
-    uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
-    uint32_t ninsns;
-    uint32_t gen;        /* page_gen of its page when translated */
+    struct HvBlock *next;
+    uint32_t *code;
     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
     uint64_t pg;
-    uint32_t *code;
-    struct HvBlock *next;
-    uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint32_t gen;        /* page_gen of its page when translated */
+    uint32_t jit_gen;    /* full flushes when it was made */
+    uint32_t hash_prev;  /* previous block index + 1 in this bucket, or 0 at the head */
+    uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
+    uint8_t ninsns;
+    uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
@@ -65,10 +66,14 @@ typedef struct HvBlock {
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
+#define HV_FLUSH_EVICT 2        /* flush_pending: the code cache is full; taking back its oldest segment will do */
 
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
+    uint64_t evictions, evict_ticks, evict_blocks, evict_unchained; /* code-cache segments taken back, host ticks it took, blocks dropped, chained exits undone */
+    uint64_t evict_slot_only; /* surviving exits unchained by clearing the slot alone */
+    uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the slots; the instruction-cache lines */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -102,6 +107,9 @@ typedef struct HvStats {
     uint64_t light_region[2]; /* user light fills: in the shared region (0x18..0x28 << 28), elsewhere */
     uint64_t chained_early;   /* exits chained as their block was placed */
     uint64_t wfe_waits;       /* WFEs that waited on the monitored word in place */
+    uint64_t wfe_idle;        /* WFEs with nothing monitored that waited in place for an interrupt or event */
+    uint64_t isr_waits;       /* ISR_EL1 reads that found nothing pending and waited as such a WFE would */
+    uint64_t qos_moves;       /* this CPU's thread changing its class (HvQos) */
     uint64_t kind_insns[16], kind_words[16]; /* --stats: inline words by instruction kind (HvInsnKind), as translated */
     uint64_t posted_kind[4];
     uint64_t race_kind[3];    /* remote drops that raced: walk under way, cache fill under way, either during the drop */
@@ -121,10 +129,6 @@ typedef struct HvStats {
     uint64_t reset_why[8];    /* cache drops: full flush, TLBI by ASID, TLBI user VA, TLBI kernel VA, code change, user VA in every ASID (whole user half), keyed filter full, big user range */
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
-    uint64_t recent[16];      /* debugging: the last blocks the dispatcher entered (pc | el) */
-    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
-    uint32_t nelchg;
-    uint64_t nrecent;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
@@ -133,6 +137,7 @@ typedef struct HvStats {
 } HvStats;
 
 #define HV_MAX_CPUS 8
+_Static_assert(HV_MAX_CPUS <= UINT8_MAX, "block maker must hold every CPU index plus one");
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
@@ -182,6 +187,10 @@ typedef struct HvPerCpu {
        all 4096. A slot two keys wanted is spoiled (key ~0: scan it all); only
        this CPU empties one again, after clearing its page. */
     struct { uint64_t key, bits; } ijc_hint[2][4096];   /* page ^ salt of the last fill in each half: its filter bits are set already */
+    uint64_t recent[16];      /* debugging: the last blocks the dispatcher entered (pc | el) */
+    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
+    uint32_t nelchg;
+    uint64_t nrecent;
     /* Direct-mapped cache in front of the hash, with the VA beside the block so
        a slot holding another block is passed over without reading it. */
     struct { uint64_t va; struct HvBlock *b; } jc[1 << HV_JC_BITS];
@@ -189,6 +198,7 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    int sleeping;                /* HV_SLEEP_*: only a CPU asleep needs a wake to reach the kernel */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
@@ -207,11 +217,106 @@ typedef struct HvPerCpu {
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    uint64_t ijc_va[8];          /* the block VA ijc fill k (ijc_seq 2k -> 2k+1) checks, at [k % 8] */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    /* --stats counters this CPU bumps from its own thread (hv_cpu_stats), apart from the other CPUs': one shared copy
+       had every CPU take the same cache lines from the others, millions of times a second on an idle iPad desktop.
+       print_stats adds them up (hv_stats_total). reg_hist likewise: MRS/MSR/SYS by encoding (reads low, writes high
+       32 bits), made on first use. */
+    HvStats stats __attribute__((aligned(128)));
+    uint64_t *reg_hist;
+    /* --stats: where in the guest those MRS/MSR/SYS come from (a few hundred sites, made on first use). This CPU
+       clears it when print_stats has read it (reg_site_gen), so a site that goes quiet leaves. */
+    struct HvRegSite *reg_sites;
+    uint32_t reg_site_gen;
+    int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: the class this CPU's thread last asked for */
+    /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
+    struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
+    uint32_t proc_gen;
+    int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
 } HvPerCpu;
+
+/* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel, of them in a
+   thread of utility QoS or lower. */
+typedef struct HvProcSample {
+    uint64_t proc;
+    char name[24];
+    uint32_t n, el1, low;
+} HvProcSample;
+#define HV_PROC_SLOTS 32
+/* --stats: the kicker, about once a millisecond: which guest process each running CPU has (not one asleep in WFI). */
+void hv_proc_sample_all(struct HvMachine *m);
+/* The QoS class xnu gives a guest thread (1 maintenance .. 6 user interactive), from its effective policy and base
+   priority as thread_get_ipc_propagate_attr reads them. */
+int hv_guest_qos(uint32_t effective_policy, int base_pri);
+
+/* Efficiency cores (hv_qos_check). An iPad runs a thread of the guest's CPUs on a performance core at full clock: the
+   iPad logs of builds 150-156 show the process drawing 5-6 W whether the Mac used one core or six, about 4 J per
+   CPU-second at one core against 0.4 on the efficiency cores at the login window. So with no input for a while and
+   the CPUs lightly loaded, their threads ask for a class the host keeps on its efficiency cores; input, or more load
+   than those cores carry, brings them back. */
+enum { HV_QOS_FAST, HV_QOS_SLOW, HV_QOS_POINTER };
+typedef struct HvQos {
+    int on;                      /* 0: the CPUs keep the fast class */
+    int slow;                    /* qos_class_t when slow (fast: hv_qos_base) */
+    uint64_t hold, period, settle; /* ticks: input keeps them fast this long; evaluation period; how long below down */
+    double up, down;             /* busy CPU threads (smoothed) above which they go fast without input, below which back */
+    uint64_t input_at;           /* the last user input (hv_qos_input) */
+    uint64_t grace, grace_until; /* fast for the start, whatever the load */
+    uint64_t eval_at, last_eval, low_since;
+    uint64_t cpu_ns[8];          /* each CPU thread's CPU time at the last evaluation */
+    double busy;                 /* busy CPU threads, smoothed over about half a second */
+    int want;                    /* HV_QOS_FAST or HV_QOS_SLOW: the state hv_qos_decide keeps */
+    int apply;                   /* what the CPU threads take: want, or HV_QOS_POINTER while slow and the pointer moves */
+    int why;                     /* while fast: 0 input (or the start), 1 load */
+    uint64_t ticks[4];           /* --stats: time fast for input, fast for load, slow, in the pointer class */
+    uint64_t switches;
+    /* Only foreground guest work counts as load: the kicker samples the QoS of the guest thread each running CPU
+       has (hv_proc_sample_all), and busy is scaled by the smoothed share of samples at fg_qos or above. */
+    int fg_qos;                  /* HV_EFFICIENCY_FG_QOS: the lowest guest QoS that is foreground (0: all of it) */
+    uint64_t qos_n[8];           /* samples by guest QoS: 0 not read, 1 maintenance .. 6 user interactive */
+    uint64_t qos_seen[8];        /* at the last evaluation */
+    double fg_w, all_w;          /* foreground and all samples per evaluation, smoothed like busy */
+    double busy_fg;              /* busy times the foreground share: what the decision uses */
+    /* One foreground guest thread running nearly all the time (a video decoder, a script, a compile step) is work
+       someone waits for, however few CPUs are busy: it brings the CPUs back from the efficiency cores, and keeps
+       them fast while it stays above thread_keep. The kicker measures each guest thread's share of a second. */
+    double thread_up, thread_keep; /* HV_EFFICIENCY_THREAD_UP (0.9) / _KEEP (0.35): of one CPU */
+    int held;                    /* fast for such a thread */
+    uint32_t top_pm;             /* the busiest foreground guest thread in the last second, per mille (kicker) */
+    uint64_t sampled_at, win_start; /* kicker: the last sampling round, the start of this second */
+    struct { uint64_t thread, ticks; } thr[64]; /* kicker: foreground time per guest thread this second */
+    /* Pointer moves alone (HV_EFFICIENCY_POINTER=default|utility|off; default on iOS, off on the Mac tool, where
+       they are input like any other): from slow they take this middle class instead of the fast one, for the hold;
+       clicks, keys, scrolling, touches and real load still make the CPUs fast. */
+    int pointer_class;           /* qos_class_t, 0 when off */
+    uint64_t pointer_at;         /* the last pointer move (hv_qos_pointer) */
+} HvQos;
+/* The state machine on its own (tests): what to want now, given busy CPU threads, the busiest foreground guest
+   thread's share of a CPU and whether input is recent. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input);
+/* The class to apply (HV_QOS_*): hv_qos_decide, with a recent pointer move (pointer) taking the pointer class where
+   that says slow, and counting as input once busy reaches down. */
+int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int pointer);
+
+/* One guest instruction's MRS/MSR/SYS count: reg is the encoding, with bit 16 set for a write. */
+typedef struct HvRegSite {
+    uint64_t pc;
+    uint32_t reg;
+    uint32_t n;
+} HvRegSite;
+#define HV_REG_SITES 256
+
+/* How a CPU sleeps (HvPerCpu.sleeping), so a wake knows how to end it: on wake_cv (CPU_OFF, or WFI on a host
+   without os_sync_wait_on_address), or in WFI on the wake_pending word itself (hv_wfi_on_address). */
+enum { HV_SLEEP_NONE, HV_SLEEP_CONDVAR, HV_SLEEP_ADDRESS };
+/* WFI sleeps with os_sync_wait_on_address on wake_pending (macOS 14.4, iOS 17.4; HV_WFI_CONDVAR=1: never): one system
+   call to sleep and one to wake, with no mutex for the two sides to hand back and forth. */
+int hv_wfi_on_address(void);
+void hv_wfi_sleep_on_address(HvPerCpu *p, uint64_t ticks);
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
@@ -230,12 +335,14 @@ typedef struct HvMachine {
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left. HV_FLUSH_EVICT: only room is needed */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
        Returns the host time (mach_absolute_time units) of the next timer event, or 0. */
     uint64_t (*tick)(struct HvMachine *m, HvCpu *cpu);
+    /* Timer-only tick (no device lock or device polling): called immediately on timer MSR writes. */
+    uint64_t (*timer_tick)(struct HvMachine *m, HvCpu *cpu);
     void *tick_opaque;
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
@@ -250,24 +357,43 @@ typedef struct HvMachine {
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
-    uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
     uint64_t watch_pa;   /* debugging: the same by physical address */
-    HvStats stats;
+    HvStats stats, last_stats;
+    uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
+    uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
+    uint32_t proc_gen;        /* the same for the CPUs' procs */
+    uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
-    uint32_t **slot_site;    /* the B in each exit's stub that chaining rewrites to jump to the target */
-    uint32_t **slot_stub;    /* what that B goes to while it isn't chained */
-    uint32_t **slot_cond;    /* a conditional branch in a block's hot part that chaining may send straight to the target too */
+    uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
+    uint32_t *slot_stub;     /* JIT word offset + 1 (0: NULL) of that B's stub while unchained */
+    uint32_t *slot_cond;     /* JIT word offset + 1 (0: NULL) of conditional branch retargeted by chaining */
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. Each such page's chained exits are a list from its
-       HvRam.xhead through slot_xnext (slot + 1, 0 at the end); a slot is on one at a time, until the page's code changes. */
+       (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
+       through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
     uint64_t *slot_xa, *slot_xpa;
-    uint32_t *slot_xnext, nxchained;
-    uint32_t nslots;
+    uint32_t *slot_xnext, *slot_xprev, nxchained;
+    /* Incoming slots for each target segment, indexed by slot number. slot_tseg also records
+       whether chaining patched an instruction. seg_slots lists exits owned by each source segment. */
+    uint8_t *slot_tseg;
+    uint64_t *incoming_bits;
+    uint32_t incoming_stride, incoming_used[HV_JIT_MAX_SEGS]; /* bitmap words per segment and used prefix */
+    uint32_t *seg_slots[HV_JIT_MAX_SEGS];
+    uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
+    uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
+    uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
+    /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
+       ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
+    uint32_t *slot_free, nslot_free, slot_take;
+    /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
+    uint32_t block_chunk, nblock_chunks, free_chunk_head;
+    uint16_t *chunk_len, *chunk_seg;
+    uint32_t *chunk_next;
+    uint32_t seg_chunk_head[HV_JIT_MAX_SEGS], seg_chunk_tail[HV_JIT_MAX_SEGS];
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
@@ -286,6 +412,7 @@ typedef struct HvMachine {
     pthread_mutex_t big_mu;
     pthread_cond_t big_cv;
     uint64_t big_next, big_serving;
+    void (*cpu_became_active)(void); /* host timer thread may be parked with every guest CPU idle */
     int stats_interval;  /* seconds between --stats lines, 0 = off */
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
@@ -295,14 +422,25 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    HvQos qos;           /* efficiency cores: see HvQos */
 } HvMachine;
+
+/* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */
+static inline HvStats *hv_cpu_stats(HvCpu *cpu) {
+    return cpu->pc_state ? &cpu->pc_state->stats : &cpu->m->stats;
+}
+
+/* The machine's counters plus every CPU's own (the keyed tables small_at and flush_pc are the machine's alone). */
+void hv_stats_total(const HvMachine *m, HvStats *out);
+/* Blocks entered so far, every CPU's. */
+uint64_t hv_stats_blocks(const HvMachine *m);
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
     return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
 }
 
-/* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
+/* Lock-free: blocks are only added (release store) until a flush or an eviction, which stop every CPU. */
 static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
@@ -319,6 +457,78 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
+/* Diagnostics: the block whose code starts at or before host address pc (nearest), or NULL. */
+HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc);
+void hv_reset_block_chunks(HvMachine *m);
+
+static inline uint32_t hv_jit_seg_of(const HvMachine *m, const uint32_t *p) {
+    if (!m->jit.seg_words || !p || p < m->jit.base) return 0u;
+    size_t seg = (size_t)(p - m->jit.base) / m->jit.seg_words;
+    return seg < HV_JIT_MAX_SEGS ? (uint32_t)seg : 0u;
+}
+
+static inline uint32_t hv_slot_enc(const HvMachine *m, const uint32_t *p) {
+    return p ? (uint32_t)(p - m->jit.base) + 1u : 0u;
+}
+
+static inline uint32_t *hv_slot_dec(const HvMachine *m, uint32_t enc) {
+    return enc ? m->jit.base + (enc - 1u) : NULL;
+}
+
+enum { HV_SLOT_PATCHED = 0x80 };
+_Static_assert(HV_JIT_MAX_SEGS < HV_SLOT_PATCHED, "target segment must fit with the patch flag");
+
+static inline uint64_t *hv_incoming_bits(HvMachine *m, uint32_t seg) {
+    return m->incoming_bits + (size_t)seg * m->incoming_stride;
+}
+
+static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t idx, int patched) {
+    uint32_t word = idx >> 6;
+    hv_incoming_bits(m, seg)[word] |= UINT64_C(1) << (idx & 63);
+    if (word >= m->incoming_used[seg]) m->incoming_used[seg] = word + 1;
+    m->slot_tseg[idx] = (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0));
+}
+
+static inline void hv_slot_target_remove(HvMachine *m, uint32_t idx) {
+    uint8_t tag = m->slot_tseg[idx] & ~HV_SLOT_PATCHED;
+    if (!tag) return;
+    hv_incoming_bits(m, tag - 1u)[idx >> 6] &= ~(UINT64_C(1) << (idx & 63));
+    m->slot_tseg[idx] = 0;
+}
+
+static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, uint32_t idx) {
+    uint32_t old_head = ram->xhead[pg];
+    m->slot_xnext[idx] = old_head;
+    m->slot_xprev[idx] = 0;
+    if (old_head) m->slot_xprev[old_head - 1] = idx + 1u;
+    ram->xhead[pg] = idx + 1u;
+    m->nxchained++;
+}
+
+static inline void hv_slot_xlist_unlink(HvMachine *m, uint32_t idx) {
+    uint64_t xpa = m->slot_xpa[idx];
+    if (!xpa) return;
+    HvRam *ram = hv_ram_lookup(m, xpa & ~1ull);
+    if (ram) {
+        uint64_t pg = (xpa - ram->pa) >> HV_TLB_PAGE_BITS;
+        uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];
+        if (prev) m->slot_xnext[prev - 1] = next;
+        else if (pg < ram->npages && ram->xhead[pg] == idx + 1u) ram->xhead[pg] = next;
+        if (next) m->slot_xprev[next - 1] = prev;
+        m->nxchained--;
+    }
+    m->slot_xpa[idx] = 0;
+    m->slot_xnext[idx] = 0;
+    m->slot_xprev[idx] = 0;
+}
+
+static inline void hv_slot_trash_push(HvMachine *m, uint32_t idx) {
+    uint32_t h = __atomic_load_n(&m->slot_trash_head, __ATOMIC_RELAXED);
+    do {
+        m->slot_xnext[idx] = h;
+    } while (!__atomic_compare_exchange_n(&m->slot_trash_head, &h, idx + 1u, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
 /* Drop the translations made from the RAM page holding pa (it was written, or the guest invalidated it). */
 void hv_invalidate_code(HvMachine *m, uint64_t pa);
 void hv_ret_clear(HvCpu *cpu);
@@ -326,7 +536,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
@@ -372,6 +582,23 @@ void hv_machine_kick_all(HvMachine *m);
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);
 /* Wake one CPU out of WFI (and make it leave its block). */
 void hv_cpu_wake(HvCpu *cpu);
+/* Efficiency cores (HvQos): the class the host gave the CPU threads (hv_vm_cpu_qos sets it before they start), user
+   input (any thread), and each CPU thread's own look at whether to change class (it may only change its own). */
+extern int hv_qos_base;
+uint64_t mach_absolute_time(void);
+void hv_qos_input(HvMachine *m);
+void hv_qos_pointer(HvMachine *m); /* a pointer move: hv_qos_input unless HV_EFFICIENCY_POINTER */
+void hv_qos_follow(HvCpu *cpu, uint64_t now);
+static inline void hv_qos_check(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    if (!m->qos.on || !cpu->pc_state) return;
+    uint64_t now = mach_absolute_time();
+    if (now >= __atomic_load_n(&m->qos.eval_at, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != cpu->pc_state->qos_have)
+        hv_qos_follow(cpu, now);
+}
+/* CPU thread: an ISR_EL1 read found nothing pending; wait as a WFE with nothing monitored would (dispatch.c). */
+void hv_isr_poll_wait(HvCpu *cpu);
 /* Make it leave its block at the next checked exit, without waking it from WFI. */
 void hv_cpu_kick(HvCpu *cpu);
 

@@ -88,4 +88,10 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
    and NULL is returned. */
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail);
 
+/* Measuring a kernel window (issue #2; HV_KWINDOW_SIM=1): pages it would map in and give back, and why. */
+enum { HV_KW_MAPS, HV_KW_UNMAPS, HV_KW_VA_OPS, HV_KW_RANGE_OPS, HV_KW_ALL_OPS, HV_KW_ALL_LOCAL, HV_KW_ALL_PAGES, HV_KW_STATS };
+extern uint64_t hv_kw_stats[HV_KW_STATS];
+void hv_kw_tlbi(uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt);
+uint64_t hv_kw_live(void);
+
 #endif

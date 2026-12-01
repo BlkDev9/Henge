@@ -11,8 +11,6 @@ struct HomeView: View {
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
-    @State private var showMacApps = false
-    @AppStorage(MacAppsFeature.key) private var macApps = false
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -49,7 +47,6 @@ struct HomeView: View {
                     Menu {
                         Button("Install macOS…") { tab = .install }
                         Button("Bring in a Mac from a computer…") { picking = true }
-                        if macApps { Button("Mac Apps…") { showMacApps = true } }
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -59,7 +56,6 @@ struct HomeView: View {
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
-            .sheet(isPresented: $showMacApps) { MacAppsView() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
@@ -116,7 +112,8 @@ struct HomeView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(other.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
-                                Text(other.summary).font(.system(size: 13)).foregroundStyle(Desk.dim)
+                                Text(InstantResume.hasSave(for: other) ? "\(other.summary) · Paused" : other.summary)
+                                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
                             }
                             Spacer()
                             Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
@@ -162,6 +159,11 @@ private struct MacHero: View {
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
 
+        @State private var confirmFresh = false
+
+    /// When it was paused, if it was (InstantResume).
+    private var pausedAt: Date? { InstantResume.hasSave(for: mac) ? InstantResume.savedAt(for: mac) ?? Date() : nil }
+
     var body: some View {
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
@@ -189,9 +191,19 @@ private struct MacHero: View {
                 }
             }
             .buttonStyle(.plain)
+            if let pausedAt {
+                TimelineView(.periodic(from: .now, by: 30)) { _ in
+                    Label("Paused \(pausedAt.formatted(.relative(presentation: .named)))", systemImage: "pause.circle.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Desk.accentLight)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 5)
+                        .padding(.top, 8)
+                }
+            }
             if jitReady {
                 Button(action: start) {
-                    if InstantResume.enabled && InstantResume.hasSave(for: mac) {
+                    if pausedAt != nil {
                         Label("Resume", systemImage: "play.fill")
                     } else {
                         Label("Start", systemImage: "play.fill")
@@ -199,6 +211,20 @@ private struct MacHero: View {
                 }
                 .buttonStyle(DeskButtonStyle())
                 .padding(.top, 15)
+                if pausedAt != nil {
+                    Button("Start Up Fresh Instead") { confirmFresh = true }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .padding(.top, 12)
+                        .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
+                            Button("Start Up Fresh", role: .destructive) {
+                                InstantResume.discard(for: mac)
+                                start()
+                            }
+                        } message: {
+                            Text("The paused Mac is thrown away and it starts up as after a power cut. Anything not saved on it is lost.")
+                        }
+                }
             } else {
                 if let jitNote {
                     Text(jitNote).font(.system(size: 13)).foregroundStyle(Desk.dim)

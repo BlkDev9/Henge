@@ -97,17 +97,51 @@ static void notify(HvVirtio *v, int q) {
     if (any) hv_virtio_interrupt(v);
 }
 
-void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value) {
-    if (!d) return;
+void hv_virtio_input_send_events(HvVirtioInput *d, const HvInputEvent *events, unsigned count) {
+    if (!d || !count) return;
     pthread_mutex_lock(&d->mu);
-    if (d->tail - d->head == HV_VINPUT_RING) {
-        d->head++; /* full: lose the oldest */
-        d->dropped++;
+    for (unsigned i = 0; i < count; i++) {
+        if (d->tail - d->head == HV_VINPUT_RING) {
+            d->head++; /* full: lose the oldest */
+            d->dropped++;
+        }
+        d->ring[d->tail++ % HV_VINPUT_RING] = events[i];
     }
-    uint32_t i = d->tail++ % HV_VINPUT_RING;
-    d->ring[i].type = type;
-    d->ring[i].code = code;
-    d->ring[i].value = (uint32_t)value;
+    d->queued += count;
+    pthread_mutex_unlock(&d->mu);
+    hv_machine_wake(d->vio.m);
+}
+
+void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value) {
+    HvInputEvent ev = {type, code, (uint32_t)value};
+    hv_virtio_input_send_events(d, &ev, 1);
+}
+
+void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy) {
+    if (!d || (!dx && !dy)) return;
+    pthread_mutex_lock(&d->mu);
+    for (uint32_t i = d->head; i != d->tail && (dx || dy); i++) {
+        const HvInputEvent *ev = &d->ring[i % HV_VINPUT_RING];
+        if (ev->type != HV_EV_REL || !ev->value) continue;
+        if (ev->code == HV_REL_HWHEEL) dx = 0;
+        if (ev->code == HV_REL_WHEEL) dy = 0;
+    }
+    if (!dx && !dy) {
+        pthread_mutex_unlock(&d->mu);
+        return;
+    }
+    /* Include both stationary pointer axes, as for a button or legacy wheel report. */
+    HvInputEvent report[5] = {{HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}};
+    unsigned n = 2;
+    if (dx) report[n++] = (HvInputEvent){HV_EV_REL, HV_REL_HWHEEL, dx < 0 ? (uint32_t)-1 : 1};
+    if (dy) report[n++] = (HvInputEvent){HV_EV_REL, HV_REL_WHEEL, dy < 0 ? (uint32_t)-1 : 1};
+    report[n++] = (HvInputEvent){HV_EV_SYN, 0, 0};
+    if (HV_VINPUT_RING - (d->tail - d->head) < n) {
+        pthread_mutex_unlock(&d->mu);
+        return;
+    }
+    for (unsigned j = 0; j < n; j++) d->ring[d->tail++ % HV_VINPUT_RING] = report[j];
+    d->queued += n;
     pthread_mutex_unlock(&d->mu);
     hv_machine_wake(d->vio.m);
 }
@@ -133,6 +167,20 @@ void hv_virtio_input_poll(HvVirtioInput *d) {
     }
     pthread_mutex_unlock(&d->mu);
     if (any) hv_virtio_interrupt(v);
+}
+
+void hv_virtio_input_counts(HvVirtioInput *d, uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting,
+                            uint32_t *buffers) {
+    *queued = *delivered = *dropped = 0;
+    *waiting = *buffers = 0;
+    if (!d) return;
+    pthread_mutex_lock(&d->mu);
+    *queued = d->queued, *delivered = d->delivered, *dropped = d->dropped;
+    *waiting = d->tail - d->head;
+    const HvVirtq *q = &d->vio.q[EVENTQ];
+    const uint16_t *avail = q->enabled && q->size ? hv_phys_ptr(d->vio.m, q->avail, 4 + 2u * q->size) : NULL;
+    if (avail) *buffers = (uint16_t)(__atomic_load_n(&avail[1], __ATOMIC_ACQUIRE) - q->last_avail);
+    pthread_mutex_unlock(&d->mu);
 }
 
 HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind) {

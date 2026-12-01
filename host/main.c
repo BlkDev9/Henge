@@ -1,4 +1,5 @@
 #include "share.h"
+#include "kwindow_probe.h"
 #include "net_slirp.h"
 #include <time.h>
 /* hengevm: boots the virtual Mac on the macOS host.
@@ -138,13 +139,8 @@ static void prof_sample(thread_act_t th) {
     pthread_mutex_lock(&prof_mu);
     prof_total++;
     if (pc >= hm->jit.base && pc < hm->jit.base + hm->jit.capacity && hm->nblocks) {
-        int lo = 0, hi = hm->nblocks - 1;
-        while (lo < hi) {
-            int mid = (lo + hi + 1) / 2;
-            if (hm->blocks[mid].code && hm->blocks[mid].code <= pc) lo = mid;
-            else hi = mid - 1;
-        }
-        HvBlock *b = &hm->blocks[lo];
+        HvBlock *b = hv_block_at(hm, pc);
+        if (!b) b = &hm->blocks[0];
         int el = (b->flags & HV_BLOCK_EL1) ? 1 : 0;
         {
             ptrdiff_t off = b->code && pc >= b->code ? pc - b->code : -1;
@@ -270,7 +266,13 @@ static void pointer_to(int x, int y) {
         } else if (page) {
             uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
             px = (int)(at & 0xffff); py = (int)(at >> 16);
-        } else return;
+        } else if (i >= 100) break; /* no cursor at all once the pointer has moved: nudge it */
+        else {
+            hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, i & 1 ? -2 : 2);
+            hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+            usleep(30000);
+            continue;
+        }
         int dx = x - px, dy = y - py;
         if (abs(dx) < 3 && abs(dy) < 3) break;
         int sx = dx > 16 ? 16 : dx < -16 ? -16 : dx, sy = dy > 16 ? 16 : dy < -16 ? -16 : dy;
@@ -558,6 +560,10 @@ static void *input_thread(void *unused) {
     for (;;) {
         char line[512];
         fseek(f, at, SEEK_SET);
+        unsigned asked = hv_share_take_requests();
+        if (asked) fprintf(stderr, "hengevm: the guest's Henge Helper asked:%s%s%s%s%s\n", asked & HV_SHARE_PAUSE ? " pause" : "",
+                           asked & HV_SHARE_SHOW_CONTROLS ? " show controls" : "", asked & HV_SHARE_HIDE_CONTROLS ? " hide controls" : "",
+                           asked & HV_SHARE_AUTOHIDE_ON ? " auto-hide on" : "", asked & HV_SHARE_AUTOHIDE_OFF ? " auto-hide off" : "");
         if (!fgets(line, sizeof line, f) || !strchr(line, '\n')) {
             clearerr(f);
             usleep(200000);
@@ -615,6 +621,9 @@ static void *input_thread(void *unused) {
         }
         else if (sscanf(line, "click %d %d", &x, &y) == 2) pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) pointer_to(x, y);
+        /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
+        if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
+        else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
         else if (sscanf(line, "scroll %d %d", &x, &y) == 2) {
             if (y) hv_vm_mouse_wheel(y);
             if (x) hv_vm_mouse_hwheel(x);
@@ -622,6 +631,7 @@ static void *input_thread(void *unused) {
         else if (!strncmp(line, "pointer", 7)) {
             int px = -1, py = -1;
             int rc = hv_vm_pointer(&px, &py);
+            if (rc != 0) rc = hv_pvg_cursor(&px, &py);
             fprintf(stderr, "hengevm: pointer %d: %d, %d\n", rc, px, py);
         }
         else if (!strncmp(line, "snapshot ", 9)) { /* FILE, a 32-bit BMP of what hv_vm_snapshot gives the app */
@@ -645,6 +655,7 @@ static void *input_thread(void *unused) {
                 fclose(bf);
             }
         }
+        else if (!strcmp(line, "shot")) hv_pvg_shot_now(); /* the --screenshot PNG now, though the screen is static */
         else if (!strncmp(line, "save ", 5)) save_now(line + 5, 0);
         else if (!strncmp(line, "saveexit ", 9)) save_now(line + 9, 1);
         else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap();
@@ -747,11 +758,33 @@ static void *input_thread(void *unused) {
             hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
         }
         else if (!strncmp(line, "clip ", 5)) hv_share_set_clipboard(line + 5);
-        else if (!strncmp(line, "getclip", 7)) {
-            char *text = hv_share_take_clipboard();
-            fprintf(stderr, "hengevm: guest clipboard: %s (agent seen %ld s ago)\n", text ? text : "(nothing new)", hv_share_agent_seen());
-            free(text);
+        else if (!strncmp(line, "clippng ", 8)) { /* "clippng FILE": an image on the device's clipboard, with text */
+            FILE *png = fopen(line + 8, "rb");
+            static char data[8 << 20];
+            size_t got = png ? fread(data, 1, sizeof data, png) : 0;
+            if (png) fclose(png);
+            size_t n = 0;
+            char *items = hv_clip_add(NULL, &n, "text", "a picture", 9);
+            items = hv_clip_add(items, &n, "png", data, got);
+            hv_share_set_clipboard_items(items, n);
+            free(items);
         }
+        else if (!strncmp(line, "getclip", 7)) { /* what the guest copied: each item's type and size, and the text */
+            size_t n = 0, len;
+            char *items = hv_share_take_clipboard_items(&n);
+            const char *data;
+            char version[32] = "";
+            long helper = hv_share_helper_seen(version, sizeof version);
+            fprintf(stderr, "hengevm: guest clipboard:");
+            if (!items) fprintf(stderr, " (nothing new)");
+            static const char *types[] = {"text", "rtf", "url", "png"};
+            for (int k = 0; items && k < 4; k++)
+                if (hv_clip_find(items, n, types[k], &data, &len)) fprintf(stderr, " %s %zu bytes", types[k], len);
+            if (items && hv_clip_find(items, n, "text", &data, &len)) fprintf(stderr, ": %.*s", (int)(len < 200 ? len : 200), data);
+            fprintf(stderr, " (helper %s seen %ld s ago, any helper %ld s ago)\n", version, helper, hv_share_agent_seen());
+            free(items);
+        }
+        else if (!strncmp(line, "status ", 7)) hv_share_set_status(line + 7); /* "status {json}": what the helper's menu shows */
         else if (sscanf(line, "hiddown %i", &x) == 1) hv_vm_key_hid((uint8_t)x, 1);
         else if (sscanf(line, "hidup %i", &x) == 1) hv_vm_key_hid((uint8_t)x, 0);
         else if (sscanf(line, "hidkey %i", &x) == 1) {
@@ -937,7 +970,7 @@ static void *watch_thread(void *unused) {
         const uint8_t *page = hv_pvg_lite_display_page(board.pvg);
         fprintf(stderr, "hengevm: watch %ld s: swaps %u on %u;", (long)(time(NULL) - start), page ? *(const volatile uint32_t *)(page + 0xf98) : 0, page ? *(const volatile uint32_t *)(page + 0xfb0) : 0);
         for (int i = 0; i < ncpus; i++) fprintf(stderr, " %llx@%u", (unsigned long long)hv_vm_cpu(i)->pc, hv_vm_cpu(i)->el);
-        { HvMachine *wm = hv_vm_machine(); fprintf(stderr, " | jit %llu MB, flushes %llu, ic %llu, code writes %llu", (unsigned long long)wm->jit.used * 4 >> 20, (unsigned long long)wm->stats.block_flushes, (unsigned long long)wm->stats.flush_ic, (unsigned long long)wm->stats.flush_smc);
+        { HvMachine *wm = hv_vm_machine(); fprintf(stderr, " | jit %llu MB, flushes %llu, evictions %llu, ic %llu, code writes %llu", (unsigned long long)hv_jit_extent(&wm->jit) * 4 >> 20, (unsigned long long)wm->stats.block_flushes, (unsigned long long)wm->stats.evictions, (unsigned long long)wm->stats.flush_ic, (unsigned long long)wm->stats.flush_smc);
           fprintf(stderr, " (cpu %llu dma %llu), %llu translations, blocks now %u; top:", (unsigned long long)hv_smc_cpu, (unsigned long long)hv_smc_dma, (unsigned long long)wm->stats.translations, (unsigned)wm->nblocks);
           uint32_t seen = 0; uint64_t distinct = 0; (void)seen;
           uint64_t best[4] = {0}; uint32_t bestn[4] = {0};
@@ -1124,6 +1157,7 @@ int main(int argc, char **argv) {
     uint64_t seed = 0, ecid = 0, ram_mb = 4096, aux_offset = 16384;
     const char *install_ipsw = NULL, *resume_path = NULL;
     const char *share_folder = NULL;
+    if (getenv("HV_KWINDOW_PROBE")) fprintf(stderr, "hengevm: %s\n", hv_kwindow_probe()); /* issue #2: costs of a kernel window */
     int log = 1, trace = 0, use_pvg = 1, no_chain = 0;
     const char *screenshot = NULL;
     uint64_t watch = 0, watch_pa = 0;
@@ -1205,7 +1239,20 @@ int main(int argc, char **argv) {
     if (share_folder) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
-        if (hv_share_start(share_folder, sock, getenv("HV_AGENT")) == 0) hv_net_set_share_socket(sock);
+        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
+        /* HV_HELPER=build/henge-helper.tar.gz (its version from the .version file beside it): Henge Helper to install. */
+        if (getenv("HV_HELPER")) {
+            char vpath[PATH_MAX], version[64] = "";
+            snprintf(vpath, sizeof vpath, "%.*s.version", (int)(strlen(getenv("HV_HELPER")) - strlen(".tar.gz")), getenv("HV_HELPER"));
+            FILE *vf = fopen(vpath, "r");
+            if (vf) {
+                if (!fgets(version, sizeof version, vf)) version[0] = 0;
+                fclose(vf);
+            }
+            hv_share_set_helper(getenv("HV_HELPER"), version);
+        }
+        hv_share_set_status(getenv("HV_STATUS") ? getenv("HV_STATUS")
+                                                : "{\"battery\":77,\"busy\":1.2,\"charging\":\"unplugged\",\"cpus\":\"fast\",\"henge\":\"lab\",\"jit\":true,\"thermal\":\"nominal\"}");
     }
     if (hv_vm_create(&vc, err, sizeof err) != 0) {
         fprintf(stderr, "hengevm: %s\n", err);

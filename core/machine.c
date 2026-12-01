@@ -2,6 +2,9 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <os/os_sync_wait_on_address.h>
+#include <pthread/qos.h>
+#include <TargetConditionals.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -21,7 +24,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -33,6 +36,8 @@ static void knobs_init(void) {
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
+    if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
+    if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -47,6 +52,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes) {
+    knobs_init();
     memset(m, 0, sizeof *m);
     if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
     return init_rest(m);
@@ -59,7 +65,285 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     return init_rest(m);
 }
 
+/* Efficiency cores (HvQos). HV_EFFICIENCY=background (the default on iOS) | utility | off (the default on the Mac
+   tool): the class the CPU threads take when nobody is using the Mac and it is not busy. HV_EFFICIENCY_HOLD_MS: how
+   long input keeps them fast (3000). HV_EFFICIENCY_UP / _DOWN: busy CPU threads, smoothed, at which they go fast
+   without input (4.0: on efficiency cores the same work takes about twice the CPU time) and below which they go back
+   (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). Busy counts only the guest's foreground work, the share of the
+   CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
+   chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
+   on a Mac they would run on its efficiency cores too. 0 counts everything. HV_EFFICIENCY_THREAD_UP / _KEEP: see
+   HvQos.thread_up. HV_EFFICIENCY_POINTER=default|utility|off: see HvQos.pointer_class (default on iOS, off on the
+   Mac tool, like HV_EFFICIENCY). */
+int hv_qos_base = QOS_CLASS_DEFAULT;
+
+static void qos_init(HvMachine *m) {
+    HvQos *q = &m->qos;
+    const char *e = getenv("HV_EFFICIENCY");
+#if TARGET_OS_IPHONE
+    if (!e) e = "background";
+#endif
+    q->on = 1;
+    if (e && !strcmp(e, "background")) q->slow = QOS_CLASS_BACKGROUND;
+    else if (e && !strcmp(e, "utility")) q->slow = QOS_CLASS_UTILITY;
+    else q->on = 0;
+    const char *v;
+    q->hold = (uint64_t)((v = getenv("HV_EFFICIENCY_HOLD_MS")) ? atoi(v) : 3000) * 24000;
+    q->settle = (uint64_t)((v = getenv("HV_EFFICIENCY_SETTLE_MS")) ? atoi(v) : 2000) * 24000;
+    q->period = 100 * 24000; /* 100 ms */
+    q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 4.0;
+    q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 1.5;
+    /* Fast for the start (HV_EFFICIENCY_GRACE_S, 90): a boot is busy from the start, and long stretches of it run on
+       one CPU, which never looks busy enough to go fast for load. */
+    q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
+    q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
+    q->thread_up = (v = getenv("HV_EFFICIENCY_THREAD_UP")) ? atof(v) : 0.9;
+    q->thread_keep = (v = getenv("HV_EFFICIENCY_THREAD_KEEP")) ? atof(v) : 0.35;
+    v = getenv("HV_EFFICIENCY_POINTER");
+#if TARGET_OS_IPHONE
+    if (!v) v = "default"; /* an iPad left idle while only the pointer moved ran cooler and drew less battery (build 162) */
+#endif
+    if (v && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
+    else if (v && !strcmp(v, "utility")) q->pointer_class = QOS_CLASS_UTILITY;
+    q->want = q->apply = HV_QOS_FAST;
+}
+
+/* Slow -> fast: input, the start (grace), more busy CPU threads than the efficiency cores carry (up, measured
+   there), or a foreground guest thread running nearly all the time (thread_up). Fast -> slow: no input, busy below
+   down (measured on the performance cores) for settle, and no such thread still above thread_keep. */
+int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input) {
+    if (now < q->grace_until) input = 1;
+    if (top >= q->thread_up) q->held = 1; /* fast or slow: a thread that fills a CPU */
+    else if (top < q->thread_keep) q->held = 0;
+    if (busy >= q->down || q->held) q->low_since = 0; /* input does not restart it: idle through an input's hold, slow at its end */
+    else if (!q->low_since) q->low_since = now;
+    if (q->want == HV_QOS_SLOW) {
+        if (input || busy >= q->up || q->held) q->want = HV_QOS_FAST;
+    } else if (!input && q->low_since && now - q->low_since >= q->settle) {
+        q->want = HV_QOS_SLOW;
+    }
+    if (q->want == HV_QOS_FAST) q->why = input ? 0 : 1;
+    return q->want;
+}
+
+int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int pointer) {
+    if (pointer && busy >= q->down) input = 1; /* pointing while the Mac works: as any input */
+    int want = hv_qos_decide(q, now, busy, top, input);
+    return want == HV_QOS_SLOW && pointer ? HV_QOS_POINTER : want;
+}
+
+/* One CPU at a time (eval_at taken with a compare-and-swap) measures how busy the CPU threads were; each CPU thread
+   then moves itself, as only a thread can (pthread_set_qos_class_self_np). */
+void hv_qos_follow(HvCpu *cpu, uint64_t now) {
+    HvMachine *m = cpu->m;
+    HvQos *q = &m->qos;
+    uint64_t due = __atomic_load_n(&q->eval_at, __ATOMIC_RELAXED);
+    if (now >= due && __atomic_compare_exchange_n(&q->eval_at, &due, now + q->period, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        uint64_t dt = q->last_eval ? now - q->last_eval : 0;
+        double busy_ns = 0;
+        for (int i = 0; i < m->ncpus && i < 8; i++) {
+            mach_port_t t = m->percpu[i].thread;
+            if (!t) continue;
+            thread_basic_info_data_t ti;
+            mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
+            uint64_t ns = ((uint64_t)ti.user_time.seconds + (uint64_t)ti.system_time.seconds) * 1000000000ull +
+                          ((uint64_t)ti.user_time.microseconds + (uint64_t)ti.system_time.microseconds) * 1000ull;
+            if (q->cpu_ns[i] && ns >= q->cpu_ns[i]) busy_ns += (double)(ns - q->cpu_ns[i]);
+            q->cpu_ns[i] = ns;
+        }
+        if (!q->last_eval) q->grace_until = now + q->grace;
+        q->last_eval = now;
+        uint64_t fg = 0, all = 0; /* guest-thread samples since the last evaluation (an unread QoS counts as foreground) */
+        for (int k = 0; k < 8; k++) {
+            uint64_t c = __atomic_load_n(&q->qos_n[k], __ATOMIC_RELAXED), d = c - q->qos_seen[k];
+            q->qos_seen[k] = c;
+            all += d;
+            if (!k || k >= q->fg_qos) fg += d;
+        }
+        if (dt) {
+            double busy = busy_ns / ((double)dt * 125.0 / 3.0); /* 24 MHz ticks to ns */
+            double a = (double)dt / (12000000.0 + (double)dt); /* about half a second */
+            q->busy += (busy - q->busy) * a;
+            q->fg_w += ((double)fg - q->fg_w) * a;
+            q->all_w += ((double)all - q->all_w) * a;
+            q->busy_fg = q->busy * (q->all_w >= 0.5 ? q->fg_w / q->all_w : 1.0); /* too few samples: all of it */
+            int before = q->apply, why = q->why;
+            q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why] += dt;
+            int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
+            int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
+            double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
+            int apply = hv_qos_apply(q, now, q->busy_fg, top, input, pointer);
+            if (apply != before) q->switches++;
+            __atomic_store_n(&q->apply, apply, __ATOMIC_RELAXED);
+        }
+    }
+    int want = __atomic_load_n(&q->apply, __ATOMIC_RELAXED);
+    HvPerCpu *p = cpu->pc_state;
+    if (want != p->qos_have) {
+        pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : want == HV_QOS_POINTER ? (qos_class_t)q->pointer_class
+                                                                                                        : (qos_class_t)hv_qos_base, 0);
+        p->qos_have = want;
+        hv_cpu_stats(cpu)->qos_moves++;
+    }
+}
+
+/* Which guest process and QoS each CPU is running, sampled by the kicker every fourth millisecond while the CPU is
+   active (one asleep in WFI is not: the samples are the CPUs' running time), for --stats and the efficiency cores.
+   xnu keeps the current thread in TPIDR_EL1; from it thread->t_tro->tro_proc->p_name. HV_PROC_OFFS=t_tro,tro_proc,
+   p_name: the offsets, macOS 15.6.1 (24G90) by default (current_thread_ro, current_proc and proc_selfname there). A
+   name that is not plain text counts as "?": other versions need their own offsets, and their QoS is not read.
+   HV_THREAD_QOS_OFFS=effective_policy,base_pri: the thread's fields thread_get_ipc_propagate_attr reads (24G90:
+   0x4b0, 0x1e6). */
+int hv_guest_qos(uint32_t effective_policy, int base_pri) {
+    int qos = (int)(effective_policy >> 14 & 7); /* thep_qos */
+    if (qos) return qos;
+    /* None set (kernel threads, fixed-priority ones like WindowServer's): what thread_user_promotion_qos_for_pri
+       makes of the base priority. */
+    return base_pri > 45 ? 6 : base_pri > 36 ? 5 : base_pri > 30 ? 4 : base_pri > 19 ? 3 : base_pri >= 4 ? 2 : 1;
+}
+
+static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
+    uint8_t *o = out;
+    while (n) {
+        HvWalk w;
+        hv_mmu_walk(cpu, va, HV_ACC_READ, 1, &w);
+        if (w.fsc) return -1;
+        HvRam *ram = hv_ram_lookup(cpu->m, w.pa);
+        size_t in_page = (size_t)(0x4000 - (va & 0x3fff));
+        size_t k = n < in_page ? n : in_page;
+        if (!ram || w.pa < ram->pa || w.pa - ram->pa + k > ram->size) return -1;
+        memcpy(o, ram->host + (w.pa - ram->pa), k);
+        o += k, va += k, n -= k;
+    }
+    return 0;
+}
+
+/* w: the time since the last sampling round (ticks), which this sample stands for. */
+static void proc_sample(HvCpu *cpu, uint64_t w) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    static uint64_t offs[5];
+    static int got;
+    if (!got) {
+        offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd, offs[3] = 0x4b0, offs[4] = 0x1e6;
+        const char *e = getenv("HV_PROC_OFFS");
+        if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&offs[0], (long long *)&offs[1], (long long *)&offs[2]);
+        if ((e = getenv("HV_THREAD_QOS_OFFS"))) sscanf(e, "%lli,%lli", (long long *)&offs[3], (long long *)&offs[4]);
+        got = 1;
+    }
+    HvProcSample *t = p->procs;
+    if (!t) {
+        if (!(t = calloc(HV_PROC_SLOTS, sizeof *t))) return;
+        __atomic_store_n(&p->procs, t, __ATOMIC_RELEASE);
+    }
+    uint32_t gen = __atomic_load_n(&cpu->m->proc_gen, __ATOMIC_RELAXED);
+    if (p->proc_gen != gen) {
+        for (int i = 0; i < HV_PROC_SLOTS; i++) __atomic_store_n(&t[i].n, 0, __ATOMIC_RELAXED), t[i].el1 = t[i].low = 0, t[i].proc = 0;
+        p->proc_gen = gen;
+    }
+    uint64_t thread = cpu->tpidr_el1, tro = 0, proc = 0;
+    char name[24] = "?";
+    int qos = 0, idle = __atomic_load_n(&p->in_wait, __ATOMIC_RELAXED);
+    if (idle) {
+        strlcpy(name, "(idle wait)", sizeof name); /* the guest's idle loop, waiting in place */
+        proc = 1;
+    } else if (cpu->sctlr_el1 & 1 && thread >> 48 == 0xffff && !read_kva(cpu, thread + offs[0], &tro, 8) && tro >> 48 == 0xffff &&
+        !read_kva(cpu, tro + offs[1], &proc, 8) && proc >> 48 == 0xffff) {
+        char raw[24];
+        if (!read_kva(cpu, proc + offs[2], raw, sizeof raw - 1)) {
+            raw[sizeof raw - 1] = 0;
+            int ok = raw[0] != 0;
+            for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
+            if (ok) memcpy(name, raw, sizeof name);
+        }
+        uint32_t policy;
+        int16_t base_pri;
+        /* Only where the name read right: the offsets fit this kernel. */
+        if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
+            qos = hv_guest_qos(policy, base_pri);
+    }
+    if (!idle) { /* only the kicker writes these */
+        HvQos *q = &cpu->m->qos;
+        uint64_t *c = &q->qos_n[qos];
+        __atomic_store_n(c, *c + 1, __ATOMIC_RELAXED);
+        if ((!qos || qos >= q->fg_qos) && thread >> 48 == 0xffff) { /* this foreground thread's time this second */
+            uint32_t h = (uint32_t)((thread >> 4) * 0x9e3779b97f4a7c15ull >> 58);
+            for (int k = 0; k < 64; k++) {
+                int i = (int)((h + (uint32_t)k) & 63);
+                if (q->thr[i].thread == thread || !q->thr[i].thread) {
+                    q->thr[i].thread = thread, q->thr[i].ticks += w;
+                    break;
+                }
+            }
+        }
+    }
+    if (name[0] == '?') proc = 0;
+    int el1 = cpu->el != 0, low = qos >= 1 && qos <= 3;
+    uint32_t slot = (uint32_t)((proc >> 4) * 0x9e3779b97f4a7c15ull >> 59);
+    for (int k = 0; k < HV_PROC_SLOTS; k++) {
+        HvProcSample *s = &t[(slot + k) % HV_PROC_SLOTS];
+        if (s->n && s->proc == proc) {
+            __atomic_store_n(&s->n, s->n + 1, __ATOMIC_RELAXED);
+            s->el1 += el1, s->low += low;
+            return;
+        }
+        if (!s->n) {
+            s->proc = proc;
+            memcpy(s->name, name, sizeof s->name);
+            s->el1 = el1, s->low = low;
+            __atomic_store_n(&s->n, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+void hv_proc_sample_all(HvMachine *m) {
+    HvQos *q = &m->qos;
+    uint64_t now = mach_absolute_time();
+    /* Each sample stands for the time since the last round; after the kicker slept (every CPU idle), 10 ms at most. */
+    uint64_t w = q->sampled_at ? now - q->sampled_at : 4 * 24000;
+    if (w > 10 * 24000) w = 10 * 24000;
+    q->sampled_at = now;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i], w);
+    if (!q->win_start) q->win_start = now;
+    if (now - q->win_start >= 24000000) { /* a second: publish its busiest foreground thread, start the next */
+        uint64_t top = 0;
+        for (int i = 0; i < 64; i++)
+            if (q->thr[i].ticks > top) top = q->thr[i].ticks;
+        uint64_t pm = top * 1000 / (now - q->win_start);
+        __atomic_store_n(&q->top_pm, (uint32_t)(pm > 1000 ? 1000 : pm), __ATOMIC_RELAXED);
+        memset(q->thr, 0, sizeof q->thr);
+        q->win_start = now;
+    }
+}
+
+/* Any thread, on every input event: the CPUs go fast as each next looks (an input's interrupt wakes one at once). */
+void hv_qos_input(HvMachine *m) {
+    if (!m->qos.on) return;
+    __atomic_store_n(&m->qos.input_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST || __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != HV_QOS_FAST) {
+        m->qos.why = 0;
+        __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->qos.apply, HV_QOS_FAST, __ATOMIC_RELAXED);
+    }
+}
+
+/* A pointer move: with HV_EFFICIENCY_POINTER, the middle class at once if the CPUs are slow, and nothing more. */
+void hv_qos_pointer(HvMachine *m) {
+    if (!m->qos.on) return;
+    if (!m->qos.pointer_class) {
+        hv_qos_input(m);
+        return;
+    }
+    __atomic_store_n(&m->qos.pointer_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    int slow = HV_QOS_SLOW;
+    __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
 static int init_rest(HvMachine *m) {
+    qos_init(m);
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;
@@ -91,8 +375,15 @@ static int init_rest(HvMachine *m) {
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */
     hv_knob[HV_K_IJCPAGES] = getenv("HV_IJC_PAGES") ? atoi(getenv("HV_IJC_PAGES")) : 1;
     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
+    hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
+    hv_knob[HV_K_SYNCWAIT] = getenv("HV_SYNC_WAIT") ? atoi(getenv("HV_SYNC_WAIT")) : 1;
+    /* HV_TLB_FLUSH_ALL=1: a whole-TLB flush clears all four tables instead of the entries logged as filled (issue #75
+       measured the logged clear ~2.4-2.9 s slower over a cold boot on a Mac; off until a device A/B says the same). */
+    if (getenv("HV_TLB_FLUSH_ALL")) hv_knob[HV_K_FLUSHALL] = atoi(getenv("HV_TLB_FLUSH_ALL"));
     /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
+    if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
+    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
@@ -104,8 +395,15 @@ static int init_rest(HvMachine *m) {
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
     m->max_slots = m->max_blocks * 2;
+    m->block_chunk = m->max_blocks >= (1u << 16) ? 4096u : 32u;
+    m->nblock_chunks = m->max_blocks / m->block_chunk;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
+    m->chunk_len = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_len);
+    m->chunk_seg = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_seg);
+    m->chunk_next = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_next);
+    if (!m->chunk_len || !m->chunk_seg || !m->chunk_next) return -1;
+    hv_reset_block_chunks(m);
     m->stop_pc = ~0ull;
     m->stop_pc2 = ~0ull;
     m->chain = 1;
@@ -116,7 +414,21 @@ static int init_rest(HvMachine *m) {
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
+    m->slot_xprev = calloc(m->max_slots, sizeof *m->slot_xprev);
+    m->slot_tseg = calloc(m->max_slots, sizeof *m->slot_tseg);
+    m->incoming_stride = (uint32_t)(((size_t)m->max_slots + 63) / 64);
+    m->incoming_bits = calloc((size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
+    m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
+    if (!m->slot_free) return -1;
+    /* Reclaim 64 MiB at a time in the app's 1.5 GiB cache. Every guest CPU waits during an eviction. */
+    if (!m->jit.owned && bytes == (1536ull << 20) && !getenv("HV_JIT_SEGMENTS"))
+        hv_knob[HV_K_JITSEGS] = 24;
+    /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (normally 8; 1: no ring, a full region drops
+       everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
+       it all meant translating the whole working set again each time. */
+    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
+    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
+        !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -331,15 +643,47 @@ void hv_ret_clear(HvCpu *cpu) {
     cpu->ret_salt[0] = cpu->ret_salt[1] = 1ull << 48;
 }
 
+/* Most wakes find the CPU running, and exit_req is all it needs: the lock and the signal are only
+   for one asleep on wake_cv. The sleeper marks itself before it looks at wake_pending, and this
+   sets wake_pending before it looks at the mark (both sequentially consistent), so one of the two
+   always sees the other. A CPU waking itself (its own timer's line, raised at its tick) is running,
+   and leaves no wake_pending behind to end its next WFI at once. */
 void hv_cpu_wake(HvCpu *cpu) {
     __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
+    if (cpu == hv_self) return;
     HvPerCpu *p = cpu->pc_state;
+    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    int asleep = __atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST);
+    if (!asleep) return;
+    if (asleep == HV_SLEEP_ADDRESS) {
+        /* Waking before it is in the kernel's wait is fine: the wait only sleeps while wake_pending is still 0. */
+        if (__builtin_available(macOS 14.4, iOS 17.4, *))
+            os_sync_wake_by_address_any(&p->wake_pending, sizeof p->wake_pending, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        return;
+    }
     pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
     pthread_cond_signal(&p->wake_cv);
     pthread_mutex_unlock(&p->wake_mu);
+}
+
+int hv_wfi_on_address(void) {
+    static int on = -1;
+    if (on < 0) {
+        int ok = 0;
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) ok = !getenv("HV_WFI_CONDVAR");
+        on = ok;
+    }
+    return on;
+}
+
+/* At most ticks (24 MHz) asleep, until hv_cpu_wake sets wake_pending; the caller has set sleeping to HV_SLEEP_ADDRESS
+   and seen wake_pending clear. */
+void hv_wfi_sleep_on_address(HvPerCpu *p, uint64_t ticks) {
+    if (__builtin_available(macOS 14.4, iOS 17.4, *))
+        os_sync_wait_on_address_with_timeout(&p->wake_pending, 0, sizeof p->wake_pending, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                             OS_CLOCK_MACH_ABSOLUTE_TIME, ticks * 125 / 3);
 }
 
 void hv_machine_kick_all(HvMachine *m) {
@@ -371,6 +715,25 @@ void hv_machine_wake(HvMachine *m) {
     if (m->cpu) hv_cpu_wake(m->cpu);
 }
 
+void hv_stats_total(const HvMachine *m, HvStats *out) {
+    _Static_assert(sizeof(HvStats) % sizeof(uint64_t) == 0, "HvStats is all counters");
+    *out = m->stats;
+    uint64_t *sum = (uint64_t *)out;
+    for (int i = 0; i < HV_MAX_CPUS; i++) {
+        const uint64_t *own = (const uint64_t *)&m->percpu[i].stats;
+        for (size_t k = 0; k < sizeof(HvStats) / sizeof(uint64_t); k++) sum[k] += __atomic_load_n(&own[k], __ATOMIC_RELAXED);
+    }
+    /* Keyed by address, not counts: only the machine's copy has them. */
+    memcpy(out->small_at, m->stats.small_at, sizeof out->small_at);
+    memcpy(out->flush_pc, m->stats.flush_pc, sizeof out->flush_pc);
+}
+
+uint64_t hv_stats_blocks(const HvMachine *m) {
+    uint64_t n = m->stats.blocks;
+    for (int i = 0; i < HV_MAX_CPUS; i++) n += __atomic_load_n(&m->percpu[i].stats.blocks, __ATOMIC_RELAXED);
+    return n;
+}
+
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
@@ -381,12 +744,22 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].xhead);
     }
     free(m->blocks);
+    free(m->chunk_len);
+    free(m->chunk_seg);
+    free(m->chunk_next);
+    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */
         if (m->percpu[i].thread) mach_port_deallocate(mach_task_self(), m->percpu[i].thread);
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
         free(m->percpu[i].cid_chunks);
+        free(m->percpu[i].reg_hist);
+        m->percpu[i].reg_hist = NULL;
+        free(m->percpu[i].reg_sites);
+        m->percpu[i].reg_sites = NULL;
+        free(m->percpu[i].procs);
+        m->percpu[i].procs = NULL;
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);
@@ -404,6 +777,10 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->slot_xnext);
+    free(m->slot_xprev);
+    free(m->slot_tseg);
+    free(m->incoming_bits);
+    free(m->slot_free);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);
@@ -452,6 +829,38 @@ HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
     return NULL;
 }
 
+void hv_reset_block_chunks(HvMachine *m) {
+    for (uint32_t c = 0; c < m->nblock_chunks; c++) {
+        m->chunk_len[c] = 0;
+        m->chunk_seg[c] = 0;
+        m->chunk_next[c] = c + 1u < m->nblock_chunks ? c + 1u : ~0u;
+    }
+    m->free_chunk_head = m->nblock_chunks ? 0u : ~0u;
+    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_chunk_head[i] = m->seg_chunk_tail[i] = ~0u;
+}
+
+HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc) {
+    /* Blocks are placed into fixed chunks per JIT segment: scan only the segment containing pc. */
+    if (!m->nblocks || !pc || pc < m->jit.base) return NULL;
+    uint32_t seg = hv_jit_seg_of(m, pc);
+    HvBlock *best = NULL;
+    for (uint32_t c = m->seg_chunk_head[seg]; c != ~0u && c < m->nblock_chunks; c = m->chunk_next[c]) {
+        uint32_t len = m->chunk_len[c];
+        if (!len) continue;
+        if (len > m->block_chunk) len = m->block_chunk;
+        HvBlock *arr = &m->blocks[(size_t)c * m->block_chunk];
+        if (arr[0].code && arr[0].code > pc && (size_t)(arr[0].code - pc) > (1u << 18)) continue;
+        uint32_t lo = 0, hi = len - 1u;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi + 1u) / 2u;
+            if (arr[mid].code && arr[mid].code <= pc) lo = mid;
+            else hi = mid - 1u;
+        }
+        if (arr[lo].code && arr[lo].code <= pc && (!best || arr[lo].code > best->code)) best = &arr[lo];
+    }
+    return best;
+}
+
 uint32_t *hv_smc_counts;
 uint64_t *hv_smc_last;
 uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
@@ -482,11 +891,13 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         uint32_t idx = k - 1;
         k = m->slot_xnext[idx];
         m->slot_xnext[idx] = 0;
+        m->slot_xprev[idx] = 0;
         m->slot_xpa[idx] = 0;
+        if (m->slot_tseg[idx]) hv_slot_target_remove(m, idx);
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
-        uint32_t *site = m->slot_site[idx];
+        uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
         if (site) {
-            uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
+            uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
             hv_jit_finish(&m->jit, site, 1);
         }

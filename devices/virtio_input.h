@@ -26,19 +26,33 @@ enum { HV_VINPUT_KEYBOARD, HV_VINPUT_MOUSE };
 
 #define HV_VINPUT_RING 4096
 
+typedef struct HvInputEvent {
+    uint16_t type, code;
+    uint32_t value;
+} HvInputEvent;
+
 typedef struct HvVirtioInput {
     HvVirtio vio;
     int kind;
     pthread_mutex_t mu;
-    struct { uint16_t type, code; uint32_t value; } ring[HV_VINPUT_RING];
+    HvInputEvent ring[HV_VINPUT_RING];
     uint32_t head, tail; /* under mu */
-    uint64_t delivered, dropped;
+    uint64_t queued, delivered, dropped;
 } HvVirtioInput;
 
 HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind);
 /* Any thread: queue one event (send HV_EV_SYN, 0, 0 after each group). */
 void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value);
+/* Queue a whole report, including its terminating EV_SYN, before waking the CPU. */
+void hv_virtio_input_send_events(HvVirtioInput *d, const HvInputEvent *events, unsigned count);
+/* At most one unread hardware wheel step per axis while the guest is busy. */
+void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy);
 /* CPU thread: hand queued events to the guest's buffers. */
 void hv_virtio_input_poll(HvVirtioInput *d);
+/* Any thread, for the log: events queued, handed to the guest and lost to a full ring since the device was made,
+   those still waiting, and the event buffers the guest has posted that are not filled yet (none while events
+   wait means the guest's driver has stopped taking them). */
+void hv_virtio_input_counts(HvVirtioInput *d, uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting,
+                            uint32_t *buffers);
 
 #endif

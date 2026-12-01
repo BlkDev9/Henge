@@ -27,7 +27,7 @@ enum Device {
     /// Every iPad with an M chip is 264 ppi.
     static var retinaScreen: (width: Int, height: Int) {
         let n = UIScreen.main.nativeBounds.size
-        return (Int(max(n.width, n.height)) / 8 * 8, Int(min(n.width, n.height)) / 8 * 8)
+        return (Int(max(n.width, n.height)), Int(min(n.width, n.height)))
     }
     /// A 16:9 screen at Retina density: 16:9 is 1920×1080, so its Retina form is exactly twice
     /// that in each direction, 3840×2160, declared at 264 ppi so macOS draws the same 1920×1080
@@ -86,16 +86,15 @@ enum Device {
     }
 }
 
-/// A keyboard attached to the device. iOS reports each key going down and coming up by its HID usage,
-/// which is what the Mac's USB keyboard sends, so every key and modifier goes straight across.
+/// A physical keyboard. iOS and the Mac's USB keyboard use the same HID codes for each key.
 enum HardwareKeys {
-    private static var held: Set<UInt8> = []
+    private static var mapper = HardwareShortcutMapper()
     private static var lastKey: CFTimeInterval = 0
 
     /// With the on-screen keyboard's view holding the keyboard, iOS may also offer a hardware key as
     /// text, and again as it repeats. The Mac has the key already, and repeats it itself.
     static var keyJustPressed: Bool {
-        held.contains { $0 < 0xe0 } || CACurrentMediaTime() - lastKey < 0.1
+        mapper.hasHeldKey || CACurrentMediaTime() - lastKey < 0.1
     }
 
     /// Sends the presses that are keys, and returns the rest.
@@ -111,20 +110,22 @@ enum HardwareKeys {
             if aModifier != bModifier { return down ? aModifier : !aModifier }
             return aCode < bCode
         }
+        let defaults = UserDefaults.standard
         for press in ordered {
             guard let raw = press.key?.keyCode.rawValue, raw >= 0x04, raw <= 0xe7 else {
                 rest.insert(press)
                 continue
             }
             let usage = UInt8(raw)
-            henge_vm_key_hid(usage, down ? 1 : 0)
-            if usage < 0xe0 { lastKey = CACurrentMediaTime() }
-            if down {
-                held.insert(usage)
-            } else {
-                held.remove(usage)
-                if usage < 0xe0 { StickyKeys.shared.releaseAll() } // one key after a tap on ⌃, ⌥ or ⌘
+            let events = mapper.event(usage, down: down) { shortcut in
+                // The keys above the on-screen keyboard can already be holding a modifier in the Mac.
+                StickyKeys.shared.down.isEmpty && defaults.bool(forKey: shortcut.defaultsKey)
             }
+            for event in events {
+                henge_vm_key_hid(event.usage, event.down ? 1 : 0)
+            }
+            if usage < 0xe0 { lastKey = CACurrentMediaTime() }
+            if !down && usage < 0xe0 { StickyKeys.shared.releaseAll() } // one key after a tap on ⌃, ⌥ or ⌘
         }
         return rest
     }
@@ -132,8 +133,7 @@ enum HardwareKeys {
     /// iPadOS can keep a key's release when it takes over, as it does for ⌘-Tab: the Mac must not
     /// go on thinking the key is down.
     static func releaseAll() {
-        for usage in held { henge_vm_key_hid(usage, 0) }
-        held.removeAll()
+        for event in mapper.releaseAll() { henge_vm_key_hid(event.usage, 0) }
     }
 }
 
@@ -151,20 +151,34 @@ enum PointerLock {
             guard let root = window.rootViewController else { continue }
             let kind: AnyClass = type(of: root)
             if patched.insert(ObjectIdentifier(kind)).inserted {
-                let answer: @convention(block) (UIViewController) -> Bool = { _ in wanted }
+                let answer: @convention(block) (UIViewController) -> Bool = { vc in wanted && fillsScreen(vc.viewIfLoaded?.window) }
                 class_replaceMethod(kind, #selector(getter: UIViewController.prefersPointerLocked), imp_implementationWithBlock(answer), "B@:")
             }
             root.setNeedsUpdateOfPrefersPointerLocked()
+            if window.isKeyWindow {
+                let ask = on && fillsScreen(window)
+                if ask != lastAsked {
+                    lastAsked = ask
+                    HengeLog.log("input", "pointer lock \(ask ? "asked for" : "not asked for"): window \(Int(window.bounds.width))x\(Int(window.bounds.height)) of \(Int(window.screen.bounds.width))x\(Int(window.screen.bounds.height))")
+                }
+            }
         }
     }
+    private static var lastAsked: Bool?
 
-    /// iPadOS only locks the pointer to an app that fills the screen: in a window (Stage Manager, or iPadOS 26's windows)
-    /// the request is ignored and the system pointer stays separate from the Mac's (#18). An iPhone never locks it, and
-    /// its apps are always full screen, so the hint is for iPad only.
-    static var refused: Bool {
-        guard Device.isPad, wanted, GCMouse.current != nil else { return false }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.activationState == .foregroundActive }
-        return !scenes.isEmpty && !scenes.contains { $0.pointerLockState?.isLocked == true }
+    /// Only an app that fills the screen asks for the lock. In a Stage Manager window iPadOS can grant it and still
+    /// move its hidden pointer to the screen's edges, bringing out the stage strip and the dock at every move; there
+    /// the Mac's pointer follows the iPad's instead (AbsolutePointer).
+    static func fillsScreen(_ window: UIWindow?) -> Bool {
+        guard let window else { return false }
+        let mine = window.bounds.size, screen = window.screen.bounds.size
+        return abs(mine.width - screen.width) < 1 && abs(mine.height - screen.height) < 1
+    }
+
+    /// Whether iPadOS has the pointer locked to the Mac right now.
+    static var isLocked: Bool {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .contains { $0.activationState == .foregroundActive && $0.pointerLockState?.isLocked == true }
     }
 }
 
@@ -175,28 +189,46 @@ final class HardwareMouse {
     static let speedKey = "henge.mouse.speed"
     static let reverseKey = "henge.mouse.reverse"
     static let scrollSpeedKey = "henge.mouse.scrollSpeed"
+    static let twoFingerScrollKey = "henge.mouse.twoFingerScroll"
 
     private var observers: [NSObjectProtocol] = []
     private var mice: [GCMouse] = []
+    /// For the log: motion reports from GameController, the steps of it sent to the Mac, and button changes, since
+    /// the session started; and the moves at the last pointer lock change, to say whether any came in between.
+    private(set) var movesIn = 0, stepsOut = 0, buttonsIn = 0
+    private var movesAtLockChange = 0, buttonsAtLockChange = 0
     private var buttons = PhysicalMouseButtons(swapsRightAndMiddle: false)
     private var buttonsLogged = 0
     private var restX: Float = 0, restY: Float = 0
     private var speed: Float = 1
-    private var reverse = false
-    private var scrollsLogged = 0 // the first few, to see what a device's raw values look like
-    private var lastScrollFirst: Float = 0, lastScrollSecond: Float = 0
+    private var scrollScale: Float = 1
+    private var twoFingerScroll = false
+    private var wheel = ScrollWheel()
+    private let scrollFingers = ScrollFingers()
+    /// Click steadying. Pressing a trackpad rolls the finger a little, and iPadOS reports that as motion just
+    /// before, during and after the press; a Mac's own trackpad drops it. The steps sent lately, to take back at a
+    /// press, and the motion held back while a button is down, until it is clearly a drag.
+    private var recentSteps: [(t: CFTimeInterval, x: Int32, y: Int32)] = []
+    private var heldSteps: [(x: Int32, y: Int32)] = []
+    private var heldX: Int32 = 0, heldY: Int32 = 0
+    private var dragging = false
+    private static let undoWindow: CFTimeInterval = 0.06
+    private static let undoLimit: Int32 = 6   // pixels: more than this before a press was meant
+    private static let dragStart: Int32 = 8   // pixels with a button down before it counts as a drag
 
     func start() {
+        guard observers.isEmpty else { PointerLock.set(true); return }
         let defaults = UserDefaults.standard
         speed = defaults.object(forKey: Self.speedKey) == nil ? 1 : Float(defaults.double(forKey: Self.speedKey))
-        reverse = defaults.bool(forKey: Self.reverseKey)
+        updateScrollSettings()
+        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateScrollSettings()
+        })
         releaseButtons()
         let swapButtons = defaults.bool(forKey: PhysicalMouseButtons.swapKey)
         buttons = PhysicalMouseButtons(swapsRightAndMiddle: swapButtons)
         buttonsLogged = 0
         HengeLog.log("input", "physical mouse: swap right/middle \(swapButtons ? "on" : "off")")
-        lastScrollFirst = 0
-        lastScrollSecond = 0
         GCMouse.mice().forEach(attach)
         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
             if let mouse = note.object as? GCMouse { self?.attach(mouse) }
@@ -206,13 +238,38 @@ final class HardwareMouse {
             self.releaseButtons()
             self.mice.removeAll { $0 === mouse }
         })
-        observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { note in
+        observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { [weak self] note in
             // The scene comes in the user info: the notification's object isn't it.
             let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIScene
             let locked = scene?.pointerLockState?.isLocked ?? false
-            HengeLog.log("input", "pointer lock: \(locked ? "on" : "off")")
+            guard let self else { return }
+            HengeLog.log("input", "pointer lock: \(locked ? "on" : "off") (\(self.mice.count) mice; since the last change \(self.movesIn - self.movesAtLockChange) moves, \(self.buttonsIn - self.buttonsAtLockChange) button changes)")
+            self.movesAtLockChange = self.movesIn
+            self.buttonsAtLockChange = self.buttonsIn
+            // The lock changes how iPadOS hands the trackpad over: take up any mouse it presents anew.
+            self.refresh()
         })
         PointerLock.set(true)
+    }
+
+    /// Back in front, or the pointer lock changed: attach any mouse GameController has now that this hasn't seen (its
+    /// connect notice can go by while Henge is in the background), and set every mouse's handlers again.
+    func refresh() {
+        guard !observers.isEmpty else { return }
+        let before = mice.count
+        mice.removeAll { mouse in !GCMouse.mice().contains { $0 === mouse } }
+        let gone = before - mice.count
+        let current = GCMouse.mice()
+        var added = 0
+        for mouse in current where !mice.contains(where: { $0 === mouse }) {
+            attach(mouse)
+            added += 1
+        }
+        for mouse in mice { bind(mouse) }
+        if added > 0 || gone > 0 {
+            HengeLog.log("input", "mice: \(added) new, \(gone) gone, \(mice.count) attached")
+            if gone > 0 { releaseButtons() }
+        }
     }
 
     func stop() {
@@ -226,79 +283,169 @@ final class HardwareMouse {
             input.leftButton.pressedChangedHandler = nil
             input.rightButton?.pressedChangedHandler = nil
             input.middleButton?.pressedChangedHandler = nil
-            input.scroll.valueChangedHandler = nil
+            input.scroll.xAxis.valueChangedHandler = nil
+            input.scroll.yAxis.valueChangedHandler = nil
         }
         mice.removeAll()
     }
 
     func releaseButtons() {
         for button in buttons.releaseAll() { henge_vm_mouse_button(button, 0) }
+        recentSteps.removeAll()
+        resetDrag()
+        wheel = ScrollWheel()
+        scrollFingers.end()
     }
 
     private func attach(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput, !mice.contains(where: { $0 === mouse }) else { return }
         mice.append(mouse)
         HengeLog.log("input", "mouse: \(mouse.vendorName ?? "?"), right button \(input.rightButton != nil), middle \(input.middleButton != nil)")
+        bind(mouse)
+    }
+
+    private func bind(_ mouse: GCMouse) {
+        guard let input = mouse.mouseInput else { return }
         input.mouseMovedHandler = { [weak self] _, dx, dy in self?.moved(dx, dy) }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(0, pressed) }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(1, pressed) }
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.button(2, pressed) }
-        input.scroll.valueChangedHandler = { [weak self] _, first, second in self?.scrolled(first, second) }
+        // The combined callback carries the previous value of the other axis.
+        // Each axis callback identifies the delta that actually belongs to this sample.
+        input.scroll.xAxis.valueChangedHandler = { [weak self, weak input] _, value in
+            guard let input else { return }
+            self?.scrolled(dx: 0, dy: value, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.yAxis.value == 0)
+        }
+        input.scroll.yAxis.valueChangedHandler = { [weak self, weak input] _, value in
+            guard let input else { return }
+            self?.scrolled(dx: value, dy: 0, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.xAxis.value == 0)
+        }
     }
 
     /// GameController's Y runs upward. What doesn't make a whole step yet waits for the next move.
+    /// While iPadOS won't lock the pointer, the Mac's pointer follows the iPad's (AbsolutePointer) instead.
     private func moved(_ dx: Float, _ dy: Float) {
+        movesIn += 1
+        guard !AbsolutePointer.inUse else { return }
         restX += dx * speed
         restY -= dy * speed
         let x = restX.rounded(), y = restY.rounded()
         guard x != 0 || y != 0 else { return }
         restX -= x
         restY -= y
-        henge_vm_mouse_move(Int32(x), Int32(y))
+        step(Int32(x), Int32(y))
+    }
+
+    private func step(_ x: Int32, _ y: Int32) {
+        if !buttons.held.isEmpty && !dragging {
+            heldSteps.append((x, y))
+            heldX += x
+            heldY += y
+            guard max(abs(heldX), abs(heldY)) > Self.dragStart else { return }
+            // A drag after all: the held motion goes now, in the steps it came in.
+            dragging = true
+            for held in heldSteps { henge_vm_mouse_move(held.x, held.y) }
+            stepsOut += heldSteps.count
+            heldSteps.removeAll()
+            return
+        }
+        let now = CACurrentMediaTime()
+        recentSteps.append((now, x, y))
+        recentSteps.removeAll { now - $0.t > Self.undoWindow }
+        henge_vm_mouse_move(x, y)
+        stepsOut += 1
+    }
+
+    /// At a press: take back the last few steps if they add up to only a nudge, the finger rolling as it pressed.
+    /// Sent back step by step, newest first, so macOS's pointer acceleration treats them the same as on the way.
+    private func steadyForPress() {
+        let now = CACurrentMediaTime()
+        let nudge = recentSteps.filter { now - $0.t <= Self.undoWindow }
+        recentSteps.removeAll()
+        let sumX = nudge.reduce(Int32(0)) { $0 + $1.x }, sumY = nudge.reduce(Int32(0)) { $0 + $1.y }
+        guard !nudge.isEmpty, max(abs(sumX), abs(sumY)) <= Self.undoLimit else { return }
+        for back in nudge.reversed() { henge_vm_mouse_move(-back.x, -back.y) }
     }
 
     private func button(_ physicalButton: Int32, _ pressed: Bool) {
+        buttonsIn += 1
+        let wasUp = buttons.held.isEmpty
         guard let guestButton = buttons.event(physicalButton, pressed: pressed) else { return }
         if buttonsLogged < 32 {
             buttonsLogged += 1
             HengeLog.log("input", "physical mouse button: raw=\(physicalButton) guest=\(guestButton) \(pressed ? "down" : "up")")
         }
+        if pressed && wasUp {
+            resetDrag()
+            if !AbsolutePointer.inUse { steadyForPress() }
+        } else if !pressed && buttons.held.isEmpty {
+            recentSteps.removeAll()
+            resetDrag()
+        }
         henge_vm_mouse_button(guestButton, pressed ? 1 : 0)
         if !pressed { StickyKeys.shared.releaseAll() }
     }
 
-    /// GameController puts vertical motion on the first axis and horizontal on the second.
-    /// macOS accelerates wheel units roughly quadratically, so use a tunable square root
-    /// and cap each event to keep a small pad gesture from jumping across a page.
-    private func scrolled(_ first: Float, _ second: Float) {
-        // GameController reports both axis states when either one changes. On a
-        // Magic Keyboard it calls us twice per movement, with one stale axis in
-        // each call; sending both values doubles the scroll and adds sideways drift.
-        let verticalChanged = first != lastScrollFirst
-        let horizontalChanged = second != lastScrollSecond
-        lastScrollFirst = first
-        lastScrollSecond = second
-        let mostlyVertical = abs(first) > 2 * abs(second)
-        let mostlyHorizontal = abs(second) > 2 * abs(first)
-        let verticalRaw = verticalChanged && !mostlyHorizontal ? -first : 0
-        let horizontalRaw = horizontalChanged && !mostlyVertical ? second : 0
+    private func resetDrag() {
+        dragging = false
+        heldSteps.removeAll()
+        heldX = 0
+        heldY = 0
+    }
+
+    private func updateScrollSettings() {
         let defaults = UserDefaults.standard
         let configured = defaults.object(forKey: Self.scrollSpeedKey) == nil
             ? 0.3 : defaults.double(forKey: Self.scrollSpeedKey)
         let scale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
-        let way: Int32 = reverse ? -1 : 1
-        let horizontal = way * Self.wheelUnits(horizontalRaw, scale: scale)
-        let vertical = way * Self.wheelUnits(verticalRaw, scale: scale)
-        if scrollsLogged < 24 {
-            scrollsLogged += 1
-            HengeLog.log("input", "scroll raw: \(first), \(second); units: \(horizontal), \(vertical)")
+        let newScale = (defaults.bool(forKey: Self.reverseKey) ? -scale : scale) / 0.3
+        let newMode = defaults.bool(forKey: Self.twoFingerScrollKey)
+        if observers.isEmpty || newMode != twoFingerScroll {
+            HengeLog.log("input", "hardware scrolling: \(newMode ? "two-finger gesture" : "wheel steps")")
         }
-        if horizontal != 0 || vertical != 0 { henge_vm_mouse_scroll(horizontal, vertical) }
+        if newMode != twoFingerScroll || newScale != scrollScale {
+            scrollFingers.end()
+            wheel = ScrollWheel()
+        }
+        twoFingerScroll = newMode
+        scrollScale = newScale
     }
 
-    private static func wheelUnits(_ value: Float, scale: Float) -> Int32 {
-        guard value.isFinite else { return 0 }
-        let units = Int32(min(32, (22 * scale * abs(value).squareRoot()).rounded()))
-        return value < 0 ? -units : units
+    private func scrolled(dx: Float, dy: Float, time: TimeInterval, stopped: Bool) {
+        if !twoFingerScroll {
+            let step = wheel.move(dx: dx, dy: dy, scale: scrollScale, at: CACurrentMediaTime())
+            if step.x != 0 || step.y != 0 { henge_vm_scroll_step(step.x, step.y) }
+        } else if stopped {
+            scrollFingers.releaseSoon(at: time)
+        } else {
+            // The host reports content motion. Guest fingers move in the opposite direction.
+            scrollFingers.move(dx: dx * -40 * scrollScale, dy: dy * -40 * scrollScale, at: time)
+        }
+    }
+}
+
+/// In a window (Stage Manager, or iPadOS's windowed apps) iPadOS won't lock the pointer, so the iPad's pointer
+/// stays on screen and the Mac's has to follow it: over the Mac's screen, the pointer's place goes to the Mac's
+/// absolute pointer (a USB tablet), and the iPad's own is hidden there (Trackpad's pointer style). Clicks and
+/// scrolling still come from GameController.
+enum AbsolutePointer {
+    /// Where the Mac's screen is, in the session's coordinates (the window's); nil when it isn't on this
+    /// screen (an external display) or there is no session.
+    static var screen: CGRect?
+    private static var lastInUse: Bool?
+
+    static var inUse: Bool {
+        let now = Device.isPad && screen != nil && !PointerLock.isLocked
+        if now != lastInUse {
+            lastInUse = now
+            HengeLog.log("input", "absolute pointer: \(now ? "on (the pointer isn't locked)" : "off")")
+        }
+        return now
+    }
+
+    /// The iPad's pointer is at p: put the Mac's there too, if p is over the Mac's screen.
+    static func move(to p: CGPoint) {
+        guard inUse, let screen, screen.width > 0, screen.height > 0, screen.contains(p) else { return }
+        henge_vm_pointer_at(Double((p.x - screen.minX) / screen.width), Double((p.y - screen.minY) / screen.height))
     }
 }

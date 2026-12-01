@@ -9,10 +9,12 @@
    virtio-net device on the CPU thread (hv_net_poll), which may only take them
    when the guest has posted receive buffers. */
 #include "net_slirp.h"
+#include "net_wait.h"
 #include "dns_proxy.h"
 #include "share.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -21,13 +23,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #define QUEUE 512
 #define MAX_FRAME 65550
 #define MAX_TIMERS 64
-#define MAX_POLL 1024
 
 typedef struct Frame {
     uint32_t len;
@@ -51,13 +53,15 @@ static Slirp *slirp;
 static HvVirtioNet *net;
 static HvMachine *machine;
 static Queue to_guest, to_host;
+static int rx_wake_pending; /* under to_guest.mu */
 static int wake_pipe[2] = {-1, -1};
 static pthread_t network_thread;
 static int thread_started, queues_initialized;
 static _Atomic int stopping;
 static Timer timers[MAX_TIMERS];
-static struct pollfd pfds[MAX_POLL];
+static struct pollfd pfds[HV_NET_MAX_POLL];
 static int npfd;
+static HvNetWaitStats wait_stats;
 uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
@@ -66,18 +70,22 @@ void hv_net_set_share_socket(const char *path) {
     snprintf(share_socket, sizeof share_socket, "%s", path ? path : "");
 }
 
-static int push(Queue *q, const uint8_t *data, uint32_t len) {
-    pthread_mutex_lock(&q->mu);
-    int ok = q->tail - q->head < QUEUE;
-    if (ok) {
+enum PushResult { PUSH_DROPPED, PUSH_APPENDED, PUSH_FIRST };
+
+static enum PushResult push_locked(Queue *q, const uint8_t *data, uint32_t len) {
+    uint32_t depth = q->tail - q->head;
+    enum PushResult result = PUSH_DROPPED;
+    if (depth < QUEUE) {
         Frame *f = &q->f[q->tail % QUEUE];
         f->data = malloc(len);
-        memcpy(f->data, data, len);
-        f->len = len;
-        q->tail++;
+        if (f->data) {
+            memcpy(f->data, data, len);
+            f->len = len;
+            q->tail++;
+            result = depth ? PUSH_APPENDED : PUSH_FIRST;
+        }
     }
-    pthread_mutex_unlock(&q->mu);
-    return ok;
+    return result;
 }
 
 /* HV_NET_LOG: one line per frame (ethertype, IP protocol, ports). */
@@ -106,13 +114,43 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The network thread wakes CPU 0 once its round is over rather than at its first frame for the guest. Woken at
+   once, CPU 0 took the first few of a burst libslirp was still writing (3 to 10 frames a wake in a 73 MB/s download
+   on the iPad), and each batch became a receive buffer of its own: an interrupt and a pass through the guest's
+   driver and TCP. HV_NET_RX_NOW=1: wake at the first frame, as before. */
+static __thread int on_net_thread;
+static int rx_wake_deferred; /* network thread only */
+
+static int rx_wake_now(void) {
+    static int now = -1;
+    if (now < 0) now = getenv("HV_NET_RX_NOW") != NULL;
+    return now;
+}
+
+/* One outstanding wake is enough to get CPU 0 to poll the receive queue. */
+static void enqueue_to_guest(const uint8_t *data, uint32_t len) {
+    pthread_mutex_lock(&to_guest.mu);
+    int wake = push_locked(&to_guest, data, len) && !rx_wake_pending;
+    if (wake) rx_wake_pending = 1;
+    pthread_mutex_unlock(&to_guest.mu);
+    if (!wake) return;
+    if (on_net_thread && !rx_wake_now()) rx_wake_deferred = 1;
+    else hv_machine_wake(machine);
+}
+
+static void wake_for_round(void) {
+    if (!rx_wake_deferred) return;
+    rx_wake_deferred = 0;
+    hv_machine_wake(machine);
+}
+
 /* ---- slirp callbacks (all on the network thread) ---- */
 
 static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque) {
     (void)opaque;
     if (len > MAX_FRAME) return (slirp_ssize_t)len;
     log_frame("rx", buf, (uint32_t)len);
-    if (push(&to_guest, buf, (uint32_t)len)) hv_machine_wake(machine);
+    enqueue_to_guest(buf, (uint32_t)len);
     return (slirp_ssize_t)len;
 }
 
@@ -149,22 +187,35 @@ static void timer_mod(void *timer, int64_t expire_ms, void *opaque) {
 }
 
 static void register_poll_socket(slirp_os_socket fd, void *opaque) {
-    (void)fd, (void)opaque;
+    (void)opaque;
+    hv_net_wait_reset(); /* a new socket can reuse an old descriptor number */
+    int buf = 1 << 20;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
 }
 
 static void unregister_poll_socket(slirp_os_socket fd, void *opaque) {
     (void)fd, (void)opaque;
+    hv_net_wait_reset();
 }
 
 static void notify(void *opaque) {
     (void)opaque;
     char c = 0;
-    (void)!write(wake_pipe[1], &c, 1);
+    while (write(wake_pipe[1], &c, 1) < 0 && errno == EINTR) {}
+}
+
+/* The worker drains to_host until empty. Its first frame wakes poll(). */
+static void enqueue_to_host(const uint8_t *frame, uint32_t len) {
+    pthread_mutex_lock(&to_host.mu);
+    enum PushResult result = push_locked(&to_host, frame, len);
+    pthread_mutex_unlock(&to_host.mu);
+    if (result == PUSH_FIRST) notify(NULL);
 }
 
 static int add_poll(slirp_os_socket fd, int events, void *opaque) {
     (void)opaque;
-    if (npfd == MAX_POLL) return -1;
+    if (npfd == HV_NET_MAX_POLL) return -1;
     short ev = 0;
     if (events & SLIRP_POLL_IN) ev |= POLLIN;
     if (events & SLIRP_POLL_OUT) ev |= POLLOUT;
@@ -201,6 +252,7 @@ static const SlirpCb callbacks = {
 
 static void *net_thread(void *unused) {
     (void)unused;
+    on_net_thread = 1;
     while (!atomic_load(&stopping)) {
         uint32_t timeout = 1000;
         int64_t now = now_ms();
@@ -213,10 +265,14 @@ static void *net_thread(void *unused) {
         npfd = 0;
         pfds[npfd++] = (struct pollfd){wake_pipe[0], POLLIN, 0};
         slirp_pollfds_fill_socket(slirp, &timeout, add_poll, NULL);
-        int r = poll(pfds, (nfds_t)npfd, (int)timeout);
+        int r = hv_net_wait(pfds, npfd, (int)timeout, &wait_stats);
         if (pfds[0].revents & POLLIN) {
             char buf[64];
-            while (read(wake_pipe[0], buf, sizeof buf) > 0) {}
+            /* A short read drains the pending wakes. A later write wakes poll again. */
+            ssize_t n;
+            do {
+                n = read(wake_pipe[0], buf, sizeof buf);
+            } while (n == sizeof buf || (n < 0 && errno == EINTR));
         }
         slirp_pollfds_poll(slirp, r < 0, get_revents, NULL);
         now = now_ms();
@@ -235,6 +291,7 @@ static void *net_thread(void *unused) {
             slirp_input(slirp, f.data, (int)f.len);
             free(f.data);
         }
+        wake_for_round();
     }
     return NULL;
 }
@@ -243,11 +300,8 @@ static void *net_thread(void *unused) {
 static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     if (guest) {
         log_frame("rx dns", frame, len);
-        if (push(&to_guest, frame, len)) hv_machine_wake(machine);
-    } else if (push(&to_host, frame, len)) {
-        char c = 0;
-        (void)!write(wake_pipe[1], &c, 1);
-    }
+        enqueue_to_guest(frame, len);
+    } else enqueue_to_host(frame, len);
 }
 
 /* CPU thread: the guest sent a frame. */
@@ -256,26 +310,39 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
-    if (push(&to_host, frame, len)) {
-        char c = 0;
-        (void)!write(wake_pipe[1], &c, 1);
-    }
+    enqueue_to_host(frame, len);
 }
 
 void hv_net_poll(void) {
     if (!net) return;
+    enum { BATCH = 64 }; /* more than a 64 KB receive buffer's worth of full segments, so a burst fills one */
     for (;;) {
+        const uint8_t *frames[BATCH];
+        uint8_t *ptrs[BATCH];
+        uint32_t lens[BATCH];
+        int n = 0;
         pthread_mutex_lock(&to_guest.mu);
-        Frame f = {0, NULL};
-        if (to_guest.head != to_guest.tail) f = to_guest.f[to_guest.head % QUEUE];
+        /* Rearm even if the guest is out of buffers. The next arrival can wake it again. */
+        rx_wake_pending = 0;
+        uint32_t h = to_guest.head, t = to_guest.tail;
+        while (h != t && n < BATCH) {
+            Frame f = to_guest.f[h % QUEUE];
+            frames[n] = f.data;
+            ptrs[n] = f.data;
+            lens[n] = f.len;
+            n++;
+            h++;
+        }
         pthread_mutex_unlock(&to_guest.mu);
-        if (!f.data) return;
-        if (!hv_virtio_net_receive(net, f.data, f.len)) return; /* no buffer posted yet: try again later */
-        hv_net_rx_frames++;
+        if (!n) return;
+        int sent = hv_virtio_net_receive_batch(net, frames, lens, n);
+        if (sent <= 0) return; /* no buffer posted yet: try again later */
+        hv_net_rx_frames += (uint32_t)sent;
         pthread_mutex_lock(&to_guest.mu);
-        to_guest.head++;
+        to_guest.head += (uint32_t)sent;
         pthread_mutex_unlock(&to_guest.mu);
-        free(f.data);
+        for (int i = 0; i < sent; i++) free(ptrs[i]);
+        if (sent < n) return;
     }
 }
 
@@ -285,6 +352,8 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     atomic_store(&stopping, 0);
     hv_dns_proxy_start();
     hv_net_tx_frames = hv_net_rx_frames = 0;
+    wait_stats = (HvNetWaitStats){0};
+    rx_wake_pending = 0;
     pthread_mutex_init(&to_guest.mu, NULL);
     pthread_mutex_init(&to_host.mu, NULL);
     queues_initialized = 1;
@@ -335,9 +404,20 @@ void hv_net_detach(void) {
         pthread_join(network_thread, NULL);
         thread_started = 0;
     }
-    if (net) net->transmit = NULL;
+    if (net) {
+        net->transmit = NULL;
+        if (machine->stats_interval && net->rx_frames)
+            fprintf(stderr, "hengevm: network delivered %llu Ethernet frames in %llu guest receive buffers, "
+                    "peak %d host sockets, reused subscriptions for %llu of %llu waits; sent %llu frames, "
+                    "%llu checksummed here, %llu of many segments\n",
+                    (unsigned long long)net->rx_frames, (unsigned long long)net->rx_buffers, wait_stats.peak_sockets,
+                    (unsigned long long)wait_stats.reused, (unsigned long long)wait_stats.waits,
+                    (unsigned long long)net->tx_frames, (unsigned long long)net->tx_checksums,
+                    (unsigned long long)net->tx_joined);
+    }
     if (slirp) slirp_cleanup(slirp);
     slirp = NULL;
+    hv_net_wait_reset();
     if (queues_initialized) {
         Queue *queues[] = {&to_guest, &to_host};
         for (int i = 0; i < 2; i++) {

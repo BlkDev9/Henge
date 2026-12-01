@@ -26,7 +26,7 @@ static void prepare_slot(HvXhci *x, int dev) {
     memset(memory + 0x5000, 0xcc, 512);
 }
 static void control(HvXhci *x, uint8_t type, uint8_t request, uint16_t value, uint16_t length) {
-    prepare_slot(x, 2);
+    prepare_slot(x, 3); /* the touchscreen is the fourth device, after keyboard, trackpad and pointer */
     x->slots[3].ep[1] = (HvXhciRing){RING, 1};
     uint8_t setup[] = {type, request, value & 255, value >> 8, 0, 0, length & 255, length >> 8};
     uint64_t packed;
@@ -37,7 +37,7 @@ static void control(HvXhci *x, uint8_t type, uint8_t request, uint16_t value, ui
     x->pci.bar_write(&x->pci, 0, 0x2000 + 3 * 4, 1, 4);
 }
 static void receive(HvXhci *x, const uint8_t expected[HV_TS_REPORT_LEN]) {
-    prepare_slot(x, 2);
+    prepare_slot(x, 3); /* the touchscreen is the fourth device, after keyboard, trackpad and pointer */
     memset(x->slots[3].ep_running, 0, sizeof x->slots[3].ep_running);
     x->slots[3].ep[3] = (HvXhciRing){RING, 1};
     write_trb(RING, DATA, HV_TS_REPORT_LEN, 1u << 10);

@@ -6,16 +6,18 @@
 #include "pcie.h"
 
 /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
-   INTx) with a boot keyboard on port 1 and a Magic
-   Trackpad 2 on port 2 (plus a deferred touchscreen on port 3):
-   what Virtualization.framework gives a macOS guest as
-   its "Virtual USB Keyboard", plus Apple's multitouch pad, so the guest's
-   own gesture engine sees a real trackpad. Changes come from the host UI on
-   any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
+   INTx) with four USB HID devices: a boot keyboard on port 1, a Magic
+   Trackpad 2 on port 2 and an absolute pointer on port 3: what
+   Virtualization.framework gives a macOS guest as its "Virtual USB Keyboard",
+   plus Apple's multitouch pad, so the guest's own gesture engine sees a real
+   trackpad, plus a tablet that puts the pointer where the host's pointer is
+   when the host can't lock it. Port 4 is a deferred touchscreen. Changes come
+   from the host UI on any thread (hv_xhci_key, hv_xhci_touch, hv_xhci_pointer,
+   hv_xhci_touchscreen_report); the CPU thread delivers them
    (hv_xhci_poll). */
 #define HV_XHCI_SLOTS 8
-#define HV_XHCI_PORTS 3
-#define HV_XHCI_DEVICES 3
+#define HV_XHCI_PORTS 4
+#define HV_XHCI_DEVICES 4
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -24,8 +26,9 @@
    hv_xhci_touch takes coordinates in these ranges. */
 #define HV_TP_SENSOR_X 8134
 #define HV_TP_SENSOR_Y 5206
-/* USB touchscreen on port 3. The sharing helper binds its display identity
-   before attachment; HV_USB_TOUCHSCREEN=0 disables this optional device. */
+/* USB touchscreen on port 4, after the keyboard, trackpad and pointer. The
+   sharing helper binds its display identity before attachment;
+   HV_USB_TOUCHSCREEN=0 disables this optional device. */
 #define HV_TS_FINGERS 5
 #define HV_TS_REPORT_LEN 32
 #define HV_TS_REPORTS 64
@@ -58,7 +61,7 @@ typedef struct HvXhci {
     /* device slots: -1 until the device on the slot's port is addressed */
     int slot_used[HV_XHCI_SLOTS + 1];
     struct HvXhciSlot {
-        int dev;         /* 0 keyboard, 1 trackpad, 2 experimental touchscreen, -1 none */
+        int dev;         /* 0 keyboard, 1 trackpad, 2 pointer, 3 experimental touchscreen, -1 none */
         int configured;
         HvXhciRing ep[HV_XHCI_EPS];
         int ep_running[HV_XHCI_EPS];
@@ -81,6 +84,7 @@ typedef struct HvXhci {
     uint32_t tp_ts;    /* the report timestamp, one per report */
     uint8_t tp_reports[HV_TP_REPORTS][HV_TP_REPORT_LEN];
     uint8_t tp_rlen[HV_TP_REPORTS];
+    uint8_t tp_scroll_moves; /* consecutive hardware scroll moves at the tail, capped at two */
     uint32_t tp_rhead, tp_rtail;
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
     uint64_t tp_delivered;
@@ -101,6 +105,10 @@ typedef struct HvXhci {
     uint8_t ts_device_state[HV_TS_REPORT_LEN];
     uint32_t ts_rhead, ts_rtail, ts_reqs;
     uint64_t ts_delivered;
+    /* The absolute pointer: where it is (0..HV_PTR_MAX on each axis) and whether
+       the guest has yet to be told. Only the latest place matters, so there is no queue. */
+    uint8_t ptr_report[5]; /* buttons (none: clicks go by the virtio mouse), X, Y (little-endian) */
+    int ptr_pending;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
@@ -118,6 +126,9 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
 /* Any thread: send one frame with every finger's current state (ends a move batch),
    stamped with the touch sample's own clock (ms). */
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
+/* A hardware scroll updates two contacts in a single USB report. */
+void hv_xhci_scroll_pair(HvXhci *x, int id, int phase, int left, int right, int y, uint32_t ts_ms);
+
 /* Any thread: the pad's full press (a click), down or up. */
 void hv_xhci_touch_button(HvXhci *x, int down);
 /* Queue one complete touchscreen report. Returns 0 if absent, malformed,
@@ -131,6 +142,9 @@ int hv_xhci_touchscreen_connected(HvXhci *x);
 void hv_xhci_touchscreen_keepalive(HvXhci *x);
 /* Complete HID initialization after the helper has written the display UUID. */
 int hv_xhci_touchscreen_mapped(HvXhci *x);
+/* Any thread: put the guest's pointer at x, y, each 0..HV_PTR_MAX across the screen. */
+#define HV_PTR_MAX 32767
+void hv_xhci_pointer(HvXhci *x, int px, int py);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
 

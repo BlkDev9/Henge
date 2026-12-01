@@ -89,6 +89,8 @@ struct HvPvgLite {
     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+    int vblank_enabled;
+    uint64_t next_vblank;
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
     uint64_t mapper_seen;    /* entries already handed to Metal, device lock held */
     uint32_t mapper_waiting; /* GPU completions still holding the guest's pages */
@@ -172,6 +174,13 @@ void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm) {
 void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
     display_w = width;
     display_h = height;
+}
+
+/* The display mode's size: what the pointer's position (+0xe00) and its picture are measured in, whatever the size
+   of the surface macOS scans out (a scaled resolution chosen in its Displays settings draws a bigger or smaller one). */
+void hv_pvg_lite_mode(uint32_t *width, uint32_t *height) {
+    *width = display_w;
+    *height = display_h;
 }
 
 static void display_set_page(HvPvgLite *p, uint64_t pa) {
@@ -327,28 +336,44 @@ uint32_t hv_pvg_lite_task_page(HvPvgLite *p, uint32_t task, uint64_t offset) {
     return page;
 }
 
-/* n pages' numbers from a task page on, 0 for those not mapped: a table at a time, for it is asked often. */
-void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out) {
-    memset(out, 0, n * 4);
-    if (task >= 512 || !p->task_root[task]) return;
-    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000);
-    if (!root) return;
-    uint32_t top = root[0], depth = root[1];
-    if (depth < 1 || depth > 3) return;
+/* Read each live leaf once, stripping the flag in bit 31. A missing table supplies zeroes. */
+static int task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out, const uint32_t *saved) {
+    const uint32_t *root = task < 512 && p->task_root[task]
+        ? hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000) : NULL;
+    uint32_t depth = root ? root[1] : 0;
+    if (depth > 3) depth = 0;
+    uint32_t top = depth ? root[0] : 0;
     for (uint64_t i = 0; i < n;) {
         uint64_t vpn = first + i;
         uint32_t page = top;
-        for (int level = (int)depth - 1; level >= 1 && page; level--) {
-            uint32_t *t = hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000);
+        for (int level = (int)depth - 1; page && level >= 1; level--) {
+            const uint32_t *t = hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000);
             page = t ? t[(vpn >> (12 * level)) & 0xfff] & 0x7fffffff : 0;
         }
-        uint32_t *leaf = page ? hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000) : NULL;
+        const uint32_t *leaf = page ? hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000) : NULL;
         uint64_t in = vpn & 0xfff, run = 4096 - in;
         if (run > n - i) run = n - i;
-        if (leaf)
+        if (saved) {
+            uint32_t diff = 0;
+            for (uint64_t k = 0; k < run; k++)
+                diff |= saved[i + k] ^ (leaf ? leaf[in + k] & 0x7fffffff : 0);
+            if (diff) return 0;
+        } else if (leaf) {
             for (uint64_t k = 0; k < run; k++) out[i + k] = leaf[in + k] & 0x7fffffff;
+        } else {
+            memset(out + i, 0, run * sizeof *out);
+        }
         i += run;
     }
+    return 1;
+}
+
+void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out) {
+    task_pages(p, task, first, n, out, NULL);
+}
+
+int hv_pvg_lite_task_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *saved) {
+    return task_pages(p, task, first, n, NULL, saved);
 }
 
 uint8_t *hv_pvg_lite_page(HvPvgLite *p, uint32_t guest_page) {
@@ -712,8 +737,10 @@ static void do_mapper(HvPvgLite *p) {
             if (e && e[0] == 2) hv_pvg_metal_unmap(metal, e[1]), unmaps++;
         }
         p->mapper_seen = want;
-        /* An unmap answer lets the guest reuse these pages immediately. Wait
-           for GPU writes already queued, and keep later answers behind it. */
+        /* The guest takes an unmap's answer to mean the device is done with the surface, and may use its pages for
+           anything at once (code, say). Work for it handed over before the unmap may still be queued for the GPU or
+           running there, and would then draw over whatever the pages hold by then. So the answer waits until the GPU
+           has finished everything handed to it before the unmap; answers after one that waits wait too, in order. */
         if (unmaps || __atomic_load_n(&p->mapper_waiting, __ATOMIC_ACQUIRE)) {
             __atomic_fetch_add(&p->mapper_waiting, 1, __ATOMIC_ACQ_REL);
             hv_pvg_metal_after_gpu(metal, p, want);
@@ -724,7 +751,8 @@ static void do_mapper(HvPvgLite *p) {
     hv_gicv3_pend(p->gic, p->iosfc_irq);
 }
 
-/* Called by a GPU completion; a later callback must never move the ring back. */
+/* The mapper's entries up to index are done (hv_pvg_metal_after_gpu, from a completion thread); a later
+   callback must never move the ring back. */
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) {
     uint64_t now = __atomic_load_n(&p->io_regs[0x20 / 8], __ATOMIC_ACQUIRE);
     while ((int64_t)(index - now) > 0 &&
@@ -735,24 +763,24 @@ void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) {
 }
 
 /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
-/* Experiment (HV_PVG_VBLANK=1): the display's refresh event. The guest asks for event 8 in its mask (+104) while
-   something waits on the display's timing (a display link); without it a video wallpaper stops when nothing else
-   draws. Sent at the mode's rate while asked for. */
+/* The display's refresh: event 8 while the guest asks for it in its mask (+104), and the refresh's time at +68.
+   AppleParavirtDisplay's vblank query reads that time from +68 of this page (macOS 15.6.1's kernelcache: a getter
+   that is ldr x8, [page, #0x68]; str x8, [x1]). Left 0, WindowServer times its frames from 0: it logs "Timer delayed
+   by <uptime>s" in bursts, its display timer re-arms at once, and the Mac spends minutes at a time switching threads
+   (on an iPhone, 20-48K interrupts and 40-80K process switches a second where a calm Mac has 3-7K). Without event 8
+   a video wallpaper stops when nothing else draws. Sent at the mode's rate (HV_HZ). HV_PVG_VBLANK=0: neither, as before. */
 static void vblank(HvPvgLite *p) {
-    static int on = -1;
-    static uint64_t period, next;
-    if (on < 0) {
-        on = getenv("HV_PVG_VBLANK") && atoi(getenv("HV_PVG_VBLANK"));
-        const char *hz = getenv("HV_HZ");
-        uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
-        period = 24000000ull / r; /* host counter ticks (24 MHz) */
-    }
-    if (!on || !p->display_pa) return;
-    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
-    if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
+    if (!p->vblank_enabled || !p->display_pa) return;
     uint64_t now = mach_absolute_time();
-    if (now < next) return;
-    next = now + period;
+    if (now < p->next_vblank) return;
+    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+    if (!d) return;
+    /* Use the mode this guest sees, including the mode in a restored display page. */
+    uint32_t hz = __atomic_load_n((uint32_t *)(d + 0x214), __ATOMIC_ACQUIRE) >> 16;
+    p->next_vblank = now + 24000000ull / (hz ? hz : 60);
+    /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), before the event. */
+    __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
+    if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
     hv_gicv3_pend(p->gic, p->gfx_irq);
@@ -831,6 +859,8 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     p->gic = gic;
     p->gfx_irq = gfx_irq;
     p->iosfc_irq = iosfc_irq;
+    const char *vblank = getenv("HV_PVG_VBLANK");
+    p->vblank_enabled = !vblank || atoi(vblank);
     p->log = getenv("HV_PVG_LITE_LOG") != NULL;
     p->tally = getenv("HV_PVG_TALLY") != NULL;
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");

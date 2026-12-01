@@ -4,9 +4,11 @@
    network drive with nothing to install for that part. The network hands each connection the guest makes to
    10.0.2.4:80 to a Unix socket in the app's own storage: no TCP port is open, so other apps can't reach this.
 
-   /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-agent.m)
-   waits for the device's clipboard and sends the guest's, what installs the helpers, and the
-   optional native-touch companion's input/status exchange.
+   /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-helper.m, the
+   menu bar app; tools/henge-agent.m before it and beside it, for native touch) waits for the device's clipboard and
+   sends the guest's; the device's status (battery, heat, the emulation) for the helper's menu; requests from the
+   helper (pause the Mac); what it takes to install and update the helper; and the optional native-touch companion's
+   input/status exchange.
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
@@ -38,38 +40,151 @@
 
 static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
+static char touch_agent_path[PATH_MAX];
+static char audio_tool_path[PATH_MAX];
+static char helper_path[PATH_MAX];
+static char helper_version[64];
 
 /* ---- the clipboard ---- */
 
+/* A clipboard is a list of items (HV_CLIP_ITEMS): each a type name, a NUL, its length in decimal, a NUL, then that many
+   bytes. Types: "text" (UTF-8), "rtf", "png", "url". The first helper (tools/henge-agent.m) sends and takes plain
+   text, which is one "text" item here. */
 static pthread_mutex_t clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t clip_cond = PTHREAD_COND_INITIALIZER;
-static char *device_clip; /* the device's, for the guest */
+static char *device_clip; /* the device's items, for the guest */
+static size_t device_clip_len;
 static unsigned long device_seq;
-static char *guest_clip; /* the guest's, until the device takes it */
+static char *guest_clip; /* the guest's items, until the device takes them */
+static size_t guest_clip_len;
 static time_t agent_seen;
+static time_t helper_seen;
+static char helper_seen_version[32];
+static char *status_json; /* the device's status for the helper's menu */
+static unsigned long status_seq;
+static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
 
-void hv_share_set_clipboard(const char *text) {
+/* The next item at *at, or 0 at the end; -1 if the list is malformed. */
+static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
+    if (*at >= n) return 0;
+    const char *t = items + *at, *end = items + n;
+    const char *nul = memchr(t, 0, (size_t)(end - t));
+    if (!nul || nul == t || nul - t > 32) return -1;
+    const char *num = nul + 1, *nul2 = num < end ? memchr(num, 0, (size_t)(end - num)) : NULL;
+    if (!nul2 || nul2 == num || nul2 - num > 10) return -1;
+    char *stop;
+    unsigned long long l = strtoull(num, &stop, 10);
+    if (stop != nul2 || l > (unsigned long long)(end - (nul2 + 1))) return -1;
+    *type = t, *data = nul2 + 1, *len = (size_t)l;
+    *at = (size_t)(nul2 + 1 - items) + (size_t)l;
+    return 1;
+}
+
+int hv_clip_valid(const void *items, size_t n) {
+    size_t at = 0, len;
+    const char *type, *data;
+    int r, count = 0;
+    while ((r = clip_next(items, n, &at, &type, &data, &len)) > 0) count++;
+    return r == 0 && count > 0;
+}
+
+int hv_clip_find(const void *items, size_t n, const char *want, const char **data, size_t *len) {
+    size_t at = 0;
+    const char *type;
+    while (clip_next(items, n, &at, &type, data, len) > 0)
+        if (!strcmp(type, want)) return 1;
+    return 0;
+}
+
+char *hv_clip_add(char *items, size_t *n, const char *type, const void *data, size_t len) {
+    char head[48];
+    int h = snprintf(head, sizeof head, "%s%c%zu%c", type, 0, len, 0);
+    char *grown = realloc(items, *n + (size_t)h + len + 1);
+    if (!grown) return items;
+    memcpy(grown + *n, head, (size_t)h);
+    memcpy(grown + *n + (size_t)h, data, len);
+    *n += (size_t)h + len;
+    grown[*n] = 0; /* so a text item alone also reads as a C string after it */
+    return grown;
+}
+
+void hv_share_set_clipboard_items(const void *items, size_t n) {
+    if (!hv_clip_valid(items, n)) return;
+    char *copy = malloc(n + 1);
+    if (!copy) return;
+    memcpy(copy, items, n);
+    copy[n] = 0;
     pthread_mutex_lock(&clip_mu);
     free(device_clip);
-    device_clip = strdup(text);
+    device_clip = copy, device_clip_len = n;
     device_seq++;
     pthread_cond_broadcast(&clip_cond);
     pthread_mutex_unlock(&clip_mu);
 }
 
-char *hv_share_take_clipboard(void) {
+void hv_share_set_clipboard(const char *text) {
+    size_t n = 0;
+    char *items = hv_clip_add(NULL, &n, "text", text, strlen(text));
+    if (items) hv_share_set_clipboard_items(items, n);
+    free(items);
+}
+
+void *hv_share_take_clipboard_items(size_t *n) {
     pthread_mutex_lock(&clip_mu);
-    char *text = guest_clip;
-    guest_clip = NULL;
+    char *items = guest_clip;
+    *n = guest_clip_len;
+    guest_clip = NULL, guest_clip_len = 0;
     pthread_mutex_unlock(&clip_mu);
+    return items;
+}
+
+char *hv_share_take_clipboard(void) {
+    size_t n, len;
+    char *items = hv_share_take_clipboard_items(&n);
+    const char *data;
+    char *text = items && hv_clip_find(items, n, "text", &data, &len) ? strndup(data, len) : NULL;
+    free(items);
     return text;
 }
 
 long hv_share_agent_seen(void) {
     pthread_mutex_lock(&clip_mu);
-    long ago = agent_seen ? (long)(time(NULL) - agent_seen) : -1;
+    time_t last = agent_seen > helper_seen ? agent_seen : helper_seen;
+    long ago = last ? (long)(time(NULL) - last) : -1;
     pthread_mutex_unlock(&clip_mu);
     return ago;
+}
+
+long hv_share_helper_seen(char *version, size_t n) {
+    pthread_mutex_lock(&clip_mu);
+    long ago = helper_seen ? (long)(time(NULL) - helper_seen) : -1;
+    if (version && n) snprintf(version, n, "%s", helper_seen_version);
+    pthread_mutex_unlock(&clip_mu);
+    return ago;
+}
+
+void hv_share_set_status(const char *json) {
+    pthread_mutex_lock(&clip_mu);
+    if (!status_json || strcmp(status_json, json)) {
+        free(status_json);
+        status_json = strdup(json);
+        status_seq++;
+        pthread_cond_broadcast(&clip_cond);
+    }
+    pthread_mutex_unlock(&clip_mu);
+}
+
+unsigned hv_share_take_requests(void) {
+    pthread_mutex_lock(&clip_mu);
+    unsigned r = requests;
+    requests = 0;
+    pthread_mutex_unlock(&clip_mu);
+    return r;
+}
+
+void hv_share_set_helper(const char *path, const char *version) {
+    snprintf(helper_path, sizeof helper_path, "%s", path ? path : "");
+    snprintf(helper_version, sizeof helper_version, "%s", version ? version : "");
 }
 
 /* ---- connections ---- */
@@ -87,6 +202,8 @@ typedef struct Request {
     char query[128];
     char destination[PATH_MAX]; /* decoded path */
     char if_header[256];
+    char content_type[64];
+    char helper[32];   /* X-Henge-Helper: the menu bar helper's version, on its requests */
     long long length;
     int chunked, expect_continue, close, overwrite, depth;
     long long range_from, range_to; /* -1: none */
@@ -581,9 +698,36 @@ static int do_lock(Conn *c, Request *r) {
 
 /* ---- /.henge/ ---- */
 
-/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS. */
+/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS: Henge Helper, the menu bar app, in ~/Applications,
+   started at login by a LaunchAgent (and again if it crashes, not when it is quit), in place of the first,
+   clipboard-only helper. A Henge without the menu bar app gets that first helper. */
 static const char install_script[] =
     "#!/bin/sh\n"
+    "U=$(id -u)\n"
+    "LA=\"$HOME/Library/LaunchAgents\"\n"
+    "mkdir -p \"$LA\" \"$HOME/Applications\"\n"
+    "T=$(mktemp -d) || exit 1\n"
+    "trap 'rm -rf \"$T\"' 0\n"
+    "if curl -fsS http://" HV_SHARE_ADDR "/.henge/helper -o \"$T/h.tgz\" 2>/dev/null && tar -xzf \"$T/h.tgz\" -C \"$T\"; then\n"
+    "  A=\"$HOME/Applications/Henge Helper.app\"\n"
+    "  P=\"$LA/com.henge.helper.plist\"\n"
+    "  launchctl bootout \"gui/$U/com.henge.helper\" 2>/dev/null\n"
+    "  rm -rf \"$A\" && mv \"$T/Henge Helper.app\" \"$A\" || { echo 'Could not install Henge Helper.'; exit 1; }\n"
+    "  cat > \"$P\" <<EOF\n"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\"><dict>\n"
+    "<key>Label</key><string>com.henge.helper</string>\n"
+    "<key>ProgramArguments</key><array><string>$A/Contents/MacOS/Henge Helper</string></array>\n"
+    "<key>RunAtLoad</key><true/>\n"
+    "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+    "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
+    "<key>ProcessType</key><string>Interactive</string>\n"
+    "</dict></plist>\n"
+    "EOF\n"
+    "  launchctl bootstrap \"gui/$U\" \"$P\"\n"
+    "  echo 'Henge Helper is in the menu bar.'\n"
+    "fi\n"
     "D=\"$HOME/Library/Application Support/Henge\"\n"
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
     "W=\"$D/start-helper.sh\"\n"
@@ -721,15 +865,8 @@ static const char unlighten_script[] =
     "echo 'Back as it was, apart from the wallpaper (System Settings, Wallpaper).'\n"
     "echo 'Log out and back in (or restart) for all of it to take effect.'\n";
 
-static int serve_agent(Conn *c, Request *r, int touch) {
+static int serve_resource(Conn *c, Request *r, const char *path) {
     if (body_discard(c, r) != 0) return -1;
-    char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s", agent_path);
-    if (touch) {
-        char *slash = strrchr(path, '/');
-        if (!slash || (size_t)(slash-path)+32 >= sizeof path) return respond_empty(c, r, 404, "Not Found");
-        strcpy(slash+1, "henge-touch-agent.tar.gz");
-    }
     int fd = path[0] ? open(path, O_RDONLY) : -1;
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) {
@@ -745,39 +882,116 @@ static int serve_agent(Conn *c, Request *r, int touch) {
     return rc;
 }
 
-/* GET ?since=N waits up to 25 s for a newer clipboard than N. */
-static int clipboard_get(Conn *c, Request *r) {
-    if (body_discard(c, r) != 0) return -1;
-    unsigned long since = 0;
-    const char *q = strstr(r->query, "since=");
-    if (q) since = strtoul(q + 6, NULL, 10);
+/* Called with clip_mu held, by any request from a helper. */
+static void heard_from(const Request *r) {
+    if (r->helper[0]) {
+        helper_seen = time(NULL);
+        snprintf(helper_seen_version, sizeof helper_seen_version, "%s", r->helper);
+    } else {
+        agent_seen = time(NULL);
+    }
+}
+
+/* Waits (clip_mu held) until *seq is past since, at most 25 s. */
+static void wait_past(const unsigned long *seq, unsigned long since) {
     struct timespec until;
     struct timeval now;
     gettimeofday(&now, NULL);
     until.tv_sec = now.tv_sec + 25;
     until.tv_nsec = now.tv_usec * 1000;
+    while (*seq <= since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) != ETIMEDOUT) {}
+}
+
+static unsigned long since_of(const Request *r) {
+    const char *q = strstr(r->query, "since=");
+    return q ? strtoul(q + 6, NULL, 10) : 0;
+}
+
+/* GET ?since=N waits up to 25 s for a newer clipboard than N; with items=1 it is the list of items
+   (HV_CLIP_ITEMS), else its text alone, for the first helper. */
+static int clipboard_get(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    unsigned long since = since_of(r);
+    int items = strstr(r->query, "items=1") != NULL;
     pthread_mutex_lock(&clip_mu);
-    agent_seen = time(NULL);
-    while (device_seq <= since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) != ETIMEDOUT) {}
-    agent_seen = time(NULL);
+    heard_from(r);
+    wait_past(&device_seq, since);
+    heard_from(r);
     unsigned long seq = device_seq;
-    char *text = seq > since && device_clip ? strdup(device_clip) : NULL;
+    char *body = NULL;
+    size_t len = 0;
+    if (seq > since && device_clip) {
+        const char *data;
+        if (items) {
+            body = malloc(device_clip_len);
+            if (body) memcpy(body, device_clip, device_clip_len), len = device_clip_len;
+        } else if (hv_clip_find(device_clip, device_clip_len, "text", &data, &len)) {
+            body = strndup(data, len);
+        }
+    }
     pthread_mutex_unlock(&clip_mu);
-    char headers[64];
-    snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\n", seq);
-    int rc = text ? respond(c, r, 200, "OK", headers, text, strlen(text)) : respond(c, r, 204, "No Content", headers, NULL, 0);
-    free(text);
+    char headers[128];
+    snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\n%s", seq, items ? "Content-Type: " HV_CLIP_ITEMS "\r\n" : "");
+    int rc = body ? respond(c, r, 200, "OK", headers, body, len) : respond(c, r, 204, "No Content", headers, NULL, 0);
+    free(body);
     return rc;
 }
 
+/* PUT: items (Content-Type HV_CLIP_ITEMS) or plain text. */
 static int clipboard_put(Conn *c, Request *r) {
     size_t len = 0;
-    char *text = body_small(c, r, &len);
-    if (!text) return -1;
+    char *body = body_small(c, r, &len);
+    if (!body) return -1;
+    char *items = NULL;
+    size_t n = 0;
+    if (!strncasecmp(r->content_type, HV_CLIP_ITEMS, strlen(HV_CLIP_ITEMS))) {
+        if (!hv_clip_valid(body, len)) {
+            free(body);
+            return respond_empty(c, r, 400, "Bad Request");
+        }
+        items = body, n = len;
+    } else {
+        items = hv_clip_add(NULL, &n, "text", body, len);
+        free(body);
+    }
     pthread_mutex_lock(&clip_mu);
     free(guest_clip);
-    guest_clip = text;
-    agent_seen = time(NULL);
+    guest_clip = items, guest_clip_len = n;
+    heard_from(r);
+    pthread_mutex_unlock(&clip_mu);
+    return respond_empty(c, r, 204, "No Content");
+}
+
+/* GET ?since=N: the device's status (JSON) once it is newer than N, waiting up to 25 s. */
+static int status_get(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    unsigned long since = since_of(r);
+    pthread_mutex_lock(&clip_mu);
+    heard_from(r);
+    wait_past(&status_seq, since);
+    heard_from(r);
+    unsigned long seq = status_seq;
+    char *json = seq > since && status_json ? strdup(status_json) : NULL;
+    pthread_mutex_unlock(&clip_mu);
+    char headers[96];
+    snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\nContent-Type: application/json\r\n", seq);
+    int rc = json ? respond(c, r, 200, "OK", headers, json, strlen(json)) : respond(c, r, 204, "No Content", headers, NULL, 0);
+    free(json);
+    return rc;
+}
+
+/* POST: the helper asks for something the device does (HV_SHARE_*); the latest of two opposites wins. */
+static int request_post(Conn *c, Request *r, unsigned what) {
+    if (body_discard(c, r) != 0) return -1;
+    if (!what) return respond_empty(c, r, 400, "Bad Request");
+    static const unsigned pairs[][2] = {{HV_SHARE_SHOW_CONTROLS, HV_SHARE_HIDE_CONTROLS}, {HV_SHARE_AUTOHIDE_ON, HV_SHARE_AUTOHIDE_OFF}};
+    pthread_mutex_lock(&clip_mu);
+    for (int k = 0; k < 2; k++) {
+        if (what & pairs[k][0]) requests &= ~pairs[k][1];
+        if (what & pairs[k][1]) requests &= ~pairs[k][0];
+    }
+    requests |= what;
+    heard_from(r);
     pthread_mutex_unlock(&clip_mu);
     return respond_empty(c, r, 204, "No Content");
 }
@@ -793,8 +1007,24 @@ static int serve_henge(Conn *c, Request *r) {
         const char *s = what[0] == 'l' ? lighten_script : unlighten_script;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", s, strlen(s));
     }
-    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_agent(c, r, 0);
-    if (!strcmp(what, "touch-agent") && !strcmp(r->method, "GET")) return serve_agent(c, r, 1);
+    if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_resource(c, r, agent_path);
+    if (!strcmp(what, "touch-agent") && !strcmp(r->method, "GET")) return serve_resource(c, r, touch_agent_path);
+    if (!strcmp(what, "helper") && !strcmp(r->method, "GET")) return serve_resource(c, r, helper_path);
+    if (!strcmp(what, "helper-version") && !strcmp(r->method, "GET")) {
+        if (body_discard(c, r) != 0) return -1;
+        if (!helper_version[0]) return respond_empty(c, r, 404, "Not Found");
+        return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", helper_version, strlen(helper_version));
+    }
+    if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
+    if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
+    if (!strcmp(what, "controls") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* ?do=show|hide|autohide-on|autohide-off */
+        const char *d = strstr(r->query, "do=");
+        d = d ? d + 3 : "";
+        unsigned bit = !strncmp(d, "show", 4) ? HV_SHARE_SHOW_CONTROLS : !strncmp(d, "hide", 4) ? HV_SHARE_HIDE_CONTROLS
+                     : !strncmp(d, "autohide-on", 11) ? HV_SHARE_AUTOHIDE_ON : !strncmp(d, "autohide-off", 12) ? HV_SHARE_AUTOHIDE_OFF : 0;
+        return request_post(c, r, bit);
+    }
+    if (!strcmp(what, "audio-routing") && !strcmp(r->method, "GET")) return serve_resource(c, r, audio_tool_path);
     if (!strcmp(what, "native-touch-usb") && !strcmp(r->method, "GET")) {
         if (body_discard(c, r) != 0) return -1;
         char json[160]; size_t n = hv_native_touch_usb_state(json, sizeof json);
@@ -914,6 +1144,8 @@ static int read_request(Conn *c, Request *r) {
         else if (header_is(line, "Depth", &v)) r->depth = v[0] == '0' ? 0 : 1;
         else if (header_is(line, "Overwrite", &v)) r->overwrite = v[0] != 'F' && v[0] != 'f';
         else if (header_is(line, "If", &v)) snprintf(r->if_header, sizeof r->if_header, "%s", v);
+        else if (header_is(line, "Content-Type", &v)) snprintf(r->content_type, sizeof r->content_type, "%s", v);
+        else if (header_is(line, "X-Henge-Helper", &v)) snprintf(r->helper, sizeof r->helper, "%s", v);
         else if (header_is(line, "Destination", &v)) {
             const char *p = v;
             if (!strncasecmp(p, "http://", 7) || !strncasecmp(p, "https://", 8)) {
@@ -1010,11 +1242,15 @@ static void *listener(void *arg) {
     return NULL;
 }
 
-int hv_share_start(const char *folder, const char *socket_path, const char *agent) {
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     static int started;
     if (started) return 0;
     if (!realpath(folder, root)) return -1;
-    if (agent) snprintf(agent_path, sizeof agent_path, "%s", agent);
+    snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
+    /* The touch companion travels next to the sharing agent in the app bundle. */
+    snprintf(touch_agent_path, sizeof touch_agent_path, "%s", agent_path);
+    if (strrchr(touch_agent_path, '/')) snprintf(strrchr(touch_agent_path, '/') + 1, 32, "%s", "henge-touch-agent.tar.gz");
+    snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (strlen(socket_path) >= sizeof addr.sun_path) {
         fprintf(stderr, "hengevm: share: socket path too long: %s\n", socket_path);

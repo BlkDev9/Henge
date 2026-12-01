@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The iPad fork's work, merged
+- Merged `hartlco/Henge` (99 commits up to 2026-12-01) into this fork: Henge Helper, the menu
+  bar app inside the Mac (the iPad's battery and temperature, the clipboard, the shared folder,
+  Lighter macOS, audio routing, Pause Mac); pause and resume from the session or the Home
+  Screen; three CPU classes and the efficiency-core scheduling behind them; the shortcut
+  settings in Settings › Keyboard; the absolute pointer; hardware scroll and pointer fixes;
+  and the engine's network, disk, JIT, cache and Metal work (per-CPU counters, the eight-segment
+  code-cache ring, superblocks, batched virtio-net receive, sparse RAM restore, pipeline
+  archives).
+- That fork's absolute pointer takes xHCI port 3, where native touch used to be, so native
+  touch moved to port 4. Both devices exist; the touch helper itself is unchanged.
+- The install script now installs both helpers: Henge Helper in the menu bar, and the sharing
+  helper as before, because the sharing helper is what supervises the Mac's touch companion.
+  With Henge Helper installed the sharing helper leaves the clipboard and the shared folder to
+  it, so the two do not write back each other's changes.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's
@@ -25,8 +41,9 @@ Every change keeps its original author in the git history.
   trackpad). The report format follows the Linux kernel's `hid-magicmouse` MT2 support and
   VoodooInput's Magic Trackpad II emulation.
 - **Native touch (macOS 27.2 or later, experimental)**: Details > Touch input sends up to five
-  direct finger contacts to the Mac through a standard USB HID touchscreen on a third xHCI
-  port (usage page 0x0D, usage 0x04, five finger collections, X and Y in 0..32767). macOS only
+  direct finger contacts to the Mac through a standard USB HID touchscreen on a fourth xHCI
+  port, after the keyboard, the trackpad and the absolute pointer (usage page 0x0D, usage 0x04,
+  five finger collections, X and Y in 0..32767). macOS only
   routes a digitizer to the desktop when its HID service carries a `displayUUID` matching a
   display, and that property has to exist when the service is created. The guest's touch
   helper takes the main display's UUID with `CGDisplayCreateUUIDFromDisplayID`, watches for

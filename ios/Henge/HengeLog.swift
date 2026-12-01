@@ -21,6 +21,9 @@ import os
 /// something goes wrong.
 enum HengeLog {
     private static let osLog = Logger(subsystem: "com.henge.app", category: "henge")
+    // Xcode can write unified log records back to the stderr file we are reading.
+    private static let processLogPrefix = " \(ProcessInfo.processInfo.processName)[\(getpid()):"
+
 
     /// Exposed because a C signal handler closure cannot capture context.
     fileprivate static var rawLogFD: Int32 { logFD }
@@ -35,6 +38,7 @@ enum HengeLog {
     /// Frame pointers for the crash backtrace, taken before they are needed.
     fileprivate static let crashFrames =
         UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+    private static var nativeLogSource: DispatchSourceFileSystemObject?
     private static var pipeWriteFD: Int32 = -1
     /// HV_LOG_CONSOLE: a copy of the original stderr, so `devicectl device process launch --console` (and Xcode's
     /// console) can follow the log live. `colorprobe` (any text) mirrors only lines containing it; `all` mirrors everything.
@@ -48,6 +52,7 @@ enum HengeLog {
     /// without limit.
     private static let ringLimit = 4000
     private static var ring: [String] = []
+    private static var oldestLine = 0
     private static let ringLock = NSLock()
 
     static var logFileURL: URL {
@@ -57,7 +62,12 @@ enum HengeLog {
 
     static func recentLines(_ n: Int = 400) -> [String] {
         ringLock.lock(); defer { ringLock.unlock() }
-        return Array(ring.suffix(n))
+        let count = max(0, min(n, ring.count))
+        let end = ring.count == ringLimit ? oldestLine : ring.count
+        if count <= end { return Array(ring[(end - count)..<end]) }
+        var lines = Array(ring.suffix(count - end))
+        lines.append(contentsOf: ring.prefix(end))
+        return lines
     }
 
     // MARK: - Startup
@@ -169,38 +179,46 @@ enum HengeLog {
         dup2(pipeWriteFD, STDOUT_FILENO)
         dup2(pipeWriteFD, STDERR_FILENO)
 
-        let t = Thread {
-            var pending = Data()
-            var buf = [UInt8](repeating: 0, count: 16 * 1024)
-            while true {
-                let n = read(pipeReadFD, &buf, buf.count)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                // End of file, not end of stream: the writer is still open and
-                // more will arrive. A pipe blocked here; a file returns 0, so
-                // this is where the tail waits.
-                if n == 0 {
-                    usleep(40_000)
-                    continue
-                }
-                pending.append(contentsOf: buf[0..<n])
+        nativeLogSource = mirrorNativeLog(pipeReadFD) { emit($0, fromStream: true) }
+    }
 
-                // Emit complete lines only, so a partial write never splits a
-                // message across two log entries.
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let lineData = pending.subdata(in: pending.startIndex..<nl)
-                    pending.removeSubrange(pending.startIndex...nl)
-                    if let line = String(data: lineData, encoding: .utf8) {
-                        emit(line, fromStream: true)
+    /// Read existing output after the watcher is registered, then group writes from the same burst.
+    private static func mirrorNativeLog(_ fd: Int32, emitLine: @escaping (String) -> Void) -> DispatchSourceFileSystemObject {
+        let queue = DispatchQueue(label: "com.henge.log.reader", qos: .utility)
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .extend, queue: queue)
+        var pending = Data()
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        func drain() {
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return }
+                var start = 0
+                for end in 0..<n where buf[end] == 0x0A {
+                    let bytes = buf[start..<end]
+                    if pending.isEmpty {
+                        if let line = String(bytes: bytes, encoding: .utf8) { emitLine(line) }
+                    } else {
+                        pending.append(contentsOf: bytes)
+                        if let line = String(data: pending, encoding: .utf8) { emitLine(line) }
+                        pending.removeAll(keepingCapacity: true)
                     }
+                    start = end + 1
                 }
+                pending.append(contentsOf: buf[start..<n])
             }
         }
-        t.name = "com.henge.log.reader"
-        t.qualityOfService = .userInitiated
-        t.start()
+
+        source.setRegistrationHandler { drain() }
+        source.setEventHandler {
+            source.suspend()
+            queue.asyncAfter(deadline: .now() + .milliseconds(40)) {
+                drain()
+                source.resume()
+            }
+        }
+        source.activate()
+        return source
     }
 
     /// Turn "the app vanished with no crash log" into a labelled last line.
@@ -287,9 +305,18 @@ enum HengeLog {
     /// - Parameter fromStream: true when the line came out of the captured pipe,
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
+        if fromStream, line.first?.isNumber == true, let category = line.range(of: "] [henge] "),
+           let process = line[..<category.lowerBound].range(of: processLogPrefix),
+           process.upperBound < category.lowerBound, line[process.upperBound..<category.lowerBound].allSatisfy({ $0.isHexDigit }) {
+            return // Our own Console record was already written to the history and file.
+        }
         ringLock.lock()
-        ring.append(line)
-        if ring.count > ringLimit { ring.removeFirst(ring.count - ringLimit) }
+        if ring.count < ringLimit {
+            ring.append(line)
+        } else {
+            ring[oldestLine] = line
+            oldestLine = (oldestLine + 1) % ringLimit
+        }
         ringLock.unlock()
 
         // The C side (henge-ios-jit.c, henge-display.c) writes to os_log itself as
@@ -383,6 +410,31 @@ enum HengeLog {
             }
         }
         return false
+    }
+
+    /// Cumulative counters for this process so consecutive samples can be compared with bytes transferred.
+    static func processPowerCounters() -> String {
+        var info = task_power_info_v2_data_t()
+        let capacity = MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_POWER_INFO_V2), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, count == capacity else { return "process power unavailable" }
+        var fields = "process interrupt wakeups \(info.cpu_energy.task_interrupt_wakeups), platform idle wakeups \(info.cpu_energy.task_platform_idle_wakeups)"
+        #if arch(arm64)
+        if info.task_energy > 0 {
+            fields += ", estimated process CPU energy mJ \(info.task_energy / 1_000_000)"
+            var timebase = mach_timebase_info_data_t()
+            mach_timebase_info(&timebase)
+            if timebase.denom > 0 {
+                fields += ", CPU ms on performance cores \(info.task_ptime * UInt64(timebase.numer) / UInt64(timebase.denom) / 1_000_000)"
+            }
+        }
+        #endif
+        return fields
     }
 
     /// Snapshot of process memory, the figure jetsam kills on.
