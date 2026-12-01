@@ -137,11 +137,11 @@ struct MacSettingsView: View {
                 DeskHeading("Storage")
                 VStack(spacing: 11) {
                     HStack {
-                        Text("\(ByteText.string(UInt64(max(mac.bytesUsed, 0)))) used").font(.system(size: 16))
+                        Text("\(bytesText(mac.bytesUsed)) used").font(.system(size: 16))
                         Spacer()
-                        Text("of \(ByteText.string(UInt64(max(mac.diskBytes, 0))))").font(.system(size: 16)).foregroundStyle(Desk.dim)
+                        Text("of \(bytesText(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
                     }
-                    DeskBar(fraction: Double(mac.bytesUsed) / Double(max(mac.diskBytes, 1)))
+                    DeskBar(fraction: diskUsedFraction)
                     if machines.growing != nil {
                         Text("Making the disk bigger… keep Henge open").font(.system(size: 15)).frame(maxWidth: .infinity, alignment: .leading)
                     } else if !mac.isLinux, !Machines.biggerDisks(than: mac.diskBytes).isEmpty {
@@ -235,7 +235,7 @@ struct MacSettingsView: View {
             if let folder = machines.lastExport {
                 divider
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("\(ByteText.string(UInt64(max(machines.lastExportBytes, 0)))), compressed and checked. To restore it, choose Bring in a Mac and pick this folder. Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
+                    Text("\(bytesText(machines.lastExportBytes)), compressed and checked. To restore it, choose Bring in a Mac and pick this folder. Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     Button("Move Out of Henge…") { movingExport = true }
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
@@ -262,6 +262,19 @@ struct MacSettingsView: View {
             .padding(.vertical, 14)
             .contentShape(Rectangle())
         }
+    }
+
+    /// A byte count for display, floored at zero. The views used to write ByteText.string(UInt64(max(mac.bytesUsed, 0)))
+    /// inline, and the max/UInt64 overloads inside a Text interpolation were more than Swift 6's type checker would
+    /// work through (MacSettingsView.swift:140, "unable to type-check this expression in reasonable time"); with the
+    /// clamp here and the parameter typed, the interpolation only has to pass an Int64 to an overload.
+    private func bytesText(_ bytes: Int64) -> String { ByteText.string(bytes < 0 ? 0 : bytes) }
+
+    /// How much of the disk is in use, for the bar under the Storage heading. Same reason as bytesText: the inline
+    /// Double(max(mac.diskBytes, 1)) spelling is another expression the type checker has to work through in the view.
+    /// max(mac.diskBytes, 1) and the condition below agree on every Int64, negative sizes included.
+    private var diskUsedFraction: Double {
+        Double(mac.bytesUsed) / Double(mac.diskBytes > 0 ? mac.diskBytes : 1)
     }
 
     /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
