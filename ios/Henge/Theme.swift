@@ -185,6 +185,11 @@ enum ByteText {
     static func string(_ bytes: UInt64) -> String {
         string(Int64(clamping: bytes))
     }
+
+    /// A byte count for display, floored at zero. Views used to spell this ByteText.string(UInt64(max(x, 0))) inline,
+    /// and those overloads are what Swift 6's type checker would not solve inside a view expression (it named
+    /// MacSettingsView.swift:140); behind a typed helper the view only formats a String.
+    static func floored(_ bytes: Int64) -> String { string(bytes < 0 ? 0 : bytes) }
 }
 
 /// The names the JIT setup screens (from Husk) use, in Henge's colours.

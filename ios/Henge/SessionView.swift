@@ -207,10 +207,10 @@ struct SessionView: View {
         } message: {
             Text("Shutting down turns the Mac off at once; anything not saved on it is lost. Pausing saves it as it is, to pick up where you left off.")
         }
-        .alert("\(mac.name) could not be paused", isPresented: Binding(get: { pauseError != nil }, set: { if !$0 { pauseError = nil } })) {
+        .alert(pauseTitle, isPresented: showingPauseError) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("\(pauseError ?? ""). The Mac keeps running.")
+            Text(pauseMessage)
         }
         .onReceive(NotificationCenter.default.publisher(for: QuickActions.pauseRequested)) { _ in
             pauseWanted = true
@@ -565,19 +565,35 @@ struct SessionView: View {
         log = HengeLog.recentLines(30)
     }
 
+    /// The pause alert: its title, the flag that shows it, and its message. The title interpolated mac.name and the
+    /// message a nil-coalesce, with the flag as an inline Binding -- three computations in one alert call, which is
+    /// what Swift 6 will not type-check (MacSettingsView.swift:136 for the plain version of the same shape).
+    private var pauseTitle: String { "\(mac.name) could not be paused" }
+    private var showingPauseError: Binding<Bool> {
+        Binding(get: { pauseError != nil }, set: { if !$0 { pauseError = nil } })
+    }
+    private var pauseMessage: String { "\(pauseError ?? ""). The Mac keeps running." }
+
+    /// The Details sheet's numbers. Conversions, a conditional and String(format:) inside a LabeledContent value are
+    /// the same shape, so each one is computed here and the labels only read a String.
+    private var cpusOnText: String { "\(cpusOn) of \(bootCPUs > 0 ? bootCPUs : cpus)" }
+    private var blocksText: String { String(format: "%.1f M/s", blocksPerSecond / 1e6) }
+    private var upText: String { "\(Int(Date().timeIntervalSince(started))) s" }
+    private var brightnessText: String { "\(Int(screenBrightness * 100))%" }
+
     private var details: some View {
         NavigationStack {
             List {
                 Section(phase) {
-                    LabeledContent("CPUs on", value: "\(cpusOn) of \(bootCPUs > 0 ? bootCPUs : cpus)")
+                    LabeledContent("CPUs on", value: cpusOnText)
                     LabeledContent("Temperature", value: Self.thermalLabel(thermalState))
-                    LabeledContent("Translated blocks", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
+                    LabeledContent("Translated blocks", value: blocksText)
                     LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
-                    LabeledContent("Up", value: "\(Int(Date().timeIntervalSince(started))) s")
+                    LabeledContent("Up", value: upText)
                 }
                 Section("Display") {
                     Toggle("Color matching", isOn: $matchScreenColors)
-                    LabeledContent("Brightness", value: "\(Int(screenBrightness * 100))%")
+                    LabeledContent("Brightness", value: brightnessText)
                     Slider(value: $screenBrightness, in: 0.4...1)
                     Text("Brightness dims only the Mac's screen.")
                         .font(.footnote).foregroundStyle(.secondary)

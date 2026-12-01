@@ -27,7 +27,7 @@ struct HomeView: View {
                         MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
                                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
                         HStack(spacing: 10) {
-                            FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
+                            FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
                             FactTile(title: "Last used", value: mac.lastUsedText)
                         }
                         others(besides: mac)

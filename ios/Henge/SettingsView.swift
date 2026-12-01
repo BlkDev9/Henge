@@ -48,6 +48,19 @@ struct SettingsView: View {
         }
     }
 
+    /// The line saying which JIT method is in use: a ternary with an interpolation, read as a String by the Text.
+    private var methodNote: String {
+        jit.method == .automatic ? jit.automaticDescription : "Henge uses \(jit.method.title)."
+    }
+
+    /// The code cache size, in MB: a shift inside the interpolation, so it is computed before the label sees it.
+    private var codeRegionText: String { "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch" }
+
+    /// The two memory figures. ByteText.string(UInt64(…)) in a LabeledContent value was the same overload problem as
+    /// the inline byte counts in MacSettingsView, so the calls live here instead.
+    private var memoryLimitText: String { ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)) }
+    private var freeMemoryText: String { ByteText.string(UInt64(henge_available_memory())) }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -56,7 +69,7 @@ struct SettingsView: View {
                     Picker("Method", selection: $jit.method) {
                         ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
                     }
-                    Text(jit.method == .automatic ? jit.automaticDescription : "Henge uses \(jit.method.title).")
+                    Text(methodNote)
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Set up JIT") { jit.showSetup = true }
                     Toggle("Turn on JIT when Henge opens", isOn: $jitAtLaunch)
@@ -64,13 +77,13 @@ struct SettingsView: View {
                         Text("Henge connects LocalDevVPN first when it is off, and comes back.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    LabeledContent("Code region", value: "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch")
+                    LabeledContent("Code region", value: codeRegionText)
                 }
                 .listRowBackground(Desk.card)
                 Section("Memory") {
                     LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
-                    LabeledContent("Henge's limit", value: ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)))
-                    LabeledContent("Free for Henge", value: ByteText.string(UInt64(henge_available_memory())))
+                    LabeledContent("Henge's limit", value: memoryLimitText)
+                    LabeledContent("Free for Henge", value: freeMemoryText)
                     Text(Entitlements.increasedMemory
                          ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
                          : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
