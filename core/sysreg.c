@@ -496,6 +496,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
            it to its own TLB, and this one waits until they have (a TLBI has
            finished for everyone once the DSB after it completes). */
         HvMachine *m = cpu->m;
+        hv_kw_tlbi(op1, crn, crm, op2, xt);
         hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
         if (broadcast) {

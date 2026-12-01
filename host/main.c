@@ -1,4 +1,5 @@
 #include "share.h"
+#include "kwindow_probe.h"
 #include "net_slirp.h"
 #include <time.h>
 /* hengevm: boots the virtual Mac on the macOS host.
@@ -1101,6 +1102,7 @@ int main(int argc, char **argv) {
     uint64_t seed = 0, ecid = 0, ram_mb = 4096, aux_offset = 16384;
     const char *install_ipsw = NULL, *resume_path = NULL;
     const char *share_folder = NULL;
+    if (getenv("HV_KWINDOW_PROBE")) fprintf(stderr, "hengevm: %s\n", hv_kwindow_probe()); /* issue #2: costs of a kernel window */
     int log = 1, trace = 0, use_pvg = 1, no_chain = 0;
     const char *screenshot = NULL;
     uint64_t watch = 0, watch_pa = 0;

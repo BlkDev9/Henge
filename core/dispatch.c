@@ -960,6 +960,15 @@ static void print_stats(HvCpu *cpu) {
                             (unsigned long long)m->cpus[i]->pc);
             fprintf(stderr, "\n");
         }
+        {
+            static uint64_t kw_last[HV_KW_STATS];
+            double kw[HV_KW_STATS];
+            for (int k = 0; k < HV_KW_STATS; k++) kw[k] = (double)(hv_kw_stats[k] - kw_last[k]) / dt, kw_last[k] = hv_kw_stats[k];
+            if (hv_kw_stats[HV_KW_MAPS])
+                fprintf(stderr, "  kernel window (simulated): maps %.0f/s, unmaps %.0f/s; TLBIs by VA %.0f/s, ranges %.0f/s, of everything %.0f/s shared %.0f/s local (%.0f pages/s); %llu pages in it\n",
+                        kw[HV_KW_MAPS], kw[HV_KW_UNMAPS], kw[HV_KW_VA_OPS], kw[HV_KW_RANGE_OPS], kw[HV_KW_ALL_OPS], kw[HV_KW_ALL_LOCAL],
+                        kw[HV_KW_ALL_PAGES], (unsigned long long)hv_kw_live());
+        }
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));

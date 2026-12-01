@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "exception.h"
 #include "machine.h"
@@ -655,8 +656,86 @@ void hv_kva_hist_dump(FILE *f) {
         if (kva_fills[g]) fprintf(f, "kva gb %d fills %llu pages %llu\n", g, (unsigned long long)kva_fills[g], (unsigned long long)kva_pages_n[g]);
 }
 
+/* Measuring (issue #2): how often a direct-mapped window onto the kernel's memory would map a page in (its first
+   touch since the window last let it go) and take pages back (the guest's TLBIs that cover them). HV_KWINDOW_SIM=1 keeps
+   a stamp per 16 KB page of kernel VA from KW_BASE: the page is in the window if its stamp is the current generation,
+   which a TLBI of everything moves on (so dropping everything is one step, as a window's one munmap would be). */
+#define KW_BASE 0xfffffc0000000000ull
+#define KW_PAGES (1ull << 28) /* 4 TB of kernel VA */
+static uint32_t *kw_stamp, kw_gen = 1;
+static int kw_on = -1;
+uint64_t hv_kw_stats[HV_KW_STATS];
+static uint64_t kw_live;
+
+static int kw_ready(void) {
+    if (kw_on < 0) {
+        kw_on = getenv("HV_KWINDOW_SIM") != NULL;
+        if (kw_on) {
+            kw_stamp = mmap(NULL, KW_PAGES * sizeof *kw_stamp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (kw_stamp == MAP_FAILED) kw_on = 0;
+        }
+    }
+    return kw_on;
+}
+
+static void kw_fill(uint64_t va) {
+    if (!kw_ready() || va < KW_BASE) return;
+    uint32_t *s = &kw_stamp[(va - KW_BASE) >> HV_TLB_PAGE_BITS];
+    uint32_t gen = __atomic_load_n(&kw_gen, __ATOMIC_RELAXED), old = __atomic_exchange_n(s, gen, __ATOMIC_RELAXED);
+    if (old != gen) {
+        __atomic_add_fetch(&hv_kw_stats[HV_KW_MAPS], 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&kw_live, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void kw_drop(uint64_t va, uint64_t len) {
+    uint64_t gen = __atomic_load_n(&kw_gen, __ATOMIC_RELAXED);
+    for (uint64_t p = va & ~(uint64_t)PAGE_MASK; p < va + len && p >= KW_BASE; p += PAGE_MASK + 1) {
+        uint32_t *s = &kw_stamp[(p - KW_BASE) >> HV_TLB_PAGE_BITS];
+        if (__atomic_load_n(s, __ATOMIC_RELAXED) == gen && __atomic_exchange_n(s, 0, __ATOMIC_RELAXED) == gen) {
+            __atomic_add_fetch(&hv_kw_stats[HV_KW_UNMAPS], 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&kw_live, 1, __ATOMIC_RELAXED);
+        }
+        if (p + PAGE_MASK + 1 < p) break;
+    }
+}
+
+/* A guest TLBI, once, as the CPU that issues it decodes it (hv_tlbi_apply's encodings). */
+void hv_kw_tlbi(uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
+    if (!kw_ready()) return;
+    int by_va = crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 & 1);
+    int by_asid = crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && op2 == 2;
+    int by_range = crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 & 1);
+    if (by_asid) return; /* non-global entries only: the kernel's are global */
+    if (by_va) {
+        uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
+        if (!((va >> 55) & 1)) return;
+        hv_kw_stats[HV_KW_VA_OPS]++;
+        kw_drop(va, PAGE_MASK + 1);
+        return;
+    }
+    if (by_range) {
+        uint32_t tg = (xt >> 46) & 3;
+        int shift = tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0;
+        uint64_t va = shift ? (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - shift)) : 0;
+        uint64_t len = shift ? ((((xt >> 39) & 31) + 1) << (5 * ((xt >> 44) & 3) + 1)) << shift : 0;
+        if (shift && !((va >> 55) & 1)) return;
+        hv_kw_stats[HV_KW_RANGE_OPS]++;
+        if (shift && len <= (1ull << 34)) {
+            kw_drop(va, len);
+            return;
+        }
+    }
+    /* Everything (VMALLE1, ALLE1 and the like, or a reserved range): the window lets go of all it holds. */
+    hv_kw_stats[crm == 7 ? HV_KW_ALL_LOCAL : HV_KW_ALL_OPS]++;
+    hv_kw_stats[HV_KW_ALL_PAGES] += __atomic_exchange_n(&kw_live, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&kw_gen, 1, __ATOMIC_RELAXED);
+}
+
+uint64_t hv_kw_live(void) { return __atomic_load_n(&kw_live, __ATOMIC_RELAXED); }
+
 static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
-    if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK);
+    if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK), kw_fill(va & ~(uint64_t)PAGE_MASK);
     if (w->block_size < (1ull << HV_TLB_PAGE_BITS)) return; /* smaller guest pages: slow path only */
     HvRam *ram = ram_of(cpu->m, w->pa);
     if (!ram) return;
