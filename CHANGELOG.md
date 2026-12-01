@@ -22,6 +22,32 @@ Every change keeps its original author in the git history.
   With Henge Helper installed the sharing helper leaves the clipboard and the shared folder to
   it, so the two do not write back each other's changes.
 
+### Tomba247's translator and disk work, taken
+- The translator answers more system registers itself instead of leaving the block for the helper:
+  `TTBR0_EL1` reads, `CONTEXTIDR_EL1` reads and writes (each of which used to end its block) and
+  `DCZID_EL0`'s constant, through `put_far_field` for the fields past one load's reach. A
+  cross-page jump now carries only three instructions in the hot path: its 16 bytes of flags and
+  target go in the literal pool beside the cold code, where the thunk already reads them. From
+  `Tomba247/Henge`'s `perf-night`, with its tests: `xpage` (direct branches to another 16 KB
+  page), `p_farregs` at EL1, and `build/density` for translated-code size on real binaries.
+- Export is now Back Up: the disk is packed compressed, each piece checked with a CRC, and the
+  whole backup is read back before the one before it is removed. Bring in a Mac reads the new
+  backups as well as the old exports.
+- Make Disk Bigger, in a Mac's settings: 64, 128, 256 or 512 GB, keeping everything, with the
+  space taken only as macOS uses it. The Mac must be shut down, a saved Mac (instant resume) is
+  dropped because it belongs to the old disk, and macOS takes the room with
+  `diskutil apfs resizeContainer disk0s2 0` in its Terminal. A disk can't be made smaller again.
+- A new Mac's disk size is chosen at install instead of always being 64 GiB (64/128/256/512),
+  from `hazerbvisor`'s PR #127 through `Tomba247/Henge`; a Mac recovered from a finished install
+  now reads its disk size from `disk.img` rather than assuming 64 GB.
+- Lighter macOS also turns off the automatic downloads of macOS updates, which is a system-wide
+  setting and so needs the Mac's password once; checks and security files stay on and the undo
+  puts it back. Updates are then found in System Settings › General › Software Update.
+- Only that disk work is taken from the fork's `mac-apps-terminal-upstream` branch: the rest of
+  it is the coding terminal for the Mac Apps screen, and this fork builds Mac Apps out of the
+  app on purpose (`MacApps.swift` and `MacScreen.swift` are excluded in `ios/project.yml`), so
+  the terminal would have no screen to open from.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's
