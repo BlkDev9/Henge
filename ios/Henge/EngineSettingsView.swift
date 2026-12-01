@@ -17,6 +17,7 @@ struct EngineSettingsView: View {
     # HV_GROUPS=1     group memory accesses (bigger code, measured no faster)
     # HV_MOVIMM=1     build constants in registers instead of loading them from the pool
     # HV_SYNC_WAIT=1  wait for TLBI acknowledgements instead of leaving the CPU free-running
+    # HV_REVIVE=1     put back stale blocks whose instructions did not change (branch hv-revive-ab; off)
     """
 
     var body: some View {

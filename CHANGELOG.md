@@ -64,6 +64,28 @@ Every change keeps its original author in the git history.
 - `tests/test_exc.c` gains `smc_far`: data and a new subroutine written elsewhere in the page keep the code's blocks,
   and rewriting the subroutine makes the new code run; with the knob off, all four writes drop the page.
 
+### Reusing code the guest did not rewrite (`HV_REVIVE`, off, branch `hv-revive-ab`)
+- **`HV_REVIVE`, off by default, on its own branch on top of the `HV_SMC_FINE` commit**: a write to a code page still
+  drops its blocks, and a guest JIT rewriting a page leaves the old blocks in the hash; with the knob, `lookup()` looks
+  in the bucket for a stale block of the same VA, PA and flags whose instructions still sum to what it was made from
+  and gives it the page's present generation instead of translating the same instructions again. From
+  `Tomba247/Henge`'s line, where with Claude Desktop open on the phone there were 215 rewritten pages a second, two
+  thirds of the translations were re-translations of blocks made before from the same instructions, and the code cache
+  (1.5 GB) turned over every minute or two.
+- The sum is taken while the page still counts the translation and under the generation the code was read with, so a
+  write that lands meanwhile drops the page and the block is published with no sum; a lookup's sum is read under the
+  same count. Upstream takes the sum from the translator's copy of the instructions; this port reads the page again
+  under the count, which holds the same invariant without changing the translator.
+- Exits chained within a page go on the page's list too now, so dropping a page sends every exit into it back to its
+  stub (the conditional branch as well) and a revived block is only entered where `chain()` has checked since;
+  unchaining them is one instruction-cache pass per page rather than one per exit. `HvBlock` grows by 8 bytes for the
+  sums (this fork's block had no spare padding).
+- Off so that one build is both arms of the A/B: `HV_REVIVE=1` against `HV_REVIVE=0` on the same base, from the
+  environment, `knob HV_REVIVE 1`, or the Engine settings field on the device. The stats line gains blocks put back/s,
+  lookups that found the page written, blocks published stale, and in-page exits unchained/s.
+- Not run here: the engine needs the macOS SDK, and upstream's `tests/test_revive.c` (arm64 Linux or qemu) was not
+  ported. With the knob at 0 the branch differs from `main` only by the sums' memory and one knob read per miss.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

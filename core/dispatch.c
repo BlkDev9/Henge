@@ -359,6 +359,28 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     return &m->blocks[(size_t)c * m->block_chunk + m->chunk_len[c]++];
 }
 
+/* HV_REVIVE: the sum of a block's guest instructions (0: no sum, for a block published while its page was being
+   written). Read while the page counts the translation and it is under the generation read before the code, so a block
+   whose sum matches must have been made from the instructions now in the page. */
+static inline uint64_t code_sum(const uint32_t *code, uint32_t n) {
+    uint64_t s = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < n; i++) s = (s ^ code[i]) * 0x100000001b3ull;
+    return s ? s : 1;
+}
+
+/* HV_REVIVE: a stale block of the same VA, PA and flags whose instructions still sum to what it was made from. */
+static HvBlock *find_stale(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen,
+                           const uint32_t *code, uint32_t avail, int *changed) {
+    for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE)) {
+        if (b->va != va || b->pa != pa || b->flags != flags || b->gen == gen) continue;
+        uint64_t sum = (uint64_t)b->sum_hi << 32 | b->sum_lo;
+        if (!sum || b->ninsns > avail) continue;
+        if (code_sum(code, b->ninsns) == sum) return b;
+        *changed = 1; /* the page was written after all: what is there now is different code */
+    }
+    return NULL;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
@@ -391,6 +413,32 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
+    /* HV_REVIVE: a write to a page drops its blocks, and a guest JIT rewrites pages whose functions are running all the
+       time; most of those translations are made again from the same instructions. Look for a stale one of the same VA,
+       PA and flags whose instructions still sum to what it was made from, and give it the present generation instead of
+       translating it again. Its exits into the page were put on the page's list when they were chained (chain(),
+       hv_translate_commit_slots), so dropping the page sent every exit into it back to its stub and a revived block is
+       only reached where chain() has checked since. */
+    if (hv_knob[HV_K_REVIVE]) {
+        int changed = 0;
+        HvBlock *s = find_stale(m, h, va, pa, flags, gen, code, avail, &changed);
+        if (s) {
+            __atomic_or_fetch(&ram->code_mask[pg], hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * s->ninsns), __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            tr_lock(m);
+            b = find(m, h, va, pa, flags, gen); /* another CPU may have made it by now */
+            if (!b) {
+                if (m->flush_pending) goto flush; /* the lock goes with it */
+                __atomic_store_n(&s->gen, gen, __ATOMIC_RELEASE);
+                m->stats.revived++;
+                b = s;
+            }
+            pthread_mutex_unlock(&m->tr_mu);
+            jc[j].va = va, jc[j].b = b;
+            return b;
+        }
+        if (changed) m->stats.revive_changed++;
+    }
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -401,6 +449,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
        finds neither the bits nor a translation under way drops nothing). */
     if (!failed) __atomic_or_fetch(&ram->code_mask[pg], hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * (nb.ninsns ? nb.ninsns : 1)), __ATOMIC_SEQ_CST);
+    /* HV_REVIVE: the sum of the instructions this block is made from, taken while the page still counts this
+       translation: a write landing now drops the page, and the block is published stale with no sum. */
+    uint64_t sum = hv_knob[HV_K_REVIVE] && !failed ? code_sum(code, nb.ninsns) : 0;
     __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
     if (failed) goto flush_unlocked;
     if (m->stats_interval) {
@@ -438,9 +489,20 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         hv_translate_discard_slots(m);
         goto evict;
     }
-    if (hv_translate_commit_slots(m) != 0) {
+    /* HV_REVIVE: the page's exits chained as this block was placed go on the page's list, but only if the page has not
+       been written since it was read: then its chains are dropped as usual. */
+    int fresh = hv_knob[HV_K_REVIVE] && __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == gen;
+    if (hv_translate_commit_slots(m, fresh ? ram : NULL, pg) != 0) {
         hv_translate_discard_slots(m);
         goto evict;
+    }
+    if (hv_knob[HV_K_REVIVE]) {
+        if (fresh) {
+            nb.sum_lo = (uint32_t)sum;
+            nb.sum_hi = (uint32_t)(sum >> 32);
+        } else {
+            m->stats.revive_born_stale++; /* no sum: what it was made from may not be what the page holds now */
+        }
     }
     b = alloc_block_in_seg(m, seg);
     *b = nb;
@@ -974,6 +1036,9 @@ static void print_stats(HvCpu *cpu) {
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
                     RATE(smc_kept), RATE(flush_smc), RATE(smc_quiet), RATE(smc_atomic));
+        if (hv_knob[HV_K_REVIVE])
+            fprintf(stderr, "  HV_REVIVE: put back %.0f stale blocks/s (%.0f lookup(s)/s found the page written), %.0f published stale/s, %.0f in-page exits unchained/s\n",
+                    RATE(revived), RATE(revive_changed), RATE(revive_born_stale), RATE(revive_unchained));
     {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);
@@ -1261,11 +1326,13 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
     uint64_t xa = m->slot_xa[idx];
     uint64_t page_pa = b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (xa) {
+    if (xa || hv_knob[HV_K_REVIVE]) { /* HV_REVIVE: exits within the page too (hv_invalidate_code) */
         /* From another page: only to the block in the physical page the exit's
            check names, and not a stale one (see hv_invalidate_code). */
-        uint64_t host = (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa));
-        if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
+        if (xa) {
+            uint64_t host = (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa));
+            if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
+        }
     }
     tr_lock(m);
     if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] || (xa && m->slot_xpa[idx])) {
