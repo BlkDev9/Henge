@@ -19,144 +19,13 @@ struct MacSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskHeading("Name")
-                TextField("Name", text: $mac.name)
-                    .font(.system(size: 16))
-                    .submitLabel(.done)
-                    .padding(.horizontal, 17)
-                    .padding(.vertical, 14)
-                    .deskCard()
-                    .onSubmit(save)
-
-                DeskHeading("Memory")
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
-                        Spacer()
-                        Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
-                    }
-                    Stepper("Memory", value: memoryGB, in: Device.memoryChoices)
-                        .font(.system(size: 16))
-                    if let note = Device.memoryNote(memoryGBShown) {
-                        Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
-                }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("Processors")
-                Stepper(value: $cpus, in: 1...6) {
-                    HStack {
-                        Text("CPUs").font(.system(size: 16))
-                        Spacer()
-                        Text("\(cpus)").font(.system(size: 16, weight: .semibold))
-                    }
-                }
-                .padding(.horizontal, 17)
-                .padding(.vertical, 10)
-                .deskCard()
-                Text("3 is the quickest on an iPad: a fourth and fifth CPU thread each leave their translated code for the host a thousand times a second and mostly take time from the cores that translate and draw. More CPUs only help work that keeps several cores busy at once.")
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
-
-                DeskHeading("Sound")
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: soundOn) {
-                        Text("Mac audio output").font(.system(size: 16))
-                    }
-                    Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
-                        DisclosureGroup("Keep sound on in Sequoia") {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
-                                Button("Copy audio tool to Shared") { copyAudioTool(tool) }
-                                if let audioToolMessage {
-                                    Text(audioToolMessage)
-                                }
-                                Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
-                                Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh apply")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled)
-                                Text("To undo, run the same command with restore in place of apply and restart.")
-                            }
-                            .padding(.top, 8)
-                            .font(.footnote)
-                        }
-                        .font(.system(size: 15))
-                    }
-                }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("About This Mac")
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: reportsHostIdentity) {
-                        Text("Report this \(Device.name)").font(.system(size: 16))
-                    }
-                    Text(reportedIdentity)
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    if mac.reportHostIdentity == true {
-                        Toggle(isOn: reportsHostModelID) {
-                            Text("Also report a model identifier").font(.system(size: 16))
-                        }
-                        Text(modelReport)
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
-                }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("Screen")
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("Screen", selection: screenChoice) {
-                        if Device.isPad {
-                            Text("Retina").tag("retina")
-                        }
-                        Text("16:9 Retina").tag("wideRetina")
-                        if Device.isPad {
-                            Text("Performance").tag("performance")
-                            Text("Fit this \(Device.name)").tag("fit")
-                        }
-                        Text("16:9").tag("wide")
-                    }
-                    .pickerStyle(.segmented)
-                    Text(screenSummary)
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("Storage")
-                VStack(spacing: 11) {
-                    HStack {
-                        Text("\(ByteText.floored(mac.bytesUsed)) used").font(.system(size: 16))
-                        Spacer()
-                        Text("of \(ByteText.floored(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
-                    }
-                    DeskBar(fraction: diskUsedFraction)
-                    if machines.growing != nil {
-                        Text("Making the disk bigger… keep Henge open").font(.system(size: 15)).frame(maxWidth: .infinity, alignment: .leading)
-                    } else if !mac.isLinux, !Machines.biggerDisks(than: mac.diskBytes).isEmpty {
-                        Menu {
-                            ForEach(Machines.biggerDisks(than: mac.diskBytes), id: \.self) { gb in Button("\(gb) GB") { growTo = gb } }
-                        } label: {
-                            HStack {
-                                Text("Make Disk Bigger…").font(.system(size: 16)).foregroundStyle(Desk.accentLight)
-                                Spacer()
-                            }
-                        }
-                        .disabled(machines.exporting != nil)
-                    }
-                    if grew {
-                        Text("Now start the Mac, open Terminal and run this, so macOS uses the new space:\n\ndiskutil apfs resizeContainer disk0s2 0")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(17)
-                .deskCard()
-
+                nameSection
+                memorySection
+                processorsSection
+                soundSection
+                aboutSection
+                screenSection
+                storageSection
                 DeskHeading("Manage")
                 manage
             }
@@ -188,6 +57,182 @@ struct MacSettingsView: View {
             }
         } message: {
             Text("Its disk is removed from this \(Device.name).")
+        }
+    }
+
+    /// One card each, rather than 170 lines in body: the single ViewBuilder expression was more than Swift 6's
+    /// type checker would solve -- it gave up on this view at MacSettingsView.swift:124, naming a plain property
+    /// read, which is the signature of a budget spent on the size of the expression. Each section below is now
+    /// its own expression; the layout is unchanged (every section is a zero-spacing VStack, as the cards were).
+    private var nameSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Name")
+            TextField("Name", text: $mac.name)
+                .font(.system(size: 16))
+                .submitLabel(.done)
+                .padding(.horizontal, 17)
+                .padding(.vertical, 14)
+                .deskCard()
+                .onSubmit(save)
+        }
+    }
+
+    /// The Memory card.
+    private var memorySection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Memory")
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
+                    Spacer()
+                    Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
+                }
+                Stepper("Memory", value: memoryGB, in: Device.memoryChoices)
+                    .font(.system(size: 16))
+                if let note = Device.memoryNote(memoryGBShown) {
+                    Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
+                }
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The Processors card.
+    private var processorsSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Processors")
+            Stepper(value: $cpus, in: 1...6) {
+                HStack {
+                    Text("CPUs").font(.system(size: 16))
+                    Spacer()
+                    Text("\(cpus)").font(.system(size: 16, weight: .semibold))
+                }
+            }
+            .padding(.horizontal, 17)
+            .padding(.vertical, 10)
+            .deskCard()
+            Text("3 is the quickest on an iPad: a fourth and fifth CPU thread each leave their translated code for the host a thousand times a second and mostly take time from the cores that translate and draw. More CPUs only help work that keeps several cores busy at once.")
+                .font(.system(size: 13)).foregroundStyle(Desk.dim)
+        }
+    }
+
+    /// The Sound card.
+    private var soundSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Sound")
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: soundOn) {
+                    Text("Mac audio output").font(.system(size: 16))
+                }
+                Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
+                    DisclosureGroup("Keep sound on in Sequoia") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
+                            Button("Copy audio tool to Shared") { copyAudioTool(tool) }
+                            if let audioToolMessage {
+                                Text(audioToolMessage)
+                            }
+                            Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
+                            Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh apply")
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text("To undo, run the same command with restore in place of apply and restart.")
+                        }
+                        .padding(.top, 8)
+                        .font(.footnote)
+                    }
+                    .font(.system(size: 15))
+                }
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The About This Mac card.
+    private var aboutSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("About This Mac")
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: reportsHostIdentity) {
+                    Text("Report this \(Device.name)").font(.system(size: 16))
+                }
+                Text(reportedIdentity)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                if mac.reportHostIdentity == true {
+                    Toggle(isOn: reportsHostModelID) {
+                        Text("Also report a model identifier").font(.system(size: 16))
+                    }
+                    Text(modelReport)
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                }
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The Screen card.
+    private var screenSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Screen")
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Screen", selection: screenChoice) {
+                    if Device.isPad {
+                        Text("Retina").tag("retina")
+                    }
+                    Text("16:9 Retina").tag("wideRetina")
+                    if Device.isPad {
+                        Text("Performance").tag("performance")
+                        Text("Fit this \(Device.name)").tag("fit")
+                    }
+                    Text("16:9").tag("wide")
+                }
+                .pickerStyle(.segmented)
+                Text(screenSummary)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The Storage card.
+    private var storageSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Storage")
+            VStack(spacing: 11) {
+                HStack {
+                    Text("\(ByteText.floored(mac.bytesUsed)) used").font(.system(size: 16))
+                    Spacer()
+                    Text("of \(ByteText.floored(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
+                }
+                DeskBar(fraction: diskUsedFraction)
+                if machines.growing != nil {
+                    Text("Making the disk bigger… keep Henge open").font(.system(size: 15)).frame(maxWidth: .infinity, alignment: .leading)
+                } else if !mac.isLinux, !Machines.biggerDisks(than: mac.diskBytes).isEmpty {
+                    Menu {
+                        ForEach(Machines.biggerDisks(than: mac.diskBytes), id: \.self) { gb in Button("\(gb) GB") { growTo = gb } }
+                    } label: {
+                        HStack {
+                            Text("Make Disk Bigger…").font(.system(size: 16)).foregroundStyle(Desk.accentLight)
+                            Spacer()
+                        }
+                    }
+                    .disabled(machines.exporting != nil)
+                }
+                if grew {
+                    Text("Now start the Mac, open Terminal and run this, so macOS uses the new space:\n\ndiskutil apfs resizeContainer disk0s2 0")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(17)
+            .deskCard()
         }
     }
 
