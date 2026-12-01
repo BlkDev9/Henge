@@ -26,8 +26,10 @@ trackpad mode. Transport timeouts retry after the helper reconnects.
 Details › Touch input names the last state, and Henge's log carries every change as a
 `native touch:` line with the helper's epoch. If it says the touch helper did not
 respond, the sharing agent is running but its companion is not: run the Helper Update
-Command again, then log out and back in so the LaunchAgent starts the new bundle (or
-`launchctl kickstart -k gui/$(id -u)/com.henge.agent`). If it says the Mac could not
+Command again, which enables the LaunchAgent as well as bootstrapping it — macOS keeps
+a disabled override for a label across logins, and then the helper never starts with
+the system even though loading its plist by hand works (allow Henge under System
+Settings, General, Login Items if it was refused there). If it says the Mac could not
 connect its touchscreen, the USB half failed: in the Mac,
 `log show --last 5m --predicate 'process == "henge-touch-agent"'` has the helper's own
 reason (`setup failed: …`), and the engine's side is in Henge's log as

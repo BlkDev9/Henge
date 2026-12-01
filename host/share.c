@@ -588,6 +588,10 @@ static const char install_script[] =
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
     "mkdir -p \"$D\" \"$HOME/Library/LaunchAgents\"\n"
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
+    /* macOS keeps a disabled override for a label across logins (a background item that was
+       not allowed), and bootstrap then silently never starts it again: manually loading the
+       plist was the only thing that worked. enable writes the override back to "on". */
+    "launchctl enable \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || true\n"
     "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
     "A=\"$D/henge-agent\"\n"
@@ -618,7 +622,7 @@ static const char install_script[] =
     /* bootstrap refuses when the label is already loaded, and an agent that predates the
        touch companion then keeps running and never launches it. kickstart -k restarts
        whatever is loaded, with the plist and binary just written. */
-    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || echo 'Could not start the sharing helper: log out and back in, then run this again.'\n"
+    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl load -w \"$P\" 2>/dev/null || launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || echo 'Could not start the sharing helper: allow Henge in System Settings, General, Login Items, then run this again.'\n"
     "if [ ! -x \"$D/Henge Touch Agent.app/Contents/MacOS/henge-touch-agent\" ]; then\n"
     "  echo 'The touch helper did not install: this build carries no signed Henge Touch Agent.app.'\n"
     "else\n"
