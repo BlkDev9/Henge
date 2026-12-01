@@ -128,7 +128,7 @@ struct MacSettingsView: View {
                         Text("16:9").tag("wide")
                     }
                     .pickerStyle(.segmented)
-                    Text("\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
+                    Text(screenSummary)
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 .padding(17)
@@ -181,7 +181,7 @@ struct MacSettingsView: View {
             case .failure(let error): machines.lastError = error.localizedDescription
             }
         }
-        .confirmationDialog("Make the disk \(growTo ?? 0) GB?", isPresented: Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } }), titleVisibility: .visible, presenting: growTo) { gb in
+        .confirmationDialog(growPrompt, isPresented: showingGrow, titleVisibility: .visible, presenting: growTo) { gb in
             Button("Make it \(gb) GB") {
                 machines.grow(mac, toGB: gb) { if let bigger = $0 { mac.diskBytes = bigger.diskBytes; grew = true } }
             }
@@ -275,6 +275,22 @@ struct MacSettingsView: View {
     /// max(mac.diskBytes, 1) and the condition below agree on every Int64, negative sizes included.
     private var diskUsedFraction: Double {
         Double(mac.bytesUsed) / Double(mac.diskBytes > 0 ? mac.diskBytes : 1)
+    }
+
+    /// The disk-size dialog's title and its flag. Both hoisted: an interpolation with a nil-coalesce plus an inline
+    /// Binding, passed among confirmationDialog's overloads and two trailing closures, is the same shape that timed the
+    /// type checker out at line 136, and it is the last such expression left in this view.
+    private var growPrompt: String { "Make the disk \(growTo ?? 0) GB?" }
+    private var showingGrow: Binding<Bool> {
+        Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } })
+    }
+
+    /// The paragraph under the Screen picker: the size, what 16:9 Retina costs in pixels and speed, the iPad-only note
+    /// on Performance, and when the change takes effect. Hoisted for the same reason as reportedIdentity: as one
+    /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
+    private var screenSummary: String {
+        let performance = Device.isPad ? "Performance renders about 30% fewer pixels. " : ""
+        return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
     }
 
     /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
