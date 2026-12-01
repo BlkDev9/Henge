@@ -36,6 +36,19 @@ Every change keeps its original author in the git history.
   involved. The screen stays a trackpad until a helper is ready, falls back to it whenever
   native touch is unavailable, and Details names the reason.
 
+### Native touch starts, and comes back
+- The sharing helper launched the Mac's touch companion once and never again. When the companion
+  went away (a guest reboot or a controller reset closes its end of the pipe), the helper kept
+  forwarding touch requests into a closed pipe: the engine waited out its 5 s, Details said the
+  touch helper did not answer, and every later attempt failed the same way until the helper was
+  restarted by hand. `tools/henge-agent.m` now supervises it: started again 1 s after it stops,
+  doubling to 30 s, and back to 1 s once a run has lasted a minute, so a crash loop settles down
+  and a guest reboot recovers at once.
+- A Mac whose sharing helper was never started at login had no way to say so. The app could only
+  see that the helper never connected, and Details said touch "connects after you close Details".
+  The set up script now checks that `com.henge.agent` is loaded after loading it and says so in
+  Terminal, and Details > Touch input names the sharing helper as the missing half and offers the
+  Set Up command beside the touch state.
 ### Processors
 - **3 CPUs by default**, not 4: a Mac started at 5 CPUs on an iPad Pro M4 had every CPU thread
   running only 33% of the interval (henge.log: `cpu thread ran 33%`, `kick all 795/s`, 1.5K TLBI

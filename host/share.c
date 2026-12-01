@@ -623,6 +623,11 @@ static const char install_script[] =
        touch companion then keeps running and never launches it. kickstart -k restarts
        whatever is loaded, with the plist and binary just written. */
     "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl load -w \"$P\" 2>/dev/null || launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || echo 'Could not start the sharing helper: allow Henge in System Settings, General, Login Items, then run this again.'\n"
+    /* A label that is not even loaded is the case the app cannot name: it only ever sees that
+       the helper never connected, and waits. Said here, while the person is in Terminal. */
+    "if ! launchctl print \"gui/$(id -u)/com.henge.agent\" >/dev/null 2>&1; then\n"
+    "  echo 'The sharing helper is still not loaded: System Settings, General, Login Items, allow Henge, then run this again.'\n"
+    "fi\n"
     "if [ ! -x \"$D/Henge Touch Agent.app/Contents/MacOS/henge-touch-agent\" ]; then\n"
     "  echo 'The touch helper did not install: this build carries no signed Henge Touch Agent.app.'\n"
     "else\n"

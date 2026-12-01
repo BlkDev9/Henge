@@ -130,14 +130,14 @@ static void keepMounted(void) {
 // The companion shares this helper's existing private connection. Keep its
 // protocol bounded and forward only touch endpoints; it never needs its own
 // network access, listening socket, or restricted HID entitlement.
-static void launchTouchCompanion(NSString *companion) {
+static NSTask *launchTouchCompanion(NSString *companion) {
     NSTask *touch = [NSTask new];
     NSPipe *commands = [NSPipe pipe], *replies = [NSPipe pipe];
     touch.executableURL = [NSURL fileURLWithPath:companion];
     touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()], @"--stdio"];
     touch.standardInput = replies;
     touch.standardOutput = commands;
-    if (![touch launchAndReturnError:NULL]) { NSLog(@"Henge sharing: touch companion did not launch"); return; }
+    if (![touch launchAndReturnError:NULL]) { NSLog(@"Henge sharing: touch companion did not launch"); return nil; }
     [commands.fileHandleForWriting closeAndReturnError:NULL];
     [replies.fileHandleForReading closeAndReturnError:NULL];
     NSLock *outputLock = [NSLock new];
@@ -186,6 +186,24 @@ static void launchTouchCompanion(NSString *companion) {
         [output closeAndReturnError:NULL];
         [outputLock unlock];
     }];
+    return touch;
+}
+
+// The companion goes away when the guest's USB side resets (a guest reboot, a controller reset) or
+// when it crashes. This helper launched it once, and after that it forwarded touch requests into a
+// closed pipe: the engine waited out its 5 s, wrote "the Mac's touch helper did not answer", and
+// every later attempt failed the same way until the whole helper was restarted by hand.
+static void superviseTouchCompanion(NSString *companion) {
+    for (unsigned delay = 1;;) {
+        NSTimeInterval started = NSDate.date.timeIntervalSinceReferenceDate;
+        NSTask *touch = launchTouchCompanion(companion);
+        if (touch) [touch waitUntilExit];
+        NSTimeInterval ran = NSDate.date.timeIntervalSinceReferenceDate - started;
+        if (ran > 60) delay = 1; // it worked for a while: a stop now is not a crash loop
+        NSLog(@"Henge sharing: touch companion stopped after %.0f s; starting it again in %u s", ran, delay);
+        sleep(delay);
+        if (delay < 30) delay *= 2;
+    }
 }
 
 int main(void) {
@@ -201,7 +219,9 @@ int main(void) {
         NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
         if (@available(macOS 15.0, *)) {
             if ([NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
-                launchTouchCompanion(companion);
+                // On its own thread, and for as long as this helper runs: the companion is not a
+                // one-shot, and nothing outside this helper restarts it.
+                [NSThread detachNewThreadWithBlock:^{ superviseTouchCompanion(companion); }];
             } else {
                 // Details › Touch input then says the helper did not respond; this says why.
                 NSLog(@"Henge sharing: no touch companion next to %@", directory);

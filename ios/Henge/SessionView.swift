@@ -540,12 +540,24 @@ struct SessionView: View {
                     Text("Requires macOS 27.2 or later and the updated Henge sharing helper. Allow Local Network for Henge Sharing Agent if macOS asks. If unavailable, the screen continues to work as a trackpad.")
                         .font(.footnote).foregroundStyle(.secondary)
                     switch nativeTouch.status {
+                    case 1: Text(helperRunning
+                        ? "Waiting for the Mac's touch helper to answer. The first connection can take a few seconds."
+                        : "The Mac's sharing helper is not running, so native touch cannot start. Type the Set Up command on the Mac once, then allow Henge in Login Items when macOS asks.")
                     case 2: Text("Native touch is ready.")
                     case 3: Text("This guest needs macOS 27.2 or later. Using trackpad.")
                     case 4: Text("Allow Accessibility for henge-touch-agent in the Mac. Using trackpad.")
                     case 5: Text("The Mac could not connect its touchscreen. Update the helper and try again. Using trackpad.")
                     case 6: Text("The touch helper did not respond. Retrying automatically while you use the trackpad.")
                     default: Text("Trackpad is active. Native touch connects after you close Details.")
+                    }
+                    if !helperRunning {
+                        Button("Type the Set Up Command") {
+                            showDetails = false
+                            Task {
+                                try? await Task.sleep(for: .milliseconds(600))
+                                await Sharing.typeSetUpCommand()
+                            }
+                        }
                     }
                     Button("Type the Helper Update Command") {
                         showDetails = false
