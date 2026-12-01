@@ -615,7 +615,20 @@ static const char install_script[] =
     "<key>ProcessType</key><string>Background</string>\n"
     "</dict></plist>\n"
     "EOF\n"
-    "launchctl bootstrap \"gui/$(id -u)\" \"$P\"\n"
+    /* bootstrap refuses when the label is already loaded, and an agent that predates the
+       touch companion then keeps running and never launches it. kickstart -k restarts
+       whatever is loaded, with the plist and binary just written. */
+    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || echo 'Could not start the sharing helper: log out and back in, then run this again.'\n"
+    "if [ ! -x \"$D/Henge Touch Agent.app/Contents/MacOS/henge-touch-agent\" ]; then\n"
+    "  echo 'The touch helper did not install: this build carries no signed Henge Touch Agent.app.'\n"
+    "else\n"
+    "  sleep 3\n"
+    "  if pgrep -f 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' >/dev/null 2>&1; then\n"
+    "    echo 'Native touch helper is running.'\n"
+    "  else\n"
+    "    echo 'Native touch helper is not running: log out and back in, then run this command again.'\n"
+    "  fi\n"
+    "fi\n"
     "echo 'Henge is set up. You can close this window.'\n";
 
 /* What "curl -s http://10.0.2.4/.henge/lighten | sh" runs in macOS: less background work and drawing, for a Mac

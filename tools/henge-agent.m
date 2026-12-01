@@ -137,7 +137,7 @@ static void launchTouchCompanion(NSString *companion) {
     touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()], @"--stdio"];
     touch.standardInput = replies;
     touch.standardOutput = commands;
-    if (![touch launchAndReturnError:NULL]) return;
+    if (![touch launchAndReturnError:NULL]) { NSLog(@"Henge sharing: touch companion did not launch"); return; }
     [commands.fileHandleForWriting closeAndReturnError:NULL];
     [replies.fileHandleForReading closeAndReturnError:NULL];
     NSLock *outputLock = [NSLock new];
@@ -202,6 +202,9 @@ int main(void) {
         if (@available(macOS 15.0, *)) {
             if ([NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
                 launchTouchCompanion(companion);
+            } else {
+                // Details › Touch input then says the helper did not respond; this says why.
+                NSLog(@"Henge sharing: no touch companion next to %@", directory);
             }
         }
         lastChange = NSPasteboard.generalPasteboard.changeCount;

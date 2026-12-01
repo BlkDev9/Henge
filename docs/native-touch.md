@@ -33,7 +33,8 @@ connect its touchscreen, the USB half failed: in the Mac,
 reason (`setup failed: …`), and the engine's side is in Henge's log as
 `hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
 that show the guest enumerating the device. A setup that times out is retried three
-times before the state stays put.
+times before the state stays put. The helper update command itself now ends by saying
+whether the companion is running, and the sharing agent logs when it cannot find it.
 
 ## Behaviour
 
