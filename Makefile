@@ -182,7 +182,13 @@ $(B):
 clean:
 	rm -rf $(B)
 
-.PHONY: all test clean
+# A name defined twice where both copies compile -- what a merge does when it keeps a function, a case
+# label or a property from both sides -- is a compile error, and the archive build stops at the first
+# one after the whole engine has compiled. tools/check_merge_duplicates.py lists them all in a second.
+merge-check:
+	python3 tools/check_merge_duplicates.py
+
+.PHONY: all test clean merge-check
 
 # ---- iOS: the engine as a static library for the Henge app (ios/) ----
 # make ios-lib -> build/ios/libhengevm.a. Networking links the arm64 iOS builds

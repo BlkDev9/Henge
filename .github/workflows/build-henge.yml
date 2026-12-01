@@ -38,6 +38,12 @@ jobs:
         with:
           path: Henge
 
+      # A merge that kept both sides of a function, a case label or a property stops the archive
+      # build at the first copy, minutes in. Find them all in a second, before Husk's builds start.
+      - name: Check for duplicate definitions
+        working-directory: Henge
+        run: python3 tools/check_merge_duplicates.py
+
       # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
       # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
       # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the

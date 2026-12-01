@@ -12,6 +12,10 @@ TROLLSTORE=false
 OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else (a trial build that must not replace the one on the Desktop)
 [ "$TROLLSTORE" = true ] && OUT="$HOME/Desktop/Henge.tipa"
 [ -d "$IOS/deps/StikJIT.xcframework" ] || "$IOS/scripts/fetch_deps.sh"
+# A merge that kept both sides of a function, a case label or a property fails the build below at the
+# first copy, after everything before it has compiled. This lists every one of them in a second. It
+# exits non-zero, and set -e stops here: nothing is packaged from a tree that cannot compile.
+python3 "$IOS/../tools/check_merge_duplicates.py"
 cd "$IOS"
 # Which code and which Xcode produced the log below: a failure is only worth chasing on the build you meant to make.
 echo "==> building $(git -C "$IOS/.." rev-parse --short=12 HEAD 2>/dev/null || echo unknown) with $(xcodebuild -version | head -1)"
