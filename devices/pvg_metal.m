@@ -1339,22 +1339,46 @@ static void sync_iosurface(HvObject *s) {
 
 /* A surface (IOSurface in the guest): a texture over its guest pages, so the
    guest's CPU and the GPU see the same pixels, as they do through a real one.
-   {mapping id, tag, size, ref, description}. Its descriptor: page list at +0,
-   first-page offset +0x60, allocation +0x18, bytes per row +0x30. The list is a
-   page table, as ParavirtualizedGraphics reads it (-[PGIOSurfaceHostDevice
-   mapSurface:]): each 32-bit entry is a 16 KB page number << 2 with two flag bits,
-   01 for a page and 11 for a table page. Up to 4096 pages the list page holds the
-   surface's pages; past that it holds up to 4096 table pages of 4096 pages each. */
-enum { SURFACE_TABLE_ENTRIES = 0x4000 / sizeof(uint32_t) };
-static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64_t n, uint64_t first_page) {
-    if (!(list & 1) || n > (uint64_t)SURFACE_TABLE_ENTRIES * SURFACE_TABLE_ENTRIES) return NULL;
-    const uint32_t *root = hv_pvg_lite_phys(lite, (uint64_t)(list >> 2) << 14, 0x4000);
-    if (!root || n <= SURFACE_TABLE_ENTRIES) return root;
-    uint32_t table = root[first_page / SURFACE_TABLE_ENTRIES];
-    if ((table & 3) != 3) return NULL;
-    return hv_pvg_lite_phys(lite, (uint64_t)(table >> 2) << 14, 0x4000);
+   {mapping id, tag, size, ref, description}. Its descriptor: page list at +0
+   (physical >> 12, bit 0 present, one per 16 KB), first-page offset +0x60,
+   allocation +0x18, bytes per row +0x30. */
+/* A surface's page entries, one per 16 KB page (malloc'd; 0 where none), or NULL. The descriptor's list names
+   (physical >> 12, bit 0 present) a page of 32-bit entries. One list page holds 4096 of them (64 MB of surface);
+   a bigger surface (4608x4608 RGBA is 5184 pages, 4896x4896 5853) has a two-level list: the descriptor names a
+   directory whose entries (bits 0 and 1 set) name list pages of 4096 entries each, the rest of it zero. Read as one
+   flat list, everything past the directory's first 16 KB is whatever memory follows it, and those words, taken
+   for page numbers, put random guest pages (kernel code among them) under a surface the GPU draws over. */
+static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
+    if (!(list & 1) || !n) return NULL;
+    uint32_t *out = calloc(n, 4);
+    if (!out) return NULL;
+    uint64_t at = (uint64_t)(list & ~1u) << 12;
+    if (n <= 4096) {
+        const uint32_t *p = hv_pvg_lite_phys(lite, at, n * 4);
+        if (!p) {
+            free(out);
+            return NULL;
+        }
+        memcpy(out, p, n * 4);
+        return out;
+    }
+    uint64_t lists = (n + 4095) / 4096;
+    const uint32_t *dir = hv_pvg_lite_phys(lite, at, lists * 4);
+    if (!dir) {
+        free(out);
+        return NULL;
+    }
+    for (uint64_t k = 0; k < lists; k++) {
+        uint32_t d = dir[k];
+        if ((d & 3) != 3) continue; /* none (or not a list page): those pages stay absent */
+        uint64_t count = n - k * 4096 < 4096 ? n - k * 4096 : 4096;
+        const uint32_t *p = hv_pvg_lite_phys(lite, (uint64_t)(d & ~3u) << 12, count * 4);
+        if (p) memcpy(out + k * 4096, p, count * 4);
+    }
+    return out;
 }
-/* A guest surface (IOSurface) from its description: its pages in one host buffer, every plane's views on them. */
+
+/* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes). */
 - (HvObject *)newSurface:(uint64_t)mapping {
     NSNumber *key = @(mapping);
     HvObject *surface = nil;
@@ -1399,28 +1423,21 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
     uint64_t n = surface->length >> 14;
-    vm_address_t address = 0;
-    const uint32_t *table = n ? surface_page_table(lite, list, n, 0) : NULL;
-    uint32_t page0 = table ? table[0] : 0;
-    if ((page0 & 3) != 1 || vm_allocate(mach_task_self(), &address, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    vm_address_t base = 0;
+    uint32_t *pages = surface_pages(lite, list, n);
+    if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        free(pages);
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)address;
-    uint32_t pages[256];
-    for (uint64_t start = 0; start < n; start += SURFACE_TABLE_ENTRIES) {
-        if (start) table = surface_page_table(lite, list, n, start);
-        if (!table) continue; /* Missing leaf: vm_allocate already zeroed its pages. */
-        uint64_t end = MIN(n - start, SURFACE_TABLE_ENTRIES);
-        for (uint64_t i = 0; i < end;) {
-            uint64_t count = MIN(end - i, sizeof pages / sizeof pages[0]);
-            for (uint64_t k = 0; k < count; k++) {
-                uint32_t entry = table[i + k];
-                pages[k] = (entry & 3) == 1 ? entry >> 2 : 0;
-            }
-            map_guest_pages(lite, address + ((start + i) << 14), pages, count);
-            i += count;
-        }
+    surface->mapped = (uint8_t *)base;
+    for (uint64_t i = 0; i < n; i++) {
+        if (!(pages[i] & 1)) continue;
+        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
+        if (!src) continue;
+        vm_address_t to = base + (i << 14);
+        vm_prot_t cur, max;
+        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
     }
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
@@ -1430,7 +1447,7 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
         surface->alloc = alloc;
         surface->planar_compact = compact;
         surface->planar_desc = [NSData dataWithBytes:desc length:compact ? 0x200 : 0x400]; /* the whole slot */
-        surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", page0 & ~3u, surface->fourcc,
+        surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", pages[0] & ~1u, surface->fourcc,
                                 (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)alloc];
         plane_layout(surface, desc, compact);
         /* Each plane is drawn and read through a view of its own (R8, RG8, BGR10...), so a view can sit on the
@@ -1444,10 +1461,9 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
         if (copy_all < 0) copy_all = getenv("HV_PVG_PLANAR_COPY") != NULL;
         if (copy_all || !surface->mapping_in_buffer) [self newIOSurface:surface mapping:mapping];
     }
-    if (surfaces_mapped++ < 8 || dump) {
-        fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
-    }
-    return surface;
+    free(pages);
+    fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
+        return surface;
 }
 
 /* The surface under a mapping id as the guest describes it now. macOS 14's driver reuses ids for new surfaces
@@ -3699,13 +3715,13 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
 
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     HvReplay *r = (__bridge HvReplay *)m;
-    dispatch_group_enter(r->completions); /* destroy/quiesce must drain this callback too */
+    dispatch_group_enter(r->completions); /* so a quiesce waits for it too */
     dispatch_async(r->worker, ^{
+        /* Everything before this on the worker has been encoded and committed by now; the queue's command buffers
+           finish in order, so this empty one finishes after all of them. */
         @autoreleasepool {
-            /* The worker has submitted all earlier work. An empty command
-               buffer on the same Metal queue completes after those writes. */
             id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
-            if (!cb) {
+            if (!cb) { /* no GPU work can be under way */
                 hv_pvg_lite_mapper_done(lite, index);
                 dispatch_group_leave(r->completions);
                 return;

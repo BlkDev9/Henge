@@ -92,8 +92,8 @@ struct HvPvgLite {
     int vblank_enabled;
     uint64_t next_vblank;
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
-    uint64_t mapper_seen;    /* entries already handed to Metal, device lock held */
-    uint32_t mapper_waiting; /* GPU completions still holding the guest's pages */
+    uint64_t mapper_seen;    /* mapper entries handed over already (their unmaps given to Metal) */
+    uint32_t mapper_waiting; /* mapper completions waiting for the GPU (do_mapper) */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -726,10 +726,9 @@ static void do_mapper(HvPvgLite *p) {
     HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
     uint64_t want = p->io_regs[0x18 / 8];
     if (metal) {
-        uint64_t ring = p->io_regs[0], size = p->io_regs[0x8 / 8];
-        uint64_t done = __atomic_load_n(&p->io_regs[0x20 / 8], __ATOMIC_ACQUIRE);
+        uint64_t ring = p->io_regs[0], size = p->io_regs[0x8 / 8], done = __atomic_load_n(&p->io_regs[0x20 / 8], __ATOMIC_ACQUIRE);
         uint64_t from = p->mapper_seen;
-        if ((int64_t)(from - done) < 0 || (int64_t)(from - want) > 0) from = done;
+        if ((int64_t)(from - done) < 0 || (int64_t)(from - want) > 0) from = done; /* the ring was set up again */
         if (from == want && __atomic_load_n(&p->mapper_waiting, __ATOMIC_ACQUIRE)) return;
         int unmaps = 0;
         for (uint64_t i = from; i < want && size; i++) {
@@ -751,12 +750,12 @@ static void do_mapper(HvPvgLite *p) {
     hv_gicv3_pend(p->gic, p->iosfc_irq);
 }
 
-/* The mapper's entries up to index are done (hv_pvg_metal_after_gpu, from a completion thread); a later
-   callback must never move the ring back. */
+/* The mapper's entries up to index are done (hv_pvg_metal_after_gpu, from a completion thread). */
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) {
     uint64_t now = __atomic_load_n(&p->io_regs[0x20 / 8], __ATOMIC_ACQUIRE);
     while ((int64_t)(index - now) > 0 &&
-           !__atomic_compare_exchange_n(&p->io_regs[0x20 / 8], &now, index, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+           !__atomic_compare_exchange_n(&p->io_regs[0x20 / 8], &now, index, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
     __atomic_fetch_sub(&p->mapper_waiting, 1, __ATOMIC_ACQ_REL);
     hv_gicv3_pend(p->gic, p->iosfc_irq);
     if (p->m->ncpus == 1) hv_machine_wake(p->m);
