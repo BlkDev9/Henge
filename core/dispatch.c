@@ -61,6 +61,7 @@ void hv_flush_blocks(HvMachine *m) {
                 hv_tlb_flush(m->cpus[i]);
             }
     }
+    if (m->main_ram && m->main_ram->code_hash) hv_code_check_all(m);
     m->stats.block_flushes++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
@@ -412,6 +413,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+        if (ram->code_hash) hv_code_check_note(ram, pg);
     }
     /* HV_REVIVE: a write to a page drops its blocks, and a guest JIT rewrites pages whose functions are running all the
        time; most of those translations are made again from the same instructions. Look for a stale one of the same VA,
