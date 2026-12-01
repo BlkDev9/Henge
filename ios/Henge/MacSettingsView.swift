@@ -101,7 +101,7 @@ struct MacSettingsView: View {
                     })) {
                         Text("Report this \(Device.name)").font(.system(size: 16))
                     }
-                    Text("The Mac says it is \(Device.marketingName)\(Device.chipName.map { " with the \($0) chip" } ?? ""). Changes apply the next time this Mac starts.")
+                    Text(reportedIdentity)
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     if mac.reportHostIdentity == true {
                         Toggle(isOn: Binding(get: { mac.reportHostModelID ?? false }, set: { mac.reportHostModelID = $0; save() })) {
@@ -279,6 +279,14 @@ struct MacSettingsView: View {
             .padding(.vertical, 14)
             .contentShape(Rectangle())
         }
+    }
+
+    /// "The Mac says it is <name>[ with the <chip> chip]. Changes apply the next time this Mac starts." Built here,
+    /// outside the view body: inlined into Text's interpolation as one expression, Swift 6's type checker gave up on
+    /// it ("the compiler is unable to type-check this expression in reasonable time").
+    private var reportedIdentity: String {
+        let chip = Device.chipName.map { " with the \($0) chip" } ?? ""
+        return "The Mac says it is \(Device.marketingName)\(chip). Changes apply the next time this Mac starts."
     }
 
     private func save() {
