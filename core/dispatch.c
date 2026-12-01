@@ -381,6 +381,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
        before its code is read (so a write after that, or the IC IVAU after it,
        invalidates what we make), and without the lock (it may scan every CPU's
        TLB; two CPUs doing it at once is harmless). */
+    /* HV_SMC_FINE: counted as translating this page before its code is read, until the block's part of the page is
+       noted (hv_code_written: a write that finds neither drops nothing). */
+    __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
         __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
         m->stats.code_protects++;
@@ -395,6 +398,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
     failed = hv_translate_emit(m, &nb, code, avail) != 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
+    /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
+       finds neither the bits nor a translation under way drops nothing). */
+    if (!failed) __atomic_or_fetch(&ram->code_mask[pg], hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * (nb.ninsns ? nb.ninsns : 1)), __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
     if (failed) goto flush_unlocked;
     if (m->stats_interval) {
         m->stats.translate_ticks += mach_absolute_time() - t0;
@@ -964,6 +971,9 @@ static void print_stats(HvCpu *cpu) {
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
             (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
+        if (hv_knob[HV_K_SMCFINE])
+            fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
+                    RATE(smc_kept), RATE(flush_smc), RATE(smc_quiet), RATE(smc_atomic));
     {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);

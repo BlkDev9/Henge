@@ -413,9 +413,13 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
     }
     *host = hv_phys_ptr(cpu->m, pa, bytes);
     if (*host) {
-        /* Same rule as other writes: drop translations made from this page. */
+        /* Same rule as other writes: drop translations made from this page. The caller writes through the pointer,
+           so there is no check after the write: always (HV_SMC_FINE). */
         uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
+        if (ram->code_pages[pg]) {
+            cpu->m->stats.smc_atomic++;
+            hv_invalidate_code(cpu->m, pa);
+        }
     }
     *mmio_pa = pa;
     return 0;

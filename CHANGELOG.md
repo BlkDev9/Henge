@@ -48,6 +48,22 @@ Every change keeps its original author in the git history.
   app on purpose (`MacApps.swift` and `MacScreen.swift` are excluded in `ios/project.yml`), so
   the terminal would have no screen to open from.
 
+### A guest JIT's writes keep the rest of the page's code
+- **`HV_SMC_FINE`, on by default**: a write to a page with translated code drops its blocks only when it lands on
+  the 256-byte part their instructions came from, or while one is being translated from the page; writes elsewhere
+  in the page leave them chained and running. From `Tomba247/Henge`'s `claude/blissful-cori-6o3jo3` branch (upstream's
+  line), where a Node program on a phone wrote 530 times a second, 1.5 million stale blocks sat in the hash and 40%
+  of a CPU waited for the translation lock. A page that takes 2048 such writes is dropped anyway, so it can be
+  written inline again; atomics always drop it (`smc_atomic`); `HV_SMC_FINE=0` restores the old behaviour.
+- The check before and after the write also closes a wrong-code race that affects every guest: when the first check
+  dropped the page's blocks, another CPU could translate the old bytes under the new generation between the drop and
+  the write landing, and keep that translation. Upstream measured 88-124 runs of replaced code in 20,000 two-CPU
+  rounds. It is one load on a write to a page that has no code.
+- The stats line gains `writes to code pages/s: N kept the page's blocks (HV_SMC_FINE), M dropped them (...)`,
+  which is the number to read before deciding on `HV_REVIVE`.
+- `tests/test_exc.c` gains `smc_far`: data and a new subroutine written elsewhere in the page keep the code's blocks,
+  and rewriting the subroutine makes the new code run; with the knob off, all four writes drop the page.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's
