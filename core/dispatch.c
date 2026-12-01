@@ -15,7 +15,31 @@
 #include "sysreg.h"
 #include "translate.h"
 
+/* Code that only ever runs once (boot, first launches) takes most of a cache that a full flush
+   drops. Every 16th block of the cache is hashed into this bitmap as it is dropped, and a
+   translation that hits an entry means that code was wanted again. What is left over is the
+   ceiling for not caching a block until its second execution (HV_TIERED): the rest of the
+   dropped cache was never asked for again, and held bytes the cache could have used. */
+#define COLD_BITS (1u << 23)
+static uint64_t cold_seen[COLD_BITS / 64];
+static uint32_t cold_key(const HvBlock *b) {
+    uint64_t h = ((b->va >> 2) ^ ((uint64_t)b->flags << 40)) * 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(h >> 40) & (COLD_BITS - 1);
+}
+
 void hv_flush_blocks(HvMachine *m) {
+    /* Before anything is dropped: what the cache holds, for the reuse count in the stats. */
+    if (m->stats_interval && m->blocks) {
+        memset(cold_seen, 0, sizeof cold_seen);
+        uint32_t sampled = 0;
+        for (uint32_t i = 0; i < m->nblocks; i += 16) {
+            uint32_t k = cold_key(&m->blocks[i]);
+            cold_seen[k >> 6] |= 1ull << (k & 63);
+            sampled++;
+        }
+        m->stats.cold_sampled = sampled;
+        m->stats.cold_hits = 0;
+    }
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
     if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
         hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
@@ -204,6 +228,14 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
+        /* And was it in the cache the last flush dropped? (Each entry counts once.) */
+        if (m->stats.cold_sampled) {
+            uint32_t ck = cold_key(&nb);
+            if (cold_seen[ck >> 6] >> (ck & 63) & 1) {
+                cold_seen[ck >> 6] &= ~(1ull << (ck & 63));
+                m->stats.cold_hits++;
+            }
+        }
     }
     m->nblocks++;
     b->next = m->hash[h];
@@ -666,6 +698,10 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
                     100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
         }
+        if (s->cold_sampled) /* the cache the last full flush dropped, see cold_seen; this runs up to the next flush */
+            fprintf(stderr, "  cache reuse so far: %llu of %llu sampled blocks of the dropped cache were wanted again (%.0f%%)\n",
+                    (unsigned long long)s->cold_hits, (unsigned long long)s->cold_sampled,
+                    100.0 * (double)s->cold_hits / (double)s->cold_sampled);
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
                         RATE(words_ool_kind[3]) + RATE(words_ool_kind[4]) + 1e-9;
