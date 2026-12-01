@@ -189,6 +189,133 @@ static void timer_mod(void *timer, int64_t expire_ms, void *opaque) {
 static void register_poll_socket(slirp_os_socket fd, void *opaque) {
     (void)opaque;
     hv_net_wait_reset(); /* a new socket can reuse an old descriptor number */
+    int buf = 1 << 20;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+}
+
+static void unregister_poll_socket(slirp_os_socket fd, void *opaque) {
+    (void)fd, (void)opaque;
+    hv_net_wait_reset();
+}
+
+static void notify(void *opaque) {
+    (void)opaque;
+    char c = 0;
+    while (write(wake_pipe[1], &c, 1) < 0 && errno == EINTR) {}
+}
+
+/* The worker drains to_host until empty. Its first frame wakes poll(). */
+static void enqueue_to_host(const uint8_t *frame, uint32_t len) {
+    pthread_mutex_lock(&to_host.mu);
+    enum PushResult result = push_locked(&to_host, frame, len);
+    pthread_mutex_unlock(&to_host.mu);
+    if (result == PUSH_FIRST) notify(NULL);
+}
+
+static int add_poll(slirp_os_socket fd, int events, void *opaque) {
+    (void)opaque;
+    if (npfd == HV_NET_MAX_POLL) return -1;
+    short ev = 0;
+    if (events & SLIRP_POLL_IN) ev |= POLLIN;
+    if (events & SLIRP_POLL_OUT) ev |= POLLOUT;
+    if (events & SLIRP_POLL_PRI) ev |= POLLPRI;
+    pfds[npfd] = (struct pollfd){fd, ev, 0};
+    return npfd++;
+}
+
+static int get_revents(int idx, void *opaque) {
+    (void)opaque;
+    short r = pfds[idx].revents;
+    int ev = 0;
+    if (r & POLLIN) ev |= SLIRP_POLL_IN;
+    if (r & POLLOUT) ev |= SLIRP_POLL_OUT;
+    if (r & POLLPRI) ev |= SLIRP_POLL_PRI;
+    if (r & POLLERR) ev |= SLIRP_POLL_ERR;
+    if (r & POLLHUP) ev |= SLIRP_POLL_HUP;
+    return ev;
+}
+
+static const SlirpCb callbacks = {
+    .send_packet = send_packet,
+    .guest_error = guest_error,
+    .clock_get_ns = clock_get_ns,
+    .timer_free = timer_free,
+    .timer_mod = timer_mod,
+    .notify = notify,
+    .timer_new_opaque = timer_new_opaque,
+    .register_poll_socket = register_poll_socket,
+    .unregister_poll_socket = unregister_poll_socket,
+};
+
+/* ---- the network thread ---- */
+
+static void *net_thread(void *unused) {
+    (void)unused;
+    on_net_thread = 1;
+    while (!atomic_load(&stopping)) {
+        uint32_t timeout = 1000;
+        int64_t now = now_ms();
+        for (int i = 0; i < MAX_TIMERS; i++)
+            if (timers[i].used && timers[i].expire_ms >= 0) {
+                int64_t left = timers[i].expire_ms - now;
+                if (left < 0) left = 0;
+                if ((uint64_t)left < timeout) timeout = (uint32_t)left;
+            }
+        npfd = 0;
+        pfds[npfd++] = (struct pollfd){wake_pipe[0], POLLIN, 0};
+        slirp_pollfds_fill_socket(slirp, &timeout, add_poll, NULL);
+        int r = hv_net_wait(pfds, npfd, (int)timeout, &wait_stats);
+        if (pfds[0].revents & POLLIN) {
+            char buf[64];
+            /* A short read drains the pending wakes. A later write wakes poll again. */
+            ssize_t n;
+            do {
+                n = read(wake_pipe[0], buf, sizeof buf);
+            } while (n == sizeof buf || (n < 0 && errno == EINTR));
+        }
+        slirp_pollfds_poll(slirp, r < 0, get_revents, NULL);
+        now = now_ms();
+        for (int i = 0; i < MAX_TIMERS; i++)
+            if (timers[i].used && timers[i].expire_ms >= 0 && timers[i].expire_ms <= now) {
+                timers[i].expire_ms = -1;
+                slirp_handle_timer(slirp, timers[i].id, timers[i].cb_opaque);
+            }
+        /* What the guest sent since. */
+        for (;;) {
+            pthread_mutex_lock(&to_host.mu);
+            Frame f = {0, NULL};
+            if (to_host.head != to_host.tail) f = to_host.f[to_host.head++ % QUEUE];
+            pthread_mutex_unlock(&to_host.mu);
+            if (!f.data) break;
+            slirp_input(slirp, f.data, (int)f.len);
+            free(f.data);
+        }
+        wake_for_round();
+    }
+    return NULL;
+}
+
+/* A DNS lookup's thread (dns_proxy.c): its answer for the guest, or the query back for libslirp. */
+static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
+    if (guest) {
+        log_frame("rx dns", frame, len);
+        enqueue_to_guest(frame, len);
+    } else enqueue_to_host(frame, len);
+}
+
+/* CPU thread: the guest sent a frame. */
+static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
+    (void)opaque;
+    hv_net_tx_frames++;
+    log_frame("tx", frame, len);
+    if (hv_dns_proxy_take(frame, len, dns_send)) return;
+    enqueue_to_host(frame, len);
+}
+
+void hv_net_poll(void) {
+    if (!net) return;
+    enum { BATCH = 64 }; /* more than a 64 KB receive buffer's worth of full segments, so a burst fills one */
     for (;;) {
         const uint8_t *frames[BATCH];
         uint8_t *ptrs[BATCH];
