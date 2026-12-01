@@ -78,6 +78,9 @@ enum Sharing {
         var sentChange = UIPasteboard.general.changeCount
         var tick = 0
         var helperWasThere = false
+        var loggedBattery = ""
+        var exactBattery: Int?
+
         var lastCPU = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), lastTime = DispatchTime.now().uptimeNanoseconds
         var busy = 0.0
         while !Task.isCancelled {
@@ -117,7 +120,19 @@ enum Sharing {
                 if now > lastTime { busy = Double(cpu &- lastCPU) / Double(now - lastTime) }
                 lastCPU = cpu
                 lastTime = now
-                henge_share_set_status(statusJSON(busy: busy))
+                if tick % 20 == 0 { /* every 10 s: the battery moves slowly */
+                    exactBattery = Battery.percent
+                    /* Both readings, when either changes: which one this iPad gives, and how often it moves. */
+                    let level = UIDevice.current.batteryLevel
+                    let exact = exactBattery.map { "\($0)%" } ?? "unavailable"
+                    let rounded = level >= 0 ? "\(Int((level * 100).rounded()))%" : "unknown"
+                    let battery = "\(exact) exact, \(rounded) from UIDevice"
+                    if battery != loggedBattery {
+                        HengeLog.log("sharing", "battery: \(battery)")
+                        loggedBattery = battery
+                    }
+                }
+                henge_share_set_status(statusJSON(busy: busy, battery: exactBattery))
             }
             tick += 1
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -125,10 +140,11 @@ enum Sharing {
     }
 
     /// For the helper's menu (tools/henge-helper.m reads these keys).
-    @MainActor static func statusJSON(busy: Double) -> String {
+    @MainActor static func statusJSON(busy: Double, battery exact: Int?) -> String {
         let device = UIDevice.current
         var status: [String: Any] = [:]
-        if device.batteryLevel >= 0 { status["battery"] = Int((device.batteryLevel * 100).rounded()) }
+        if let exact { status["battery"] = exact }
+        else if device.batteryLevel >= 0 { status["battery"] = Int((device.batteryLevel * 100).rounded()) }
         switch device.batteryState {
         case .charging: status["charging"] = "charging"
         case .full: status["charging"] = "full"
@@ -220,5 +236,33 @@ enum ClipItems {
             if let png, out.count + png.count < maxBytes { add(&out, "png", png) }
         }
         return out
+    }
+}
+
+/// The battery's charge to the percent, as the status bar shows it. UIDevice.batteryLevel comes in 5% steps (85, 80,
+/// ...), so the helper's menu sat at 85% while the iPad said 83% (2026-12-01). IOKit's power source description has
+/// the charge itself; it is looked up at run time, and nil (UIDevice then) where it isn't there or says nothing.
+enum Battery {
+    private typealias CopyInfo = @convention(c) () -> Unmanaged<CFTypeRef>?
+    private typealias CopyList = @convention(c) (CFTypeRef) -> Unmanaged<CFArray>?
+    private typealias Describe = @convention(c) (CFTypeRef, CFTypeRef) -> Unmanaged<CFDictionary>?
+
+    private static let calls: (CopyInfo, CopyList, Describe)? = {
+        guard let kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY),
+              let info = dlsym(kit, "IOPSCopyPowerSourcesInfo"), let list = dlsym(kit, "IOPSCopyPowerSourcesList"),
+              let describe = dlsym(kit, "IOPSGetPowerSourceDescription") else { return nil }
+        return (unsafeBitCast(info, to: CopyInfo.self), unsafeBitCast(list, to: CopyList.self), unsafeBitCast(describe, to: Describe.self))
+    }()
+
+    static var percent: Int? {
+        guard let (copyInfo, copyList, describe) = calls, let info = copyInfo()?.takeRetainedValue(),
+              let sources = copyList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for source in sources {
+            guard let found = describe(info, source)?.takeUnretainedValue() as? [String: Any],
+                  let current = (found["Current Capacity"] as? NSNumber)?.doubleValue,
+                  let maximum = (found["Max Capacity"] as? NSNumber)?.doubleValue, maximum > 0 else { continue }
+            return min(100, max(0, Int((current * 100 / maximum).rounded())))
+        }
+        return nil
     }
 }
