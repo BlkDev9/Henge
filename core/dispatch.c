@@ -666,6 +666,13 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
                     100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
         }
+        { /* where the out-of-line words go: what to attack, by size */
+            double to = RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) + RATE(words_ool_kind[2]) +
+                        RATE(words_ool_kind[3]) + RATE(words_ool_kind[4]) + 1e-9;
+            fprintf(stderr, "  out of line: exits %.0f%%, helper slow paths %.0f%% (page-end check %.0f%%, TLB miss %.0f%%), group copies %.0f%%\n",
+                    100 * RATE(words_ool_kind[0]) / to, 100 * RATE(words_ool_kind[1]) / to,
+                    100 * RATE(words_ool_kind[3]) / to, 100 * RATE(words_ool_kind[2]) / to, 100 * RATE(words_ool_kind[4]) / to);
+        }
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
                 RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);

@@ -1768,6 +1768,11 @@ static void emit_ool(Emit *e) {
         Ool *o = &e->ool[i];
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
+        /* Which part of the out-of-line tail this entry is: --stats says what to attack next
+           (2 TLB-miss and 3 page-end recheck overlap: a rechecked access that misses is 3). */
+        uint32_t before = e->n;
+        int why = o->recheck ? 3 : o->kind == OOL_EXIT ? 0 : o->kind == OOL_GROUP ? 4 : refill ? 2 : 1;
+#define TALLY_WORDS() do { if (e->m->stats_interval) e->m->stats.words_ool_kind[why] += e->n - before; } while (0)
         if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
@@ -1787,6 +1792,7 @@ static void emit_ool(Emit *e) {
             unspill(e, o->restore, o->nrestore);
             put(e, B_OP);
             plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 0);
+            TALLY_WORDS();
             continue;
         }
         if (refill) {
@@ -1798,6 +1804,7 @@ static void emit_ool(Emit *e) {
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, 0);
+            TALLY_WORDS();
             continue;
         }
         unspill(e, o->restore, o->nrestore);
@@ -1815,7 +1822,9 @@ static void emit_ool(Emit *e) {
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, 0);
         }
+        TALLY_WORDS();
     }
+#undef TALLY_WORDS
 }
 
 /* Find the groups (see Group) in the instructions a block may hold. Only
