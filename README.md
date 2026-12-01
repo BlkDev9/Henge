@@ -46,7 +46,7 @@ Then open the Install tab, pick macOS Sequoia 15.6.1, and keep Henge open with t
 
 ## Sharing with the Mac
 
-Do this once for each Mac: open Terminal on the Mac, then in Henge open Details and tap **Type the Set Up Command**. Press Return on the Mac, and choose Allow when macOS asks about `henge-agent` and local networks. It needs the Mac's keyboard layout to be U.S.
+Do this once for each Mac: open Terminal on the Mac, then in Henge open Details and tap **Set Up the Helper on the Mac**, under Sharing. Press Return on the Mac, and choose Allow when macOS asks about `henge-agent` and local networks. It needs the Mac's keyboard layout to be U.S.
 
 Then a Henge folder in the Mac's home folder is the same folder as Files › Henge › Shared. What you copy on the Mac is copied on the device too, and the paste button pastes from the device into the Mac.
 

@@ -47,8 +47,13 @@ Every change keeps its original author in the git history.
 - A Mac whose sharing helper was never started at login had no way to say so. The app could only
   see that the helper never connected, and Details said touch "connects after you close Details".
   The set up script now checks that `com.henge.agent` is loaded after loading it and says so in
-  Terminal, and Details > Touch input names the sharing helper as the missing half and offers the
-  Set Up command beside the touch state.
+  Terminal, and Details > Touch input names the sharing helper as the missing half.
+- Details offered three buttons that all typed the same helper command: Touch input had "Type the
+  Set Up Command" (while the helper was not running) and "Type the Helper Update Command", and
+  Sharing had another "Type the Set Up Command", two of them calling the same
+  `Sharing.typeSetUpCommand()`. There is now one, in Sharing: **Set Up the Helper on the Mac**, or
+  **Type the Helper Command Again** once the helper is connected. Its script already installs the
+  agent, the touch companion and the LaunchAgent and restarts what is loaded.
 ### Processors
 - **3 CPUs by default**, not 4: a Mac started at 5 CPUs on an iPad Pro M4 had every CPU thread
   running only 33% of the interval (henge.log: `cpu thread ran 33%`, `kick all 795/s`, 1.5K TLBI

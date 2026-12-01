@@ -11,8 +11,11 @@ unavailable.
 ## Setup
 
 1. Install a Henge build containing USB native-touch support.
-2. Focus Terminal in the guest. In Henge's Details panel, choose
-   **Touch input → Type the Helper Update Command**, then press Return.
+2. Focus Terminal in the guest. In Henge's Details panel, choose **Sharing →
+   Set Up the Helper on the Mac** (the same button reads **Type the Helper Command
+   Again** once the helper is connected), then press Return. One command installs
+   the sharing agent, the touch companion and the LaunchAgent, so there is nothing
+   else to run.
 3. Allow **Local Network** for **Henge Sharing Agent** when macOS asks. This is
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
@@ -25,8 +28,8 @@ trackpad mode. Transport timeouts retry after the helper reconnects.
 
 Details › Touch input names the last state, and Henge's log carries every change as a
 `native touch:` line with the helper's epoch. If it says the touch helper did not
-respond, the sharing agent is running but its companion is not: run the Helper Update
-Command again, which enables the LaunchAgent as well as bootstrapping it — macOS keeps
+respond, the sharing agent is running but its companion is not: run the helper command
+again from Sharing, which enables the LaunchAgent as well as bootstrapping it — macOS keeps
 a disabled override for a label across logins, and then the helper never starts with
 the system even though loading its plist by hand works (allow Henge under System
 Settings, General, Login Items if it was refused there). If it says the Mac could not

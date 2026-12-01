@@ -542,40 +542,26 @@ struct SessionView: View {
                     switch nativeTouch.status {
                     case 1: Text(helperRunning
                         ? "Waiting for the Mac's touch helper to answer. The first connection can take a few seconds."
-                        : "The Mac's sharing helper is not running, so native touch cannot start. Type the Set Up command on the Mac once, then allow Henge in Login Items when macOS asks.")
+                        : "The Mac's sharing helper is not running, so native touch cannot start. Set it up on the Mac once in Sharing, below, then allow Henge in Login Items when macOS asks.")
                     case 2: Text("Native touch is ready.")
                     case 3: Text("This guest needs macOS 27.2 or later. Using trackpad.")
                     case 4: Text("Allow Accessibility for henge-touch-agent in the Mac. Using trackpad.")
-                    case 5: Text("The Mac could not connect its touchscreen. Update the helper and try again. Using trackpad.")
+                    case 5: Text("The Mac could not connect its touchscreen. Install or update the helper again in Sharing, below. Using trackpad.")
                     case 6: Text("The touch helper did not respond. Retrying automatically while you use the trackpad.")
                     default: Text("Trackpad is active. Native touch connects after you close Details.")
-                    }
-                    if !helperRunning {
-                        Button("Type the Set Up Command") {
-                            showDetails = false
-                            Task {
-                                try? await Task.sleep(for: .milliseconds(600))
-                                await Sharing.typeSetUpCommand()
-                            }
-                        }
-                    }
-                    Button("Type the Helper Update Command") {
-                        showDetails = false
-                        Task {
-                            try? await Task.sleep(for: .milliseconds(600))
-                            await Sharing.typeSetUpCommand()
-                        }
                     }
                 }
                 Section("Sharing") {
                     LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
-                    if !helperRunning {
-                        Button("Type the Set Up Command") {
-                            showDetails = false
-                            Task {
-                                try? await Task.sleep(nanoseconds: 600_000_000)
-                                await Sharing.typeSetUpCommand()
-                            }
+                    // One button for the whole helper: the script behind it installs the agent, the
+                    // touch companion and the LaunchAgent, and restarts what is already loaded. The
+                    // Touch input section offered two more that typed this same command, so with the
+                    // helper not running three buttons did the same thing.
+                    Button(helperRunning ? "Type the Helper Command Again" : "Set Up the Helper on the Mac") {
+                        showDetails = false
+                        Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            await Sharing.typeSetUpCommand()
                         }
                     }
                     Text(helperRunning
