@@ -50,6 +50,8 @@ struct SessionView: View {
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
+    @State private var helperVersion: String?
+    @AppStorage(Sharing.sendCopiesKey) private var sendCopies = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
 
@@ -241,7 +243,7 @@ struct SessionView: View {
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
-        .task { await Sharing.followMacClipboard() }
+        .task { await Sharing.bridge() }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
@@ -520,6 +522,7 @@ struct SessionView: View {
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
+        helperVersion = Sharing.helperVersion
         log = HengeLog.recentLines(30)
     }
 
@@ -554,17 +557,24 @@ struct SessionView: View {
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("Sharing") {
-                    LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
-                    if !helperRunning {
-                        Button("Type the Set Up Command") {
+                Section("Henge Helper") {
+                    LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")
+                    if helperVersion == nil {
+                        Button(helperRunning ? "Type the Update Command" : "Type the Set Up Command") {
                             typeDetailsCommand(Sharing.setUpCommand)
                         }
                     }
-                    Text(helperRunning
-                         ? "Put files in Files, Henge, Shared to see them in the Henge folder in this Mac's home folder. What you copy on the Mac is copied here too, and the paste button pastes from here into the Mac."
-                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
+                    Text(helperVersion != nil
+                         ? "Henge Helper is in the Mac's menu bar: this iPad's battery and temperature, clipboard sync, the shared folder (Files, Henge, Shared here; the Henge folder in the Mac's home folder), Lighter macOS, audio power saving and Pause Mac. It updates itself with Henge."
+                         : (helperRunning ? "This Mac has the first, clipboard-only helper. " : "Once for each Mac. ")
+                           + "Open Terminal on the Mac, tap this, then press Return: Henge Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, audio power saving and Pause Mac. When macOS asks about Henge Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
+                    Text("What you copy on this iPad goes to the Mac's clipboard too; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }
                 }
                 Section("Lighter macOS") {
                     Button("Type the Lighter macOS Command") {

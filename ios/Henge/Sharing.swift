@@ -1,8 +1,11 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
-/// What a running Mac shares with this device: the Shared folder in Files, and the clipboard. The Mac mounts
-/// the folder and follows the clipboard through a small helper (host/share.c, tools/henge-agent.m).
+/// What a running Mac shares with this device: the Shared folder in Files, the clipboard, and this device's status.
+/// Inside the Mac, Henge Helper (tools/henge-helper.m, a menu bar app) mounts the folder, follows the clipboard, shows
+/// the battery and temperature, and can ask for the Mac to be paused (host/share.c). Macs set up before it have the
+/// first, clipboard-only helper (tools/henge-agent.m).
 enum Sharing {
     static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Shared", isDirectory: true)
@@ -26,6 +29,23 @@ enum Sharing {
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"),
                        Bundle.main.path(forResource: "guest-audio-routing", ofType: "sh"))
+        if let helper = Bundle.main.path(forResource: "henge-helper", ofType: "tar.gz"),
+           let version = try? String(contentsOfFile: Bundle.main.path(forResource: "henge-helper", ofType: "version") ?? "", encoding: .utf8) {
+            henge_vm_share_helper(helper, version.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    /// The menu bar helper's version if it was heard from lately (nil: not running, or only the first helper).
+    static var helperVersion: String? {
+        var buffer = [CChar](repeating: 0, count: 64)
+        let seen = henge_share_helper_seen(&buffer, buffer.count)
+        return seen >= 0 && seen < 40 ? String(cString: buffer) : nil
+    }
+
+    /// The version this Henge brings; a running helper with another one updates itself within a minute.
+    static var bundledHelperVersion: String? {
+        guard let path = Bundle.main.path(forResource: "henge-helper", ofType: "version") else { return nil }
+        return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The helper asks the server for news at most 25 s apart.
@@ -34,16 +54,82 @@ enum Sharing {
         return seen >= 0 && seen < 40
     }
 
-    /// What is copied on the Mac is copied here too. The other way needs the system's paste button: iOS
-    /// asks for permission whenever an app reads the clipboard on its own.
-    static func followMacClipboard() async {
+    /// "Send iPad copies to the Mac": what is copied on this device goes to the Mac's clipboard as well. iPadOS asks
+    /// each time an app reads the clipboard on its own, unless Paste from Other Apps is set to Allow for Henge.
+    static let sendCopiesKey = "henge.clipboard.sendCopies"
+
+    /// While a Mac runs: what is copied on the Mac is copied here too (text, rich text, links, images); with
+    /// sendCopiesKey, what is copied here goes to the Mac; this device's status goes to the helper's menu; and a pause
+    /// the helper asks for goes where the Home Screen's Pause Mac goes.
+    static func bridge() async {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        var sentChange = UIPasteboard.general.changeCount
+        var tick = 0
+        var lastCPU = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), lastTime = DispatchTime.now().uptimeNanoseconds
+        var busy = 0.0
         while !Task.isCancelled {
-            if let text = henge_share_take_clipboard() {
-                UIPasteboard.general.string = String(cString: text)
-                free(text)
+            var count = 0
+            if let items = henge_share_take_clipboard_items(&count) {
+                let data = Data(bytes: items, count: count)
+                free(items)
+                let parsed = ClipItems.parse(data)
+                if !parsed.isEmpty {
+                    UIPasteboard.general.setItems([ClipItems.pasteboardItem(parsed)])
+                    sentChange = UIPasteboard.general.changeCount /* ours: not to be sent back */
+                }
             }
+            if henge_share_take_requests() & 1 != 0 {
+                HengeLog.log("sharing", "the Mac's Henge Helper asked to pause")
+                NotificationCenter.default.post(name: QuickActions.pauseRequested, object: nil)
+            }
+            let board = UIPasteboard.general
+            if board.changeCount != sentChange && UserDefaults.standard.bool(forKey: sendCopiesKey)
+                && UIApplication.shared.applicationState == .active {
+                sentChange = board.changeCount /* once per change, even if iPadOS asks and the answer is no */
+                let items = ClipItems.from(board)
+                if !items.isEmpty { items.withUnsafeBytes { henge_share_set_clipboard_items($0.baseAddress, $0.count) } }
+            }
+            if tick % 4 == 0 { /* every 2 s */
+                let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), now = DispatchTime.now().uptimeNanoseconds
+                if now > lastTime { busy = Double(cpu &- lastCPU) / Double(now - lastTime) }
+                lastCPU = cpu
+                lastTime = now
+                henge_share_set_status(statusJSON(busy: busy))
+            }
+            tick += 1
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
+    }
+
+    /// For the helper's menu (tools/henge-helper.m reads these keys).
+    static func statusJSON(busy: Double) -> String {
+        let device = UIDevice.current
+        var status: [String: Any] = [:]
+        if device.batteryLevel >= 0 { status["battery"] = Int((device.batteryLevel * 100).rounded()) }
+        switch device.batteryState {
+        case .charging: status["charging"] = "charging"
+        case .full: status["charging"] = "full"
+        case .unplugged: status["charging"] = "unplugged"
+        default: status["charging"] = "unknown"
+        }
+        switch ProcessInfo.processInfo.thermalState {
+        case .fair: status["thermal"] = "fair"
+        case .serious: status["thermal"] = "serious"
+        case .critical: status["thermal"] = "critical"
+        default: status["thermal"] = "nominal"
+        }
+        let info = Bundle.main.infoDictionary
+        status["henge"] = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+        status["jit"] = henge_vm_state() == 1
+        switch henge_vm_cpu_class() {
+        case 0: status["cpus"] = "fast"
+        case 1: status["cpus"] = "efficiency"
+        case 2: status["cpus"] = "pointer"
+        default: break
+        }
+        status["busy"] = (busy * 10).rounded() / 10
+        guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Text from this device, pasted at the Mac's cursor. Without the helper it is typed, as far as the keyboard can.
@@ -57,5 +143,57 @@ enum Sharing {
                 await Keys.typeSlowly(text)
             }
         }
+    }
+}
+
+/// The clipboard as it travels to and from the Mac (host/share.h): items of a type name, a NUL, the length in decimal,
+/// a NUL and the bytes. Types: text, rtf, png, url.
+enum ClipItems {
+    static let maxBytes = 15 * 1024 * 1024 /* the server takes 16 MB */
+
+    static func parse(_ data: Data) -> [String: Data] {
+        var out: [String: Data] = [:]
+        let bytes = [UInt8](data)
+        var at = 0
+        while at < bytes.count {
+            guard let nul = bytes[at...].firstIndex(of: 0), nul > at,
+                  let nul2 = bytes[(nul + 1)...].firstIndex(of: 0),
+                  let length = Int(String(decoding: bytes[(nul + 1)..<nul2], as: UTF8.self)),
+                  length >= 0, nul2 + 1 + length <= bytes.count else { return [:] }
+            out[String(decoding: bytes[at..<nul], as: UTF8.self)] = Data(bytes[(nul2 + 1)..<(nul2 + 1 + length)])
+            at = nul2 + 1 + length
+        }
+        return out
+    }
+
+    static func add(_ out: inout Data, _ type: String, _ bytes: Data) {
+        out.append(contentsOf: Array(type.utf8) + [0] + Array(String(bytes.count).utf8) + [0])
+        out.append(bytes)
+    }
+
+    /// One pasteboard item with each representation the Mac sent.
+    static func pasteboardItem(_ items: [String: Data]) -> [String: Any] {
+        var item: [String: Any] = [:]
+        if let text = items["text"].flatMap({ String(data: $0, encoding: .utf8) }) { item[UTType.utf8PlainText.identifier] = text }
+        if let rtf = items["rtf"] { item[UTType.rtf.identifier] = rtf }
+        if let png = items["png"] { item[UTType.png.identifier] = png }
+        if let url = items["url"].flatMap({ String(data: $0, encoding: .utf8) }).flatMap(URL.init(string:)) {
+            item[UTType.url.identifier] = url
+            if item[UTType.utf8PlainText.identifier] == nil { item[UTType.utf8PlainText.identifier] = url.absoluteString }
+        }
+        return item
+    }
+
+    /// What is on this device's clipboard, as items. Reading it is what iPadOS may ask about.
+    static func from(_ board: UIPasteboard) -> Data {
+        var out = Data()
+        if let text = board.string, !text.isEmpty { add(&out, "text", Data(text.utf8)) }
+        if let rtf = board.data(forPasteboardType: UTType.rtf.identifier), out.count + rtf.count < maxBytes { add(&out, "rtf", rtf) }
+        if let url = board.url, !url.isFileURL { add(&out, "url", Data(url.absoluteString.utf8)) }
+        if board.hasImages {
+            let png = board.data(forPasteboardType: UTType.png.identifier) ?? board.image?.pngData()
+            if let png, out.count + png.count < maxBytes { add(&out, "png", png) }
+        }
+        return out
     }
 }

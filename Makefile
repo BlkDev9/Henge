@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_net_wait
+        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -57,6 +57,19 @@ $(B)/henge-agent: tools/henge-agent.m
 $(B)/henge-agent.gz: $(B)/henge-agent
 	gzip -9 -n -c $< > $@
 
+# Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
+# .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
+HELPER_SRC = tools/henge-helper.m tools/henge-helper-Info.plist
+HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
+$(B)/henge-helper.tar.gz: $(HELPER_SRC)
+	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS"
+	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wextra -O2 \
+		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit tools/henge-helper.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
+	sed 's/@VERSION@/$(HELPER_VERSION)/g' tools/henge-helper-Info.plist > "$(B)/helper/Henge Helper.app/Contents/Info.plist"
+	codesign -f -s - "$(B)/helper/Henge Helper.app"
+	COPYFILE_DISABLE=1 tar -czf $@ --uid 0 --gid 0 -C $(B)/helper "Henge Helper.app"
+	printf '%s' "$(HELPER_VERSION)" > $(B)/henge-helper.version
+
 $(B)/share.o: host/share.c host/share.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -95,6 +108,9 @@ $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(B)/test_net_wait: tests/test_net_wait.c $(B)/net_wait.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(B)/test_share: tests/test_share.c $(B)/share.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/usb_host.o

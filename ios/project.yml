@@ -115,15 +115,18 @@ targets:
         script: |
           set -e
           cd "$SRCROOT/.."
-          make build/ios/libhengevm.a build/henge-agent.gz
+          make build/ios/libhengevm.a build/henge-agent.gz build/henge-helper.tar.gz
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:
       - name: Bundle the Mac helper
-        # What runs inside macOS for the clipboard and shared folder (tools/henge-agent.m).
+        # What runs inside macOS: the menu bar app (tools/henge-helper.m) and, for a Mac set up before it, the first
+        # clipboard helper (tools/henge-agent.m).
         script: |
           set -e
           cp "$SRCROOT/../build/henge-agent.gz" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/henge-agent.gz"
+          cp "$SRCROOT/../build/henge-helper.tar.gz" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/henge-helper.tar.gz"
+          cp "$SRCROOT/../build/henge-helper.version" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/henge-helper.version"
         basedOnDependencyAnalysis: false
       - name: Embed StikJIT
         # As in Husk: the helper links StikJIT; it lives in the app's Frameworks

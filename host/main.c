@@ -554,6 +554,7 @@ static void *input_thread(void *unused) {
     for (;;) {
         char line[512];
         fseek(f, at, SEEK_SET);
+        if (hv_share_take_requests() & HV_SHARE_PAUSE) fprintf(stderr, "hengevm: the guest's Henge Helper asked to pause\n");
         if (!fgets(line, sizeof line, f) || !strchr(line, '\n')) {
             clearerr(f);
             usleep(200000);
@@ -699,11 +700,33 @@ static void *input_thread(void *unused) {
             hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
         }
         else if (!strncmp(line, "clip ", 5)) hv_share_set_clipboard(line + 5);
-        else if (!strncmp(line, "getclip", 7)) {
-            char *text = hv_share_take_clipboard();
-            fprintf(stderr, "hengevm: guest clipboard: %s (agent seen %ld s ago)\n", text ? text : "(nothing new)", hv_share_agent_seen());
-            free(text);
+        else if (!strncmp(line, "clippng ", 8)) { /* "clippng FILE": an image on the device's clipboard, with text */
+            FILE *png = fopen(line + 8, "rb");
+            static char data[8 << 20];
+            size_t got = png ? fread(data, 1, sizeof data, png) : 0;
+            if (png) fclose(png);
+            size_t n = 0;
+            char *items = hv_clip_add(NULL, &n, "text", "a picture", 9);
+            items = hv_clip_add(items, &n, "png", data, got);
+            hv_share_set_clipboard_items(items, n);
+            free(items);
         }
+        else if (!strncmp(line, "getclip", 7)) { /* what the guest copied: each item's type and size, and the text */
+            size_t n = 0, len;
+            char *items = hv_share_take_clipboard_items(&n);
+            const char *data;
+            char version[32] = "";
+            long helper = hv_share_helper_seen(version, sizeof version);
+            fprintf(stderr, "hengevm: guest clipboard:");
+            if (!items) fprintf(stderr, " (nothing new)");
+            static const char *types[] = {"text", "rtf", "url", "png"};
+            for (int k = 0; items && k < 4; k++)
+                if (hv_clip_find(items, n, types[k], &data, &len)) fprintf(stderr, " %s %zu bytes", types[k], len);
+            if (items && hv_clip_find(items, n, "text", &data, &len)) fprintf(stderr, ": %.*s", (int)(len < 200 ? len : 200), data);
+            fprintf(stderr, " (helper %s seen %ld s ago, any helper %ld s ago)\n", version, helper, hv_share_agent_seen());
+            free(items);
+        }
+        else if (!strncmp(line, "status ", 7)) hv_share_set_status(line + 7); /* "status {json}": what the helper's menu shows */
         else if (sscanf(line, "hiddown %i", &x) == 1) hv_vm_key_hid((uint8_t)x, 1);
         else if (sscanf(line, "hidup %i", &x) == 1) hv_vm_key_hid((uint8_t)x, 0);
         else if (sscanf(line, "hidkey %i", &x) == 1) {
@@ -1156,7 +1179,20 @@ int main(int argc, char **argv) {
     if (share_folder) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
-        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), NULL) == 0) hv_net_set_share_socket(sock);
+        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
+        /* HV_HELPER=build/henge-helper.tar.gz (its version from the .version file beside it): Henge Helper to install. */
+        if (getenv("HV_HELPER")) {
+            char vpath[PATH_MAX], version[64] = "";
+            snprintf(vpath, sizeof vpath, "%.*s.version", (int)(strlen(getenv("HV_HELPER")) - strlen(".tar.gz")), getenv("HV_HELPER"));
+            FILE *vf = fopen(vpath, "r");
+            if (vf) {
+                if (!fgets(version, sizeof version, vf)) version[0] = 0;
+                fclose(vf);
+            }
+            hv_share_set_helper(getenv("HV_HELPER"), version);
+        }
+        hv_share_set_status(getenv("HV_STATUS") ? getenv("HV_STATUS")
+                                                : "{\"battery\":77,\"busy\":1.2,\"charging\":\"unplugged\",\"cpus\":\"fast\",\"henge\":\"lab\",\"jit\":true,\"thermal\":\"nominal\"}");
     }
     if (hv_vm_create(&vc, err, sizeof err) != 0) {
         fprintf(stderr, "hengevm: %s\n", err);

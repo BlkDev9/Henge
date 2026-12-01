@@ -426,9 +426,25 @@ int henge_vm_guest_el0(void) {
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);
 }
+void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
+void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
+void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
+long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
+void henge_share_set_status(const char *json) { hv_share_set_status(json); }
+unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
+
+/* Efficiency cores (HvQos): the class the Mac's CPUs are in: 0 fast, 1 efficiency cores, 2 the pointer class; -1 when
+   the policy is off or no Mac runs. */
+int henge_vm_cpu_class(void) {
+    if (!lock_running()) return -1;
+    HvQos *q = &hv_vm_machine()->qos;
+    int c = q->on ? __atomic_load_n(&q->apply, __ATOMIC_RELAXED) : -1;
+    pthread_rwlock_unlock(&api_lock);
+    return c;
+}
 
 void henge_vm_set_display(uint32_t width, uint32_t height) { hv_pvg_lite_set_mode(width, height); }
 void henge_vm_display_size(uint32_t *width, uint32_t *height) { hv_pvg_lite_mode(width, height); }

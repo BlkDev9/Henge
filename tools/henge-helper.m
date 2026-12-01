@@ -1,0 +1,549 @@
+// Henge Helper: the menu bar app inside macOS on a Henge virtual Mac. It shows the iPad's battery and temperature and
+// what the emulation is doing, keeps the clipboard in step with the device (text, rich text, links and images), keeps
+// the shared folder mounted, turns Henge's macOS tweaks on and off, and asks Henge to pause the Mac (on request, or
+// offered when the iPad runs hot). It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
+// itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
+#import <AppKit/AppKit.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#ifndef HENGE_HELPER_VERSION
+#define HENGE_HELPER_VERSION "1"
+#endif
+#define HOST "10.0.2.4"
+#define CLIP_ITEMS "application/x-henge-clipboard"
+#define CLIP_MAX (15 * 1024 * 1024) /* the server takes 16 MB */
+
+// ---- talking to Henge ----
+
+static int sendAll(int fd, const void *p, size_t n) {
+    const char *c = p;
+    while (n) {
+        ssize_t w = send(fd, c, n, 0);
+        if (w <= 0) return -1;
+        c += w, n -= (size_t)w;
+    }
+    return 0;
+}
+
+// One request on its own connection. A plain socket: the server is Henge's own, and URLSession refuses plain HTTP.
+static NSData *request(NSString *method, NSString *path, NSString *type, NSData *body, int *status, unsigned long *seq) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    struct timeval timeout = {.tv_sec = 40};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(80)};
+    inet_pton(AF_INET, HOST, &addr.sin_addr);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return nil;
+    }
+    NSString *head = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: " HOST "\r\nX-Henge-Helper: " HENGE_HELPER_VERSION
+                                                 "\r\n%@Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                                                method, path, type ? [NSString stringWithFormat:@"Content-Type: %@\r\n", type] : @"",
+                                                (unsigned long)body.length];
+    const char *text = head.UTF8String;
+    if (sendAll(fd, text, strlen(text)) != 0 || (body.length && sendAll(fd, body.bytes, body.length) != 0)) {
+        close(fd);
+        return nil;
+    }
+    NSMutableData *all = [NSMutableData data];
+    char piece[65536];
+    for (;;) {
+        ssize_t got = recv(fd, piece, sizeof piece, 0);
+        if (got <= 0) break;
+        [all appendBytes:piece length:(NSUInteger)got];
+    }
+    close(fd);
+    NSRange end = [all rangeOfData:[NSData dataWithBytes:"\r\n\r\n" length:4] options:0 range:NSMakeRange(0, all.length)];
+    if (end.location == NSNotFound) return nil;
+    NSString *headers = [[NSString alloc] initWithData:[all subdataWithRange:NSMakeRange(0, end.location)] encoding:NSUTF8StringEncoding];
+    int code = 0;
+    if (!headers || sscanf(headers.UTF8String, "HTTP/1.1 %d", &code) != 1) return nil;
+    if (status) *status = code;
+    NSRange found = [headers rangeOfString:@"X-Henge-Seq: "];
+    if (found.location != NSNotFound && seq) *seq = strtoul(headers.UTF8String + NSMaxRange(found), NULL, 10);
+    NSUInteger start = NSMaxRange(end);
+    return [all subdataWithRange:NSMakeRange(start, all.length - start)];
+}
+
+// ---- the clipboard as items (host/share.h: type, NUL, length, NUL, bytes) ----
+
+static void addItem(NSMutableData *items, const char *type, NSData *data) {
+    char head[48];
+    int n = snprintf(head, sizeof head, "%s%c%lu%c", type, 0, (unsigned long)data.length, 0);
+    [items appendBytes:head length:(NSUInteger)n];
+    [items appendData:data];
+}
+
+static NSDictionary<NSString *, NSData *> *parseItems(NSData *items) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    const char *p = items.bytes, *end = p + items.length;
+    while (p < end) {
+        const char *nul = memchr(p, 0, (size_t)(end - p));
+        if (!nul) return nil;
+        const char *num = nul + 1, *nul2 = num < end ? memchr(num, 0, (size_t)(end - num)) : NULL;
+        if (!nul2) return nil;
+        unsigned long len = strtoul(num, NULL, 10);
+        const char *data = nul2 + 1;
+        if (len > (unsigned long)(end - data)) return nil;
+        out[[[NSString alloc] initWithBytes:p length:(NSUInteger)(nul - p) encoding:NSUTF8StringEncoding]] =
+            [NSData dataWithBytes:data length:len];
+        p = data + len;
+    }
+    return out;
+}
+
+// ---- the app ----
+
+@interface Helper : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property(strong) NSStatusItem *item;
+@property(strong) NSDictionary *status;
+@property(strong) NSDate *statusAt, *syncedAt;
+@property NSInteger lastChange;
+@property BOOL audioSaving, audioKnown, busy;
+@property NSString *alertedHeat;
+@end
+
+static NSString *const SyncKey = @"SyncClipboard";
+
+@implementation Helper
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{SyncKey : @YES}];
+    self.lastChange = NSPasteboard.generalPasteboard.changeCount;
+    self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    self.item.menu = [NSMenu new];
+    self.item.menu.delegate = self;
+    self.item.menu.autoenablesItems = NO; // each item says itself whether it can be used now
+    [self showStatus];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [self followStatus]; });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [self followDeviceClipboard]; });
+    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { (void)t; [self sendClipboard]; }];
+    [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) { (void)t; [self keepMounted]; [self showStatus]; }];
+    [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:^(NSTimer *t) { (void)t; [self checkForUpdate]; }];
+    [self keepMounted];
+    [self refreshAudio];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self checkForUpdate]; });
+}
+
+// ---- status ----
+
+- (void)followStatus {
+    unsigned long seq = 0;
+    for (;;) {
+        int status = 0;
+        unsigned long now = seq;
+        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/status?since=%lu", seq], nil, nil, &status, &now);
+        if (!body) {
+            sleep(5);
+            continue;
+        }
+        seq = now;
+        NSDictionary *json = status == 200 ? [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL] : nil;
+        if (![json isKindOfClass:NSDictionary.class]) { // no change in 25 s: Henge is there all the same
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.status) self.statusAt = [NSDate date];
+            });
+            continue;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.status = json;
+            self.statusAt = [NSDate date];
+            [self showStatus];
+            [self offerPauseIfHot];
+        });
+    }
+}
+
+- (BOOL)connected { return self.statusAt && -self.statusAt.timeIntervalSinceNow < 90; }
+
+- (NSString *)heat { return [self.status[@"thermal"] isKindOfClass:NSString.class] ? self.status[@"thermal"] : @"nominal"; }
+
+- (NSString *)heatLabel {
+    NSString *h = self.heat;
+    return [h isEqual:@"critical"] ? @"Very hot" : [h isEqual:@"serious"] ? @"Hot" : [h isEqual:@"fair"] ? @"Warm" : @"Normal";
+}
+
+- (NSInteger)battery {
+    NSNumber *b = self.status[@"battery"];
+    return [b isKindOfClass:NSNumber.class] ? b.integerValue : -1;
+}
+
+- (NSString *)charging { return [self.status[@"charging"] isKindOfClass:NSString.class] ? self.status[@"charging"] : @"unknown"; }
+
+- (void)showStatus {
+    NSStatusBarButton *button = self.item.button;
+    NSInteger level = self.connected ? self.battery : -1;
+    NSString *symbol;
+    if (level < 0) symbol = @"battery.0percent";
+    else if ([self.charging isEqual:@"charging"] || [self.charging isEqual:@"full"]) symbol = @"battery.100percent.bolt";
+    else symbol = level >= 88 ? @"battery.100percent" : level >= 63 ? @"battery.75percent" : level >= 38 ? @"battery.50percent"
+                : level >= 13 ? @"battery.25percent" : @"battery.0percent";
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"iPad battery"];
+    NSString *h = self.connected ? self.heat : @"nominal";
+    // Hot: orange, very hot: red. The menu bar draws a template image in its own color, so the colored one is not one.
+    NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
+    if (tint && image) image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ tint ]]];
+    image.template = tint == nil;
+    button.image = image;
+    button.imagePosition = NSImageLeading;
+    NSString *title = level >= 0 ? [NSString stringWithFormat:@" %ld%%", (long)level] : (image ? @"" : @"Henge");
+    if (tint)
+        button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
+            NSForegroundColorAttributeName : tint, NSFontAttributeName : [NSFont menuBarFontOfSize:0]
+        }];
+    else
+        button.title = title;
+    button.toolTip = self.connected ? [NSString stringWithFormat:@"iPad %ld%%, %@", (long)level, self.heatLabel.lowercaseString] : @"Henge";
+}
+
+// ---- the menu, built each time it opens ----
+
+static NSMenuItem *info(NSString *title) {
+    NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    m.enabled = NO;
+    return m;
+}
+
+- (NSMenuItem *)action:(NSString *)title selector:(SEL)selector on:(BOOL)on {
+    NSMenuItem *m = [[NSMenuItem alloc] initWithTitle:title action:selector keyEquivalent:@""];
+    m.target = self;
+    m.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    return m;
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+    if (self.connected) {
+        NSInteger level = self.battery;
+        NSString *c = self.charging;
+        NSString *power = [c isEqual:@"charging"] ? @", charging" : [c isEqual:@"full"] ? @", charged" : @"";
+        [menu addItem:info(level >= 0 ? [NSString stringWithFormat:@"iPad battery: %ld%%%@", (long)level, power] : @"iPad battery: unknown")];
+        [menu addItem:info([NSString stringWithFormat:@"iPad temperature: %@", self.heatLabel])];
+        [menu addItem:NSMenuItem.separatorItem];
+        NSString *cpus = self.status[@"cpus"];
+        NSString *mode = [cpus isEqual:@"efficiency"] ? @"on efficiency cores" : [cpus isEqual:@"pointer"] ? @"light use"
+                       : [cpus isEqual:@"fast"] ? @"full speed" : nil;
+        NSNumber *jit = self.status[@"jit"];
+        NSNumber *busy = self.status[@"busy"];
+        NSString *henge = self.status[@"henge"];
+        if ([henge isKindOfClass:NSString.class]) [menu addItem:info([NSString stringWithFormat:@"Henge %@", henge])];
+        [menu addItem:info([NSString stringWithFormat:@"JIT: %@%@", [jit isKindOfClass:NSNumber.class] && !jit.boolValue ? @"off" : @"on",
+                                                     mode ? [NSString stringWithFormat:@", Mac CPUs %@", mode] : @""])];
+        if ([busy isKindOfClass:NSNumber.class])
+            [menu addItem:info([NSString stringWithFormat:@"Emulation: %.1f iPad cores busy", busy.doubleValue])];
+    } else {
+        [menu addItem:info(@"Henge is not answering")];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    BOOL sync = [NSUserDefaults.standardUserDefaults boolForKey:SyncKey];
+    [menu addItem:[self action:@"Sync Clipboard with iPad" selector:@selector(toggleSync:) on:sync]];
+    if (sync && self.syncedAt)
+        [menu addItem:info([NSString stringWithFormat:@"Last synced %@", [NSDateFormatter localizedStringFromDate:self.syncedAt dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]])];
+    [menu addItem:[self action:@"Open Shared Folder" selector:@selector(openFolder:) on:NO]];
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *lighter = [self action:@"Lighter macOS" selector:@selector(toggleLighter:) on:self.lighter];
+    lighter.enabled = !self.busy;
+    [menu addItem:lighter];
+    NSMenuItem *audio = [self action:@"Audio Power Saving" selector:@selector(toggleAudio:) on:self.audioSaving];
+    audio.enabled = !self.busy && self.audioKnown;
+    [menu addItem:audio];
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
+    pause.enabled = self.connected;
+    [menu addItem:pause];
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:info(@"Henge Helper " HENGE_HELPER_VERSION)];
+    [menu addItem:[[NSMenuItem alloc] initWithTitle:@"Quit Henge Helper" action:@selector(terminate:) keyEquivalent:@""]];
+    [self refreshAudio];
+}
+
+// ---- pausing ----
+
+- (void)askToPause {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int status = 0;
+        request(@"POST", @"/.henge/pause", nil, nil, &status, NULL);
+    });
+}
+
+- (NSModalResponse)alert:(NSString *)title text:(NSString *)text buttons:(NSArray<NSString *> *)buttons {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *a = [NSAlert new];
+    a.messageText = title;
+    a.informativeText = text;
+    for (NSString *b in buttons) [a addButtonWithTitle:b];
+    return [a runModal];
+}
+
+- (void)pauseMac:(id)sender {
+    (void)sender;
+    if ([self alert:@"Pause this Mac?" text:@"Henge saves the Mac as it is and closes it. Resume it from Henge on the iPad to carry on where you left off."
+            buttons:@[ @"Pause Mac", @"Cancel" ]] == NSAlertFirstButtonReturn)
+        [self askToPause];
+}
+
+// Once each time the iPad gets hot (serious), and again if it gets very hot (critical); never pauses on its own.
+- (void)offerPauseIfHot {
+    NSString *h = self.heat;
+    BOOL hot = [h isEqual:@"serious"] || [h isEqual:@"critical"];
+    if (!hot) {
+        self.alertedHeat = nil;
+        return;
+    }
+    if ([self.alertedHeat isEqual:h] || ([self.alertedHeat isEqual:@"critical"] && [h isEqual:@"serious"])) return;
+    self.alertedHeat = h;
+    BOOL critical = [h isEqual:@"critical"];
+    NSString *title = critical ? @"Your iPad is very hot" : @"Your iPad is getting hot";
+    NSString *text = critical ? @"iPadOS is slowing everything down to cool it. Pausing the Mac stops the emulation until you resume it."
+                              : @"Pausing the Mac lets it cool down. Henge saves the Mac as it is; resume it from Henge to carry on.";
+    if ([self alert:title text:text buttons:@[ @"Pause Mac", @"Not Now" ]] == NSAlertFirstButtonReturn) [self askToPause];
+}
+
+// ---- the clipboard ----
+
+- (void)toggleSync:(id)sender {
+    (void)sender;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setBool:![d boolForKey:SyncKey] forKey:SyncKey];
+    self.lastChange = NSPasteboard.generalPasteboard.changeCount; // what is there now isn't news either way
+}
+
+// The device's clipboard, as it changes. The server holds each request until there is something new.
+- (void)followDeviceClipboard {
+    unsigned long seq = 0;
+    for (BOOL first = YES;; first = NO) {
+        int status = 0;
+        unsigned long now = seq;
+        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/clipboard?items=1&since=%lu", first ? ULONG_MAX >> 1 : seq],
+                               nil, nil, &status, &now);
+        if (!body) {
+            sleep(5);
+            continue;
+        }
+        BOOL news = !first && status == 200 && now != seq;
+        seq = now; // what the device had before this helper started isn't news
+        if (!news || ![NSUserDefaults.standardUserDefaults boolForKey:SyncKey]) continue;
+        NSDictionary<NSString *, NSData *> *items = parseItems(body);
+        if (!items.count) continue;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSPasteboardItem *item = [NSPasteboardItem new];
+            NSString *text = items[@"text"] ? [[NSString alloc] initWithData:items[@"text"] encoding:NSUTF8StringEncoding] : nil;
+            NSString *url = items[@"url"] ? [[NSString alloc] initWithData:items[@"url"] encoding:NSUTF8StringEncoding] : nil;
+            if (text) [item setString:text forType:NSPasteboardTypeString];
+            if (items[@"rtf"]) [item setData:items[@"rtf"] forType:NSPasteboardTypeRTF];
+            if (items[@"png"]) [item setData:items[@"png"] forType:NSPasteboardTypePNG];
+            if (url) {
+                [item setString:url forType:NSPasteboardTypeURL];
+                if (!text) [item setString:url forType:NSPasteboardTypeString];
+            }
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            [board clearContents];
+            [board writeObjects:@[ item ]];
+            self.lastChange = board.changeCount;
+            self.syncedAt = [NSDate date];
+        });
+    }
+}
+
+// The Mac's clipboard goes to the device, unless the app that copied it marked it as secret or passing.
+- (void)sendClipboard {
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    if (board.changeCount == self.lastChange) return;
+    self.lastChange = board.changeCount;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:SyncKey]) return;
+    NSArray<NSPasteboardType> *types = board.types;
+    if ([types containsObject:@"org.nspasteboard.ConcealedType"] || [types containsObject:@"org.nspasteboard.TransientType"]) return;
+    NSMutableData *items = [NSMutableData data];
+    NSString *text = [board stringForType:NSPasteboardTypeString];
+    NSData *rtf = [board dataForType:NSPasteboardTypeRTF];
+    if (!text.length && rtf.length) // rich text alone: its words too, for what pastes only plain text
+        text = [[NSAttributedString alloc] initWithRTF:rtf documentAttributes:NULL].string;
+    if (text.length) addItem(items, "text", [text dataUsingEncoding:NSUTF8StringEncoding]);
+    if (rtf.length && items.length + rtf.length < CLIP_MAX) addItem(items, "rtf", rtf);
+    NSString *url = [board stringForType:NSPasteboardTypeURL];
+    if (url.length && ![url hasPrefix:@"file:"]) addItem(items, "url", [url dataUsingEncoding:NSUTF8StringEncoding]);
+    NSData *png = [board dataForType:NSPasteboardTypePNG];
+    if (!png) {
+        NSData *tiff = [board dataForType:NSPasteboardTypeTIFF];
+        if (tiff.length && tiff.length < 4 * CLIP_MAX)
+            png = [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    }
+    if (png.length && items.length + png.length < CLIP_MAX) addItem(items, "png", png);
+    if (!items.length) return;
+    self.syncedAt = [NSDate date];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int status = 0;
+        request(@"PUT", @"/.henge/clipboard", @CLIP_ITEMS, items, &status, NULL);
+    });
+}
+
+// ---- the shared folder, at ~/Henge ----
+
+- (NSString *)mountPoint { return [NSHomeDirectory() stringByAppendingPathComponent:@"Henge"]; }
+
+- (BOOL)mounted {
+    struct stat folder, parent;
+    if (stat(self.mountPoint.fileSystemRepresentation, &folder) != 0 || stat(NSHomeDirectory().fileSystemRepresentation, &parent) != 0) return NO;
+    return folder.st_dev != parent.st_dev;
+}
+
+// mount_webdav needs an empty folder it owns, and fails harmlessly if the share is mounted already.
+- (void)keepMounted {
+    [NSFileManager.defaultManager createDirectoryAtPath:self.mountPoint withIntermediateDirectories:YES attributes:nil error:NULL];
+    if (self.mounted) return;
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/sbin/mount_webdav"];
+    task.arguments = @[ @"-S", @"-v", @"Henge", @"http://" HOST "/", self.mountPoint ];
+    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    [task launchAndReturnError:NULL];
+}
+
+- (void)openFolder:(id)sender {
+    (void)sender;
+    [self keepMounted];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:self.mountPoint isDirectory:YES]];
+    });
+}
+
+// ---- Henge's macOS tweaks ----
+
+// A shell command as this user; its output, or nil if it failed.
+static NSString *run(NSString *command) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    task.arguments = @[ @"-c", command ];
+    NSPipe *out = [NSPipe pipe];
+    task.standardOutput = out;
+    task.standardError = out;
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:NULL]) return nil;
+    NSData *data = [out.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    return task.terminationStatus == 0 ? text : nil;
+}
+
+// Lighter macOS (host/share.c, lighten_script) turns window animations off; that is how to tell it is on.
+- (BOOL)lighter {
+    NSNumber *animations = [[NSUserDefaults.standardUserDefaults persistentDomainForName:NSGlobalDomain] objectForKey:@"NSAutomaticWindowAnimationsEnabled"];
+    return animations && !animations.boolValue;
+}
+
+- (void)toggleLighter:(id)sender {
+    (void)sender;
+    BOOL on = self.lighter;
+    NSString *text = on ? @"Window and Dock animations, desktop widgets and the screen saver come back. Log out and back in for all of it to take effect."
+                        : @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go. "
+                          @"Log out and back in for all of it to take effect. Also turn on Reduce Motion and Reduce Transparency in System Settings, Accessibility.";
+    if ([self alert:on ? @"Turn off Lighter macOS?" : @"Turn on Lighter macOS?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
+        NSAlertFirstButtonReturn)
+        return;
+    self.busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *out = run([NSString stringWithFormat:@"curl --noproxy '*' -fsS http://" HOST "/.henge/%@ | /bin/sh", on ? @"unlighten" : @"lighten"]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            if (!out) [self alert:@"Henge is not answering" text:@"Lighter macOS was not changed. Try again in a moment." buttons:@[ @"OK" ]];
+        });
+    });
+}
+
+// Sequoia's smart audio routing (tools/guest-audio-routing.sh): off saves power. Reading it needs no password.
+static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -fsS http://" HOST "/.henge/audio-routing -o \"$f\" && "
+                                   @"/bin/sh \"$f\" %@; r=$?; rm -f \"$f\"; exit $r";
+
+- (void)refreshAudio {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *out = run([NSString stringWithFormat:AudioTool, @"status"]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.audioKnown = out != nil;
+            self.audioSaving = [out containsString:@"enabled: false"];
+        });
+    });
+}
+
+- (void)toggleAudio:(id)sender {
+    (void)sender;
+    BOOL on = self.audioSaving;
+    NSString *text = on ? @"Sequoia's smart audio routing comes back as it was. macOS asks for your password, and the change takes effect when the Mac restarts."
+                        : @"Sequoia's smart audio routing keeps the emulated CPUs busy. macOS asks for your password, and the change takes effect when the Mac restarts.";
+    if ([self alert:on ? @"Turn off Audio Power Saving?" : @"Turn on Audio Power Saving?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
+        NSAlertFirstButtonReturn)
+        return;
+    NSString *command = [NSString stringWithFormat:AudioTool, on ? @"restore" : @"apply"];
+    NSString *escaped = [[command stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with prompt \"Henge Helper wants to change how Sequoia routes audio.\" with administrator privileges", escaped];
+    self.busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        task.arguments = @[ @"-e", script ];
+        NSPipe *err = [NSPipe pipe];
+        task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardError = err;
+        BOOL ok = [task launchAndReturnError:NULL];
+        NSString *why = @"";
+        if (ok) {
+            why = [[NSString alloc] initWithData:[err.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
+            [task waitUntilExit];
+        }
+        ok = ok && task.terminationStatus == 0;
+        BOOL cancelled = [why containsString:@"-128"]; // the password prompt's Cancel
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            [self refreshAudio];
+            if (ok) [self alert:@"Restart the Mac to finish" text:@"Sequoia reads this setting when it starts." buttons:@[ @"OK" ]];
+            else if (!cancelled)
+                [self alert:@"Audio Power Saving was not changed" text:@"Henge did not answer, or the change failed. Try again in a moment." buttons:@[ @"OK" ]];
+        });
+    });
+}
+
+// ---- updating itself ----
+
+// When Henge brings another version: unpack it over this app and leave with an error, so launchd starts the new one.
+- (void)checkForUpdate {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int status = 0;
+        NSData *body = request(@"GET", @"/.henge/helper-version", nil, nil, &status, NULL);
+        NSString *version = status == 200 ? [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding]
+                                                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                                           : nil;
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        if (!version.length || [version isEqual:@HENGE_HELPER_VERSION] || [[d stringForKey:@"TriedVersion"] isEqual:version]) return;
+        [d setObject:version forKey:@"TriedVersion"]; // once: a package that doesn't say what it is can't loop
+        NSString *app = NSBundle.mainBundle.bundlePath;
+        if (![app hasSuffix:@".app"] || ![NSFileManager.defaultManager isWritableFileAtPath:app.stringByDeletingLastPathComponent]) return;
+        NSString *command = [NSString stringWithFormat:
+            @"set -e; T=$(mktemp -d); trap 'rm -rf \"$T\"' 0; curl --noproxy '*' -fsS http://" HOST "/.henge/helper -o \"$T/h.tgz\"; "
+            @"tar -xzf \"$T/h.tgz\" -C \"$T\"; [ -x \"$T/Henge Helper.app/Contents/MacOS/Henge Helper\" ]; "
+            @"rm -rf '%@.old'; mv '%@' '%@.old'; mv \"$T/Henge Helper.app\" '%@'; rm -rf '%@.old'",
+            app, app, app, app, app];
+        if (run(command)) exit(75);
+    });
+}
+
+@end
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        app.activationPolicy = NSApplicationActivationPolicyAccessory;
+        Helper *helper = [Helper new];
+        app.delegate = helper;
+        [app run];
+    }
+    return 0;
+}

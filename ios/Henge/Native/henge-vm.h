@@ -80,6 +80,16 @@ void henge_vm_share(const char *folder, const char *socket_path, const char *age
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
+/* The menu bar helper (tools/henge-helper.m): its package and version for the Mac to download, when it was last heard
+   from and its version, the status its menu shows (JSON), the clipboard as typed items (host/share.h), and what it asked
+   for (HV_SHARE_PAUSE = 1). */
+void henge_vm_share_helper(const char *path, const char *version);
+long henge_share_helper_seen(char *version, size_t n);
+void henge_share_set_status(const char *json);
+unsigned henge_share_take_requests(void);
+void henge_share_set_clipboard_items(const void *items, size_t n);
+void *henge_share_take_clipboard_items(size_t *n);
+int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
