@@ -42,6 +42,12 @@ Every change keeps its original author in the git history.
   posts/s), and the same Mac is markedly quicker at 3, which leaves the host a core for
   translating and drawing. The Processors stepper in a Mac's settings says so.
 
+### Engine settings
+- **Engine settings on the device** (Settings > Performance): KEY=VALUE lines in the same format as
+  `Documents/henge-env.txt`, typed on the iPad and kept with Henge's settings, so trying an engine
+  variable no longer needs a Mac and the Files app. A Mac reads them when it starts; the file, when
+  it exists, still wins.
+
 ### Screen
 - **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device: 3840×2160,
   exactly twice 16:9's 1920×1080 in each direction, so it is the same 1920×1080 desktop at 2x

@@ -1,13 +1,20 @@
 import Foundation
 
-/// Engine settings, without a rebuild. Defaults below, then the Performance settings,
-/// then Documents/henge-env.txt (KEY=VALUE per line, # comments; {Documents} in a value is that folder) overrides them all.
+/// Engine settings, without a rebuild. Defaults below, then the Performance settings, then the
+/// KEY=VALUE lines typed in Settings > Performance > Engine settings, then Documents/henge-env.txt
+/// (the same format; {Documents} in a value is that folder), which overrides them all.
 /// Applied at launch and again before each Mac starts, so changes need no relaunch.
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
     static let superblocksKey = "henge.perf.superblocks"
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
+    /// Settings > Performance > Engine settings: KEY=VALUE lines typed on the device, for the
+    /// variables henge-env.txt would hold.  The file, when present, is read afterwards and wins.
+    static let extraKey = "henge.engine.settings"
+    /// What the extra settings set last time: a line deleted in Settings is unset for the next Mac,
+    /// not left in the environment for the rest of the app's life.
+    private static var extraApplied: Set<String> = []
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -28,20 +35,32 @@ enum EngineTuning {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+        let extra = lines(d.string(forKey: extraKey) ?? "", docs: docs)
+        for (k, v) in extra { env[k] = v }
+        for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */
+        extraApplied = Set(extra.keys)
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
-            for raw in text.split(whereSeparator: \.isNewline) {
-                let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)?
-                    .trimmingCharacters(in: .whitespaces) ?? ""
-                guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
-                // {Documents} stands for this folder: its absolute path changes when Henge is reinstalled.
-                env[String(line[..<eq]).trimmingCharacters(in: .whitespaces)] = String(line[line.index(after: eq)...])
-                    .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
-            }
+            // The file is the last word: it is what a build machine copies in.  {Documents} stands
+            // for this folder, whose absolute path changes when Henge is reinstalled.
+            for (k, v) in lines(text, docs: docs) { env[k] = v }
         }
         for (k, v) in env.sorted(by: { $0.key < $1.key }) {
             setenv(k, v, 1)
             HengeLog.log("tuning", "\(k)=\(v)")
         }
+    }
+
+    /// "KEY=VALUE" lines, # comments, {Documents} for this app's Documents folder.
+    private static func lines(_ text: String, docs: URL) -> [String: String] {
+        var out: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
+            out[String(line[..<eq]).trimmingCharacters(in: .whitespaces)] = String(line[line.index(after: eq)...])
+                .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
+        }
+        return out
     }
 }
