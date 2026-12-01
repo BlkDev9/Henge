@@ -554,7 +554,10 @@ static void *input_thread(void *unused) {
     for (;;) {
         char line[512];
         fseek(f, at, SEEK_SET);
-        if (hv_share_take_requests() & HV_SHARE_PAUSE) fprintf(stderr, "hengevm: the guest's Henge Helper asked to pause\n");
+        unsigned asked = hv_share_take_requests();
+        if (asked) fprintf(stderr, "hengevm: the guest's Henge Helper asked:%s%s%s%s%s\n", asked & HV_SHARE_PAUSE ? " pause" : "",
+                           asked & HV_SHARE_SHOW_CONTROLS ? " show controls" : "", asked & HV_SHARE_HIDE_CONTROLS ? " hide controls" : "",
+                           asked & HV_SHARE_AUTOHIDE_ON ? " auto-hide on" : "", asked & HV_SHARE_AUTOHIDE_OFF ? " auto-hide off" : "");
         if (!fgets(line, sizeof line, f) || !strchr(line, '\n')) {
             clearerr(f);
             usleep(200000);

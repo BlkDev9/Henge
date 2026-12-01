@@ -29,8 +29,13 @@ long hv_share_helper_seen(char *version, size_t n);
 
 /* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
 void hv_share_set_status(const char *json);
-/* What the helper asked for since the last call (bits), once. */
+/* What the helper asked for since the last call (bits), once: pause the Mac; show or hide Henge's controls on the
+   device; hide them by themselves whenever the helper runs, or not. */
 #define HV_SHARE_PAUSE 1u
+#define HV_SHARE_SHOW_CONTROLS 2u
+#define HV_SHARE_HIDE_CONTROLS 4u
+#define HV_SHARE_AUTOHIDE_ON 8u
+#define HV_SHARE_AUTOHIDE_OFF 16u
 unsigned hv_share_take_requests(void);
 /* The menu bar app as the guest downloads it (a .tar.gz of Henge Helper.app) and its version. */
 void hv_share_set_helper(const char *path, const char *version);

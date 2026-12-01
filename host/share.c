@@ -914,10 +914,16 @@ static int status_get(Conn *c, Request *r) {
     return rc;
 }
 
-/* POST: the helper asks for something the device does (HV_SHARE_PAUSE). */
+/* POST: the helper asks for something the device does (HV_SHARE_*); the latest of two opposites wins. */
 static int request_post(Conn *c, Request *r, unsigned what) {
     if (body_discard(c, r) != 0) return -1;
+    if (!what) return respond_empty(c, r, 400, "Bad Request");
+    static const unsigned pairs[][2] = {{HV_SHARE_SHOW_CONTROLS, HV_SHARE_HIDE_CONTROLS}, {HV_SHARE_AUTOHIDE_ON, HV_SHARE_AUTOHIDE_OFF}};
     pthread_mutex_lock(&clip_mu);
+    for (int k = 0; k < 2; k++) {
+        if (what & pairs[k][0]) requests &= ~pairs[k][1];
+        if (what & pairs[k][1]) requests &= ~pairs[k][0];
+    }
     requests |= what;
     heard_from(r);
     pthread_mutex_unlock(&clip_mu);
@@ -944,6 +950,13 @@ static int serve_henge(Conn *c, Request *r) {
     }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
     if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
+    if (!strcmp(what, "controls") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* ?do=show|hide|autohide-on|autohide-off */
+        const char *d = strstr(r->query, "do=");
+        d = d ? d + 3 : "";
+        unsigned bit = !strncmp(d, "show", 4) ? HV_SHARE_SHOW_CONTROLS : !strncmp(d, "hide", 4) ? HV_SHARE_HIDE_CONTROLS
+                     : !strncmp(d, "autohide-on", 11) ? HV_SHARE_AUTOHIDE_ON : !strncmp(d, "autohide-off", 12) ? HV_SHARE_AUTOHIDE_OFF : 0;
+        return request_post(c, r, bit);
+    }
     if (!strcmp(what, "audio-routing") && !strcmp(r->method, "GET")) return serve_resource(c, r, audio_tool_path);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);

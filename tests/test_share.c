@@ -126,6 +126,11 @@ int main(void) {
     check("pause posted", http("POST", "/.henge/pause", "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL) == 204);
     check("pause taken", hv_share_take_requests() == HV_SHARE_PAUSE);
     check("pause taken once", hv_share_take_requests() == 0);
+    check("hide controls posted", http("POST", "/.henge/controls?do=hide", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
+    check("then show: the latest wins", http("POST", "/.henge/controls?do=show", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
+    check("auto-hide on posted", http("POST", "/.henge/controls?do=autohide-on", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
+    check("controls requests taken", hv_share_take_requests() == (HV_SHARE_SHOW_CONTROLS | HV_SHARE_AUTOHIDE_ON));
+    check("unknown controls request refused", http("POST", "/.henge/controls?do=dance", NULL, NULL, 0, NULL, 0, NULL, NULL) == 400);
 
     /* The helper's download, its version, and the install script that fetches it. */
     s = http("GET", "/.henge/helper-version", NULL, NULL, 0, NULL, 0, &body, &blen);

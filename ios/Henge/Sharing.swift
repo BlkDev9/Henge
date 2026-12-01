@@ -54,17 +54,30 @@ enum Sharing {
         return seen >= 0 && seen < 40
     }
 
-    /// "Send iPad copies to the Mac": what is copied on this device goes to the Mac's clipboard as well. iPadOS asks
-    /// each time an app reads the clipboard on its own, unless Paste from Other Apps is set to Allow for Henge.
+    /// "Send iPad copies to the Mac" (on unless turned off): what is copied on this device goes to the Mac's clipboard as
+    /// well, checked whenever Henge is in front, so also on coming back to it. iPadOS asks each time an app reads the
+    /// clipboard on its own, unless Paste from Other Apps is set to Allow for Henge.
     static let sendCopiesKey = "henge.clipboard.sendCopies"
+    static var sendCopies: Bool { UserDefaults.standard.object(forKey: sendCopiesKey) as? Bool ?? true }
+
+    /// Henge's controls (the floating bar) hidden whenever Henge Helper runs in the Mac; the helper's menu can show or
+    /// hide them, and four fingers on the screen still bring them back.
+    static let autoHideKey = "henge.controls.autoHideWithHelper"
+    static let controlsRequest = Notification.Name("henge.sharing.controlsRequest") /* userInfo["hidden"]: Bool */
+    @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
+
+    @MainActor private static func requestControls(hidden: Bool) {
+        NotificationCenter.default.post(name: controlsRequest, object: nil, userInfo: ["hidden": hidden])
+    }
 
     /// While a Mac runs: what is copied on the Mac is copied here too (text, rich text, links, images); with
     /// sendCopiesKey, what is copied here goes to the Mac; this device's status goes to the helper's menu; and a pause
     /// the helper asks for goes where the Home Screen's Pause Mac goes.
-    static func bridge() async {
+    @MainActor static func bridge() async {
         UIDevice.current.isBatteryMonitoringEnabled = true
         var sentChange = UIPasteboard.general.changeCount
         var tick = 0
+        var helperWasThere = false
         var lastCPU = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), lastTime = DispatchTime.now().uptimeNanoseconds
         var busy = 0.0
         while !Task.isCancelled {
@@ -78,18 +91,28 @@ enum Sharing {
                     sentChange = UIPasteboard.general.changeCount /* ours: not to be sent back */
                 }
             }
-            if henge_share_take_requests() & 1 != 0 {
+            let asked = henge_share_take_requests() /* host/share.h HV_SHARE_* */
+            if asked & 1 != 0 {
                 HengeLog.log("sharing", "the Mac's Henge Helper asked to pause")
                 NotificationCenter.default.post(name: QuickActions.pauseRequested, object: nil)
             }
+            if asked & 2 != 0 { requestControls(hidden: false) }
+            if asked & 4 != 0 { requestControls(hidden: true) }
+            if asked & 8 != 0 {
+                UserDefaults.standard.set(true, forKey: autoHideKey)
+                requestControls(hidden: true)
+            }
+            if asked & 16 != 0 { UserDefaults.standard.set(false, forKey: autoHideKey) }
             let board = UIPasteboard.general
-            if board.changeCount != sentChange && UserDefaults.standard.bool(forKey: sendCopiesKey)
-                && UIApplication.shared.applicationState == .active {
+            if board.changeCount != sentChange && sendCopies && UIApplication.shared.applicationState == .active {
                 sentChange = board.changeCount /* once per change, even if iPadOS asks and the answer is no */
                 let items = ClipItems.from(board)
                 if !items.isEmpty { items.withUnsafeBytes { henge_share_set_clipboard_items($0.baseAddress, $0.count) } }
             }
             if tick % 4 == 0 { /* every 2 s */
+                let helperThere = helperVersion != nil
+                if helperThere && !helperWasThere && UserDefaults.standard.bool(forKey: autoHideKey) { requestControls(hidden: true) }
+                helperWasThere = helperThere
                 let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), now = DispatchTime.now().uptimeNanoseconds
                 if now > lastTime { busy = Double(cpu &- lastCPU) / Double(now - lastTime) }
                 lastCPU = cpu
@@ -102,7 +125,7 @@ enum Sharing {
     }
 
     /// For the helper's menu (tools/henge-helper.m reads these keys).
-    static func statusJSON(busy: Double) -> String {
+    @MainActor static func statusJSON(busy: Double) -> String {
         let device = UIDevice.current
         var status: [String: Any] = [:]
         if device.batteryLevel >= 0 { status["battery"] = Int((device.batteryLevel * 100).rounded()) }
@@ -128,6 +151,8 @@ enum Sharing {
         default: break
         }
         status["busy"] = (busy * 10).rounded() / 10
+        status["controls"] = controlsHidden ? "hidden" : "shown"
+        status["autoHide"] = UserDefaults.standard.bool(forKey: autoHideKey)
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }

@@ -261,6 +261,14 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
     pause.enabled = self.connected;
     [menu addItem:pause];
+    NSString *controls = self.status[@"controls"];
+    if (self.connected && [controls isKindOfClass:NSString.class]) { // a Henge that can show and hide them for us
+        BOOL hidden = [controls isEqual:@"hidden"];
+        [menu addItem:[self action:hidden ? @"Show Henge Controls on iPad" : @"Hide Henge Controls on iPad" selector:@selector(toggleControls:) on:NO]];
+        NSNumber *autoHide = self.status[@"autoHide"];
+        [menu addItem:[self action:@"Hide Controls While Helper Runs" selector:@selector(toggleAutoHide:)
+                                on:[autoHide isKindOfClass:NSNumber.class] && autoHide.boolValue]];
+    }
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:info(@"Henge Helper " HENGE_HELPER_VERSION)];
     [menu addItem:[[NSMenuItem alloc] initWithTitle:@"Quit Henge Helper" action:@selector(terminate:) keyEquivalent:@""]];
@@ -307,6 +315,38 @@ static NSMenuItem *info(NSString *title) {
     NSString *text = critical ? @"iPadOS is slowing everything down to cool it. Pausing the Mac stops the emulation until you resume it."
                               : @"Pausing the Mac lets it cool down. Henge saves the Mac as it is; resume it from Henge to carry on.";
     if ([self alert:title text:text buttons:@[ @"Pause Mac", @"Not Now" ]] == NSAlertFirstButtonReturn) [self askToPause];
+}
+
+// ---- Henge's controls on the iPad (the floating bar) ----
+
+- (void)ask:(NSString *)what {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int status = 0;
+        request(@"POST", [@"/.henge/controls?do=" stringByAppendingString:what], nil, nil, &status, NULL);
+    });
+}
+
+// Shown as wanted until Henge's next status says so itself.
+- (void)assume:(NSString *)key is:(id)value {
+    NSMutableDictionary *s = [self.status mutableCopy] ?: [NSMutableDictionary dictionary];
+    s[key] = value;
+    self.status = s;
+}
+
+- (void)toggleControls:(id)sender {
+    (void)sender;
+    BOOL hidden = [self.status[@"controls"] isEqual:@"hidden"];
+    [self ask:hidden ? @"show" : @"hide"];
+    [self assume:@"controls" is:hidden ? @"shown" : @"hidden"];
+}
+
+- (void)toggleAutoHide:(id)sender {
+    (void)sender;
+    NSNumber *on = self.status[@"autoHide"];
+    BOOL now = !([on isKindOfClass:NSNumber.class] && on.boolValue);
+    [self ask:now ? @"autohide-on" : @"autohide-off"];
+    [self assume:@"autoHide" is:@(now)];
+    if (now) [self assume:@"controls" is:@"hidden"];
 }
 
 // ---- the clipboard ----

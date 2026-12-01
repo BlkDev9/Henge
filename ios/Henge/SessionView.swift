@@ -51,7 +51,8 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
     @State private var helperVersion: String?
-    @AppStorage(Sharing.sendCopiesKey) private var sendCopies = false
+    @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
+    @AppStorage(Sharing.autoHideKey) private var autoHideControls = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
 
@@ -163,6 +164,18 @@ struct SessionView: View {
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
                 controlsHidden = false
                 showRevealHint = false
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
+                if note.userInfo?["hidden"] as? Bool ?? false {
+                    if !controlsHidden { hideControls() }
+                } else {
+                    controlsHidden = false
+                    showRevealHint = false
+                }
+            }
+            .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
+            .onChange(of: autoHideControls) { on in
+                if on && Sharing.helperVersion != nil && !controlsHidden { hideControls() }
             }
             .onContinuousHover(coordinateSpace: .local) { phase in
                 if case .active(let p) = phase { AbsolutePointer.move(to: p) }
@@ -570,7 +583,10 @@ struct SessionView: View {
                            + "Open Terminal on the Mac, tap this, then press Return: Henge Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, audio power saving and Pause Mac. When macOS asks about Henge Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
-                    Text("What you copy on this iPad goes to the Mac's clipboard too; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
+                    Text("What you copy on this iPad goes to the Mac's clipboard too, as soon as you're back in Henge; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Hide Controls While Henge Helper Runs", isOn: $autoHideControls)
+                    Text("Henge's floating controls stay hidden while the Mac's menu bar has Henge Helper, which can show and hide them too. Four fingers on the screen bring them back.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Open Settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
