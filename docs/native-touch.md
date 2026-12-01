@@ -24,6 +24,18 @@ The setting is saved. The USB path needs neither Accessibility nor Input
 Monitoring permission. Details reports connection failures and falls back to
 trackpad mode. Transport timeouts retry after the helper reconnects.
 
+## Starting by itself
+
+The set up command is needed once per Mac. It writes
+`~/Library/Application Support/Henge/start-helper.sh` and points the LaunchAgent
+`com.henge.agent` at that script rather than at the helper binary. launchd runs the
+script at every login; it waits for the session's Dock (AppKit, the pasteboard and the
+shared folder's mount are not usable before it), resolves the helper on each start
+(the app bundle's copy when it verifies), runs it, and starts it again two seconds
+after it exits — launchd's KeepAlive throttles a job that keeps exiting. A helper
+update replaces the bundle without changing what the login item runs, so it cannot
+leave the item pointing at a path that is gone.
+
 ## When it does not connect
 
 Details › Touch input names the last state, and Henge's log carries every change as a

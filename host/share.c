@@ -586,16 +586,21 @@ static const char install_script[] =
     "#!/bin/sh\n"
     "D=\"$HOME/Library/Application Support/Henge\"\n"
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
+    "W=\"$D/start-helper.sh\"\n"
     "mkdir -p \"$D\" \"$HOME/Library/LaunchAgents\"\n"
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
+    /* The job runs a shell now, and bootout only ends the job's own process: a helper left over
+       from an earlier install would keep the touch companion (and its USB claim) alive beside the
+       one this run starts, and the guest would then have two. Ended by path, before the update. */
+    "for p in 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' \"$D/henge-agent\"; do\n"
+    "  pkill -f \"$p\" 2>/dev/null || true\n"
+    "done\n"
     /* macOS keeps a disabled override for a label across logins (a background item that was
        not allowed), and bootstrap then silently never starts it again: manually loading the
        plist was the only thing that worked. enable writes the override back to "on". */
     "launchctl enable \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || true\n"
     "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
-    "A=\"$D/henge-agent\"\n"
-    "if [ -x \"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$D/Henge Sharing Agent.app\"; then A=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"; fi\n"
     "T=$(mktemp -d \"$D/touch-update.XXXXXX\") || exit 1\n"
     "if curl -fsS http://" HV_SHARE_ADDR "/.henge/touch-agent -o \"$T/helper.tar.gz\" && tar -xzf \"$T/helper.tar.gz\" -C \"$T\" && codesign --verify --strict \"$T/Henge Touch Agent.app\" && { [ ! -d \"$T/Henge Sharing Agent.app\" ] || codesign --verify --strict \"$T/Henge Sharing Agent.app\"; }; then\n"
     "  rm -rf \"$D/Henge Touch Agent.app\"\n"
@@ -604,19 +609,44 @@ static const char install_script[] =
     "  if [ -d \"$T/Henge Sharing Agent.app\" ] && codesign --verify --strict \"$T/Henge Sharing Agent.app\"; then\n"
     "    rm -rf \"$D/Henge Sharing Agent.app\"\n"
     "    mv \"$T/Henge Sharing Agent.app\" \"$D/Henge Sharing Agent.app\"\n"
-    "    A=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"\n"
     "  fi\n"
     "else echo \"Touch helper update failed; keeping the previous helper.\"; fi\n"
     "rm -rf \"$T\"\n"
+    /* The helpers that never connected are the ones launchd started at login; every helper Details
+       saw connect was started by hand after the desktop was up. At login AppKit, the pasteboard and
+       the shared folder's mount are not usable yet, and the plist named a binary inside a bundle
+       that each helper update deletes and replaces. So the job runs this shell instead: it waits for
+       the session's Dock, resolves the helper on every start, runs it, and starts it again if it
+       exits (launchd's KeepAlive throttles a job that keeps exiting). The plist names only this
+       script, so an update cannot leave the login item pointing at a path that is gone. */
+    "cat > \"$W\" <<'SH'\n"
+    "#!/bin/sh\n"
+    "# Started by launchd at login, possibly before the desktop exists.\n"
+    "n=0\n"
+    "while [ \"$n\" -lt 300 ]; do\n"
+    "  pgrep -x Dock >/dev/null 2>&1 && break\n"
+    "  n=$((n + 1))\n"
+    "  sleep 1\n"
+    "done\n"
+    "D=\"$HOME/Library/Application Support/Henge\"\n"
+    "A=\"$D/henge-agent\"\n"
+    "B=\"$D/Henge Sharing Agent.app\"\n"
+    "# The bundle's copy is preferred: its Info.plist gives macOS a name for the Local Network\n"
+    "# prompt. Resolved here, on every start, so it follows a helper that was just updated.\n"
+    "if [ -x \"$B/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$B\" 2>/dev/null; then A=\"$B/Contents/MacOS/henge-agent\"; fi\n"
+    "while :; do \"$A\"; sleep 2; done\n"
+    "SH\n"
+    "chmod 755 \"$W\"\n"
     "cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>\n"
     "<key>Label</key><string>com.henge.agent</string>\n"
-    "<key>ProgramArguments</key><array><string>$A</string></array>\n"
+    "<key>ProgramArguments</key><array><string>/bin/sh</string><string>$W</string></array>\n"
     "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n"
     "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
     "<key>ProcessType</key><string>Background</string>\n"
+    "<key>ThrottleInterval</key><integer>5</integer>\n"
     "</dict></plist>\n"
     "EOF\n"
     /* bootstrap refuses when the label is already loaded, and an agent that predates the

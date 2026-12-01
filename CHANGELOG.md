@@ -54,6 +54,18 @@ Every change keeps its original author in the git history.
   `Sharing.typeSetUpCommand()`. There is now one, in Sharing: **Set Up the Helper on the Mac**, or
   **Type the Helper Command Again** once the helper is connected. Its script already installs the
   agent, the touch companion and the LaunchAgent and restarts what is loaded.
+- **The helper starts by itself at login.** It only ever ran when the command was typed again,
+  because the LaunchAgent launchd loaded at login named the helper binary itself (the app bundle's
+  copy, or `~/Library/Application Support/Henge/henge-agent`): an agent started that early has no
+  usable AppKit, pasteboard or shared-folder mount yet, and the helper that Details ever saw
+  connect was always one started by hand after the desktop was up. The job now runs
+  `~/Library/Application Support/Henge/start-helper.sh`, which waits for the session's Dock (up to
+  five minutes), resolves the helper on every start (the bundle's copy when it verifies, so an
+  update cannot leave the login item pointing at a path that is gone), runs it, and starts it
+  again two seconds after it exits — launchd's KeepAlive throttles a job that keeps exiting. The
+  plist is written once, naming only that script. The set up script also ends a helper and touch
+  companion left over from an earlier install before starting the new ones, so two of them cannot
+  claim the touchscreen at once.
 ### Processors
 - **3 CPUs by default**, not 4: a Mac started at 5 CPUs on an iPad Pro M4 had every CPU thread
   running only 33% of the interval (henge.log: `cpu thread ran 33%`, `kick all 795/s`, 1.5K TLBI
