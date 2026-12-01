@@ -214,7 +214,10 @@ struct MacSettingsView: View {
                 DeskBar(fraction: diskUsedFraction)
                 if machines.growing != nil {
                     Text("Making the disk bigger… keep Henge open").font(.system(size: 15)).frame(maxWidth: .infinity, alignment: .leading)
-                } else if !mac.isLinux, !Machines.biggerDisks(than: mac.diskBytes).isEmpty {
+                } else if !Machines.biggerDisks(than: mac.diskBytes).isEmpty {
+                    // No isLinux guard: it came in with Tomba247's disk work (a8e89b3), where VirtualMac has one for
+                    // Linux guests. This tree has no Linux guests -- osName is always a macOS release name (Installer
+                    // sets it from the release) -- so the guard was vacuously true and its member does not exist here.
                     Menu {
                         ForEach(Machines.biggerDisks(than: mac.diskBytes), id: \.self) { gb in Button("\(gb) GB") { growTo = gb } }
                     } label: {
