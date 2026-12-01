@@ -36,6 +36,12 @@ Every change keeps its original author in the git history.
   involved. The screen stays a trackpad until a helper is ready, falls back to it whenever
   native touch is unavailable, and Details names the reason.
 
+### Processors
+- **3 CPUs by default**, not 4: a Mac started at 5 CPUs on an iPad Pro M4 had every CPU thread
+  running only 33% of the interval (henge.log: `cpu thread ran 33%`, `kick all 795/s`, 1.5K TLBI
+  posts/s), and the same Mac is markedly quicker at 3, which leaves the host a core for
+  translating and drawing. The Processors stepper in a Mac's settings says so.
+
 ### Screen
 - **16:9 Retina**: a Mac's Screen setting offers 16:9 at Retina density on any device: 3840×2160,
   exactly twice 16:9's 1920×1080 in each direction, so it is the same 1920×1080 desktop at 2x

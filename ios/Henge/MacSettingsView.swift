@@ -7,7 +7,10 @@ struct MacSettingsView: View {
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
     @State private var movingExport = false
-    @AppStorage("henge.cpus") private var cpus = 4
+    // 3, not 4: with the Mac at 5 CPUs every CPU thread ran only 33% of the interval on an M4
+    // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
+    // 3 was markedly quicker in use.  The host keeps a core for translating and drawing.
+    @AppStorage("henge.cpus") private var cpus = 3
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
 
@@ -51,6 +54,8 @@ struct MacSettingsView: View {
                 .padding(.horizontal, 17)
                 .padding(.vertical, 10)
                 .deskCard()
+                Text("3 is the quickest on an iPad: a fourth and fifth CPU thread each leave their translated code for the host a thousand times a second and mostly take time from the cores that translate and draw. More CPUs only help work that keeps several cores busy at once.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
 
                 DeskHeading("About This Mac")
                 VStack(alignment: .leading, spacing: 12) {
