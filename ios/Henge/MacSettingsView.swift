@@ -31,14 +31,14 @@ struct MacSettingsView: View {
                 DeskHeading("Memory")
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("\(mac.ramMB / 1024) GB").font(.system(size: 26, weight: .bold))
+                        Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
                         Spacer()
                         Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
                     }
-                    Stepper("Memory", value: Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() }), in: Device.memoryChoices)
+                    Stepper("Memory", value: memoryGB, in: Device.memoryChoices)
                         .font(.system(size: 16))
-                    if let note = Device.memoryNote(mac.ramMB / 1024) {
+                    if let note = Device.memoryNote(memoryGBShown) {
                         Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                 }
@@ -61,10 +61,7 @@ struct MacSettingsView: View {
 
                 DeskHeading("Sound")
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: Binding(get: { mac.soundEnabled ?? true }, set: {
-                        mac.soundEnabled = $0
-                        save()
-                    })) {
+                    Toggle(isOn: soundOn) {
                         Text("Mac audio output").font(.system(size: 16))
                     }
                     Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
@@ -94,20 +91,16 @@ struct MacSettingsView: View {
 
                 DeskHeading("About This Mac")
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: Binding(get: { mac.reportHostIdentity ?? false }, set: {
-                        mac.reportHostIdentity = $0
-                        if !$0 { mac.reportHostModelID = false }
-                        save()
-                    })) {
+                    Toggle(isOn: reportsHostIdentity) {
                         Text("Report this \(Device.name)").font(.system(size: 16))
                     }
                     Text(reportedIdentity)
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     if mac.reportHostIdentity == true {
-                        Toggle(isOn: Binding(get: { mac.reportHostModelID ?? false }, set: { mac.reportHostModelID = $0; save() })) {
+                        Toggle(isOn: reportsHostModelID) {
                             Text("Also report a model identifier").font(.system(size: 16))
                         }
-                        Text("Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model.")
+                        Text(modelReport)
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                 }
@@ -137,9 +130,9 @@ struct MacSettingsView: View {
                 DeskHeading("Storage")
                 VStack(spacing: 11) {
                     HStack {
-                        Text("\(bytesText(mac.bytesUsed)) used").font(.system(size: 16))
+                        Text("\(ByteText.floored(mac.bytesUsed)) used").font(.system(size: 16))
                         Spacer()
-                        Text("of \(bytesText(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
+                        Text("of \(ByteText.floored(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
                     }
                     DeskBar(fraction: diskUsedFraction)
                     if machines.growing != nil {
@@ -235,7 +228,7 @@ struct MacSettingsView: View {
             if let folder = machines.lastExport {
                 divider
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("\(bytesText(machines.lastExportBytes)), compressed and checked. To restore it, choose Bring in a Mac and pick this folder. Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
+                    Text("\(ByteText.floored(machines.lastExportBytes)), compressed and checked. To restore it, choose Bring in a Mac and pick this folder. Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     Button("Move Out of Henge…") { movingExport = true }
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
@@ -264,17 +257,43 @@ struct MacSettingsView: View {
         }
     }
 
-    /// A byte count for display, floored at zero. The views used to write ByteText.string(UInt64(max(mac.bytesUsed, 0)))
-    /// inline, and the max/UInt64 overloads inside a Text interpolation were more than Swift 6's type checker would
-    /// work through (MacSettingsView.swift:140, "unable to type-check this expression in reasonable time"); with the
-    /// clamp here and the parameter typed, the interpolation only has to pass an Int64 to an overload.
-    private func bytesText(_ bytes: Int64) -> String { ByteText.string(bytes < 0 ? 0 : bytes) }
-
-    /// How much of the disk is in use, for the bar under the Storage heading. Same reason as bytesText: the inline
-    /// Double(max(mac.diskBytes, 1)) spelling is another expression the type checker has to work through in the view.
+    /// How much of the disk is in use, for the bar under the Storage heading. Same reason as ByteText.floored above:
+    /// the inline Double(max(mac.diskBytes, 1)) spelling is another expression the type checker works through in the view.
     /// max(mac.diskBytes, 1) and the condition below agree on every Int64, negative sizes included.
     private var diskUsedFraction: Double {
         Double(mac.bytesUsed) / Double(mac.diskBytes > 0 ? mac.diskBytes : 1)
+    }
+
+    /// The memory figure and the Memory stepper's value, in GB. The stepper takes an explicitly typed Binding, for the
+    /// same reason as screenChoice: get/set closures passed inline make the whole call one big inference.
+    private var memoryGBShown: Int { mac.ramMB / 1024 }
+    private var memoryGB: Binding<Int> {
+        Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
+    }
+
+    /// The three toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
+    /// expression whose type the compiler has to work out around the label closure.
+    private var soundOn: Binding<Bool> {
+        Binding(get: { mac.soundEnabled ?? true }, set: {
+            mac.soundEnabled = $0
+            save()
+        })
+    }
+    private var reportsHostIdentity: Binding<Bool> {
+        Binding(get: { mac.reportHostIdentity ?? false }, set: {
+            mac.reportHostIdentity = $0
+            if !$0 { mac.reportHostModelID = false }
+            save()
+        })
+    }
+    private var reportsHostModelID: Binding<Bool> {
+        Binding(get: { mac.reportHostModelID ?? false }, set: { mac.reportHostModelID = $0; save() })
+    }
+
+    /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for
+    /// the reason given on reportedIdentity.
+    private var modelReport: String {
+        "Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model."
     }
 
     /// The disk-size dialog's title and its flag. Both hoisted: an interpolation with a nil-coalesce plus an inline

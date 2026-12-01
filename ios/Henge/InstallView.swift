@@ -141,8 +141,7 @@ struct InstallView: View {
         .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
         .disabled(!jitReady || Device.chipTooOld)
         .padding(.top, 20)
-        Text(Device.chipTooOld ? Device.chipTooOldText : jitReady ? "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(Installer.spaceNeeded(release)))) free."
-                                : JITBootstrap.lastFailure ?? "Turn on JIT first. \(jit.automaticDescription)")
+        Text(startHint)
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .multilineTextAlignment(.center)
@@ -160,12 +159,12 @@ struct InstallView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
                 if let size = Installer.imageSize(r) {
-                    Text("Downloaded, \(ByteText.string(UInt64(size)))").font(.system(size: 13)).foregroundStyle(Desk.good)
+                    Text("Downloaded, \(ByteText.floored(size))").font(.system(size: 13)).foregroundStyle(Desk.good)
                 } else if let part = Installer.partSize(r) {
-                    Text("\(ByteText.string(UInt64(part))) of \(ByteText.string(UInt64(r.bytes))) downloaded: goes on from there")
+                    Text("\(ByteText.floored(part)) of \(ByteText.floored(r.bytes)) downloaded: goes on from there")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 } else {
-                    Text("\(ByteText.string(UInt64(r.bytes))) download").font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    Text("\(ByteText.floored(r.bytes)) download").font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 Text(r.note).font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
@@ -180,6 +179,25 @@ struct InstallView: View {
     // MARK: Going
 
     private static let stages = ["Download", "Start installer", "Write macOS", "Check macOS", "Finish"]
+
+    /// The line under the Install button: why it cannot start yet, or what to do before it can. It was one nested
+    /// ternary whose middle arm interpolated two values, which is the shape Swift 6 stopped type-checking elsewhere
+    /// (MacSettingsView.swift:131); the arms and their order are unchanged.
+    private var startHint: String {
+        if Device.chipTooOld { return Device.chipTooOldText }
+        if jitReady {
+            let free = ByteText.floored(Installer.spaceNeeded(release))
+            return "Keep Henge open and the \(Device.name) plugged in. Needs about \(free) free."
+        }
+        return JITBootstrap.lastFailure ?? "Turn on JIT first. \(jit.automaticDescription)"
+    }
+
+    /// The big percentage in the progress view, out of the timeline's expression: Int(fraction * 100) inside an
+    /// interpolation is a conversion the type checker has to solve along with the Text and its font chain.
+    private var percentText: String { "\(Int(fraction * 100))%" }
+
+    /// "Step 2 of 5", used until timeLeft has an estimate.
+    private var stepText: String { "Step \(stage + 1) of \(Self.stages.count)" }
 
     private var stage: Int {
         switch installer.phase {
@@ -220,10 +238,10 @@ struct InstallView: View {
 
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             VStack(alignment: .leading, spacing: 0) {
-                Text("\(Int(fraction * 100))%")
+                Text(percentText)
                     .font(.system(size: 66, weight: .bold))
                     .monospacedDigit()
-                Text(timeLeft ?? "Step \(stage + 1) of \(Self.stages.count)")
+                Text(timeLeft ?? stepText)
                     .font(.system(size: 15))
                     .foregroundStyle(Desk.dim)
                     .padding(.top, 2)
