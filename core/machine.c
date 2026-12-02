@@ -73,23 +73,29 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     return init_rest(m);
 }
 
-/* Efficiency cores (HvQos). HV_EFFICIENCY=background (the default on iOS) | utility | off (the default on the Mac
-   tool): the class the CPU threads take when nobody is using the Mac and it is not busy. HV_EFFICIENCY_HOLD_MS: how
+/* Efficiency cores (HvQos). HV_EFFICIENCY=off (the default, here and on iOS since 2026-12-02) | background |
+   utility: the class the CPU threads take when nobody is using the Mac and it is not busy. Off by default because a
+   guest at background class runs its launches on the efficiency cores: an iPad measured every app loading much faster
+   with it off (see CHANGELOG), and the Mac's CPU threads are what a person waits on. HV_EFFICIENCY_HOLD_MS: how
    long input keeps them fast (3000). HV_EFFICIENCY_UP / _DOWN: busy CPU threads, smoothed, at which they go fast
-   without input (4.0: on efficiency cores the same work takes about twice the CPU time) and below which they go back
-   (1.5, held for HV_EFFICIENCY_SETTLE_MS, 2000). Busy counts only the guest's foreground work, the share of the
+   without input (1.0: one vCPU's worth, since a launch spreads over threads and windowserver and four busy foreground
+   vCPUs, the old value, is a load a five-CPU guest rarely shows) and below which they go back (0.6, held for
+   HV_EFFICIENCY_SETTLE_MS, 2000). Busy counts only the guest's foreground work, the share of the
    CPUs' samples whose guest thread has HV_EFFICIENCY_FG_QOS (4: default, xnu's legacy) or higher: macOS gives its
    chores (Spotlight, software update, trustd's database refresh, accessory updates) utility or background QoS, and
    on a Mac they would run on its efficiency cores too. 0 counts everything. HV_EFFICIENCY_THREAD_UP / _KEEP: see
    HvQos.thread_up. HV_EFFICIENCY_POINTER=default|utility|off: see HvQos.pointer_class (default on iOS, off on the
-   Mac tool, like HV_EFFICIENCY). */
+   Mac tool, like HV_EFFICIENCY). Inert while HV_EFFICIENCY is off, which is now the default: hv_qos_pointer returns
+   at once then. */
 int hv_qos_base = QOS_CLASS_DEFAULT;
 
 static void qos_init(HvMachine *m) {
     HvQos *q = &m->qos;
     const char *e = getenv("HV_EFFICIENCY");
+    /* Off, not background: while the policy ran the guest's launches were demoted to the efficiency cores 3 s after
+       the last input and stayed there until 4.0 foreground vCPUs were busy, which a desktop launch does not reach. */
 #if TARGET_OS_IPHONE
-    if (!e) e = "background";
+    if (!e) e = "off";
 #endif
     q->on = 1;
     if (e && !strcmp(e, "background")) q->slow = QOS_CLASS_BACKGROUND;
@@ -99,8 +105,8 @@ static void qos_init(HvMachine *m) {
     q->hold = (uint64_t)((v = getenv("HV_EFFICIENCY_HOLD_MS")) ? atoi(v) : 3000) * 24000;
     q->settle = (uint64_t)((v = getenv("HV_EFFICIENCY_SETTLE_MS")) ? atoi(v) : 2000) * 24000;
     q->period = 100 * 24000; /* 100 ms */
-    q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 4.0;
-    q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 1.5;
+    q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 1.0;
+    q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 0.6;
     /* Fast for the start (HV_EFFICIENCY_GRACE_S, 90): a boot is busy from the start, and long stretches of it run on
        one CPU, which never looks busy enough to go fast for load. */
     q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
