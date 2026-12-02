@@ -44,6 +44,9 @@ extern void (*hv_prof_register)(void); /* debugging: each thread that will run g
 /* Frames go to this CAMetalLayer, drawn by the GPU, instead of hv_vm_boot_display. */
 void hv_vm_set_display_layer(void *layer);
 uint64_t hv_vm_gpu_frames(void);
+/* The guest's swaps and the display mode's refreshes so far: drawn, against what the screen could show. */
+uint64_t hv_vm_display_swaps(void);
+uint64_t hv_vm_display_refreshes(void);
 int hv_vm_ncpus(void);
 
 /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
