@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A serial per machine
+- The serial the guest reports comes from the vmapple config region, whose QEMU default is `"1234"`:
+  every Henge Mac showed the same one. When nothing sets it (`--serial` still does), `devices/serial.c`
+  derives a twelve-character Apple-shaped serial from the machine's ECID, so a Mac keeps its serial
+  across boots and no two machines share one. A Mac installed before this build reports a different
+  serial on its next boot, once. `tests/test_serial.c` checks the form, stability, spread and the
+  absence of collisions.
+
 ### Apple's matrix instructions
 - `HV_AMX=1` asks the engine to probe the host by running AMX_SET under a `SIGILL` guard, and where that
   works, to copy AMX_SET and AMX_CLR through instead of raising the guest's undefined instruction. The rest

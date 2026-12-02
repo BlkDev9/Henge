@@ -117,8 +117,12 @@ checks the result against a SHA-256 hash. Nothing is decrypted.
 
 `devices/cfg.c` holds the strings the boot ROM passes to the guest: the serial, a
 model number and the SoC name — "About This Mac" reads the SoC name as its chip,
-through `/product/product-soc-name` in the device tree (XNU's brand string). Two
-more strings are hardcoded in the firmware's device tree: `/product/product-name`
+through `/product/product-soc-name` in the device tree (XNU's brand string).
+There is no SMBIOS on an arm64 Mac, so the serial is the firmware's: when nothing
+names one (`--serial` still does), `devices/serial.c` derives it from the ECID,
+which the machine already has and keeps, so a Mac keeps one serial across boots
+and no two share one — QEMU's default of "1234" gave every machine the same
+identity. Two more strings are hardcoded in the firmware's device tree: `/product/product-name`
 ("Apple Virtual Machine 1", the About title and System Information's Model Name)
 and the root `model` (`VirtualMac2,1`, `hw.model`). When a Mac reports its host
 (the app's *About This Mac* setting, or `--soc-name`/`--product-name`/`--model-id`),
