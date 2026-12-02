@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Apple's matrix instructions
+- `HV_AMX=1` asks the engine to probe the host by running AMX_SET under a `SIGILL` guard, and where that
+  works, to copy AMX_SET and AMX_CLR through instead of raising the guest's undefined instruction. The rest
+  of Apple's AMX block stays undefined: their GPR holds the address of the guest block they work on, which
+  is not a host address, and SPTM's `genter`/`gexit` in the same block have no monitor here. Off by default:
+  a data word that looks like AMX would otherwise run on the host. The guest kernel's own AMX enable path is
+  still closed, so XNU does not reach AMX yet.
+
 ### The iPad fork's work, merged
 - Merged `hartlco/Henge` (99 commits up to 2026-12-01) into this fork: Henge Helper, the menu
   bar app inside the Mac (the iPad's battery and temperature, the clipboard, the shared folder,

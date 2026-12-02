@@ -3,7 +3,7 @@ CC = clang
 CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
 B = build
 
-CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
+CORE = $(B)/classify.o $(B)/amx.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
        $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_surface.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
@@ -97,7 +97,7 @@ $(B)/%.o: host/%.S | $(B)
 $(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o
+$(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o $(B)/amx.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o
 	$(CC) $(CFLAGS) $^ -o $@
