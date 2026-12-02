@@ -269,16 +269,36 @@ $(B)/tl-samples.dmg: tests/tl/exit3.c tl/tests/hello.c tl/tests/fnd.m tl/tests/s
 # inputs, and -quiet hid the reason: a failed IPA build said only "make: *** [build/tl-samples.dmg] Error 1". Three
 # tries, each detaching and removing what the last one left, and it says why when it really cannot make the image.
 #
-# The retry lines say "error:" so package_ipa.sh's failure greps show them with hdiutil's own message just above.
+# The retry lines say "error:" so package_ipa.sh's failure greps show them with the tool's own message just above.
 # Printed plainly they matched no grep at all, and the 4ae5f47 run's printed tail showed only xcodebuild's summary:
-# nothing said which step of this recipe failed or what hdiutil answered.
-	@for try in 1 2 3; do \
-	  hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
-	  rm -f "$@"; \
-	  if hdiutil create -srcfolder "$(B)/tl-samples" -volname "Henge Samples" -fs HFS+ -format UDZO "$@"; then break; fi; \
-	  echo "error: hdiutil create failed (try $$try of 3)" >&2; sleep 3; \
-	done
-	@test -f "$@" || { echo "error: $(B)/tl-samples.dmg was not created" >&2; exit 1; }
+# nothing said which step of this recipe failed or what the tool answered.
+#
+# Two tools, because -fs HFS+ stopped working. This recipe asked for an HFS+ volume from the day it was written, and
+# on macOS 27 hdiutil cannot make one at all: after the deprecation warning it answers "hdiutil: create failed - No such
+# file or directory" whatever the folder holds, and three tries change nothing, so the pre-build script stopped the
+# whole IPA build on a step that is only here to ship some samples. Nothing needs HFS+ specifically: the app reads an
+# image with its own reader (tl/dmg), which takes the first APFS volume as readily as an HFS+ one, and both tools
+# without -fs write APFS. So each tool is tried with its own default filesystem, `diskutil image create from` first
+# where the system has it (macOS 26 replaced hdiutil create -srcfolder with it, and 27 deprecates hdiutil outright),
+# then hdiutil's create -srcfolder for the older Macs where diskutil image does not exist. Both failing says so and
+# exits 1: an image that is not there cannot be bundled, and a blank one is not silently left in its place.
+	@made=0; \
+	major=$$(sw_vers -productVersion 2>/dev/null | cut -d. -f1); \
+	for maker in $$([ "$${major:-0}" -ge 26 ] && echo diskutil hdiutil || echo hdiutil diskutil); do \
+	  for try in 1 2 3; do \
+	    hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
+	    rm -f "$@"; \
+	    if [ "$$maker" = diskutil ]; then \
+	      diskutil image create from --volumeName "Henge Samples" --format UDZO "$(B)/tl-samples" "$@"; \
+	    else \
+	      hdiutil create -srcfolder "$(B)/tl-samples" -volname "Henge Samples" -format UDZO "$@"; \
+	    fi; \
+	    if [ -s "$@" ]; then made=1; break; fi; \
+	    echo "error: $$maker could not make $(B)/tl-samples.dmg (try $$try of 3)" >&2; sleep 3; \
+	  done; \
+	  if [ "$$made" = 1 ]; then break; fi; \
+	done; \
+	if [ "$$made" != 1 ]; then echo "error: $(B)/tl-samples.dmg was not created: neither diskutil image create from nor hdiutil create -srcfolder would write it" >&2; exit 1; fi
 	xattr -c $@ # codesign refuses an app holding a file with Finder information
 
 $(B)/tl-exit3: tests/tl/exit3.c | $(B)
