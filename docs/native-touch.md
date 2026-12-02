@@ -22,7 +22,8 @@ unavailable.
 
 The setting is saved. The USB path needs neither Accessibility nor Input
 Monitoring permission. Details reports connection failures and falls back to
-trackpad mode. Transport timeouts retry after the helper reconnects.
+trackpad mode. A timeout and a failed setup are each retried three times per
+activation, and then the state stays put.
 
 ## Starting by itself
 
@@ -50,8 +51,17 @@ connect its touchscreen, the USB half failed: in the Mac,
 reason (`setup failed: …`), and the engine's side is in Henge's log as
 `hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
 that show the guest enumerating the device. A setup that times out is retried three
-times before the state stays put. The helper update command itself now ends by saying
-whether the companion is running, and the sharing agent logs when it cannot find it.
+times before the state stays put. The host waits for the companion's first report
+from when the companion takes the command: up to twenty seconds, because the setup
+runs four phases one after another and each may take four seconds (five when it never
+takes the command, so an absent companion is still reported promptly). A single
+five-second window used to expire a healthy setup halfway, which moved the epoch,
+discarded the READY report and made the app enable a new session (unplugging and
+replugging the USB touchscreen) for ever. A session that reaches ready and then
+drops soon after has not recovered, so its retries stay counted; only one that stays
+ready for ten seconds earns a fresh budget. The helper update command itself now ends
+by saying whether the companion is running, and the sharing agent logs when it cannot
+find it.
 
 ## Behaviour
 

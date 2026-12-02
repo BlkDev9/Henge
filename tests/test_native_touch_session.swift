@@ -57,6 +57,34 @@ import Foundation
         hv_native_touch_report(hv_native_touch_epoch(), 2)
         session.poll(active: true, helperRunning: true)
         precondition(session.ready)
+
+        // Staying ready earns a fresh budget; reaching ready for a moment does not.
+        time += 11
+        session.poll(active: true, helperRunning: true)
+        precondition(session.ready)
+
+        // A touchscreen that comes up and immediately fails again must not restart
+        // the whole negotiation for ever: each attempt unplugs and replugs it. The
+        // budget is per activation, and a ready that does not last keeps it spent.
+        var reconnects = 0
+        for _ in 0..<6 {
+            hv_native_touch_report(hv_native_touch_epoch(), 5)
+            session.poll(active: true, helperRunning: true)
+            precondition(!session.ready && session.status == 5)
+            time += 3
+            session.poll(active: true, helperRunning: true)
+            guard session.status == 1 else { break }  // no retry left: the state stays put
+            reconnects += 1
+            hv_native_touch_report(hv_native_touch_epoch(), 2)
+            session.poll(active: true, helperRunning: true)
+            precondition(session.ready)
+        }
+        precondition(reconnects == 3, "Three attempts per activation, then it gives up")
+        let exhausted = hv_native_touch_epoch()
+        time += 60
+        for _ in 0..<3 { session.poll(active: true, helperRunning: true) }
+        precondition(session.status == 5 && hv_native_touch_epoch() == exhausted,
+                     "Spent attempts must not start a new negotiation")
         session.poll(active: true, helperRunning: false)
         precondition(!session.ready && hv_native_touch_status() == 0, "Losing the helper must release native input")
         session.poll(active: true, helperRunning: true)
