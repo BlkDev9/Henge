@@ -1328,22 +1328,26 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
     uint64_t xa = m->slot_xa[idx];
     uint64_t page_pa = b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (xa || hv_knob[HV_K_REVIVE]) { /* HV_REVIVE: exits within the page too (hv_invalidate_code) */
-        /* From another page: only to the block in the physical page the exit's
-           check names, and not a stale one (see hv_invalidate_code). */
-        if (xa) {
-            uint64_t host = (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa));
-            if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
-        }
+    /* From another page: only to the block in the physical page the exit's
+       check names, and not a stale one (see hv_invalidate_code). */
+    if (xa) {
+        uint64_t host = (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa));
+        if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
     }
+    /* HV_REVIVE: an exit chained within the page goes on the page's list too. Without the knob the stale bodies of a
+       written page are only reachable from each other, so their hard links can stay (see above, and hv_invalidate_code);
+       with it, lookup() hands one of those bodies back and gives it the present generation, and the patched exit would
+       then lead straight into a body the page's write left stale, with no page check on the way: what this lists. */
+    int list = xa || hv_knob[HV_K_REVIVE];
     tr_lock(m);
-    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] || (xa && m->slot_xpa[idx])) {
+    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] ||
+        (list && m->slot_xpa[idx])) { /* already on a page's list: hv_slot_xlist_unlink finds it by slot_xpa */
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
     uint32_t tseg = hv_jit_seg_of(m, b->code);
     int patched = 0;
-    if (xa) {
+    if (list) {
         m->slot_xpa[idx] = page_pa | 1;
         hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code) */
     }

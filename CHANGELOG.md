@@ -100,8 +100,11 @@ Every change keeps its original author in the git history.
   under the count, which holds the same invariant without changing the translator.
 - Exits chained within a page go on the page's list too now, so dropping a page sends every exit into it back to its
   stub (the conditional branch as well) and a revived block is only entered where `chain()` has checked since;
-  unchaining them is one instruction-cache pass per page rather than one per exit. `HvBlock` grows by 8 bytes for the
-  sums (this fork's block had no spare padding).
+  unchaining them is one instruction-cache pass per page rather than one per exit. `chain()` lists them too, not only
+  the slots chained as a block was placed: a revived body's patched within-page exit led into a body the page's write
+  had left stale, with no page check on the way (what the iBoot stage 1 panic with the knob on looked like,
+  2026-12-02; not yet run on a device). `HvBlock` grows by 8 bytes for the sums (this fork's block had no spare
+  padding).
 - Off so that one build is both arms of the A/B: `HV_REVIVE=1` against `HV_REVIVE=0` on the same base, from the
   environment, `knob HV_REVIVE 1`, or the Engine settings field on the device. The stats line gains blocks put back/s,
   lookups that found the page written, blocks published stale, and in-page exits unchained/s.
