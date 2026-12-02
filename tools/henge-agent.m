@@ -192,9 +192,21 @@ static NSTask *launchTouchCompanion(NSString *companion) {
 // The companion goes away when the guest's USB side resets (a guest reboot, a controller reset) or
 // when it crashes. This helper launched it once, and after that it forwarded touch requests into a
 // closed pipe: the engine waited out its 5 s, wrote "the Mac's touch helper did not answer", and
-// every later attempt failed the same way until the whole helper was restarted by hand.
-static void superviseTouchCompanion(NSString *companion) {
+// every later attempt failed the same way until the whole helper was restarted by hand. It also
+// looked for the companion only once, at startup: a helper launchd had already started when an
+// update installed the bundle never launched it, which is why running the set up command again
+// changed nothing and loading the job by hand was the only way out. So keep looking, and say so
+// once, instead of giving up.
+static void superviseTouchCompanion(NSString *companion, NSString *directory) {
+    BOOL saidMissing = NO;
     for (unsigned delay = 1;;) {
+        if (![NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
+            if (!saidMissing) { NSLog(@"Henge sharing: no touch companion next to %@", directory); saidMissing = YES; }
+            sleep(delay);
+            if (delay < 30) delay *= 2;
+            continue;
+        }
+        saidMissing = NO;
         NSTimeInterval started = NSDate.date.timeIntervalSinceReferenceDate;
         NSTask *touch = launchTouchCompanion(companion);
         if (touch) [touch waitUntilExit];
@@ -218,14 +230,10 @@ int main(void) {
         NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
         NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
         if (@available(macOS 15.0, *)) {
-            if ([NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
-                // On its own thread, and for as long as this helper runs: the companion is not a
-                // one-shot, and nothing outside this helper restarts it.
-                [NSThread detachNewThreadWithBlock:^{ superviseTouchCompanion(companion); }];
-            } else {
-                // Details › Touch input then says the helper did not respond; this says why.
-                NSLog(@"Henge sharing: no touch companion next to %@", directory);
-            }
+            // On its own thread, and for as long as this helper runs: the companion is not a
+            // one-shot, and nothing outside this helper restarts it. Started even when the
+            // companion is not installed yet: an update can add it while this helper runs.
+            [NSThread detachNewThreadWithBlock:^{ superviseTouchCompanion(companion, directory); }];
         }
         // Henge Helper, the menu bar app, does the clipboard and the shared folder. When it is
         // installed this helper is here for one thing: the touch companion above. Both clipboard
