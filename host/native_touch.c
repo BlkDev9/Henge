@@ -14,21 +14,39 @@ static Frame queue[QUEUE_SIZE], current;
 static size_t queued;
 static uint32_t epoch = 1;
 static int enabled, status;
-static double last_sender, last_helper, started;
+static double last_sender, last_helper, started, picked;
 static HvNativeTouchUSB usb;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void reset_locked(void) {
     if (usb.connect) usb.connect(usb.context, 0);
     if (++epoch == 0) epoch = 1;
     queued = 0; memset(&current, 0, sizeof current);
-    started = last_sender = now(); last_helper = 0;
+    started = last_sender = now(); last_helper = 0; picked = 0;
     status = enabled ? HV_TOUCH_WAITING : HV_TOUCH_OFF;
     pthread_cond_broadcast(&changed);
 }
+/* How long an enabled session may wait for the helper's first status report,
+   counted from when the companion took the command (or from the enable, while it
+   has not taken one). The guest's setup runs four phases one after another - the
+   previous touchscreen detaching, the new one attaching, the display associating
+   it, and the desktop adopting it - and each may take four seconds on an emulated
+   Mac. A single five-second window therefore ended healthy negotiations halfway:
+   the epoch moved on under a helper that was still configuring, its READY report
+   was stale, and the app re-enabled on the timeout for ever, unplugging and
+   replugging the touchscreen with every attempt. A companion that never takes the
+   command is absent rather than slow, and still says so promptly. */
+#ifndef HV_TOUCH_ABSENT_SECONDS
+#define HV_TOUCH_ABSENT_SECONDS 5.0
+#endif
+#ifndef HV_TOUCH_SETUP_SECONDS
+#define HV_TOUCH_SETUP_SECONDS 20.0
+#endif
 static void expire_locked(void) {
     double t = now();
+    int settingUp = picked > started;
+    double waiting = settingUp ? HV_TOUCH_SETUP_SECONDS : HV_TOUCH_ABSENT_SECONDS;
     if (enabled && ((status == HV_TOUCH_READY && (t-last_helper > 0.7 || t-last_sender > 0.7)) ||
-                    (status == HV_TOUCH_WAITING && t-started > 5))) {
+                    (status == HV_TOUCH_WAITING && t-(settingUp ? picked : started) > waiting))) {
         enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
     }
 }
@@ -83,6 +101,9 @@ void hv_native_touch_report(uint32_t generation, int value) {
 size_t hv_native_touch_next(char *json, size_t capacity) {
     if (capacity < 1024) return 0;
     pthread_mutex_lock(&mutex); expire_locked();
+    /* The companion taking the command is what tells a slow setup from an absent
+       one: from here the wait covers the guest's four USB phases. */
+    if (enabled && status == HV_TOUCH_WAITING && picked < started) picked = now();
     if (!queued) {
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 250000000;
