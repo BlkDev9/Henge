@@ -102,9 +102,9 @@ Every change keeps its original author in the git history.
   stub (the conditional branch as well) and a revived block is only entered where `chain()` has checked since;
   unchaining them is one instruction-cache pass per page rather than one per exit. `chain()` lists them too, not only
   the slots chained as a block was placed: a revived body's patched within-page exit led into a body the page's write
-  had left stale, with no page check on the way (what the iBoot stage 1 panic with the knob on looked like,
-  2026-12-02; not yet run on a device). `HvBlock` grows by 8 bytes for the sums (this fork's block had no spare
-  padding).
+  had left stale, with no page check on the way (what the iBoot stage 1 panic with the knob on looked like); with them
+  listed the knob boots macOS on the M4, two runs 2026-12-02 (`d670c4f`), `0 published stale/s` throughout. `HvBlock`
+  grows by 8 bytes for the sums (this fork's block had no spare padding).
 - Off so that one build is both arms of the A/B: `HV_REVIVE=1` against `HV_REVIVE=0` on the same base, from the
   environment, `knob HV_REVIVE 1`, or the Engine settings field on the device. The stats line gains blocks put back/s,
   lookups that found the page written, blocks published stale, and in-page exits unchained/s.
