@@ -11,11 +11,10 @@ unavailable.
 ## Setup
 
 1. Install a Henge build containing USB native-touch support.
-2. Focus Terminal in the guest. In Henge's Details panel, choose **Sharing →
-   Set Up the Helper on the Mac** (the same button reads **Type the Helper Command
-   Again** once the helper is connected), then press Return. One command installs
-   the sharing agent, the touch companion and the LaunchAgent, so there is nothing
-   else to run.
+2. Focus Terminal in the guest. In Henge's Details panel, choose **Touch input →
+   Type the Helper Update Command** (or **Sharing → Type the Set Up Command** on a
+   Mac that was never set up), then press Return. One command installs the sharing
+   agent, the touch companion and the LaunchAgent, so there is nothing else to run.
 3. Allow **Local Network** for **Henge Sharing Agent** when macOS asks. This is
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
@@ -35,7 +34,10 @@ shared folder's mount are not usable before it), resolves the helper on each sta
 (the app bundle's copy when it verifies), runs it, and starts it again two seconds
 after it exits — launchd's KeepAlive throttles a job that keeps exiting. A helper
 update replaces the bundle without changing what the login item runs, so it cannot
-leave the item pointing at a path that is gone.
+leave the item pointing at a path that is gone. The command also removes Henge Helper,
+the menu bar app an earlier build installed, and its login item: the sharing agent is
+the only helper that pumps the clipboard now, and that app's job would keep a second
+one alive.
 
 ## When it does not connect
 

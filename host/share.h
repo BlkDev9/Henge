@@ -22,10 +22,8 @@ void hv_share_set_clipboard(const char *text);
 /* What the guest last copied, once (malloc'd), or NULL if nothing is new: its items, or just its text. */
 void *hv_share_take_clipboard_items(size_t *n);
 char *hv_share_take_clipboard(void);
-/* Seconds since a helper in macOS was last heard from (the menu bar app or the first, clipboard-only one), or -1. */
+/* Seconds since the helper in macOS was last heard from, or -1. */
 long hv_share_agent_seen(void);
-/* The same for the menu bar app alone, with the version it said it was. */
-long hv_share_helper_seen(char *version, size_t n);
 
 /* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
 void hv_share_set_status(const char *json);
@@ -37,7 +35,5 @@ void hv_share_set_status(const char *json);
 #define HV_SHARE_AUTOHIDE_ON 8u
 #define HV_SHARE_AUTOHIDE_OFF 16u
 unsigned hv_share_take_requests(void);
-/* The menu bar app as the guest downloads it (a .tar.gz of Henge Helper.app) and its version. */
-void hv_share_set_helper(const char *path, const char *version);
 
 #endif

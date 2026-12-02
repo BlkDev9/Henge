@@ -4,11 +4,10 @@
    network drive with nothing to install for that part. The network hands each connection the guest makes to
    10.0.2.4:80 to a Unix socket in the app's own storage: no TCP port is open, so other apps can't reach this.
 
-   /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-helper.m, the
-   menu bar app; tools/henge-agent.m before it and beside it, for native touch) waits for the device's clipboard and
-   sends the guest's; the device's status (battery, heat, the emulation) for the helper's menu; requests from the
-   helper (pause the Mac); what it takes to install and update the helper; and the optional native-touch companion's
-   input/status exchange.
+   /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-agent.m)
+   waits for the device's clipboard and sends the guest's; the device's status and the requests a helper's menu
+   makes; what it takes to install and update the helper; and the optional native-touch companion's input/status
+   exchange.
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
@@ -42,8 +41,6 @@ static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
 static char touch_agent_path[PATH_MAX];
 static char audio_tool_path[PATH_MAX];
-static char helper_path[PATH_MAX];
-static char helper_version[64];
 
 /* ---- the clipboard ---- */
 
@@ -59,7 +56,6 @@ static char *guest_clip; /* the guest's items, until the device takes them */
 static size_t guest_clip_len;
 static time_t agent_seen;
 static time_t helper_seen;
-static char helper_seen_version[32];
 static char *status_json; /* the device's status for the helper's menu */
 static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
@@ -155,14 +151,6 @@ long hv_share_agent_seen(void) {
     return ago;
 }
 
-long hv_share_helper_seen(char *version, size_t n) {
-    pthread_mutex_lock(&clip_mu);
-    long ago = helper_seen ? (long)(time(NULL) - helper_seen) : -1;
-    if (version && n) snprintf(version, n, "%s", helper_seen_version);
-    pthread_mutex_unlock(&clip_mu);
-    return ago;
-}
-
 void hv_share_set_status(const char *json) {
     pthread_mutex_lock(&clip_mu);
     if (!status_json || strcmp(status_json, json)) {
@@ -180,11 +168,6 @@ unsigned hv_share_take_requests(void) {
     requests = 0;
     pthread_mutex_unlock(&clip_mu);
     return r;
-}
-
-void hv_share_set_helper(const char *path, const char *version) {
-    snprintf(helper_path, sizeof helper_path, "%s", path ? path : "");
-    snprintf(helper_version, sizeof helper_version, "%s", version ? version : "");
 }
 
 /* ---- connections ---- */
@@ -698,45 +681,29 @@ static int do_lock(Conn *c, Request *r) {
 
 /* ---- /.henge/ ---- */
 
-/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS: Henge Helper, the menu bar app, in ~/Applications,
-   started at login by a LaunchAgent (and again if it crashes, not when it is quit), in place of the first,
-   clipboard-only helper. A Henge without the menu bar app gets that first helper. */
+/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS: the sharing helper (tools/henge-agent.m), in
+   ~/Library/Application Support/Henge, started at login by a LaunchAgent. It mounts the shared folder, follows the
+   clipboard and supervises the optional native-touch companion. The command also removes Henge Helper, the menu bar
+   app an earlier build installed, and its login item: the sharing helper has to be the only thing pumping the
+   clipboard, and the job that ran the menu bar app is what would keep a second one alive. */
 static const char install_script[] =
     "#!/bin/sh\n"
-    "U=$(id -u)\n"
-    "LA=\"$HOME/Library/LaunchAgents\"\n"
-    "mkdir -p \"$LA\" \"$HOME/Applications\"\n"
-    "T=$(mktemp -d) || exit 1\n"
-    "trap 'rm -rf \"$T\"' 0\n"
-    "if curl -fsS http://" HV_SHARE_ADDR "/.henge/helper -o \"$T/h.tgz\" 2>/dev/null && tar -xzf \"$T/h.tgz\" -C \"$T\"; then\n"
-    "  A=\"$HOME/Applications/Henge Helper.app\"\n"
-    "  P=\"$LA/com.henge.helper.plist\"\n"
-    "  launchctl bootout \"gui/$U/com.henge.helper\" 2>/dev/null\n"
-    "  rm -rf \"$A\" && mv \"$T/Henge Helper.app\" \"$A\" || { echo 'Could not install Henge Helper.'; exit 1; }\n"
-    "  cat > \"$P\" <<EOF\n"
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\"><dict>\n"
-    "<key>Label</key><string>com.henge.helper</string>\n"
-    "<key>ProgramArguments</key><array><string>$A/Contents/MacOS/Henge Helper</string></array>\n"
-    "<key>RunAtLoad</key><true/>\n"
-    "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
-    "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
-    "<key>ProcessType</key><string>Interactive</string>\n"
-    "</dict></plist>\n"
-    "EOF\n"
-    "  launchctl bootstrap \"gui/$U\" \"$P\"\n"
-    "  echo 'Henge Helper is in the menu bar.'\n"
-    "fi\n"
     "D=\"$HOME/Library/Application Support/Henge\"\n"
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
     "W=\"$D/start-helper.sh\"\n"
     "mkdir -p \"$D\" \"$HOME/Library/LaunchAgents\"\n"
+    /* Henge Helper, from a build that still had it: bootout ends its login item, the plist stops launchd
+       starting it again, and the app is removed. A helper of that build started by hand is ended below. */
+    "launchctl bootout \"gui/$(id -u)/com.henge.helper\" 2>/dev/null\n"
+    "rm -f \"$HOME/Library/LaunchAgents/com.henge.helper.plist\"\n"
+    "rm -rf \"$HOME/Applications/Henge Helper.app\"\n"
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
     /* The job runs a shell now, and bootout only ends the job's own process: a helper left over
        from an earlier install would keep the touch companion (and its USB claim) alive beside the
-       one this run starts, and the guest would then have two. Ended by path, before the update. */
-    "for p in 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' \"$D/henge-agent\"; do\n"
+       one this run starts, and the guest would then have two. Henge Helper, the menu bar app an
+       earlier build started, is ended the same way: it and this helper would each pump the
+       clipboard. Ended by path, before the update. */
+    "for p in 'Henge Helper.app/Contents/MacOS/Henge Helper' 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' \"$D/henge-agent\"; do\n"
     "  pkill -f \"$p\" 2>/dev/null || true\n"
     "done\n"
     /* macOS keeps a disabled override for a label across logins (a background item that was
@@ -927,12 +894,8 @@ static int serve_resource(Conn *c, Request *r, const char *path) {
 
 /* Called with clip_mu held, by any request from a helper. */
 static void heard_from(const Request *r) {
-    if (r->helper[0]) {
-        helper_seen = time(NULL);
-        snprintf(helper_seen_version, sizeof helper_seen_version, "%s", r->helper);
-    } else {
-        agent_seen = time(NULL);
-    }
+    if (r->helper[0]) helper_seen = time(NULL);
+    else agent_seen = time(NULL);
 }
 
 /* Waits (clip_mu held) until *seq is past since, at most 25 s. */
@@ -1052,12 +1015,6 @@ static int serve_henge(Conn *c, Request *r) {
     }
     if (!strcmp(what, "agent") && !strcmp(r->method, "GET")) return serve_resource(c, r, agent_path);
     if (!strcmp(what, "touch-agent") && !strcmp(r->method, "GET")) return serve_resource(c, r, touch_agent_path);
-    if (!strcmp(what, "helper") && !strcmp(r->method, "GET")) return serve_resource(c, r, helper_path);
-    if (!strcmp(what, "helper-version") && !strcmp(r->method, "GET")) {
-        if (body_discard(c, r) != 0) return -1;
-        if (!helper_version[0]) return respond_empty(c, r, 404, "Not Found");
-        return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", helper_version, strlen(helper_version));
-    }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
     if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
     if (!strcmp(what, "controls") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* ?do=show|hide|autohide-on|autohide-off */

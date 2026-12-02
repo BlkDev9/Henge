@@ -73,19 +73,6 @@ $(B)/native_touch.o: host/native_touch.c host/native_touch.h | $(B)
 $(B)/henge-agent.gz: $(B)/henge-agent
 	gzip -9 -n -c $< > $@
 
-# Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
-# .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
-HELPER_SRC = tools/henge-helper.m tools/henge-helper-Info.plist
-HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
-$(B)/henge-helper.tar.gz: $(HELPER_SRC)
-	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS"
-	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wextra -O2 \
-		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit tools/henge-helper.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
-	sed 's/@VERSION@/$(HELPER_VERSION)/g' tools/henge-helper-Info.plist > "$(B)/helper/Henge Helper.app/Contents/Info.plist"
-	codesign -f -s - "$(B)/helper/Henge Helper.app"
-	COPYFILE_DISABLE=1 tar -czf $@ --uid 0 --gid 0 -C $(B)/helper "Henge Helper.app"
-	printf '%s' "$(HELPER_VERSION)" > $(B)/henge-helper.version
-
 $(B)/kwindow_probe.o: host/kwindow_probe.c host/kwindow_probe.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
