@@ -426,13 +426,11 @@ int henge_vm_guest_el0(void) {
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);
 }
-void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
 void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
-long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
 

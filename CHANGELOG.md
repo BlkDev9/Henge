@@ -21,6 +21,12 @@ Every change keeps its original author in the git history.
   helper as before, because the sharing helper is what supervises the Mac's touch companion.
   With Henge Helper installed the sharing helper leaves the clipboard and the shared folder to
   it, so the two do not write back each other's changes.
+- Reverted that split: Henge Helper is gone again, and the sharing helper
+  (`tools/henge-agent.m`) mounts the folder, follows the clipboard and supervises the touch
+  companion by itself, as it did before the fork. The set up command also removes Henge Helper
+  and its login item from a Mac that had it, so two clipboard pumps cannot survive the update.
+  The set up still writes `start-helper.sh`, waits for the desktop, enables the LaunchAgent and
+  restarts it, so the helper starts at login rather than by hand.
 
 ### Tomba247's translator and disk work, taken
 - The translator answers more system registers itself instead of leaving the block for the helper:

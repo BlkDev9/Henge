@@ -1,5 +1,5 @@
-/* host/share.c's /.henge/ endpoints as the helpers in macOS use them, over its Unix socket: the clipboard as typed items
-   and as plain text (the first helper), the status the menu bar helper shows, its pause request, and its download. */
+/* host/share.c's /.henge/ endpoints as the helper in macOS uses them, over its Unix socket: the clipboard as typed
+   items and as plain text, the status a helper's menu shows, its pause request, and the install script. */
 #include "../host/share.h"
 
 #include <stdio.h>
@@ -63,16 +63,11 @@ static int http(const char *method, const char *path, const char *headers, const
 int main(void) {
     char dir[] = "/tmp/hv-share-test-XXXXXX";
     if (!mkdtemp(dir)) return 1;
-    char folder[256], helper[256];
+    char folder[256];
     snprintf(folder, sizeof folder, "%s/Shared", dir);
     mkdir(folder, 0755);
     snprintf(sock_path, sizeof sock_path, "%s/s.sock", dir);
-    snprintf(helper, sizeof helper, "%s/helper.tar.gz", dir);
-    FILE *f = fopen(helper, "wb");
-    fwrite("not really a tarball", 1, 20, f);
-    fclose(f);
     check("server starts", hv_share_start(folder, sock_path, NULL, NULL) == 0);
-    hv_share_set_helper(helper, "1.test");
 
     /* Items: building, finding, validating. */
     size_t n = 0, len;
@@ -87,7 +82,7 @@ int main(void) {
     check("empty items invalid", !hv_clip_valid("", 0));
     check("bad length invalid", !hv_clip_valid("text\0" "99\0abc", 11));
 
-    /* The guest's clipboard: items from the menu bar helper, which says its version. */
+    /* The guest's clipboard: items from the helper, which says it is one. */
     int s = http("PUT", "/.henge/clipboard", "Content-Type: " HV_CLIP_ITEMS "\r\nX-Henge-Helper: 1.test\r\n", items, n, NULL, 0, NULL, NULL);
     check("items put", s == 204);
     size_t tn = 0;
@@ -95,10 +90,9 @@ int main(void) {
     check("items taken as sent", taken && tn == n && !memcmp(taken, items, n));
     free(taken);
     check("taken once", hv_share_take_clipboard_items(&tn) == NULL);
-    char version[32];
-    check("helper heard from", hv_share_helper_seen(version, sizeof version) >= 0 && !strcmp(version, "1.test"));
+    check("helper heard from", hv_share_agent_seen() >= 0);
 
-    /* Plain text from the first helper, and its text read back as such. */
+    /* Plain text, and its text read back as such. */
     s = http("PUT", "/.henge/clipboard", NULL, "plain words", 11, NULL, 0, NULL, NULL);
     check("text put", s == 204);
     char *text = hv_share_take_clipboard();
@@ -132,16 +126,13 @@ int main(void) {
     check("controls requests taken", hv_share_take_requests() == (HV_SHARE_SHOW_CONTROLS | HV_SHARE_AUTOHIDE_ON));
     check("unknown controls request refused", http("POST", "/.henge/controls?do=dance", NULL, NULL, 0, NULL, 0, NULL, NULL) == 400);
 
-    /* The helper's download, its version, and the install script that fetches it. */
-    s = http("GET", "/.henge/helper-version", NULL, NULL, 0, NULL, 0, &body, &blen);
-    check("helper version", s == 200 && !strcmp(body, "1.test"));
-    free(body);
-    s = http("GET", "/.henge/helper", NULL, NULL, 0, NULL, 0, &body, &blen);
-    check("helper download", s == 200 && blen == 20 && !memcmp(body, "not really a tarball", 20));
-    free(body);
+    /* The install script: the sharing helper, started at login, and no menu bar app. */
     s = http("GET", "/.henge/install", NULL, NULL, 0, NULL, 0, &body, &blen);
-    check("install script installs the menu bar app", s == 200 && strstr(body, "/.henge/helper") && strstr(body, "com.henge.helper") &&
-                                                          strstr(body, "Henge Helper.app"));
+    check("install script installs the sharing helper", s == 200 && strstr(body, "/.henge/agent") &&
+                                                              strstr(body, "com.henge.agent") && strstr(body, "start-helper.sh"));
+    check("install script removes the menu bar app", s == 200 && strstr(body, "com.henge.helper") &&
+                                                             strstr(body, "rm -rf \"$HOME/Applications/Henge Helper.app\"") &&
+                                                             !strstr(body, "<string>com.henge.helper</string>"));
     free(body);
     free(items);
     printf("%d checks, %d failures\n", checks, failures);

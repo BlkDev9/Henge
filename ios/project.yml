@@ -124,18 +124,15 @@ targets:
           set -e
           cd "$SRCROOT/.."
           unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET
-          make ios-lib build/henge-agent.gz build/henge-helper.tar.gz build/tl-samples.dmg build/henge-touch-agent.tar.gz
+          make ios-lib build/henge-agent.gz build/tl-samples.dmg build/henge-touch-agent.tar.gz
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:
       - name: Bundle the Mac helper
-        # What runs inside macOS: the menu bar app (tools/henge-helper.m) and, for a Mac set up before it, the first
-        # clipboard helper (tools/henge-agent.m).
+        # What runs inside macOS: the sharing helper (tools/henge-agent.m), which also supervises the touch companion.
         script: |
           set -e
           cp "$SRCROOT/../build/henge-agent.gz" "$SRCROOT/../build/henge-touch-agent.tar.gz" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/"
-          cp "$SRCROOT/../build/henge-helper.tar.gz" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/henge-helper.tar.gz"
-          cp "$SRCROOT/../build/henge-helper.version" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/henge-helper.version"
           rm -f "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg"
           cp -X "$SRCROOT/../build/tl-samples.dmg" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg"
         basedOnDependencyAnalysis: false
