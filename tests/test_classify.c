@@ -1,5 +1,7 @@
 #include "classify.h"
 
+#include "amx.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -54,6 +56,39 @@ int main(void) {
             failures++;
         }
     }
+    /* Apple's block (0x00201xxx): SPTM's genter/gexit are never copied, and of AMX only the enable/disable
+       pair, and only where the host runs it. amx_ldx x0, amx_fma32 x4 and amx_vecint x0 carry a guest
+       address in their GPR, so they stay undefined even with the host turned on. */
+    static const uint32_t amx_pair[] = {0x00201220 /* set */, 0x00201221 /* clr */};
+    static const uint32_t amx_mem[] = {0x00201000, 0x00201004, 0x00201184, 0x00201240};
+    hv_amx_set(0);
+    for (size_t i = 0; i < sizeof amx_pair / sizeof amx_pair[0]; i++) {
+        if (hv_classify(amx_pair[i]) != HV_INSN_UNDEFINED) {
+            printf("%08x: AMX is not undefined with the host turned off\n", amx_pair[i]);
+            failures++;
+        }
+    }
+    hv_amx_set(1);
+    for (size_t i = 0; i < sizeof amx_pair / sizeof amx_pair[0]; i++) {
+        if (hv_classify(amx_pair[i]) != HV_INSN_COPY) {
+            printf("%08x: AMX is not copied with the host turned on\n", amx_pair[i]);
+            failures++;
+        }
+    }
+    for (size_t i = 0; i < sizeof amx_mem / sizeof amx_mem[0]; i++) {
+        if (hv_classify(amx_mem[i]) != HV_INSN_UNDEFINED) {
+            printf("%08x: copied, but its operand is a guest address\n", amx_mem[i]);
+            failures++;
+        }
+    }
+    static const uint32_t not_amx[] = {0x00201400 /* gexit */, 0x00201420 /* genter */, 0x00200820 /* compression */};
+    for (size_t i = 0; i < sizeof not_amx / sizeof not_amx[0]; i++) {
+        if (hv_classify(not_amx[i]) != HV_INSN_UNDEFINED) {
+            printf("%08x: copied, but it is not an AMX instruction\n", not_amx[i]);
+            failures++;
+        }
+    }
+    hv_amx_set(0);
     printf("%zu cases, %d failures\n", count, failures);
     return failures != 0;
 }
