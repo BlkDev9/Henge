@@ -335,7 +335,7 @@ restore-objs: $(RESTORE_OBJ)
 .PHONY: restore-objs
 
 $(B)/test_native_touch: tests/test_native_touch.c host/native_touch.c host/native_touch.h host/share.c host/share.h | $(B)
-	$(CC) $(CFLAGS) tests/test_native_touch.c host/native_touch.c host/share.c -o $@
+	$(CC) $(CFLAGS) -DHV_TOUCH_ABSENT_SECONDS=0.3 -DHV_TOUCH_SETUP_SECONDS=1.2 tests/test_native_touch.c host/native_touch.c host/share.c -o $@
 
 $(B)/test_native_touch_session: tests/test_native_touch_session.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o
 	xcrun --sdk macosx swiftc -parse-as-library -import-objc-header host/native_touch.h tests/test_native_touch_session.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o -o $@

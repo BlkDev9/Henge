@@ -122,8 +122,24 @@ int main(void) {
     assert(hv_native_touch_epoch() != e); next(); assert(strstr(json, "\"enabled\":false"));
 
     // An absent companion must also fall back without ever advertising readiness.
+    // It never takes the command, so the short window applies. The Makefile
+    // shortens both windows for these checks.
     e = hv_native_touch_enable(1);
-    usleep(5100000);
+    usleep(310000);
+    assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
+    assert(hv_native_touch_epoch() != e);
+
+    // A companion that took the command is setting up, not absent: the guest's four
+    // USB phases may each take seconds, and a window that only covers the first one
+    // expired healthy setups halfway. The epoch then moved, the READY report was
+    // stale, and the app enabled a new session for ever, unplugging the touchscreen
+    // with every attempt.
+    e = hv_native_touch_enable(1);
+    next(); /* the companion takes the command */
+    usleep(400000);
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING);
+    assert(hv_native_touch_epoch() == e);
+    usleep(900000);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
 
