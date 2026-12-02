@@ -3,9 +3,8 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// What a running Mac shares with this device: the Shared folder in Files, the clipboard, and this device's status.
-/// Inside the Mac, Henge Helper (tools/henge-helper.m, a menu bar app) mounts the folder, follows the clipboard, shows
-/// the battery and temperature, and can ask for the Mac to be paused (host/share.c). Macs set up before it have the
-/// first, clipboard-only helper (tools/henge-agent.m).
+/// Inside the Mac, the sharing helper (tools/henge-agent.m) mounts the folder, follows the clipboard and supervises
+/// the optional native-touch companion (host/share.c).
 enum Sharing {
     static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Shared", isDirectory: true)
@@ -29,23 +28,6 @@ enum Sharing {
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"),
                        Bundle.main.path(forResource: "guest-audio-routing", ofType: "sh"))
-        if let helper = Bundle.main.path(forResource: "henge-helper", ofType: "tar.gz"),
-           let version = try? String(contentsOfFile: Bundle.main.path(forResource: "henge-helper", ofType: "version") ?? "", encoding: .utf8) {
-            henge_vm_share_helper(helper, version.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-    }
-
-    /// The menu bar helper's version if it was heard from lately (nil: not running, or only the first helper).
-    static var helperVersion: String? {
-        var buffer = [CChar](repeating: 0, count: 64)
-        let seen = henge_share_helper_seen(&buffer, buffer.count)
-        return seen >= 0 && seen < 40 ? String(cString: buffer) : nil
-    }
-
-    /// The version this Henge brings; a running helper with another one updates itself within a minute.
-    static var bundledHelperVersion: String? {
-        guard let path = Bundle.main.path(forResource: "henge-helper", ofType: "version") else { return nil }
-        return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The helper asks the server for news at most 25 s apart.
@@ -60,8 +42,8 @@ enum Sharing {
     static let sendCopiesKey = "henge.clipboard.sendCopies"
     static var sendCopies: Bool { UserDefaults.standard.object(forKey: sendCopiesKey) as? Bool ?? true }
 
-    /// Henge's controls (the floating bar) hidden whenever Henge Helper runs in the Mac; the helper's menu can show or
-    /// hide them, and four fingers on the screen still bring them back.
+    /// Henge's controls (the floating bar) hidden whenever a helper's menu asks for it; four fingers on the screen
+    /// still bring them back.
     static let autoHideKey = "henge.controls.autoHideWithHelper"
     static let controlsRequest = Notification.Name("henge.sharing.controlsRequest") /* userInfo["hidden"]: Bool */
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
@@ -77,7 +59,6 @@ enum Sharing {
         UIDevice.current.isBatteryMonitoringEnabled = true
         var sentChange = UIPasteboard.general.changeCount
         var tick = 0
-        var helperWasThere = false
         var loggedBattery = ""
         var exactBattery: Int?
 
@@ -96,7 +77,7 @@ enum Sharing {
             }
             let asked = henge_share_take_requests() /* host/share.h HV_SHARE_* */
             if asked & 1 != 0 {
-                HengeLog.log("sharing", "the Mac's Henge Helper asked to pause")
+                HengeLog.log("sharing", "the Mac's helper asked to pause")
                 NotificationCenter.default.post(name: QuickActions.pauseRequested, object: nil)
             }
             if asked & 2 != 0 { requestControls(hidden: false) }
@@ -113,9 +94,6 @@ enum Sharing {
                 if !items.isEmpty { items.withUnsafeBytes { henge_share_set_clipboard_items($0.baseAddress, $0.count) } }
             }
             if tick % 4 == 0 { /* every 2 s */
-                let helperThere = helperVersion != nil
-                if helperThere && !helperWasThere && UserDefaults.standard.bool(forKey: autoHideKey) { requestControls(hidden: true) }
-                helperWasThere = helperThere
                 let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), now = DispatchTime.now().uptimeNanoseconds
                 if now > lastTime { busy = Double(cpu &- lastCPU) / Double(now - lastTime) }
                 lastCPU = cpu
@@ -139,7 +117,7 @@ enum Sharing {
         }
     }
 
-    /// For the helper's menu (tools/henge-helper.m reads these keys).
+    /// For a helper's menu: the keys it shows.
     @MainActor static func statusJSON(busy: Double, battery exact: Int?) -> String {
         let device = UIDevice.current
         var status: [String: Any] = [:]

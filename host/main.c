@@ -561,7 +561,7 @@ static void *input_thread(void *unused) {
         char line[512];
         fseek(f, at, SEEK_SET);
         unsigned asked = hv_share_take_requests();
-        if (asked) fprintf(stderr, "hengevm: the guest's Henge Helper asked:%s%s%s%s%s\n", asked & HV_SHARE_PAUSE ? " pause" : "",
+        if (asked) fprintf(stderr, "hengevm: the guest's helper asked:%s%s%s%s%s\n", asked & HV_SHARE_PAUSE ? " pause" : "",
                            asked & HV_SHARE_SHOW_CONTROLS ? " show controls" : "", asked & HV_SHARE_HIDE_CONTROLS ? " hide controls" : "",
                            asked & HV_SHARE_AUTOHIDE_ON ? " auto-hide on" : "", asked & HV_SHARE_AUTOHIDE_OFF ? " auto-hide off" : "");
         if (!fgets(line, sizeof line, f) || !strchr(line, '\n')) {
@@ -773,15 +773,13 @@ static void *input_thread(void *unused) {
             size_t n = 0, len;
             char *items = hv_share_take_clipboard_items(&n);
             const char *data;
-            char version[32] = "";
-            long helper = hv_share_helper_seen(version, sizeof version);
             fprintf(stderr, "hengevm: guest clipboard:");
             if (!items) fprintf(stderr, " (nothing new)");
             static const char *types[] = {"text", "rtf", "url", "png"};
             for (int k = 0; items && k < 4; k++)
                 if (hv_clip_find(items, n, types[k], &data, &len)) fprintf(stderr, " %s %zu bytes", types[k], len);
             if (items && hv_clip_find(items, n, "text", &data, &len)) fprintf(stderr, ": %.*s", (int)(len < 200 ? len : 200), data);
-            fprintf(stderr, " (helper %s seen %ld s ago, any helper %ld s ago)\n", version, helper, hv_share_agent_seen());
+            fprintf(stderr, " (helper seen %ld s ago)\n", hv_share_agent_seen());
             free(items);
         }
         else if (!strncmp(line, "status ", 7)) hv_share_set_status(line + 7); /* "status {json}": what the helper's menu shows */
@@ -1240,17 +1238,6 @@ int main(int argc, char **argv) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
         if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
-        /* HV_HELPER=build/henge-helper.tar.gz (its version from the .version file beside it): Henge Helper to install. */
-        if (getenv("HV_HELPER")) {
-            char vpath[PATH_MAX], version[64] = "";
-            snprintf(vpath, sizeof vpath, "%.*s.version", (int)(strlen(getenv("HV_HELPER")) - strlen(".tar.gz")), getenv("HV_HELPER"));
-            FILE *vf = fopen(vpath, "r");
-            if (vf) {
-                if (!fgets(version, sizeof version, vf)) version[0] = 0;
-                fclose(vf);
-            }
-            hv_share_set_helper(getenv("HV_HELPER"), version);
-        }
         hv_share_set_status(getenv("HV_STATUS") ? getenv("HV_STATUS")
                                                 : "{\"battery\":77,\"busy\":1.2,\"charging\":\"unplugged\",\"cpus\":\"fast\",\"henge\":\"lab\",\"jit\":true,\"thermal\":\"nominal\"}");
     }
