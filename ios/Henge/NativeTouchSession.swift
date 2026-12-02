@@ -59,10 +59,17 @@ final class NativeTouchSession {
         wasActive = true
         // Booting the guest can take much longer than the negotiation timeout.
         guard helperRunning else {
-            if attempted { stop() }
-            wasActive = true
-            status = 1
-            logStatus(status, "the Mac's sharing helper is not connected")
+            // Only before the first ask: the agent pings at most every 25 s and
+            // helperRunning is a 40 s window, so a lapse on a loaded guest is
+            // normal. Stopping here used to unplug the USB touchscreen and spend
+            // a setup retry on that churn — the device then churned epochs and a
+            // disconnect mid-flight was refused (status 6), which is what made
+            // native touch come and go. A companion that really stalled is the
+            // USB device's own watchdog's business.
+            if !attempted {
+                status = 1
+                logStatus(status, "the Mac's sharing helper is not connected")
+            }
             return
         }
         if let retryAfter {

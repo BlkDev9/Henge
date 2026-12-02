@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The CPU threads are not demoted by default any more
+- `HV_EFFICIENCY` defaulted to `background` on iOS: 3 s after the last input, below 1.5 busy foreground vCPUs
+  and with no guest thread filling a CPU, every vCPU dropped to `QOS_CLASS_BACKGROUND`, and 4.0 busy foreground
+  vCPUs (a load a five-CPU guest rarely shows) were needed to come back. A Mac launching an app was demoted in
+  the middle of the launch and ran the rest of it on the efficiency cores. Turning the policy off, with
+  `HV_SYNC_WAIT=0` as well, is what made every app load much faster on the M4 iPad (build `d670c4f`,
+  2026-12-02). Off is the default on iOS now, and the marks are 1.0 up and 0.6 down, so the policy, when it is
+  asked for, promotes on one vCPU's worth of foreground work; `tests/test_devices.c` pins the pair.
+  `HV_EFFICIENCY=background` still exists, and `HV_EFFICIENCY_POINTER` is inert while it is off, because
+  `hv_qos_pointer` returns before it reads the knob.
+
+### Native touch stays up across a missed helper heartbeat
+- `NativeTouchSession.poll` stopped the session whenever `Sharing.helperRunning` was false — that is only
+  "the agent pinged in the last 40 s", while the agent pings at most every 25 s — and stopping is
+  `hv_native_touch_enable(0)`: the guest's USB touchscreen was unplugged and the next ask took a new epoch. On
+  a loaded guest a lapse is normal, and the churn it caused is in the log: epoch 4's disconnect refused
+  (status 6), the three setup retries spent on that, and a new epoch after the next lapse. A lapse before the
+  first ask still reports "waiting for the Mac's helper"; after it, the session is left to the touch
+  companion's own USB watchdog.
+
 ### A serial per machine
 - The serial the guest reports comes from the vmapple config region, whose QEMU default is `"1234"`:
   every Henge Mac showed the same one. When nothing sets it (`--serial` still does), `devices/serial.c`
