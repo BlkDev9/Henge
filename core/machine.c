@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "amx.h"
 #include "mmu.h"
 #include "sysreg.h"
 
@@ -346,6 +347,7 @@ void hv_qos_pointer(HvMachine *m) {
 }
 
 static int init_rest(HvMachine *m) {
+    hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
     qos_init(m);
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);

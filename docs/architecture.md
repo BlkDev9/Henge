@@ -46,6 +46,23 @@ between the ones that are.
 
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
+### Apple's matrix instructions
+
+`0x00201xxx` is Apple's block, not Arm's: AMX (the matrix coprocessor) is `0x00201000 | op << 5 | gpr`,
+and with bit 10 set the same block holds SPTM's `gexit` and `genter`. The classifier leaves the block
+undefined, which is what the guest sees unless `HV_AMX=1`; with it on, the engine probes the host by running
+AMX_SET and AMX_CLR under a `SIGILL` guard, and where that works, those two words are copied.
+
+Only that pair. Every other AMX word carries the address of the block it loads, stores or takes its offsets
+from in its GPR, and a guest address is not a host address (see the SP note in `host/enter.S`), so copying
+one would make the host dereference an address it does not have. Those words need the GPR rewritten to the
+host address of the guest block, with each op's operand size and fault behaviour checked on a Mac, before
+they can be copied too.
+
+The guest kernel's own AMX path is closed either way: `AMXIDR_EL1` and the IMPDEF register whose bit 63
+enables AMX read as 0 (`core/translate.c`), so XNU never turns AMX on and never runs the 175 AMX words in
+its context-switch path. Opening that needs those two registers identified and modelled on a Mac.
+
 ## Device model
 
 The machine follows the memory map and devices of QEMU's open-source `vmapple`
