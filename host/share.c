@@ -794,9 +794,13 @@ static const char install_script[] =
     "</dict></plist>\n"
     "EOF\n"
     /* bootstrap refuses when the label is already loaded, and an agent that predates the
-       touch companion then keeps running and never launches it. kickstart -k restarts
-       whatever is loaded, with the plist and binary just written. */
-    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl load -w \"$P\" 2>/dev/null || launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || echo 'Could not start the sharing helper: allow Henge in System Settings, General, Login Items, then run this again.'\n"
+       touch companion then keeps running and never launches it: it checks for the companion
+       once at startup and never again. Loading a job is not starting it, so a helper launchd
+       started before the companion was installed stayed up without it, and running this
+       command again changed nothing. kickstart -k always restarts whatever is loaded, with
+       the script and binaries just written, so the helper re-checks for the companion. */
+    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl load -w \"$P\" 2>/dev/null || echo 'Could not load the sharing helper: allow Henge in System Settings, General, Login Items, then run this again.'\n"
+    "launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || true\n"
     /* A label that is not even loaded is the case the app cannot name: it only ever sees that
        the helper never connected, and waits. Said here, while the person is in Terminal. */
     "if ! launchctl print \"gui/$(id -u)/com.henge.agent\" >/dev/null 2>&1; then\n"
@@ -805,11 +809,25 @@ static const char install_script[] =
     "if [ ! -x \"$D/Henge Touch Agent.app/Contents/MacOS/henge-touch-agent\" ]; then\n"
     "  echo 'The touch helper did not install: this build carries no signed Henge Touch Agent.app.'\n"
     "else\n"
-    "  sleep 3\n"
+    /* The helper launches the companion from its own thread once AppKit is up, and on an
+       emulated Mac that can take longer than a few seconds. One fixed sleep then called a
+       helper that was still starting "not running", and running the command again only
+       restarted it into the same race. Wait for it, and name the half that is missing. */
+    "  n=0\n"
+    "  while [ \"$n\" -lt 30 ]; do\n"
+    "    pgrep -f 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' >/dev/null 2>&1 && break\n"
+    "    if [ \"$n\" -eq 4 ] && ! pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && ! pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
+    "      launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" >/dev/null 2>&1 || true\n"
+    "    fi\n"
+    "    n=$((n + 1))\n"
+    "    sleep 1\n"
+    "  done\n"
     "  if pgrep -f 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' >/dev/null 2>&1; then\n"
     "    echo 'Native touch helper is running.'\n"
+    "  elif pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 || pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
+    "    echo 'The sharing helper is running but did not start the touch companion: log out and back in, then run this command again.'\n"
     "  else\n"
-    "    echo 'Native touch helper is not running: log out and back in, then run this command again.'\n"
+    "    echo 'The sharing helper is not running: allow Henge in System Settings, General, Login Items, then run this command again.'\n"
     "  fi\n"
     "fi\n"
     "echo 'Henge is set up. You can close this window.'\n";
