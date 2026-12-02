@@ -537,6 +537,18 @@ uint64_t henge_vm_gpu_frames(void) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
+uint64_t henge_vm_display_swaps(void) {
+    if (!lock_running()) return 0;
+    uint64_t result = hv_vm_display_swaps();
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
+uint64_t henge_vm_display_refreshes(void) {
+    if (!lock_running()) return 0;
+    uint64_t result = hv_vm_display_refreshes();
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride) {
     if (!lock_running()) return -1;
     HvBootDisplay d;

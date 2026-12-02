@@ -778,6 +778,8 @@ struct SessionView: View {
         var lastBlocks = henge_vm_blocks()
         var lastTime = Date()
         var lastGPUFrames = henge_vm_gpu_frames()
+        var lastSwaps = henge_vm_display_swaps()
+        var lastRefreshes = henge_vm_display_refreshes()
         var tick = 0
         while !Task.isCancelled {
             state = henge_vm_state()
@@ -816,6 +818,8 @@ struct SessionView: View {
             tick += 1
             if tick % 10 == 0 {
                 let gpuFrames = henge_vm_gpu_frames()
+                let swaps = henge_vm_display_swaps()
+                let refreshes = henge_vm_display_refreshes()
                 let sent = henge_vm_net_frames(1), received = henge_vm_net_frames(0)
                 var sentBytes: UInt64 = 0, receivedBytes: UInt64 = 0
                 henge_vm_net_bytes(&sentBytes, &receivedBytes)
@@ -828,7 +832,7 @@ struct SessionView: View {
                 var mouseWaiting: UInt32 = 0, mouseBuffers: UInt32 = 0
                 henge_vm_mouse_counts(&mouseQueued, &mouseDelivered, &mouseDropped, &mouseWaiting, &mouseBuffers)
                 let mouse = HardwareMouse.shared
-                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
+                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), display swaps/10s \(swaps &- lastSwaps) refreshes/10s \(refreshes &- lastRefreshes), "
                              + "network tx \(sent), rx \(received), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
                              + "thermal \(Self.thermalLabel(heat)), network bytes tx \(sentBytes), rx \(receivedBytes), sends checksummed here \(sendsChecksummed), of many segments \(sendsWhole), guest receive buffers \(receiveBuffers), process CPU ms \(cpuMilliseconds), "
                              + "Mac CPUs ms on efficiency cores \(slowMs) fast for input \(inputMs) fast for load \(loadMs) pointer class \(pointerMs) switches \(qosSwitches), "
@@ -836,6 +840,8 @@ struct SessionView: View {
                              + ", mouse moves in \(mouse.movesIn) out \(mouse.stepsOut) buttons \(mouse.buttonsIn) locked \(PointerLock.isLocked ? 1 : 0)"
                              + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)")
                 lastGPUFrames = gpuFrames
+                lastSwaps = swaps
+                lastRefreshes = refreshes
                 JITBootstrap.releaseLingeringDebugger()
             }
             if tick == 60 && !stillWallpaperTipShown { // about when the desktop is up after a login
