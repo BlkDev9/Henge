@@ -435,6 +435,12 @@ uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
     return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
 }
 
+/* The guest's swaps (what the Mac asked to put on the screen) and this device's refreshes, for the 10 s
+   perf line: the two next to the frames the screen actually took tell a Mac that draws slowly apart from
+   a display that drops what it is given. */
+uint64_t hv_pvg_lite_swaps(HvPvgLite *p) { return p ? __atomic_load_n(&p->swaps, __ATOMIC_RELAXED) : 0; }
+uint64_t hv_pvg_lite_vblanks(HvPvgLite *p) { return p ? __atomic_load_n(&p->vblanks, __ATOMIC_RELAXED) : 0; }
+
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
     return p && p->metal ? hv_pvg_metal_snapshot(p->metal, bgra, width, height) : -1;
 }
@@ -776,9 +782,21 @@ static void vblank(HvPvgLite *p) {
     if (!d) return;
     /* Use the mode this guest sees, including the mode in a restored display page. */
     uint32_t hz = __atomic_load_n((uint32_t *)(d + 0x214), __ATOMIC_ACQUIRE) >> 16;
-    p->next_vblank = now + 24000000ull / (hz ? hz : 60);
-    /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), before the event. */
-    __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
+    uint64_t period = 24000000ull / (hz ? hz : 60); /* host ticks (24 MHz) between refreshes */
+    /* A refresh is an interval, not a delay measured from when this one was noticed: each is due one period
+       after the last, and the time at +68 is when it was due, not when this poll happened to look. Counting
+       from the poll (`next = now + period`) makes every refresh later than the one before it whenever a poll
+       lands late -- and them all late: this runs on CPU 0's tick, about one every 1.27 ms, so each refresh is
+       moved back by up to 1.3 ms, over and over. WindowServer times its own frames from +68: its timer then
+       falls either side of the refresh from frame to frame and it skips one whenever its timer wins, so the
+       Mac presents at 11-27 frames a second at a 60 Hz mode while its 5 CPUs are only 2-3 busy -- it is
+       waiting, not short of CPU (henge.log, build d670c4f, 2026-12-03). If the polls stopped for a period or
+       more (a stop-the-world, a CPU 0 that did not run), start again from now rather than send a burst. */
+    uint64_t due = p->next_vblank;
+    p->next_vblank = due + period;
+    if (p->next_vblank <= now) p->next_vblank = now + period, due = now;
+    /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at the refresh. */
+    __atomic_store_n((uint64_t *)(d + 0x68), due - p->m->cntvoff, __ATOMIC_RELEASE);
     if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;

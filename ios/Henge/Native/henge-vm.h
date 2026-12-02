@@ -132,6 +132,9 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height);
 void henge_vm_set_display_layer(void *layer);
 /// How many frames have gone to it.
 uint64_t henge_vm_gpu_frames(void);
+/// The guest's swaps and the display mode's refreshes so far (perf line: drawn, against shown).
+uint64_t henge_vm_display_swaps(void);
+uint64_t henge_vm_display_refreshes(void);
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
 void henge_vm_free_display(const uint8_t *pixels);
 

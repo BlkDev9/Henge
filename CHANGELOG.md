@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The display's refreshes are evenly spaced
+- `vblank()` timed the next refresh from whenever CPU 0's tick happened to look (`next = now + period`), not
+  from the last refresh, so every one was delivered up to a tick late and the lateness accumulated. The page's
+  refresh time (+68) was that poll time too, and WindowServer times its frames from it: its own timer and the
+  refresh then fall either side of each other from frame to frame, and it skips the refresh whenever its timer
+  wins. In `henge.log` (build `d670c4f`, `HV_HZ=60`, 2026-12-03) the screen took 11-27 frames a second while the
+  Mac's five CPUs ran 2-3 busy and the GPU worker waited 0.01 s per 10 s -- it was waiting, not short of CPU.
+  Each refresh is now due one period after the last, the time written at +68 is when it was due, and a pause of
+  a period or more (a stop-the-world, a CPU 0 that did not run) starts again from now instead of sending a
+  burst.
+- The 10 s perf line now carries `display swaps/10s N refreshes/10s M` next to `GPU frames/10s`: what the Mac
+  asked to show and what the mode could take, so a Mac that draws slowly can be told apart from a display that
+  drops what it is handed.
+
 ### The CPU threads are not demoted by default any more
 - `HV_EFFICIENCY` defaulted to `background` on iOS: 3 s after the last input, below 1.5 busy foreground vCPUs
   and with no guest thread filling a CPU, every vCPU dropped to `QOS_CLASS_BACKGROUND`, and 4.0 busy foreground
