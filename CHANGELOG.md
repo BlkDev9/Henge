@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction's freeze is mostly waiting for memory
+- `hv_evict_blocks` frees one 64 MiB segment of the code cache with every vCPU stopped. The per-slot tables it
+  walks are 20M entries each (`max_slots` is two per block, and the arrays are 80-160 MB), and a slot number
+  stops being memory order as soon as one is handed out again, so the walk is nearly all miss: `tseg`, `xpa`, the
+  page list's neighbours and the slot itself sit in arrays tens of MB apart. `henge-prev.log` (build `8211fd2`,
+  2026-12-03) put 4577 ms of 15 evictions in that phase -- ~300 ms each, for the segment's own ~300K slots and
+  ~78K unchained exits, about 0.8 us a slot, which is latency, not work. The frame counters show the same thing:
+  at `HV_HZ=120` the only two 10 s intervals under 1100 refreshes (1092 at 97.8 s, 1095 at 107.9 s) are the two
+  with the fewest frames (79 and 130), i.e. the refresh misses the vCPUs lost while stopped.
+- Both loops now issue the loads for the slots a few iterations ahead (`prefetch_slot_arrays`: 16 slots ahead for
+  the arrays, 8 for the incoming bitmap word, which sits behind a load of its own). These are hints on loads the
+  loops were about to make, so they cannot change what an eviction does, only how long every CPU waits for it.
+  Nothing here can be timed on a Mac, so the next log's `evictions: N ms` per eviction is what will say whether it
+  helped (307 ms an eviction now).
+
 ### The display's refreshes are evenly spaced
 - `vblank()` timed the next refresh from whenever CPU 0's tick happened to look (`next = now + period`), not
   from the last refresh, so every one was delivered up to a tick late and the lateness accumulated. The page's

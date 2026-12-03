@@ -103,6 +103,27 @@ void hv_flush_blocks(HvMachine *m) {
    the indirect-branch caches and return predictions (emptied, as a flush does), exits chained into its blocks from
    blocks elsewhere (sent back to their stubs, as hv_invalidate_code does for a page), and a CPU's chunk of space there
    (seg_epoch). Exits whose own code was there free their slots for new blocks. */
+
+/* An eviction walks per-slot tables that are 20M entries each (max_slots is two per block: a 160 MB slot array,
+   seven 80 MB word arrays, a 161 MB incoming bitmap), and slot numbers stopped being memory order the first time
+   one was handed out again. So the walk is nearly all miss: tseg, xpa, the page list's two neighbours and the
+   slot itself sit in arrays 80 MB apart. henge-prev.log (2026-12-03, build 8211fd2) put 4577 ms of 15
+   evictions in phase 1 -- about 300 ms each, for the segment's own ~300K slots and ~78K unchained exits, 1.2M
+   over the run -- which is ~0.8 us a slot: the latency of those misses, not work done in between.
+
+   These are hints, issued a few slots early so the loads overlap instead of taking turns. A prefetch cannot
+   change what the eviction does, only how long every CPU stays stopped for it. */
+static inline void prefetch_slot_arrays(HvMachine *m, uint32_t idx) {
+    __builtin_prefetch(&m->slots[idx], 1, 0);
+    __builtin_prefetch(&m->slot_tseg[idx], 0, 0);
+    __builtin_prefetch(&m->slot_xpa[idx], 0, 0);
+    __builtin_prefetch(&m->slot_xnext[idx], 0, 0);
+    __builtin_prefetch(&m->slot_xprev[idx], 0, 0);
+    __builtin_prefetch(&m->slot_site[idx], 0, 0);
+    __builtin_prefetch(&m->slot_stub[idx], 0, 0);
+    __builtin_prefetch(&m->slot_cond[idx], 0, 0);
+}
+
 void hv_evict_blocks(HvMachine *m) {
     HvJitRegion *r = &m->jit;
     if (!r->seg_words || r->too_big) {
@@ -168,6 +189,15 @@ void hv_evict_blocks(HvMachine *m) {
     uint32_t *ss = m->seg_slots[seg];
     uint32_t nss = m->seg_slots_len[seg];
     for (uint32_t i = 0; i < nss; i++) {
+        /* Two stages, because the bitmap word a slot clears sits behind a load of its own: the arrays of the slot
+           16 ahead go out here, and its tseg (reading what that prefetch brought in eight iterations ago) names
+           the bitmap word eight ahead. */
+        if (i + 16 < nss) prefetch_slot_arrays(m, ss[i + 16]);
+        if (i + 8 < nss) {
+            uint32_t ahead = ss[i + 8];
+            uint32_t tag = (uint32_t)(m->slot_tseg[ahead] & ~HV_SLOT_PATCHED);
+            if (tag) __builtin_prefetch(&hv_incoming_bits(m, tag - 1u)[ahead >> 6], 1, 0);
+        }
         uint32_t idx = ss[i];
         /* The source block is gone. Its patch sites and addend are initialized
            again when the translator takes the slot. Only live links need undoing. */
@@ -187,6 +217,13 @@ void hv_evict_blocks(HvMachine *m) {
     for (uint32_t w = 0; w < m->incoming_used[seg]; w++) {
         uint64_t bits = incoming[w];
         if (!bits) continue;
+        /* The bits of the next word are the next slots: issue their arrays while this word's are worked on. At
+           most a handful of them are ever set (the bitmap is sparse), so this costs little and skips empty words. */
+        if (w + 1 < m->incoming_used[seg]) {
+            uint64_t ahead = incoming[w + 1];
+            for (int k = 0; k < 16 && ahead; k++, ahead &= ahead - 1)
+                prefetch_slot_arrays(m, (w + 1) * 64 + (uint32_t)__builtin_ctzll(ahead));
+        }
         incoming[w] = 0;
         while (bits) {
             uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
