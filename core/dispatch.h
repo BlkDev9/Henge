@@ -13,7 +13,9 @@ int hv_run_one(HvCpu *cpu);
 /* Drops every translated block (the JIT region is reused from the start). Every CPU stopped. */
 void hv_flush_blocks(HvMachine *m);
 /* Takes back the oldest segment of the code cache (ring): drops the blocks there and undoes the exits chained into
-   them; the rest stay. A full flush when there is no ring or it cannot make room. Every CPU stopped. */
+   them; the rest stay. A full flush when there is no ring or it cannot make room. Every CPU stopped: the first
+   visit does all the work that keeps a CPU out of the segment, then the guest runs between visits while the rest
+   (its own exits' slots) is freed in bounded slices (HvMachine.evict_slice_us, evict_gap_us). */
 void hv_evict_blocks(HvMachine *m);
 
 void hv_enter(HvCpu *cpu, void *block);

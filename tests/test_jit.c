@@ -30,6 +30,7 @@ static const TestProgram programs[] = {
 static int test_eviction_branch_range(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 160u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit: the timer below must not split the test */
     hv_jit_ring(&m.jit, 2);
     const int range = 1 << 25, split = m.jit.seg_words;
     const struct {
@@ -75,6 +76,7 @@ static int test_eviction_branch_range(void) {
 static int test_incoming_slots(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 1u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit: the timer below must not split the test */
     hv_jit_ring(&m.jit, 64);
     uint32_t last = m.max_slots - 1;
     m.slots[0] = m.slots[63] = m.slots[64] = m.slots[last] = 1;
@@ -150,6 +152,114 @@ static int block_chains_ok(HvMachine *m) {
     return count == m->nblocks;
 }
 
+/* The same eviction in one visit and in many: the tables it leaves behind must be the same. */
+static int evict_setup(HvMachine *m) {
+    if (hv_machine_init(m, 4u << 20)) return 1;
+    hv_jit_ring(&m->jit, 4);
+    m->seg_slots[0] = calloc(1024, sizeof *m->seg_slots[0]);
+    if (!m->seg_slots[0]) return 1;
+    m->seg_slots_cap[0] = 1024;
+    /* 512 slots whose own code is in segment 0, chained into segments 1 and 2, half of them patched. */
+    for (uint32_t idx = 0; idx < 512; idx++) {
+        uint32_t *site = m->jit.base + 8 + 4 * (size_t)idx;
+        uint32_t *stub = m->jit.base + (1u << 18) + 8 + 4 * (size_t)idx;
+        int patched = (int)(idx & 1);
+        m->slots[idx] = (uintptr_t)(m->jit.base + 4 * (size_t)idx);
+        m->seg_slots[0][m->seg_slots_len[0]++] = idx;
+        m->slot_site[idx] = hv_slot_enc(m, site);
+        m->slot_stub[idx] = hv_slot_enc(m, stub);
+        if (patched) { /* the code as it was: a direct branch to the stub */
+            uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+            hv_jit_write(&m->jit, site, &insn, 4);
+        }
+        hv_slot_target_insert(m, 1 + (idx & 2 ? 1 : 0), idx, patched);
+        if (idx & 3) m->slot_xpa[idx] = 0x100000000ull + (uint64_t)idx * 0x2000; /* no RAM region: skips the list */
+    }
+    /* 128 slots owned by segment 1, chained into segment 0: the exits an eviction has to unchain. */
+    for (uint32_t k = 0; k < 128; k++) {
+        uint32_t idx = 512 + k;
+        uint32_t *site = m->jit.base + (1u << 19) + 8 + 4 * (size_t)k;
+        uint32_t *stub = m->jit.base + (3u << 18) + 8 + 4 * (size_t)k;
+        uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        m->slots[idx] = (uintptr_t)(m->jit.base + 4 * (size_t)k);
+        m->slot_site[idx] = hv_slot_enc(m, site);
+        m->slot_stub[idx] = hv_slot_enc(m, stub);
+        hv_jit_write(&m->jit, site, &insn, 4);
+        hv_slot_target_insert(m, 0, idx, (int)(k & 1));
+        if (k & 1) m->slot_xpa[idx] = 0x100000000ull + 0x1000000ull;
+    }
+    m->nslots = 640; /* as if the translator had handed every slot out: what the comparison walks */
+    return 0;
+}
+
+static int evict_same(HvMachine *a, HvMachine *b) {
+    int bad = 0;
+    bad |= a->stats.evict_blocks != b->stats.evict_blocks;
+    bad |= a->stats.evict_unchained != b->stats.evict_unchained;
+    bad |= a->stats.evict_slot_only != b->stats.evict_slot_only;
+    bad |= a->nblocks != b->nblocks || a->nslots != b->nslots;
+    bad |= a->nslot_free != b->nslot_free || a->slot_take != b->slot_take;
+    for (uint32_t i = 0; i < a->nslot_free; i++) bad |= a->slot_free[i] != b->slot_free[i];
+    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) {
+        bad |= a->seg_slots_len[s] != b->seg_slots_len[s];
+        bad |= a->incoming_used[s] != b->incoming_used[s];
+        uint32_t used = a->incoming_used[s] > b->incoming_used[s] ? a->incoming_used[s] : b->incoming_used[s];
+        for (uint32_t w = 0; w < used; w++) bad |= hv_incoming_bits(a, s)[w] != hv_incoming_bits(b, s)[w];
+    }
+    for (uint32_t i = 0; i < a->nslots; i++) {
+        bad |= !a->slots[i] != !b->slots[i];
+        bad |= a->slot_tseg[i] != b->slot_tseg[i];
+        bad |= !a->slot_xpa[i] != !b->slot_xpa[i];
+        bad |= a->slot_xa[i] != b->slot_xa[i];
+    }
+    for (size_t off = 0; off < (1u << 20); off++) /* the words the eviction patched back: the same in both */
+        if (a->jit.base[off] != b->jit.base[off]) { bad = 1; break; }
+    return bad;
+}
+
+static int test_evict_slices(void) {
+    static HvMachine a, b;
+    int bad = evict_setup(&a) | evict_setup(&b);
+    if (bad) {
+        printf("an eviction in slices and in one: FAIL (setup)\n");
+        return 1;
+    }
+    b.evict_slice_us = 0, b.evict_slice_slots = 0;
+    hv_evict_blocks(&b);
+    bad |= b.evict_state != 0 || b.stats.evict_slices != 1;
+    /* Seven of the segment's own slots a visit, however slow the host is. */
+    a.evict_slice_us = 0, a.evict_slice_slots = 7;
+    int visits = 0;
+    do { hv_evict_blocks(&a); visits++; } while (a.evict_state && visits < 4096);
+    bad |= a.evict_state != 0 || visits < 8 || a.stats.evict_slices != (uint64_t)visits;
+    bad |= evict_same(&a, &b);
+    /* Again, with code placed in the segment between two visits. */
+    static HvMachine c;
+    bad |= evict_setup(&c);
+    c.evict_slice_us = 0, c.evict_slice_slots = 7;
+    visits = 0;
+    do {
+        hv_evict_blocks(&c);
+        /* Code is placed in the segment while the rest of the eviction runs (the ring wraps round to it): an exit of
+           a new block there, and one in another segment chained into that block. */
+        if (++visits == 1) {
+            c.seg_slots[0][c.seg_slots_len[0]++] = 640;
+            c.slots[640] = (uintptr_t)(c.jit.base + 4);
+            c.slots[641] = (uintptr_t)(c.jit.base + 8);
+            hv_slot_target_insert(&c, 0, 641, 0);
+        }
+    } while (c.evict_state && visits < 4096);
+    bad |= visits < 8 || c.evict_state != 0 || c.stats.evict_slices != (uint64_t)visits;
+    /* What was placed during the eviction is the next one's (its own exit's slot, and the chained bit), not lost. */
+    bad |= c.seg_slots_len[0] != 1 || c.seg_slots[0][0] != 640 || !c.slots[640] || !c.slots[641];
+    bad |= !(hv_incoming_bits(&c, 0)[641 >> 6] & (UINT64_C(1) << (641 & 63)));
+    hv_machine_free(&c);
+    hv_machine_free(&a);
+    hv_machine_free(&b);
+    printf("an eviction in %d visits and in one: %s\n", visits, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -166,7 +276,7 @@ int main(void) {
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
 
     m.trace = getenv("HV_TRACE") != NULL;
-    int failed = test_eviction_branch_range() + test_incoming_slots();
+    int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];
@@ -227,6 +337,7 @@ int main(void) {
     {
         static HvMachine ring;
         if (hv_machine_init(&ring, 64 << 10) != 0) return 1;
+        ring.evict_slice_us = 0; /* one visit: the timer must not split the test */
         hv_jit_ring(&ring.jit, 2);
         hv_machine_add_ram(&ring, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
                            (void *)jit_programs_begin, 1);

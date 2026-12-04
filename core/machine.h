@@ -80,6 +80,7 @@ typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
     uint64_t evictions, evict_ticks, evict_blocks, evict_unchained; /* code-cache segments taken back, host ticks it took, blocks dropped, chained exits undone */
     uint64_t evict_slot_only; /* surviving exits unchained by clearing the slot alone */
+    uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
     uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the slots; the instruction-cache lines */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
@@ -397,6 +398,19 @@ typedef struct HvMachine {
     /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
     uint32_t *slot_free, nslot_free, slot_take;
+    /* An eviction is spread over visits, the guest running between them (hv_evict_blocks): where it has got to, and
+       its pace. The first visit does everything that keeps a CPU from entering the segment and leaves only the
+       reclaim of its own exits' slots, which those drawings take in bounded slices. Only the CPU in stop_the_world
+       writes these; the dispatcher reads evict_state and evict_resume_at to ask for the next visit. */
+    int evict_state;             /* 1: between visits of an eviction */
+    uint32_t evict_seg;          /* the segment being taken back */
+    uint32_t evict_slots_at;     /* next entry of seg_slots[evict_seg] to free */
+    uint32_t evict_slots_n;      /* the entries this eviction owns (later ones are new code in the segment) */
+    uint64_t evict_resume_at;    /* host time the next visit is due */
+    uint32_t evict_slice_us;     /* host microseconds one visit may spend on slots (0: no limit) */
+    uint32_t evict_gap_us;       /* how long the guest runs between visits (0: at once) */
+    uint32_t evict_slice_slots;  /* slots one visit may free (0: no limit; the tests force many visits with it) */
+    int evict_poison;            /* poison the segment at the end (HV_JIT_POISON, and not one the ring reuses at once) */
     /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
     uint32_t block_chunk, nblock_chunks, free_chunk_head;
     uint16_t *chunk_len, *chunk_seg;
