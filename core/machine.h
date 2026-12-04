@@ -85,7 +85,8 @@ typedef struct HvStats {
     uint64_t evictions, evict_ticks, evict_blocks, evict_unchained; /* code-cache segments taken back, host ticks it took, blocks dropped, chained exits undone */
     uint64_t evict_slot_only; /* surviving exits unchained by clearing the slot alone */
     uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
-    uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the slots; the instruction-cache lines */
+    uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
+    uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -404,11 +405,15 @@ typedef struct HvMachine {
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
     uint32_t *slot_free, nslot_free, slot_take;
     /* An eviction is spread over visits, the guest running between them (hv_evict_blocks): where it has got to, and
-       its pace. The first visit does everything that keeps a CPU from entering the segment and leaves only the
-       reclaim of its own exits' slots, which those drawings take in bounded slices. Only the CPU in stop_the_world
-       writes these; the dispatcher reads evict_state and evict_resume_at to ask for the next visit. */
-    int evict_state;             /* 1: between visits of an eviction */
+       its pace. The first visit does everything that keeps a CPU from entering the segment except the exits chained
+       into it; the visits after it send those back to their stubs, and then free the segment's own exits' slots. The
+       ring keeps the writer out of the segment until all of that is done (hv_jit_evict_done), which is what makes
+       those last two parts sliceable. Only the CPU in stop_the_world writes these; the dispatcher reads evict_state
+       and evict_resume_at to ask for the next visit. */
+    int evict_state;             /* 0: none, 1: between the unchaining visits, 2: between the slot visits */
     uint32_t evict_seg;          /* the segment being taken back */
+    uint32_t evict_inc_at;       /* next word of its incoming bitmap to walk */
+    uint32_t evict_inc_n;        /* the words this eviction owns (the bitmap's used prefix when it began) */
     uint32_t evict_slots_at;     /* next entry of seg_slots[evict_seg] to free */
     uint32_t evict_slots_n;      /* the entries this eviction owns (later ones are new code in the segment) */
     uint64_t evict_resume_at;    /* host time the next visit is due */
