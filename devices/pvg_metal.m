@@ -174,6 +174,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     __unsafe_unretained HvObject *drawn[32];
     uint32_t drawn_count;
     uint64_t surfaces_mapped;
+    /* What setting a surface up cost (newSurface: the guest's pages mapped into one buffer, and that buffer given
+       to Metal). Stage Manager makes a new surface for every window snapshot it draws, on this same worker, so
+       the next log's surface setup time says whether that is what a slammed window switch is waiting for. */
+    double surface_time;
+    uint64_t surface_setups, surface_remaps;
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
@@ -361,9 +366,11 @@ static kern_return_t remap_pages(vm_address_t to, uint8_t *src, uint64_t size) {
                     (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
 }
 
-/* Leave holes zero-filled. Consecutive guest pages in one RAM region can share a remap. */
-static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n) {
+/* Leave holes zero-filled. Consecutive guest pages in one RAM region can share a remap; `remaps`, when given, adds
+   up how many vm_remaps were made (the perf line says what a surface costs). */
+static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
     kern_return_t result = KERN_SUCCESS;
+    uint64_t made = 0;
     for (uint64_t i = 0; i < n;) {
         uint64_t end = i + 1;
         while (end < n && pages[i] && pages[end] == pages[end - 1] + 1) end++;
@@ -371,7 +378,7 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
             uint64_t size = (end - i) << 14;
             uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)pages[i] << 14, size);
             if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) {
-                i = end;
+                made++, i = end;
                 continue;
             }
         }
@@ -383,9 +390,11 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
                 continue;
             }
             kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
+            made++;
             if (kr != KERN_SUCCESS) result = kr;
         }
     }
+    if (remaps) *remaps += made;
     return result;
 }
 
@@ -404,7 +413,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
         return NO;
     }
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
-    kern_return_t kr = map_guest_pages(r->lite, base, pages, n);
+    kern_return_t kr = map_guest_pages(r->lite, base, pages, n, NULL);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
         vm_deallocate(mach_task_self(), base, n << 14);
@@ -1384,6 +1393,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     HvObject *surface = nil;
     const uint8_t *desc = hv_pvg_lite_surface(lite, (uint32_t)mapping);
     if (!desc) { [self complain:[NSString stringWithFormat:@"surface %llu has no descriptor", mapping]]; return nil; }
+    double t0 = now_seconds();
     uint32_t list, first;
     uint64_t alloc, row;
     /* macOS 15 and later: u64 allocation, width, height and row at 0x18..0x30, plane count at 0x3e, first byte at 0x60.
@@ -1431,14 +1441,17 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         return nil;
     }
     surface->mapped = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++) {
-        if (!(pages[i] & 1)) continue;
-        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
-        vm_address_t to = base + (i << 14);
-        vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
-    }
+    /* A descriptor's page entry is a page number with bit 0 meaning present; map_guest_pages wants the numbers
+       alone, a hole written as 0, and it maps a run of consecutive guest pages with one vm_remap instead of one
+       per page. A 2420x1668 screen is 990 pages, and Stage Manager asks for a surface for every window snapshot it
+       draws, on this same worker, which is also where the guest's frames are encoded: 990 syscalls per surface is
+       time the guest's GPU waits for, and its CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04:
+       45 swaps in the last 10 s of a Stage Manager slam, 317% idle, ~10 surfaces made in the same interval). */
+    uint32_t first_page = pages[0] & ~1u; /* before the presence bits are folded in: planar_want names it */
+    for (uint64_t i = 0; i < n; i++) pages[i] = (pages[i] & 1) ? (pages[i] & ~1u) : 0;
+    uint64_t remaps_made = 0;
+    map_guest_pages(lite, base, pages, n, &remaps_made);
+    surface_remaps += remaps_made;
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
     surface->mapping_in_buffer = surface->object != nil;
@@ -1447,7 +1460,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         surface->alloc = alloc;
         surface->planar_compact = compact;
         surface->planar_desc = [NSData dataWithBytes:desc length:compact ? 0x200 : 0x400]; /* the whole slot */
-        surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", pages[0] & ~1u, surface->fourcc,
+        surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", first_page, surface->fourcc,
                                 (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)alloc];
         plane_layout(surface, desc, compact);
         /* Each plane is drawn and read through a view of its own (R8, RG8, BGR10...), so a view can sit on the
@@ -1463,6 +1476,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     }
     free(pages);
     fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
+        surface_time += now_seconds() - t0, surface_setups++;
         return surface;
 }
 
@@ -2922,11 +2936,13 @@ typedef struct {
     if (++execs % 2000 == 0) {
         static double t0;
         if (!t0) t0 = now_seconds();
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n",
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu)\n",
                 (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
                 (unsigned long long)remaps, (unsigned long long)row_handbacks, (unsigned long long)row_uploads,
-                (unsigned long long)surfaces_mapped, now_seconds() - t0, encode_time, gpu_wait_time);
-        encode_time = gpu_wait_time = 0;
+                (unsigned long long)surfaces_mapped, now_seconds() - t0, encode_time, gpu_wait_time,
+                surface_time, (unsigned long long)surface_setups, (unsigned long long)surface_remaps);
+        encode_time = gpu_wait_time = surface_time = 0;
+        surface_setups = surface_remaps = 0;
     }
     return YES;
 }
