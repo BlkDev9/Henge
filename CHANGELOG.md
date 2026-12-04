@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A new surface maps its guest pages in runs
+- `newSurface:` built a surface by `vm_remap`ing each 16 KB page of its descriptor on its own. A 2420x1668 screen is
+  990 pages and a window snapshot 2048x1336 is 838, so every surface Stage Manager makes for a window it draws cost
+  up to a thousand mappings, on the GPU worker, which is also where the guest's frames are encoded. In `henge.log`
+  (build `a2d926f`, 2026-12-04) the log's last full 10 s interval, a Stage Manager slam, shows `display swaps/10s 45`
+  with `refreshes/10s 1214`: the Mac drew 4.5 frames a second while its CPUs were 317% idle (they were waiting), and
+  the same interval made a dozen surfaces -- 2420x1668, 2272x1664, 2048x1336, 1840x872, plus the 48-pixel strips
+  -- which is exactly the pattern of a snapshot per window drawn. Two intervals earlier, at 157 s and 167 s, the same
+  session held `597` and `660` swaps in 10 s, so the pipeline is not capped at 30: it does 60 when nothing is making
+  surfaces.
+- The pages now go through `map_guest_pages`, the helper the task-memory path already used: one `vm_remap` per run
+  of consecutive guest pages, falling back page by page only where a run crosses a RAM region the host cannot map
+  in one piece. Same pixels, same holes, fewer syscalls -- and the fallback is the old path.
+- The 2000-exec perf line now ends `surface setup N s in M (remaps K)`, so the next log says what surface setup
+  actually costs and how much the runs saved. Nothing here can be timed on a Mac from this machine.
+
 ### An eviction's freeze is mostly waiting for memory
 - `hv_evict_blocks` frees one 64 MiB segment of the code cache with every vCPU stopped. The per-slot tables it
   walks are 20M entries each (`max_slots` is two per block, and the arrays are 80-160 MB), and a slot number
@@ -20,6 +36,10 @@ Every change keeps its original author in the git history.
   loops were about to make, so they cannot change what an eviction does, only how long every CPU waits for it.
   Nothing here can be timed on a Mac, so the next log's `evictions: N ms` per eviction is what will say whether it
   helped (307 ms an eviction now).
+- The log after this one (`henge.log`, build `a2d926f`, 2026-12-04) predates the prefetch and says nothing about it;
+  its `5 evictions: 2485 ms (blocks 13, exits 2470, icache 2)` is the old code again, at ~500 ms an eviction for
+  814K blocks dropped and 473K exits unchained in a session that stayed under 1536 MB from 60 s to 129 s only
+  because it was paused in between (`the Mac is paused` at 139 s).
 
 ### The display's refreshes are evenly spaced
 - `vblank()` timed the next refresh from whenever CPU 0's tick happened to look (`next = now + period`), not
