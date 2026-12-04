@@ -366,11 +366,9 @@ static kern_return_t remap_pages(vm_address_t to, uint8_t *src, uint64_t size) {
                     (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
 }
 
-/* Leave holes zero-filled. Consecutive guest pages in one RAM region can share a remap; `remaps`, when given, adds
-   up how many vm_remaps were made (the perf line says what a surface costs). */
-static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
+/* Leave holes zero-filled. Consecutive guest pages in one RAM region can share a remap. */
+static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n) {
     kern_return_t result = KERN_SUCCESS;
-    uint64_t made = 0;
     for (uint64_t i = 0; i < n;) {
         uint64_t end = i + 1;
         while (end < n && pages[i] && pages[end] == pages[end - 1] + 1) end++;
@@ -378,7 +376,7 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
             uint64_t size = (end - i) << 14;
             uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)pages[i] << 14, size);
             if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) {
-                made++, i = end;
+                i = end;
                 continue;
             }
         }
@@ -389,6 +387,45 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
                 pages[i] = 0;
                 continue;
             }
+            kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
+            if (kr != KERN_SUCCESS) result = kr;
+        }
+    }
+    return result;
+}
+
+/* A surface's own pages, which are not task-memory pages. A descriptor names each 16 KB of a surface with its
+   physical address >> 12 and bit 0 for present (surface_pages reads that list), so its entries step by 4 and an
+   entry's address is its own << 12, while map_guest_pages takes 16 KB page numbers. Handing surface entries to
+   it -- as the runs change first did -- mapped each 16 KB of a surface from four times its address, and left a
+   page unmapped wherever that ran past guest RAM: the GPU then drew window snapshots (Stage Manager makes one per
+   window) over whatever guest memory lived there, and read them back the same way. henge.log (build 22a2c49,
+   2026-12-04) is that build: WindowServer panicked in three boots in a row, each time "Invalid queue linkage:
+   elt:0xfffffe002690e8d0 {prev:..., next:..., prev->next:0, next->prev:0xfffffe002690e8d0} @mpsc_queue.c:46"
+   with the same element and the same pointers every boot (the same pixels stamped over the same kernel addresses,
+   not chance), and an interval of 43 surfaces reported "surface setup 0.00 s in 43 (remaps 0)": every entry of
+   those, taken 4x too far, was past the end of RAM, so nothing was mapped at all. Runs are still coalesced, one
+   vm_remap per run, now by the entries' own unit. */
+static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
+    kern_return_t result = KERN_SUCCESS;
+    uint64_t made = 0;
+    for (uint64_t i = 0; i < n;) {
+        uint64_t end = i + 1;
+        if (pages[i] & 1) {
+            while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
+        }
+        if (end - i > 1) {
+            uint64_t size = (end - i) << 14;
+            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, size);
+            if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) {
+                made++, i = end;
+                continue;
+            }
+        }
+        for (; i < end; i++) {
+            if (!(pages[i] & 1)) continue; /* absent: the zero-filled page stays */
+            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
+            if (!src) continue;
             kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
             made++;
             if (kr != KERN_SUCCESS) result = kr;
@@ -413,7 +450,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
         return NO;
     }
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
-    kern_return_t kr = map_guest_pages(r->lite, base, pages, n, NULL);
+    kern_return_t kr = map_guest_pages(r->lite, base, pages, n);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
         vm_deallocate(mach_task_self(), base, n << 14);
@@ -1441,16 +1478,15 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         return nil;
     }
     surface->mapped = (uint8_t *)base;
-    /* A descriptor's page entry is a page number with bit 0 meaning present; map_guest_pages wants the numbers
-       alone, a hole written as 0, and it maps a run of consecutive guest pages with one vm_remap instead of one
-       per page. A 2420x1668 screen is 990 pages, and Stage Manager asks for a surface for every window snapshot it
-       draws, on this same worker, which is also where the guest's frames are encoded: 990 syscalls per surface is
-       time the guest's GPU waits for, and its CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04:
-       45 swaps in the last 10 s of a Stage Manager slam, 317% idle, ~10 surfaces made in the same interval). */
-    uint32_t first_page = pages[0] & ~1u; /* before the presence bits are folded in: planar_want names it */
-    for (uint64_t i = 0; i < n; i++) pages[i] = (pages[i] & 1) ? (pages[i] & ~1u) : 0;
+    /* One vm_remap per run of consecutive guest pages instead of one per page: a 2420x1668 screen is 990 pages,
+       and Stage Manager asks for a surface for every window snapshot it draws, on this same worker, which is also
+       where the guest's frames are encoded. 990 syscalls per surface is time the guest's GPU waits for, and its
+       CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04: 45 swaps in the last 10 s of a Stage
+       Manager slam, 317% idle, ~10 surfaces made in the same interval). The entries are the descriptor's own
+       (physical >> 12, bit 0 present), which is why this is map_surface_pages and not map_guest_pages. */
+    uint32_t first_page = pages[0] & ~1u; /* planar_want names it, so read it before anything touches the list */
     uint64_t remaps_made = 0;
-    map_guest_pages(lite, base, pages, n, &remaps_made);
+    map_surface_pages(lite, base, pages, n, &remaps_made);
     surface_remaps += remaps_made;
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];

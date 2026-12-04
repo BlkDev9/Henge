@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A surface's pages are mapped where the descriptor put them
+- The runs change below handed a surface's page entries to `map_guest_pages`, the helper the task-memory path uses,
+  and that helper takes 16 KB page numbers. A surface's descriptor is not that: it names each 16 KB of the surface
+  with `physical >> 12` and bit 0 for present (`surface_pages`' own comment says so), so its entries step by 4 and
+  an entry's address is its own `<< 12`. Every 16 KB of every surface was mapped from four times its real guest
+  address, and left as a zero page once that address ran past the end of guest RAM.
+- That is a GPU writing window snapshots over unrelated guest memory. `henge.log` (build `22a2c49`, 2026-12-04) is
+  the first build with it, and the first log of this Mac that panics in a loop: WindowServer died three times in
+  290 s, each time `panic(cpu 3 caller 0xfffffe0022716920): Invalid queue linkage:
+  elt:0xfffffe002690e8d0 {prev:0xfffffe2017e587c0, next:0xfffffe2017b294c0, prev->next:0,
+  next->prev:0xfffffe002690e8d0} @mpsc_queue.c:46`, with the same element and the same pointers on all three boots
+  -- the same pixels over the same kernel addresses, which is not what chance corruption looks like. One 43-surface
+  interval in the same log reads `surface setup 0.00 s in 43 (remaps 0)`: every entry of those surfaces, taken 4x
+  too far, was past the end of the guest's memory, so the buffer had nothing mapped in it at all (`pass loads ref
+  ...: a texture with no memory behind it` is in the same seconds). The boot before this change (`a2d926f`) ran
+  sessions to the end without a guest panic.
+- `map_surface_pages` now maps a surface from its own entries: one `vm_remap` per run of entries that step by 4, the
+  fallback page by page where a run crosses a RAM region, absent pages left zero, and the same `remaps` count in the
+  perf line. `map_guest_pages` is back to its old signature, used only by the task path. Nothing here can be
+  compiled or timed on a Mac from this machine: the next log is what says the panics are gone.
+
 ### A new surface maps its guest pages in runs
 - `newSurface:` built a surface by `vm_remap`ing each 16 KB page of its descriptor on its own. A 2420x1668 screen is
   990 pages and a window snapshot 2048x1336 is 838, so every surface Stage Manager makes for a window it draws cost
@@ -16,9 +37,10 @@ Every change keeps its original author in the git history.
   -- which is exactly the pattern of a snapshot per window drawn. Two intervals earlier, at 157 s and 167 s, the same
   session held `597` and `660` swaps in 10 s, so the pipeline is not capped at 30: it does 60 when nothing is making
   surfaces.
-- The pages now go through `map_guest_pages`, the helper the task-memory path already used: one `vm_remap` per run
-  of consecutive guest pages, falling back page by page only where a run crosses a RAM region the host cannot map
-  in one piece. Same pixels, same holes, fewer syscalls -- and the fallback is the old path.
+- The pages now go through a run-coalescing mapper of the surface path's own (`map_surface_pages`, see above: the
+  first attempt reused the task path's helper and used the wrong page unit): one `vm_remap` per run of consecutive
+  guest pages, falling back page by page only where a run crosses a RAM region the host cannot map in one piece.
+  Same pixels, same holes, fewer syscalls -- and the fallback is the old path.
 - The 2000-exec perf line now ends `surface setup N s in M (remaps K)`, so the next log says what surface setup
   actually costs and how much the runs saved. Nothing here can be timed on a Mac from this machine.
 
