@@ -170,7 +170,7 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     do {
         to = at;
         if (to / seg != (to + words - 1) / seg) to = (to / seg + 1) * seg;
-        if (to + words > region->end) return NULL; /* full: hv_jit_evict_next makes room */
+        if (to + words > region->end) return NULL; /* full: the eviction in flight makes room (hv_jit_evict_done) */
     } while (!__atomic_compare_exchange_n(&region->used, &at, to + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     return region->base + to;
 }
@@ -194,18 +194,22 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
 
 uint32_t hv_jit_evict_next(HvJitRegion *region) {
     size_t seg = region->seg_words, total = seg * region->nseg;
-    uint32_t k;
-    if (region->end >= total) { /* the last segment is in use: round to the first */
-        k = 0;
-        region->used = 0;
-        region->wrapped = 1;
-    } else {
-        k = (uint32_t)(region->end / seg);
-        region->used = region->end; /* past what reservations that failed added */
-    }
-    region->end = (k + 1) * seg;
-    region->seg_epoch[k]++;
+    /* Just past what reservations may use: the oldest, because the writer fills the segments in order. Once the ring
+       has gone all the way round (end at the end of the region) that is the first segment. */
+    uint32_t k = region->end >= total ? 0u : (uint32_t)(region->end / seg);
+    region->seg_epoch[k]++; /* space reserved in it before this is gone */
     return k;
+}
+
+void hv_jit_evict_done(HvJitRegion *region) {
+    size_t seg = region->seg_words, total = seg * region->nseg;
+    if (region->end >= total) { /* round to the first: whatever is left of the last segment is skipped */
+        __atomic_store_n(&region->used, (size_t)0, __ATOMIC_RELAXED);
+        region->wrapped = 1;
+        region->end = seg;
+    } else {
+        region->end += seg; /* the writer may have the segment taken back */
+    }
 }
 
 size_t hv_jit_extent(const HvJitRegion *region) {

@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A segment is taken back a segment before it is needed, so the chains into it are sliced too
+- `henge.log` (build `6e95877`, 2026-12-04, iPad16,3) says what the first version of this missed: 7 evictions in 90 s,
+  `5848 ms` of phase 1 over all of them -- about 840 ms each -- in 44 visits. The sliced pass (the segment's own
+  exits' slots) did its ~50 ms an eviction; the rest was the exits in *other* segments chained into the one being
+  taken back, which that build still undid in the one visit with every CPU stopped. The stalls did not change.
+- The ring now takes a segment back one segment before the writer needs the room (`hv_jit_evict_due`: the writer has
+  entered the last segment it may use) and keeps the writer out of it until the whole eviction is done
+  (`hv_jit_evict_done`, which is what moves the ring's writable end -- the taking back no longer does). The gap is
+  filled by the rest of the current segment, about 12 s on the phone at the 5 MB/s the last log translated at, for
+  ~0.9 s of work. That work is the chains into the segment, and then its own exits' slots, both in slices
+  (`HV_EVICT_SLICE_US`, now 2 ms, with 4 ms of the guest running in between, `HV_EVICT_GAP_US`). The slot reclaim
+  starts in the visit where the chains are done, with every CPU stopped, so no CPU is inside the segment while its
+  slots are handed out again.
+- A CPU can still meet the segment while the chains are being undone: by a site not reached yet, whose code is
+  intact -- the ring does not write there until the eviction is done -- and is a translation of the guest's own
+  words, so it runs the block it expected and leaves by its stub, where the exit is translated afresh. The first
+  visit (hash unlink, front and branch caches, return predictions, ~2 ms) is what stops any new chain being made.
+- `--stats` adds `longest N ms` to the eviction line: the longest stop any single visit cost, which is the number
+  the display shows. `tests/test_jit.c` gains `test_evict_slack` for the ring's arithmetic. Neither can be compiled
+  or run on a Mac from this machine; the next log is what says the stalls are gone.
+
 ### An eviction's freeze is now bounded, not the whole segment
 - `hv_evict_blocks` freed a whole 64 MiB segment of the code cache with every vCPU stopped: taking the blocks out
   of the hash, emptying the caches, unchaining the exits that led into it and then reclaiming its own exits' slots, which

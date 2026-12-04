@@ -64,9 +64,21 @@ void hv_jit_reset(HvJitRegion *region);
 /* Use the region (as limited) as a ring of nseg segments, or not (nseg < 2, or segments too small to be worth it).
    Only while it is empty: right after hv_jit_reset. */
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg);
-/* The ring is full: take back the oldest segment for the next reservations and return its index. Its code must be
-   unreachable before anything runs again (the caller has every CPU stopped). */
+/* The ring is full: take back the oldest segment (the one just past what reservations may use) and return its index.
+   The caller has every CPU stopped for this visit. It does not make room by itself: the segment stays out of the
+   writer's way until hv_jit_evict_done, so that the rest of taking it back can be spread over visits with the guest
+   running between them, while what is left of the previous segment is written. */
 uint32_t hv_jit_evict_next(HvJitRegion *region);
+/* The segment taken back is free: reservations may go into it from here. A ring asks for an eviction a segment before
+   the room is needed (hv_jit_evict_due), so this normally comes well after the first visit, not when the writer is
+   already stuck at the boundary. */
+void hv_jit_evict_done(HvJitRegion *region);
+/* Whether the writer is filling the last segment it may use, so the one after it (the oldest) is due to be taken back
+   now. That is what leaves a whole segment's filling for the taking back to be spread over. */
+static inline int hv_jit_evict_due(HvJitRegion *region) {
+    size_t seg = region->seg_words;
+    return seg && region->nseg >= 2 && __atomic_load_n(&region->used, __ATOMIC_RELAXED) + seg >= region->end;
+}
 /* Instructions from base that may hold code: for diagnostics that scan or bound the region. */
 size_t hv_jit_extent(const HvJitRegion *region);
 

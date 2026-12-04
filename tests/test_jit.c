@@ -260,6 +260,48 @@ static int test_evict_slices(void) {
     return bad;
 }
 
+/* The ring takes a segment back a segment's filling before the writer needs it, and does not let the writer into it
+   until the whole eviction is done: that is the room the chains into it are undone over visits in. */
+static int test_evict_slack(void) {
+    static HvMachine m;
+    int bad = 0;
+    if (evict_setup(&m)) {
+        printf("an eviction a segment ahead of the writer: FAIL (setup)\n");
+        return 1;
+    }
+    size_t seg = m.jit.seg_words;
+    if (!seg || m.jit.nseg < 4) {
+        hv_machine_free(&m);
+        printf("an eviction a segment ahead of the writer: FAIL (no ring)\n");
+        return 1;
+    }
+    size_t total = seg * m.jit.nseg;
+    /* Due only while the writer is in the last segment it may use, where it still has that segment to fill. */
+    m.jit.used = total - 3 * seg; /* three segments still to write */
+    bad |= hv_jit_evict_due(&m.jit) != 0;
+    m.jit.used = total - seg / 2;
+    bad |= hv_jit_evict_due(&m.jit) != 1;
+    /* The first lap takes the first segment back, and the writer is not let into it until the eviction is done. */
+    m.evict_slice_us = 0, m.evict_slice_slots = 7;
+    size_t end0 = m.jit.end;
+    int visits = 0;
+    do {
+        hv_evict_blocks(&m);
+        bad |= m.evict_state != 0 && m.jit.end != end0; /* part of the eviction is left: still out of reach */
+        visits++;
+    } while (m.evict_state && visits < 4096);
+    bad |= m.evict_state != 0 || !m.jit.wrapped || m.jit.end != seg || m.jit.used != 0;
+    /* Then one segment at a time: the end moves by one when the taking back says so, and by nothing else. */
+    m.jit.used = seg, m.jit.end = 2 * seg;
+    bad |= hv_jit_evict_due(&m.jit) != 1;
+    bad |= hv_jit_evict_next(&m.jit) != 2 || m.jit.end != 2 * seg || m.jit.used != seg;
+    hv_jit_evict_done(&m.jit);
+    bad |= m.jit.end != 3 * seg || m.jit.used != seg;
+    hv_machine_free(&m);
+    printf("an eviction a segment ahead of the writer (%d visits): %s\n", visits, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -276,7 +318,7 @@ int main(void) {
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
 
     m.trace = getenv("HV_TRACE") != NULL;
-    int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices();
+    int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];
