@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction's freeze is now bounded, not the whole segment
+- `hv_evict_blocks` freed a whole 64 MiB segment of the code cache with every vCPU stopped: taking the blocks out
+  of the hash, emptying the caches, unchaining the exits that led into it and then reclaiming its own exits' slots, which
+  is nearly all cache misses in arrays tens of MB apart. `henge.log` (build `7842e4e`, 2026-12-04) puts 1392 ms of one
+  eviction in the slots' phase alone (`exits 1389`), which is the 1.4 s the display stalls for.
+- Everything that keeps a CPU from entering the segment now happens in one visit with every CPU stopped as before: the
+  hash unlink, the front/branch caches, and the exits in other segments chained into it. Only the reclaim of the
+  segment's own exits' slots is sliced, seven or a time budget a visit (`HV_EVICT_SLICE_US`, 8 ms, and
+  `HV_EVICT_GAP_US`, 8 ms, of the guest running in between), so the guest keeps time flowing and the worst stall is a
+  slice, not the segment. The total work is the same, spread over a few more stops, and the stutter a slice shorter
+  rather than one long freeze.
+- A ring that wraps back to the segment gets code placed in it while the rest is drained: those slots are new entries
+  after the ones the eviction owns, kept for the next eviction, and the segment is not poisoned then (nor reused at
+  once). A full flush resets an eviction in progress rather than walking tables it is about to drop.
+- `--stats` ends the eviction line `(blocks N, exits N, icache N, N visits)`, so the next log says whether slicing
+  engaged and what a visit cost. Nothing here can be timed on a Mac from this machine.
+
 ### A surface's pages are mapped where the descriptor put them
 - The runs change below handed a surface's page entries to `map_guest_pages`, the helper the task-memory path uses,
   and that helper takes 16 KB page numbers. A surface's descriptor is not that: it names each 16 KB of the surface

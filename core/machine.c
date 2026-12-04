@@ -442,7 +442,14 @@ static int init_rest(HvMachine *m) {
     m->incoming_bits = calloc((size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
     m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
     if (!m->slot_free) return -1;
-    /* Reclaim 64 MiB at a time in the app's 1.5 GiB cache. Every guest CPU waits during an eviction. */
+    /* Reclaim 64 MiB at a time in the app's 1.5 GiB cache. Every guest CPU waits while one is taken back, but not
+       for all of it: hv_evict_blocks frees the slots the segment's own exits used in slices, letting the guest run
+       between them (HV_EVICT_SLICE_US, HV_EVICT_GAP_US). On the phone one eviction of a 64 MiB segment measured
+       1392 ms with every CPU stopped, which is the display's stalls. */
+    const char *v = getenv("HV_EVICT_SLICE_US");
+    m->evict_slice_us = v ? (uint32_t)atoi(v) : 8000;
+    v = getenv("HV_EVICT_GAP_US");
+    m->evict_gap_us = v ? (uint32_t)atoi(v) : 8000;
     if (!m->jit.owned && bytes == (1536ull << 20) && !getenv("HV_JIT_SEGMENTS"))
         hv_knob[HV_K_JITSEGS] = 24;
     /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (normally 8; 1: no ring, a full region drops
