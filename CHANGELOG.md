@@ -6,6 +6,34 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Mac's serial, board serial, UUID and ROM, all from one ECID
+- The serial itself was never garbled: `hv_serial_from_ecid` writes twelve ASCII characters from an alphabet without
+  I or O (`tests/test_serial`: `W80NMYM84G8C from ECID 0x1234`). What reads as symbols is what a guest prints for an
+  identity field that holds something else: the vmapple config region has a slot for the serial and, as far as its
+  layout can be read (`VMAppleCfg` in QEMU's vmapple machine, serial at 0x380 there and 0x500 here), not for a board
+  serial, a platform UUID or a ROM, and macOS asks for all four. The firmware fills the parts Henge leaves alone with
+  QEMU's defaults (`unk8` is the literal string `"D/A"`, the rest zero), and those are the fields that come back as
+  junk where a Mac's identity belongs.
+- `devices/platform.c` now derives the whole set from the ECID and the NIC's address, as OpenCore's PlatformInfo
+  supplies it: the serial unchanged (a disk installed before this keeps its name), a seventeen-character board serial
+  from the same alphabet that starts with the serial's first five characters so `--serial` takes its board serial with
+  it, a version 4 UUID over bytes derived from the ECID rather than random (a real Mac's IOPlatformUUID survives a
+  reboot, and so does this one), and the ROM, which is `mac_en0` itself -- the address the guest's NIC already reports,
+  so the two cannot disagree. `host/vm.c` logs all four at boot, before the guest runs.
+- They reach the guest through the device tree's own properties, which is where macOS reads them: `host/dt_fixup.c`
+  rewrites `serial-number` and `mlb-serial-number` when the firmware's tree carries them as printable strings, and
+  `system-id` when it is sixteen bytes (a UUID, not a string). A tree without them is left untouched, and a property
+  that is binary or shorter than the value is not ours to set, so nothing is invented that the firmware does not
+  already have; the installer keeps the stock identity. The handoff is one-shot (`hv_dt_fixup_set_identity` before
+  `start`), so the next machine does not inherit this one's names.
+- Built and run here with gcc: `tests/test_platform.c` (12 and 17 characters from the alphabet, board serial following
+  the serial, version-4 UUID and variant bits, ROM, stability across calls, 1000 consecutive ECIDs with no shared
+  serial or UUID, `--serial` kept as given) and the new cases in `tests/test_dt_fixup.c` (an ADT and an FDT with the
+  properties, a second pass changing nothing, an 8-byte `system-id` left alone, the next start without an identity
+  leaving the stock serial). Not built or run here: the engine and the app (no macOS, arm64 toolchain or iOS SDK), and
+  no guest was booted -- whether the guest's tree carries these properties at all is what the boot log will show, and
+  if it does not, the config region's serial is still the only identity the firmware exposes.
+
 ### An eviction does not have to undo the chains that die with their segment
 - Phase 1 of an eviction (`evict_unchain`) undoes every chain into the segment being taken back, and it is nearly
   all of what an eviction costs: `henge.log` (2026-12-05, `HV_CHAIN_SEG=0`, 120 Hz) has `12 evictions: 9036 ms
