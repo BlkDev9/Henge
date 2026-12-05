@@ -1,4 +1,5 @@
 #include "translate.h"
+#include "trans_cache.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -2455,4 +2456,80 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
 int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     if (hv_translate_emit(m, b, code, avail) != 0) return -1;
     return hv_translate_place(m, b);
+}
+
+/* Persistent translation cache (phase 2): replay. Re-translate the blocks whose
+   guest page and full-flush generation still match, so a warm cache avoids
+   re-decoding on the next boot. Best-effort and single-threaded (init). */
+void hv_machine_replay_trans_cache(HvMachine *m) {
+    if (!m) return;
+    HvTransCache *c = &m->trans_cache;
+    if (!c->entries) return;
+    for (size_t i = 0; i < c->count; i++) {
+        const HvTransCacheEntry *e = &c->entries[i];
+        HvRam *ram = hv_ram_lookup(m, e->pa);
+        if (!ram) continue;
+        uint64_t pg = (e->pa - ram->pa) >> HV_TLB_PAGE_BITS;
+        if (pg >= ram->npages) continue;
+        uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+        if (gen != e->gen) continue;            /* guest code changed */
+        if (e->jit_gen != m->jit_gen) continue;  /* full flush since */
+        if (e->ninsns == 0) continue;
+        size_t page_off = (size_t)(e->pa - ram->pa) & ((1u << HV_TLB_PAGE_BITS) - 1);
+        size_t avail = ((1u << HV_TLB_PAGE_BITS) - page_off) / 4;
+        if (avail == 0) continue;
+        if (avail > HV_MAX_BLOCK_INSNS) avail = HV_MAX_BLOCK_INSNS;
+        uint32_t *code = hv_phys_ptr(m, e->pa, e->ninsns * 4);
+        if (!code) continue;
+        /* Make sure the page is marked as code (best effort; harmless if already). */
+        if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+            __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST);
+            for (int k = 0; k < m->ncpus; k++)
+                if (m->cpus[k]) hv_tlb_protect_code_page(m->cpus[k], ram, pg);
+            gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+            if (gen != e->gen) continue;
+        }
+        HvBlock nb = { .va = e->va, .pa = e->pa, .flags = e->flags, .gen = gen,
+                       .ram = ram, .pg = pg, .maker = 0, .jit_gen = e->jit_gen,
+                       .ninsns = e->ninsns };
+        if (hv_translate_emit(m, &nb, code, (uint32_t)avail) != 0) {
+            hv_translate_discard_slots(m);
+            continue;
+        }
+        if (hv_translate_place(m, &nb) != 0) {
+            hv_translate_discard_slots(m);
+            continue;
+        }
+        pthread_mutex_lock(&m->tr_mu);
+        uint32_t h = hv_block_hash(nb.va, nb.pa, nb.flags);
+        HvBlock *existing = hv_block_find(m, h, nb.va, nb.pa, nb.flags, gen);
+        if (existing) {
+            hv_translate_discard_slots(m);
+            pthread_mutex_unlock(&m->tr_mu);
+            continue;
+        }
+        if (m->flush_pending) {
+            hv_translate_discard_slots(m);
+            pthread_mutex_unlock(&m->tr_mu);
+            continue;
+        }
+        uint32_t seg = hv_translate_placed_seg();
+        if (hv_translate_commit_slots(m, ram, pg) != 0) {
+            hv_translate_discard_slots(m);
+            pthread_mutex_unlock(&m->tr_mu);
+            continue;
+        }
+        HvBlock *b = hv_alloc_block_in_seg(m, seg);
+        if (!b) {
+            hv_translate_discard_slots(m);
+            pthread_mutex_unlock(&m->tr_mu);
+            continue;
+        }
+        *b = nb;
+        m->nblocks++;
+        b->next = m->hash[h];
+        if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
+        __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&m->tr_mu);
+    }
 }

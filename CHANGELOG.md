@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Persistent translation cache, phase 2: population, invalidation, replay and file I/O
+- `HvMachine` now owns an `HvTransCache` (capacity 2^18 entries). `hv_machine_init`/`_init_jit` load it from the `HV_TRANS_CACHE_LOAD`/`HV_TRANS_CACHE` path when set, then replay it; `hv_machine_free` dumps it to `HV_TRANS_CACHE_DUMP`/`HV_TRANS_CACHE` when set.
+- Every block published in `lookup()` (dispatch.c) records a metadata entry; a full flush (`hv_flush_blocks`) resets the cache, and stale entries are skipped on replay by `page_gen`/`jit_gen` mismatch.
+- `hv_machine_replay_trans_cache` re-translates entries whose guest page and full-flush generation still match, repopulating the hash and chunks. `hv_trans_cache_find` added for targeted lookup.
+- `hv_alloc_block_in_seg` exposed (renamed from the static helper) so the replay path shares one allocation path with the translator.
+
 ### Persistent translation cache, phase 1: metadata only
 - `core/trans_cache.c` adds a metadata-only translation cache: `HvTransCache` stores block metadata (guest VA/PA,
   flags, instruction count, page and JIT generations) with no host code pointers or JIT bytes, so nothing in it can
