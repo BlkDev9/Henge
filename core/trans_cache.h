@@ -44,6 +44,11 @@ void hv_trans_cache_reset(HvTransCache *c);
    not rejected here: population policy belongs to the caller. */
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 
+/* Find an entry matching all of va, pa, flags, gen and jit_gen. Returns its
+   index, or -1 when there is no such entry (or the cache is empty). */
+int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa,
+                        uint32_t flags, uint32_t gen, uint32_t jit_gen);
+
 /* Write the cache to `path` (binary, magic + version + count + entries).
    Returns 0 on success, -1 on any I/O or validation failure. */
 int hv_trans_cache_dump(const HvTransCache *c, const char *path);

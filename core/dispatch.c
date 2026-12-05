@@ -15,6 +15,7 @@
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "trans_cache.h"
 
 /* Site-ordered cross-segment slot list for the current eviction (see evict_begin). */
 static uint32_t *evict_cross;
@@ -69,6 +70,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->evict_state = 0; /* a partial eviction is moot: everything its cursor would have walked is going */
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+    hv_trans_cache_reset(&m->trans_cache);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -597,7 +599,7 @@ static inline void tr_lock(HvMachine *m) {
     }
 }
 
-static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
+HvBlock *hv_alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     uint32_t c = m->seg_chunk_tail[seg];
     if (c == ~0u || m->chunk_len[c] >= m->block_chunk) {
         c = m->free_chunk_head;
@@ -697,7 +699,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         hv_translate_discard_slots(m);
         goto evict;
     }
-    b = alloc_block_in_seg(m, seg);
+    b = hv_alloc_block_in_seg(m, seg);
     *b = nb;
     m->stats.translations++;
     if (m->stats_interval) {
@@ -721,6 +723,13 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+    /* Persistent translation cache (phase 2): record this block's metadata.
+       Best-effort; a full cache simply stops recording. */
+    {
+        HvTransCacheEntry e = { .va = b->va, .pa = b->pa, .flags = b->flags,
+                                .ninsns = b->ninsns, .gen = b->gen, .jit_gen = b->jit_gen };
+        hv_trans_cache_add(&m->trans_cache, &e);
+    }
     pthread_mutex_unlock(&m->tr_mu);
     return b;
 evict:

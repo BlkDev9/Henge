@@ -470,6 +470,14 @@ static int init_rest(HvMachine *m) {
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
     }
+    /* Persistent translation cache (phase 2): init, load from disk if asked,
+       and replay the entries whose page_gen/jit_gen still match. */
+    if (hv_trans_cache_init(&m->trans_cache, 1u << 18) != 0) return -1;
+    {
+        const char *lp = hv_trans_cache_load_env();
+        if (lp) hv_trans_cache_load(&m->trans_cache, lp);
+    }
+    hv_machine_replay_trans_cache(m);
     return 0;
 }
 
@@ -821,6 +829,12 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
+    /* Persistent translation cache: dump before tearing down. */
+    {
+        const char *dp = hv_trans_cache_dump_env();
+        if (dp) hv_trans_cache_dump(&m->trans_cache, dp);
+    }
+    hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);
 }
 

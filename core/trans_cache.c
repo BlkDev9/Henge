@@ -66,6 +66,17 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
     return 0;
 }
 
+int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa,
+                        uint32_t flags, uint32_t gen, uint32_t jit_gen) {
+    if (!c || !c->entries) return -1;
+    for (size_t i = 0; i < c->count; i++) {
+        const HvTransCacheEntry *e = &c->entries[i];
+        if (e->va == va && e->pa == pa && e->flags == flags &&
+            e->gen == gen && e->jit_gen == jit_gen) return (int)i;
+    }
+    return -1;
+}
+
 int hv_trans_cache_dump(const HvTransCache *c, const char *path) {
     if (!c || !path || !*path) return -1;
     FILE *f = fopen(path, "wb");
