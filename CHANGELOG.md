@@ -6,6 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A refresh's time stays on the display's own series, however late the poll that reports it
+- `henge.log` (build `692a6de`, 2026-12-05, iPad16,3) has the same Mac presenting `1.6-1.8` frames a second at a 60 Hz
+  mode and `17` at 30 Hz -- 3% of refreshes against 55% -- with the same 3 CPUs, the same 1.5 GB code cache, no
+  evictions in the 30 Hz run, and *less* process CPU at 30 Hz (`cpu thread ran` 26-43% against 63-79%). The GPU is
+  idle in both (`encoding 0.29 s`, `waiting for the GPU 0.01 s` for 35K draws), and every flip is shown in both
+  (`GPU frames/10s` equals `display swaps/10s`). Nothing in the machine's capacity changes with the mode, so what
+  the mode changes is the pacing: at a 16.7 ms deadline every frame is late and the Mac stops presenting; at 33 ms
+  it lands one on 55% of refreshes.
+- The one thing this device gives the guest that changes with the mode is the refresh time at +68 and event 8, and
+  WindowServer times its frames from that time. When a poll landed a period or more late -- routine, because this runs
+  on CPU 0's tick and that thread is scheduled 26-43% of the interval once the code cache is full -- `vblank()`
+  started the phase again from `now`, so +68 jumped by however long the host had been away. Every jump is a display
+  deadline the Mac cannot meet, and it answers by deferring the frames after it.
+- The phase is now kept: a late poll moves `due` up the series by whole periods to the last refresh that was actually
+  scheduled, and the next is one period after it. The refreshes in between are still not sent (one event per call,
+  never a burst), so +68 is always a member of the same even series and at most one period old. A late poll also
+  no longer costs a refresh: the old arithmetic started the next period from that poll, so the refresh it had
+  skipped was not replaced.
+- Checked with the arithmetic lifted out of the device file (this cannot be built here: no macOS or arm64 toolchain
+  in this sandbox), 20000 polls on CPU 0's tick with jitter and a 5-70 ms gap every 60: the old one published a time
+  off the even series 99.7% of the time (every time a gap had happened it published the poll), the new one 0% of the
+  time, never after `now`, and 1732 refreshes against 1913 -- the phase reset was losing one each time too.
+
 ### An eviction stops slicing once the writer has no room to run in
 - `henge.log` (build `693894e`, 2026-12-04, iPad16,3) is the log the slicing was supposed to fix, and it is worse:
   5 evictions, `5043 ms` of phase 1, but `1100 visits` for them -- 220 stops of every CPU per 64 MiB segment, `83.5 ms`
