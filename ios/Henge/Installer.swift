@@ -2,17 +2,83 @@ import Foundation
 import UIKit
 
 extension MacOSRelease {
-    /// A restore image the user brought in themselves instead of downloading from Apple.
-    static func imported(url: URL) -> MacOSRelease {
+    /// A restore image the user brought in themselves instead of downloading from Apple, copied
+    /// into the app's own folder first: the restore reads the image's zip hundreds of times over
+    /// the hour it runs, so it must not be a security-scoped URL, or one a Files provider still has
+    /// to fetch. The copy is checked, not assumed. A provider that handed over part of the file, or
+    /// an iCloud item picked before it had finished downloading, used to arrive in the restore as a
+    /// truncated archive (libzip's "possibly truncated or corrupted archive") and was reported as a
+    /// bad IPSW after the pick had looked like it worked.
+    static func imported(url: URL) async throws -> MacOSRelease {
+        try await Task.detached(priority: .userInitiated) { try copyImport(from: url) }.value
+    }
+
+    /// The copy, its check, and the move into place, off the main actor.
+    private static func copyImport(from url: URL) throws -> MacOSRelease {
+        let fm = FileManager.default
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        // An image in iCloud is a placeholder until it is fetched, and copying one gives the
+        // placeholder, not the image: ask for it, and give it a few minutes to arrive.
+        if (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true {
+            try? fm.startDownloadingUbiquitousItem(at: url)
+            for _ in 0..<600 {
+                let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus
+                if status == .current { break }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        try fm.createDirectory(at: Installer.imageDirectory, withIntermediateDirectories: true)
+        Machines.excludeFromBackup(Installer.imageDirectory)
+        let dest = Installer.imageDirectory.appendingPathComponent("imported.ipsw")
+        let part = dest.appendingPathExtension("part")
+        try? fm.removeItem(at: part)
+        try? fm.removeItem(at: dest)
+        do {
+            try fm.copyItem(at: url, to: part)
+        } catch {
+            throw failure("That file could not be copied: \(error.localizedDescription). If it is in iCloud Drive, download it in Files first.")
+        }
+        let copied = (try? part.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        if size > 0 && copied != size {
+            try? fm.removeItem(at: part)
+            throw failure("Only \(ByteText.string(UInt64(copied))) of \(ByteText.string(UInt64(size))) was copied: the file changed while it was being read, or this \(Device.name) ran out of space. Free some space and try again.")
+        }
+        if !hasZipDirectory(part) {
+            try? fm.removeItem(at: part)
+            throw failure("That file is not a complete restore image: a zip's directory is missing from its end, so the restore could not read it. Pick a UniversalMac_…_Restore.ipsw, and download it fully first if it came from iCloud.")
+        }
+        do {
+            try fm.moveItem(at: part, to: dest)
+        } catch {
+            throw failure("The image could not be kept: \(error.localizedDescription).")
+        }
+        HengeLog.log("install", "imported \(url.lastPathComponent) (\(ByteText.string(UInt64(copied))))")
         return MacOSRelease(id: "imported", name: url.deletingPathExtension().lastPathComponent,
-                            url: url, bytes: Int64(size),
+                            url: url, bytes: Int64(copied),
                             note: "Imported from a file on this device.")
+    }
+
+    /// A zip ends with its central directory's record, and libzip -- the restore's reader -- looks
+    /// for it in the last 64 KB: a truncated copy is exactly the file that has none. zip64 puts
+    /// its own record just before the ordinary one.
+    private static func hasZipDirectory(_ file: URL) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? h.close() }
+        guard let size = try? h.seekToEnd(), size > 22 else { return false }
+        let tail = min(size, 66_000)
+        guard (try? h.seek(toOffset: size - tail)) != nil, let data = try? h.read(upToCount: Int(tail)) else { return false }
+        return data.range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil || data.range(of: Data([0x50, 0x4b, 0x06, 0x06])) != nil
+    }
+
+    private static func failure(_ text: String) -> NSError {
+        NSError(domain: "Henge", code: 3, userInfo: [NSLocalizedDescriptionKey: text])
     }
 }
 
 /// A macOS restore image Apple publishes for virtual Macs (VirtualMac2,1).
-struct MacOSRelease: Identifiable, Hashable {
+struct MacOSRelease: Identifiable, Hashable, Sendable {
     let id: String        // build
     let name: String
     let url: URL
