@@ -791,10 +791,23 @@ static void vblank(HvPvgLite *p) {
        falls either side of the refresh from frame to frame and it skips one whenever its timer wins, so the
        Mac presents at 11-27 frames a second at a 60 Hz mode while its 5 CPUs are only 2-3 busy -- it is
        waiting, not short of CPU (henge.log, build d670c4f, 2026-12-03). If the polls stopped for a period or
-       more (a stop-the-world, a CPU 0 that did not run), start again from now rather than send a burst. */
-    uint64_t due = p->next_vblank;
-    p->next_vblank = due + period;
-    if (p->next_vblank <= now) p->next_vblank = now + period, due = now;
+       more (a stop-the-world, a CPU 0 that did not run), the refreshes in between are not sent -- one event per
+       call, never a burst -- but the series is kept: +68 still names one of them, and never the poll that came
+       after them. */
+    uint64_t due = p->next_vblank; /* the refresh this call is for: a member of the series the earlier ones made */
+    if (due + period <= now) {
+        /* This poll is a whole period or more late, so the refreshes in between were missed: move up the series by
+           whole periods to the last refresh that was actually scheduled. Starting the phase again from `now`
+           instead -- what this did -- hands WindowServer a +68 that jumps by however long the host was away, and
+           WindowServer times its frames from +68. This poll is only as punctual as CPU 0's thread is scheduled,
+           and with a full code cache that is 26-43% of the interval (henge.log, build 692a6de, 2026-12-05: the
+           evictions' stops and the guest's own spins), so the jump is not rare. Every jump is a display deadline
+           the Mac cannot meet, and it answers by deferring the frames after it: the same machine presents 1.6-1.8
+           frames a second at a 60 Hz mode (3% of refreshes) and 17 at 30 Hz (55%), with less CPU at 30 Hz, no
+           evictions there and the GPU idle in both -- so it is the pacing, not the work. */
+        due += (now - due) / period * period;
+    }
+    p->next_vblank = due + period; /* always after `now`, so the next poll must wait for it */
     /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at the refresh. */
     __atomic_store_n((uint64_t *)(d + 0x68), due - p->m->cntvoff, __ATOMIC_RELEASE);
     if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
