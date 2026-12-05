@@ -16,6 +16,10 @@
 #include "sysreg.h"
 #include "translate.h"
 
+/* Site-ordered cross-segment slot list for the current eviction (see evict_begin). */
+static uint32_t *evict_cross;
+static size_t evict_cross_cap;
+
 /* Code that only ever runs once (boot, first launches) takes most of a cache that a full flush
    drops. Every 16th block of the cache is hashed into this bitmap as it is dropped, and a
    translation that hits an entry means that code was wanted again. What is left over is the
@@ -210,8 +214,61 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
        (evict_unchain, the larger half of the work), and then the slots this segment's own exits used (evict_drain).
        The counts are frozen here, so what is added later -- the writer does not touch this segment until the eviction
        is done -- is not this eviction's business. */
-    m->evict_inc_at = 0;
-    m->evict_inc_n = m->incoming_used[seg];
+    /* Collect the unchainable exits into evict_cross, grouped by the segment their placement site lives in (site
+       order), so the rewrites to one segment's code pages happen together instead of in target-bitmap order.
+       Entries whose site is in the evicted segment itself are HV_EVICT_OWN's: skipped here (counted as own),
+       freed later by evict_drain in memory order. The incoming bitmap is consumed and cleared. */
+    {
+        uint64_t *incoming = hv_incoming_bits(m, seg);
+        uint32_t nwords = m->incoming_used[seg];
+        uint32_t bucket[HV_JIT_MAX_SEGS];
+        memset(bucket, 0, sizeof bucket);
+        uint32_t total_cross = 0, total_own = 0;
+        for (uint32_t w = 0; w < nwords; w++) {
+            uint64_t bits = incoming[w];
+            while (bits) {
+                uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+                uint32_t site_seg = site ? hv_jit_seg_of(m, site) : 0u;
+                if (hv_knob[HV_K_EVICTOWN] && site_seg == seg) {
+                    total_own++;
+                } else {
+                    bucket[site_seg]++;
+                    total_cross++;
+                }
+            }
+        }
+        m->stats.evict_own += total_own;
+        if (evict_cross_cap < total_cross) {
+            size_t cap = evict_cross_cap ? evict_cross_cap * 2 : 4096;
+            while (cap < total_cross) cap *= 2;
+            uint32_t *grown = realloc(evict_cross, cap * sizeof *grown);
+            if (!grown) abort();
+            evict_cross = grown;
+            evict_cross_cap = cap;
+        }
+        uint32_t off[HV_JIT_MAX_SEGS + 1];
+        off[0] = 0;
+        for (int s = 0; s < HV_JIT_MAX_SEGS; s++) off[s + 1] = off[s] + bucket[s];
+        uint32_t cursor[HV_JIT_MAX_SEGS];
+        for (int s = 0; s < HV_JIT_MAX_SEGS; s++) cursor[s] = off[s];
+        for (uint32_t w = 0; w < nwords; w++) {
+            uint64_t bits = incoming[w];
+            while (bits) {
+                uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+                uint32_t site_seg = site ? hv_jit_seg_of(m, site) : 0u;
+                if (hv_knob[HV_K_EVICTOWN] && site_seg == seg) continue;
+                evict_cross[cursor[site_seg]++] = idx;
+            }
+        }
+        for (uint32_t w = 0; w < nwords; w++) incoming[w] = 0;
+        m->incoming_used[seg] = 0;
+        m->evict_inc_at = 0;
+        m->evict_inc_n = total_cross;
+    }
     m->evict_slots_at = 0;
     m->evict_slots_n = m->seg_slots_len[seg];
     m->evict_poison = poison_on();
@@ -267,82 +324,69 @@ static inline void unchain_prefetch(HvMachine *m, const uint64_t *incoming, uint
 static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     uint64_t t0 = mach_absolute_time();
     HvJitRegion *r = &m->jit;
-    uint32_t seg = m->evict_seg;
-    uint64_t *incoming = hv_incoming_bits(m, seg);
-    uint32_t w = m->evict_inc_at, n = m->evict_inc_n;
+    uint32_t i = m->evict_inc_at, n = m->evict_inc_n;
     static uint32_t **words; /* the sites rewritten this visit: one instruction-cache pass, not one each */
     static size_t nwords_cap;
     size_t nwords = 0;
     uint32_t unchained = 0, slot_only = 0, done = 0;
-    for (; w < n; w++) {
-        uint64_t bits = incoming[w];
-        unchain_prefetch(m, incoming, w, n); /* the slots and the words this word's work leaves time to fetch */
-        while (bits) {
-            uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            /* HV_EVICT_OWN: a chain whose site is in the segment being evicted needs nothing undone. The code the
-               B lives in is going away with the segment, so no surviving branch has to be pointed back at its stub,
-               and the slot is in seg_slots[seg] already: evict_drain frees it with the rest of the segment's own
-               slots, in memory order at 0.12 us rather than the 2.8 us a slot this walk costs in bitmap order
-               (prefetch comment above). Only a chain from another segment's code has to be undone in the stop.
-               `henge.log` (2026-12-05, HV_CHAIN_SEG=0 vs 1) puts a quarter of a segment's chains in that second
-               group, so three quarters are skipped here and still undone -- by the drain, which takes the slot. */
-            if (hv_knob[HV_K_EVICTOWN]) {
-                uint32_t *site0 = hv_slot_dec(m, m->slot_site[idx]);
-                if (site0 && (uint64_t)(site0 - m->jit.base) < hv_jit_extent(&m->jit) && hv_jit_seg_of(m, site0) == seg) {
-                    /* a placement site in this segment, so seg_slots[seg] holds idx */
-                    m->stats.evict_own++;
-                    continue;
-                }
-            }
-            int patched = m->slot_tseg[idx] & HV_SLOT_PATCHED;
-            m->slot_tseg[idx] = 0;
-            m->slots[idx] = 0;
-            if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
-            unchained++;
-            if (!patched) {
-                slot_only++;
-            } else {
-                size_t before = nwords;
-                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
-                uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
-                if (site && stub) {
-                    uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
-                    if (nwords + 2 > nwords_cap) {
-                        size_t cap = nwords_cap ? nwords_cap * 2 : 65536;
-                        uint32_t **grown = realloc(words, cap * sizeof *grown);
-                        if (!grown) abort();
-                        words = grown, nwords_cap = cap;
-                    }
-                    /* A branch that could not reach its target still points to the stub. */
-                    if (*site != insn) {
-                        hv_jit_write(r, site, &insn, 4);
-                        words[nwords++] = site;
-                    }
-                    uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
-                    if (cond) {
-                        uint32_t old = *cond, insn = old;
-                        if (hv_branch_retarget(&insn, site - cond) && insn != old) {
-                            hv_jit_write(r, cond, &insn, 4);
-                            words[nwords++] = cond;
-                        }
-                    }
-                }
-                slot_only += nwords == before;
-            }
-            done++;
-            /* A slice ends between two slots: what is left of this word is kept for the next visit. Every 64 slots,
-               so a visit overruns its budget by a sixty-fourth of itself and not by a quarter. */
-            if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
-                (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline)) {
-                incoming[w] = bits;
-                m->evict_inc_at = w;
-                goto stop;
+    for (; i < n; i++) {
+        uint32_t idx = evict_cross[i];
+        /* Prefetch the slot arrays a few entries ahead (site order keeps one segment's pages hot). */
+        if (i + EVICT_PF_SLOTS < n) prefetch_slot_arrays(m, evict_cross[i + EVICT_PF_SLOTS]);
+        if (i + EVICT_PF_CODE < n) {
+            uint32_t aidx = evict_cross[i + EVICT_PF_CODE];
+            if (m->slot_tseg[aidx] & HV_SLOT_PATCHED) {
+                uint32_t *site = hv_slot_dec(m, m->slot_site[aidx]);
+                uint32_t *cond = hv_slot_dec(m, m->slot_cond[aidx]);
+                if (site) __builtin_prefetch(site, 1, 0);
+                if (cond) __builtin_prefetch(cond, 1, 0);
             }
         }
-        incoming[w] = 0;
+        /* Cross-segment only (own entries were filtered in evict_begin); unchain it. */
+        int patched = m->slot_tseg[idx] & HV_SLOT_PATCHED;
+        m->slot_tseg[idx] = 0;
+        m->slots[idx] = 0;
+        if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
+        unchained++;
+        if (!patched) {
+            slot_only++;
+        } else {
+            size_t before = nwords;
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+            uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
+            if (site && stub) {
+                uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+                if (nwords + 2 > nwords_cap) {
+                    size_t cap = nwords_cap ? nwords_cap * 2 : 65536;
+                    uint32_t **grown = realloc(words, cap * sizeof *grown);
+                    if (!grown) abort();
+                    words = grown, nwords_cap = cap;
+                }
+                /* A branch that could not reach its target still points to the stub. */
+                if (*site != insn) {
+                    hv_jit_write(r, site, &insn, 4);
+                    words[nwords++] = site;
+                }
+                uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+                if (cond) {
+                    uint32_t old = *cond, insn = old;
+                    if (hv_branch_retarget(&insn, site - cond) && insn != old) {
+                        hv_jit_write(r, cond, &insn, 4);
+                        words[nwords++] = cond;
+                    }
+                }
+            }
+            slot_only += nwords == before;
+        }
+        done++;
+        /* A slice ends between two slots. */
+        if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
+            (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline)) {
+            m->evict_inc_at = i + 1;
+            goto stop;
+        }
     }
-    m->evict_inc_at = w;
+    m->evict_inc_at = i;
 stop:
     m->stats.evict_unchained += unchained;
     m->stats.evict_slot_only += slot_only;
