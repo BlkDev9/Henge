@@ -1222,13 +1222,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone), chained %.0f/s refused %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(chain_seg_refused), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
@@ -1512,11 +1512,12 @@ static void print_stats(HvCpu *cpu) {
 }
 
 /* Fill the slot of the chainable exit a block just left through, so it jumps
-   straight to b next time. Chains never need undoing: both blocks are in the
-   same 16 KB page, so when that page's code is invalidated the stale blocks are
-   only reachable from each other, and the exit_req check before every chained
-   jump gets a block that just wrote its own page back to the dispatcher. */
-static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
+   straight to b next time. When that page's code is invalidated the stale blocks
+   are only reachable from each other (both ends are in the same 16 KB page), and
+   the exit_req check before every chained jump gets a block that just wrote its
+   own page back to the dispatcher. The ring is the other way a chain goes stale:
+   HV_CHAIN_SEG is what keeps a chain from outliving its target's segment. */
+static void chain(HvMachine *m, uint64_t *slot, HvBlock *b, const HvBlock *from) {
     uint32_t idx = (uint32_t)(slot - m->slots);
     uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
     if (m->gen_checks && (b->jit_gen != m->jit_gen || (site && (uint64_t)(site - m->jit.base) >= hv_jit_extent(&m->jit))))
@@ -1541,6 +1542,18 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         return;
     }
     uint32_t tseg = hv_jit_seg_of(m, b->code);
+    /* HV_CHAIN_SEG: do not chain an exit into another ring segment. Undoing those is nearly all of what an
+       eviction costs -- `henge.log` (build 55840e6, 2026-12-05, 120 Hz) has 13768 ms of it over 15 evictions,
+       13683 ms in phase 1 alone for 4.07M unchained exits at ~3.4 us, in 4836 visits that each stop every vCPU
+       -- while they are only ~17K a second (4.07M over 240 s), which the stub's own lookup can pay for. A loop
+       that stays in one page stays in one segment, so the chains that matter are kept; what is left on the stub
+       goes through the same path an exit that never chained takes. Off unless asked: the trade is a phone A/B of
+       `refused` against `chained` and `evictions ... ms` per segment, and it cannot be measured from here. */
+    if (hv_knob[HV_K_CHAINSEG] && from && hv_jit_seg_of(m, from->code) != tseg) {
+        m->stats.chain_seg_refused++;
+        pthread_mutex_unlock(&m->tr_mu);
+        return;
+    }
     int patched = 0;
     if (list) {
         m->slot_xpa[idx] = page_pa | 1;
@@ -1848,7 +1861,7 @@ static int run_loop(HvCpu *cpu, int one) {
         }
         /* The block before left through a chainable direct branch to this one: link them. */
         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */
-        if (pending_chain && !m->trace && b->va == chain_pc && b->flags == chain_flags) chain(m, pending_chain, b);
+        if (pending_chain && !m->trace && b->va == chain_pc && b->flags == chain_flags) chain(m, pending_chain, b, prev_b);
         pending_chain = NULL;
         if (m->trace) fprintf(stderr, "block %llx el%u\n", (unsigned long long)cpu->pc, cpu->el);
         if (m->log >= 4 && host_pointer_check(cpu, prev_pc)) return HV_EXIT_UNSUPPORTED;

@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A chain is refused when it would cross into another code-cache segment
+- An eviction's second phase is undoing the exits in other segments that were chained into the one the ring takes
+  back, and it is nearly all of what an eviction costs: `henge.log` (build `55840e6`, 2026-12-05, 120 Hz) has
+  `evictions: 13768 ms (blocks 20, exits 13683, icache 35, 4836 visits, longest 43.8 ms, 0 rushed)`, so 13.7 s of a
+  240 s session with every vCPU stopped, 4.07M exits at ~3.4 us. The chains are cheap and few next to that: 4.07M
+  over the session is ~17K a second, and an exit that is not chained takes its stub's own lookup, which is the path
+  every exit took before anything chained it.
+- `HV_CHAIN_SEG=1` (off unless asked) refuses a chain whose source and target are in different segments, so there is
+  nothing in another segment for `evict_unchain` to walk: the drain of the segment's own slots and the icache walk
+  are all that is left (~55 ms over those 15 evictions). The source is the block that just left through the stub
+  (`prev_b`, the block `pending_chain` came from), not the slot, which lives in the shared array; a chain with no
+  known source is left alone. A loop that stays in one page stays in one segment, so the chains a hot loop depends
+  on are kept.
+- What it costs is the measurement, and there is not one here: no macOS or arm64 toolchain in this sandbox, so
+  nothing was built or run. `refused/s`, printed next to `chained/s` in the 10 s perf line, says how many chains the
+  rule refuses (a new counter, `HvStats.chain_seg_refused`), and `evictions ... (… exits … ms)` says what that took
+  off phase 1. The A/B is one run with `HV_CHAIN_SEG=0` and one with `1` on the same build; if frames do not move,
+  the chains it refuses were worth more than the stop they cost.
+
 ### An app launch pays for the code cache, and the first minute is the guest's own
 - `henge.log` (build `55840e6`, 2026-12-05, iPad16,3, HV_HZ=120, HV_REVIVE=1, 4 CPUs, 8 GB, 1536 MB cache) is the
   log after the `+68` revert, and it splits what is left of the stutter in two:
@@ -45,6 +64,14 @@ Every change keeps its original author in the git history.
   the ring had just taken back six segments (a chain into one being the way a pc goes wrong). `HV_JIT_POISON=1`
   makes anything still leading into an evicted segment fault where it is used, which tells the two apart; the
   next run (this build, these settings plus that knob) says which.
+- It answers it the other way: `henge.log` (same build and settings plus `HV_JIT_POISON=1`, 400 636 bytes, 400 s)
+  has no `undefined`, no `signal`, no poison fault and no stale-hit line anywhere, and it ends through `hengevm:
+  pvg-metal: quiesced` and `henge: the Mac is paused` and resumes. Nothing that outlived an eviction was reached,
+  so the loop is the guest running an encoding this build does not decode on its way out: a decoder gap, not the
+  ring. Poisoning costs that run its timings instead -- `10 evictions: 9636 ms (blocks 24, exits 9293, icache 24,
+  3267 visits, longest 109.8 ms, 0 rushed)` against 43.8 ms, because `hv_evict_done` zeroes the whole 64 MiB
+  segment -- and `thermal state: Hot -- performance reduced` from 412.5 s, so a comparison of eviction times has to
+  keep `HV_JIT_POISON` off and sit before that point.
 
 ### A refresh's time is when it happened, not when it was due
 - `8211fd2` (cherry-picked as `a2d926f`, `088243a`) moved the time at `+68` from the moment `vblank()` sent the
