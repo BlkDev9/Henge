@@ -24,6 +24,11 @@
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
+/* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
+   applies to the machine it was set for and no other. */
+static HvPlatformId id_pending, identity;
+static int id_ready;  /* set by hv_dt_fixup_set_identity, taken (and cleared) by start */
+static int id_active; /* this machine's identity is in `identity` */
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static int total_changed, diag;
 static double started, last_pass;
@@ -72,6 +77,35 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
     return 1;
 }
 
+/* A string property's slot, replaced only when it already holds a printable string: a property
+   that is binary, or sized for something shorter than our value, is not a string macOS prints and
+   is left alone. A slot longer than the value keeps its length and NUL-pads, as replace does. */
+static int replace_string(uint8_t *data, uint32_t len, const char *want) {
+    uint32_t wl = (uint32_t)strlen(want) + 1;
+    if (len < wl) return 0;
+    uint32_t n = 0;
+    while (n < len && data[n]) {
+        if (data[n] < 0x20 || data[n] > 0x7e) return 0; /* not a string: the firmware's own data */
+        n++;
+    }
+    if (n == 0 || n == len) return 0;                 /* empty or unterminated: not ours to set */
+    if (memcmp(data, want, wl) == 0) return 0;        /* already this machine's */
+    memcpy(data, want, wl);
+    memset(data + wl, 0, len - wl);
+    return 1;
+}
+
+/* The identity properties, by name, in one place: the ADT walk and the FDT walk both use it. */
+static int identity_prop(const char *name, uint8_t *data, uint32_t len) {
+    if (id_active && !strcmp(name, "serial-number")) return replace_string(data, len, identity.serial);
+    if (id_active && !strcmp(name, "mlb-serial-number")) return replace_string(data, len, identity.mlb);
+    if (id_active && !strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
+        memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
+        return 1;
+    }
+    return 0;
+}
+
 /* One mismatch is worth the whole story: the slot's real size and value say
    whether the firmware differs from what this expects. A value already rewritten
    is not a mismatch. */
@@ -105,6 +139,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
+            else
+                *changed += identity_prop(name, p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -162,9 +198,18 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
+        } else {
+            changed += identity_prop(pname, data, len);
         }
     }
     return changed;
+}
+
+void hv_dt_fixup_set_identity(const HvPlatformId *id) {
+    id_ready = 0;
+    if (!id) return;
+    memcpy(&id_pending, id, sizeof id_pending);
+    id_ready = 1;
 }
 
 int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
@@ -173,6 +218,17 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
+    /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
+    memset(&identity, 0, sizeof identity);
+    if (id_ready) {
+        memcpy(&identity, &id_pending, sizeof identity);
+        id_ready = 0;
+        memset(&id_pending, 0, sizeof id_pending);
+    }
+    /* id_active, not id_ready: the pending copy is spent above, and the walks below read the
+       identity this machine started with. */
+    int have_identity = identity.serial[0] || identity.mlb[0] || identity.uuid[0];
+    id_active = have_identity ? 1 : 0;
     final_off = final_len = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
@@ -188,7 +244,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
-    active = want_name[0] || want_model[0];
+    active = want_name[0] || want_model[0] || have_identity;
     if (active) {
         started = now();
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",

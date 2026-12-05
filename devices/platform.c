@@ -1,0 +1,68 @@
+#include "platform.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "serial.h"
+
+/* See platform.h. One identity per machine, not four that can disagree: the serial is the one
+   devices/serial.c already derives (and that the config region hands the firmware), the board
+   serial is made from it, and the UUID and ROM are the same ECID and NIC address in the forms
+   macOS asks for.
+
+   Only the shape is Apple's. A guest checks that the serial is twelve characters from the serial
+   alphabet and that the board serial is seventeen; it does not decode them, and nothing here tries
+   to. What matters is that every value is stable for a machine (so a Mac keeps its identity across
+   boots, which iCloud, Find My and a licence server all notice) and different between machines. */
+
+static uint64_t mix(uint64_t x) {
+    /* splitmix64's finaliser: neighbouring ECIDs must not give neighbouring identities, and an
+       ECID's high bits are often zero. */
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override) {
+    static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
+    uint64_t x = mix(ecid);
+    if (serial_override && *serial_override) {
+        snprintf(out->serial, sizeof out->serial, "%s", serial_override);
+        out->serial[12] = 0;
+    } else {
+        char serial[32]; /* serial.c's signature takes a 32-byte buffer: size it as it asks */
+        hv_serial_from_ecid(serial, ecid);
+        memcpy(out->serial, serial, 12);
+        out->serial[12] = 0;
+    }
+    /* The board serial: the serial's plant and its own next two characters, then twelve more from
+       the same alphabet. Seventeen in all, and it follows the serial, so a serial given by hand
+       (--serial) takes its board serial with it. */
+    memcpy(out->mlb, out->serial, 5);
+    for (int i = 5; i < 17; i++) {
+        out->mlb[i] = alphabet[x % (sizeof alphabet - 1)];
+        x /= sizeof alphabet - 1;
+    }
+    out->mlb[17] = 0;
+    /* A version 4 UUID's shape (the version and variant nibbles set) over derived bytes: a guest
+       that parses it as a UUID -- every one that prints IOPlatformUUID does -- reads something
+       well formed, and the same bytes come back on the next boot. */
+    uint64_t a = mix(ecid ^ 0x5504000000000000ull), b = mix(a ^ 0x9e3779b97f4a7c15ull);
+    for (int i = 0; i < 8; i++) out->uuid[i] = (uint8_t)(a >> (i * 8));
+    for (int i = 0; i < 8; i++) out->uuid[8 + i] = (uint8_t)(b >> (i * 8));
+    out->uuid[6] = (uint8_t)((out->uuid[6] & 0x0f) | 0x40); /* version 4 */
+    out->uuid[8] = (uint8_t)((out->uuid[8] & 0x3f) | 0x80); /* RFC 4122 variant */
+    memcpy(out->rom, mac, 6);
+}
+
+void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]) {
+    static const char hex[] = "0123456789ABCDEF";
+    int o = 0;
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[o++] = '-';
+        out[o++] = hex[uuid[i] >> 4];
+        out[o++] = hex[uuid[i] & 15];
+    }
+    out[o] = 0;
+}

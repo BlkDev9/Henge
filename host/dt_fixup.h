@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "platform.h"
+
 /* The guest's device tree hardcodes two identity strings the config region
    cannot reach: /product/product-name ("Apple Virtual Machine 1", the About
    This Mac title and System Information's Model Name) and the root `model`
@@ -22,6 +24,14 @@
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
    reading boot_args pointers), which the scan reads and writes. */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id);
+
+/* The rest of the machine's identity (devices/platform.c), written into the tree's own properties
+   when the firmware's tree has them: serial-number and mlb-serial-number as strings (only into a
+   slot that already holds a printable string of its own), and system-id as sixteen bytes. A tree
+   without them is left alone, so this adds nothing a firmware does not already carry. The
+   installer keeps the stock identity. Call before hv_dt_fixup_start; it applies to that start
+   only, so a later machine does not inherit it. */
+void hv_dt_fixup_set_identity(const HvPlatformId *id);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
 /* One synchronous pass (tests; the thread calls this too). */

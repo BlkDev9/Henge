@@ -22,6 +22,7 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "platform.h" /* the identities the guest is given (dt_fixup.h includes it too) */
 #include "net_slirp.h"
 #include "sysreg.h"
 #include "native_touch.h"
@@ -307,6 +308,18 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
+    /* The identities this Mac reports (devices/platform.c): one ECID and the NIC's address, in
+       the four forms macOS asks for. The ROM is mac_en0 itself, so what macOS calls the ROM and
+       what the guest's NIC calls its address cannot disagree. */
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, c->ecid, cfg.mac_en0, c->serial);
+    {
+        char uuid[37];
+        hv_platform_uuid_text(id.uuid, uuid);
+        fprintf(stderr, "hengevm: platform: serial %s, board %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
+                id.serial, id.mlb, uuid, id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
+                c->installer ? " (an install keeps the firmware's own in the tree)" : "");
+    }
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
@@ -316,6 +329,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         hv_native_touch_set_usb(&transport);
     }
     hv_vmapple_reset_cpu(&board);
+    hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
