@@ -6,24 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### A chain is refused when it would cross into another code-cache segment
-- An eviction's second phase is undoing the exits in other segments that were chained into the one the ring takes
-  back, and it is nearly all of what an eviction costs: `henge.log` (build `55840e6`, 2026-12-05, 120 Hz) has
-  `evictions: 13768 ms (blocks 20, exits 13683, icache 35, 4836 visits, longest 43.8 ms, 0 rushed)`, so 13.7 s of a
-  240 s session with every vCPU stopped, 4.07M exits at ~3.4 us. The chains are cheap and few next to that: 4.07M
-  over the session is ~17K a second, and an exit that is not chained takes its stub's own lookup, which is the path
-  every exit took before anything chained it.
-- `HV_CHAIN_SEG=1` (off unless asked) refuses a chain whose source and target are in different segments, so there is
-  nothing in another segment for `evict_unchain` to walk: the drain of the segment's own slots and the icache walk
-  are all that is left (~55 ms over those 15 evictions). The source is the block that just left through the stub
-  (`prev_b`, the block `pending_chain` came from), not the slot, which lives in the shared array; a chain with no
-  known source is left alone. A loop that stays in one page stays in one segment, so the chains a hot loop depends
-  on are kept.
-- What it costs is the measurement, and there is not one here: no macOS or arm64 toolchain in this sandbox, so
-  nothing was built or run. `refused/s`, printed next to `chained/s` in the 10 s perf line, says how many chains the
-  rule refuses (a new counter, `HvStats.chain_seg_refused`), and `evictions ... (… exits … ms)` says what that took
-  off phase 1. The A/B is one run with `HV_CHAIN_SEG=0` and one with `1` on the same build; if frames do not move,
-  the chains it refuses were worth more than the stop they cost.
+### A chain into another segment is not what an eviction pays for (measured, not taken)
+- Refusing a chain whose source and target are in different ring segments (`HV_CHAIN_SEG`) was built on the reading
+  that `evict_unchain`'s 4.07M exits -- 13.7 s of a 240 s session, `henge.log` build `55840e6` -- were cross-segment
+  chains that a same-segment rule could remove. Three runs on the build with the knob say otherwise (`henge.log`,
+  2026-12-05, iPad16,3, 1536 MB cache, `HV_JIT_POISON` off):
+  - `HV_CHAIN_SEG=0`, 120 Hz: `12 evictions: 9036 ms (blocks 18, exits 8936, icache 29, 3190 visits, longest 40.5
+    ms, 0 rushed), 2059K blocks dropped, 3244K exits unchained, 635K through slot alone` -- 745 ms of exits a
+    segment, 270K slots a segment.
+  - `HV_CHAIN_SEG=1`, 120 Hz: `5 evictions: 2700 ms (... exits 2676 ...)` at 96 s and `7 evictions: 4183 ms (…
+    exits 4111 …)` at 134 s -- 535 and 588 ms of exits a segment for 205K and 206K slots: a quarter less, and at
+    1.2 ms a slot rather than 2.8, but nothing like the collapse the rule was for.
+- The walk is over the segment's own exits, not over chains into it. `hv_translate_commit_slots` registers every
+  exit's slot under the segment of its stub, which lives in the source block's own code, so reclaiming a segment
+  meets ~1.8 slots per block of it (270K for ~153K blocks) whether anything chained or not; refusing cross-segment
+  chains removed only the 65K of those registrations that named another segment, 24%, and could not touch the rest.
+  The number to attack is the 270K slots a segment's own exits leave behind, at 3.4 us each, with the site's B
+  rewritten back to its stub in an instruction-cache pass -- not the chains.
+- What the rule cost is why it is reverted instead of kept as a knob: a refused chain is attempted again the next
+  time that exit runs, so the refusals are not one-off. `refused/s` ran 300K-1.4M/s against `chained/s` 6-59K/s,
+  the stub's indirect-jump cache filled 380K-1.5M/s (mostly `same salt`), and `translation lock` waits went from
+  25/s in an idle baseline to 26-137K/s, 1-8% of a CPU an interval, on the lock every chain attempt takes. No
+  frames can settle the trade either way: the `=1` run's `GPU frames/10s` 317 at 132 s (translating 25K blocks/s)
+  and the `=0` run's 225 at 196 s and 248 at 206 s (`wfi 6067/s`, 295% idle) are different phases of a boot.
+- The 60 Hz session in the same log is not a baseline for anything: its `[tuning]` list names no `HV_CHAIN_SEG`, yet
+  `refused` is 143K-1.4M/s from its first stats line, so it ran with a knob its environment did not name (the knob
+  table is process-global; the value reads as carried over from the session before, or set outside the environment).
+  It presented 310 frames per 10 s of 600 refreshes (52%) in its first 50 s, while booting.
 
 ### An app launch pays for the code cache, and the first minute is the guest's own
 - `henge.log` (build `55840e6`, 2026-12-05, iPad16,3, HV_HZ=120, HV_REVIVE=1, 4 CPUs, 8 GB, 1536 MB cache) is the
@@ -64,14 +73,6 @@ Every change keeps its original author in the git history.
   the ring had just taken back six segments (a chain into one being the way a pc goes wrong). `HV_JIT_POISON=1`
   makes anything still leading into an evicted segment fault where it is used, which tells the two apart; the
   next run (this build, these settings plus that knob) says which.
-- It answers it the other way: `henge.log` (same build and settings plus `HV_JIT_POISON=1`, 400 636 bytes, 400 s)
-  has no `undefined`, no `signal`, no poison fault and no stale-hit line anywhere, and it ends through `hengevm:
-  pvg-metal: quiesced` and `henge: the Mac is paused` and resumes. Nothing that outlived an eviction was reached,
-  so the loop is the guest running an encoding this build does not decode on its way out: a decoder gap, not the
-  ring. Poisoning costs that run its timings instead -- `10 evictions: 9636 ms (blocks 24, exits 9293, icache 24,
-  3267 visits, longest 109.8 ms, 0 rushed)` against 43.8 ms, because `hv_evict_done` zeroes the whole 64 MiB
-  segment -- and `thermal state: Hot -- performance reduced` from 412.5 s, so a comparison of eviction times has to
-  keep `HV_JIT_POISON` off and sit before that point.
 
 ### A refresh's time is when it happened, not when it was due
 - `8211fd2` (cherry-picked as `a2d926f`, `088243a`) moved the time at `+68` from the moment `vblank()` sent the
