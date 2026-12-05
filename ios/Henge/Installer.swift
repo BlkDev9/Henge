@@ -1,6 +1,16 @@
 import Foundation
 import UIKit
 
+extension MacOSRelease {
+    /// A restore image the user brought in themselves instead of downloading from Apple.
+    static func imported(url: URL) -> MacOSRelease {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return MacOSRelease(id: "imported", name: url.deletingPathExtension().lastPathComponent,
+                            url: url, bytes: Int64(size),
+                            note: "Imported from a file on this device.")
+    }
+}
+
 /// A macOS restore image Apple publishes for virtual Macs (VirtualMac2,1).
 struct MacOSRelease: Identifiable, Hashable {
     let id: String        // build
