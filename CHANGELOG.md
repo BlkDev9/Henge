@@ -99,6 +99,9 @@ Every change keeps its original author in the git history.
   Nothing in the run points at a runtime cost (the chains are still made: `chained/s` 37-248K/s across the session),
   but that too is a paired run's business.
 
+### The serial a Mac reports is at the offset iBoot reads
+- `devices/cfg.c` placed the serial, model, SoC name and the rest at 0x500, following the array sizes in QEMU's source, but iBoot reads them at 0x380 (the offsets the QEMU patch documents). Every machine therefore reported whatever sat at 0x380 -- zeros and the scratch area -- as its serial, which is the garbled value. The fields now sit at 0x380, with the cpu-id array kept at its full size and the scratch area shortened to the padding iBoot never reads.
+
 ### A Mac's identity can be reset from its settings
 - Machine settings now has **Reset Machine Identity**, which derives a fresh serial, board serial, UUID and ROM from a
   new random ECID (the same way a new Mac gets one at install). The Mac must be shut down first; any instant-resume
