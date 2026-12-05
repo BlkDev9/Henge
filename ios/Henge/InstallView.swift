@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Download macOS (or use a copy already on this device) and install it on a new Mac.
 struct InstallView: View {
@@ -16,6 +17,7 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    @State private var importingIPSW = false
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
 
     var body: some View {
@@ -43,6 +45,18 @@ struct InstallView: View {
                     jitReady = JITBootstrap.ready
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
+            }
+            .fileImporter(isPresented: $importingIPSW, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
+                guard case let .success(url) = result else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let imported = MacOSRelease.imported(url: url)
+                try? FileManager.default.createDirectory(at: Installer.imageDirectory, withIntermediateDirectories: true)
+                let dest = Installer.imagePath(imported)
+                try? FileManager.default.removeItem(at: dest)
+                try? FileManager.default.copyItem(at: url, to: dest)
+                release = imported
+                refresh += 1
             }
         }
     }
@@ -86,6 +100,12 @@ struct InstallView: View {
                 refresh += 1
             }
         }
+
+        Button("Import an IPSW file…") { importingIPSW = true }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Desk.accentLight)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
 
         DeskHeading("New Mac")
         VStack(spacing: 0) {
