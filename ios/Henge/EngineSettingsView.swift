@@ -1,47 +1,63 @@
 import SwiftUI
 
-/// Settings > Performance > Engine settings: the engine variables typed on the device, where
-/// Documents/henge-env.txt cannot be written without a Mac. KEY=VALUE per line, the same text the
-/// file holds, and `EngineTuning.apply` reads it before every Mac start. The file still wins when
-/// it exists, so a setting here never fights one copied over from a build machine.
+/// Settings > Performance > Engine settings: every engine knob as a switch, where
+/// Documents/henge-env.txt cannot be written without a Mac. Each switch is one variable from the
+/// engine's own table (core/machine.c), with the value it takes when on and the one it takes when
+/// off, so nothing here is a number to remember or a name to spell. `EngineTuning.apply` writes
+/// them before every Mac start; the file still wins when it exists, so a setting here never fights
+/// one copied over from a build machine.
 struct EngineSettingsView: View {
-    @AppStorage(EngineTuning.extraKey) private var text = ""
-
-    /// Kept out of the field itself: a comment block nobody asked for is harder to edit than a
-    /// button that inserts it, and the field stays empty until it is wanted.
-    private static let examples = """
-    # One KEY=VALUE per line, as in Documents/henge-env.txt. Applied the next time a Mac starts.
-    # HV_RECHECK=0    drop the exact page-end check: ~13% less code per block, more helper calls
-    # HV_QOS=ui       the Mac's CPU threads at user-interactive priority
-    # HV_STATS=2      a stats block every 2 s in the log (0 turns them off)
-    # HV_GROUPS=1     group memory accesses (bigger code, measured no faster)
-    # HV_MOVIMM=1     build constants in registers instead of loading them from the pool
-    # HV_SYNC_WAIT=1  wait for TLBI acknowledgements instead of leaving the CPU free-running
-    """
+    /// Bumped by the reset button: the switches keep their own copies of the stored choice, so a
+    /// new id is how they read it again.
+    @State private var reload = 0
 
     var body: some View {
         Form {
-            Section {
-                TextEditor(text: $text)
-                    .font(.system(size: 12, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .frame(minHeight: 240)
-            } header: {
-                Text("Extra engine settings")
-            } footer: {
-                Text("One KEY=VALUE per line; # starts a comment. A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides this. Unknown names are passed through and do nothing.")
+            ForEach(EngineTuning.knobSections) { section in
+                Section {
+                    ForEach(section.knobs) { knob in
+                        KnobSwitch(knob: knob).id("\(reload)-\(knob.name)")
+                    }
+                } header: {
+                    Text(section.title)
+                }
             }
             Section {
-                Button("Insert the examples") {
-                    text = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? Self.examples : text + "\n" + Self.examples
+                Button("Back to the engine's defaults", role: .destructive) {
+                    EngineTuning.resetKnobs()
+                    reload += 1
                 }
-                Button("Clear", role: .destructive) { text = "" }
-                    .disabled(text.isEmpty)
+            } footer: {
+                Text("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS and HV_JIT_CAP take a count rather than on or off, and the HV_K1-K3 switches are experiment hooks for the tests: those stay in the file.")
             }
         }
         .navigationTitle("Engine settings")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// One knob: its own state so the switch moves the moment it is tapped, written through to
+/// UserDefaults and the environment.
+private struct KnobSwitch: View {
+    let knob: EngineTuning.Knob
+    @State private var on: Bool
+
+    init(knob: EngineTuning.Knob) {
+        self.knob = knob
+        _on = State(initialValue: EngineTuning.knobState(knob))
+    }
+
+    var body: some View {
+        Toggle(isOn: $on) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(knob.title)
+                Text(knob.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onChange(of: on) { value in
+            EngineTuning.setKnob(knob, on: value)
+        }
     }
 }
