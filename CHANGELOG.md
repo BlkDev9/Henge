@@ -6,6 +6,10 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### MMU fast path: wider TLB (phase 4)
+- `HV_TLB_BITS` raised from 14 to 15: 32768 entries per EL (512 MB of 16 KB pages) instead of 16384 (256 MB), so xnu's working set overflows the software TLB less often. `HV_CPU_RET_TAB` moved to 0x401000 to make room; the layout `_Static_assert`s and `put_tlb_slot`/`hv_tlb_code` adapt through the macro, so translated code and the C side agree.
+- `hv_tlb_refill` keeps its miss/device handling on the cold path; only the ordinary RAM hit fills and returns 0.
+
 ### Persistent translation cache, phase 2: population, invalidation, replay and file I/O
 - `HvMachine` now owns an `HvTransCache` (capacity 2^18 entries). `hv_machine_init`/`_init_jit` load it from the `HV_TRANS_CACHE_LOAD`/`HV_TRANS_CACHE` path when set, then replay it; `hv_machine_free` dumps it to `HV_TRANS_CACHE_DUMP`/`HV_TRANS_CACHE` when set.
 - Every block published in `lookup()` (dispatch.c) records a metadata entry; a full flush (`hv_flush_blocks`) resets the cache, and stale entries are skipped on replay by `page_gen`/`jit_gen` mismatch.
