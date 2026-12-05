@@ -6,28 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### A refresh's time stays on the display's own series, however late the poll that reports it
-- `henge.log` (build `692a6de`, 2026-12-05, iPad16,3) has the same Mac presenting `1.6-1.8` frames a second at a 60 Hz
-  mode and `17` at 30 Hz -- 3% of refreshes against 55% -- with the same 3 CPUs, the same 1.5 GB code cache, no
-  evictions in the 30 Hz run, and *less* process CPU at 30 Hz (`cpu thread ran` 26-43% against 63-79%). The GPU is
-  idle in both (`encoding 0.29 s`, `waiting for the GPU 0.01 s` for 35K draws), and every flip is shown in both
-  (`GPU frames/10s` equals `display swaps/10s`). Nothing in the machine's capacity changes with the mode, so what
-  the mode changes is the pacing: at a 16.7 ms deadline every frame is late and the Mac stops presenting; at 33 ms
-  it lands one on 55% of refreshes.
-- The one thing this device gives the guest that changes with the mode is the refresh time at +68 and event 8, and
-  WindowServer times its frames from that time. When a poll landed a period or more late -- routine, because this runs
-  on CPU 0's tick and that thread is scheduled 26-43% of the interval once the code cache is full -- `vblank()`
-  started the phase again from `now`, so +68 jumped by however long the host had been away. Every jump is a display
-  deadline the Mac cannot meet, and it answers by deferring the frames after it.
-- The phase is now kept: a late poll moves `due` up the series by whole periods to the last refresh that was actually
-  scheduled, and the next is one period after it. The refreshes in between are still not sent (one event per call,
-  never a burst), so +68 is always a member of the same even series and at most one period old. A late poll also
-  no longer costs a refresh: the old arithmetic started the next period from that poll, so the refresh it had
-  skipped was not replaced.
-- Checked with the arithmetic lifted out of the device file (this cannot be built here: no macOS or arm64 toolchain
-  in this sandbox), 20000 polls on CPU 0's tick with jitter and a 5-70 ms gap every 60: the old one published a time
-  off the even series 99.7% of the time (every time a gap had happened it published the poll), the new one 0% of the
-  time, never after `now`, and 1732 refreshes against 1913 -- the phase reset was losing one each time too.
+### A refresh's time is when it happened, not when it was due
+- `8211fd2` (cherry-picked as `a2d926f`, `088243a`) moved the time at `+68` from the moment `vblank()` sent the
+  event to the time the refresh was *due* on a series it began keeping, and `2d3abe1` kept that series through a
+  late poll. The stutter was bisected to that commit, and the runs bear it out: before it, `henge.log` (build
+  `d670c4f`, 2026-12-03, HV_HZ=60) has the Mac presenting 11-27 frames a second; after it, `1.6-1.8` at 60 Hz
+  (build `692a6de`, 2026-12-05) and 14.8 at 30 Hz (build `a4be4d1`, 2026-12-05). Keeping the phase (build `a4be4d1`)
+  did not recover it.
+- `henge.log` (build `a4be4d1`, 2026-12-05, iPad16,3, HV_REVIVE=1, 4 CPUs, 8 GB) is two sessions, 30 Hz for 90 s
+  and then a reboot into 120 Hz for 80 s, and it clears everything downstream of the guest: the host sends every
+  refresh the mode asks for (`refreshes/10s` 247-306 at 30 Hz, 997-1246 at 120 Hz), every flip is shown
+  (`GPU frames/10s` equals `display swaps/10s`), there are no evictions, and 95 s of drawing took `encoding 0.18 s`
+  and `waiting for the GPU 0.01 s`. The Mac still presents 48-271 swaps per 10 s at 30 Hz and 72-587 at 120 Hz -- 15
+  and 25 frames a second -- so it is the guest that decides when a frame is ready, and the only thing this device
+  hands it that changed at `8211fd2` is `+68`, which WindowServer times its frames from.
+- `+68` is the delivery time again, on the guest's own clock, and the next refresh is due one period after this
+  poll -- the two lines `8211fd2` replaced, restored. A due time is always a little behind the event that carries
+  it (up to a tick, and up to a period with the series), which is a deadline already gone by the time the guest sees
+  it.
+- The `display swaps/10s`, `refreshes/10s` and `GPU frames/10s` in the 10 s perf line stay: they are what separates
+  a Mac that draws slowly from a display that drops what it is handed, and in `a4be4d1` they say the display drops
+  nothing.
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. The next 60 Hz log's `display swaps/10s` is
+  the number to watch -- it should come back up out of the teens.
 
 ### An eviction stops slicing once the writer has no room to run in
 - `henge.log` (build `693894e`, 2026-12-04, iPad16,3) is the log the slicing was supposed to fix, and it is worse:
