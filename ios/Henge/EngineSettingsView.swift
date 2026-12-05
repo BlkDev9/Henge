@@ -51,6 +51,10 @@ private struct KnobSwitch: View {
         Toggle(isOn: $on) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(knob.title)
+                Text(knob.name)
+                    .font(.caption2)
+                    .monospaced()
+                    .foregroundStyle(.secondary)
                 Text(knob.detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
