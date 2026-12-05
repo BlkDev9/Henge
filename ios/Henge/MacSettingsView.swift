@@ -6,6 +6,7 @@ struct MacSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
+    @State private var confirmResetIdentity = false
     @State private var movingExport = false
     // 3, not 4: with the Mac at 5 CPUs every CPU thread ran only 33% of the interval on an M4
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
@@ -57,6 +58,11 @@ struct MacSettingsView: View {
             }
         } message: {
             Text("Its disk is removed from this \(Device.name).")
+        }
+        .confirmationDialog("Reset \(mac.name)'s identity?", isPresented: $confirmResetIdentity, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { resetIdentity() }
+        } message: {
+            Text("A new serial, board serial, UUID and ROM are derived from a fresh machine identifier. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
         }
     }
 
@@ -285,6 +291,8 @@ struct MacSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             divider
+            row("Reset Machine Identity", symbol: "arrow.counterclockwise", tint: Desk.accentLight) { confirmResetIdentity = true }
+            divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }
         }
         .deskCard()
@@ -400,5 +408,14 @@ struct MacSettingsView: View {
         if mac.name.isEmpty { mac.name = "Mac" }
         guard machines.all.contains(where: { $0.id == mac.id }) else { return }
         machines.update(mac)
+    }
+
+    private func resetIdentity() {
+        guard [0, 2].contains(henge_vm_state()) else { mac.name = mac.name; machines.lastError = "Shut the Mac down first."; return }
+        InstantResume.discard(for: mac)
+        mac.ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
+        mac.seed = 0
+        save()
+        HengeLog.log("machines", "reset identity for \(mac.name): new ECID \(mac.ecid)")
     }
 }
