@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction does not have to undo the chains that die with their segment
+- Phase 1 of an eviction (`evict_unchain`) undoes every chain into the segment being taken back, and it is nearly
+  all of what an eviction costs: `henge.log` (2026-12-05, `HV_CHAIN_SEG=0`, 120 Hz) has `12 evictions: 9036 ms
+  (blocks 18, exits 8936, icache 29, 3190 visits, longest 40.5 ms, 0 rushed)`, 3244K exits at 2.75 us a slot. The
+  `HV_CHAIN_SEG=1` run in the same log (below) puts a quarter of a segment's chains in the hands of another
+  segment's code, so three quarters are chains whose source block is in the same segment as their target.
+- Those need nothing undone here. When the ring takes the segment back, the code the site's B lives in goes with it,
+  so there is no surviving branch to point back at its stub, and the slot is already in `seg_slots[seg]`, because
+  placing the site put it there: `evict_drain` frees it with the rest of the segment's own slots, in memory order at
+  0.12 us a slot rather than the 2.8 us this walk costs a slot in the order of the bitmap.
+- `HV_EVICT_OWN=1` (off unless asked) skips a chain whose site (`slot_site`, in the source block's code) is inside
+  the segment being evicted, and leaves `slot_tseg` and `slots[idx]` for the drain, which removes the bitmap entry,
+  unlinks a cross-page slot and frees it. The chains that keep their stop are the ones that must be undone: another
+  segment's block branching into this one, whose site does survive.
+- What that should do to the run above: the exits phase falls from 745 ms a segment to about the 180 ms the 65K
+  cross-segment chains cost at 2.8 us, and with the drop (18 ms) and the drain (~50 ms over 12 evictions) the stop a
+  segment costs goes from ~750 ms to ~250 ms. It costs nothing at run time -- every chain is still made, so
+  `chained/s` and `ijc fills/s` should read like the `=0` run, not like the knob run's 1M/s of refusals.
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. `own`, a new counter printed after `through
+  slot alone`, says how many slots a walk skipped; with `HV_EVICT_OWN=1` it should be about three times `exits
+  unchained`, and `evictions ... ms` should fall by that factor with frames unchanged or better. `HV_EVICT_OWN=0`
+  against `=1` on the same build is the A/B, and the drain's work is the invariant: `own` slots must never be freed
+  twice, which `seg_slots[seg]` and the frozen `evict_slots_n` keep apart.
+
 ### A chain into another segment is not what an eviction pays for (measured, not taken)
 - Refusing a chain whose source and target are in different ring segments (`HV_CHAIN_SEG`) was built on the reading
   that `evict_unchain`'s 4.07M exits -- 13.7 s of a 240 s session, `henge.log` build `55840e6` -- were cross-segment
