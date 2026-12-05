@@ -6,6 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction stops slicing once the writer has no room to run in
+- `henge.log` (build `693894e`, 2026-12-04, iPad16,3) is the log the slicing was supposed to fix, and it is worse:
+  5 evictions, `5043 ms` of phase 1, but `1100 visits` for them -- 220 stops of every CPU per 64 MiB segment, `83.5 ms`
+  the longest. `longest` fell as intended, and the rest got worse. The log says why: the guest fills a segment in
+  ~0.45 s (597 to 1450 MB in 6 s) while an eviction needs ~1 s of work, so the eviction cannot keep up, and once the
+  writer is at the ring's end it cannot place a block at all. Every failed translation then sets `flush_pending` and
+  kicks every CPU (`hv_translate`'s `evict`), and the visit that buys is another 2 ms slice the guest cannot use: 220
+  full stop-the-world round trips, each a kick and three parks and three unparks, for one segment. The gaps add ~1 s
+  of wall time to the ~1 s of work, so the ring starves and translation stops, which is what the stutter became.
+- The writer now says when it has run out: `HvMachine.evict_hurry`, set where a translation finds no room (and at
+  `evict_begin` when the ring has none already). With it set the visit is not sliced -- no deadline, no gap -- so the
+  rest of the eviction, chains and slots, is done in that one stop and the writer gets the segment back. The slices
+  are kept for the case they were meant for, a ring with room to fill, where the guest really does run between them.
+- The unchain's prefetch was one bitmap word ahead, two or three slots, which is *less* than one slot's own stall:
+  `1377K` unchained exits took 5.0 s (3.6 us a slot) while the drain of a segment's own slots, the same eight arrays
+  but contiguous and prefetched sixteen slots ahead, took `0.12 us`. It now asks for the slot arrays `16` words ahead
+  and for the two words each rewrite stores into (`site`, and `cond` when there is one) `8` words ahead, by which
+  time their entries are in memory. A slice's deadline is also checked every 64 slots instead of every 256, so a visit
+  overruns by a sixty-fourth of itself and not by a quarter.
+- `--stats` adds `rushed N` to the eviction line: how many visits had to finish the eviction in one go because the
+  writer was out of room. A log where `rushed` is most of `visits` is a cache too small for what the guest translates,
+  not a pacing problem, and the next step is the eviction off the barrier rather than another slice size.
+
 ### A segment is taken back a segment before it is needed, so the chains into it are sliced too
 - `henge.log` (build `6e95877`, 2026-12-04, iPad16,3) says what the first version of this missed: 7 evictions in 90 s,
   `5848 ms` of phase 1 over all of them -- about 840 ms each -- in 44 visits. The sliced pass (the segment's own
