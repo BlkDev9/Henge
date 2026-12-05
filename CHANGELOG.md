@@ -99,6 +99,20 @@ Every change keeps its original author in the git history.
   Nothing in the run points at a runtime cost (the chains are still made: `chained/s` 37-248K/s across the session),
   but that too is a paired run's business.
 
+### Cross-segment exits are now undone in site order
+- `evict_unchain` used to walk the evicted segment's incoming bitmap in target-slot order, so the sites it rewrote
+  jumped from segment to segment with every slot: the code pages of one segment were touched, then another, then the
+  first again, and the instruction-cache lines each rewrite needs were never warm. The cross-segment slots (the ones
+  `HV_EVICT_OWN` leaves for the stop) are now collected in `evict_begin` and reordered by the segment their placement
+  site lives in, one segment's code pages at a time, before the walk starts; the incoming bitmap is consumed and cleared
+  in the same pass, and own entries are counted there rather than during the walk.
+- What changes is the order of the rewrites and the prefetch that goes with it (slot arrays and the site/cond words a
+  few entries ahead, in the new order); what an eviction does, and what it leaves in `slot_tseg`, `slots`, `incoming`,
+  `seg_slots` and the rewritten words, does not. `tests/test_jit.c`'s `test_evict_slices` compares the one-visit and
+  sliced runs byte for byte, and that is the invariant this change has to keep. Not built or run here (no macOS, arm64
+  toolchain): the next `henge.log`'s `evictions ... ms` and `longest` are what say whether site order bought anything,
+  and `HV_EVICT_OWN` stays off unless asked until a paired run settles the worst stop.
+
 ### A chain into another segment is not what an eviction pays for (measured, not taken)
 - Refusing a chain whose source and target are in different ring segments (`HV_CHAIN_SEG`) was built on the reading
   that `evict_unchain`'s 4.07M exits -- 13.7 s of a 240 s session, `henge.log` build `55840e6` -- were cross-segment
