@@ -31,18 +31,20 @@ Every change keeps its original author in the git history.
   the unchain costs is the number to cut -- the slices keep up already -- or that the work has to happen without
   parking the vCPUs, which is what phase 1's safety argument would have to carry.
 
-### A guest that runs into an instruction this build cannot decode loops on it
+### A guest shutdown runs into an instruction this build cannot decode
 - The same log's first session ends at ~242 s with `undefined: pc fffffe00137287f4 insn e7ffdeff el1` repeated
   some eighty times (208 bytes a dump), with the same backtrace and `vbar fffffe00136db000` every time, until
   Henge is restarted at 255.7 s. The stats block just before it reads `translated 22129/s (28% of time)`, `15
   evictions`, and `waits: tlbi acks 7872/s 98.8%`. Every dump is `hv_raise_sync(HV_EC_UNKNOWN)`, so the guest
   took a synchronous unknown exception at that pc and came back to the same one: it is not making progress
   through the instruction, whatever it is.
-- Two things put a kernel pc on an instruction this build cannot name: the guest really runs an encoding the
-  translator does not decode, or a pc was sent somewhere wrong, and the ring had just taken back six segments (a
-  chain into one being the way a pc goes wrong). `HV_JIT_POISON=1` makes anything still leading into an evicted
-  segment fault where it is used, which tells the two apart. Nothing here can be run on a Mac from this machine,
-  so this one is open pending that run.
+- That session was ended by the operator restarting the Mac, and macOS reports its own shutdown as "your computer
+  restarted because of a problem", so this is not a crash to chase first: the loop is on the way out, not on a
+  desktop that had been drawing for 230 s. Two things still put a kernel pc on an instruction this build cannot
+  name -- the guest really runs an encoding the translator does not decode, or a pc was sent somewhere wrong, and
+  the ring had just taken back six segments (a chain into one being the way a pc goes wrong). `HV_JIT_POISON=1`
+  makes anything still leading into an evicted segment fault where it is used, which tells the two apart; the
+  next run (this build, these settings plus that knob) says which.
 
 ### A refresh's time is when it happened, not when it was due
 - `8211fd2` (cherry-picked as `a2d926f`, `088243a`) moved the time at `+68` from the moment `vblank()` sent the
@@ -70,6 +72,10 @@ Every change keeps its original author in the git history.
   (130-242 s), against 11-215 while it was still booting. The 60 Hz session of `692a6de` presented 16-18 per 10 s
   and the 30 Hz one of `a4be4d1` 48-271, so the due time was the stutter. 60 Hz has no log on this build yet, and
   `SettingsView`'s "60 Hz is smoother" is still unmeasured.
+- The 10 s intervals understate it: on this build at 120 Hz, the operator's Activity Monitor graph of a later
+  27-minute session (`64000 execs, 684320 draws`) is a flat low line at 120 frames a second while the desktop is
+  idle, about 40 with a window animating (smooth, with the occasional missed frame), and an app launch shows as a
+  short burst of CPU with a brief lag. The display is not what limits the Mac any more.
 - Not built or run here: this sandbox has no macOS or arm64 toolchain.
 
 ### An eviction stops slicing once the writer has no room to run in
