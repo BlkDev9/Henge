@@ -215,7 +215,43 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     m->evict_slots_at = 0;
     m->evict_slots_n = m->seg_slots_len[seg];
     m->evict_poison = poison_on();
+    /* Optimistic, unless the writer is already at the ring's end: then it cannot place a block until this eviction hands
+       the segment over, so there is nothing for a gap to let run (evict_hurry). */
+    {
+        size_t room = __atomic_load_n(&m->jit.end, __ATOMIC_RELAXED) - __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->evict_hurry, room == 0, __ATOMIC_RELAXED);
+    }
     m->evict_state = 1;
+}
+
+/* The slots of a bitmap word are random in each of the eight arrays the unchain touches, and the words are ~24 words
+   (two or three slots) apart, so asking for the next word's is asking one slot ahead. henge.log (build 693894e,
+   2026-12-04) has 1377K of them take 5.0 s, 3.6 us a slot, while the drain of a segment's own slots -- the same arrays,
+   contiguous, sixteen slots ahead -- takes 0.12 us: the walk never gets in front of its misses. So the ask reaches
+   EVICT_PF_SLOTS words out for the arrays, and EVICT_PF_CODE words out for the two words the rewrite writes (by then
+   their entries are in memory, and the JIT region cannot be named before that load names it). */
+#define EVICT_PF_SLOTS 16u
+#define EVICT_PF_CODE 8u
+
+static inline void unchain_prefetch(HvMachine *m, const uint64_t *incoming, uint32_t w, uint32_t n) {
+    uint64_t bits;
+    if (w + EVICT_PF_SLOTS < n) {
+        bits = incoming[w + EVICT_PF_SLOTS];
+        for (int k = 0; k < 16 && bits; k++, bits &= bits - 1)
+            prefetch_slot_arrays(m, (w + EVICT_PF_SLOTS) * 64 + (uint32_t)__builtin_ctzll(bits));
+    }
+    if (w + EVICT_PF_CODE < n) {
+        bits = incoming[w + EVICT_PF_CODE];
+        for (int k = 0; k < 16 && bits; k++, bits &= bits - 1) {
+            uint32_t idx = (w + EVICT_PF_CODE) * 64 + (uint32_t)__builtin_ctzll(bits);
+            if (m->slot_tseg[idx] & HV_SLOT_PATCHED) {
+                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+                uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+                if (site) __builtin_prefetch(site, 1, 0);
+                if (cond) __builtin_prefetch(cond, 1, 0);
+            }
+        }
+    }
 }
 
 /* Send back to their stubs the exits in other segments chained into the evicted one: each site's branch is rewritten
@@ -228,7 +264,7 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
    eviction is done, so such a CPU runs the block it expected and leaves by its stub, where the exit is translated
    afresh. What must not happen is a CPU meeting code that was overwritten, and that is what the slot reclaim
    (evict_drain) waits for: it starts only in a visit where this walk is complete, with every CPU stopped. */
-static void evict_unchain(HvMachine *m, uint64_t deadline) {
+static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     uint64_t t0 = mach_absolute_time();
     HvJitRegion *r = &m->jit;
     uint32_t seg = m->evict_seg;
@@ -240,13 +276,7 @@ static void evict_unchain(HvMachine *m, uint64_t deadline) {
     uint32_t unchained = 0, slot_only = 0, done = 0;
     for (; w < n; w++) {
         uint64_t bits = incoming[w];
-        /* The bits of the next word are the next slots: issue their arrays while this word's are worked on. At
-           most a handful of them are ever set (the bitmap is sparse), so this costs little and skips empty words. */
-        if (bits && w + 1 < n) {
-            uint64_t ahead = incoming[w + 1];
-            for (int k = 0; k < 16 && ahead; k++, ahead &= ahead - 1)
-                prefetch_slot_arrays(m, (w + 1) * 64 + (uint32_t)__builtin_ctzll(ahead));
-        }
+        unchain_prefetch(m, incoming, w, n); /* the slots and the words this word's work leaves time to fetch */
         while (bits) {
             uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
             bits &= bits - 1;
@@ -286,9 +316,10 @@ static void evict_unchain(HvMachine *m, uint64_t deadline) {
                 slot_only += nwords == before;
             }
             done++;
-            /* A slice ends between two slots: what is left of this word is kept for the next visit. */
+            /* A slice ends between two slots: what is left of this word is kept for the next visit. Every 64 slots,
+               so a visit overruns its budget by a sixty-fourth of itself and not by a quarter. */
             if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
-                (deadline && (done & 255) == 0 && mach_absolute_time() >= deadline)) {
+                (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline)) {
                 incoming[w] = bits;
                 m->evict_inc_at = w;
                 goto stop;
@@ -307,7 +338,7 @@ stop:
     m->stats.evict_phase[2] += mach_absolute_time() - t1;
     if (m->evict_inc_at < n) {
         /* Not done: the guest runs until this visit is due (HvMachine.evict_resume_at, read by the dispatcher). */
-        uint64_t at = m->evict_gap_us ? mach_absolute_time() + (uint64_t)m->evict_gap_us * 24u : 0;
+        uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
         __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
         return;
     }
@@ -323,7 +354,7 @@ stop:
    while it is stopped. So a visit does a bounded slice of them, and then the guest runs for a while before the next
    (the dispatcher asks for it when it is due). On the phone this was about 50 ms of a 64 MiB eviction, next to
    about 800 ms in the chains (henge.log, build 6e95877, 2026-12-04: 5.8 s of phase 1 over 7 evictions). */
-static void evict_drain(HvMachine *m, uint64_t deadline) {
+static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     uint64_t t0 = mach_absolute_time();
     uint32_t seg = m->evict_seg;
     uint32_t *ss = m->seg_slots[seg];
@@ -352,13 +383,13 @@ static void evict_drain(HvMachine *m, uint64_t deadline) {
         i++;
         done++;
         if (m->evict_slice_slots && done >= m->evict_slice_slots) break;
-        if (deadline && (done & 255) == 0 && mach_absolute_time() >= deadline) break;
+        if (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline) break;
     }
     m->evict_slots_at = i;
     m->stats.evict_phase[1] += mach_absolute_time() - t0;
     if (i < nss) {
         /* Not done: the guest runs until this visit is due (HvMachine.evict_resume_at, read by the dispatcher). */
-        uint64_t at = m->evict_gap_us ? mach_absolute_time() + (uint64_t)m->evict_gap_us * 24u : 0;
+        uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
         __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
         return;
     }
@@ -387,13 +418,21 @@ void hv_evict_blocks(HvMachine *m) {
     }
     uint64_t t0 = mach_absolute_time();
     uint64_t slice = (uint64_t)m->evict_slice_us * 24u; /* 24 ticks a microsecond */
-    uint64_t deadline = slice ? t0 + slice : 0;
+    /* A gap is only worth anything while the guest can place a block in it: it fills the segment the eviction is going
+       to hand over, and that filling is what pays for the wall time the slice costs. Once the writer has run out of
+       room, every visit is one more stop of every CPU (a kick, three parks, three unparks) for another slice and
+       nothing runs in between -- henge.log (build 693894e) has 1100 visits for 5 evictions that way, 220 stops a
+       segment. So the writer says when it is out (HvMachine.evict_hurry) and the rest is done in one go. */
+    int hurry = __atomic_load_n(&m->evict_hurry, __ATOMIC_RELAXED) != 0;
+    uint64_t deadline = slice && !hurry ? t0 + slice : 0;
+    uint32_t gap = hurry ? 0u : m->evict_gap_us;
     m->stats.evict_slices++;
+    if (hurry) m->stats.evict_hurried++;
     if (!m->evict_state) evict_begin(m, t0);
-    if (m->evict_state == 1) evict_unchain(m, deadline);
+    if (m->evict_state == 1) evict_unchain(m, deadline, gap);
     /* What is left of the slice goes to the slots, when the chains were done in this visit: the same stop, not a
-       second one at once. */
-    if (m->evict_state == 2 && (!deadline || mach_absolute_time() < deadline)) evict_drain(m, deadline);
+       second one at once, and all of them when there is no budget. */
+    if (m->evict_state == 2 && (!deadline || mach_absolute_time() < deadline)) evict_drain(m, deadline, gap);
     uint64_t dt = mach_absolute_time() - t0;
     m->stats.evict_ticks += dt;
     if (dt > m->stats.evict_visit_max) m->stats.evict_visit_max = dt; /* the longest one CPU stop the ring cost */
@@ -688,6 +727,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     pthread_mutex_unlock(&m->tr_mu);
     return b;
 evict:
+    __atomic_store_n(&m->evict_hurry, 1, __ATOMIC_RELAXED); /* no room: nothing for a gap to let run */
     request_evict(m);
     goto flush;
 flush_unlocked:
@@ -1182,13 +1222,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",

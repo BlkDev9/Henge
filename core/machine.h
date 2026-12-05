@@ -86,6 +86,7 @@ typedef struct HvStats {
     uint64_t evict_slot_only; /* surviving exits unchained by clearing the slot alone */
     uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
     uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
+    uint64_t evict_hurried;   /* visits that did the rest of the eviction in one go: the writer had no room to run in */
     uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
@@ -421,6 +422,9 @@ typedef struct HvMachine {
     uint32_t evict_gap_us;       /* how long the guest runs between visits (0: at once) */
     uint32_t evict_slice_slots;  /* slots one visit may free (0: no limit; the tests force many visits with it) */
     int evict_poison;            /* poison the segment at the end (HV_JIT_POISON, and not one the ring reuses at once) */
+    int evict_hurry;             /* the writer found no room (hv_translate's `evict`): the guest cannot place a block until
+                                    the segment is handed over, so the slices' gaps have nothing to let run and the next
+                                    visit does the rest in one go. Set by the translator, read by hv_evict_blocks. */
     /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
     uint32_t block_chunk, nblock_chunks, free_chunk_head;
     uint16_t *chunk_len, *chunk_seg;

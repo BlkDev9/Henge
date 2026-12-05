@@ -447,7 +447,10 @@ static int init_rest(HvMachine *m) {
        and the slots its own exits used can both be done in slices, the guest running between them (HV_EVICT_SLICE_US,
        HV_EVICT_GAP_US). On the phone one eviction of a 64 MiB segment measured 1392 ms with every CPU stopped, of
        which only ~50 ms was the slots' own reclaim and ~800 ms the chains into it (henge.log, build 6e95877): the
-       slices are sized for a stop the display does not show, 2 ms, with 4 ms of the guest in between. */
+       slices are sized for a stop the display does not show, 2 ms, with 4 ms of the guest in between. A writer that
+       has run out of room says so (HvMachine.evict_hurry) and the rest is done in one visit instead: once it cannot
+       place a block there is nothing for the gaps to let run (henge.log, build 693894e, 2026-12-04: 220 stops a
+       segment, the guest idle between all of them). */
     const char *v = getenv("HV_EVICT_SLICE_US");
     m->evict_slice_us = v ? (uint32_t)atoi(v) : 2000;
     v = getenv("HV_EVICT_GAP_US");
