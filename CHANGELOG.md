@@ -6,6 +6,44 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An app launch pays for the code cache, and the first minute is the guest's own
+- `henge.log` (build `55840e6`, 2026-12-05, iPad16,3, HV_HZ=120, HV_REVIVE=1, 4 CPUs, 8 GB, 1536 MB cache) is the
+  log after the `+68` revert, and it splits what is left of the stutter in two:
+  - 3-120 s: `display swaps/10s` 11-215, and in the intervals sampled there (18 s, 21 s, 23 s) `wfi 0/s (0%
+    idle)` with `cpu thread ran 88-92%`: all four guest CPUs are running guest code, while `translated` is 40-195K
+    blocks a second. That is macOS booting, logging in and starting its desktop, and the host withholds nothing:
+    `GPU frames/10s` tracks `display swaps/10s` in 20 of the 23 intervals and is at most 30% ahead in the others.
+  - 130-242 s: 147-568 swaps per 10 s, `translated` down to 200-500/s from 112 s on and `wfi` 123-246% idle. The
+    same guest with nothing left to translate is smooth: 31-57 frames a second.
+- The code cache fills at 62 s (1536 MB, ~4M blocks) and the ring then takes back 15 segments: `evictions: 13768
+  ms (blocks 20, exits 13683, icache 35, 4836 visits, longest 43.8 ms, 0 rushed)`. Those three numbers are
+  `evict_phase[0..2]` in ms, so all but 55 ms of it is phase 1, undoing the exits in other segments that were
+  chained into the one being taken back: 4.07M of them at ~3.4 us, in 4836 visits that each stop every vCPU, so
+  13.7 s of the session with the guest held still. `rushed` is 0, so this is not a writer that ran out of room
+  between slices: it is the cost of the chains.
+- A new app is what spends it. At ~233 s the guest starts translating again (22K blocks a second and 28% of the
+  interval in the translator at 239 s) and the ring takes back six segments in that burst, the last six at ~1.2 s
+  each: about a million cold translations and 7 s of all-CPU stops, and then smooth again. That is the few
+  seconds of lag a launch costs. The two worst intervals of the first session sit on evictions as well: 11 swaps
+  at 80 s (evictions 3-5, with `wfi 16143/s (310% idle)` at 75 s) and 55 at 110 s.
+- Nothing in the display path is changed here: `refreshes/10s` is 976-1189 throughout, and the Mac shows every
+  frame it makes except in those three intervals. What this says for the next change is that the ~1 s a segment
+  the unchain costs is the number to cut -- the slices keep up already -- or that the work has to happen without
+  parking the vCPUs, which is what phase 1's safety argument would have to carry.
+
+### A guest that runs into an instruction this build cannot decode loops on it
+- The same log's first session ends at ~242 s with `undefined: pc fffffe00137287f4 insn e7ffdeff el1` repeated
+  some eighty times (208 bytes a dump), with the same backtrace and `vbar fffffe00136db000` every time, until
+  Henge is restarted at 255.7 s. The stats block just before it reads `translated 22129/s (28% of time)`, `15
+  evictions`, and `waits: tlbi acks 7872/s 98.8%`. Every dump is `hv_raise_sync(HV_EC_UNKNOWN)`, so the guest
+  took a synchronous unknown exception at that pc and came back to the same one: it is not making progress
+  through the instruction, whatever it is.
+- Two things put a kernel pc on an instruction this build cannot name: the guest really runs an encoding the
+  translator does not decode, or a pc was sent somewhere wrong, and the ring had just taken back six segments (a
+  chain into one being the way a pc goes wrong). `HV_JIT_POISON=1` makes anything still leading into an evicted
+  segment fault where it is used, which tells the two apart. Nothing here can be run on a Mac from this machine,
+  so this one is open pending that run.
+
 ### A refresh's time is when it happened, not when it was due
 - `8211fd2` (cherry-picked as `a2d926f`, `088243a`) moved the time at `+68` from the moment `vblank()` sent the
   event to the time the refresh was *due* on a series it began keeping, and `2d3abe1` kept that series through a
@@ -27,8 +65,12 @@ Every change keeps its original author in the git history.
 - The `display swaps/10s`, `refreshes/10s` and `GPU frames/10s` in the 10 s perf line stay: they are what separates
   a Mac that draws slowly from a display that drops what it is handed, and in `a4be4d1` they say the display drops
   nothing.
-- Not built or run here: this sandbox has no macOS or arm64 toolchain. The next 60 Hz log's `display swaps/10s` is
-  the number to watch -- it should come back up out of the teens.
+- The next log (`henge.log`, build `55840e6`, 2026-12-05, iPad16,3, HV_HZ=120, 1536 MB cache) has the Mac
+  presenting 147-568 swaps per 10 s -- 31 to 57 frames a second -- for the 110 s after it finished booting
+  (130-242 s), against 11-215 while it was still booting. The 60 Hz session of `692a6de` presented 16-18 per 10 s
+  and the 30 Hz one of `a4be4d1` 48-271, so the due time was the stutter. 60 Hz has no log on this build yet, and
+  `SettingsView`'s "60 Hz is smoother" is still unmeasured.
+- Not built or run here: this sandbox has no macOS or arm64 toolchain.
 
 ### An eviction stops slicing once the writer has no room to run in
 - `henge.log` (build `693894e`, 2026-12-04, iPad16,3) is the log the slicing was supposed to fix, and it is worse:
