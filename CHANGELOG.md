@@ -6,6 +6,16 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Persistent translation cache, phase 1: metadata only
+- `core/trans_cache.c` adds a metadata-only translation cache: `HvTransCache` stores block metadata (guest VA/PA,
+  flags, instruction count, page and JIT generations) with no host code pointers or JIT bytes, so nothing in it can
+  be replayed into stale memory. It can be dumped to and loaded from a small binary file (magic, version, count,
+  fixed 32-byte records) with validation of magic, version, count and trailing bytes, and its path comes from
+  `HV_TRANS_CACHE` (or `HV_TRANS_CACHE_PATH` / `HV_CACHE_FILE`, with `HV_TRANS_CACHE_DUMP` / `HV_TRANS_CACHE_LOAD`
+  overriding for the two directions). `HV_TRANS_CACHE=0`-style use is left to the caller; this phase wires nothing
+  into the JIT, so behaviour is unchanged. `tests/test_trans_cache.c` covers init/free, capacity, round trip,
+  corruption, trailing bytes, reset and the env hook.
+
 ### Engine settings: a switch for every knob, not a text box to spell them in
 - Settings > Performance > Engine settings was a `TextEditor` for KEY=VALUE lines, which meant spelling
   `HV_TLB_FLUSH_ALL=0` exactly right to leave a knob alone, and knowing the name of every knob. It is now one switch

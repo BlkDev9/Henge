@@ -14,7 +14,8 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
           $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
-          $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform
+          $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
+          $(B)/test_trans_cache
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -163,6 +164,9 @@ $(B)/test_serial: tests/test_serial.c devices/serial.c devices/serial.h | $(B)
 # The identities a Mac reports (serial, board serial, UUID, ROM) from its ECID (no machine needed).
 $(B)/test_platform: tests/test_platform.c devices/platform.c devices/platform.h devices/serial.c devices/serial.h | $(B)
 	$(CC) $(CFLAGS) tests/test_platform.c devices/platform.c devices/serial.c -o $@
+# Metadata-only translation cache dump/replay (no JIT bytes, no machine needed).
+$(B)/test_trans_cache: tests/test_trans_cache.c core/trans_cache.c core/trans_cache.h | $(B)
+	$(CC) $(CFLAGS) tests/test_trans_cache.c core/trans_cache.c -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
