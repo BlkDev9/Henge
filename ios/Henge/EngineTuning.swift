@@ -1,8 +1,10 @@
 import Foundation
 
 /// Engine settings, without a rebuild. Defaults below, then the Performance settings, then the
-/// KEY=VALUE lines typed in Settings > Performance > Engine settings, then Documents/henge-env.txt
-/// (the same format; {Documents} in a value is that folder), which overrides them all.
+/// KEY=VALUE lines typed in Settings > Performance > Engine settings (before the switches
+/// replaced that field; still read, so nobody's lines stopped working), then the switches
+/// (`knobSections`), then Documents/henge-env.txt (the same format; {Documents} in a value is
+/// that folder), which overrides them all.
 /// Applied at launch and again before each Mac starts, so changes need no relaunch.
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
@@ -16,6 +18,111 @@ enum EngineTuning {
     /// not left in the environment for the rest of the app's life.
     private static var extraApplied: Set<String> = []
     static let groupsKey = "henge.perf.groups"
+
+    /// One engine knob as a switch: the variable's name, what to set when it is on and when it is
+    /// off, and the engine's own default (shown before anything is chosen). The names are the
+    /// engine's table (core/machine.c, hv_knob_names), so a switch here is exactly what
+    /// `knob NAME VALUE` in HV_INPUT_FILE would say. Every switch is written on every apply, so
+    /// what the screen shows is what the engine was given -- no switch depending on an engine
+    /// default that a build may have changed.
+    struct Knob: Identifiable {
+        let name: String
+        let title: String
+        let detail: String
+        let on: String
+        let off: String
+        let defaultOn: Bool
+        var id: String { name }
+        var key: String { "henge.knob." + name }
+    }
+
+    struct KnobSection: Identifiable {
+        let title: String
+        let knobs: [Knob]
+        var id: String { title }
+    }
+
+    /// The knobs the Performance screen does not own (refresh rate, superblocks, grouped
+    /// accesses, idle spin, disk flush are there; HV_K1-K3 are experiment hooks for the tests;
+    /// HV_JIT_SEGMENTS and HV_JIT_CAP take a count, not an on/off).
+    static let knobSections: [KnobSection] = [
+        KnobSection(title: "Translation", knobs: [
+            Knob(name: "HV_TLBT", title: "Table-major TLB",
+                 detail: "9-20% faster in five of six paired rounds of the Mac mix.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_MOVIMM", title: "Build constants in registers",
+                 detail: "Not loaded from the literal pool: bigger code, no measured gain (24.1 s either way).",
+                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_HOIST_CHECK", title: "Hoist the page-end check",
+                 detail: "Checks the loop's first access before the block, not in every one.",
+                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
+                 detail: "Every return looks itself up instead of hinting with the return-address stack.",
+                 on: "1", off: "0", defaultOn: false),
+        ]),
+        KnobSection(title: "Memory and TLB", knobs: [
+            Knob(name: "HV_RECHECK", title: "Exact check for a page's last 15 bytes",
+                 detail: "About 13% more code a block; without it those accesses go to the helper (80-240K/s on a phone).",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_WALK_LOG", title: "Log walks for remote TLB flushes",
+                 detail: "On, a remote flush skips the walks another CPU had already redone.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_SYNC_WAIT", title: "Wait for TLBI acknowledgements",
+                 detail: "Off, the flushing CPU carries on while the others catch up.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_RANGE_DROP", title: "Drop remote entries as a range",
+                 detail: "One pass for a range of up to 256 pages instead of a call a page.",
+                 on: "256", off: "0", defaultOn: true),
+            Knob(name: "HV_TLB_FLUSH_ALL", title: "Clear the whole TLB on a flush",
+                 detail: "Instead of the entries logged as filled: 2.4-2.9 s slower over a cold boot on a Mac.",
+                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_IJC_PAGES", title: "Keep branch-cache entries other pages use",
+                 detail: "A code change drops only the written page's targets, not every CPU's cache.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
+                 detail: "Worth about 3% on a spawn loop, but a kept user entry was caught stale: off since 2026-11-09.",
+                 on: "1", off: "0", defaultOn: false),
+        ]),
+        KnobSection(title: "Code cache", knobs: [
+            Knob(name: "HV_EVICT_OWN", title: "Skip chains that die with their segment",
+                 detail: "An eviction leaves the chains whose site is in the segment it is dropping; the drain frees them.",
+                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_SMC_FINE", title: "Keep code on a page whose data changed",
+                 detail: "A page is dropped only when the write landed on instructions, or after 2048 such writes.",
+                 on: "2048", off: "0", defaultOn: true),
+            Knob(name: "HV_JIT_CAP", title: "Cap the code cache at 512 MB",
+                 detail: "Off, it uses as much of the region as the machine has (1.5 GB on a phone).",
+                 on: "512", off: "0", defaultOn: false),
+        ]),
+        KnobSection(title: "Host and measuring", knobs: [
+            Knob(name: "HV_DNS_PROXY", title: "Answer DNS through the host",
+                 detail: "The guest's resolver asks the host's, which knows what the NAT answered.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_PREDSTAT", title: "Send every memory access through the helper",
+                 detail: "Measuring only: it makes the guest very slow.",
+                 on: "1", off: "0", defaultOn: false),
+        ]),
+    ]
+
+    static var knobs: [Knob] { knobSections.flatMap(\.knobs) }
+
+    /// What a switch shows: the choice made, or the engine's default before one is made.
+    static func knobState(_ knob: Knob) -> Bool {
+        UserDefaults.standard.object(forKey: knob.key) as? Bool ?? knob.defaultOn
+    }
+
+    /// Records a switch and applies it at once, as the Performance toggles do: `apply` unsets and
+    /// sets the environment for the running app, and the next Mac start reads it again.
+    static func setKnob(_ knob: Knob, on: Bool) {
+        UserDefaults.standard.set(on, forKey: knob.key)
+        apply()
+    }
+
+    /// Back to "nothing chosen": every switch shows the engine's default again.
+    static func resetKnobs() {
+        for knob in knobs { UserDefaults.standard.removeObject(forKey: knob.key) }
+        apply()
+    }
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -46,6 +153,9 @@ enum EngineTuning {
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */
         extraApplied = Set(extra.keys)
+        // The switches last but for the file: they are what the screen shows, so a line left in the
+        // old text field (or typed before this screen had switches) must not quietly win over them.
+        for knob in knobs { env[knob.name] = knobState(knob) ? knob.on : knob.off }
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             // The file is the last word: it is what a build machine copies in.  {Documents} stands

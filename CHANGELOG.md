@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Engine settings: a switch for every knob, not a text box to spell them in
+- Settings > Performance > Engine settings was a `TextEditor` for KEY=VALUE lines, which meant spelling
+  `HV_TLB_FLUSH_ALL=0` exactly right to leave a knob alone, and knowing the name of every knob. It is now one switch
+  per knob (`EngineTuning.knobSections`), each showing a sentence about what it does and writing the value the knob
+  means when on and when off -- `HV_RANGE_DROP` 256 against 0, `HV_SMC_FINE` 2048 against 0, `HV_EVICT_OWN` 1 against
+  0 -- so the screen never shows an on switch the engine read as something else.
+- Sixteen of the engine's twenty-four knobs are on the screen. Five stay on Performance, where they already had toggles:
+  refresh rate, superblocks, grouped accesses, idle spin and the disk flush. Three are the tests' experiment hooks
+  (`HV_K1`-`K3`), and `HV_JIT_SEGMENTS` and `HV_JIT_CAP` take a count rather than on or off; the screen's footer says
+  so instead of pretending they are switches.
+- Every switch is written on every apply, in `EngineTuning.apply` after the typed lines and before
+  `Documents/henge-env.txt`: what the screen shows is what the engine is given, a line left in the old field cannot
+  quietly win over a switch, and the file copied from a build machine still has the last word. "Back to the engine's
+  defaults" clears every choice and shows the engine's own value again.
+- Not built or run here: SwiftUI needs an iOS SDK. `ios/scripts/check_display.sh` type-checks the app on a Mac; this
+  sandbox has neither, so the screen was written against the same `onChange(of:)` and `Form`/`Section` style the rest
+  of Settings uses and not compiled.
+
 ### The Mac's serial, board serial, UUID and ROM, all from one ECID
 - The serial itself was never garbled: `hv_serial_from_ecid` writes twelve ASCII characters from an alphabet without
   I or O (`tests/test_serial`: `W80NMYM84G8C from ECID 0x1234`). What reads as symbols is what a guest prints for an
