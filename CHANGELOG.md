@@ -75,6 +75,29 @@ Every change keeps its original author in the git history.
   unchained`, and `evictions ... ms` should fall by that factor with frames unchanged or better. `HV_EVICT_OWN=0`
   against `=1` on the same build is the A/B, and the drain's work is the invariant: `own` slots must never be freed
   twice, which `seg_slots[seg]` and the frozen `evict_slots_n` keep apart.
+- Measured on the phone (`henge.log`, 2026-12-05, iPad16,3, 8192 MB, 1536 MB cache, `HV_HZ=60`, `HV_RECHECK=0`,
+  `HV_SYNC_WAIT=0`, `HV_EVICT_OWN=1`): `10 evictions: 4012 ms (blocks 15, exits 3936, icache 2, 1148 visits,
+  longest 103.5 ms, 0 rushed), 1683K blocks dropped, 650K exits unchained, 488K through slot alone, 1923731 own`. The
+  split is the one the `HV_CHAIN_SEG` run predicted, to a tenth of a percent: 1923K of 2573K slots (74.8%) are chains
+  whose site is in the segment being taken back, and 650K are the ones another segment's code keeps.
+- Per segment that is 401 ms against the `=0` run's 753 (12 evictions, 9036 ms, 3244K exits, the same ~270K slots a
+  segment): 47% less, 4.0 s of a 135 s session (3.0%) where it was about 7.5 s. Not the predicted 180 ms, and the
+  reason is a cost the prediction spread evenly over the walk: `810K x 6.05 + 2430K x 1.66 = 8936 ms` reproduces the
+  `=0` run and `650K x 6.05 = 3933 ms` the `=1` one, so a chain undone inside its own segment cost 1.66 us (its site is
+  in the same segment, so the misses that reach the target reach it too) and a cross-segment one 6.05 us -- its site
+  is in another segment's code, a second miss stream, plus the branch rewrite and its instruction-cache line. The
+  three quarters this knob skips were the cheap three quarters: 401 ms is the floor of this idea, not a step on the
+  way to 180, and the remaining quarter is where an eviction's time now lives.
+- The worst single stop grew, 40.5 ms to 103.5 ms, which is the number that matters for a visible hitch: unproven, not
+  refuted. The visit budget is the same in both logs and the `=1` session ran at 60 Hz with `HV_QOS=ui` and its CPU
+  thread took 43-97% of intervals (a 103.5 ms visit with 2.8-3.4 ms average visits is one preempted slice), so a
+  `=0`/`=1` pair on one build is still what would settle it. What the run does show is that the invariant held: 10
+  evictions, `own + unchained` = 2573K slots for 10 segments of the same 257K, the guest ran on to 153 s and 24-35
+  GPU frames a second, and nothing suggests a slot freed twice.
+- Stayed off unless asked (`HV_EVICT_OWN=1` in `henge-env.txt`): 3% of a session for a bookkeeping change whose one
+  invariant cannot be seen from the counters is not a default until a paired run says the worst stop does not grow.
+  Nothing in the run points at a runtime cost (the chains are still made: `chained/s` 37-248K/s across the session),
+  but that too is a paired run's business.
 
 ### A chain into another segment is not what an eviction pays for (measured, not taken)
 - Refusing a chain whose source and target are in different ring segments (`HV_CHAIN_SEG`) was built on the reading
