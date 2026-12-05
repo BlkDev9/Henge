@@ -33,16 +33,13 @@ typedef struct VMAppleCfg {
     uint8_t mac_bt0[8];       /* 0x058 */
     uint8_t reserved[0xa0];   /* 0x060 */
     uint32_t cpu_ids[0x80];   /* 0x100 */
-    /* iBoot reads these at the offsets Apple's struct has, which the QEMU patch documents as
-       0x380 even though its array sizes disagree. The guest's serial comes from 0x380, so the
-       fields must sit there; scratch is only padding iBoot never reads. */
-    uint8_t scratch[0x80];    /* 0x300 */
-    char serial[32];          /* 0x380 */
-    char unk8[32];            /* 0x3a0 */
-    char model[32];           /* 0x3c0 */
-    uint8_t unk9[32];         /* 0x3e0 */
-    uint32_t unk10;           /* 0x400 */
-    char soc_name[32];        /* 0x404 */
+    uint8_t scratch[0x200];   /* 0x300 */
+    char serial[32];          /* 0x500 */
+    char unk8[32];            /* 0x520 */
+    char model[32];           /* 0x540 */
+    uint8_t unk9[32];         /* 0x560 */
+    uint32_t unk10;           /* 0x580 */
+    char soc_name[32];        /* 0x584 */
 } __attribute__((packed)) VMAppleCfg;
 
 /* QEMU's comments put serial at 0x380, but its struct (whose layout the guest
@@ -50,8 +47,8 @@ typedef struct VMAppleCfg {
    struct. These pin the layout to QEMU's definition. */
 _Static_assert(offsetof(VMAppleCfg, mac_en0) == 0x40, "cfg layout");
 _Static_assert(offsetof(VMAppleCfg, cpu_ids) == 0x100, "cfg layout");
-    _Static_assert(offsetof(VMAppleCfg, serial) == 0x380, "cfg layout");
-    _Static_assert(offsetof(VMAppleCfg, soc_name) == 0x404, "cfg layout");
+_Static_assert(offsetof(VMAppleCfg, serial) == 0x500, "cfg layout");
+_Static_assert(offsetof(VMAppleCfg, soc_name) == 0x584, "cfg layout");
 
 /* The region is a device rather than RAM because of `rnd` (0x38): the boot ROM
    fills buffers with random bytes by reading it once per word, so it behaves
