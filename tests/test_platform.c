@@ -28,6 +28,10 @@ static void test_shape(void) {
     CHECK(apple_chars(id.mlb, 17));
     /* The board serial follows the serial, as OpenCore's does: same plant, same next two. */
     CHECK(memcmp(id.mlb, id.serial, 5) == 0);
+    /* But it is not the serial again: its last twelve characters used to come from the same
+       stream the serial's digits came from, which made the board the serial shifted by three
+       (C07CSCCD3LQT -> C07CSCSCCD3LQTBGD). */
+    CHECK(memcmp(id.mlb + 5, id.serial + 3, 9) != 0);
     CHECK(memcmp(id.rom, mac, 6) == 0);
     /* A version 4 UUID: the version nibble and the RFC 4122 variant. */
     CHECK((id.uuid[6] >> 4) == 4);

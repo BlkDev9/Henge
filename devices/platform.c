@@ -26,7 +26,6 @@ static uint64_t mix(uint64_t x) {
 
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override) {
     static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
-    uint64_t x = mix(ecid);
     if (serial_override && *serial_override) {
         snprintf(out->serial, sizeof out->serial, "%s", serial_override);
         out->serial[12] = 0;
@@ -38,11 +37,15 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
     }
     /* The board serial: the serial's plant and its own next two characters, then twelve more from
        the same alphabet. Seventeen in all, and it follows the serial, so a serial given by hand
-       (--serial) takes its board serial with it. */
+       (--serial) takes its board serial with it. The twelve come from their own mix of the ECID:
+       taking them from the stream the serial's digits came from made the board the serial with
+       three characters shifted in (C07CSCCD3LQT -> C07CSCSCCD3LQTBGD), which a guest that
+       compares the two -- and a person reading the log -- sees as one value written twice. */
+    uint64_t m = mix(ecid ^ 0x9e3779b97f4a7c15ull);
     memcpy(out->mlb, out->serial, 5);
     for (int i = 5; i < 17; i++) {
-        out->mlb[i] = alphabet[x % (sizeof alphabet - 1)];
-        x /= sizeof alphabet - 1;
+        out->mlb[i] = alphabet[m % (sizeof alphabet - 1)];
+        m /= sizeof alphabet - 1;
     }
     out->mlb[17] = 0;
     /* A version 4 UUID's shape (the version and variant nibbles set) over derived bytes: a guest
