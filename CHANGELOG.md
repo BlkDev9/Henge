@@ -15,8 +15,9 @@ Every change keeps its original author in the git history.
     ms, 0 rushed), 2059K blocks dropped, 3244K exits unchained, 635K through slot alone` -- 745 ms of exits a
     segment, 270K slots a segment.
   - `HV_CHAIN_SEG=1`, 120 Hz: `5 evictions: 2700 ms (... exits 2676 ...)` at 96 s and `7 evictions: 4183 ms (…
-    exits 4111 …)` at 134 s -- 535 and 588 ms of exits a segment for 205K and 206K slots: a quarter less, and at
-    1.2 ms a slot rather than 2.8, but nothing like the collapse the rule was for.
+    exits 4111 …)` at 134 s -- 535 and 588 ms of exits a segment for 205K and 206K slots, which is 2.6 and 2.9 us
+    a slot against 2.8 in the `=0` run: a quarter less work, at the same cost a slot, and nothing like the collapse
+    the rule was for.
 - The walk is over the segment's own exits, not over chains into it. `hv_translate_commit_slots` registers every
   exit's slot under the segment of its stub, which lives in the source block's own code, so reclaiming a segment
   meets ~1.8 slots per block of it (270K for ~153K blocks) whether anything chained or not; refusing cross-segment
