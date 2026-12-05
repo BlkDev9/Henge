@@ -76,6 +76,15 @@ int main(void) {
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
     hv_trans_cache_free(&c3);
 
+    /* find */
+    CHECK(hv_trans_cache_init(&c, 4) == 0);
+    HvTransCacheEntry fa = { .va = 5, .pa = 6, .flags = 7, .ninsns = 8, .gen = 9, .jit_gen = 10 };
+    CHECK(hv_trans_cache_add(&c, &fa) == 0);
+    CHECK(hv_trans_cache_find(&c, 5, 6, 7, 9, 10) == 0);
+    CHECK(hv_trans_cache_find(&c, 5, 6, 7, 9, 11) == -1);
+    CHECK(hv_trans_cache_find(&c, 1, 2, 3, 4, 5) == -1);
+    hv_trans_cache_free(&c);
+
     /* reset keeps allocation */
     CHECK(hv_trans_cache_init(&c, 4) == 0);
     CHECK(hv_trans_cache_add(&c, &y) == 0);

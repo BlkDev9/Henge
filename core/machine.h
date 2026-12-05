@@ -6,6 +6,7 @@
 
 #include "cpu.h"
 #include "jit_region.h"
+#include "trans_cache.h"
 
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
@@ -343,6 +344,7 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
+    HvTransCache trans_cache;  /* persistent metadata-only cache (phase 2: populated, replayed, invalidated) */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
@@ -483,6 +485,9 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
+/* Replay the persistent translation cache into the JIT: re-translate the blocks
+   whose page_gen and jit_gen still match. Best-effort; called at init. */
+void hv_machine_replay_trans_cache(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
