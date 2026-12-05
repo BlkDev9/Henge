@@ -782,34 +782,21 @@ static void vblank(HvPvgLite *p) {
     if (!d) return;
     /* Use the mode this guest sees, including the mode in a restored display page. */
     uint32_t hz = __atomic_load_n((uint32_t *)(d + 0x214), __ATOMIC_ACQUIRE) >> 16;
-    uint64_t period = 24000000ull / (hz ? hz : 60); /* host ticks (24 MHz) between refreshes */
-    /* A refresh is an interval, not a delay measured from when this one was noticed: each is due one period
-       after the last, and the time at +68 is when it was due, not when this poll happened to look. Counting
-       from the poll (`next = now + period`) makes every refresh later than the one before it whenever a poll
-       lands late -- and them all late: this runs on CPU 0's tick, about one every 1.27 ms, so each refresh is
-       moved back by up to 1.3 ms, over and over. WindowServer times its own frames from +68: its timer then
-       falls either side of the refresh from frame to frame and it skips one whenever its timer wins, so the
-       Mac presents at 11-27 frames a second at a 60 Hz mode while its 5 CPUs are only 2-3 busy -- it is
-       waiting, not short of CPU (henge.log, build d670c4f, 2026-12-03). If the polls stopped for a period or
-       more (a stop-the-world, a CPU 0 that did not run), the refreshes in between are not sent -- one event per
-       call, never a burst -- but the series is kept: +68 still names one of them, and never the poll that came
-       after them. */
-    uint64_t due = p->next_vblank; /* the refresh this call is for: a member of the series the earlier ones made */
-    if (due + period <= now) {
-        /* This poll is a whole period or more late, so the refreshes in between were missed: move up the series by
-           whole periods to the last refresh that was actually scheduled. Starting the phase again from `now`
-           instead -- what this did -- hands WindowServer a +68 that jumps by however long the host was away, and
-           WindowServer times its frames from +68. This poll is only as punctual as CPU 0's thread is scheduled,
-           and with a full code cache that is 26-43% of the interval (henge.log, build 692a6de, 2026-12-05: the
-           evictions' stops and the guest's own spins), so the jump is not rare. Every jump is a display deadline
-           the Mac cannot meet, and it answers by deferring the frames after it: the same machine presents 1.6-1.8
-           frames a second at a 60 Hz mode (3% of refreshes) and 17 at 30 Hz (55%), with less CPU at 30 Hz, no
-           evictions there and the GPU idle in both -- so it is the pacing, not the work. */
-        due += (now - due) / period * period;
-    }
-    p->next_vblank = due + period; /* always after `now`, so the next poll must wait for it */
-    /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at the refresh. */
-    __atomic_store_n((uint64_t *)(d + 0x68), due - p->m->cntvoff, __ATOMIC_RELEASE);
+    /* The display is handed this poll's own time at +68, and the next refresh is due one period after it.
+       8211fd2 (cherry-picked as a2d926f and 088243a) put the refreshes on an even series instead and reported the
+       series' due time, which is up to a tick (about 1.3 ms) before the event that carries it; 2d3abe1 let that
+       grow to a whole period. That is the commit the stutter was bisected to, and the logs agree it made things
+       worse: with the old timing henge.log (build d670c4f, 2026-12-03, HV_HZ=60) has the Mac presenting 11-27
+       frames a second, with the series 1.6-1.8 at 60 Hz (build 692a6de, 2026-12-05) and 14.8 at 30 Hz (build
+       a4be4d1, 2026-12-05). The a4be4d1 log also clears everything downstream of the guest: 247-306 refreshes/10 s
+       at 30 Hz and 1141-1246 at 120 Hz (the host sends every refresh the mode asks for), GPU frames/10s equal to
+       display swaps/10s (every flip is shown), no evictions, `encoding 0.18 s` and `waiting for the GPU 0.01 s` in
+       95 s -- and the Mac presents 48-271 and 72-587 swaps per 10 s, 15 and 25 a second. WindowServer times its
+       frames from +68, so the refresh's time is the one thing it can act on, and it presented more when that time
+       was the moment of the event rather than a due time behind it. Simple on purpose: no series is tracked. */
+    p->next_vblank = now + 24000000ull / (hz ? hz : 60);
+    /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at this refresh. */
+    __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
     if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
