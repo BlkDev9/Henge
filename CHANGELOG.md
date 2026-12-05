@@ -99,6 +99,12 @@ Every change keeps its original author in the git history.
   Nothing in the run points at a runtime cost (the chains are still made: `chained/s` 37-248K/s across the session),
   but that too is a paired run's business.
 
+### A Mac's identity can be reset from its settings
+- Machine settings now has **Reset Machine Identity**, which derives a fresh serial, board serial, UUID and ROM from a
+  new random ECID (the same way a new Mac gets one at install). The Mac must be shut down first; any instant-resume
+  image for it is discarded, since it belongs to the old identity. macOS keeps the identity it was installed with, so
+  a Mac installed before this still reports its original serial unless it is reinstalled.
+
 ### Cross-segment exits are now undone in site order
 - `evict_unchain` used to walk the evicted segment's incoming bitmap in target-slot order, so the sites it rewrote
   jumped from segment to segment with every slot: the code pages of one segment were touched, then another, then the
