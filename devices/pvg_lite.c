@@ -87,6 +87,8 @@ struct HvPvgLite {
     uint64_t execs, bad;
     double last_tally;
     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+    _Atomic int stopping;        /* hv_pvg_lite_destroy has begun: no more work is handed to Metal */
+    os_unfair_lock submit_lock;  /* one submission at a time, against the destroy taking the renderer */
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
     int vblank_enabled;
@@ -630,6 +632,20 @@ static void ensure_metal(HvPvgLite *p) {
     os_unfair_lock_unlock(&p->layer_lock);
 }
 
+/* Hands one command to Metal. The device's stopping flag and renderer pointer are read under the
+   same lock hv_pvg_lite_destroy takes the renderer with, so a poll that is mid-command either
+   submits to a renderer that is still there or finds it gone and drops the copy: the teardown
+   drains what was already queued, and nothing is added after the drain. The caller must still
+   stop polling before destroying the device; this closes the window where a doorbell and the
+   teardown meet across threads, it does not make a freed device usable. */
+static void submit_metal(HvPvgLite *p, uint32_t ch, uint32_t *copy, uint32_t length) {
+    os_unfair_lock_lock(&p->submit_lock);
+    HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+    if (metal && !atomic_load_explicit(&p->stopping, memory_order_acquire)) hv_pvg_metal_submit(metal, p, ch, copy, length);
+    else free(copy);
+    os_unfair_lock_unlock(&p->submit_lock);
+}
+
 static void do_channel(HvPvgLite *p, uint32_t ch) {
     uint64_t root = (uint64_t)reg(p, 0x101c) << 14, buf = (uint64_t)reg(p, 0x1030) << 14;
     if (!root || !buf || !ch) return;
@@ -706,7 +722,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
                 hv_pvg_lite_complete(p, ch, hdr[2]);
             } else {
                 ring_read(p, table, size, rd, copy, hdr[1]);
-                hv_pvg_metal_submit(metal, p, ch, copy, hdr[1]);
+                submit_metal(p, ch, copy, hdr[1]);
             }
         } else {
             last = hdr[2], any = 1;
@@ -885,7 +901,9 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    p->submit_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
+    atomic_init(&p->stopping, 0);
     p->m = m;
     p->gic = gic;
     p->gfx_irq = gfx_irq;
@@ -901,7 +919,17 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
 
 void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
-    hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
+    /* Stop taking commands first. A poll handing one over holds submit_lock, so this waits for
+       that one and every later one finds the flag and drops its copy; hv_pvg_metal_destroy then
+       stops the renderer's worker and drains the work already queued. Destroying the device
+       still requires that nothing polls it afterwards -- the caller has stopped the CPUs -- but
+       a doorbell that arrives while the teardown is under way is now dropped instead of being
+       enqueued behind the drain. */
+    atomic_store(&p->stopping, 1);
+    os_unfair_lock_lock(&p->submit_lock);
+    HvPvgMetal *metal = atomic_exchange(&p->metal, NULL);
+    os_unfair_lock_unlock(&p->submit_lock);
+    hv_pvg_metal_destroy(metal);
     if (p->layer) CFRelease(p->layer);
     free(p);
 }
