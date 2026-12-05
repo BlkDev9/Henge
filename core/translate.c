@@ -2424,7 +2424,8 @@ void hv_translate_discard_slots(HvMachine *m) {
     e->nsite = 0;
 }
 
-int hv_translate_commit_slots(HvMachine *m) {
+/* ram: HV_REVIVE, the block's page; its exits chained as placed are all within that page, so they go on its list. */
+int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
     Emit *e = &E;
     if (!e->nsite) return 0;
     uint32_t seg = e->place_seg;
@@ -2442,6 +2443,10 @@ int hv_translate_commit_slots(HvMachine *m) {
         if (m->slots[idx]) {
             uint32_t tseg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
             hv_slot_target_insert(m, tseg, idx, e->site[k].patched);
+            if (ram && !m->slot_xa[idx]) {
+                m->slot_xpa[idx] = (ram->pa + (pg << HV_TLB_PAGE_BITS)) | 1;
+                hv_slot_xlist_insert(m, ram, pg, idx);
+            }
         }
     }
     e->nsite = 0;
@@ -2509,7 +2514,7 @@ void hv_machine_replay_trans_cache(HvMachine *m) {
             continue;
         }
         uint32_t seg = hv_translate_placed_seg();
-        if (hv_translate_commit_slots(m) != 0) {
+        if (hv_translate_commit_slots(m, ram, pg) != 0) {
             hv_translate_discard_slots(m);
             pthread_mutex_unlock(&m->tr_mu);
             continue;

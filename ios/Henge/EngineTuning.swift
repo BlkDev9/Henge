@@ -84,6 +84,11 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: false),
         ]),
         KnobSection(title: "Code cache", knobs: [
+            // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,
+            // or the switch that replaced the text field would be the one setting it cannot make.
+            Knob(name: "HV_REVIVE", title: "Put back a block whose instructions did not change",
+                 detail: "This build only: a block dropped by a write is reused when its bytes still match, instead of translated again.",
+                 on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_EVICT_OWN", title: "Skip chains that die with their segment",
                  detail: "An eviction leaves the chains whose site is in the segment it is dropping; the drain frees them.",
                  on: "1", off: "0", defaultOn: false),
