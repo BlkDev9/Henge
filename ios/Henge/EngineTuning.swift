@@ -94,6 +94,11 @@ enum EngineTuning {
                  detail: "Off, it uses as much of the region as the machine has (1.5 GB on a phone).",
                  on: "512", off: "0", defaultOn: false),
         ]),
+        KnobSection(title: "Power", knobs: [
+            Knob(name: "HV_EFFICIENCY", title: "Slow the CPUs down when the Mac is idle",
+                 detail: "Off by default (the engine's own default since 2026-12-02). On, the CPU threads take the background class after 3 s without input and while the guest is lightly loaded, which runs cooler but measured app launches slower. Related tuning stays in the file: HV_EFFICIENCY_HOLD_MS and _UP/_DOWN.",
+                 on: "background", off: "off", defaultOn: false),
+        ]),
         KnobSection(title: "Host and measuring", knobs: [
             Knob(name: "HV_DNS_PROXY", title: "Answer DNS through the host",
                  detail: "The guest's resolver asks the host's, which knows what the NAT answered.",
