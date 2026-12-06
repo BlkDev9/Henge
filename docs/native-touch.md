@@ -54,9 +54,16 @@ again from Sharing, which enables the LaunchAgent as well as bootstrapping it �
 a disabled override for a label across logins, and then the helper never starts with
 the system even though loading its plist by hand works (allow Henge under System
 Settings, General, Login Items if it was refused there). If it says the Mac could not
-connect its touchscreen, the USB half failed: in the Mac,
-`log show --last 5m --predicate 'process == "henge-touch-agent"'` has the helper's own
-reason (`setup failed: …`), and the engine's side is in Henge's log as
+connect its touchscreen, the USB half failed. The helper names the phase it gave up on,
+and that sentence now travels with its status: Henge's
+log prints it as `hengevm: native touch: the Mac says: …`, Details shows it under Touch
+input, and the same words are in the Mac's own log
+(`log show --last 5m --predicate 'process == "henge-touch-agent"'`, as `setup failed: …`).
+The phases are: the previous touchscreen detaching, the new one attaching, the display
+associating it (`timed out waiting for the display to associate the touchscreen`), and
+the desktop adopting it (`timed out waiting for the desktop to adopt the touchscreen`).
+The first two are the guest's USB stack being slow; the last two are macOS refusing the
+device, which no setting inside Henge changes. The engine's side is in Henge's log as
 `hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
 that show the guest enumerating the device. A setup that times out is retried three
 times before the state stays put. The host waits for the companion's first report
@@ -103,6 +110,14 @@ Recognizing a standard touchscreen descriptor is insufficient: macOS also needs
 to associate the device with a display. The helper obtains the main display's
 UUID using `CGDisplayCreateUUIDFromDisplayID` and registers an IOKit publication
 observer before asking Henge to attach the USB device.
+
+macOS takes that UUID from the HID service's provider when the service is created;
+writing it onto a service that already exists does not take, and WindowServer's
+`handle_digitizer_added` then treats the digitizer as unassociated. So the write
+happens on the USB HID device as it is published — before its event driver matches —
+and the controller holds the Report Rate feature reply until the write is confirmed,
+so the driver cannot finish initializing ahead of it. Both checks read every matching
+service rather than the first: a device that re-enumerates briefly leaves two.
 
 The observer writes a `displayUUID` string on Henge's USB HID device as it is
 published. Its child event service inherits that property. This happens before

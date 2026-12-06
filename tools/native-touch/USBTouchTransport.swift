@@ -2,15 +2,21 @@ import AppKit
 import Foundation
 import IOKit
 
-/// Adds the display identity before the touchscreen's event service is matched.
+/// Adds the display identity before the touchscreen's event service is created.
 /// This observes ordinary USB hardware; it never creates a virtual HID device.
+///
+/// macOS routes a digitizer to the desktop only when its HID service carries a
+/// `displayUUID` from the moment the service is made, and only the service's provider
+/// may supply it: setting the property on an existing service does not take. So the UUID
+/// is written on the USB HID device as it is published, which is before the event driver
+/// matches, and the controller holds its Report Rate feature reply until the write is
+/// confirmed, so the driver cannot finish initializing first.
 @MainActor
 private final class USBDisplayMapper {
     private var port: IONotificationPortRef?
     private var iterator: io_iterator_t = 0
     private var displayUUID = ""
-    private(set) var lastError: kern_return_t = KERN_SUCCESS
-    private var mappedRegistryID: UInt64 = 0
+    private var wrote = false
 
     static func matching(_ serviceClass: String) -> CFDictionary {
         let matching = IOServiceMatching(serviceClass)! as NSMutableDictionary
@@ -44,46 +50,56 @@ private final class USBDisplayMapper {
         while true {
             let device = IOIteratorNext(iterator)
             guard device != 0 else { return }
-            lastError = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
-            if lastError == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
+            write(device)
             IOObjectRelease(device)
         }
     }
 
-    var devicePresent: Bool {
-        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
-        guard device != 0 else { return false }
-        IOObjectRelease(device)
-        return true
+    private func write(_ device: io_service_t) {
+        if IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString) == KERN_SUCCESS {
+            wrote = true
+        }
     }
 
-    var mapped: Bool {
-        guard mappedRegistryID != 0 else { return false }
-        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
-        guard device != 0 else { return false }
-        defer { IOObjectRelease(device) }
-        var identifier: UInt64 = 0
-        IORegistryEntryGetRegistryEntryID(device, &identifier)
-        let value = IORegistryEntrySearchCFProperty(device, kIOServicePlane, "displayUUID" as CFString, nil, 0)
-        return identifier == mappedRegistryID && value as? String == displayUUID
+    /// Any matching service, not the first one: a device that re-enumerates leaves two
+    /// entries for a moment, and the first match is the one macOS is about to drop. Asking
+    /// only that one made a write that landed on the live device look like it failed.
+    private func any(_ serviceClass: String, _ test: (io_service_t) -> Bool) -> Bool {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, Self.matching(serviceClass), &iterator) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(iterator) }
+        var found = false
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { return found }
+            if !found && test(service) { found = true }
+            IOObjectRelease(service)
+        }
     }
 
-    func prepareAttachment() { mappedRegistryID = 0; lastError = KERN_SUCCESS }
-
-    func isAssociated() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDEventService"))
-        guard service != 0 else { return false }
-        defer { IOObjectRelease(service) }
+    private func carriesDisplay(_ service: io_service_t) -> Bool {
+        // The property sits on the device and is looked for through the service's parents
+        // as well as its children, which is where the event service inherits it from.
         let value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, "displayUUID" as CFString, nil,
             IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
-        return value as? String == displayUUID && lastError == KERN_SUCCESS
+        return value as? String == displayUUID
     }
+
+    var devicePresent: Bool { any("IOHIDDevice") { _ in true } }
+
+    var mapped: Bool { wrote && any("IOHIDDevice", carriesDisplay) }
+
+    func prepareAttachment() { wrote = false }
+
+    func isAssociated() -> Bool { any("IOHIDEventService", carriesDisplay) }
 
     func stop() {
         if let port { IONotificationPortDestroy(port) }
         port = nil
         if iterator != 0 { IOObjectRelease(iterator); iterator = 0 }
-        mappedRegistryID = 0
+        wrote = false
     }
 }
 

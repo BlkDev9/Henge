@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: the guest says which phase failed, and the mapping stops trusting the first match
+- A setup that fails inside the Mac used to arrive as one status number: 5, "the Mac could not
+  connect its touchscreen". The helper knows more than that -- which of its four phases ran out
+  (the previous touchscreen detaching, the new one attaching, the display associating it, the
+  desktop adopting it) -- and only it can know, because the engine cannot see inside the guest.
+  It now sends that sentence with its status; Henge's log prints it as `hengevm: native touch: the
+  Mac says: timed out waiting for the display to associate the touchscreen (gen 3)`, the status
+  JSON carries it as `reason`, and Details shows it under Touch input instead of offering the same
+  generic advice. A READY report clears it.
+- The USB display mapper looked at whichever IOHIDDevice and IOHIDEventService matched first, and
+  also failed the association check if the last property write had reported an error. A device that
+  re-enumerates leaves two matching entries for a moment, so a UUID that had landed on the live
+  device could be judged missing while the entry macOS was about to drop answered the query. Every
+  match is now considered, and only a successful write is required.
+
 ### Machine identity: a model number, and a board serial that passes its check
 - The board serial's seventeenth character is now its check character, the rule macserial's
   FORMAT.md documents for the 17-character format: each character counts as its base-34 value,

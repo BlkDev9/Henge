@@ -146,13 +146,14 @@ int main(void) {
     // Exercise the real guest HTTP endpoints and their status validation.
     char directory[] = "/tmp/henge-touch-test-XXXXXX"; assert(mkdtemp(directory));
     char socket_path[108]; snprintf(socket_path, sizeof socket_path, "%s/s", directory);
-    char agent_path[256], touch_path[256];
+    char agent_path[256], touch_path[256], audio_path[256];
+    snprintf(audio_path, sizeof audio_path, "%s/guest-audio-routing.sh", directory);
     snprintf(agent_path, sizeof agent_path, "%s/henge-agent.gz", directory);
     snprintf(touch_path, sizeof touch_path, "%s/henge-touch-agent.tar.gz", directory);
     FILE *archive = fopen(touch_path, "wb"); assert(archive);
     fputs("touch archive fixture", archive); assert(fclose(archive) == 0);
-    assert(hv_share_start(directory, socket_path, agent_path) == 0);
-    char response[4096], body[64];
+    assert(hv_share_start(directory, socket_path, agent_path, audio_path) == 0);
+    char response[65536], body[256]; /* the install script is several pages of shell */
     http("/.henge/touch-agent", NULL, response, sizeof response, socket_path);
     assert(strstr(response, "200 OK") && strstr(response, "touch archive fixture"));
     http("/.henge/install", NULL, response, sizeof response, socket_path);
@@ -209,6 +210,21 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT && !usb.connected);
     assert(!hv_native_touch_usb_report(e, report));
     hv_native_touch_set_usb(NULL);
+    /* The guest's own words about a failure reach the engine's log and status: the
+       phase it gave up on is the one thing a status number cannot say. */
+    unsigned failed = hv_native_touch_enable(1);
+    snprintf(body, sizeof body, "%u 5 timed out waiting for the display to associate the touchscreen", failed);
+    http("/.henge/native-touch", body, response, sizeof response, socket_path);
+    assert(strstr(response, "204 No Content") && hv_native_touch_status() == HV_TOUCH_DEVICE);
+    assert(!strcmp(hv_native_touch_last_reason(), "timed out waiting for the display to associate the touchscreen"));
+    http("/.henge/native-touch", NULL, response, sizeof response, socket_path);
+    assert(strstr(response, "\"reason\":\"timed out waiting for the display"));
+    hv_native_touch_report(hv_native_touch_enable(1), HV_TOUCH_READY);
+    assert(!hv_native_touch_last_reason()[0]);
+    /* A retry with an epoch that has moved on must not put the note back. */
+    snprintf(body, sizeof body, "%u 5 timed out waiting again", failed);
+    http("/.henge/native-touch", body, response, sizeof response, socket_path);
+    assert(strstr(response, "204 No Content") && !hv_native_touch_last_reason()[0]);
     unlink(touch_path); unlink(socket_path); rmdir(directory);
     puts("native touch: idle polling, immediate wake, transitions, validation, generations, fallback, timeout and HTTP passed");
 }
