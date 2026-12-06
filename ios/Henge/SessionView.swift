@@ -631,6 +631,7 @@ struct SessionView: View {
                         default: Text("Trackpad is active. Native touch connects after you close Details.")
                         }
                     }
+                }
                 Section("Sharing") {
                     LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
                     if !helperRunning {
