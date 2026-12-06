@@ -87,6 +87,8 @@ struct HvPvgLite {
     uint64_t execs, bad;
     double last_tally;
     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+    _Atomic int stopping;        /* hv_pvg_lite_destroy has begun: no more work is handed to Metal */
+    os_unfair_lock submit_lock;  /* one submission at a time, against the destroy taking the renderer */
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
     int vblank_enabled;
@@ -276,11 +278,11 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
             fprintf(stderr, "\n");
         }
     }
-    p->swaps++;
-    *(uint32_t *)(d + 0xf98) = (uint32_t)p->swaps;
+    uint64_t swaps = __atomic_add_fetch(&p->swaps, 1, __ATOMIC_ACQ_REL);
+    *(uint32_t *)(d + 0xf98) = (uint32_t)swaps;
     *(uint32_t *)(d + 0xfb0) = (uint32_t)mapping;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 2, __ATOMIC_RELEASE);
-    if (p->log) fprintf(stderr, "hengevm: pvg-lite: swap %llu: mapping %llu\n", (unsigned long long)p->swaps, (unsigned long long)mapping);
+    if (p->log) fprintf(stderr, "hengevm: pvg-lite: swap %llu: mapping %llu\n", (unsigned long long)swaps, (unsigned long long)mapping);
 }
 
 /* Task memory: the root page holds {table page, depth}; each level has 4096
@@ -432,7 +434,8 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]) {
 }
 
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
-    return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_gpu_frames(metal) : 0;
 }
 
 /* The guest's swaps (what the Mac asked to put on the screen) and this device's refreshes, for the 10 s
@@ -442,11 +445,13 @@ uint64_t hv_pvg_lite_swaps(HvPvgLite *p) { return p ? __atomic_load_n(&p->swaps,
 uint64_t hv_pvg_lite_vblanks(HvPvgLite *p) { return p ? __atomic_load_n(&p->vblanks, __ATOMIC_RELAXED) : 0; }
 
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
-    return p && p->metal ? hv_pvg_metal_snapshot(p->metal, bgra, width, height) : -1;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_snapshot(metal, bgra, width, height) : -1;
 }
 
 int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height) {
-    return p && p->metal ? hv_pvg_metal_frame(p->metal, pixels, width, height) : -1;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_frame(metal, pixels, width, height) : -1;
 }
 
 static void tally_object(HvPvgLite *p, uint32_t task, uint32_t ref, const char *why) {
@@ -582,7 +587,7 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
         return;
     }
     if (op == 0x43 && p->tally) tally_exec(p, table, size, rd, hdr[1], skip);
-    if (p->metal) return; /* in order, on its worker */
+    if (atomic_load_explicit(&p->metal, memory_order_acquire)) return; /* in order, on its worker */
     if (op != 1 && op != 2 && op != 8) return;
     memset(args, 0, sizeof args);
     ring_read(p, table, size, rd + 12 + skip, args, n);
@@ -627,6 +632,20 @@ static void ensure_metal(HvPvgLite *p) {
     os_unfair_lock_unlock(&p->layer_lock);
 }
 
+/* Hands one command to Metal. The device's stopping flag and renderer pointer are read under the
+   same lock hv_pvg_lite_destroy takes the renderer with, so a poll that is mid-command either
+   submits to a renderer that is still there or finds it gone and drops the copy: the teardown
+   drains what was already queued, and nothing is added after the drain. The caller must still
+   stop polling before destroying the device; this closes the window where a doorbell and the
+   teardown meet across threads, it does not make a freed device usable. */
+static void submit_metal(HvPvgLite *p, uint32_t ch, uint32_t *copy, uint32_t length) {
+    os_unfair_lock_lock(&p->submit_lock);
+    HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+    if (metal && !atomic_load_explicit(&p->stopping, memory_order_acquire)) hv_pvg_metal_submit(metal, p, ch, copy, length);
+    else free(copy);
+    os_unfair_lock_unlock(&p->submit_lock);
+}
+
 static void do_channel(HvPvgLite *p, uint32_t ch) {
     uint64_t root = (uint64_t)reg(p, 0x101c) << 14, buf = (uint64_t)reg(p, 0x1030) << 14;
     if (!root || !buf || !ch) return;
@@ -637,8 +656,10 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
     uint32_t pages = 0;
     while (pages < 0x1000 && table[pages]) pages++;
     if (!pages) return;
-    if (ch >= MAX_CHANNELS || (p->draining & (1u << ch))) return; /* already being drained, further up */
-    p->draining |= 1u << ch;
+    if (ch >= MAX_CHANNELS) return;
+    /* Doorbells can arrive on two vCPUs at once: claim the channel atomically, so only one drains it. */
+    uint32_t bit = 1u << ch;
+    if (__atomic_fetch_or(&p->draining, bit, __ATOMIC_ACQ_REL) & bit) return; /* already being drained, further up */
     uint32_t size = pages << 14, wr = __atomic_load_n(&rec[0], __ATOMIC_ACQUIRE), rd = rec[1], last = 0;
     int any = 0;
     while (rd != wr) {
@@ -658,12 +679,13 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             if (hv_pvg_trace_on()) {
                 uint32_t w[12] = {0};
                 ring_read(p, table, size, rd + 12, w, hdr[1] - 12 < sizeof w ? hdr[1] - 12 : sizeof w);
-                fprintf(stderr, "trace: dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", ch, hdr[0], hdr[1], hdr[2], p->submitted[ch], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                fprintf(stderr, "trace: dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", ch, hdr[0], hdr[1], hdr[2], __atomic_load_n(&p->submitted[ch], __ATOMIC_ACQUIRE), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
             }
         }
         ensure_metal(p);
+        HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
         int blocked = 0;
-        for (uint32_t k = 0; p->metal && k < hdr[0] >> 16 && !blocked; k++) {
+        for (uint32_t k = 0; metal && k < hdr[0] >> 16 && !blocked; k++) {
             /* {channel, stamp}, as many as bits 31..16 say: this waits for that channel's
                work, such as a swap for the drawing of the frame it shows. All of it goes
                through one worker in order, so everything up to the stamp has to be handed
@@ -672,37 +694,43 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             ring_read(p, table, size, rd + 12 + 8 * k, b, 8);
             if (b[0] && b[0] < MAX_CHANNELS && b[0] != ch) {
                 p->barriers++;
-                if ((int32_t)(p->submitted[b[0]] - b[1]) < 0) {
+                if ((int32_t)(__atomic_load_n(&p->submitted[b[0]], __ATOMIC_ACQUIRE) - b[1]) < 0) {
                     p->barrier_drains++;
                     do_channel(p, b[0]);
                 }
-                if ((int32_t)(p->submitted[b[0]] - b[1]) < 0) {
+                if ((int32_t)(__atomic_load_n(&p->submitted[b[0]], __ATOMIC_ACQUIRE) - b[1]) < 0) {
                     if (++p->barrier_waits[ch] < 20000) { /* not written yet: this channel waits for a later poll */
                         p->barrier_retries++;
-                        p->chan_pending |= 1u << ch;
+                        __atomic_fetch_or(&p->chan_pending, 1u << ch, __ATOMIC_ACQ_REL);
                         blocked = 1;
                         break;
                     }
                     p->barrier_timeouts++;
-                    fprintf(stderr, "hengevm: pvg-lite: channel %u gave up waiting for channel %u stamp %x (at %x)\n", ch, b[0], b[1], p->submitted[b[0]]);
+                    fprintf(stderr, "hengevm: pvg-lite: channel %u gave up waiting for channel %u stamp %x (at %x)\n", ch, b[0], b[1], __atomic_load_n(&p->submitted[b[0]], __ATOMIC_ACQUIRE));
                 }
                 p->barrier_waits[ch] = 0;
             }
         }
         if (blocked) break;
         channel_command(p, table, size, rd, hdr);
-        p->submitted[ch] = hdr[2];
-        if (p->metal) {
+        __atomic_store_n(&p->submitted[ch], hdr[2], __ATOMIC_RELEASE);
+        if (metal) {
             uint32_t *copy = malloc(hdr[1]);
-            ring_read(p, table, size, rd, copy, hdr[1]);
-            hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+            if (!copy) {
+                /* Out of memory is no reason to crash the host: drop the command and give its stamp back. */
+                if (p->bad++ < 6) fprintf(stderr, "hengevm: pvg-lite: channel %u: no memory for a %x-byte command; dropping it\n", ch, hdr[1]);
+                hv_pvg_lite_complete(p, ch, hdr[2]);
+            } else {
+                ring_read(p, table, size, rd, copy, hdr[1]);
+                submit_metal(p, ch, copy, hdr[1]);
+            }
         } else {
             last = hdr[2], any = 1;
         }
         rd += hdr[1];
     }
     __atomic_store_n(&rec[1], rd, __ATOMIC_RELEASE);
-    p->draining &= ~(1u << ch);
+    __atomic_fetch_and(&p->draining, ~bit, __ATOMIC_ACQ_REL);
     if (any) {
         uint32_t *stamp = guest32(p, buf + 4 * ch);
         if (stamp) __atomic_store_n(stamp, last, __ATOMIC_RELEASE);
@@ -799,16 +827,15 @@ static void vblank(HvPvgLite *p) {
     __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
     if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
-    p->vblanks++;
+    __atomic_add_fetch(&p->vblanks, 1, __ATOMIC_RELAXED);
     hv_gicv3_pend(p->gic, p->gfx_irq);
 }
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
     vblank(p);
-    uint32_t chans = p->chan_pending;
+    uint32_t chans = __atomic_exchange_n(&p->chan_pending, 0, __ATOMIC_ACQ_REL);
     if (chans) {
-        p->chan_pending = 0;
         for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
@@ -849,7 +876,10 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
     }
-    if (off == 0x1220 && p->metal) hv_pvg_metal_cursor_moved(p->metal); /* the display's doorbell: the pointer moved */
+    if (off == 0x1220) { /* the display's doorbell: the pointer moved */
+        HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+        if (metal) hv_pvg_metal_cursor_moved(metal);
+    }
 }
 
 static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
@@ -871,7 +901,9 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    p->submit_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
+    atomic_init(&p->stopping, 0);
     p->m = m;
     p->gic = gic;
     p->gfx_irq = gfx_irq;
@@ -887,7 +919,17 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
 
 void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
-    hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
+    /* Stop taking commands first. A poll handing one over holds submit_lock, so this waits for
+       that one and every later one finds the flag and drops its copy; hv_pvg_metal_destroy then
+       stops the renderer's worker and drains the work already queued. Destroying the device
+       still requires that nothing polls it afterwards -- the caller has stopped the CPUs -- but
+       a doorbell that arrives while the teardown is under way is now dropped instead of being
+       enqueued behind the drain. */
+    atomic_store(&p->stopping, 1);
+    os_unfair_lock_lock(&p->submit_lock);
+    HvPvgMetal *metal = atomic_exchange(&p->metal, NULL);
+    os_unfair_lock_unlock(&p->submit_lock);
+    hv_pvg_metal_destroy(metal);
     if (p->layer) CFRelease(p->layer);
     free(p);
 }
@@ -911,11 +953,12 @@ size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap) {
     memset(s, 0, sizeof *s);
     memcpy(s->regs, p->regs, sizeof s->regs);
     memcpy(s->io_regs, p->io_regs, sizeof s->io_regs);
-    s->root_rp = p->root_rp, s->status = __atomic_load_n(&p->status, __ATOMIC_ACQUIRE), s->chan_pending = p->chan_pending;
-    s->draining = p->draining, s->stamps_pending = p->stamps_pending;
+    s->root_rp = p->root_rp, s->status = __atomic_load_n(&p->status, __ATOMIC_ACQUIRE),
+    s->chan_pending = __atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE);
+    s->draining = __atomic_load_n(&p->draining, __ATOMIC_ACQUIRE), s->stamps_pending = p->stamps_pending;
     s->root_pending = p->root_pending, s->iosfc_pending = p->iosfc_pending, s->old_driver = p->old_driver;
-    s->display_pa = p->display_pa, s->swaps = p->swaps;
-    memcpy(s->submitted, p->submitted, sizeof s->submitted);
+    s->display_pa = p->display_pa, s->swaps = __atomic_load_n(&p->swaps, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < MAX_CHANNELS; i++) s->submitted[i] = __atomic_load_n(&p->submitted[i], __ATOMIC_ACQUIRE);
     memcpy(s->barrier_waits, p->barrier_waits, sizeof s->barrier_waits);
     memcpy(s->task_root, p->task_root, sizeof s->task_root);
     memcpy(s->task_objects, p->task_objects, sizeof s->task_objects);
@@ -931,11 +974,13 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
     /* Snapshot callers have quiesced the GPU; pending callbacks aren't saved. */
     p->mapper_seen = s->io_regs[0x20 / 8];
     __atomic_store_n(&p->mapper_waiting, 0, __ATOMIC_RELEASE);
-    p->root_rp = s->root_rp, p->status = s->status, p->chan_pending = s->chan_pending;
-    p->draining = s->draining, p->stamps_pending = s->stamps_pending;
+    p->root_rp = s->root_rp, p->status = s->status;
+    __atomic_store_n(&p->chan_pending, s->chan_pending, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->draining, s->draining, __ATOMIC_RELEASE);
+    p->stamps_pending = s->stamps_pending;
     p->root_pending = s->root_pending, p->iosfc_pending = s->iosfc_pending, p->old_driver = s->old_driver;
-    p->display_pa = s->display_pa, p->swaps = s->swaps;
-    memcpy(p->submitted, s->submitted, sizeof s->submitted);
+    p->display_pa = s->display_pa, __atomic_store_n(&p->swaps, s->swaps, __ATOMIC_RELEASE);
+    for (int i = 0; i < MAX_CHANNELS; i++) __atomic_store_n(&p->submitted[i], s->submitted[i], __ATOMIC_RELEASE);
     memcpy(p->barrier_waits, s->barrier_waits, sizeof s->barrier_waits);
     memcpy(p->task_root, s->task_root, sizeof s->task_root);
     memcpy(p->task_objects, s->task_objects, sizeof s->task_objects);
@@ -972,15 +1017,17 @@ void hv_pvg_lite_debug(HvPvgLite *p, FILE *f) {
                    *(const uint32_t *)(d + 0x100), *(const uint32_t *)(d + 0x104), *(const uint32_t *)(d + 0x108),
                    *(const uint32_t *)(d + 0x10c), *(const uint32_t *)(d + 0xf98), *(const uint32_t *)(d + 0xfb0), d[0xfa9],
                    *(const uint32_t *)(d + 0xfbc), *(const uint32_t *)(d + 0xfc0));
-    fprintf(f, "devstate pvg: vblanks %llu\n", (unsigned long long)p->vblanks);
+    fprintf(f, "devstate pvg: vblanks %llu\n", (unsigned long long)__atomic_load_n(&p->vblanks, __ATOMIC_RELAXED));
     fprintf(f, "devstate pvg: status %x chan_pending %x draining %x stamps_pending %x root_rp %x metal %p swaps %llu\n",
-            __atomic_load_n(&p->status, __ATOMIC_ACQUIRE), p->chan_pending, p->draining, p->stamps_pending, p->root_rp,
-            (void *)atomic_load(&p->metal), (unsigned long long)p->swaps);
+            __atomic_load_n(&p->status, __ATOMIC_ACQUIRE), __atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&p->draining, __ATOMIC_ACQUIRE), p->stamps_pending, p->root_rp,
+            (void *)atomic_load(&p->metal), (unsigned long long)__atomic_load_n(&p->swaps, __ATOMIC_ACQUIRE));
     for (uint32_t ch = 1; root && buf && ch < MAX_CHANNELS; ch++) {
         uint32_t *rec = hv_phys_ptr(p->m, root + 0x400 + 0x14 * (ch - 1), 0x14);
         uint32_t *stamp = guest32(p, buf + 4 * ch);
-        if (!rec || (!rec[0] && !rec[1] && !p->submitted[ch])) continue;
+        uint32_t submitted = __atomic_load_n(&p->submitted[ch], __ATOMIC_ACQUIRE);
+        if (!rec || (!rec[0] && !rec[1] && !submitted)) continue;
         fprintf(f, "devstate pvg ch %u: write %x read %x id %x submitted %x stamp-back %x barrier_waits %u\n", ch, rec[0], rec[1],
-                rec[3], p->submitted[ch], stamp ? *stamp : 0, p->barrier_waits[ch]);
+                rec[3], submitted, stamp ? *stamp : 0, p->barrier_waits[ch]);
     }
 }

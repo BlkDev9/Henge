@@ -12,6 +12,8 @@
 typedef struct HvPvgLite HvPvgLite;
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq);
+/* With the CPUs stopped: no more commands are taken, what Metal already has is drained, then the
+   device is freed. */
 void hv_pvg_lite_destroy(HvPvgLite *p);
 /* Completes doorbells rung since the last call. Device lock held. */
 void hv_pvg_lite_poll(HvPvgLite *p);
