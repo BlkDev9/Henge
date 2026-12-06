@@ -66,25 +66,35 @@ private enum TouchAgent {
                 state.lastCommand = ProcessInfo.processInfo.systemUptime
                 if command.epoch != state.generation || !command.enabled {
                     await state.device?.stop(); state.device = nil
-                    state.generation = command.epoch; state.failure = 0; state.neutralRequired = true
+                    state.generation = command.epoch; state.failure = 0; state.reason = nil; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
-                        if command.usb != true && !AXIsProcessTrusted() { state.failure = 4 }
+                        if command.usb != true && !AXIsProcessTrusted() {
+                            state.failure = 4; state.reason = "Accessibility is not allowed for the touch helper"
+                        }
                         else {
                             diagnostic("configuring \(command.usb == true ? "USB" : "CoreHID") touch")
                             let transport = command.usb == true ? USBTouchTransport(connection: connection, epoch: command.epoch) : nil
                             let next = SystemNativeTouchDevice(usb: transport)
-                            next.onFailure = { reason in diagnostic("report failed: \(reason)"); state.failure = 5 }
+                            next.onFailure = { reason in
+                                diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
+                            }
                             do {
                                 state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
                                 try await next.start(displayID: state.display)
-                                state.device = next
+                                state.device = next; state.reason = nil
                                 diagnostic("touchscreen ready")
-                            } catch { diagnostic("setup failed: \(error)"); await next.stop(); state.failure = 5 }
+                            } catch {
+                                // The phase that ran out (attach, associate, adopt) is in the
+                                // error, and goes on to Henge: the engine cannot see it.
+                                diagnostic("setup failed: \(error)")
+                                await next.stop(); state.failure = 5
+                                state.reason = error.localizedDescription
+                            }
                         }
-                    } else { state.failure = 3 }
+                    } else { state.failure = 3; state.reason = "this Mac is older than 27.2" }
                 }
                 if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
                     (command.usb != true && !AXIsProcessTrusted())) {
@@ -97,7 +107,11 @@ private enum TouchAgent {
                 }
                 var report = URLRequest(url: url)
                 report.httpMethod = "PUT"
-                report.httpBody = Data("\(state.generation) \(state.failure == 0 ? 2 : state.failure)".utf8)
+                // A failure carries the helper's sentence about it, so Henge's log says
+                // which phase gave up instead of only that native touch is off.
+                var said = ""
+                if state.failure != 0, let reason = state.reason { said = " \(reason.prefix(180))" }
+                report.httpBody = Data("\(state.generation) \(state.failure == 0 ? 2 : state.failure)\(said)".utf8)
                 let (_, acknowledgment) = try await connection.data(for: report)
                 guard (acknowledgment as? HTTPURLResponse)?.statusCode == 204 else { throw URLError(.badServerResponse) }
                 state.lastError = nil
@@ -122,6 +136,7 @@ private final class AgentState {
     var display: CGDirectDisplayID = 0
     var bounds = CGRect.zero
     var failure = 0
+    var reason: String?
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?

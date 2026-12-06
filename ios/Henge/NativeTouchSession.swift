@@ -9,6 +9,9 @@ final class NativeTouchSession {
     }
     private(set) var ready = false
     private(set) var status: Int32 = 0
+    /// The guest helper's own words about the last failure: which of its setup phases
+    /// gave up is the one thing a status number cannot say.
+    private(set) var lastFailure = ""
     private static let preferenceKey = "nativeTouchRequested"
     /// A setup that runs out of time is tried again this many times: the Mac has to
     /// enumerate the USB device inside the helper's window, and an emulated macOS
@@ -103,6 +106,7 @@ final class NativeTouchSession {
             retries += 1
             retryAfter = now() + 3
         }
+        lastFailure = String(cString: hv_native_touch_last_reason())
         logStatus(status)
     }
 
@@ -121,7 +125,9 @@ final class NativeTouchSession {
         guard status != toldStatus || requested != toldRequest else { return }
         toldStatus = status
         toldRequest = requested
-        HengeLog.log("input", "native touch: \(Self.describe(status)) (epoch \(hv_native_touch_epoch())\(note.map { "; \($0)" } ?? ""))")
+        // A failure is worth the guest's sentence; being off is not.
+        let said = status >= 3 && !lastFailure.isEmpty ? "; the Mac says: \(lastFailure)" : ""
+        HengeLog.log("input", "native touch: \(Self.describe(status)) (epoch \(hv_native_touch_epoch())\(note.map { "; \($0)" } ?? "")\(said))")
     }
 
     private static func describe(_ status: Int32) -> String {
