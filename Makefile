@@ -281,7 +281,7 @@ $(B)/tl-samples.dmg: tests/tl/exit3.c tl/tests/hello.c tl/tests/fnd.m tl/tests/s
 # exits 1: an image that is not there cannot be bundled, and a blank one is not silently left in its place.
 	@made=0; \
 	major=$$(sw_vers -productVersion 2>/dev/null | cut -d. -f1); \
-	for maker in $$([ "$${major:-0}" -ge 26 ] && echo diskutil hdiutil || echo hdiutil diskutil); do \
+	for maker in hdiutil diskutil; do \
 	  	for try in 1 2 3 4 5; do \
 	    	sudo hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
     rm -f "$@"; \
