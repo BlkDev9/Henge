@@ -14,6 +14,7 @@
 #include "amx.h"
 #include "mmu.h"
 #include "sysreg.h"
+#include "translate.h" /* HV_MAX_BLOCK_INSNS, for the cache's fingerprint */
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
@@ -470,14 +471,34 @@ static int init_rest(HvMachine *m) {
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
     }
-    /* Persistent translation cache (phase 2): init, load from disk if asked,
-       and replay the entries whose page_gen/jit_gen still match. */
-    if (hv_trans_cache_init(&m->trans_cache, 1u << 18) != 0) return -1;
+    /* Persistent translation cache (phase 3): a plan per block, placed again when the guest bytes
+       at that VA, PA and flags are the same. Recording costs a copy of each block's words, so it
+       only runs when a dump path is set; nothing is read when no load path is. The arena bounds
+       what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
+       the file can be. */
+    if (hv_trans_cache_init(&m->trans_cache, 1u << 16, 24u << 20) != 0) return -1;
     {
+        /* What a plan means: the emitter's format version, every knob, and the things a block's
+           code depends on that are not per block. A file written with another of these is not
+           replayed -- the per-block hash only covers the guest's bytes, not what made the code. */
+        struct {
+            int32_t slow_mem, chain, stopping, max_insns, block_bytes;
+        } shape = { m->slow_mem || getenv("HV_SLOW_MEM") != NULL, m->chain,
+                    m->stop_pc != ~0ull || m->stop_pc2 != ~0ull,
+                    HV_MAX_BLOCK_INSNS, (int32_t)sizeof(HvBlock) };
+        /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this
+           fingerprint is taken, and a plan made with slow memory translated differently. */
+        m->trans_cache.fingerprint = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
+        m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
         const char *lp = hv_trans_cache_load_env();
-        if (lp) hv_trans_cache_load(&m->trans_cache, lp);
+        if (lp) {
+            if (hv_trans_cache_load(&m->trans_cache, lp) == 0)
+                fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
+                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
+            else
+                fprintf(stderr, "hengevm: trans cache: %s is not one of this build's; translating everything\n", lp);
+        }
     }
-    hv_machine_replay_trans_cache(m);
     return 0;
 }
 
@@ -829,10 +850,18 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
-    /* Persistent translation cache: dump before tearing down. */
+    /* Persistent translation cache: what this boot kept goes before tearing down. A cache that was
+       not recording (no dump path when it started) writes nothing: an empty file would only make
+       the next boot read one. */
     {
         const char *dp = hv_trans_cache_dump_env();
-        if (dp) hv_trans_cache_dump(&m->trans_cache, dp);
+        if (dp && m->trans_cache.recording) {
+            if (hv_trans_cache_dump(&m->trans_cache, dp) == 0)
+                fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
+                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), dp);
+            else
+                fprintf(stderr, "hengevm: trans cache: could not write %s\n", dp);
+        }
     }
     hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);

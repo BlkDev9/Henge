@@ -83,7 +83,7 @@ typedef struct {
     uint32_t other_n;   /* the other part's */
     int in_cold;        /* writing what belongs in the cold part */
     int flat;           /* HV_K2: all in one, in the order written */
-    struct { uint32_t at, target; uint8_t from_cold; } rel[MAX_RELS]; /* a branch in one part to a word in the other */
+    HvTransCacheRel rel[MAX_RELS]; /* a branch in one part to a word in the other */
     uint32_t nrel;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
@@ -92,7 +92,7 @@ typedef struct {
     uint32_t nfix;
     Ool ool[MAX_OOL];
     uint32_t nool;
-    struct { uint32_t slot, at, flags, stub, cond_at; uint64_t target; uint8_t cold, stub_cold, has_cond, patched; } site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
+    HvTransCacheSite site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t place_seg;
@@ -114,6 +114,7 @@ typedef struct {
     uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after copied instructions */
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+    int replaying;                      /* filling this from a cached plan: placement must not record it again */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
     int overflow;
 } Emit;
@@ -414,6 +415,20 @@ static int use_xjump(void) {
     return v;
 }
 
+/* One exit slot, from the ones the last eviction freed or a new one. ~0u when there are none, which
+   means the exit is written without chaining. Translations run in parallel: the counters are looked
+   at before they are bumped, so that a long run with no eviction or flush cannot take them round
+   past 2^32 and hand out a slot in use. */
+static uint32_t slot_take(HvMachine *m) {
+    uint32_t k = __atomic_load_n(&m->slot_take, __ATOMIC_RELAXED) < m->nslot_free ? __atomic_fetch_add(&m->slot_take, 1, __ATOMIC_RELAXED) : ~0u;
+    if (k < m->nslot_free) return m->slot_free[k]; /* freed by the last eviction */
+    if (__atomic_load_n(&m->nslots, __ATOMIC_RELAXED) < m->max_slots) {
+        uint32_t slot = __atomic_fetch_add(&m->nslots, 1, __ATOMIC_RELAXED);
+        return slot < m->max_slots ? slot : ~0u;
+    }
+    return ~0u;
+}
+
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
     int p0 = e->in_cold;
@@ -423,17 +438,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     /* Only an exit the block keeps a site for (nsite) gets a slot: placing records where its code is, which is how
        an eviction knows the slot is free again once that code is gone. */
-    if ((same_page || xa) && e->nsite < MAX_OOL) {
-        /* Translations run in parallel. The counters are looked at before they are bumped, so that a long run with
-           no eviction or flush cannot take them round past 2^32 and hand out a slot in use. */
-        HvMachine *m = e->m;
-        uint32_t k = __atomic_load_n(&m->slot_take, __ATOMIC_RELAXED) < m->nslot_free ? __atomic_fetch_add(&m->slot_take, 1, __ATOMIC_RELAXED) : ~0u;
-        if (k < m->nslot_free) slot_index = m->slot_free[k]; /* freed by the last eviction */
-        else if (__atomic_load_n(&m->nslots, __ATOMIC_RELAXED) < m->max_slots) {
-            slot_index = __atomic_fetch_add(&m->nslots, 1, __ATOMIC_RELAXED);
-            if (slot_index >= m->max_slots) slot_index = ~0u;
-        } /* else out of slots until an eviction or flush: no chaining */
-    }
+    if ((same_page || xa) && e->nsite < MAX_OOL) slot_index = slot_take(e->m); /* else out of slots until an eviction or flush: no chaining */
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
         if (!same_page && use_xjump()) put_xjump(e, target, check);
@@ -2349,8 +2354,53 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
     return 0;
 }
 
+/* Phase 3, the writing half: keep what placement is about to place. The words go in as emitted,
+   before any link is patched into them, so what is stored does not depend on where the block
+   landed; the pool's host pointers are stored as offsets from the RAM region they point into, so
+   nothing in the file is an address of this process. A block with a pool value the format has no
+   way to move (an address inside the JIT region) is not cached at all rather than cached wrong. */
+static void record_plan(HvMachine *m, HvBlock *b) {
+    Emit *e = &E;
+    HvTransCache *c = &m->trans_cache;
+    if (!c->recording || e->replaying || !c->arena) return;
+    if (!b->ninsns || c->count >= c->capacity) return;
+    const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
+    if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
+    uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
+    uint64_t values[HV_TRANS_CACHE_MAX_POOL];
+    for (uint32_t k = 0; k < e->npool; k++) {
+        uintptr_t at = (uintptr_t)e->pool[k];
+        uint8_t kind = HV_TC_POOL_PLAIN;
+        values[k] = e->pool[k];
+        for (int i = 0; i < m->nram; i++) {
+            uintptr_t host = (uintptr_t)m->ram[i].host, maps = (uintptr_t)m->ram[i].code_pages;
+            if (host && at >= host && at < host + m->ram[i].size) {
+                kind = HV_TC_POOL_RAM_HOST(i);
+                values[k] = at - host;
+                break;
+            }
+            if (maps && at >= maps && at < maps + m->ram[i].npages) {
+                kind = HV_TC_POOL_CODEPAGES(i);
+                values[k] = at - maps;
+                break;
+            }
+        }
+        if (kind == HV_TC_POOL_PLAIN && m->jit.base && at >= (uintptr_t)m->jit.base &&
+            at < (uintptr_t)m->jit.base + (size_t)m->jit.capacity * 4) return;
+        kinds[k] = kind;
+    }
+    HvTransCachePlan p = { .nhot = e->nhot, .ncold = e->ncold, .pool_at = e->pool_at, .npool = e->npool,
+                           .nrel = e->nrel, .nsite = e->nsite, .flat = (uint8_t)e->flat,
+                           .hot = e->hot, .cold = e->cold, .pool = values, .kinds = kinds,
+                           .rel = e->rel, .site = e->site };
+    HvTransCacheEntry entry = { .va = b->va, .pa = b->pa, .flags = b->flags, .ninsns = b->ninsns,
+                                .hash = hv_trans_cache_hash(guest, (size_t)b->ninsns * 4) };
+    hv_trans_cache_add_plan(c, &entry, &p);
+}
+
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
+    record_plan(m, b);
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
     if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
@@ -2453,78 +2503,65 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
     return hv_translate_place(m, b);
 }
 
-/* Persistent translation cache (phase 2): replay. Re-translate the blocks whose
-   guest page and full-flush generation still match, so a warm cache avoids
-   re-decoding on the next boot. Best-effort and single-threaded (init). */
-void hv_machine_replay_trans_cache(HvMachine *m) {
-    if (!m) return;
+_Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL == MAX_LITS &&
+               HV_TRANS_CACHE_MAX_RELS == MAX_RELS && HV_TRANS_CACHE_MAX_SITES == MAX_OOL,
+               "the cache's limits are the emitter's buffers");
+
+/* Phase 3, the reading half: place a cached plan instead of decoding and emitting again. The
+   caller matched the block's bytes (their hash), VA, PA and flags against the entry, so a plan
+   can never place code for a page that holds something else, and a block is only replayed at the
+   address it was translated for. Returns 0 when the block is placed, 1 when nothing is cached for
+   it (translate it), -1 when placement failed: the JIT region is full, and the caller flushes or
+   evicts as it would for a fresh translation. */
+int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
-    if (!c->entries) return;
-    for (size_t i = 0; i < c->count; i++) {
-        const HvTransCacheEntry *e = &c->entries[i];
-        HvRam *ram = hv_ram_lookup(m, e->pa);
-        if (!ram) continue;
-        uint64_t pg = (e->pa - ram->pa) >> HV_TLB_PAGE_BITS;
-        if (pg >= ram->npages) continue;
-        uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-        if (gen != e->gen) continue;            /* guest code changed */
-        if (e->jit_gen != m->jit_gen) continue;  /* full flush since */
-        if (e->ninsns == 0) continue;
-        size_t page_off = (size_t)(e->pa - ram->pa) & ((1u << HV_TLB_PAGE_BITS) - 1);
-        size_t avail = ((1u << HV_TLB_PAGE_BITS) - page_off) / 4;
-        if (avail == 0) continue;
-        if (avail > HV_MAX_BLOCK_INSNS) avail = HV_MAX_BLOCK_INSNS;
-        uint32_t *code = hv_phys_ptr(m, e->pa, e->ninsns * 4);
-        if (!code) continue;
-        /* Make sure the page is marked as code (best effort; harmless if already). */
-        if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
-            __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST);
-            for (int k = 0; k < m->ncpus; k++)
-                if (m->cpus[k]) hv_tlb_protect_code_page(m->cpus[k], ram, pg);
-            gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-            if (gen != e->gen) continue;
-        }
-        HvBlock nb = { .va = e->va, .pa = e->pa, .flags = e->flags, .gen = gen,
-                       .ram = ram, .pg = pg, .maker = 0, .jit_gen = e->jit_gen,
-                       .ninsns = e->ninsns };
-        if (hv_translate_emit(m, &nb, code, (uint32_t)avail) != 0) {
-            hv_translate_discard_slots(m);
-            continue;
-        }
-        if (hv_translate_place(m, &nb) != 0) {
-            hv_translate_discard_slots(m);
-            continue;
-        }
-        pthread_mutex_lock(&m->tr_mu);
-        uint32_t h = hv_block_hash(nb.va, nb.pa, nb.flags);
-        HvBlock *existing = hv_block_find(m, h, nb.va, nb.pa, nb.flags, gen);
-        if (existing) {
-            hv_translate_discard_slots(m);
-            pthread_mutex_unlock(&m->tr_mu);
-            continue;
-        }
-        if (m->flush_pending) {
-            hv_translate_discard_slots(m);
-            pthread_mutex_unlock(&m->tr_mu);
-            continue;
-        }
-        uint32_t seg = hv_translate_placed_seg();
-        if (hv_translate_commit_slots(m) != 0) {
-            hv_translate_discard_slots(m);
-            pthread_mutex_unlock(&m->tr_mu);
-            continue;
-        }
-        HvBlock *b = hv_alloc_block_in_seg(m, seg);
-        if (!b) {
-            hv_translate_discard_slots(m);
-            pthread_mutex_unlock(&m->tr_mu);
-            continue;
-        }
-        *b = nb;
-        m->nblocks++;
-        b->next = m->hash[h];
-        if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
-        __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&m->tr_mu);
+    if (!c->count || !c->arena || avail == 0) return 1;
+    int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
+    if (idx < 0) return 1;
+    const HvTransCacheEntry *entry = &c->entries[idx];
+    if (!entry->plan_len || entry->ninsns == 0 || entry->ninsns > avail || entry->ninsns > HV_MAX_BLOCK_INSNS) return 1;
+    if (hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) != entry->hash) return 1;
+    HvTransCachePlan p;
+    if (hv_trans_cache_plan(c, (size_t)idx, &p) != 0) return 1;
+    Emit *e = &E;
+    /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
+       into this process's mappings again; a region this machine does not have means the plan is
+       not for it. */
+    for (uint32_t k = 0; k < p.npool; k++) {
+        uint8_t kind = p.kinds[k];
+        if (kind == HV_TC_POOL_PLAIN) { e->pool[k] = p.pool[k]; continue; }
+        uint32_t region = (kind & 0x80u) ? (uint32_t)(kind & HV_TC_POOL_RAM_MASK) : (uint32_t)(kind - 1u);
+        if (region >= (uint32_t)m->nram) return 1;
+        const HvRam *r = &m->ram[region];
+        if (!r->host) return 1;
+        e->pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + p.pool[k])
+                                    : (uint64_t)(uintptr_t)(r->host + p.pool[k]);
     }
+    memcpy(e->hot, p.hot, (size_t)p.nhot * 4);
+    memcpy(e->cold, p.cold, (size_t)p.pool_at * 4);
+    memcpy(e->rel, p.rel, (size_t)p.nrel * sizeof *e->rel);
+    e->nhot = p.nhot;
+    e->ncold = p.ncold;
+    e->pool_at = p.pool_at;
+    e->npool = p.npool;
+    e->nrel = p.nrel;
+    e->nsite = 0;
+    e->flat = p.flat;
+    e->replaying = 1;
+    for (uint32_t k = 0; k < p.nsite; k++) {
+        uint32_t slot = slot_take(m);
+        if (slot == ~0u) break; /* out of slots: those exits stay unchained, as a fresh block's would */
+        e->site[k] = p.site[k];
+        e->site[k].slot = slot;
+        e->site[k].patched = 0; /* placement patches it again if it can chain it now */
+        e->nsite = k + 1;
+    }
+    int rc = hv_translate_place(m, b);
+    e->replaying = 0;
+    if (rc != 0) {
+        hv_translate_discard_slots(m);
+        return -1;
+    }
+    b->ninsns = entry->ninsns;
+    return 0;
 }
