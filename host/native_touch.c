@@ -41,10 +41,10 @@ static void reset_locked(void) {
    replugging the touchscreen with every attempt. A companion that never takes the
    command is absent rather than slow, and still says so promptly. */
 #ifndef HV_TOUCH_ABSENT_SECONDS
-#define HV_TOUCH_ABSENT_SECONDS 10.0
+#define HV_TOUCH_ABSENT_SECONDS 5.0
 #endif
 #ifndef HV_TOUCH_SETUP_SECONDS
-#define HV_TOUCH_SETUP_SECONDS 40.0
+#define HV_TOUCH_SETUP_SECONDS 20.0
 #endif
 static void expire_locked(void) {
     double t = now();
@@ -180,9 +180,7 @@ int hv_native_touch_usb_connect(uint32_t generation, int connected) {
     pthread_mutex_lock(&mutex); expire_locked();
     int accepted;
     if (connected == 0) {
-        /* Teardown must never be blocked by a stale epoch: a session that
-           has already moved on must still be able to unplug the device. */
-        accepted = usb.connect && usb.connect(usb.context, 0);
+        accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, 0);
     } else {
         accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, connected);
     }
