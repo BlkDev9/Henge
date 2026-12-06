@@ -70,7 +70,8 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->evict_state = 0; /* a partial eviction is moot: everything its cursor would have walked is going */
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
-    hv_trans_cache_reset(&m->trans_cache);
+    /* The plans stay: a plan is the translation of a page's bytes, and those are the same after a
+       flush. Dropping them would throw away the boot's work at its first flush. */
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -701,7 +702,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
-    failed = hv_translate_emit(m, &nb, code, avail) != 0;
+    /* Persistent cache first: when this boot kept a plan for exactly these bytes at this VA and PA,
+       placement has it again without decoding one instruction. Anything else translates as before. */
+    int replayed = hv_translate_replay(m, &nb, code, avail);
+    failed = replayed < 0 || (replayed > 0 && hv_translate_emit(m, &nb, code, avail) != 0);
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
        finds neither the bits nor a translation under way drops nothing). */
@@ -785,13 +789,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
-    /* Persistent translation cache (phase 2): record this block's metadata.
-       Best-effort; a full cache simply stops recording. */
-    {
-        HvTransCacheEntry e = { .va = b->va, .pa = b->pa, .flags = b->flags,
-                                .ninsns = b->ninsns, .gen = b->gen, .jit_gen = b->jit_gen };
-        hv_trans_cache_add(&m->trans_cache, &e);
-    }
+    /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     pthread_mutex_unlock(&m->tr_mu);
     return b;
 evict:

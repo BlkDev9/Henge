@@ -14,7 +14,7 @@
 #include "amx.h"
 #include "mmu.h"
 #include "sysreg.h"
-#include "translate.h" /* hv_branch_retarget, for the exits HV_REVIVE unchains */
+#include "translate.h" /* hv_branch_retarget, for the exits HV_REVIVE unchains; HV_MAX_BLOCK_INSNS, for the cache's fingerprint */
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);

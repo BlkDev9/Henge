@@ -6,6 +6,40 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Persistent translation cache, phase 3: the translation itself, keyed on the guest's bytes
+- Phase 1 kept block metadata and phase 2 re-translated it, which is the same work as a cold miss.
+  The cache now keeps what `hv_translate_emit` produced -- the hot part's words, the cold part's
+  with its literal pool, the branches between the two parts, and the chainable exits -- as a plan
+  per block, and `hv_translate_place` is run on it, so no guest instruction is decoded again.
+  Nothing written is a host address: the pool's two pointer values (a RAM region's host pointer and
+  its code map) are stored as an offset and a region index, and placement turns them back into this
+  run's pointers. A block whose pool holds an address the format cannot move is not cached.
+- An entry is used only for the exact bytes it was made from: each keeps the FNV-1a of the
+  instructions, and `lookup()` compares it against the page it is about to translate at the same VA,
+  PA and flags. A cache from another boot, another macOS build or another machine is skipped block
+  by block, and the file is refused whole when the emitter's fingerprint differs -- format version,
+  every knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)`, chaining and slow memory. That fingerprint
+  covers what the per-block hash cannot see: the same bytes translated by another emitter.
+- Replay happens on a miss in `lookup()`, not at start-up. Phase 2 replayed in `hv_machine_init_jit`,
+  before the firmware was in guest RAM, so the bytes were not there to check and every entry whose
+  page generation matched (which a fresh boot's all do) placed whatever memory held then. Replayed
+  blocks now take exactly the path a fresh translation takes after placement: exit slots handed out
+  again (a slot number means nothing across a boot), early chaining to blocks already there, and a
+  full flush no longer drops the plans, because a plan is the translation of a page's bytes and a
+  flush does not change those.
+- Keepers: 65536 entries and 24 MB of plans per boot, both bounded in `hv_machine_init_jit`, and
+  the arena's size is the file's. Recording costs a copy of each block's words and a lock (CPUs
+  place in parallel, outside the translation lock), so it only runs when a dump path is set; the
+  boot says `hengevm: trans cache: N plans (M MB) from ...` on load and `wrote ...` at shutdown.
+  `docs/trans-cache.md` has the env vars and what each line means.
+- `tests/test_trans_cache.c` rewritten for the new file: plans round-trip byte for byte, the pool's
+  offsets and kinds survive, a file from another fingerprint is refused, a plan whose length was
+  damaged is refused whole, a full arena stops recording without moving the count, and the index
+  finds an entry by VA, PA, flags and hash. gcc here builds and runs it (`trans_cache: 0
+  failures`) and syntax-checks `core/translate.c` with `-Wall -Wextra`; placement from a plan was
+  not run -- that needs an arm64 host with the hypervisor frameworks, which this sandbox does not
+  have.
+
 ### The Mac's helper starts even when launchd will not start it
 - The wrapper launchd runs waited for the Dock by name for up to three hundred sleeps of a second
   before starting the helper: five minutes of a login item that was only sleeping, and on a guest

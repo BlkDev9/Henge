@@ -349,7 +349,7 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
-    HvTransCache trans_cache;  /* persistent metadata-only cache (phase 2: populated, replayed, invalidated) */
+    HvTransCache trans_cache;  /* persistent translation cache (phase 3: every block's plan, placed again on the next boot) */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
@@ -492,7 +492,6 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
 /* Replay the persistent translation cache into the JIT: re-translate the blocks
    whose page_gen and jit_gen still match. Best-effort; called at init. */
-void hv_machine_replay_trans_cache(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
