@@ -28,6 +28,11 @@ typedef struct HvPlatformId {
        Ethernet MAC. Henge's NIC already reports that address (the config region's mac_en0), so
        this is that address and not a second, disagreeing one. */
     uint8_t rom[6];
+    /* Model Number: the part number System Information shows beside the model identifier, eleven
+       characters with the leading Z of a build-to-order machine. A guest that shows it (About This
+       Mac, some updaters, some licence checks) read nothing before, because the firmware's tree
+       leaves the property as a reference into its own configuration. */
+    char model_number[12];
 } HvPlatformId;
 
 /* serial_override (NULL or empty: use the ECID) is --serial, so a Mac named by hand keeps its

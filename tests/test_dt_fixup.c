@@ -292,10 +292,11 @@ static void build_identity_adt(void) {
     static const uint8_t stale[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     apos = 0;
     memset(adt, 0, sizeof adt);
-    a_u32(3); /* root: three properties */
+    a_u32(4); /* root: four properties */
     a_u32(1); /* one child */
     a_prop("serial-number", "C02XXXXXXXXX\0", 13);
     a_prop("mlb-serial-number", "C0212345678901234\0", 18);
+    a_prop("model-number", "Z0000000000\0", 12);
     a_prop_bytes("system-id", stale, 16);
     a_u32(1);
     a_u32(0);
@@ -312,9 +313,11 @@ static void test_identity_props(void) {
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                         /* took the tree */
     CHECK(memmem(adt, apos, id.serial, 12));
     CHECK(memmem(adt, apos, id.mlb, 17));
+    CHECK(memmem(adt, apos, id.model_number, 11)); /* the model number, where the tree had a slot */
     CHECK(memmem(adt, apos, id.uuid, 16));
     CHECK(!memmem(adt, apos, "C02XXXXXXXXX", 12));
     CHECK(!memmem(adt, apos, "C0212345678901234", 17));
+    CHECK(!memmem(adt, apos, "Z0000000000", 11));
     CHECK(hv_dt_fixup_tree(0, apos) == 1);               /* held, and still this machine's */
     CHECK(memmem(adt, apos, id.serial, 12));
     /* One shot: the next machine does not inherit this one's identity. */
@@ -323,6 +326,7 @@ static void test_identity_props(void) {
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(memmem(adt, apos, "iPhone 18 Pro Max", 17)); /* the name still goes in */
     CHECK(memmem(adt, apos, "C02XXXXXXXXX", 12));     /* the stock serial stays */
+    CHECK(memmem(adt, apos, "Z0000000000", 11));      /* and the stock model number */
     CHECK(!memmem(adt, apos, id.serial, 12));
 }
 
@@ -397,6 +401,7 @@ static void b_vmapple_identity(const char *product_name) {
     b_prop("model", "VirtualMac2,1");
     b_prop("serial-number", "C02XXXXXXXXX");          /* thirteen-byte slot */
     b_prop("mlb-serial-number", "C0212345678901234"); /* eighteen */
+    b_prop("model-number", "Z0000000000");            /* twelve */
     b_prop_bytes("system-id", stale, 16);
     b_begin("product");
     b_prop("product-name", product_name);
@@ -412,9 +417,10 @@ static void test_identity_fdt(void) {
     b_vmapple_identity("Apple Virtual Machine 1");
     hv_dt_fixup_set_identity(&id);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 3); /* serial, board serial, system-id */
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 4); /* serial, board serial, model number, system-id */
     CHECK(memmem(blob, get32(blob + 4), id.serial, 12));
     CHECK(memmem(blob, get32(blob + 4), id.mlb, 17));
+    CHECK(memmem(blob, get32(blob + 4), id.model_number, 11));
     CHECK(memmem(blob, get32(blob + 4), id.uuid, 16));
     CHECK(!memmem(blob, get32(blob + 4), "C02XXXXXXXXX", 12));
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* held */

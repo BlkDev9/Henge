@@ -5,10 +5,10 @@
 
 #include "serial.h"
 
-/* See platform.h. One identity per machine, not four that can disagree: the serial is the one
+/* See platform.h. One identity per machine, not five that can disagree: the serial is the one
    devices/serial.c already derives (and that the config region hands the firmware), the board
-   serial is made from it, and the UUID and ROM are the same ECID and NIC address in the forms
-   macOS asks for.
+   serial and the model number are made from the same ECID, and the UUID and ROM are that ECID and
+   the NIC address in the forms macOS asks for.
 
    Only the shape is Apple's. A guest checks that the serial is twelve characters from the serial
    alphabet and that the board serial is seventeen; it does not decode them, and nothing here tries
@@ -24,8 +24,16 @@ static uint64_t mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
+
+/* A character's value in that alphabet -- what macserial's FORMAT.md calls base 34. */
+static size_t serial_value(char c) {
+    for (size_t i = 0; i < sizeof alphabet - 1; i++)
+        if (alphabet[i] == c) return i;
+    return 0;
+}
+
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override) {
-    static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
     if (serial_override && *serial_override) {
         snprintf(out->serial, sizeof out->serial, "%s", serial_override);
         out->serial[12] = 0;
@@ -43,11 +51,31 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
        compares the two -- and a person reading the log -- sees as one value written twice. */
     uint64_t m = mix(ecid ^ 0x9e3779b97f4a7c15ull);
     memcpy(out->mlb, out->serial, 5);
-    for (int i = 5; i < 17; i++) {
+    for (int i = 5; i < 16; i++) {
         out->mlb[i] = alphabet[m % (sizeof alphabet - 1)];
         m /= sizeof alphabet - 1;
     }
+    /* The seventeenth character is the board serial's check character, as macserial's FORMAT.md
+       reverse-engineered it for the 17-character format: each character counts as its alphabet
+       value, tripled when its index has the same parity as the length, and the total must be a
+       multiple of 34. Sixteen characters are made and the last is solved for; index 16 is even and
+       the length is odd, so it weighs one and any value can bring the total to zero. A guest that
+       checks the shape -- or a recovery server that validates an MLB -- accepts this one. */
+    size_t sum = 0;
+    for (int i = 0; i < 16; i++) sum += (size_t)((i & 1) ? 3 : 1) * serial_value(out->mlb[i]);
+    out->mlb[16] = alphabet[(34 - sum % 34) % 34];
     out->mlb[17] = 0;
+    /* The model number: the part number beside the model identifier. Apple's build-to-order part
+       numbers start with Z; the ten characters after it come from their own mix of the ECID, so
+       the number is stable for the machine and different between machines. Eleven characters from
+       the same alphabet, and nothing here decodes it. */
+    uint64_t n = mix(ecid ^ 0x4d4f44454c4e4full); /* "MODELN" */
+    out->model_number[0] = 'Z';
+    for (int i = 1; i < 11; i++) {
+        out->model_number[i] = alphabet[n % (sizeof alphabet - 1)];
+        n /= sizeof alphabet - 1;
+    }
+    out->model_number[11] = 0;
     /* A version 4 UUID's shape (the version and variant nibbles set) over derived bytes: a guest
        that parses it as a UUID -- every one that prints IOPlatformUUID does -- reads something
        well formed, and the same bytes come back on the next boot. */
