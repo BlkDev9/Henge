@@ -34,7 +34,6 @@ extension MacOSRelease {
         let dest = Installer.imageDirectory.appendingPathComponent("imported.ipsw")
         let part = dest.appendingPathExtension("part")
         try? fm.removeItem(at: part)
-        try? fm.removeItem(at: dest)
         do {
             try fm.copyItem(at: url, to: part)
         } catch {
@@ -45,31 +44,126 @@ extension MacOSRelease {
             try? fm.removeItem(at: part)
             throw failure("Only \(ByteText.string(UInt64(copied))) of \(ByteText.string(UInt64(size))) was copied: the file changed while it was being read, or this \(Device.name) ran out of space. Free some space and try again.")
         }
-        if !hasZipDirectory(part) {
+        if let problem = zipProblem(part) {
+            HengeLog.log("install", "import refused: \(copied) bytes; \(problem)")
             try? fm.removeItem(at: part)
-            throw failure("That file is not a complete restore image: a zip's directory is missing from its end, so the restore could not read it. Pick a UniversalMac_…_Restore.ipsw, and download it fully first if it came from iCloud.")
+            throw failure("That file is not a complete restore image: \(problem). Download it again, or let Henge download the version in Install.")
         }
         do {
+            // Only a file that passed the check replaces the last one: a pick that arrived in part
+            // must not take a good image with it.
+            try? fm.removeItem(at: dest)
             try fm.moveItem(at: part, to: dest)
         } catch {
             throw failure("The image could not be kept: \(error.localizedDescription).")
         }
-        HengeLog.log("install", "imported \(url.lastPathComponent) (\(ByteText.string(UInt64(copied))))")
+        HengeLog.log("install", "imported \(url.lastPathComponent), \(copied) bytes")
         return MacOSRelease(id: "imported", name: url.deletingPathExtension().lastPathComponent,
                             url: url, bytes: Int64(copied),
                             note: "Imported from a file on this device.")
     }
 
-    /// A zip ends with its central directory's record, and libzip -- the restore's reader -- looks
-    /// for it in the last 64 KB: a truncated copy is exactly the file that has none. zip64 puts
-    /// its own record just before the ordinary one.
-    private static func hasZipDirectory(_ file: URL) -> Bool {
-        guard let h = try? FileHandle(forReadingFrom: file) else { return false }
+    /// What is wrong with a restore image's zip, or nil when its directory is where its end record
+    /// says it is. The restore reads the image with libzip, which looks for the end record in the
+    /// file's last 64 KB and follows it to the central directory; a copy that a Files provider handed
+    /// over in part has the size but not the bytes, and every such image comes back as libzip's
+    /// "possibly truncated or corrupted archive" (its error 35) only once the restore has begun.
+    ///
+    /// The check is the reading libzip does: the end record gives the directory's offset and size
+    /// (zip64 puts those in its own record, named by the locator just before the end record), the
+    /// directory has to end exactly where that trailer starts, and it has to open with a central
+    /// header. Scanning the tail for the end record's four-byte signature alone is not enough: those
+    /// bytes also occur in an image's compressed data, so a short copy can show one.
+    fileprivate static func zipProblem(_ file: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: file) else { return "it could not be opened" }
         defer { try? h.close() }
-        guard let size = try? h.seekToEnd(), size > 22 else { return false }
-        let tail = min(size, 66_000)
-        guard (try? h.seek(toOffset: size - tail)) != nil, let data = try? h.read(upToCount: Int(tail)) else { return false }
-        return data.range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil || data.range(of: Data([0x50, 0x4b, 0x06, 0x06])) != nil
+        guard let end = try? h.seekToEnd() else { return "it could not be read" }
+        let size = Int64(clamping: end)
+        guard size >= 22 else { return "it is shorter than a zip's end record" }
+        let window = min(size, 66_000)
+        guard (try? h.seek(toOffset: UInt64(size - window))) != nil,
+              let tail = try? h.read(upToCount: Int(window)), tail.count >= 22 else { return "it could not be read" }
+        let bytes = [UInt8](tail)
+        let base = size - Int64(bytes.count)
+        var sawRecord = false
+        // Backwards from the last place a 22-byte end record can start, as a reader scans for it.
+        for at in stride(from: bytes.count - 22, through: 0, by: -1) {
+            guard has(bytes, at, endMagic), let length = le(bytes, at + 12, 4), let offset = le(bytes, at + 16, 4) else { continue }
+            sawRecord = true
+            let recordAt = base + Int64(at)
+            // zip64 writes its own end record before the locator that names it (and before this one).
+            var trailer = recordAt
+            var directoryLength = length
+            var directoryOffset = offset
+            if has(bytes, at - 20, locatorMagic), let record64 = le(bytes, at - 12, 8), record64 <= recordAt,
+               let head = read(h, at: record64, count: 56), has([UInt8](head), 0, zip64Magic),
+               let zLength = le([UInt8](head), 40, 8), let zOffset = le([UInt8](head), 48, 8) {
+                trailer = record64
+                directoryLength = zLength
+                directoryOffset = zOffset
+            }
+            guard directoryOffset + directoryLength == trailer else { continue }
+            guard let head = read(h, at: directoryOffset, count: 4), [UInt8](head) == centralMagic else {
+                return "its directory is not at byte \(directoryOffset), where its end record says it is"
+            }
+            guard let first = read(h, at: 0, count: 4), [UInt8](first) == localMagic else {
+                return "it does not begin with a zip's first file"
+            }
+            // A zip of something else is the other way a pick fails: a restore image has
+            // BuildManifest.plist at its root. The names are read from the directory just walked.
+            if let names = zipNames(h, at: directoryOffset, length: directoryLength),
+               !names.contains("BuildManifest.plist") && !names.contains("Restore.plist") {
+                return "it is a zip, but not a restore image: it has no BuildManifest.plist"
+            }
+            return nil
+        }
+        return sawRecord
+            ? "its end record names a directory that does not end where the record starts, so the file did not arrive whole"
+            : "no zip end record is in its last 66,000 bytes, so the file is short or is not a zip"
+    }
+
+    /// The names in a central directory, when the whole of it parses; nil when it does not, so a
+    /// directory this does not understand is not mistaken for a zip without a manifest.
+    private static func zipNames(_ h: FileHandle, at: Int64, length: Int64) -> Set<String>? {
+        guard length > 0, length <= 8 << 20, let data = read(h, at: at, count: Int(length)) else { return nil }
+        let dir = [UInt8](data)
+        var names: Set<String> = []
+        var p = 0
+        while p + 46 <= dir.count {
+            guard has(dir, p, centralMagic),
+                  let nameLength = le(dir, p + 28, 2), let extraLength = le(dir, p + 30, 2),
+                  let commentLength = le(dir, p + 32, 2), p + 46 + Int(nameLength) <= dir.count else { return nil }
+            let name = String(decoding: dir[(p + 46)..<(p + 46 + Int(nameLength))], as: UTF8.self)
+            names.insert(name)
+            p += 46 + Int(nameLength) + Int(extraLength) + Int(commentLength)
+            if p > dir.count { return nil }
+        }
+        return p == dir.count && !names.isEmpty ? names : nil
+    }
+
+    private static let endMagic: [UInt8] = [0x50, 0x4b, 0x05, 0x06]      // end of central directory
+    private static let zip64Magic: [UInt8] = [0x50, 0x4b, 0x06, 0x06]   // zip64 end of central directory
+    private static let locatorMagic: [UInt8] = [0x50, 0x4b, 0x06, 0x07] // ... and its locator
+    private static let centralMagic: [UInt8] = [0x50, 0x4b, 0x01, 0x02] // a central directory entry
+    private static let localMagic: [UInt8] = [0x50, 0x4b, 0x03, 0x04]   // a file's own header
+
+    /// Four bytes at `at`, or false when they are not there.
+    private static func has(_ b: [UInt8], _ at: Int, _ magic: [UInt8]) -> Bool {
+        at >= 0 && at + magic.count <= b.count && b[at..<at + magic.count].elementsEqual(magic)
+    }
+
+    /// A little-endian unsigned field, or nil when it is not there or does not fit a file offset.
+    private static func le(_ b: [UInt8], _ at: Int, _ count: Int) -> Int64? {
+        guard at >= 0, at + count <= b.count else { return nil }
+        var v: UInt64 = 0
+        for i in 0..<count { v |= UInt64(b[at + i]) << (8 * UInt64(i)) }
+        return v <= UInt64(Int64.max) ? Int64(v) : nil
+    }
+
+    /// `count` bytes at a file offset, or nil when the file ends first.
+    private static func read(_ h: FileHandle, at: Int64, count: Int) -> Data? {
+        guard at >= 0, (try? h.seek(toOffset: UInt64(at))) != nil else { return nil }
+        return try? h.read(upToCount: count)
     }
 
     private static func failure(_ text: String) -> NSError {
@@ -206,6 +300,7 @@ final class Installer: NSObject, ObservableObject {
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
+                try checkImage(ipsw, release.name)
                 phase = .preparing
                 var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskGiB: diskGiB)
                 mac.osName = release.name
@@ -222,6 +317,16 @@ final class Installer: NSObject, ObservableObject {
                 phase = .failed(error.localizedDescription)
             }
         }
+    }
+
+    /// The image a restore is about to read, checked as a whole zip. A download that stopped, or a
+    /// pick that a Files provider handed over in part, fails here in a second rather than as libzip's
+    /// error 35 after the machine has booted and the restore has begun.
+    private func checkImage(_ url: URL, _ name: String) throws {
+        guard let problem = MacOSRelease.zipProblem(url) else { return }
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        HengeLog.log("install", "image refused: \(url.path) (\(bytes) bytes); \(problem)")
+        throw message("\(name) is not a complete restore image: \(problem). Delete it and download it again.")
     }
 
     private func checkSpace(_ r: MacOSRelease) throws {
