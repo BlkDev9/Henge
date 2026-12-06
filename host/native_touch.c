@@ -175,7 +175,14 @@ size_t hv_native_touch_usb_state(char *json, size_t capacity) {
 int hv_native_touch_usb_connect(uint32_t generation, int connected) {
     if (connected != 0 && connected != 1) return 0;
     pthread_mutex_lock(&mutex); expire_locked();
-    int accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, connected);
+    int accepted;
+    if (connected == 0) {
+        /* Teardown must never be blocked by a stale epoch: a session that
+           has already moved on must still be able to unplug the device. */
+        accepted = usb.connect && usb.connect(usb.context, 0);
+    } else {
+        accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, connected);
+    }
     pthread_mutex_unlock(&mutex); return accepted;
 }
 
