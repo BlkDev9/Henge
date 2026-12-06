@@ -77,19 +77,34 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
     return 1;
 }
 
-/* A string property's slot, replaced only when it already holds a printable string: a property
-   that is binary, or sized for something shorter than our value, is not a string macOS prints and
-   is left alone. A slot longer than the value keeps its length and NUL-pads, as replace does. */
-static int replace_string(uint8_t *data, uint32_t len, const char *want) {
+/* The serial properties, by name, replaced whatever the firmware left there when the slot has
+   room. macOS reads both as strings, and iBoot's tree does not always hold one: its serial-number
+   is an eight-character prefix and then bytes it never set, which a guest prints as the serial
+   followed by symbols (`C02D5T2M` then `ё$ æ≥;…`) -- the printable-string test below left that
+   alone, so that is the value a Mac reported. A slot too short for the value is said once and left.
+   The check is only for the log: what is written is this machine's identity either way. */
+static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const char *want) {
     uint32_t wl = (uint32_t)strlen(want) + 1;
-    if (len < wl) return 0;
-    uint32_t n = 0;
-    while (n < len && data[n]) {
-        if (data[n] < 0x20 || data[n] > 0x7e) return 0; /* not a string: the firmware's own data */
-        n++;
+    if (len < wl) {
+        if (!diag) {
+            diag = 1;
+            fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; leaving it\n", prop, len, want);
+        }
+        return 0;
     }
-    if (n == 0 || n == len) return 0;                 /* empty or unterminated: not ours to set */
-    if (memcmp(data, want, wl) == 0) return 0;        /* already this machine's */
+    if (memcmp(data, want, wl) == 0) return 0; /* already this machine's */
+    if (!diag) {
+        uint32_t i = 0;
+        while (i < len && data[i] >= 0x20 && data[i] <= 0x7e) i++;
+        if (i < len && data[i] != 0) {
+            diag = 1;
+            if (len >= 8)
+                fprintf(stderr, "hengevm: device tree: %s is %u bytes and not a string (\"%.8s...\"); replaced with \"%s\"\n",
+                        prop, len, (const char *)data, want);
+            else
+                fprintf(stderr, "hengevm: device tree: %s is %u bytes and not a string; replaced with \"%s\"\n", prop, len, want);
+        }
+    }
     memcpy(data, want, wl);
     memset(data + wl, 0, len - wl);
     return 1;
@@ -97,9 +112,10 @@ static int replace_string(uint8_t *data, uint32_t len, const char *want) {
 
 /* The identity properties, by name, in one place: the ADT walk and the FDT walk both use it. */
 static int identity_prop(const char *name, uint8_t *data, uint32_t len) {
-    if (id_active && !strcmp(name, "serial-number")) return replace_string(data, len, identity.serial);
-    if (id_active && !strcmp(name, "mlb-serial-number")) return replace_string(data, len, identity.mlb);
-    if (id_active && !strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
+    if (!id_active) return 0;
+    if (!strcmp(name, "serial-number")) return replace_identity(data, len, name, identity.serial);
+    if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb);
+    if (!strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;
     }

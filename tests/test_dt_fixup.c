@@ -326,6 +326,40 @@ static void test_identity_props(void) {
     CHECK(!memmem(adt, apos, id.serial, 12));
 }
 
+/* iBoot's serial-number as one machine's tree carried it: eight characters and then bytes the
+   firmware never set, in a slot with room for a real serial -- what a guest printed as
+   "C02D5T2M" followed by symbols. It is replaced; a slot too short for the value cannot take it
+   and keeps its bytes. */
+static void test_identity_short_serial(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    static const uint8_t stub[64] = {'C', '0', '2', 'D', '5', 'T', '2', 'M', 0x91, 0x24, 0x20, 0xc3, 0x9c, 0x21};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x5150, mac, NULL);
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(0);
+    a_prop_bytes("serial-number", stub, sizeof stub);
+    uint32_t len_off = apos - 64; /* the value's offset: 32 bytes of name, 4 of size, then the value */
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(adt[len_off - 4] == 64);                       /* the slot keeps its size (little-endian ADT) */
+    CHECK(memcmp(adt + len_off, id.serial, 12) == 0);    /* the whole serial, not eight characters */
+    for (uint32_t i = 13; i < 64; i++) CHECK(adt[len_off + i] == 0); /* and nothing after it */
+    CHECK(!memmem(adt, apos, "C02D5T2M", 8));
+    /* A slot that cannot hold twelve characters is left as it was. */
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(0);
+    a_prop_bytes("serial-number", stub, 8);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(memcmp(adt + 44, stub, 8) == 0);
+}
+
 static void test_identity_binary_slot(void) {
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     static const uint8_t other[8] = {9, 9, 9, 9, 9, 9, 9, 9};
@@ -388,6 +422,7 @@ static void test_identity_fdt(void) {
 
 int main(void) {
     test_identity_props();
+    test_identity_short_serial();
     test_identity_binary_slot();
     test_identity_fdt();
     test_both();
