@@ -66,7 +66,7 @@ final class VolumeClicks: NSObject {
 
     func start() {
         guard !active else { return }
-        guard Self.inputMode == .volumeButtons else {
+        guard Self.inputMode == .volumeButtons, MacPointer.current != .touchscreen else {
             HengeLog.log("input", "volume buttons: off (input mode is touchscreen)")
             return
         }
