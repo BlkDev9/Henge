@@ -208,7 +208,7 @@ enum MacPointer: String, CaseIterable {
 
     /// Before a Mac starts (SessionView).
     static func apply() {
-        henge_vm_set_pointer_mode(current == .touchscreen ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD)
+        henge_vm_set_pointer_mode(Int32(current == .touchscreen ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD))
     }
 }
 
