@@ -29,10 +29,16 @@ activation, and then the state stays put.
 The set up command is needed once per Mac. It writes
 `~/Library/Application Support/Henge/start-helper.sh` and points the LaunchAgent
 `com.henge.agent` at that script rather than at the helper binary. launchd runs the
-script at every login; it waits for the session's Dock (AppKit, the pasteboard and the
-shared folder's mount are not usable before it), resolves the helper on each start
-(the app bundle's copy when it verifies), runs it, and starts it again two seconds
-after it exits — launchd's KeepAlive throttles a job that keeps exiting. A helper
+script at every login; it waits up to ten seconds for the session — Dock, Finder or
+loginwindow, because AppKit, the pasteboard and the shared folder's mount are not usable
+before it — resolves the helper on each start (the app bundle's copy when it verifies),
+runs it, and starts it again two seconds after it exits, so a helper started a moment too
+early simply starts again — launchd's KeepAlive throttles a job that keeps exiting. The
+set up command also starts the helper itself when launchd did not, as a child of the
+Terminal it runs in: a background item macOS has not been allowed to run, or a job launchd
+is throttling, then still leaves touch and the clipboard working in that session, and the
+next login is launchd's again. The helper takes a lock in its own directory and a second
+copy exits, so those two cannot both run. A helper
 update replaces the bundle without changing what the login item runs, so it cannot
 leave the item pointing at a path that is gone. The command also removes Henge Helper,
 the menu bar app an earlier build installed, and its login item: the sharing agent is
@@ -64,6 +70,13 @@ drops soon after has not recovered, so its retries stay counted; only one that s
 ready for ten seconds earns a fresh budget. The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
 find it.
+
+Those lines also go to `~/Library/Application Support/Henge/helper.log` (cut at 256 KB),
+which the set up command prints when the companion is missing: the unified log had the
+reason and nothing showed it. Every companion exit is recorded there with its exit status
+or the signal that ended it — a companion macOS killed is a signal, a crash of its own is a
+status — and a companion that would not launch at all is recorded with the reason macOS
+gave for refusing it, which is the case "it never starts" usually is.
 
 ## Behaviour
 
