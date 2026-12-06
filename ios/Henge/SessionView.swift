@@ -617,7 +617,9 @@ struct SessionView: View {
                     case 2: Text("Native touch is ready.")
                     case 3: Text("This guest needs macOS 27.2 or later. Using trackpad.")
                     case 4: Text("Allow Accessibility for henge-touch-agent in the Mac. Using trackpad.")
-                    case 5: Text("The Mac could not connect its touchscreen. Type the Helper Update command on the Mac and try again. Using trackpad.")
+                    case 5: Text(nativeTouch.lastFailure.isEmpty
+                        ? "The Mac could not connect its touchscreen. Type the Helper Update command on the Mac and try again. Using trackpad."
+                        : "The Mac could not connect its touchscreen: \(nativeTouch.lastFailure). Using trackpad.")
                     case 6: Text("The touch helper did not respond. Retrying automatically while you use the trackpad.")
                     default: Text("Trackpad is active. Native touch connects after you close Details.")
                     }
