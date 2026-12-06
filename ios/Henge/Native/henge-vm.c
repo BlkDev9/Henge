@@ -41,6 +41,9 @@ _Atomic int henge_tl_ran;
 static int omit_sound_device;
 void henge_vm_set_sound_device(int enabled) { omit_sound_device = !enabled; }
 
+/* Desired port-2 device, chosen before the VM starts (MacPointer.apply). */
+static int desired_pointer_mode = HV_POINTER_TRACKPAD;
+
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
 static char identity_soc[32], identity_name[32], identity_model[32];
 
@@ -210,6 +213,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
             jit->size >> 20);
+    hv_vm_set_pointer_mode(desired_pointer_mode);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
     if (resume) {
         int restored = hv_snapshot_restore(resume, ident, err, errlen);
@@ -250,6 +254,7 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .installer = 1, .no_sound = 1, .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
     fprintf(stderr, "henge: installing %s with %d CPUs, %llu MB RAM\n", ipsw, cpus, (unsigned long long)ram_mb);
+    hv_vm_set_pointer_mode(desired_pointer_mode);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
     install_step = 0;
     install_progress = 0;
@@ -498,8 +503,9 @@ void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_set_pointer_mode(int mode) {
+    desired_pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
     if (!lock_running()) return;
-    hv_vm_set_pointer_mode(mode);
+    hv_vm_set_pointer_mode(desired_pointer_mode);
     pthread_rwlock_unlock(&api_lock);
 }
 int henge_vm_pointer_mode(void) {
