@@ -191,7 +191,7 @@ final class USBTouchTransport {
     /// `setup failed:`; that is what tells a slow teardown apart from a slow
     /// enumeration on the next run.
     private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
         while try await waiting() {
             guard ProcessInfo.processInfo.systemUptime < deadline else {
                 throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
