@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Machine identity: a model number, and a board serial that passes its check
+- The board serial's seventeenth character is now its check character, the rule macserial's
+  FORMAT.md documents for the 17-character format: each character counts as its base-34 value,
+  tripled when its index has the same parity as the length, and the total is a multiple of 34.
+  Before this the last character was just another digit of the mix, so the board serial was one
+  that anything validating the shape -- a guest, a recovery server -- rejects.
+- `devices/platform.c` also derives the Model Number (System Information's field beside the model
+  identifier): eleven characters with the leading `Z` of a build-to-order part number, from the
+  same ECID, so it is stable for a machine and differs between machines. `host/dt_fixup.c` writes
+  it into the tree's `model-number` while iBoot runs, one shot like the serials, and the boot log
+  prints it. The model identifier was already reported (`--model-id`, and the app's "Also report a
+  model identifier"); this adds the number that goes beside it.
+- What this does not do is sign in to iCloud or the App Store. Apple documents iCloud in a macOS VM
+  only for macOS 15 and later, with an identity derived from the host's Secure Enclave
+  (Virtualization framework); a JIT-emulated vmapple has none, so no serial, board serial or model
+  number here makes Apple's servers accept the guest as one of its Macs. These values are one
+  coherent machine identity -- About This Mac, model-aware installers, recovery servers -- not
+  Apple-issued credentials.
+
 ### Persistent translation cache, phase 3: the translation itself, keyed on the guest's bytes
 - Phase 1 kept block metadata and phase 2 re-translated it, which is the same work as a cold miss.
   The cache now keeps what `hv_translate_emit` produced -- the hot part's words, the cold part's
