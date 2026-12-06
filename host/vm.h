@@ -108,14 +108,6 @@ void hv_vm_scroll_step(int dx, int dy);
 /* The Magic Trackpad 2 on the USB bus: a finger on it. phase: 0 down, 1 move, 2 up; id a
    stable 1..15 per touch; x, y in sensor units (HV_TP_SENSOR_* in devices/xhci.h).
    ts_ms is the touch sample's own clock in ms (see hv_xhci_touch). */
-#ifndef HV_POINTER_TRACKPAD
-#define HV_POINTER_TRACKPAD 0
-#endif
-#ifndef HV_POINTER_TOUCHSCREEN
-#define HV_POINTER_TOUCHSCREEN 1
-#endif
-void hv_vm_set_pointer_mode(int mode);
-int hv_vm_pointer_mode(void);
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms);
 void hv_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);

@@ -110,14 +110,6 @@ void henge_vm_scroll_step(int dx, int dy);
 /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
    sample's own clock in ms, so the guest computes finger speed from real sample timing. */
-#ifndef HV_POINTER_TRACKPAD
-#define HV_POINTER_TRACKPAD 0
-#endif
-#ifndef HV_POINTER_TOUCHSCREEN
-#define HV_POINTER_TOUCHSCREEN 1
-#endif
-void henge_vm_set_pointer_mode(int mode);
-int henge_vm_pointer_mode(void);
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms);
 void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
