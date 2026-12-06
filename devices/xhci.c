@@ -1584,6 +1584,7 @@ void hv_xhci_set_pointer_mode(HvXhci *x, int mode) {
     if (!x) return;
     pthread_mutex_lock(&x->mu);
     x->pointer_mode = mode == HV_XHCI_POINTER_TOUCHSCREEN ? HV_XHCI_POINTER_TOUCHSCREEN : HV_XHCI_POINTER_TRACKPAD;
+    x->native_touch = x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN;
     memset(x->tp_fingers, 0, sizeof x->tp_fingers);
     x->tp_button = 0;
     x->tp_rhead = x->tp_rtail = 0;
