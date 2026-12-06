@@ -275,7 +275,7 @@ struct SessionView: View {
                 nativeTouch.poll(
                     active: state == 1 && scenePhase == .active && !pointerNeeded && !display.isExternal,
                     helperRunning: Sharing.helperRunning)
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }
@@ -718,6 +718,7 @@ struct SessionView: View {
         var buffer = [CChar](repeating: 0, count: 256)
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
+        MacPointer.apply()
         EngineTuning.apply()
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM
