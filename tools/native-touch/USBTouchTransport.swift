@@ -180,12 +180,12 @@ final class USBTouchTransport {
         }
     }
 
-    /// Polls until `waiting` is false, with a four-second window for this phase.
+    /// Polls until `waiting` is false, with an eight-second window for this phase.
     /// The phase name goes into the timeout error, which the companion logs as
     /// `setup failed:`; that is what tells a slow teardown apart from a slow
     /// enumeration on the next run.
     private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
         while try await waiting() {
             guard ProcessInfo.processInfo.systemUptime < deadline else {
                 throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
