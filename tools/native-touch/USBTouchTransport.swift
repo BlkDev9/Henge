@@ -162,6 +162,12 @@ final class USBTouchTransport {
             mapper.prepareAttachment()
             try await setConnected(true)
             try await wait(for: "the touchscreen to attach") { !mapper.mapped }
+            // The guest's USB stack must have connected the device before the
+            // mapping can be acknowledged: the host refuses an acknowledgement
+            // for a device it has not yet enumerated.
+            try await wait(for: "the guest to connect the touchscreen") {
+                !(try await state().connected)
+            }
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)

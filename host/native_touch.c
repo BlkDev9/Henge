@@ -41,10 +41,10 @@ static void reset_locked(void) {
    replugging the touchscreen with every attempt. A companion that never takes the
    command is absent rather than slow, and still says so promptly. */
 #ifndef HV_TOUCH_ABSENT_SECONDS
-#define HV_TOUCH_ABSENT_SECONDS 5.0
+#define HV_TOUCH_ABSENT_SECONDS 10.0
 #endif
 #ifndef HV_TOUCH_SETUP_SECONDS
-#define HV_TOUCH_SETUP_SECONDS 20.0
+#define HV_TOUCH_SETUP_SECONDS 40.0
 #endif
 static void expire_locked(void) {
     double t = now();
