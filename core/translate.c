@@ -532,7 +532,7 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
    from where the helper would resume (bits 31..19, in words). */
 static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry) {
     put_helper(e, pc, insn, HV_OP_MEM);
-    uint32_t resume = e->n; /* where BLR returns (thunk already reloads x0) */
+    uint32_t resume = e->n; /* the helper comes back here: the first instruction after the call */
     uint32_t back = resume - retry;
     if (back < (1u << 13) && rflags < (1u << 11)) e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)(HV_OP_MEM | rflags << 8 | back << 19) << 32;
 }
@@ -549,6 +549,10 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x10000006u); /* adr x6, info */
     put(e, BLR_X(15));
+    /* No ldr x0 here: hv_helper_entry loads guest x0 from [x28] before every return into a
+       block, so the site's copy only repeated the same load (one word per helper call, and
+       most of the cache is memory slow paths). The helper returns to the instruction after
+       the call, which put_helper_refill's `resume` therefore names. */
 }
 
 /* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
