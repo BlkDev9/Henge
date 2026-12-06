@@ -323,6 +323,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
+    if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     if (board.usb && board.usb->ts_enabled) {
         HvNativeTouchUSB transport = {board.usb, touch_usb_connect, touch_usb_connected, touch_usb_report, touch_usb_keepalive, touch_usb_mapped};
@@ -849,12 +850,21 @@ void hv_vm_scroll_step(int dx, int dy) {
     });
 }
 
+static int pointer_mode;
+void hv_vm_set_pointer_mode(int mode) {
+    pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
+    if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
+}
+int hv_vm_pointer_mode(void) { return pointer_mode; }
+
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     hv_qos_input(&m);
+    int max_x = HV_TP_SENSOR_X, max_y = HV_TP_SENSOR_Y;
+    if (pointer_mode == HV_POINTER_TOUCHSCREEN) max_x = max_y = 32767;
     if (x < 0) x = 0;
-    if (x > HV_TP_SENSOR_X) x = HV_TP_SENSOR_X;
+    if (x > max_x) x = max_x;
     if (y < 0) y = 0;
-    if (y > HV_TP_SENSOR_Y) y = HV_TP_SENSOR_Y;
+    if (y > max_y) y = max_y;
     hv_xhci_touch(board.usb, id, phase, x, y, ts_ms);
 }
 

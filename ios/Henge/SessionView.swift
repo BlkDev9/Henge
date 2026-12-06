@@ -50,6 +50,7 @@ struct SessionView: View {
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
+    @AppStorage(MacPointer.key) private var macPointer = MacPointer.trackpad
     @State private var helperRunning = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
@@ -607,6 +608,11 @@ struct SessionView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Touch input") {
+                    Picker("The Mac's Pointer", selection: $macPointer) {
+                        Text("Magic Trackpad 2").tag(MacPointer.trackpad)
+                        Text("Touch screen").tag(MacPointer.touchscreen)
+                    }
+                    .pickerStyle(.menu)
                     Toggle("Native touch (experimental)", isOn: $nativeTouch.requested)
                     Text("Requires macOS 27.2 or later and the updated Henge sharing helper. Allow Local Network for Henge Sharing Agent if macOS asks. If unavailable, the screen continues to work as a trackpad.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -718,6 +724,7 @@ struct SessionView: View {
         var buffer = [CChar](repeating: 0, count: 256)
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
+        MacPointer.apply()
         EngineTuning.apply()
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM

@@ -497,6 +497,17 @@ void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
     hv_vm_touch(finger, phase, x, y, ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_set_pointer_mode(int mode) {
+    if (!lock_running()) return;
+    hv_vm_set_pointer_mode(mode);
+    pthread_rwlock_unlock(&api_lock);
+}
+int henge_vm_pointer_mode(void) {
+    if (!lock_running()) return HV_POINTER_TRACKPAD;
+    int result = hv_vm_pointer_mode();
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
 void henge_vm_touch_frame(uint32_t ts_ms) {
     if (!lock_running()) return;
     hv_vm_touch_frame(ts_ms);
