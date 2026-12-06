@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Mac's helper starts even when launchd will not start it
+- The wrapper launchd runs waited for the Dock by name for up to three hundred sleeps of a second
+  before starting the helper: five minutes of a login item that was only sleeping, and on a guest
+  whose session takes longer the wait ended without a helper at all. It now waits ten seconds,
+  accepts Dock, Finder or loginwindow, and starts the helper anyway — the loop starts it again two
+  seconds after it exits, so one started too early costs a restart, not a login.
+- When launchd had the job loaded but never ran it (a background item macOS has not been allowed to
+  run, a job launchd is throttling after it kept exiting), the set up command finished and the
+  helper simply was not there, which is what "the helper never starts" looks like from the Mac. It
+  now starts the helper itself, as a child of the Terminal that ran it, so touch and the clipboard
+  work in that session and launchd owns it from the next login. `tools/henge-agent.m` takes a lock
+  in its own directory and a second copy exits, so a job that was only slow cannot leave two
+  helpers pumping the clipboard or two touch companions claiming the USB device.
+- Why the touch companion never came up was only in the unified log, where nobody looks first: a
+  launch macOS refused logged nothing but "did not launch", and a companion the system killed
+  logged "stopped after 0 s" with no reason. The helper now records the `NSError` from
+  `launchAndReturnError:` and every exit's status or terminating signal, and appends those lines to
+  `~/Library/Application Support/Henge/helper.log` (cut at 256 KB) as well as NSLog; the set up
+  command prints the file's last lines when the companion is missing, which is the half that was
+  silent.
+- Not built or run here: `tools/henge-agent.m` and `host/share.c` need a macOS SDK. The set up
+  command it writes is checked: `tools/check_install_script.py` extracts it from `host/share.c` and
+  `sh -n` accepts it.
+
 ### MMU fast path: wider TLB (phase 4)
 - `HV_TLB_BITS` raised from 14 to 15: 32768 entries per EL (512 MB of 16 KB pages) instead of 16384 (256 MB), so xnu's working set overflows the software TLB less often. `HV_CPU_RET_TAB` moved to 0x401000 to make room; the layout `_Static_assert`s and `put_tlb_slot`/`hv_tlb_code` adapt through the macro, so translated code and the C side agree.
 - `hv_tlb_refill` keeps its miss/device handling on the cold path; only the ordinary RAM hit fills and returns 0.
