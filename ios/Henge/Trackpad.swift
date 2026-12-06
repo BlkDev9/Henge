@@ -41,7 +41,7 @@ struct Trackpad: UIViewRepresentable {
         private var holding = false
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
-        private var tapsClick: Bool { MacPointer.current != .touchscreen && VolumeClicks.inputMode == .touchscreen }
+        private var tapsClick: Bool { MacPointer.current == .touchscreen || VolumeClicks.inputMode == .touchscreen }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
