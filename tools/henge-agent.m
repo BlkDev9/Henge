@@ -10,8 +10,41 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/file.h>
 
 #define HOST "10.0.2.4"
+
+// Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
+// which only keeps the session; the same lines are appended to helper.log next to the helper (cut
+// when it passes 256 KB), and the set up command prints its tail when the touch companion is
+// missing. Why a companion never started exists nowhere else.
+static NSString *helperDirectory;
+
+static void hengeLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"Henge sharing: %@", message);
+    if (!helperDirectory) return;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *path = [helperDirectory stringByAppendingPathComponent:@"helper.log"];
+    if ([[files attributesOfItemAtPath:path error:NULL][NSFileSize] unsignedLongLongValue] > 256 * 1024)
+        [files removeItemAtPath:path error:NULL];
+    if (![files fileExistsAtPath:path]) [files createFileAtPath:path contents:nil attributes:nil];
+    NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!file) return;
+    NSDateFormatter *clock = [NSDateFormatter new];
+    clock.dateFormat = @"HH:mm:ss";
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [clock stringFromDate:NSDate.date], message];
+    @try {
+        [file seekToEndOfFile];
+        [file writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    } @catch (NSException *exception) { (void)exception; }
+    [file closeFile];
+}
 
 static int send_all(int fd, const void *p, size_t n) {
     const char *c = p;
@@ -137,7 +170,14 @@ static NSTask *launchTouchCompanion(NSString *companion) {
     touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()], @"--stdio"];
     touch.standardInput = replies;
     touch.standardOutput = commands;
-    if (![touch launchAndReturnError:NULL]) { NSLog(@"Henge sharing: touch companion did not launch"); return nil; }
+    // The reason a companion never starts is the only useful thing here: a refused launch
+    // (a signature macOS will not accept, quarantine, a path it will not run) says so, and an
+    // empty error is itself the news that it is not macOS refusing it.
+    NSError *error = nil;
+    if (![touch launchAndReturnError:&error]) {
+        hengeLog(@"touch companion did not launch: %@", error.localizedDescription ?: @"no error given");
+        return nil;
+    }
     [commands.fileHandleForWriting closeAndReturnError:NULL];
     [replies.fileHandleForReading closeAndReturnError:NULL];
     NSLock *outputLock = [NSLock new];
@@ -201,7 +241,7 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
     BOOL saidMissing = NO;
     for (unsigned delay = 1;;) {
         if (![NSFileManager.defaultManager isExecutableFileAtPath:companion]) {
-            if (!saidMissing) { NSLog(@"Henge sharing: no touch companion next to %@", directory); saidMissing = YES; }
+            if (!saidMissing) { hengeLog(@"no touch companion next to %@", directory); saidMissing = YES; }
             sleep(delay);
             if (delay < 30) delay *= 2;
             continue;
@@ -209,10 +249,19 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
         saidMissing = NO;
         NSTimeInterval started = NSDate.date.timeIntervalSinceReferenceDate;
         NSTask *touch = launchTouchCompanion(companion);
-        if (touch) [touch waitUntilExit];
-        NSTimeInterval ran = NSDate.date.timeIntervalSinceReferenceDate - started;
-        if (ran > 60) delay = 1; // it worked for a while: a stop now is not a crash loop
-        NSLog(@"Henge sharing: touch companion stopped after %.0f s; starting it again in %u s", ran, delay);
+        if (touch) {
+            [touch waitUntilExit];
+            NSTimeInterval ran = NSDate.date.timeIntervalSinceReferenceDate - started;
+            /* A companion macOS killed and one that crashed look the same without this: a
+               signal is the system refusing or reclaiming it (9), an exit status is the
+               companion's own. A companion that "never starts" is almost always a signal. */
+            hengeLog(@"touch companion ran %.0f s, %@; starting it again in %u s", ran,
+                     touch.terminationReason == NSTaskTerminationReasonUncaughtSignal
+                         ? [NSString stringWithFormat:@"killed by signal %d", touch.terminationStatus]
+                         : [NSString stringWithFormat:@"exit status %d", touch.terminationStatus],
+                     delay);
+            if (ran > 60) delay = 1; // it worked for a while: a stop now is not a crash loop
+        }
         sleep(delay);
         if (delay < 30) delay *= 2;
     }
@@ -228,6 +277,18 @@ int main(void) {
         // contact lifecycles. Old guests keep the original sharing helper.
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
+        helperDirectory = directory;
+        /* One helper per Mac. The set up command starts this by hand when launchd has not (a
+           background item macOS has not been allowed to run, a job launchd is throttling after
+           it kept exiting), and launchd's own job can be starting at the same time: two helpers
+           would each pump the clipboard and each keep a touch companion, and its USB claim,
+           alive. The second one leaves and says so. */
+        int lock = open([[directory stringByAppendingPathComponent:@"henge-agent.lock"] fileSystemRepresentation],
+                        O_CREAT | O_RDWR, 0644);
+        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            hengeLog(@"another helper is already running; leaving it to do the work");
+            return 0;
+        }
         NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
         if (@available(macOS 15.0, *)) {
             // On its own thread, and for as long as this helper runs: the companion is not a
