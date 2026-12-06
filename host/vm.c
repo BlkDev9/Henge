@@ -870,12 +870,6 @@ void hv_vm_touch_button(int down) {
     hv_xhci_touch_button(board.usb, down);
 }
 
-static int pointer_mode = HV_POINTER_TRACKPAD;
-void hv_vm_set_pointer_mode(int mode) {
-    pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
-}
-int hv_vm_pointer_mode(void) { return pointer_mode; }
-
 void hv_vm_pointer_at(double x, double y) {
     hv_qos_pointer(&m);
     hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
