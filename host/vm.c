@@ -316,8 +316,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     {
         char uuid[37];
         hv_platform_uuid_text(id.uuid, uuid);
-        fprintf(stderr, "hengevm: platform: serial %s, board %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
-                id.serial, id.mlb, uuid, id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
+        fprintf(stderr, "hengevm: platform: serial %s, board %s, model number %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
+                id.serial, id.mlb, id.model_number, uuid, id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
                 c->installer ? " (an install keeps the firmware's own in the tree)" : "");
     }
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
