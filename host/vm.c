@@ -30,6 +30,7 @@
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
 static int ncpus = 1;
+static int pointer_mode = HV_POINTER_TRACKPAD;
 static HvVmapple board = {.ram_fd = -1};
 static _Atomic int input_stopping = 1;
 static void stop_pointer(void);
@@ -850,7 +851,6 @@ void hv_vm_scroll_step(int dx, int dy) {
     });
 }
 
-static int pointer_mode;
 void hv_vm_set_pointer_mode(int mode) {
     pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
