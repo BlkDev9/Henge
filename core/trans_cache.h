@@ -1,60 +1,154 @@
 #ifndef HENGEVM_TRANS_CACHE_H
 #define HENGEVM_TRANS_CACHE_H
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
-/* A translation cache that keeps only block metadata (guest VA/PA, flags,
-   instruction count, page and JIT generations). It deliberately stores no
-   host code pointers or JIT bytes: those cannot survive a process restart
-   without rebasing, and replaying them blindly would jump into stale memory.
-   Phase 1 is scaffolding only -- it proves the dump/replay format, the
-   validation and the env hook, so later phases can add real population and
-   invalidation on top of it. */
+/* A translation cache that keeps the translation, not just where it was.
+
+   Phase 1 kept block metadata and phase 2 re-translated it on the next boot, which is the same
+   work as a cold miss. This one keeps what hv_translate_emit produced -- both parts' words before
+   placement patched anything, the literal pool, the exits and the branches between the parts --
+   and hv_translate_place is run on that when the block is first wanted, so no guest instruction
+   is decoded again. Nothing written to the file is a host address: the two pool values that are
+   (the RAM page's host pointer and its code map) are stored as offsets from the block's own RAM
+   region, and placement computes every other address from where it puts the code.
+
+   A plan is used only for the exact guest bytes it was made from: an entry carries the FNV-1a of
+   those bytes, and lookup() compares it against the page it is about to translate, at the same
+   VA, PA and flags. A cache from another boot, another macOS build or another machine is skipped
+   block by block, and a block whose code changed never runs a stale translation. The file as a
+   whole is refused when the emitter's fingerprint differs, which is what the per-block hash cannot
+   see: the same bytes translated by a different emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 1u
+#define HV_TRANS_CACHE_VERSION 3u
+/* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
+   another emitter must not be replayed. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-3"
 
-/* One translated block's metadata, as it would be keyed in the cache. */
+/* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
+   outside them is refused, so a damaged file cannot make placement walk off its buffers. */
+#define HV_TRANS_CACHE_MAX_WORDS 16384u
+#define HV_TRANS_CACHE_MAX_POOL  2048u
+#define HV_TRANS_CACHE_MAX_RELS  8192u
+#define HV_TRANS_CACHE_MAX_SITES 1024u
+#define HV_TRANS_CACHE_MAX_PLAN  (1u << 20)
+
+/* A pool value that was a host pointer: the offset is from the RAM region it points into (a block
+   can touch another region than the one it was translated from), and placement turns it back into
+   a pointer on this run. Everything else is guest data and stays as written. 1..8 index m->ram[];
+   0x80 | index is that region's per-page code map. HV_MAX_RAM is 8 and core/machine.h cannot be
+   included here, so translate.c checks the index against m->nram when it reads one back. */
+#define HV_TC_POOL_PLAIN        0u
+#define HV_TC_POOL_RAM_MASK     0x07u
+#define HV_TC_POOL_RAM_HOST(i)  ((uint8_t)(1u + (i)))
+#define HV_TC_POOL_CODEPAGES(i) ((uint8_t)(0x80u | (i)))
+#define HV_TC_POOL_IS_MAP(k)    (((k) & 0x80u) != 0)
+
+/* A branch between the block's two parts, linked again once placement knows where they went. */
+typedef struct HvTransCacheRel {
+    uint32_t at, target;
+    uint8_t from_cold;
+} HvTransCacheRel;
+
+/* A chainable exit: the machine keeps the slot and what it patched; the file keeps the rest. The
+   slot is handed out again on replay (a slot number means nothing across a boot), so it is the
+   last field and stays zero in a file: the layout is exactly the 32 bytes of a record. */
+typedef struct HvTransCacheSite {
+    uint32_t at, flags, stub, cond_at;
+    uint64_t target;
+    uint8_t cold, stub_cold, has_cond, patched;
+    uint32_t slot;
+} HvTransCacheSite;
+_Static_assert(sizeof(HvTransCacheSite) == 32, "a site is one 32-byte record");
+_Static_assert(sizeof(HvTransCacheRel) == 12, "a link is one 12-byte record");
+
 typedef struct HvTransCacheEntry {
-    uint64_t va;       /* guest virtual address of the block */
-    uint64_t pa;       /* guest physical address of the block */
-    uint32_t flags;    /* HV_BLOCK_* flags the translation depended on */
-    uint8_t  ninsns;   /* number of guest instructions in the block */
-    uint32_t gen;      /* page_gen of its RAM page when translated */
-    uint32_t jit_gen;  /* full-flush count when it was made */
+    uint64_t va, pa;
+    uint64_t hash;       /* FNV-1a of the guest bytes the block was translated from */
+    uint32_t flags;
+    uint32_t plan_off;   /* into the arena; plan_len 0: metadata only, nothing to replay */
+    uint32_t plan_len;
+    uint8_t  ninsns;
 } HvTransCacheEntry;
+
+/* One block's translation, as a view into the arena: nothing is copied to read it. */
+typedef struct HvTransCachePlan {
+    uint32_t nhot, ncold, pool_at, npool, nrel, nsite;
+    uint8_t flat;                            /* HV_K2: one part, sized nhot */
+    const uint32_t *hot;                     /* nhot words */
+    const uint32_t *cold;                    /* pool_at words (the pool itself follows) */
+    const uint64_t *pool;                    /* npool values as stored: an offset when kinds says so */
+    const uint8_t *kinds;                    /* which pool values were host pointers (HV_TC_POOL_*) */
+    const HvTransCacheRel *rel;
+    const HvTransCacheSite *site;
+} HvTransCachePlan;
 
 typedef struct HvTransCache {
     HvTransCacheEntry *entries;
     size_t capacity;   /* allocated entries */
     size_t count;      /* entries in use */
+    unsigned char *arena;      /* plan blobs, appended; read in place */
+    size_t arena_capacity;
+    size_t arena_len;
+    uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
+    size_t index_size; /* a power of two, 0 when not built */
+    uint64_t fingerprint;      /* this run's; a file written with another is refused */
+    int recording;             /* append a plan as each block is placed */
+    /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
+       go in one at a time, or two of them land in the same bytes of the arena. */
+    pthread_mutex_t lock;
 } HvTransCache;
 
-/* Allocate an empty cache. Returns 0 on success, -1 on allocation failure. */
-int hv_trans_cache_init(HvTransCache *c, size_t capacity);
+/* Allocate an empty cache. arena_capacity bounds what is kept in memory and on disk; recording
+   simply stops when it is full. Returns 0 on success, -1 on allocation failure. */
+int hv_trans_cache_init(HvTransCache *c, size_t capacity, size_t arena_capacity);
 
-/* Release the entries. Safe on a zeroed cache. */
+/* Release the entries, the plans and the index. Safe on a zeroed cache. */
 void hv_trans_cache_free(HvTransCache *c);
 
-/* Drop every entry without freeing the allocation. */
+/* Drop every entry and plan without freeing the allocation. */
 void hv_trans_cache_reset(HvTransCache *c);
 
-/* Append one entry. Returns 0 on success, -1 when full. Duplicate metadata is
-   not rejected here: population policy belongs to the caller. */
+/* Append one metadata-only entry. Returns 0 on success, -1 when full. */
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 
-/* Find an entry matching all of va, pa, flags, gen and jit_gen. Returns its
-   index, or -1 when there is no such entry (or the cache is empty). */
-int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa,
-                        uint32_t flags, uint32_t gen, uint32_t jit_gen);
+/* Append one entry with its translation, copied into the arena. Returns 0 on success, -1 when the
+   entries or the arena are full (nothing is added then). */
+int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
 
-/* Write the cache to `path` (binary, magic + version + count + entries).
+/* Read entry i's plan. Returns 0 on success, -1 when it has none or it does not parse (a damaged
+   file is refused in full by hv_trans_cache_load, so this is for the callers that skip). */
+int hv_trans_cache_plan(const HvTransCache *c, size_t i, HvTransCachePlan *out);
+
+/* Find an entry matching all of va, pa, flags and the guest bytes' hash. Returns its index, or -1.
+   Uses the index when hv_trans_cache_index built one. */
+int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash);
+
+/* The entry for (va, pa, flags), whatever bytes it was made from, or -1: the caller has to read
+   the entry's length before it can hash the bytes, so the hash is checked in a second step. */
+int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
+
+/* Build the (va, pa, flags) index the lookup path uses; a no-op on a cache with no entries.
+   Returns 0 on success, -1 on allocation failure. */
+int hv_trans_cache_index(HvTransCache *c);
+
+/* FNV-1a of a block's guest bytes. */
+uint64_t hv_trans_cache_hash(const void *bytes, size_t len);
+
+/* What this build's emitter writes: the format string, every knob and whatever the caller adds
+   (a block's flags, the block's size). A file with another value is refused. */
+uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void *extra, size_t extralen);
+
+/* Write the cache to `path` (magic, version, fingerprint, counts, entries, plans).
    Returns 0 on success, -1 on any I/O or validation failure. */
 int hv_trans_cache_dump(const HvTransCache *c, const char *path);
 
-/* Read `path` into `c`, replacing its contents. Validates magic, version and
-   counts; returns 0 on success, -1 on any failure (the cache is left empty). */
+/* Read `path` into `c`, replacing its contents, and build the lookup index. Validates magic,
+   version, fingerprint, counts, plans and trailing bytes; returns 0 on success, -1 on any failure
+   (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
 /* Env hook: a path the cache should use, from HV_TRANS_CACHE (or, failing

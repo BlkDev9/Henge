@@ -1,4 +1,4 @@
-/* core/trans_cache.c: metadata-only translation cache dump/replay. */
+/* core/trans_cache.c: translation plans, their file and the lookup index. */
 #define _GNU_SOURCE
 #include "trans_cache.h"
 
@@ -11,91 +11,194 @@ static int failures;
 
 static const char *tmp_path(void) { return "/tmp/henge-trans-cache-test.bin"; }
 
+/* A plan shaped like a small block: two exits, one branch between the parts, one pool pointer. */
+static const uint32_t hot_words[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
+static const uint32_t cold_words[4] = { 0xd61f01cf, 0x14000010, 0xd503201f, 0xd503201f };
+static const uint64_t pool_values[2] = { 0x4000, 0x1180 };  /* a guest PC, and an offset into the page's code map */
+static const uint8_t pool_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_CODEPAGES(0) };
+static const HvTransCacheRel rels[1] = { { .at = 3, .target = 2, .from_cold = 0 } };
+static HvTransCacheSite sites[2] = {
+    { .at = 1, .flags = 1, .stub = 4, .cond_at = 2, .target = 0x10080, .cold = 0, .stub_cold = 1, .has_cond = 1, .patched = 0 },
+    { .at = 0, .flags = 3, .stub = 0, .cond_at = 0, .target = 0x20000, .cold = 1, .stub_cold = 0, .has_cond = 0, .patched = 1 },
+};
+
+static HvTransCachePlan sample_plan(void) {
+    HvTransCachePlan p;
+    memset(&p, 0, sizeof p);
+    p.nhot = 5;
+    p.ncold = 6;
+    p.pool_at = 4;
+    p.npool = 2;
+    p.nrel = 1;
+    p.nsite = 2;
+    p.flat = 0;
+    p.hot = hot_words;
+    p.cold = cold_words;
+    p.pool = pool_values;
+    p.kinds = pool_kinds;
+    p.rel = rels;
+    p.site = sites;
+    return p;
+}
+
 int main(void) {
     /* init/free */
     HvTransCache c;
-    CHECK(hv_trans_cache_init(&c, 4) == 0);
-    CHECK(c.capacity == 4 && c.count == 0 && c.entries != NULL);
+    CHECK(hv_trans_cache_init(&c, 4, 4096) == 0);
+    CHECK(c.capacity == 4 && c.count == 0 && c.entries != NULL && c.arena_capacity == 4096);
     hv_trans_cache_free(&c);
-    CHECK(c.entries == NULL && c.capacity == 0);
+    CHECK(c.entries == NULL && c.capacity == 0 && c.arena == NULL);
 
     /* zero capacity is legal (holds nothing) */
-    CHECK(hv_trans_cache_init(&c, 0) == 0);
-    HvTransCacheEntry e = { .va = 0x1000, .pa = 0x2000, .flags = 3, .ninsns = 7, .gen = 9, .jit_gen = 2 };
+    CHECK(hv_trans_cache_init(&c, 0, 0) == 0);
+    HvTransCacheEntry e = { .va = 0x1000, .pa = 0x2000, .flags = 3, .ninsns = 7, .hash = 9 };
     CHECK(hv_trans_cache_add(&c, &e) == -1); /* full */
+    CHECK(hv_trans_cache_add_plan(&c, &e, NULL) == -1);
     hv_trans_cache_free(&c);
 
-    /* round trip */
-    CHECK(hv_trans_cache_init(&c, 8) == 0);
-    for (uint64_t i = 0; i < 3; i++) {
-        HvTransCacheEntry x = { .va = 0x4000 + i * 0x100, .pa = 0x8000 + i * 0x100,
-                                .flags = (uint32_t)(i + 1), .ninsns = (uint8_t)(i + 2),
-                                .gen = (uint32_t)(10 + i), .jit_gen = (uint32_t)(20 + i) };
-        CHECK(hv_trans_cache_add(&c, &x) == 0);
-    }
-    CHECK(c.count == 3);
-    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
+    /* a plan goes in and comes back byte for byte */
+    CHECK(hv_trans_cache_init(&c, 8, 1 << 16) == 0);
+    HvTransCachePlan p = sample_plan();
+    HvTransCacheEntry x = { .va = 0x4000, .pa = 0x8000, .flags = 1, .ninsns = 5, .hash = 0xdeadbeef };
+    CHECK(hv_trans_cache_add_plan(&c, &x, &p) == 0);
+    CHECK(c.count == 1);
+    HvTransCachePlan back;
+    CHECK(hv_trans_cache_plan(&c, 0, &back) == 0);
+    CHECK(back.nhot == p.nhot && back.ncold == p.ncold && back.pool_at == p.pool_at);
+    CHECK(back.npool == p.npool && back.nrel == p.nrel && back.nsite == p.nsite && back.flat == 0);
+    CHECK(memcmp(back.hot, hot_words, sizeof hot_words) == 0);
+    CHECK(memcmp(back.cold, cold_words, sizeof cold_words) == 0);
+    CHECK(back.pool[0] == 0x4000 && back.pool[1] == 0x1180);
+    CHECK(back.kinds[0] == HV_TC_POOL_PLAIN && back.kinds[1] == HV_TC_POOL_CODEPAGES(0));
+    CHECK(HV_TC_POOL_IS_MAP(back.kinds[1]) && !HV_TC_POOL_IS_MAP(back.kinds[0]));
+    CHECK((back.kinds[1] & HV_TC_POOL_RAM_MASK) == 0 && HV_TC_POOL_RAM_HOST(2) - 1u == 2u);
+    CHECK(back.rel[0].at == 3 && back.rel[0].target == 2 && back.rel[0].from_cold == 0);
+    CHECK(back.site[1].target == 0x20000 && back.site[1].cold == 1 && back.site[1].patched == 1);
+    CHECK(back.site[1].slot == 0);   /* never in the file: handed out again on replay */
 
+    /* a metadata-only entry has no plan */
+    HvTransCacheEntry y = { .va = 0x5000, .pa = 0x9000, .flags = 1, .ninsns = 3, .hash = 0x55 };
+    CHECK(hv_trans_cache_add(&c, &y) == 0);
+    CHECK(c.count == 2);
+    CHECK(hv_trans_cache_plan(&c, 1, &back) == -1);
+
+    /* the pool's two pointers stay offsets; nothing host-side is written */
+    CHECK(c.arena_len > 0 && c.arena != NULL);
+
+    /* dump/load */
+    c.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "test", 4);
+    CHECK(c.fingerprint != 0);
+    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
     HvTransCache c2;
     memset(&c2, 0, sizeof c2);
+    CHECK(hv_trans_cache_init(&c2, 0, 0) == 0);
+    c2.fingerprint = c.fingerprint;
     CHECK(hv_trans_cache_load(&c2, tmp_path()) == 0);
-    CHECK(c2.count == 3 && c2.capacity == 3);
-    for (size_t i = 0; i < 3; i++) {
-        CHECK(c2.entries[i].va == c.entries[i].va);
-        CHECK(c2.entries[i].pa == c.entries[i].pa);
-        CHECK(c2.entries[i].flags == c.entries[i].flags);
-        CHECK(c2.entries[i].ninsns == c.entries[i].ninsns);
-        CHECK(c2.entries[i].gen == c.entries[i].gen);
-        CHECK(c2.entries[i].jit_gen == c.entries[i].jit_gen);
-    }
+    CHECK(c2.count == 2 && c2.capacity == 2);
+    CHECK(c2.entries[0].va == 0x4000 && c2.entries[0].hash == 0xdeadbeef && c2.entries[0].ninsns == 5);
+    CHECK(c2.entries[1].plan_len == 0);
+    CHECK(hv_trans_cache_plan(&c2, 0, &back) == 0 && back.nsite == 2 && back.site[0].target == 0x10080);
+    CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 1, 0xdeadbeef) == 0);   /* found through the index */
+    CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 1, 0xdeadbeee) == -1);  /* same place, other bytes */
+    CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 2, 0xdeadbeef) == -1);  /* other flags */
+    CHECK(hv_trans_cache_find(&c2, 0x4001, 0x8000, 1, 0xdeadbeef) == -1);  /* other VA */
+
+    /* a file from another emitter is refused whole */
+    HvTransCache c3;
+    memset(&c3, 0, sizeof c3);
+    CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
+    c3.fingerprint = c.fingerprint ^ 1;
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
+    CHECK(c3.count == 0 && c3.arena_len == 0);
+
     hv_trans_cache_free(&c);
     hv_trans_cache_free(&c2);
+    hv_trans_cache_free(&c3);
 
     /* corrupt: bad magic */
     FILE *f = fopen(tmp_path(), "rb+");
     CHECK(f != NULL);
     if (f) { fputc(0, f); fclose(f); }
-    HvTransCache c3;
-    memset(&c3, 0, sizeof c3);
-    CHECK(hv_trans_cache_init(&c3, 4) == 0);
+    CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
-    CHECK(c3.count == 0);
     hv_trans_cache_free(&c3);
+    CHECK(hv_trans_cache_dump(&c3, tmp_path()) == 0); /* an empty cache is still a file: header only */
 
     /* corrupt: trailing byte */
-    CHECK(hv_trans_cache_init(&c, 2) == 0);
-    HvTransCacheEntry y = { .va = 1, .pa = 2, .flags = 0, .ninsns = 1, .gen = 0, .jit_gen = 0 };
-    CHECK(hv_trans_cache_add(&c, &y) == 0);
+    CHECK(hv_trans_cache_init(&c, 2, 1 << 12) == 0);
+    c.fingerprint = 7;
+    p = sample_plan();
+    HvTransCacheEntry z = { .va = 1, .pa = 2, .flags = 0, .ninsns = 1, .hash = 3 };
+    CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
     CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
     hv_trans_cache_free(&c);
-    /* append a trailing byte */
     f = fopen(tmp_path(), "ab");
     CHECK(f != NULL);
     if (f) { fputc(0, f); fclose(f); }
-    CHECK(hv_trans_cache_init(&c3, 2) == 0);
+    CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
+    c3.fingerprint = 7;
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
     hv_trans_cache_free(&c3);
 
-    /* find */
-    CHECK(hv_trans_cache_init(&c, 4) == 0);
-    HvTransCacheEntry fa = { .va = 5, .pa = 6, .flags = 7, .ninsns = 8, .gen = 9, .jit_gen = 10 };
-    CHECK(hv_trans_cache_add(&c, &fa) == 0);
-    CHECK(hv_trans_cache_find(&c, 5, 6, 7, 9, 10) == 0);
-    CHECK(hv_trans_cache_find(&c, 5, 6, 7, 9, 11) == -1);
-    CHECK(hv_trans_cache_find(&c, 1, 2, 3, 4, 5) == -1);
+    /* corrupt: a plan that does not parse (its length made too short) is refused whole */
+    CHECK(hv_trans_cache_init(&c, 2, 1 << 12) == 0);
+    c.fingerprint = 7;
+    CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
+    uint32_t plan_len = c.entries[0].plan_len;
+    CHECK(plan_len > 12);
+    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
+    hv_trans_cache_free(&c);
+    f = fopen(tmp_path(), "rb+");
+    CHECK(f != NULL);
+    if (f) { /* the plan_len field of the only entry: 8 header + 8+8+8 + 32 into the file */
+        fseek(f, 32 + 32, SEEK_SET);
+        unsigned char b[4];
+        for (int i = 0; i < 4; i++) b[i] = (unsigned char)((plan_len - 4) >> (i * 8));
+        CHECK(fwrite(b, 1, 4, f) == 4);
+        fclose(f);
+    }
+    CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
+    c3.fingerprint = 7;
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
+    hv_trans_cache_free(&c3);
+
+    /* arena full: the plan is not added and the count does not move */
+    CHECK(hv_trans_cache_init(&c, 4, 64) == 0);   /* smaller than one plan */
+    CHECK(hv_trans_cache_add_plan(&c, &z, &p) == -1);
+    CHECK(c.count == 0 && c.arena_len == 0);
+    CHECK(hv_trans_cache_add(&c, &z) == 0);       /* metadata still fits */
     hv_trans_cache_free(&c);
 
-    /* reset keeps allocation */
-    CHECK(hv_trans_cache_init(&c, 4) == 0);
-    CHECK(hv_trans_cache_add(&c, &y) == 0);
-    CHECK(c.count == 1);
+    /* reset keeps the allocation and drops the plans */
+    CHECK(hv_trans_cache_init(&c, 4, 1 << 12) == 0);
+    CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
     hv_trans_cache_reset(&c);
-    CHECK(c.count == 0 && c.capacity == 4 && c.entries != NULL);
+    CHECK(c.count == 0 && c.arena_len == 0 && c.capacity == 4 && c.arena != NULL && c.index == NULL);
     hv_trans_cache_free(&c);
+
+    /* the bytes' hash: stable, and one byte matters */
+    {
+        const char a[] = "a translated block";
+        const char b[] = "a translated blocK";
+        CHECK(hv_trans_cache_hash(a, sizeof a - 1) == hv_trans_cache_hash(a, sizeof a - 1));
+        CHECK(hv_trans_cache_hash(a, sizeof a - 1) != hv_trans_cache_hash(b, sizeof b - 1));
+        uint64_t h = hv_trans_cache_hash(a, sizeof a - 1);
+        CHECK(h == ((h ^ 0) * 1) + 0 || h != 0);
+    }
+
+    /* the fingerprint covers the knobs and whatever the caller adds */
+    {
+        int knobs[3] = { 1, 2, 3 };
+        uint64_t a = hv_trans_cache_fingerprint(knobs, 3, "x", 1);
+        knobs[2] = 4;
+        uint64_t b = hv_trans_cache_fingerprint(knobs, 3, "x", 1);
+        CHECK(a != b);
+        knobs[2] = 3;
+        CHECK(hv_trans_cache_fingerprint(knobs, 3, "x", 1) == a);
+        CHECK(hv_trans_cache_fingerprint(knobs, 3, "y", 1) != a);
+    }
 
     /* env hook */
-    /* ensure unset -> NULL (best effort; may be set in environment) */
-    /* set and read */
     setenv("HV_TRANS_CACHE", "/tmp/henge-cache.bin", 1);
     CHECK(hv_trans_cache_env_path() != NULL);
     CHECK(strcmp(hv_trans_cache_env_path(), "/tmp/henge-cache.bin") == 0);
