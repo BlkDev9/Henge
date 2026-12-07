@@ -6,6 +6,16 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
+- Rocket9876/Henge's SEP emulation is brought in on its own, keeping this tree's machine identity (devices/
+  platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`
+  and `sep_keys.c` implement the ASC wrapper (`iop,ascwrap-v4`), SEPROM boot, sepOS activation, the control
+  endpoint and the service catalog, with the keystore service. It is inert unless `HV_SEP` is set. With
+  `HV_SEP`, `host/dt_fixup.c` adds an `/arm-io/sep` node to the final device tree (rebuilding it and updating
+  the boot_args length word) so AppleSEPKeyStore can probe it. Its tests are `test_sep_crypto`, `test_sep_keys`,
+  and a SEP injection case in `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings >
+  Performance > Engine settings; the engine reads `0`/`off`/`false` (and an empty value) as off, since a switch
+  writes its off value too.
 ### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
 - `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
   27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.

@@ -11,6 +11,7 @@
 #include "pl011.h"
 #include "pl061.h"
 #include "pl031.h"
+#include "sep.h"
 #include "virtio_blk.h"
 #include "virtio_input.h"
 #include "virtio_usb.h"
@@ -35,6 +36,7 @@
 #define VMAPPLE_AES_1      0x30220000ull
 #define VMAPPLE_AES_2      0x30230000ull
 #define VMAPPLE_RTC_SELECT 0x30240000ull /* not in QEMU's map; see vmapple.c */
+#define VMAPPLE_SEP        0x30250000ull /* the Secure Enclave's ASC wrapper; off unless HV_SEP (see sep.c) */
 #define VMAPPLE_CTRR       0x30260000ull /* macOS 27: avp-ctrr, the kernel text lock's information and registers */
 #define VMAPPLE_SEALED     0x30270000ull /* macOS 27: avp-sealed-registers */
 #define VMAPPLE_PCIE_ECAM  0x40000000ull
@@ -46,6 +48,7 @@
 #define VMAPPLE_IRQ_RTC 2
 #define VMAPPLE_IRQ_GPIO 5
 #define VMAPPLE_IRQ_AES 0x12
+#define VMAPPLE_IRQ_SEP 0x13 /* the SEP wrapper's four mailbox lines: 0x13..0x16 */
 #define VMAPPLE_IRQ_PCIE 0x20
 #define VMAPPLE_MSI_BASE 96   /* INTIDs handed out through the MSI frame */
 #define VMAPPLE_MSI_COUNT 64
@@ -62,6 +65,7 @@ typedef struct HvVmapple {
     HvPcie *pcie;
     HvBdif *bdif;
     HvAes *aes;
+    HvSep *sep;                /* the Secure Enclave's ASC mailbox (HV_SEP; NULL otherwise) */
     struct HvPvgLite *pvg;   /* our own graphics device (the Mac replaces it with the framework) */
     HvVirtioBlk *aux_blk, *root_blk;
     HvVirtioNet *net;
