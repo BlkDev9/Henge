@@ -13,7 +13,9 @@ Every change keeps its original author in the git history.
   endpoint and the service catalog, with the keystore service. It is inert unless `HV_SEP` is set. With
   `HV_SEP`, `host/dt_fixup.c` adds an `/arm-io/sep` node to the final device tree (rebuilding it and updating
   the boot_args length word) so AppleSEPKeyStore can probe it. Its tests are `test_sep_crypto`, `test_sep_keys`,
-  and a SEP injection case in `test_dt_fixup`.
+  and a SEP injection case in `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings >
+  Performance > Engine settings; the engine reads `0`/`off`/`false` (and an empty value) as off, since a switch
+  writes its off value too.
 
 ### An eviction's longest stop was building its own work list, and is now spread over visits
 - The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every

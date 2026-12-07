@@ -44,6 +44,12 @@ static int sep_tried;
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 
+/* HV_SEP as a switch: Settings > Performance writes "1" or "0", so presence alone cannot mean on. */
+static int want_sep(void) {
+    const char *v = getenv("HV_SEP");
+    return v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0 && strcmp(v, "false") != 0;
+}
+
 static double now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -318,7 +324,7 @@ static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint8_t *base, u
    fit. Only with HV_SEP. */
 static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t room,
                                        uint64_t sep_pa, uint32_t sep_size, uint32_t irq_base) {
-    if (!getenv("HV_SEP")) return 0;
+    if (!want_sep()) return 0;
     AdtNode *tree = calloc(1, sizeof(AdtNode));
     if (!tree) return 0;
     if (!adt_parse_node(root, avail, tree)) {
@@ -554,7 +560,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
     /* HV_SEP needs the scan too: the SEP node is injected into the final tree by patch_final. */
-    active = want_name[0] || want_model[0] || have_identity || getenv("HV_SEP");
+    active = want_name[0] || want_model[0] || have_identity || want_sep();
     if (active) {
         started = now();
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
@@ -571,7 +577,7 @@ static int patch_final(void) {
         /* SEP node injection (HV_SEP): AppleSEPKeyStore only probes a SEP the device tree names. One
            attempt, and only for a tree boot_args named (ba_len_slot), because a grown tree must update
            that length or the kernel reads a truncated tree. */
-        if (getenv("HV_SEP") && !sep_tried) {
+        if (want_sep() && !sep_tried) {
             uint8_t *arm_io = adt_find_path(ram + final_off, final_len, "/arm-io", NULL);
             if (arm_io && !has_sep_child(arm_io)) {
                 sep_tried = 1;

@@ -2,10 +2,19 @@
 #define HENGEVM_SEP_H
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "gicv3.h"
 #include "machine.h"
 #include "sep_keys.h"
+
+/* HV_SEP and HV_SEP_LOG as switches: Settings > Performance writes "1" or "0", so a variable's
+   presence alone cannot mean on. An empty value, "0", "off" or "false" is off. */
+static inline int hv_sep_env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false");
+}
 
 /* The Secure Enclave's ASC mailbox wrapper (`iop,ascwrap-v4`), emulated.
    Registers and message layout per Linux's rtkit-helper.c/apple-mailbox.c and

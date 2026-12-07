@@ -1237,7 +1237,7 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     s->m = m;
     s->gic = gic;
     s->intid = intid;
-    s->log = getenv("HV_SEP_LOG") != NULL;
+    s->log = hv_sep_env_on("HV_SEP_LOG");
     s->state = 1;          /* SEPROM */
     s->acm_logging = 0x28; /* the credential manager's initial logging level */
     for (int i = 0; i < 4; i++) s->levels[i] = -1;

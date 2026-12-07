@@ -309,7 +309,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* The Secure Enclave's mailbox: off by default. With HV_SEP the wrapper
        exists at 0x30250000, but the guest only finds a SEP once its device tree
        has a node for it (SEP_EMULATION_ANALYSIS.md). */
-    if (getenv("HV_SEP")) b->sep = hv_sep_create(m, b->gic, VMAPPLE_SEP, 32 + VMAPPLE_IRQ_SEP, cfg->ecid);
+    if (hv_sep_env_on("HV_SEP")) b->sep = hv_sep_create(m, b->gic, VMAPPLE_SEP, 32 + VMAPPLE_IRQ_SEP, cfg->ecid);
     hv_machine_add_mmio(m, VMAPPLE_PVPANIC, 2, b, pvpanic_read, pvpanic_write, "pvpanic");
     b->pvg = hv_pvg_lite_create(m, b->gic, VMAPPLE_GFX, VMAPPLE_IOSFC, 32 + 0x11, 32 + 0x10);
     hv_machine_add_mmio(m, VMAPPLE_RTC_SELECT, 0x4000, b, rtc_select_read, rtc_select_write, "rtc-select");
