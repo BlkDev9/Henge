@@ -344,9 +344,22 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             }
         }
         if (rc) {
-            if (cpu->m->log)
-                fprintf(stderr, "unmapped %s: pa %llx (va %llx) size %u pc %llx\n", write ? "write" : "read",
-                        (unsigned long long)pa, (unsigned long long)va, chunk, (unsigned long long)pc);
+            /* A guest that keeps storing through a bad pointer reaches here every time: the
+               interrupt vector's own stack, a null x0's -0x50, a kernel-half address with the MMU
+               off (pa == va then, the walk being flat). One line each is how a fault loop writes a
+               gigabyte of log -- the same flood the undefined report had -- so the first few print
+               in full and after that the count stands in, one line per 2^20. */
+            if (cpu->m->log) {
+                static uint64_t unmapped; /* reads and writes together: it is the loop that matters */
+                uint64_t n = __atomic_add_fetch(&unmapped, 1, __ATOMIC_RELAXED);
+                if (n <= 4)
+                    fprintf(stderr, "unmapped %s: pa %llx (va %llx) size %u pc %llx el%u\n", write ? "write" : "read",
+                            (unsigned long long)pa, (unsigned long long)va, chunk, (unsigned long long)pc, cpu->el);
+                else if ((n & ((1u << 20) - 1)) == 0)
+                    fprintf(stderr, "unmapped: %llu so far, the last a %s of %u at va %llx pc %llx el%u\n",
+                            (unsigned long long)n, write ? "write" : "read", chunk, (unsigned long long)va,
+                            (unsigned long long)pc, cpu->el);
+            }
             hv_raise_abort(cpu, 0, va, HV_FSC_EXTERNAL, write, 0, pc);
             return 1;
         }

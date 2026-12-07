@@ -40,6 +40,11 @@ Every change keeps its original author in the git history.
   of `henge.log` in a few seconds: stderr writes starved the boot, and the translation cache never
   got its own file written, so the next start had nothing to load. The first four strikes print in
   full; after that one line per 2^20 counts them, so the loop is still visible in the log.
+- The same was true of `unmapped write/read` in the slow memory path, which a guest that stores
+  through a bad pointer reaches every time (`unmapped write: pa ffffffffffffffb0 (va
+  ffffffffffffffb0)` is a store through a null pointer with the MMU off -- the walk is flat then, so
+  pa is va). It is capped the same way and now also says which EL faulted; first four in full, then
+  one count line per 2^20.
 - Loading the cache now says when there is simply no file yet, instead of reporting a first boot's
   missing file as one from another build; the two are different problems with different fixes.
 
