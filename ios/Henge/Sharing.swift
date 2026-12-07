@@ -30,10 +30,20 @@ enum Sharing {
                        Bundle.main.path(forResource: "guest-audio-routing", ofType: "sh"))
     }
 
-    /// The helper asks the server for news at most 25 s apart.
+    /// The helper asks the server for news at most 25 s apart. The agent's presence moves
+    /// slowly, so the answer is cached for a few seconds to keep the 100 ms polling loop
+    /// from hammering the helper (and the log) now that it is reliably up.
+    private static var helperRunningCached = false
+    private static var helperRunningCachedAt: TimeInterval = 0
     static var helperRunning: Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - helperRunningCachedAt < 5 {
+            return helperRunningCached
+        }
         let seen = henge_share_agent_seen()
-        return seen >= 0 && seen < 40
+        helperRunningCached = seen >= 0 && seen < 40
+        helperRunningCachedAt = now
+        return helperRunningCached
     }
 
     /// "Send iPad copies to the Mac" (on unless turned off): what is copied on this device goes to the Mac's clipboard as

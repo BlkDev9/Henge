@@ -479,7 +479,16 @@ static int init_rest(HvMachine *m) {
        only runs when a dump path is set; nothing is read when no load path is. The arena bounds
        what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
        the file can be. */
-    if (hv_trans_cache_init(&m->trans_cache, 1u << 16, 24u << 20) != 0) return -1;
+    /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
+       The default is what a first boot on a phone measured at: about 24k plans of an ordinary mix.
+       A larger arena is only worth its memory if a boot fills it -- what it keeps is what it
+       translated, until an eviction makes room for newer plans. */
+    {
+        size_t mb = 24;
+        const char *v = getenv("HV_TRANS_CACHE_MB");
+        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
+        if (hv_trans_cache_init(&m->trans_cache, 1u << 16, mb << 20) != 0) return -1;
+    }
     {
         /* What a plan means: the emitter's format version, every knob, and the things a block's
            code depends on that are not per block. A file written with another of these is not
@@ -492,12 +501,26 @@ static int init_rest(HvMachine *m) {
         /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this
            fingerprint is taken, and a plan made with slow memory translated differently. */
         m->trans_cache.fingerprint = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
+        /* And the emitter's own stamp, so a rebuild that changed it refuses an older file by itself:
+           the format string above is bumped by hand, and was not the time replay stopped placing its
+           own copy -- which left files holding blocks with a branch to that run's host address. */
+        m->trans_cache.fingerprint = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
+                                     (m->trans_cache.fingerprint * UINT64_C(0x100000001b3));
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
         const char *lp = hv_trans_cache_load_env();
         if (lp) {
+            /* A fresh install has no file at all, and the first boot's file is the only one there
+               can be: say which it is, so "not one of this build's" is not printed for the ordinary
+               case of a cache that has never been written and nobody goes looking for a version
+               mismatch that is not there. */
+            int present = 0;
+            FILE *probe = fopen(lp, "rb");
+            if (probe) { present = 1; fclose(probe); }
             if (hv_trans_cache_load(&m->trans_cache, lp) == 0)
                 fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
                         (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
+            else if (!present)
+                fprintf(stderr, "hengevm: trans cache: no file at %s yet; translating everything once\n", lp);
             else
                 fprintf(stderr, "hengevm: trans cache: %s is not one of this build's; translating everything\n", lp);
         }
@@ -795,6 +818,21 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
     return n;
 }
 
+/* Write the persistent translation cache out now, for callers that save it before the machine ends
+   (host/vm.c: a timer, and the app going to the background -- a Mac that is killed rather than shut
+   down would otherwise lose everything this boot translated). Safe while the guest runs: the dump
+   copies under the cache's lock and writes the copy. Returns 0 when a file was written. */
+int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
+    if (!m || !path || !*path || !m->trans_cache.recording) return -1;
+    if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
+        fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
+        return -1;
+    }
+    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
+            (double)m->trans_cache.arena_len / (1024.0 * 1024.0), path);
+    return 0;
+}
+
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
@@ -856,16 +894,7 @@ void hv_machine_free(HvMachine *m) {
     /* Persistent translation cache: what this boot kept goes before tearing down. A cache that was
        not recording (no dump path when it started) writes nothing: an empty file would only make
        the next boot read one. */
-    {
-        const char *dp = hv_trans_cache_dump_env();
-        if (dp && m->trans_cache.recording) {
-            if (hv_trans_cache_dump(&m->trans_cache, dp) == 0)
-                fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
-                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), dp);
-            else
-                fprintf(stderr, "hengevm: trans cache: could not write %s\n", dp);
-        }
-    }
+    hv_machine_trans_cache_save(m, hv_trans_cache_dump_env());
     hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);
 }
@@ -1142,6 +1171,17 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
+/* Note one device access for the stats line: a hashed site, so the hot register shows up by name and offset. */
+static inline void mmio_note(HvMachine *m, uint64_t pa) {
+    uint32_t i = (uint32_t)((pa >> 2) ^ (pa >> 13)) & (HV_MMIO_SKETCH - 1);
+    if (__atomic_load_n(&m->mmio_hits[i].pa, __ATOMIC_RELAXED) == pa) {
+        __atomic_add_fetch(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&m->mmio_hits[i].pa, pa, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    }
+}
+
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
@@ -1151,6 +1191,7 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     if (!d->self_locked) hv_dev_lock(m);
     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
     if (!d->self_locked) hv_dev_unlock(m);
@@ -1190,6 +1231,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     uint64_t v = 0;
     memcpy(&v, buf, len);
     if (m->log >= 3)

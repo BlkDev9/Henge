@@ -91,6 +91,12 @@ struct RootView: View {
             }
         }
         .onChange(of: jit.attachGeneration) { _ in JITBootstrap.prewarm() } // the built-in helper attached
+        .onChange(of: scenePhase) { phase in
+            // To the background: iOS may kill Henge from there without ever reaching the engine's own
+            // stop path, and the translation this boot did is what the next start would replay.
+            // Returns at once when the cache is off (no HV_TRANS_CACHE).
+            if phase == .background { henge_vm_trans_cache_save() }
+        }
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.

@@ -25,8 +25,10 @@ static void prepare_slot(HvXhci *x, int dev) {
     memset(memory + 0x3000, 0, 0x1000);
     memset(memory + 0x5000, 0xcc, 512);
 }
-static void control(HvXhci *x, uint8_t type, uint8_t request, uint16_t value, uint16_t length) {
-    prepare_slot(x, 3); /* the touchscreen is the fourth device, after keyboard, trackpad and pointer */
+/* One complete control transfer on slot 3, whose device number decides which of the
+   four devices answers: 0 the keyboard, 1 port 2, 2 the absolute pointer, 3 port 4. */
+static void control_as(HvXhci *x, int dev, uint8_t type, uint8_t request, uint16_t value, uint16_t length) {
+    prepare_slot(x, dev);
     x->slots[3].ep[1] = (HvXhciRing){RING, 1};
     uint8_t setup[] = {type, request, value & 255, value >> 8, 0, 0, length & 255, length >> 8};
     uint64_t packed;
@@ -35,6 +37,9 @@ static void control(HvXhci *x, uint8_t type, uint8_t request, uint16_t value, ui
     write_trb(RING + 16, DATA, length, 3u << 10 | 1u << 16);
     write_trb(RING + 32, 0, 0, 4u << 10);
     x->pci.bar_write(&x->pci, 0, 0x2000 + 3 * 4, 1, 4);
+}
+static void control(HvXhci *x, uint8_t type, uint8_t request, uint16_t value, uint16_t length) {
+    control_as(x, 3, type, request, value, length); /* the port-4 touchscreen */
 }
 static void receive(HvXhci *x, const uint8_t expected[HV_TS_REPORT_LEN]) {
     prepare_slot(x, 3); /* the touchscreen is the fourth device, after keyboard, trackpad and pointer */
@@ -61,17 +66,20 @@ int main(void) {
     setenv("HV_USB_TOUCHSCREEN", "0", 1);
     HvXhci *off = hv_xhci_create(&machine, &bus);
     assert(off && !off->ts_enabled);
-    assert((off->pci.bar_read(&off->pci, 0, 4, 4) >> 24) == 2);
-    assert(((off->pci.bar_read(&off->pci, 0, 0x808, 4) >> 8) & 255) == 2);
+    /* Three ports without the optional touchscreen (keyboard, port 2, the absolute
+       pointer), four with it. The assertion here said two until the fork's absolute
+       pointer took port 3 and the touchscreen moved to port 4. */
+    assert((off->pci.bar_read(&off->pci, 0, 4, 4) >> 24) == 3);
+    assert(((off->pci.bar_read(&off->pci, 0, 0x808, 4) >> 8) & 255) == 3);
     uint8_t up[HV_TS_REPORT_LEN] = {1};
     assert(!hv_xhci_touchscreen_report(off, up));
     assert(!hv_xhci_touchscreen_connect(off, 1));
     setenv("HV_USB_TOUCHSCREEN", "1", 1);
     HvXhci *x = hv_xhci_create(&machine, &bus);
     assert(x && x->ts_enabled);
-    assert((x->pci.bar_read(&x->pci, 0, 4, 4) >> 24) == 3);
-    assert(((x->pci.bar_read(&x->pci, 0, 0x808, 4) >> 8) & 255) == 3);
-    assert(x->pci.bar_read(&x->pci, 0, 0x460, 4) & 1);
+    assert((x->pci.bar_read(&x->pci, 0, 4, 4) >> 24) == 4); /* the fourth port is the touchscreen */
+    assert(((x->pci.bar_read(&x->pci, 0, 0x808, 4) >> 8) & 255) == 4);
+    assert(x->pci.bar_read(&x->pci, 0, 0x470, 4) & 1);
 
     control(x, 0x80, 6, 0x0100, 18);
     assert(memory[0x5000] == 18 && memory[0x5001] == 1);
@@ -128,27 +136,27 @@ int main(void) {
     assert(hv_xhci_touchscreen_report(x, down));
     assert(hv_xhci_touchscreen_connect(x, 0));
     hv_xhci_poll(x);
-    assert(!(x->pci.bar_read(&x->pci, 0, 0x460, 4) & 1));
+    assert(!(x->pci.bar_read(&x->pci, 0, 0x470, 4) & 1));
     assert(x->ts_state[31] == 0 && x->ts_rhead == x->ts_rtail);
     assert(!hv_xhci_touchscreen_report(x, down));
     x->pci.bar_write(&x->pci, 0, 0x40, 2, 4);
-    assert(!(x->pci.bar_read(&x->pci, 0, 0x460, 4) & 1));
+    assert(!(x->pci.bar_read(&x->pci, 0, 0x470, 4) & 1));
     assert(hv_xhci_touchscreen_connect(x, 1));
     hv_xhci_poll(x);
-    assert(x->pci.bar_read(&x->pci, 0, 0x460, 4) & 1);
+    assert(x->pci.bar_read(&x->pci, 0, 0x470, 4) & 1);
     assert(hv_xhci_touchscreen_report(x, up)); receive(x, up);
     /* An identical request must not manufacture a second port change. */
-    x->pci.bar_write(&x->pci, 0, 0x460, (1u << 9) | (1u << 17), 4);
+    x->pci.bar_write(&x->pci, 0, 0x470, (1u << 9) | (1u << 17), 4);
     assert(hv_xhci_touchscreen_connect(x, 1)); hv_xhci_poll(x);
-    assert(!(x->pci.bar_read(&x->pci, 0, 0x460, 4) & (1u << 17)));
+    assert(!(x->pci.bar_read(&x->pci, 0, 0x470, 4) & (1u << 17)));
     setenv("HV_USB_TOUCHSCREEN_DELAYED", "1", 1);
     HvXhci *delayed = hv_xhci_create(&machine, &bus);
     unsetenv("HV_USB_TOUCHSCREEN_DELAYED");
     assert(delayed && delayed->ts_enabled && !delayed->ts_connected);
-    assert((delayed->pci.bar_read(&delayed->pci, 0, 4, 4) >> 24) == 3);
+    assert((delayed->pci.bar_read(&delayed->pci, 0, 4, 4) >> 24) == 4);
     assert(!hv_xhci_touchscreen_report(delayed, up));
     assert(hv_xhci_touchscreen_connect(delayed, 1)); hv_xhci_poll(delayed);
-    assert(delayed->pci.bar_read(&delayed->pci, 0, 0x460, 4) & 1);
+    assert(delayed->pci.bar_read(&delayed->pci, 0, 0x470, 4) & 1);
     control(delayed, 0xa1, 1, 0x0303, 3);
     assert(delayed->slots[3].ep[1].dequeue == RING && memory[0x5000] == 0xcc);
     assert(delayed->ts_ep0_waiting && !delayed->ts_mapped);
@@ -166,10 +174,52 @@ int main(void) {
     /* A guest that stops servicing its IN ring cannot hold teardown forever. */
     delayed->ts_release_limit_ns = 1; hv_xhci_poll(delayed);
     assert(!hv_xhci_touchscreen_connected(delayed));
+    /* Port 2 as a touch screen. Its digitizer's report descriptor is 675 bytes, so
+       endpoint 0 has to return all of it: a 512-byte reply was a short packet with the
+       descriptor cut mid-collection, and the guest's HID driver then had nothing to
+       parse - neither the contacts nor the absolute-mouse face declared after them. */
+    HvXhci *pt = hv_xhci_create(&machine, &bus);
+    assert(pt);
+    hv_xhci_set_pointer_mode(pt, HV_XHCI_POINTER_TOUCHSCREEN);
+    assert(pt->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN);
+    control_as(pt, 1, 0x80, 6, 0x0200, 34);
+    uint16_t pt_size = memory[0x5000 + 25] | memory[0x5000 + 26] << 8;
+    assert(pt_size > 512);
+    control_as(pt, 1, 0x81, 6, 0x2200, pt_size);
+    assert(memory[0x5000] == 0x05 && memory[0x5001] == 0x0d && memory[0x5003] == 0x04);
+    assert(memory[0x5000 + pt_size - 1] == 0xc0); /* the last collection closes */
+    int mouse_face = 0;
+    for (int i = 0; i + 1 < pt_size; i++) if (memory[0x5000 + i] == 0x85 && memory[0x5000 + i + 1] == 0x08) mouse_face = 1;
+    assert(mouse_face); /* report 0x08, the absolute pointer the guest can always use */
+
+    /* By default port 2 sends that absolute-pointer face, because the digitizer's
+       contacts need a display UUID only the guest's helper can write. */
+    assert(!pt->native_touch);
+    hv_xhci_touch(pt, 1, 0, 20000, 8000, 100);
+    assert(pt->tp_rtail - pt->tp_rhead == 1);
+    const uint8_t *face = pt->tp_reports[pt->tp_rhead % HV_TP_REPORTS];
+    assert(pt->tp_rlen[pt->tp_rhead % HV_TP_REPORTS] == 7);
+    assert(face[0] == 0x08 && face[1] == 0x00); /* placing the pointer is not a click */
+    assert(face[2] == (20000 & 0xff) && face[3] == (20000 >> 8));
+    assert(face[4] == (8000 & 0xff) && face[5] == (8000 >> 8));
+    /* A lift is still an absolute place, not the origin: the report repeats it. */
+    hv_xhci_touch(pt, 1, 2, 0, 0, 120);
+    face = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
+    assert(face[0] == 0x08 && face[2] == (20000 & 0xff) && face[4] == (8000 & 0xff));
+
+    /* With the guest's helper ready port 2 sends the ten-slot contact report instead,
+       at its full declared length every time - a short report for one finger is one the
+       guest's driver drops. */
+    hv_xhci_set_native_touch(pt, 1);
+    hv_xhci_touch(pt, 2, 0, 100, 200, 200);
+    const uint8_t *contacts = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
+    assert(pt->tp_rlen[(pt->tp_rtail - 1) % HV_TP_REPORTS] == HV_PT_REPORT_LEN);
+    assert(contacts[0] == 0x0d && contacts[1] == 1 && contacts[4] == 3);
+
     unsetenv("HV_USB_TOUCHSCREEN");
     HvXhci *normal = hv_xhci_create(&machine, &bus);
     assert(normal && normal->ts_enabled && !normal->ts_connected);
-    assert((normal->pci.bar_read(&normal->pci, 0, 4, 4) >> 24) == 3);
+    assert((normal->pci.bar_read(&normal->pci, 0, 4, 4) >> 24) == 4);
     puts("USB touchscreen: descriptors, transfers, lifts, validation, overflow, reset, hot-plug and watchdog passed");
     return 0;
 }

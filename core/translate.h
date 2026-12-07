@@ -48,6 +48,9 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg);
 /* Allocate a block slot in seg (exposed for replay/population paths). */
 HvBlock *hv_alloc_block_in_seg(HvMachine *m, uint32_t seg);
 uint32_t hv_translate_last_words(void);
+/* The emitter as a value to put in the cache's fingerprint: the stamp of this file's own source, so
+   a build whose emitter changed never replays a plan a different emitter made. */
+const char *hv_translate_emitter_stamp(void);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 

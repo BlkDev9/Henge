@@ -1,10 +1,21 @@
 # Persistent translation cache
 
 Henge can keep the code it translated for a guest and place it again on the next boot, so the
-instructions a boot runs first are not decoded and emitted a second time. It is off unless a path
-is given to it, and it is a cache: a block it cannot vouch for is translated as usual.
+instructions a boot runs first are not decoded and emitted a second time. It is a cache: a block it
+cannot vouch for is translated as usual. Henge itself turns it on, at `Documents/tmp.cache`; off a
+Mac it waits for a path, because there is no one directory a bench's cache belongs in.
 
 ## Turning it on
+
+In the app nothing needs doing: `ios/Henge/EngineTuning.swift` sets `HV_TRANS_CACHE` to
+`Documents/tmp.cache` on every start. A line in `henge-env.txt` still comes last, and an empty value
+turns it off:
+
+```
+HV_TRANS_CACHE=
+```
+
+Off the app, or to put the file somewhere else:
 
 ```sh
 HV_TRANS_CACHE=/path/to/trans.cache
@@ -14,28 +25,33 @@ HV_TRANS_CACHE=/path/to/trans.cache
 Henge, a line in `Documents/henge-env.txt` is passed to the engine, so the Mac's name can carry it:
 
 ```
-HV_TRANS_CACHE=/var/mobile/Documents/trans.cache
+HV_TRANS_CACHE=/var/mobile/Documents/tmp.cache
 ```
 
 The log says what happened at both ends:
 
 ```
-hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/Documents/trans.cache
-hengevm: trans cache: wrote 23118 plans (18.4 MB) to /var/mobile/Documents/trans.cache
+hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/Documents/tmp.cache
+hengevm: trans cache: wrote 23118 plans (18.4 MB) to /var/mobile/Documents/tmp.cache
 ```
 
 ## What it stores
 
 A plan is what `hv_translate_emit` produced for one block, before `hv_translate_place` patched
 anything: the hot part's words, the cold part's (with the literal pool), the branches between the
-two parts, and the chainable exits with where each goes. Placing a plan is the second half of
-translation, run again; the first half -- decoding the guest, choosing what to emit -- does not
-happen.
+two parts, and the chainable exits with where each goes. Replaying one fills the emitter's buffers
+and returns, so the caller's placement -- patching, chaining, the slot a chain goes through -- runs
+exactly once, as it does for a fresh translation. It used to place here as well, which cost two
+copies of every replayed block in the JIT region and wrote the first placement's patched words back
+into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
 Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
 region's host pointer and its per-page code map) are written as an offset and the region's index,
-and placement turns them back into this run's pointers. A block whose pool holds an address the
-format cannot move -- code in the JIT region itself -- is not cached at all.
+and placement turns them back into this run's pointers. The address of the slot an exit chains
+through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
+writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
+not the one the plan was recorded with. A block whose pool holds an address the format cannot move
+-- code in the JIT region itself -- is not cached at all.
 
 ## What makes an entry usable
 
@@ -48,6 +64,9 @@ was translated for: the same virtual address in the same physical page.
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
 The per-block hash cannot see that case: the same bytes translated by a different emitter.
+`hv_translate_emitter_stamp` (`__TIMESTAMP__` of `core/translate.c`) is part of the fingerprint too,
+so an emitter change refuses the file even when nobody bumped the format string -- which is how a
+file written before replay stopped placing its own plan went on being replayed after that fix.
 
 ## When it is used
 
@@ -60,17 +79,76 @@ A full flush keeps the plans: a plan is the translation of a page's bytes, and t
 because the JIT region was emptied. Replayed blocks are re-chained to the same targets as fresh
 ones, and their exit slots are handed out again -- a slot number means nothing across a boot.
 
-## Bounds
+## Reading it
 
-The cache holds 65536 entries and 24 MB of plans per boot; recording stops when either is full, so
-what is kept is what a boot translated first. The arena's size is also the file's: about 24k plans
-for an ordinary mix of blocks. The two are `hv_trans_cache_init`'s arguments in `core/machine.c`.
+A load maps the file (`MAP_PRIVATE`) instead of reading it. The plans are then a view of the file's
+own pages: a start costs no 24 MB read and no 24 MB of heap, and a plan is faulted in when it is
+first replayed. Making room writes into that mapping, so a page it compacts is copied once and the
+rest stay the file's. A file smaller than the arena `HV_TRANS_CACHE_MB` asks for is read into that
+arena instead, because a small file must not cap what the boot can record -- and a loaded cache gets
+entry headroom (an eighth more, plus 256) so that recording does not start by evicting.
+
+## Writing it out
+
+The file is written beside itself and renamed over itself, so a write that is cut short (a kill,
+jetsam, a device shutting down mid-write) leaves the previous cache whole instead of truncated. It is
+written:
+
+- when the machine ends (`hv_machine_free`), unless no dump path was given;
+- every `HV_TRANS_CACHE_SAVE_SEC` seconds while the Mac runs (300 by default, `0` for only at the end);
+- when the app goes to the background (`henge_vm_trans_cache_save`), because iOS can kill a
+  backgrounded app without the engine's own stop path ever running.
+
+The dump copies the entries and the arena under the cache's lock and writes the copy, so a 24 MB write
+does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
+done. The blobs are written grouped by guest page and VA rather than in translation order, so the
+plans one page owns are one file page apart when the next load maps them; the entry table keeps its
+own order and each entry's offset follows its blob.
+
+## Bounds, and what happens when they are reached
+
+The cache holds 65536 entries and 24 MB of plans per boot (`HV_TRANS_CACHE_MB` changes the arena); the
+file is the arena. A boot that first fills it cannot keep anything more once full, so making room
+matters: a full cache drops the oldest plans **nothing replayed this boot**, then compacts the arena and
+builds the lookup index again, and only if that was not enough does it drop the oldest of the ones it
+did replay. It frees a quarter of the arena at a time, so this is not paid for on every plan. What a
+second boot keeps is therefore what it used, not what the first boot happened to run first -- which was
+the whole point of keeping it.
+
+What gets recorded is filtered for the same reason. A boot translates about 4M blocks and the default
+arena holds about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
+of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
+has not been translated before in the current window is recorded only while the arena is under half full:
+a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. The
+window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
+means "translated twice since the last turn-over", not "ever".
+
+Fix a file that a new emitter cannot read by deleting it: a cache from another fingerprint is refused
+whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a
+wrong translation.
+
+## What the log should say
+
+```
+hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/tmp.cache
+...
+  trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, 61%, 219 translated/s
+...
+hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache
+```
+
+The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
+from it each second, and what share of that interval's translations that was. A second boot whose
+share is near zero while the file is not empty is the measurement that says the file is not paying
+for itself on that guest.
 
 ## What is not tested here
 
-The format, the hash, the index, a file from another emitter and a damaged file are covered by
-`tests/test_trans_cache.c`. Placement from a plan runs on the same path as placement of a fresh
-translation and is not exercised without an arm64 host: the sandbox this was written in can
-syntax-check `core/translate.c` and compile the cache, not run a guest. A boot with the cache on,
-then a second boot, and the two log lines above with the second boot translating less, is the
-measurement that says whether it is worth its file.
+The format, the hash, the index, a file from another emitter, a damaged file, making room when the
+arena is full, the file being replaced whole, a mapped load whose plans still read back, plans
+written grouped by page, recording into a mapped cache, and a file smaller than the configured arena
+(all of it and none of it) are covered by `tests/test_trans_cache.c`. Placement
+from a plan runs on the same path as placement of a fresh translation and is not exercised without an
+arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
+not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the
+second boot translating less, is the measurement that says whether it is worth its file.

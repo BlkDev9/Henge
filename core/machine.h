@@ -48,6 +48,11 @@ typedef struct HvMmio {
     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
 } HvMmio;
 
+/* The busiest MMIO addresses this interval, hashed by physical address: which device, and which of its registers,
+   the guest is polling. The stats line names them. */
+#define HV_MMIO_SKETCH 64
+typedef struct { uint64_t pa, n; } HvMmioHit;
+
 typedef struct HvBlock {
     uint64_t va, pa;
     struct HvBlock *next;
@@ -89,7 +94,8 @@ typedef struct HvStats {
     uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
     uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
     uint64_t evict_hurried;   /* visits that did the rest of the eviction in one go: the writer had no room to run in */
-    uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines */
+    uint64_t evict_phase[4];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines;
+                                 the walk of the incoming bitmap that builds the list (evict_scan) */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -148,6 +154,7 @@ typedef struct HvStats {
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
+    uint64_t cache_replays;   /* blocks placed from the persistent translation cache instead of being emitted */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
@@ -347,6 +354,7 @@ typedef struct HvMachine {
     HvRam *main_ram;     /* the largest region: guest RAM */
     HvMmio mmio[HV_MAX_MMIO];
     int nmmio;
+    HvMmioHit mmio_hits[HV_MMIO_SKETCH];
 
     HvJitRegion jit;
     HvTransCache trans_cache;  /* persistent translation cache (phase 3: every block's plan, placed again on the next boot) */
@@ -409,15 +417,20 @@ typedef struct HvMachine {
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
     uint32_t *slot_free, nslot_free, slot_take;
     /* An eviction is spread over visits, the guest running between them (hv_evict_blocks): where it has got to, and
-       its pace. The first visit does everything that keeps a CPU from entering the segment except the exits chained
-       into it; the visits after it send those back to their stubs, and then free the segment's own exits' slots. The
-       ring keeps the writer out of the segment until all of that is done (hv_jit_evict_done), which is what makes
-       those last two parts sliceable. Only the CPU in stop_the_world writes these; the dispatcher reads evict_state
-       and evict_resume_at to ask for the next visit. */
+       its pace. The first visit does everything that keeps a CPU from entering the segment; the visits after it walk
+       its incoming bitmap for the exits chained into it (evict_scan), send those back to their stubs
+       (evict_unchain), and then free the segment's own exits' slots (evict_drain). The ring keeps the writer out of
+       the segment until all of that is done (hv_jit_evict_done), which is what makes those parts sliceable. Only the
+       CPU in stop_the_world writes these; the dispatcher reads evict_state and evict_resume_at to ask for the next
+       visit. */
     int evict_state;             /* 0: none, 1: between the unchaining visits, 2: between the slot visits */
     uint32_t evict_seg;          /* the segment being taken back */
-    uint32_t evict_inc_at;       /* next word of its incoming bitmap to walk */
-    uint32_t evict_inc_n;        /* the words this eviction owns (the bitmap's used prefix when it began) */
+    uint32_t evict_scan_at;      /* next word of its incoming bitmap the scan has to read */
+    uint32_t evict_scan_words;   /* the words that scan owns (the bitmap's used prefix when it began) */
+    int evict_scan_done;         /* the scan read them all: evict_inc_n is the work list's length from here */
+    uint32_t evict_n;            /* entries the scan has found (its list, before evict_bucket groups it) */
+    uint32_t evict_inc_at;       /* next entry of that list the unchain has to undo */
+    uint32_t evict_inc_n;        /* entries in it (0 until the scan is done) */
     uint32_t evict_slots_at;     /* next entry of seg_slots[evict_seg] to free */
     uint32_t evict_slots_n;      /* the entries this eviction owns (later ones are new code in the segment) */
     uint64_t evict_resume_at;    /* host time the next visit is due */
@@ -470,6 +483,9 @@ static inline HvStats *hv_cpu_stats(HvCpu *cpu) {
 }
 
 /* The machine's counters plus every CPU's own (the keyed tables small_at and flush_pc are the machine's alone). */
+/* Write the persistent translation cache to `path` now (see trans_cache.h). A no-op that returns
+   -1 when no dump path was given to this machine: recording only runs when one was. */
+int hv_machine_trans_cache_save(HvMachine *m, const char *path);
 void hv_stats_total(const HvMachine *m, HvStats *out);
 /* Blocks entered so far, every CPU's. */
 uint64_t hv_stats_blocks(const HvMachine *m);
@@ -577,7 +593,8 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_COUNT };extern int hv_knob[HV_K_COUNT];
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_COUNT };
+extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
 extern uint32_t *hv_smc_counts;

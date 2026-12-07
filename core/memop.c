@@ -344,9 +344,54 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             }
         }
         if (rc) {
-            if (cpu->m->log)
-                fprintf(stderr, "unmapped %s: pa %llx (va %llx) size %u pc %llx\n", write ? "write" : "read",
-                        (unsigned long long)pa, (unsigned long long)va, chunk, (unsigned long long)pc);
+            /* A guest that keeps storing through a bad pointer reaches here every time: the
+               interrupt vector's own stack, a null x0's -0x50, a kernel-half address with the MMU
+               off (pa == va then, the walk being flat). One line each is how a fault loop writes a
+               gigabyte of log -- the same flood the undefined report had -- so the first few print
+               in full and after that the count stands in, one line per 2^20. */
+            if (cpu->m->log) {
+                static uint64_t unmapped; /* reads and writes together: it is the loop that matters */
+                uint64_t n = __atomic_add_fetch(&unmapped, 1, __ATOMIC_RELAXED);
+                if (n == 1) {
+                    /* The first one in a boot is the one worth reading: a guest that dereferences a
+                       NULL pointer says so once and then repeats for ever. "unmapped" says what the
+                       access was, not why the pointer was NULL, so the first records the state a
+                       bring-up needs -- the translation regime it ran under, the vectors, the
+                       registers the address was built from, and the instructions that led to it.
+                       Bounded to one report; the repeats below are counted, not printed. */
+                    fprintf(stderr, "unmapped: first this boot: %s pa %llx va %llx size %u pc %llx el%u\n"
+                                    "  sctlr %llx vbar %llx ttbr0 %llx ttbr1 %llx tcr %llx sp %llx lr %llx\n"
+                                    "  x0 %llx x1 %llx x2 %llx x3 %llx x4 %llx x5 %llx x6 %llx x7 %llx\n",
+                            write ? "write" : "read", (unsigned long long)pa, (unsigned long long)va, chunk,
+                            (unsigned long long)pc, cpu->el, (unsigned long long)cpu->sctlr_el1,
+                            (unsigned long long)cpu->vbar_el1, (unsigned long long)cpu->ttbr0_el1,
+                            (unsigned long long)cpu->ttbr1_el1, (unsigned long long)cpu->tcr_el1,
+                            (unsigned long long)cpu->sp, (unsigned long long)cpu->x[30],
+                            (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
+                            (unsigned long long)cpu->x[2], (unsigned long long)cpu->x[3],
+                            (unsigned long long)cpu->x[4], (unsigned long long)cpu->x[5],
+                            (unsigned long long)cpu->x[6], (unsigned long long)cpu->x[7]);
+                    uint8_t words[32];
+                    uint64_t cpa = 0;
+                    if (pc >= 32 && hv_mmu_access(cpu, pc - 32, HV_ACC_EXEC, cpu->el, &cpa) == 0 &&
+                        hv_phys_read(cpu->m, cpa, words, sizeof words) == 0) {
+                        fprintf(stderr, "  code ending at pc:");
+                        for (int i = 0; i < 8; i++) {
+                            uint32_t w = (uint32_t)words[i * 4] | (uint32_t)words[i * 4 + 1] << 8 |
+                                         (uint32_t)words[i * 4 + 2] << 16 | (uint32_t)words[i * 4 + 3] << 24;
+                            fprintf(stderr, " %08x", w);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+                if (n <= 4)
+                    fprintf(stderr, "unmapped %s: pa %llx (va %llx) size %u pc %llx el%u\n", write ? "write" : "read",
+                            (unsigned long long)pa, (unsigned long long)va, chunk, (unsigned long long)pc, cpu->el);
+                else if ((n & ((1u << 20) - 1)) == 0)
+                    fprintf(stderr, "unmapped: %llu so far, the last a %s of %u at va %llx pc %llx el%u\n",
+                            (unsigned long long)n, write ? "write" : "read", chunk, (unsigned long long)va,
+                            (unsigned long long)pc, cpu->el);
+            }
             hv_raise_abort(cpu, 0, va, HV_FSC_EXTERNAL, write, 0, pc);
             return 1;
         }

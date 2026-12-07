@@ -774,12 +774,15 @@ void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) {
    by <uptime>s" in bursts, its display timer re-arms at once, and the Mac spends minutes at a time switching threads
    (on an iPhone, 20-48K interrupts and 40-80K process switches a second where a calm Mac has 3-7K). Without event 8
    a video wallpaper stops when nothing else draws. Sent at the mode's rate (HV_HZ). HV_PVG_VBLANK=0: neither, as before. */
-static void vblank(HvPvgLite *p) {
-    if (!p->vblank_enabled || !p->display_pa) return;
+/* Returns when the next refresh is due on the host's clock (mach ticks), 0 when this device has no
+   refresh to keep time for. host/vm.c's thread sleeps until then: the refresh used to be a poll
+   twice a period, which is 2,000 wakeups a second doing nothing on a phone. */
+static uint64_t vblank(HvPvgLite *p) {
+    if (!p->vblank_enabled || !p->display_pa) return 0;
     uint64_t now = mach_absolute_time();
-    if (now < p->next_vblank) return;
+    if (now < p->next_vblank) return p->next_vblank;
     uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
-    if (!d) return;
+    if (!d) return 0;
     /* Use the mode this guest sees, including the mode in a restored display page. */
     uint32_t hz = __atomic_load_n((uint32_t *)(d + 0x214), __ATOMIC_ACQUIRE) >> 16;
     /* The display is handed this poll's own time at +68, and the next refresh is due one period after it.
@@ -797,15 +800,24 @@ static void vblank(HvPvgLite *p) {
     p->next_vblank = now + 24000000ull / (hz ? hz : 60);
     /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at this refresh. */
     __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
-    if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
+    if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return p->next_vblank;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
     hv_gicv3_pend(p->gic, p->gfx_irq);
+    return p->next_vblank;
 }
+
+/* The display's refresh, on its own beat: host/vm.c's kicker thread calls this every millisecond,
+   whatever the guest's CPUs are doing. It used to run only from hv_pvg_lite_poll, i.e. from CPU 0's
+   tick -- which arrives when CPU 0 comes back to the dispatcher. A CPU translating through a burst of
+   new code is away for milliseconds at a time, so the refreshes bunched and drifted by exactly as
+   much as translation took, and WindowServer, which times its frames from the time this writes at
+   +68, presented 15-25 frames a second where the mode asked for 60 or 120. The refresh is a clock,
+   not device work: it belongs to the thread that is not translating. */
+uint64_t hv_pvg_lite_refresh(HvPvgLite *p) { return p ? vblank(p) : 0; }
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
-    vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;

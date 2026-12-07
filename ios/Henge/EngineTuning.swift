@@ -159,6 +159,11 @@ enum EngineTuning {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+        // Translated code kept between boots (docs/trans-cache.md): each start replays what the last
+        // one translated instead of decoding it again, and the engine writes it out while the Mac
+        // runs, so a killed app keeps it too. It was opt-in offline and never on inside the app, so
+        // this is what turns it on. henge-env.txt still wins last: an empty HV_TRANS_CACHE= turns it off.
+        env["HV_TRANS_CACHE"] = docs.appendingPathComponent("tmp.cache").path
         let extra = lines(d.string(forKey: extraKey) ?? "", docs: docs)
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */

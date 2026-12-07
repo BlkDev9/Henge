@@ -35,6 +35,13 @@
 #define HV_TP_FINGERS 10
 #define HV_TP_REPORTS 64
 #define HV_TP_REPORT_LEN (12 + 9 * HV_TP_FINGERS) /* report ID 2: 12-byte prefix, N x 9-byte fingers */
+/* Port 2 can also be a precision-touch screen (Mac's Pointer = Touch screen): a standard
+   HID digitizer with ten contacts, X and Y in 0..32767, plus an absolute-mouse face. */
+#define HV_PT_CONTACTS 10
+#define HV_PT_UNITS 32767
+#define HV_PT_REPORT_LEN (4 + 6 * HV_PT_CONTACTS) /* report ID 0x0d */
+/* What the guest sees on port 2's pointer device. */
+enum { HV_XHCI_POINTER_TRACKPAD = 0, HV_XHCI_POINTER_TOUCHSCREEN = 1 };
 
 typedef struct HvXhciRing {
     uint64_t dequeue; /* guest PA of the next TRB */
@@ -87,6 +94,12 @@ typedef struct HvXhci {
     uint8_t tp_scroll_moves; /* consecutive hardware scroll moves at the tail, capped at two */
     uint32_t tp_rhead, tp_rtail;
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
+    int pointer_mode;  /* HV_XHCI_POINTER_*: what port 2 is (kept across a guest reset) */
+    int native_touch;  /* port-2 touch screen: 1 the guest delivers the contacts itself */
+    /* Where the absolute-pointer face last put the Mac's pointer, 0..HV_PT_UNITS. An
+       absolute report carries a place, not a move, so a lift has to repeat the place
+       the finger left or the Mac's pointer would jump to the screen's top left. */
+    int pt_last_x, pt_last_y;
     uint64_t tp_delivered;
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
@@ -112,6 +125,12 @@ typedef struct HvXhci {
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
+/* Any thread: what the guest finds on port 2. */
+void hv_xhci_set_pointer_mode(HvXhci *x, int mode);
+int hv_xhci_pointer_mode(HvXhci *x);
+/* Any thread, port-2 touch screen mode: 1 sends the digitizer's contacts, 0 the
+   absolute-pointer face that needs no display association. */
+void hv_xhci_set_native_touch(HvXhci *x, int native);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */

@@ -507,8 +507,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         put(e, 0x910001efu | offset << 10); /* add x15, x15, #offset */
     }
     put(e, BR_X(15));
-    put(e, (uint32_t)(uintptr_t)slot);
-    put(e, (uint32_t)((uintptr_t)slot >> 32));
+    /* The slot's address, left for placement (hv_translate_place): it is the one host address in the
+       emitted words that is not in the pool, and the words are what the cache keeps. */
+    put(e, 0);
+    put(e, 0);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
     if (xa) {
@@ -2223,7 +2225,16 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
+/* What the cache's whole-file fingerprint carries about the emitter itself. __TIMESTAMP__ is this
+   file's modification time, baked into the build: a build whose emitter changed refuses the file
+   instead of replaying words the code no longer agrees with -- which is what a hand-bumped
+   HV_TRANS_CACHE_FORMAT only does when somebody remembers. Across reboots of one install the value
+   is the same, which is the case a cache has to survive; a rebuild writes a new cache. */
+const char *hv_translate_emitter_stamp(void) { return __TIMESTAMP__; }
+
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    /* Decoding again: whatever the buffer held, it is no longer a plan from the cache. */
+    E.replaying = 0;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if (hv_knob[HV_K_GROUPS]) {
@@ -2364,6 +2375,13 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     HvTransCache *c = &m->trans_cache;
     if (!c->recording || e->replaying || !c->arena) return;
     if (!b->ninsns || c->count >= c->capacity) return;
+    /* What the arena holds should be what comes back. The ring hands over a 64 MiB segment every ten seconds or
+       so of a boot, and the default 24 MB arena holds about 46K plans -- a second or two of translation -- so
+       recording every block kept the newest sliver of the boot and dropped the rest: henge.log (build 575f06d,
+       2026-12-05) recorded 9.48M plans and dropped 9.48M in 300 s. So a block not translated before in this window
+       is recorded only while the arena is under half full, where a cold boot still leaves a file of what it
+       translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). */
+    if (c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
@@ -2398,9 +2416,19 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     hv_trans_cache_add_plan(c, &entry, &p);
 }
 
+/* Where an exit stub keeps the two things hv_chain_thunk reads through x7: the address of the slot
+   it chains with, and the target's guest VA. put_branch_exit gives the adr an alignment word when
+   the stub started on an even word, so the data is the third or fourth word along. */
+static uint32_t *stub_data(Emit *e, uint32_t stub, int cold) {
+    return (cold ? e->cold : e->hot) + stub + 3u + ((stub & 1u) ? 0u : 1u);
+}
+
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     record_plan(m, b);
+    /* One placement consumes the plan flag: after this the buffer is either placed or abandoned,
+       and placement has patched its words, so they must never be written to the cache again. */
+    e->replaying = 0;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
     if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
@@ -2437,6 +2465,15 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (e->site[k].has_cond && hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at)))
             e->site[k].patched = 1;
         if (m->stats_interval) m->stats.chained_early++;
+    }
+    /* The slot each stub chains through, which the emitter left zero: a host address cannot be in
+       what the cache keeps, and a replayed block is placed with a slot replay took for it, not the
+       one its plan was recorded with. Written into the copy that is about to go to the JIT. */
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t *w = stub_data(e, e->site[k].stub, e->site[k].stub_cold);
+        uint64_t at = (uint64_t)(uintptr_t)&m->slots[e->site[k].slot];
+        w[0] = (uint32_t)at;
+        w[1] = (uint32_t)(at >> 32);
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
@@ -2512,15 +2549,19 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
                HV_TRANS_CACHE_MAX_RELS == MAX_RELS && HV_TRANS_CACHE_MAX_SITES == MAX_OOL,
                "the cache's limits are the emitter's buffers");
 
-/* Phase 3, the reading half: place a cached plan instead of decoding and emitting again. The
-   caller matched the block's bytes (their hash), VA, PA and flags against the entry, so a plan
-   can never place code for a page that holds something else, and a block is only replayed at the
-   address it was translated for. Returns 0 when the block is placed, 1 when nothing is cached for
-   it (translate it), -1 when placement failed: the JIT region is full, and the caller flushes or
-   evicts as it would for a fresh translation. */
-int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+/* Phase 3, the reading half: fill the emitter's buffers from a cached plan instead of decoding and
+   emitting again. The caller matched the block's bytes (their hash), VA, PA and flags against the
+   entry, so a plan can never place code for a page that holds something else, and a block is only
+   replayed at the address it was translated for.
+
+   This does not place anything: the caller places what is in the buffer exactly as it places a
+   fresh translation. It used to place here as well, and the caller placed the same words a second
+   time -- two copies of every replayed block in the JIT region (a region that already fills in
+   minutes), and the second placement's record_plan then wrote the first placement's patched words
+   into the cache: a chain into another block's host address, which the next boot would replay and
+   jump to. Returns 0 when the buffer now holds the plan, 1 when nothing is cached for it. */
+static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
-    if (!c->count || !c->arena || avail == 0) return 1;
     int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
     if (idx < 0) return 1;
     const HvTransCacheEntry *entry = &c->entries[idx];
@@ -2550,23 +2591,39 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
     e->pool_at = p.pool_at;
     e->npool = p.npool;
     e->nrel = p.nrel;
-    e->nsite = 0;
+    e->nsite = p.nsite;
     e->flat = p.flat;
-    e->replaying = 1;
-    for (uint32_t k = 0; k < p.nsite; k++) {
-        uint32_t slot = slot_take(m);
-        if (slot == ~0u) break; /* out of slots: those exits stay unchained, as a fresh block's would */
-        e->site[k] = p.site[k];
-        e->site[k].slot = slot;
-        e->site[k].patched = 0; /* placement patches it again if it can chain it now */
-        e->nsite = k + 1;
-    }
-    int rc = hv_translate_place(m, b);
-    e->replaying = 0;
-    if (rc != 0) {
-        hv_translate_discard_slots(m);
-        return -1;
-    }
+    if (p.nsite) memcpy(e->site, p.site, (size_t)p.nsite * sizeof *e->site);
+    /* Something asked for these bytes again: what makes room keeps this plan. */
+    c->entries[idx].used = 1;
     b->ninsns = entry->ninsns;
+    return 0;
+}
+
+int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    HvTransCache *c = &m->trans_cache;
+    if (!c->count || !c->arena || avail == 0) return 1;
+    /* The index, the entries and the arena are read together: an eviction on another CPU compacts
+       the arena, and a plan read across that move would be two halves of different plans. */
+    pthread_mutex_lock(&c->lock);
+    int rc = replay_fill(m, b, code, avail);
+    pthread_mutex_unlock(&c->lock);
+    if (rc != 0) return 1;
+    Emit *e = &E;
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t slot = slot_take(m);
+        if (slot == ~0u) {
+            /* A stub names a slot in its data, and placement can only name one it was given: with
+               no slot left this plan still has a stub for nothing, so translate the block fresh
+               instead (that path writes those exits without chaining when the slots are gone). */
+            e->nsite = k;
+            hv_translate_discard_slots(m);
+            e->replaying = 0;
+            return 1;
+        }
+        e->site[k].slot = slot;
+        e->site[k].patched = 0; /* placement chains it again if it can now */
+    }
+    e->replaying = 1;
     return 0;
 }

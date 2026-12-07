@@ -162,16 +162,35 @@ final class USBTouchTransport {
             mapper.prepareAttachment()
             try await setConnected(true)
             try await wait(for: "the touchscreen to attach") { !mapper.mapped }
+            // The guest's USB stack must have connected the device before the
+            // mapping can be acknowledged: the host refuses an acknowledgement
+            // for a device it has not yet enumerated.
+            try await wait(for: "the guest to connect the touchscreen") {
+                !(try await state().connected)
+            }
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
             try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
-            // The desktop also has to discover the newly associated service.
-            try await wait(for: "the desktop to adopt the touchscreen") {
-                !NSScreen.screens.contains(where: {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                        $0.touchCapabilities.contains(.multiTouch)
-                })
+            // The desktop also has to discover the newly associated service. This is the
+            // last gate and the only one nothing here can arrange: AppKit's capability
+            // report is how the desktop says it routed the digitizer to this display. Say
+            // what it reported when it never does, so the companion's log tells "not
+            // adopted" apart from "adopted, but the screen denies multi-touch".
+            do {
+                try await wait(for: "the desktop to adopt the touchscreen") {
+                    !NSScreen.screens.contains(where: {
+                        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                            $0.touchCapabilities.contains(.multiTouch)
+                    })
+                }
+            } catch {
+                let screens = NSScreen.screens.map { screen -> String in
+                    let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                    return "\(number):\(screen.touchCapabilities.contains(.multiTouch) ? "multi-touch" : "no multi-touch")"
+                }
+                NSLog("henge-touch: display \(displayID) was not adopted; screens \(screens.joined(separator: " "))")
+                throw error
             }
             active = true
         } catch {
@@ -180,12 +199,12 @@ final class USBTouchTransport {
         }
     }
 
-    /// Polls until `waiting` is false, with a four-second window for this phase.
+    /// Polls until `waiting` is false, with an eight-second window for this phase.
     /// The phase name goes into the timeout error, which the companion logs as
     /// `setup failed:`; that is what tells a slow teardown apart from a slow
     /// enumeration on the next run.
     private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
         while try await waiting() {
             guard ProcessInfo.processInfo.systemUptime < deadline else {
                 throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,

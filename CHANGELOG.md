@@ -6,6 +6,180 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
+- `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
+  27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.
+  A TTBR0 write of the value it already holds now returns without saving or restoring its branch-cache stash; `IAR1`
+  and `IAR0` read as spurious without the GIC lock when this CPU's line is clear (xnu reads IAR once more after every
+  handler), and a spurious EOI (1023) is dropped before the lock.
+- The stats line now names the busiest MMIO sites by device and offset (`hot mmio/s:`), so a register a device is
+  being polled through can be read off directly instead of inferred from `slow mem causes: mmio N/s`.
+- An eviction's unchain -- about 800 ms of a 64 MiB segment and the larger half of it -- is undone with the guest
+  running, under the translation lock, on the path `chain()` already uses to rewrite a live branch; the segment's
+  code is intact until the ring hands it over, and a CPU that meets it leaves by its stub, where the exit is
+  translated afresh. Only the slot reclaim (`evict_drain`) stops every CPU, so the stop is now the scan (about 30 ms)
+  and the drain (about 50 ms), not the whole eviction. `hv_evict_blocks` still finishes one for a caller that drives
+  it (the tests).
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. The touched files pass a syntax check against
+  stub Mach headers; the next phone log's `evictions` and `hot mmio/s` lines are what should settle them.
+
+### A surface's page runs are remapped at once, not one at a time on the frame worker
+- Stage Manager makes a surface for every window snapshot it draws, and a surface's pages are scattered in guest
+  memory: `henge.log` (build 69d5040) counted about 131 runs for one 2080x1018 snapshot, and each run is a
+  `vm_remap` syscall made on the GPU worker that also encodes the guest's frames. The runs are named first and,
+  when there are many, remapped together on a concurrent queue; small surfaces keep the sequential walk, where
+  dispatching costs more than it saves. The runs are disjoint, so they map the same pages either way, and the
+  worker still waits for all of them before it makes the buffer over them.
+
+### An eviction's longest stop was building its own work list, and is now spread over visits
+- The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every
+  CPU stopped (`evict_slice_us`). Building the list of exits chained into the segment from other segments was not
+  one of the sliced parts: it ran after phase 0's timer had closed, reading each slot's placement site in an array
+  80 MB away, 100-260K times for a segment. `henge.log` (build 575f06d, 2026-12-05) shows what that cost --
+  `longest 895.2 ms` over 32 evictions, against `blocks 37` ms of block dropping in all of them; the 15.1 s of
+  stopped time that session is the freeze the guest felt. The walk is now a phase of its own, sliced like the
+  unchain and the drain after it: each visit reads a few more words of the incoming bitmap, and what it finds is
+  grouped by the site's segment (pure array work, still in the visit that finishes the scan, so the rewrites to one
+  segment's code pages still happen together) before the chains are undone. The bitmap is left alone until the scan
+  is whole, because its bits are the work list; nothing can add one meanwhile, since the eviction's first visit has
+  already dropped the segment's blocks and emptied every cache that could chain into it. The stats line prints it
+  (`scan %.0f` beside `blocks`), so the next log says what is left of the longest stop.
+
+### The cache keeps the plans that come back, not the newest few thousand
+- A boot translates about 4M blocks and the default 24 MB arena holds about 46K plans -- a second or two of work --
+  so recording every block kept the newest sliver of the boot and dropped everything else: 9.48M plans recorded and
+  9.48M dropped in five minutes of `henge.log` (build 575f06d). A block that has not been translated before in the
+  current window is now recorded only while the arena is under half full, where a cold boot still leaves a file of
+  what it ran; past that the room goes to blocks that came back. "Came back" is `hv_trans_cache_hot`: a 1 MB
+  bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it means translated twice
+  since the last turn-over rather than ever. A collision only keeps a plan that may not have been wanted, and a
+  plan still has to match the guest bytes to run.
+
+### The cache keeps no host address, and a file that carries one is refused
+- The exit stub's data is `{&m->slots[slot], target VA}`, and the first of those is an address of
+  the run that emitted it -- the one host address in the emitted words that is not a pool value,
+  which `record_plan` moves. A plan kept it verbatim, so replaying one placed a stub that read its
+  chained target through the *recording* run's slot: `hv_chain_thunk` does `ldr x6, [x7]; ldr x15,
+  [x6]; br x15`, so the guest branched wherever that word happened to point. That is the `unmapped`
+  wedge after iBootStage1 (`pc` in the JIT region, reads at `pa a0`, writes at `pa -0x50`, about
+  13M exceptions a second), and it happened on a boot whose cache file did not exist at all: a plan
+  this boot recorded, for a block the JIT then dropped, is replayed by the same boot. The same
+  build with `HV_TRANS_CACHE=` boots. The emitter now leaves those two words zero and
+  `hv_translate_place` writes the slot it gave that exit, so a replayed block's stub names the slot
+  replay took for it.
+- `HV_TRANS_CACHE_VERSION` is 5, so a version 4 file (its stubs hold that slot address) is refused
+  whole, as a version 3 file (whose blocks can hold the second placement's patched words, a branch
+  to a host address of that run) already was. A replay that cannot take a slot for one of its sites
+  is abandoned for a fresh translation, because a stub with no slot has nothing to name.
+- The fingerprint now also carries `hv_translate_emitter_stamp`, `__TIMESTAMP__` of
+  `core/translate.c`. Bumping the format string is something an author has to remember on every
+  change to the emitter, and this is not: a rebuild that changed it refuses the file on its own.
+
+### The translation cache now runs, keeps learning, and survives a kill
+- It was never on in the app. The cache takes a path (`HV_TRANS_CACHE`) and nothing set one, so every
+  start decoded every instruction again and henge.log had no `trans cache` line at all. Henge now
+  points it at `Documents/tmp.cache`; a line in `henge-env.txt` still wins, and `HV_TRANS_CACHE=`
+  turns it off.
+- A boot that loaded a full file could not record a single new plan: `hv_trans_cache_load` sized the
+  arena to what the file held, so the first miss found no room, and the cache stayed the first boot's
+  first 24 MB for ever. Making room drops the oldest plans nothing replayed this boot (and, only if
+  that is not enough, the oldest of the rest), compacts the arena and rebuilds the lookup index; the
+  plans a boot does use are what survive.
+- Replay placed every replayed block twice -- once itself, once through the caller's normal placement.
+  That doubled the JIT region's growth for cached blocks, and the second pass's `record_plan` then
+  wrote the first pass's *patched* words back into the cache: a chain into another block's host
+  address, which the next boot would have replayed and jumped to. Replay now only fills the emitter's
+  buffers, and placement (which patches and chains) runs once, exactly as for a fresh translation.
+- The lookup index had no entry for anything recorded during a boot, and none at all until a file was
+  loaded, so every miss in a recording boot walked up to 65,536 entries in a line. It is kept current
+  as plans go in, which also lets a block the JIT drops be replayed from its own boot's plan instead
+  of decoded again.
+- Writing it out is now atomic (beside the file, then renamed), so a write cut short leaves the
+  previous cache whole, and it is written while the Mac runs: every `HV_TRANS_CACHE_SAVE_SEC` (300 by
+  default) and when the app goes to the background. A Mac that is swiped away never reached
+  `hv_vm_destroy`, so waiting for the end to write lost exactly the work the next start wanted.
+- `HV_TRANS_CACHE_MB` sets the arena (24 MB by default), and the interval stats line now says what
+  the cache holds, how many blocks came from it and what share of translations that was, so whether it
+  is working is a line in the log rather than a guess.
+
+### A boot that loads a cache can record again
+- `hv_trans_cache_add_plan` gave up as soon as the entry table was full, and a loaded file arrives
+  with the table exactly as full as the file is: every boot after the first recorded nothing, so the
+  cache never learned past its first boot's plans. Making room runs for a full table now, and frees a
+  batch of entries (an eighth) rather than one per plan, which would have compacted the arena on
+  every plan.
+- A loaded cache gets headroom (an eighth more entries plus 256), a file smaller than the arena this
+  boot asked for is read into that arena instead of leaving recording with the file's size, and an
+  empty cache file (header only) no longer means "no room at all" for the rest of the boot.
+
+### The cache is mapped, not read
+- `hv_trans_cache_load` mapped nothing before: it read the whole 24 MB into a heap arena at every
+  start, before the first block could be translated. The plans are now a `MAP_PRIVATE` view of the
+  file -- nothing is read or copied, a replayed plan is a fault into the file's own page, and a page
+  that making room moves is copied once. A file smaller than the configured arena is still read into
+  the arena, because a small file must not cap what this boot can record.
+
+### Plans are written grouped by guest page
+- A dump wrote blobs in translation order, so the plans one page owns could sit 20 MB apart and cost
+  a fault each. They are written grouped by guest page and VA, which is what a mapped load wants to
+  read together. The entry table keeps its own order; only the blobs move, and each entry's offset
+  follows its blob.
+
+### A fault loop can no longer fill the disk
+- Every undefined instruction was reported in full, backtrace and all, each time it was raised. A
+  guest that keeps returning to one -- the last phone log ends on `undefined: pc fffffe00168c2e64
+  insn e7ffdeff el1` -- faults thousands of times a second, and on the device that wrote a gigabyte
+  of `henge.log` in a few seconds: stderr writes starved the boot, and the translation cache never
+  got its own file written, so the next start had nothing to load. The first four strikes print in
+  full; after that one line per 2^20 counts them, so the loop is still visible in the log.
+- The same was true of `unmapped write/read` in the slow memory path, which a guest that stores
+  through a bad pointer reaches every time (`unmapped write: pa ffffffffffffffb0 (va
+  ffffffffffffffb0)` is a store through a null pointer with the MMU off -- the walk is flat then, so
+  pa is va). It is capped the same way and now also says which EL faulted; first four in full, then
+  one count line per 2^20.
+- Loading the cache now says when there is simply no file yet, instead of reporting a first boot's
+  missing file as one from another build; the two are different problems with different fixes.
+
+### The display's refresh no longer waits for translation
+- The refresh event and the time the Mac times its frames from (the display page's `+68`) were sent
+  from `hv_pvg_lite_poll`, which runs on CPU 0's timer tick -- that is, when CPU 0 comes back to the
+  dispatcher. A CPU translating through new code is away for milliseconds, so refreshes bunched and
+  drifted by as much as translation took, and the Mac presented 15-25 frames a second where the mode
+  asked for 60 or 120. They now come from a thread of their own, woken by the refresh's own due time
+  rather than a poll twice a period, so the guest's frame clock is the wall clock whatever its CPUs
+  are doing and an idle Mac is quiet: the old loop woke 2,000 times a second to find nothing due.
+  CPU 0's tick keeps the GPU channel work, and falls back to sending refreshes if that thread could
+  not be made.
+- The cache's saver thread slept in 100 pieces of 10 ms to count seconds -- 100 wakeups a second for
+  the whole life of the Mac. It waits on a condvar until the save is due now and the stop path
+  signals it, so a shutdown is still immediate.
+
+### The touch screen had a descriptor the guest could not read
+- Endpoint 0's reply buffer was 512 bytes and port 2's touch-screen report descriptor is 675,
+  so the guest got a short packet with the descriptor cut mid-collection. A HID driver cannot
+  parse that, which left touch-screen mode with no digitizer contacts and no absolute-mouse
+  face either, because report 0x08 is declared after the tenth finger. The reply now holds the
+  whole descriptor (2048 bytes, checked at build time), and a reply a guest asks for in several
+  data TRBs continues where the last one stopped instead of repeating its first bytes.
+- A contact report is now always the 64 bytes its descriptor declares. It was 4 + 6 x contacts,
+  so one finger went out as a 10-byte report for a report ID the driver parses as 64, and the
+  driver drops those.
+- Touch-screen mode sends the interface's absolute pointer until the Mac's touch helper reports
+  its USB touchscreen ready, and the digitizer's contacts after that. Nothing writes a display
+  UUID for port 2, so its digitizer could never reach the desktop on its own; the absolute
+  pointer needs no association and every macOS follows it, which is what makes a tap land where
+  the finger is. A lift repeats the last place instead of aiming at the screen's top left, and
+  the face no longer presses its own button - a tap's click comes from the app, and both would
+  click twice. `hv_xhci_set_native_touch` existed for this switch and nothing ever called it.
+- The desktop-adoption wait now logs which screens report multi-touch when it times out, so the
+  companion's log separates "the desktop has not adopted it" from "adopted, but the screen says
+  it cannot be touched".
+- `tests/test_usb_touchscreen.c` still expected the layout from before the fork merge (two ports
+  without the touchscreen, three with it, and the touchscreen on port 3, where the absolute
+  pointer now is), so it could not pass; it now checks the current four ports, the whole 675-byte
+  descriptor, the absolute-pointer face with its position kept across a lift, and the full-length
+  contact report.
+
 ### Native touch: the guest says which phase failed, and the mapping stops trusting the first match
 - A setup that fails inside the Mac used to arrive as one status number: 5, "the Mac could not
   connect its touchscreen". The helper knows more than that -- which of its four phases ran out
@@ -751,6 +925,14 @@ Every change keeps its original author in the git history.
   queued GPU writes finished, so the guest could reuse pages too early. Both are fixed, with
   portable page-list and mapper-ordering tests and a Metal lifecycle test.
   — [clyecao](https://github.com/clyecao)
+
+### The first fault in a boot now says why the pointer was NULL
+- A guest that dereferences a NULL pointer in firmware with the MMU off loops on the same external
+  abort for minutes (2.6 billion stores to `pa 0xffffffffffffffb0` from `pc 0x700fe398` in one log)
+  and the capped line only says *what* the access was. The first unmapped access of a boot now also
+  prints `SCTLR_EL1`, `VBAR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, SP, LR, x0-x7 and the eight guest
+  instructions ending at the faulting PC, so the next log names the cause. One report per boot; the
+  repeats stay counted.
 
 ## 0.2.0 (100)
 

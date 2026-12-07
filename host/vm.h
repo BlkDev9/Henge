@@ -93,6 +93,10 @@ int64_t hv_vm_paused_wall_ns(void);
 /* After a resume (or a long pause): the network link down for 2 s, 1.5 s from now. */
 void hv_vm_link_flap(void);
 void hv_vm_flush_disks(void);
+/* Write the persistent translation cache (HV_TRANS_CACHE...) out now. Called by a timer while the Mac
+   runs and by the app on its way to the background: a Mac that is killed never reaches hv_vm_destroy,
+   and this is what keeps a boot's translation for the next one. Cheap when the cache is off. */
+void hv_vm_trans_cache_save(void);
 /* The disk and auxiliary storage files as they are now (inode, size, last change): a saved machine resumes only onto these. */
 int hv_vm_disk_identity(char *out, size_t n);
 const char *hv_vm_reason_name(int reason);
@@ -108,6 +112,15 @@ void hv_vm_scroll_step(int dx, int dy);
 /* The Magic Trackpad 2 on the USB bus: a finger on it. phase: 0 down, 1 move, 2 up; id a
    stable 1..15 per touch; x, y in sensor units (HV_TP_SENSOR_* in devices/xhci.h).
    ts_ms is the touch sample's own clock in ms (see hv_xhci_touch). */
+#ifndef HV_POINTER_TRACKPAD
+#define HV_POINTER_TRACKPAD 0
+#endif
+#ifndef HV_POINTER_TOUCHSCREEN
+#define HV_POINTER_TOUCHSCREEN 1
+#endif
+/* What the Mac sees as its pointer on the USB bus: a Magic Trackpad 2 or a touch screen. */
+void hv_vm_set_pointer_mode(int mode);
+int hv_vm_pointer_mode(void);
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms);
 void hv_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);

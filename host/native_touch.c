@@ -50,7 +50,10 @@ static void expire_locked(void) {
     double t = now();
     int settingUp = picked > started;
     double waiting = settingUp ? HV_TOUCH_SETUP_SECONDS : HV_TOUCH_ABSENT_SECONDS;
-    if (enabled && ((status == HV_TOUCH_READY && (t-last_helper > 0.7 || t-last_sender > 0.7)) ||
+    /* Only the helper's own reports keep a ready session alive: the host's touch
+       frames are input, not liveness, and requiring them made the connection
+       depend on the user keeping a finger on the screen. */
+    if (enabled && ((status == HV_TOUCH_READY && t-last_helper > 0.7) ||
                     (status == HV_TOUCH_WAITING && t-(settingUp ? picked : started) > waiting))) {
         enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
     }
@@ -175,7 +178,12 @@ size_t hv_native_touch_usb_state(char *json, size_t capacity) {
 int hv_native_touch_usb_connect(uint32_t generation, int connected) {
     if (connected != 0 && connected != 1) return 0;
     pthread_mutex_lock(&mutex); expire_locked();
-    int accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, connected);
+    int accepted;
+    if (connected == 0) {
+        accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, 0);
+    } else {
+        accepted = enabled && generation == epoch && usb.connect && usb.connect(usb.context, connected);
+    }
     pthread_mutex_unlock(&mutex); return accepted;
 }
 
