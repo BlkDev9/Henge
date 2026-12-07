@@ -832,6 +832,14 @@ Every change keeps its original author in the git history.
   portable page-list and mapper-ordering tests and a Metal lifecycle test.
   — [clyecao](https://github.com/clyecao)
 
+### The first fault in a boot now says why the pointer was NULL
+- A guest that dereferences a NULL pointer in firmware with the MMU off loops on the same external
+  abort for minutes (2.6 billion stores to `pa 0xffffffffffffffb0` from `pc 0x700fe398` in one log)
+  and the capped line only says *what* the access was. The first unmapped access of a boot now also
+  prints `SCTLR_EL1`, `VBAR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, SP, LR, x0-x7 and the eight guest
+  instructions ending at the faulting PC, so the next log names the cause. One report per boot; the
+  repeats stay counted.
+
 ## 0.2.0 (100)
 
 Based on upstream `main` at b744a78.
