@@ -120,6 +120,10 @@ typedef struct HvTransCache {
     uint64_t fingerprint;      /* this run's; a file written with another is refused */
     int recording;             /* append a plan as each block is placed */
     size_t evicted;            /* plans dropped to make room for newer ones (diagnostics) */
+    /* Which blocks came back: a bitmap over the keys record_plan offers, cleared whenever the arena turns
+       over (make_room_locked). hv_trans_cache_hot tells the first sighting of a block from the second. */
+    uint64_t *hot_seen;
+    size_t hot_bits;           /* bits in it, 0 until the first call */
     /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
        go in one at a time, or two of them land in the same bytes of the arena. */
     pthread_mutex_t lock;
@@ -156,6 +160,12 @@ int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_
 /* The entry for (va, pa, flags), whatever bytes it was made from, or -1: the caller has to read
    the entry's length before it can hash the bytes, so the hash is checked in a second step. */
 int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
+
+/* Has this (va, pa, flags) already been offered since the arena last turned over? It is recorded either
+   way. A boot asks this before it records once its arena is half full, so that what the arena holds is what
+   came back rather than the newest few thousand translations (see record_plan); two keys in one bit cost a
+   plan kept that was not wanted, and nothing else -- the plan still has to match the guest bytes to run. */
+int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
 
 /* Build the (va, pa, flags) index the lookup path uses; a no-op on a cache with no entries.
    Returns 0 on success, -1 on allocation failure. */

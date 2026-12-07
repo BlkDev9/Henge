@@ -2375,6 +2375,13 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     HvTransCache *c = &m->trans_cache;
     if (!c->recording || e->replaying || !c->arena) return;
     if (!b->ninsns || c->count >= c->capacity) return;
+    /* What the arena holds should be what comes back. The ring hands over a 64 MiB segment every ten seconds or
+       so of a boot, and the default 24 MB arena holds about 46K plans -- a second or two of translation -- so
+       recording every block kept the newest sliver of the boot and dropped the rest: henge.log (build 575f06d,
+       2026-12-05) recorded 9.48M plans and dropped 9.48M in 300 s. So a block not translated before in this window
+       is recorded only while the arena is under half full, where a cold boot still leaves a file of what it
+       translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). */
+    if (c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];

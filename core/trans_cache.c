@@ -93,6 +93,7 @@ void hv_trans_cache_free(HvTransCache *c) {
     free(c->entries);
     release_arena(c);
     free(c->index);
+    free(c->hot_seen);
     memset(c, 0, sizeof *c);
 }
 
@@ -103,6 +104,7 @@ void hv_trans_cache_reset(HvTransCache *c) {
     free(c->index);
     c->index = NULL;
     c->index_size = 0;
+    if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
 }
 
 static uint64_t key_of(uint64_t va, uint64_t pa, uint32_t flags);
@@ -173,6 +175,8 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     c->index = NULL;
     c->index_size = 0;
     hv_trans_cache_index(c);
+    /* The arena turned over: what came back starts again from here (hv_trans_cache_hot). */
+    if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
     return 0;
 }
 
@@ -311,6 +315,28 @@ int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_
     int i = hv_trans_cache_find_key(c, va, pa, flags);
     if (i < 0 || c->entries[i].hash != hash) return -1;
     return i;
+}
+
+/* 1 MB for up to a few hundred thousand keys between turn-overs (a 64 MiB segment of the ring fills in
+   about ten seconds of a boot); a key that collides with one already set only keeps a plan. */
+#define HV_TRANS_CACHE_HOT_BITS (1u << 23)
+
+int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!c) return 0;
+    pthread_mutex_lock(&c->lock);
+    if (!c->hot_seen) {
+        c->hot_seen = calloc(HV_TRANS_CACHE_HOT_BITS / 64, sizeof *c->hot_seen);
+        if (!c->hot_seen) {
+            pthread_mutex_unlock(&c->lock);
+            return 0;
+        }
+        c->hot_bits = HV_TRANS_CACHE_HOT_BITS;
+    }
+    size_t bit = (size_t)(key_of(va, pa, flags) >> 6) & (c->hot_bits - 1);
+    int seen = (int)((c->hot_seen[bit >> 6] >> (bit & 63)) & 1);
+    c->hot_seen[bit >> 6] |= 1ull << (bit & 63);
+    pthread_mutex_unlock(&c->lock);
+    return seen;
 }
 
 int hv_trans_cache_index(HvTransCache *c) {

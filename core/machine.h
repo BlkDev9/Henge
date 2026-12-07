@@ -85,7 +85,8 @@ typedef struct HvStats {
     uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
     uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
     uint64_t evict_hurried;   /* visits that did the rest of the eviction in one go: the writer had no room to run in */
-    uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines */
+    uint64_t evict_phase[4];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines;
+                                 the walk of the incoming bitmap that builds the list (evict_scan) */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -405,15 +406,20 @@ typedef struct HvMachine {
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
     uint32_t *slot_free, nslot_free, slot_take;
     /* An eviction is spread over visits, the guest running between them (hv_evict_blocks): where it has got to, and
-       its pace. The first visit does everything that keeps a CPU from entering the segment except the exits chained
-       into it; the visits after it send those back to their stubs, and then free the segment's own exits' slots. The
-       ring keeps the writer out of the segment until all of that is done (hv_jit_evict_done), which is what makes
-       those last two parts sliceable. Only the CPU in stop_the_world writes these; the dispatcher reads evict_state
-       and evict_resume_at to ask for the next visit. */
+       its pace. The first visit does everything that keeps a CPU from entering the segment; the visits after it walk
+       its incoming bitmap for the exits chained into it (evict_scan), send those back to their stubs
+       (evict_unchain), and then free the segment's own exits' slots (evict_drain). The ring keeps the writer out of
+       the segment until all of that is done (hv_jit_evict_done), which is what makes those parts sliceable. Only the
+       CPU in stop_the_world writes these; the dispatcher reads evict_state and evict_resume_at to ask for the next
+       visit. */
     int evict_state;             /* 0: none, 1: between the unchaining visits, 2: between the slot visits */
     uint32_t evict_seg;          /* the segment being taken back */
-    uint32_t evict_inc_at;       /* next word of its incoming bitmap to walk */
-    uint32_t evict_inc_n;        /* the words this eviction owns (the bitmap's used prefix when it began) */
+    uint32_t evict_scan_at;      /* next word of its incoming bitmap the scan has to read */
+    uint32_t evict_scan_words;   /* the words that scan owns (the bitmap's used prefix when it began) */
+    int evict_scan_done;         /* the scan read them all: evict_inc_n is the work list's length from here */
+    uint32_t evict_n;            /* entries the scan has found (its list, before evict_bucket groups it) */
+    uint32_t evict_inc_at;       /* next entry of that list the unchain has to undo */
+    uint32_t evict_inc_n;        /* entries in it (0 until the scan is done) */
     uint32_t evict_slots_at;     /* next entry of seg_slots[evict_seg] to free */
     uint32_t evict_slots_n;      /* the entries this eviction owns (later ones are new code in the segment) */
     uint64_t evict_resume_at;    /* host time the next visit is due */

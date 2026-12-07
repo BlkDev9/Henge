@@ -17,9 +17,29 @@
 #include "translate.h"
 #include "trans_cache.h"
 
-/* Site-ordered cross-segment slot list for the current eviction (see evict_begin). */
+/* The work list of the eviction in progress: the exits in other segments that a chain leads into the segment being
+   taken back (see evict_scan, evict_bucket and evict_unchain). evict_cross is the scan's finds in bitmap order with
+   the segment each site is in beside it; evict_order is the same finds grouped by that segment, so the rewrites to
+   one segment's code pages happen together. Both are realloc'd and kept for the next eviction: a 64 MiB segment
+   hands over a few hundred thousand entries at most, a few MB in all. */
 static uint32_t *evict_cross;
 static size_t evict_cross_cap;
+static uint8_t *evict_cross_seg;
+static size_t evict_cross_seg_cap;
+static uint32_t *evict_order;
+static size_t evict_order_cap;
+
+/* A list that cannot grow is an eviction that cannot be finished, and the ring is held for it: abort, like the
+   ring does when it cannot take a segment's list. */
+static void *evict_grow(void *p, size_t *cap, size_t n, size_t elem) {
+    if (n <= *cap) return p;
+    size_t want = *cap ? *cap : 4096;
+    while (want < n) want *= 2;
+    void *grown = realloc(p, want * elem);
+    if (!grown) abort();
+    *cap = want;
+    return grown;
+}
 
 /* Code that only ever runs once (boot, first launches) takes most of a cache that a full flush
    drops. Every 16th block of the cache is hashed into this bitmap as it is dropped, and a
@@ -213,65 +233,18 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     }
     m->slot_take = 0;
     drain_slot_trash(m);
-    /* What the visits do, in this order: the exits in other segments chained into this one, back to their stubs
-       (evict_unchain, the larger half of the work), and then the slots this segment's own exits used (evict_drain).
-       The counts are frozen here, so what is added later -- the writer does not touch this segment until the eviction
-       is done -- is not this eviction's business. */
-    /* Collect the unchainable exits into evict_cross, grouped by the segment their placement site lives in (site
-       order), so the rewrites to one segment's code pages happen together instead of in target-bitmap order.
-       Entries whose site is in the evicted segment itself are HV_EVICT_OWN's: skipped here (counted as own),
-       freed later by evict_drain in memory order. The incoming bitmap is consumed and cleared. */
-    {
-        uint64_t *incoming = hv_incoming_bits(m, seg);
-        uint32_t nwords = m->incoming_used[seg];
-        uint32_t bucket[HV_JIT_MAX_SEGS];
-        memset(bucket, 0, sizeof bucket);
-        uint32_t total_cross = 0, total_own = 0;
-        for (uint32_t w = 0; w < nwords; w++) {
-            uint64_t bits = incoming[w];
-            while (bits) {
-                uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
-                bits &= bits - 1;
-                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
-                uint32_t site_seg = site ? hv_jit_seg_of(m, site) : 0u;
-                if (hv_knob[HV_K_EVICTOWN] && site_seg == seg) {
-                    total_own++;
-                } else {
-                    bucket[site_seg]++;
-                    total_cross++;
-                }
-            }
-        }
-        m->stats.evict_own += total_own;
-        if (evict_cross_cap < total_cross) {
-            size_t cap = evict_cross_cap ? evict_cross_cap * 2 : 4096;
-            while (cap < total_cross) cap *= 2;
-            uint32_t *grown = realloc(evict_cross, cap * sizeof *grown);
-            if (!grown) abort();
-            evict_cross = grown;
-            evict_cross_cap = cap;
-        }
-        uint32_t off[HV_JIT_MAX_SEGS + 1];
-        off[0] = 0;
-        for (int s = 0; s < HV_JIT_MAX_SEGS; s++) off[s + 1] = off[s] + bucket[s];
-        uint32_t cursor[HV_JIT_MAX_SEGS];
-        for (int s = 0; s < HV_JIT_MAX_SEGS; s++) cursor[s] = off[s];
-        for (uint32_t w = 0; w < nwords; w++) {
-            uint64_t bits = incoming[w];
-            while (bits) {
-                uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
-                bits &= bits - 1;
-                uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
-                uint32_t site_seg = site ? hv_jit_seg_of(m, site) : 0u;
-                if (hv_knob[HV_K_EVICTOWN] && site_seg == seg) continue;
-                evict_cross[cursor[site_seg]++] = idx;
-            }
-        }
-        for (uint32_t w = 0; w < nwords; w++) incoming[w] = 0;
-        m->incoming_used[seg] = 0;
-        m->evict_inc_at = 0;
-        m->evict_inc_n = total_cross;
-    }
+    /* What the visits do, in this order: read the segment's incoming bitmap for the exits chained into it
+       (evict_scan -- sliced, because the reads it does are what made this stop long), group what it found
+       (evict_bucket), send those exits back to their stubs (evict_unchain, the larger half of the work), and then
+       free the slots this segment's own exits used (evict_drain). The bitmap stays as it is until the scan is
+       complete, so its bits are the work list; the counts are frozen here, so what is added later -- the writer
+       does not touch this segment until the eviction is done -- is not this eviction's business. */
+    m->evict_scan_at = 0;
+    m->evict_scan_words = m->incoming_used[seg];
+    m->evict_scan_done = 0;
+    m->evict_n = 0;
+    m->evict_inc_at = 0;
+    m->evict_inc_n = 0;
     m->evict_slots_at = 0;
     m->evict_slots_n = m->seg_slots_len[seg];
     m->evict_poison = poison_on();
@@ -282,6 +255,90 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
         __atomic_store_n(&m->evict_hurry, room == 0, __ATOMIC_RELAXED);
     }
     m->evict_state = 1;
+}
+
+static void evict_bucket(HvMachine *m);
+
+/* Read the evicted segment's incoming bitmap a slice at a time: the exits in other segments that a chain leads into
+   it, which evict_unchain then sends back to their stubs. Each entry costs a read of the slot's site -- an array 80
+   MB away, 3.6 us when the walk is all miss (see the prefetch comment below) -- and a 64 MiB segment hands over
+   100-260K of them, so building the list in one stop was the longest stop the ring ever cost: henge.log (build
+   575f06d, 2026-12-05) has 895.2 ms of 32 evictions, none of it in a phase timer, because the build ran after phase
+   0's had been closed.
+
+   The bitmap is left as it is while the scan is spread over visits, so its bits are the whole work list until
+   evict_bucket consumes them. Nothing can add a bit meanwhile: this eviction's first visit dropped the segment's
+   blocks from the hash and emptied every front cache, branch cache and return prediction, so nothing can chain into
+   it anew. A bit that goes away meanwhile -- an SMC invalidation dropping the block whose exit it was -- belongs to
+   a site that no longer leads into the segment, which evict_unchain finds unpatched and skips. */
+static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
+    uint64_t t0 = mach_absolute_time();
+    uint64_t *incoming = hv_incoming_bits(m, m->evict_seg);
+    uint32_t w = m->evict_scan_at, n = m->evict_scan_words, done = 0, checked = 0;
+    for (; w < n; w++) {
+        uint64_t bits = incoming[w];
+        while (bits) {
+            uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+            uint32_t seg = site ? hv_jit_seg_of(m, site) : 0u;
+            /* Its site is in the segment going away: evict_drain frees that one in memory order, nothing here. */
+            if (hv_knob[HV_K_EVICTOWN] && seg == m->evict_seg) {
+                m->stats.evict_own++;
+                continue;
+            }
+            evict_cross = evict_grow(evict_cross, &evict_cross_cap, (size_t)m->evict_n + 1, sizeof *evict_cross);
+            evict_cross_seg = evict_grow(evict_cross_seg, &evict_cross_seg_cap, (size_t)m->evict_n + 1, 1);
+            evict_cross[m->evict_n] = idx;
+            evict_cross_seg[m->evict_n] = (uint8_t)seg;
+            m->evict_n++;
+            done++;
+        }
+        /* A slice ends between two words: the word above is done, its bits are in the list. Sixty-four entries is a
+           check, so a word of sixty-three of them cannot walk past it, and a run of empty words is timed every
+           1024 of them (they cost nothing, but there can be twenty thousand before a segment's last slot). */
+        if (deadline && (done - checked >= 64 || (w & 1023) == 0)) {
+            checked = done;
+            if (mach_absolute_time() >= deadline) {
+                w++;
+                break;
+            }
+        }
+    }
+    m->evict_scan_at = w;
+    if (w < n) {
+        m->stats.evict_phase[3] += mach_absolute_time() - t0;
+        uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
+        __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
+        return;
+    }
+    evict_bucket(m); /* its time is the scan's: it is the last of the walk's work, all of it in this stop */
+    m->stats.evict_phase[3] += mach_absolute_time() - t0;
+}
+
+/* Group the scan's finds by the segment their placement site is in -- so the rewrites to one segment's code pages
+   happen together, as when the list was built in one stop -- and consume the bitmap it was read from. Pure array
+   work over the list the scan built (a few ns an entry, against 3.6 us a slot for the reads the scan did), so it
+   needs no slice of its own; it runs in the visit that finishes the scan, with every CPU stopped. */
+static void evict_bucket(HvMachine *m) {
+    uint32_t n = m->evict_n;
+    uint32_t count[HV_JIT_MAX_SEGS];
+    uint32_t off[HV_JIT_MAX_SEGS + 1], cursor[HV_JIT_MAX_SEGS];
+    memset(count, 0, sizeof count);
+    for (uint32_t i = 0; i < n; i++) count[evict_cross_seg[i]]++;
+    off[0] = 0;
+    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) off[s + 1] = off[s] + count[s];
+    memcpy(cursor, off, sizeof cursor);
+    evict_order = evict_grow(evict_order, &evict_order_cap, (size_t)n + 1, sizeof *evict_order);
+    for (uint32_t i = 0; i < n; i++) evict_order[cursor[evict_cross_seg[i]]++] = evict_cross[i];
+    uint64_t *incoming = hv_incoming_bits(m, m->evict_seg);
+    if (m->evict_scan_words) memset(incoming, 0, (size_t)m->evict_scan_words * sizeof *incoming);
+    m->incoming_used[m->evict_seg] = 0;
+    m->evict_inc_at = 0;
+    m->evict_inc_n = n;
+    m->evict_scan_done = 1;
+    /* The chains are due at once: this visit's slice may be spent, and hv_evict_blocks asks for the next. */
+    __atomic_store_n(&m->evict_resume_at, mach_absolute_time(), __ATOMIC_RELAXED);
 }
 
 /* The slots of a bitmap word are random in each of the eight arrays the unchain touches, and the words are ~24 words
@@ -333,11 +390,11 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     size_t nwords = 0;
     uint32_t unchained = 0, slot_only = 0, done = 0;
     for (; i < n; i++) {
-        uint32_t idx = evict_cross[i];
+        uint32_t idx = evict_order[i];
         /* Prefetch the slot arrays a few entries ahead (site order keeps one segment's pages hot). */
-        if (i + EVICT_PF_SLOTS < n) prefetch_slot_arrays(m, evict_cross[i + EVICT_PF_SLOTS]);
+        if (i + EVICT_PF_SLOTS < n) prefetch_slot_arrays(m, evict_order[i + EVICT_PF_SLOTS]);
         if (i + EVICT_PF_CODE < n) {
-            uint32_t aidx = evict_cross[i + EVICT_PF_CODE];
+            uint32_t aidx = evict_order[i + EVICT_PF_CODE];
             if (m->slot_tseg[aidx] & HV_SLOT_PATCHED) {
                 uint32_t *site = hv_slot_dec(m, m->slot_site[aidx]);
                 uint32_t *cond = hv_slot_dec(m, m->slot_cond[aidx]);
@@ -491,7 +548,12 @@ void hv_evict_blocks(HvMachine *m) {
     m->stats.evict_slices++;
     if (hurry) m->stats.evict_hurried++;
     if (!m->evict_state) evict_begin(m, t0);
-    if (m->evict_state == 1) evict_unchain(m, deadline, gap);
+    /* An eviction's visits build its work list first (evict_scan), then undo the chains it names (evict_unchain),
+       then free the segment's own slots (evict_drain). Each takes what is left of this visit's slice; the guest runs
+       until the next visit is due in between. */
+    if (m->evict_state == 1 && !m->evict_scan_done) evict_scan(m, deadline, gap);
+    if (m->evict_state == 1 && m->evict_scan_done && (!deadline || mach_absolute_time() < deadline))
+        evict_unchain(m, deadline, gap);
     /* What is left of the slice goes to the slots, when the chains were done in this visit: the same stop, not a
        second one at once, and all of them when there is no budget. */
     if (m->evict_state == 2 && (!deadline || mach_absolute_time() < deadline)) evict_drain(m, deadline, gap);
@@ -1227,13 +1289,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu own), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (scan %.0f, blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu own), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_own, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[3] / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_own, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",

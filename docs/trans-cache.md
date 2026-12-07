@@ -115,6 +115,14 @@ did replay. It frees a quarter of the arena at a time, so this is not paid for o
 second boot keeps is therefore what it used, not what the first boot happened to run first -- which was
 the whole point of keeping it.
 
+What gets recorded is filtered for the same reason. A boot translates about 4M blocks and the default
+arena holds about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
+of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
+has not been translated before in the current window is recorded only while the arena is under half full:
+a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. The
+window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
+means "translated twice since the last turn-over", not "ever".
+
 Fix a file that a new emitter cannot read by deleting it: a cache from another fingerprint is refused
 whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a
 wrong translation.

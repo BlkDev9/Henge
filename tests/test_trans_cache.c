@@ -344,6 +344,20 @@ int main(void) {
         hv_trans_cache_free(&roomy);
     }
 
+    /* the hot window: a key is new once and hot after, the flags are part of the key, and a reset forgets it */
+    {
+        HvTransCache h;
+        CHECK(hv_trans_cache_init(&h, 4, 4096) == 0);
+        CHECK(hv_trans_cache_hot(&h, 0x4000, 0x8000, 1) == 0);
+        CHECK(hv_trans_cache_hot(&h, 0x4000, 0x8000, 1) == 1);
+        CHECK(hv_trans_cache_hot(&h, 0x4000, 0x8000, 3) == 0);
+        CHECK(h.hot_seen != NULL && h.hot_bits != 0);
+        hv_trans_cache_reset(&h);
+        CHECK(hv_trans_cache_hot(&h, 0x4000, 0x8000, 1) == 0);
+        hv_trans_cache_free(&h);
+        CHECK(h.hot_seen == NULL);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

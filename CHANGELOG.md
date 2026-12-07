@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction's longest stop was building its own work list, and is now spread over visits
+- The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every
+  CPU stopped (`evict_slice_us`). Building the list of exits chained into the segment from other segments was not
+  one of the sliced parts: it ran after phase 0's timer had closed, reading each slot's placement site in an array
+  80 MB away, 100-260K times for a segment. `henge.log` (build 575f06d, 2026-12-05) shows what that cost --
+  `longest 895.2 ms` over 32 evictions, against `blocks 37` ms of block dropping in all of them; the 15.1 s of
+  stopped time that session is the freeze the guest felt. The walk is now a phase of its own, sliced like the
+  unchain and the drain after it: each visit reads a few more words of the incoming bitmap, and what it finds is
+  grouped by the site's segment (pure array work, still in the visit that finishes the scan, so the rewrites to one
+  segment's code pages still happen together) before the chains are undone. The bitmap is left alone until the scan
+  is whole, because its bits are the work list; nothing can add one meanwhile, since the eviction's first visit has
+  already dropped the segment's blocks and emptied every cache that could chain into it. The stats line prints it
+  (`scan %.0f` beside `blocks`), so the next log says what is left of the longest stop.
+
+### The cache keeps the plans that come back, not the newest few thousand
+- A boot translates about 4M blocks and the default 24 MB arena holds about 46K plans -- a second or two of work --
+  so recording every block kept the newest sliver of the boot and dropped everything else: 9.48M plans recorded and
+  9.48M dropped in five minutes of `henge.log` (build 575f06d). A block that has not been translated before in the
+  current window is now recorded only while the arena is under half full, where a cold boot still leaves a file of
+  what it ran; past that the room goes to blocks that came back. "Came back" is `hv_trans_cache_hot`: a 1 MB
+  bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it means translated twice
+  since the last turn-over rather than ever. A collision only keeps a plan that may not have been wanted, and a
+  plan still has to match the guest bytes to run.
+
 ### The cache keeps no host address, and a file that carries one is refused
 - The exit stub's data is `{&m->slots[slot], target VA}`, and the first of those is an address of
   the run that emitted it -- the one host address in the emitted words that is not a pool value,
