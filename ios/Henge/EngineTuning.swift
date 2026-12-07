@@ -104,14 +104,6 @@ enum EngineTuning {
                  detail: "Off by default (the engine's own default since 2026-12-02). On, the CPU threads take the background class after 3 s without input and while the guest is lightly loaded, which runs cooler but measured app launches slower. Related tuning stays in the file: HV_EFFICIENCY_HOLD_MS and _UP/_DOWN.",
                  on: "background", off: "off", defaultOn: false),
         ]),
-        KnobSection(title: "Secure Enclave", knobs: [
-            Knob(name: "HV_SEP", title: "Emulate the Secure Enclave",
-                 detail: "The mailbox (iop,ascwrap-v4), SEPROM boot, sepOS and the keystore service, plus the /arm-io/sep device-tree node. Experimental; off by default.",
-                 on: "1", off: "0", defaultOn: false),
-            Knob(name: "HV_SEP_LOG", title: "Log Secure Enclave accesses",
-                 detail: "Every mailbox access and message, in the log. Only meaningful when the SEP is on.",
-                 on: "1", off: "0", defaultOn: false),
-        ]),
         KnobSection(title: "Host and measuring", knobs: [
             Knob(name: "HV_DNS_PROXY", title: "Answer DNS through the host",
                  detail: "The guest's resolver asks the host's, which knows what the NAT answered.",

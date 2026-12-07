@@ -426,99 +426,6 @@ static void test_identity_fdt(void) {
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* held */
 }
 
-/* SEP node injection (Rocket9876/Henge): a synthetic boot_args names an ADT with an /arm-io node; with
-   HV_SEP=1 the rebuild adds /arm-io/sep and updates the boot_args tree length, without HV_SEP it does not. */
-static void s_le64(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
-}
-static void s_setenv(const char *name, const char *val) {
-#ifdef _WIN32
-    if (!val) _putenv(name);
-    else { char buf[64]; snprintf(buf, sizeof buf, "%s=%s", name, val); _putenv(buf); }
-#else
-    if (!val) unsetenv(name);
-    else setenv(name, val, 1);
-#endif
-}
-/* Builds a minimal ADT (root -> arm-io -> console) at ram+tree_off, a synthetic
-   boot_args at ram+ba_off naming it, and returns the tree's length. */
-static uint64_t build_sep_test_env(uint8_t *ram, uint64_t size, uint64_t tree_off, uint64_t ba_off) {
-    uint8_t *t = ram + tree_off;
-    uint32_t o = 0;
-    #define SPROP(dst, off, nm, val, vl) do { \
-        memset((dst) + (off), 0, 32); memcpy((dst) + (off), nm, strlen(nm)); \
-        (off) += 32; \
-        uint32_t _s = (vl); memcpy((dst) + (off), &_s, 4); (off) += 4; \
-        memcpy((dst) + (off), val, (vl)); (off) += ((vl) + 3) & ~3u; \
-    } while (0)
-    uint32_t one = 1;
-    memcpy(t, &one, 4); memcpy(t + 4, &one, 4); o = 8;
-    SPROP(t, o, "name", "root\0", 5);
-    memcpy(t + o, &one, 4); memcpy(t + o + 4, &one, 4); o += 8;
-    SPROP(t, o, "name", "arm-io\0", 7);
-    uint32_t zero = 0;
-    memcpy(t + o, &one, 4); memcpy(t + o + 4, &zero, 4); o += 8;
-    SPROP(t, o, "name", "console\0", 8);
-    uint64_t len = o;
-    uint8_t *ba = ram + ba_off;
-    ba[0] = 2; ba[1] = 0;
-    ba[2] = 1; ba[3] = 0;
-    s_le64(ba + 8, 0xfffffe0000000000ull);
-    s_le64(ba + 16, 0);
-    s_le64(ba + 24, 0x1000);
-    s_le64(ba + 96, 0xfffffe0000008000ull);
-    s_le64(ba + 104, len);
-    #undef SPROP
-    (void)size;
-    return len;
-}
-
-static void test_sep_injection(void) {
-    uint64_t size = 2 << 20;
-    uint64_t tree_off = 0x8000, ba_off = 0x4000;
-
-    /* Without HV_SEP: no injection. */
-    uint8_t *ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    uint64_t len = build_sep_test_env(ram, size, tree_off, ba_off);
-    s_setenv("HV_SEP", NULL);
-    /* Unlike the fork, start() is active only when it has something to do; a name stands in for the
-       identity rewrite that would normally keep the scan running, so this still exercises "HV_SEP off". */
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll();
-    CHECK(!memmem(ram, size, "iop-sep,ascwrap-v4", 18));
-    uint64_t slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot == len); /* untouched */
-    hv_dt_fixup_stop();
-    free(ram);
-
-    /* With HV_SEP=1: injection happens, boot_args length is updated. */
-    ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    len = build_sep_test_env(ram, size, tree_off, ba_off);
-    s_setenv("HV_SEP", "1");
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll(); /* patch_final: injection via rebuild */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,ascwrap-v4", 18));
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-nub,sep", 11));
-    CHECK(memmem(ram + tree_off, size - tree_off, "console", 7)); /* the old child survives */
-    slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot > len); /* boot_args now names the bigger tree */
-    CHECK(slot < 4096);
-    CHECK(memmem(ram + tree_off, slot, "iop-sep,ascwrap-v4", 18)); /* new tree fits the new length */
-    hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,ascwrap-v4", 18));
-    hv_dt_fixup_stop();
-    s_setenv("HV_SEP", NULL);
-    free(ram);
-}
-
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -535,7 +442,6 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
-    test_sep_injection();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;
