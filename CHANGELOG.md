@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
+- Rocket9876/Henge's SEP emulation is brought in on its own, keeping this tree's machine identity (devices/
+  platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`
+  and `sep_keys.c` implement the ASC wrapper (`iop,ascwrap-v4`), SEPROM boot, sepOS activation, the control
+  endpoint and the service catalog, with the keystore service. It is inert unless `HV_SEP` is set. With
+  `HV_SEP`, `host/dt_fixup.c` adds an `/arm-io/sep` node to the final device tree (rebuilding it and updating
+  the boot_args length word) so AppleSEPKeyStore can probe it. Its tests are `test_sep_crypto`, `test_sep_keys`,
+  and a SEP injection case in `test_dt_fixup`.
+
 ### An eviction's longest stop was building its own work list, and is now spread over visits
 - The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every
   CPU stopped (`evict_slice_us`). Building the list of exits chained into the segment from other segments was not

@@ -235,6 +235,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_usb_poll(b->vusb);
     hv_virtio_balloon_poll(b->balloon);
     hv_bdif_poll(b->bdif);
+    hv_sep_poll(b->sep);
     return deadline; /* every GIC state change already updated the CPU's lines */
 }
 
@@ -305,6 +306,10 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->gpio = hv_pl061_create(m, b->gic, VMAPPLE_GPIO, 32 + VMAPPLE_IRQ_GPIO);
     b->bdif = hv_bdif_create(m, VMAPPLE_BDOOR, root, aux);
     b->aes = hv_aes_create(m, b->gic, VMAPPLE_AES_1, VMAPPLE_AES_2, 32 + VMAPPLE_IRQ_AES);
+    /* The Secure Enclave's mailbox: off by default. With HV_SEP the wrapper
+       exists at 0x30250000, but the guest only finds a SEP once its device tree
+       has a node for it (SEP_EMULATION_ANALYSIS.md). */
+    if (getenv("HV_SEP")) b->sep = hv_sep_create(m, b->gic, VMAPPLE_SEP, 32 + VMAPPLE_IRQ_SEP, cfg->ecid);
     hv_machine_add_mmio(m, VMAPPLE_PVPANIC, 2, b, pvpanic_read, pvpanic_write, "pvpanic");
     b->pvg = hv_pvg_lite_create(m, b->gic, VMAPPLE_GFX, VMAPPLE_IOSFC, 32 + 0x11, 32 + 0x10);
     hv_machine_add_mmio(m, VMAPPLE_RTC_SELECT, 0x4000, b, rtc_select_read, rtc_select_write, "rtc-select");
@@ -390,6 +395,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->gpio);
     free(b->bdif);
     free(b->aes);
+    hv_sep_destroy(b->sep);
     free(b->ctrr);
     free(b->sealed);
     free(b->cfg);

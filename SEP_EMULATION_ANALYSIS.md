@@ -1,0 +1,204 @@
+# Secure Enclave emulation: what the guest needs, and how to build it
+
+Status: plan + skeleton (`devices/sep.c`, off by default behind `HV_SEP=1`).
+Nothing here runs unless `HV_SEP` is set; the guest behaves exactly as before.
+
+## Why
+
+Apple-account sign-in inside the guest fails with a fixed chain:
+
+```
+sepk: AppleSEPKeyStore returns 0xE00002E2 (kIOReturnNotPermitted, entitlement gate)
+  -> SecKeyCreateRandomKey_ios fails with -25308 ("Failed to create reference key")
+  -> APSBAAClientIdentityProvider cannot obtain a BAA certificate
+  -> no APS public token -> GSA Code=-3000076
+  -> the UI says "Could not communicate with the server"
+```
+
+Everything below that first line is collateral. The root is one thing: the guest's
+macOS runs `AppleSEPKeyStore`, which talks to a Secure Enclave over the ASC mailbox,
+and there is no Secure Enclave on the other end. A plausible machine identity
+(serial, model, MAC) got that far no more; the entitlement gate answers on every
+key request regardless of identity. (Diagnosed in nine field rounds; see the
+kernel-cache analysis: the kext's software executor is reachable, `acm_fastsim=1`
+activates it, but its key operations still demand a real SEP.)
+
+## What a real Mac has and this VM does not
+
+On hardware, the SEP is a separate coprocessor (the "EC/SEP die") behind an ASC
+mailbox wrapper (`iop,ascwrap-v4`) that appears in the device tree as an IOP node
+under `/arm-io`. macOS probes it, boots it (SEPROM -> BootTz0 -> sepOS image), and
+then uses its services: `sks` (keys), `scrd` (credential/repair daemon), `xart`/`xars`
+(attestation), `pnon` (private nonce), plus a control service.
+
+**This VM (QEMU `vmapple`/`vmapple2` model, as Henge implements it) has no SEP node
+at all — by design.** OpenAVB skips the SEP exchanges for board 0x20, and real
+vmapple2 boot tickets carry `snon` as twenty `0xaa` bytes. Upstream QEMU's
+`hw/vmapple/vmapple.c` has no SEP device either. So the guest boots fine, and
+`AppleSEPKeyStore` simply finds no mailbox to talk to.
+
+Two consequences, and they decide the whole plan:
+
+1. **The device tree needs a new node**, injected by us. `dt_fixup.c` today can only
+   rewrite existing property values in place. But the tree is padded with zeroes to
+   its last 16 KiB page, and steelbrain's QEMU patch for macOS 14+ guests
+   (`/filesystems` with `DoNotUseSEP`) showed the way: append a node into the
+   padding and cover it with the tree's length in the boot arguments. The same
+   trick can append `/arm-io/sep` (or wherever the kext probes — to be confirmed
+   from the kext's probe path, see "Open questions").
+2. **The mailbox itself is small and fully documented** (below). Emulating it is
+   tractable; the *policy* behind it (what the SEP answers to key requests) is the
+   real work, and Stela is the only complete open reference.
+
+## References
+
+- **Stela** (GPL-2.0, same license as Henge): a complete software SEP — ASC wrapper,
+  SEPROM prefix, sepOS boot policy, `sks`/`scrd`/`xart` services, credential
+  handling. Its `stela-soc` crate (`asc.rs`, `sep/`) is the porting source.
+- **m1n1** (GPL-3.0): SEP support only for aspeed-equipped real hardware; useful
+  for protocol constants (e.g. RANDOM opcode 16 -> 116), not as a model.
+- **Upstream QEMU**: no SEP device; no reference.
+- **Apple's own VZ**: passes a *real* SEP through to the guest — unavailable to an
+  iOS JIT app, which is the whole reason this work exists.
+
+## Protocol (recovered constants)
+
+### ASC wrapper registers (`iop,ascwrap-v4`; from Linux `rtkit-helper.c` and
+`apple-mailbox.c`, cross-checked against the 26A434 `AppleASCWrapV4` kext)
+
+| Offset  | Name          | Notes |
+|---------|---------------|-------|
+| `0x44`  | CPU_CONTROL   | bit 4 RUN, bit 5 HELD (cleared with RUN on stop) |
+| `0x80`  | IDLE_STATUS   | `(v & 3) != 0` = idle (kext `_isIdle`) |
+| `0x8110`| A2I_CONTROL   | bit 0 enable (held), bit 16 FULL, bit 17 EMPTY |
+| `0x8114`| I2A_CONTROL   | bit 0 outbox enable, bits 23:20 waiting count, bit 17 EMPTY |
+| `0x8800`| A2I_SEND0     | payload word (64-bit store) |
+| `0x8808`| A2I_SEND1     | endpoint word; the store *commits* the message |
+| `0x8830`| I2A_RECV0     | peek outbox head (payload, 64-bit load) |
+| `0x8838`| I2A_RECV1     | pop outbox head; second word carries endpoint in low byte and a pre-pop count snapshot in bits 55:52 |
+
+Wrapper span: `0x8840` bytes. A message is two 64-bit words: payload + endpoint
+(endpoint in the low byte of the second word). Four level interrupts per ADT
+`interrupts` list, in order: inbox-not-empty, inbox-empty, outbox-not-empty,
+outbox-empty; `AppleA7IOP` takes index 1 as *inbox empty* and index 2 as *outbox
+not empty*.
+
+### SEP frame (payload of an endpoint-0 message; `AppleSEPManager::_sendMessageGated`)
+
+```
+byte 0     service      (0x00 control, 0xfd discovery, 0xfe boot, 0xff ROM, others = apps)
+byte 1     tag          (0 = notify; != 0 = request, reply echoes the tag)
+byte 2     opcode
+byte 3     parameter
+bytes 4-7  data
+```
+
+Services: CONTROL=0, DISCOVERY=0xfd, BOOT=0xfe, ROM=0xff; app services
+`scrd`=10, `xarm`=0x10, `xars`=0x11, `sks`=0x12, `pnon`=0x13; MAX_SERVICE=0x1f.
+SEP page = 16 KiB (DT property `aarch64`); capacities advertised per service:
+`sks`/`xart` `[2,2,2,2]`, `pnon` `[7,7,5,5]` (SEP pages).
+
+### ROM opcodes (`AppleSEPBooter::bootSEP`, `_bootAction`, `generateROMNonce`)
+
+`PING`=1 (reply `PONG`=101), `STATUS`=2 (reply 102, data = state: 1 ROM, 2 TZ0),
+`GENERATE_NONCE`=3 (reply 103, data = 160 bits), `NONCE_WORD`=4 (reply 104, five
+little-endian words), `BOOT_TZ0`=5 (reply `TZ0_READY`=105), `BOOT_IMAGE`=6
+(address in data, page-shifted by 12), `SEPART`=7, `RESUME`=8, `RANDOM`=16
+(reply 116, 32 entropy bits), `CAPTURE_IBIC`=30 (tolerated reply: opcode 0, data 30),
+`IBIC_WORD`=31, `TMM`=36, `PATCH`=37.
+
+### Control opcodes (`AppleSEPControl`)
+
+`NOP`=0, `OOL_IN_ADDR`=2, `OOL_OUT_ADDR`=3, `OOL_IN_LEN`=4, `OOL_OUT_LEN`=5,
+`TTY_IN`=10, `SLEEP`=12, `WAKE`=13, `WAKE_FROM_NAP`=14, `NAP_AWAKE`=15 (notify),
+`NAP_OK`=18, `NAP`=19, `SECURITY_MODE`=20, `OS_ACTIVE`=21 (notify), `SELF_TEST`=24,
+`ERASE_INSTALL`=37, `L4_PANIC`=38, `SEPOS_PANIC`=39, `AP_SLEEP_READY`=42,
+`ENTROPY`=54. Status lives in the parameter: 0 = success, 3 = device error.
+
+### sks (`AppleSEPKeyStore`) — the goal
+
+IPC header (v1 = 72 bytes, v2 = 80, SHA-256-truncated digest), opcodes include
+`GET_CAPABILITIES`=0x4d, `SET_ENVIRONMENT`=0x2a, `NULL_D_KEY`=0x0a,
+`GET_DEVICE_STATE`=0x19, `CLIENT_TERMINATE`=0x1b, Verify=0x21; replies set bit
+0x80; `FAILURE`=0xff maps to `0xE00002BC` on the AP. `scrd` (ID 10) uses
+`SCRDRequestPayload_v1`/`SCRDResponsePayloadHead`; unsupported = `0xE00002C7`.
+The authoritative command set is what AppleCredentialManager's software executor
+(the one `acm_fastsim=1` activates) sends — that executor is the reference for
+every opcode we must answer.
+
+## The plan
+
+### Step 0 — settle the device-tree question (blocked on a field round)
+
+The guest DT is built at runtime by the Apple firmware stack (AVPBooter + iBoot),
+not baked into the ROM image. Until a DT dump from the running guest exists, the
+probe path of `AppleSEPKeyStore` (which node name, which `reg`, which interrupts)
+is inferred, not seen. The d19 diagnostic batch dumps `IODeviceTree` around
+`/arm-io` and the kext's probe logs; that decides exactly what to inject.
+
+### Step 1 — node injection in `dt_fixup.c`
+
+Append a full node (`iop,ascwrap-v4` + `iop-nub,sep` + the `aarch64` page-size
+property, `reg` pointing at our MMIO window, four interrupts) into the tree's
+zero padding, and extend the tree-length boot argument — the steelbrain approach,
+already proven to work for `/filesystems` on macOS 14+ guests. This needs
+`dt_fixup` to grow from "rewrite values in place" to "append a node + fix up the
+length", which is a contained change: the walker already finds the tree, the
+padding is contiguous zeroes, and the length lives in the boot args the fixup
+already understands.
+
+### Step 2 — `devices/sep.c`: the ASC wrapper (skeleton landed)
+
+MMIO at `0x30250000` (a free slot in the map, between `rtc-select` and `avp-ctrr`),
+0x9000 bytes, four SPI lines at `32+0x13..32+0x16`, polled from `tick_locked()`.
+The skeleton implements the full wrapper semantics from `asc.rs` (RUN/HELD,
+outbox enable, send/peek/pop, occupancy count, the four level lines) and the whole
+ROM phase (`PING`/`STATUS`/nonce/`RANDOM`/`CAPTURE_IBIC`/`BOOT_TZ0`), with replies
+computed inline on send — the fastest permitted completion, which is also what the
+real hardware's latency budget tolerates. Off unless `HV_SEP=1`; `HV_SEP_LOG=1`
+logs every register access.
+
+### Step 3 — control + discovery services
+
+`CONTROL` (the sleep/wake/erase/self-test set above) and `DISCOVERY` (fourcc name,
+then the four capacity bytes, advertised once, name before capacities). This is
+what turns "a ROM that answers PING" into "a SEP the OS believes is booted":
+`OS_ACTIVE` notify, `SECURITY_MODE`, then discovery, then app services.
+
+### Step 4 — `sks`/`scrd`: the actual sign-in fix
+
+Port Stela's `keystore.rs`/`credentials.rs` semantics: `GET_CAPABILITIES`,
+`SET_ENVIRONMENT`, key generate/import/wrap/verify, and the `scrd` payload
+head. Policy question this answers honestly: Stela's model *refuses* what a real
+SEP would do with Apple-held keys (it has no iBIC, no sealed storage). For
+sign-in what matters is that `SecKeyCreateRandomKey` and friends succeed with a
+locally-generated, persisted key — Stela's store does exactly that (a file-backed
+key store), which is also what Henge can do inside the app's container.
+
+### Step 5 — field validation
+
+With `HV_SEP=1` and the DT node injected: boot the guest, watch `AppleSEPKeyStore`
+probe, boot the SEP, then attempt sign-in. The 0xE00002E2 chain either breaks at
+the entitlement gate (then the gate's inputs — board-id, EcID — must be fed from
+somewhere real) or it doesn't, and the logs say which.
+
+## Open questions
+
+- Where exactly does `AppleSEPKeyStore` probe (node path, compatible strings)?
+  -> d19 DT dump + kext strings.
+- Does the AP-side boot chain (`AppleSEPBooter` in the kernel) *require* a
+  successful sepOS boot before it will even hand key requests to the kext, or
+  does the kext degrade gracefully? -> Stela's ROM prefix answers no to
+  sepOS-active claims; whether macOS tolerates that for `sks` is the empirical
+  question step 5 answers.
+- EcID/board-id: real SEP answers include an ECID. What does the guest's
+  credential path do with a missing one? (Stela: refuses attestation, serves
+  local keys.)
+- `hv_vmm_present` zeroing (already in) may matter here: some gates check
+  virtualization presence directly. Untested interaction.
+
+## Licensing
+
+Stela is GPL-2.0; Henge is GPL-2.0. Porting Stela's SEP semantics (constants,
+protocol structure, policy shapes) into `devices/sep.c` is compatible; the
+resulting code stays under Henge's license terms.
