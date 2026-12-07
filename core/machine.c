@@ -506,7 +506,8 @@ static int init_rest(HvMachine *m) {
                case of a cache that has never been written and nobody goes looking for a version
                mismatch that is not there. */
             int present = 0;
-            if (FILE *f = fopen(lp, "rb")) { present = 1; fclose(f); }
+            FILE *probe = fopen(lp, "rb");
+            if (probe) { present = 1; fclose(probe); }
             if (hv_trans_cache_load(&m->trans_cache, lp) == 0)
                 fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
                         (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
