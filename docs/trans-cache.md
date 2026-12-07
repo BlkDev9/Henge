@@ -73,6 +73,15 @@ A full flush keeps the plans: a plan is the translation of a page's bytes, and t
 because the JIT region was emptied. Replayed blocks are re-chained to the same targets as fresh
 ones, and their exit slots are handed out again -- a slot number means nothing across a boot.
 
+## Reading it
+
+A load maps the file (`MAP_PRIVATE`) instead of reading it. The plans are then a view of the file's
+own pages: a start costs no 24 MB read and no 24 MB of heap, and a plan is faulted in when it is
+first replayed. Making room writes into that mapping, so a page it compacts is copied once and the
+rest stay the file's. A file smaller than the arena `HV_TRANS_CACHE_MB` asks for is read into that
+arena instead, because a small file must not cap what the boot can record -- and a loaded cache gets
+entry headroom (an eighth more, plus 256) so that recording does not start by evicting.
+
 ## Writing it out
 
 The file is written beside itself and renamed over itself, so a write that is cut short (a kill,
@@ -86,7 +95,9 @@ written:
 
 The dump copies the entries and the arena under the cache's lock and writes the copy, so a 24 MB write
 does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done.
+done. The blobs are written grouped by guest page and VA rather than in translation order, so the
+plans one page owns are one file page apart when the next load maps them; the entry table keeps its
+own order and each entry's offset follows its blob.
 
 ## Bounds, and what happens when they are reached
 
@@ -120,7 +131,9 @@ for itself on that guest.
 ## What is not tested here
 
 The format, the hash, the index, a file from another emitter, a damaged file, making room when the
-arena is full, and the file being replaced whole are covered by `tests/test_trans_cache.c`. Placement
+arena is full, the file being replaced whole, a mapped load whose plans still read back, plans
+written grouped by page, recording into a mapped cache, and a file smaller than the configured arena
+(all of it and none of it) are covered by `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
 not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the

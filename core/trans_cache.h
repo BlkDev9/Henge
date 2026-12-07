@@ -97,6 +97,14 @@ typedef struct HvTransCache {
     unsigned char *arena;      /* plan blobs, appended; read in place */
     size_t arena_capacity;
     size_t arena_len;
+    /* A load maps the file's plans instead of reading 24 MB of them into the heap: the arena is
+       then a view inside map_base and is unmapped, not freed. Recording appends and compaction
+       move blobs inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that
+       does not is still the file's own, so a boot that replays a few thousand plans faults in only
+       those pages. A mapping is never grown -- making room compacts inside it. */
+    void *map_base;
+    size_t map_len;
+    int mapped;
     uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
     size_t index_size; /* a power of two, 0 when not built */
     uint64_t fingerprint;      /* this run's; a file written with another is refused */
@@ -150,14 +158,18 @@ uint64_t hv_trans_cache_hash(const void *bytes, size_t len);
    (a block's flags, the block's size). A file with another value is refused. */
 uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void *extra, size_t extralen);
 
-/* Write the cache to `path` (magic, version, fingerprint, counts, entries, plans). The file is
-   written beside `path` and renamed over it, so a write that is cut short (a kill, jetsam) leaves
-   the previous file whole. Returns 0 on success, -1 on any I/O or validation failure. */
+/* Write the cache to `path` (magic, version, fingerprint, counts, entries, plans). Plans are
+   written grouped by guest page, so the ones a page shares are one read away on the next load.
+   The file is written beside `path` and renamed over it, so a write that is cut short (a kill,
+   jetsam) leaves the previous file whole. Returns 0 on success, -1 on any I/O or validation
+   failure. */
 int hv_trans_cache_dump(HvTransCache *c, const char *path);
 
-/* Read `path` into `c`, replacing its contents, and build the lookup index. Validates magic,
-   version, fingerprint, counts, plans and trailing bytes; returns 0 on success, -1 on any failure
-   (the cache is left empty). */
+/* Read `path` into `c`, replacing its contents, and build the lookup index. The plans themselves
+   are mapped, not copied, when the file is at least as large as this cache's arena; a smaller file
+   is read into the arena so that recording keeps the room this boot asked for. Validates magic,
+   version, fingerprint, counts, plans and the file's exact length; returns 0 on success, -1 on any
+   failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
 /* Env hook: a path the cache should use, from HV_TRANS_CACHE (or, failing

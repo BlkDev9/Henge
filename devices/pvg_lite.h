@@ -16,8 +16,11 @@ void hv_pvg_lite_destroy(HvPvgLite *p);
 /* Completes doorbells rung since the last call. Device lock held. */
 void hv_pvg_lite_poll(HvPvgLite *p);
 /* The display's refresh event and its time (see pvg_lite.c): paced from a thread that is not
-   translating, so the guest sees an even series even while its CPUs are busy. */
-void hv_pvg_lite_refresh(HvPvgLite *p);
+   translating, so the guest sees an even series even while its CPUs are busy. Returns when the
+   next refresh is due on the host's clock (mach ticks), or 0 when there is nothing to keep time
+   for -- no display page, the guest has not asked for the interrupt, or the mode is not set. The
+   caller sleeps until then rather than polling. */
+uint64_t hv_pvg_lite_refresh(HvPvgLite *p);
 /* The newest frame, BGRA, width * 4 bytes per row, if drawing has produced one. Returns 0 if so. */
 int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height);
 

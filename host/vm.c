@@ -4,6 +4,8 @@
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -319,18 +321,28 @@ void hv_vm_trans_cache_save(void) {
     pthread_mutex_unlock(&cache_save_mu);
 }
 
+/* The condvar a stop signals, so the saver sleeps the whole interval in one wait instead of
+   waking 100 times a second to count seconds (which is what it did). */
+static pthread_mutex_t cache_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cache_wait_cv = PTHREAD_COND_INITIALIZER;
+
 static void *cache_loop(void *unused) {
     (void)unused;
     const char *v = getenv("HV_TRANS_CACHE_SAVE_SEC");
     int every = v ? atoi(v) : 300; /* seconds; 0: only when the machine ends or the app goes away */
     if (every <= 0) return NULL;
-    for (int second = 0; !cache_stopped; second++) {
-        for (int i = 0; i < 100 && !cache_stopped; i++) usleep(10000); /* 1 s, in pieces, so a stop is quick */
-        if (!cache_stopped && second + 1 >= every) {
-            hv_vm_trans_cache_save();
-            second = 0;
-        }
+    pthread_mutex_lock(&cache_wait_mu);
+    while (!cache_stopped) {
+        struct timespec due;
+        clock_gettime(CLOCK_REALTIME, &due);
+        due.tv_sec += every;
+        while (!cache_stopped && pthread_cond_timedwait(&cache_wait_cv, &cache_wait_mu, &due) != ETIMEDOUT) {}
+        if (cache_stopped) break;
+        pthread_mutex_unlock(&cache_wait_mu);
+        hv_vm_trans_cache_save();
+        pthread_mutex_lock(&cache_wait_mu);
     }
+    pthread_mutex_unlock(&cache_wait_mu);
     return NULL;
 }
 
@@ -344,7 +356,10 @@ static void start_cache_saver(void) {
 
 static void stop_cache_saver(void) {
     if (!cache_started) return;
+    pthread_mutex_lock(&cache_wait_mu);
     cache_stopped = 1;
+    pthread_cond_signal(&cache_wait_cv);
+    pthread_mutex_unlock(&cache_wait_mu);
     pthread_join(cache_thread, NULL);
     cache_started = 0;
 }
@@ -500,12 +515,24 @@ static volatile int refresh_stopped;
 
 static void *refresh_loop(void *unused) {
     (void)unused;
-    /* Twice the rate of the fastest mode (120 Hz): the refresh lands within half a period of when it
-       is due, and the guest is told the moment it was sent, not a time computed ahead. */
+    /* Sleep to the refresh's own due time. This used to poll every 500 us -- twice the rate of the
+       fastest mode -- which is 2,000 wakeups a second for the life of the Mac doing nothing, and
+       battery the guest never gets back. The refresh tells us when the next one is due (one period
+       on from this one, on the clock the guest is handed at +68), so waiting until then is what the
+       poll was approximating. Waking a little early absorbs the scheduler's latency and the loop's
+       own "is it due yet" check then waits the remainder, which keeps a refresh on its time rather
+       than behind it; the bounds notice a display being turned on, a mode change, and a machine
+       stopping, none of which can wait 8 ms to be seen. */
     while (!refresh_stopped) {
         HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
-        if (pvg && machine_running && !hv_vm_paused()) hv_pvg_lite_refresh(pvg);
-        usleep(500);
+        uint64_t due = 0;
+        if (pvg && machine_running && !hv_vm_paused()) due = hv_pvg_lite_refresh(pvg);
+        uint64_t now = mach_absolute_time();
+        uint64_t wait = due ? (due > now ? due - now : 0) : 20000000ull; /* no refresh to keep time for */
+        if (due && wait > 250000ull) wait -= 200000ull;
+        if (wait < 50000ull) wait = 50000ull;          /* a spurious early return must not spin */
+        if (wait > 20000000ull) wait = 20000000ull;    /* 20 ms: display off, stopped, a mode change */
+        mach_wait_until(now + wait);
     }
     return NULL;
 }

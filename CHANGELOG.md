@@ -33,6 +33,29 @@ Every change keeps its original author in the git history.
   the cache holds, how many blocks came from it and what share of translations that was, so whether it
   is working is a line in the log rather than a guess.
 
+### A boot that loads a cache can record again
+- `hv_trans_cache_add_plan` gave up as soon as the entry table was full, and a loaded file arrives
+  with the table exactly as full as the file is: every boot after the first recorded nothing, so the
+  cache never learned past its first boot's plans. Making room runs for a full table now, and frees a
+  batch of entries (an eighth) rather than one per plan, which would have compacted the arena on
+  every plan.
+- A loaded cache gets headroom (an eighth more entries plus 256), a file smaller than the arena this
+  boot asked for is read into that arena instead of leaving recording with the file's size, and an
+  empty cache file (header only) no longer means "no room at all" for the rest of the boot.
+
+### The cache is mapped, not read
+- `hv_trans_cache_load` mapped nothing before: it read the whole 24 MB into a heap arena at every
+  start, before the first block could be translated. The plans are now a `MAP_PRIVATE` view of the
+  file -- nothing is read or copied, a replayed plan is a fault into the file's own page, and a page
+  that making room moves is copied once. A file smaller than the configured arena is still read into
+  the arena, because a small file must not cap what this boot can record.
+
+### Plans are written grouped by guest page
+- A dump wrote blobs in translation order, so the plans one page owns could sit 20 MB apart and cost
+  a fault each. They are written grouped by guest page and VA, which is what a mapped load wants to
+  read together. The entry table keeps its own order; only the blobs move, and each entry's offset
+  follows its blob.
+
 ### A fault loop can no longer fill the disk
 - Every undefined instruction was reported in full, backtrace and all, each time it was raised. A
   guest that keeps returning to one -- the last phone log ends on `undefined: pc fffffe00168c2e64
@@ -53,9 +76,14 @@ Every change keeps its original author in the git history.
   from `hv_pvg_lite_poll`, which runs on CPU 0's timer tick -- that is, when CPU 0 comes back to the
   dispatcher. A CPU translating through new code is away for milliseconds, so refreshes bunched and
   drifted by as much as translation took, and the Mac presented 15-25 frames a second where the mode
-  asked for 60 or 120. They now come from a thread of their own at twice the fastest mode's rate, so
-  the guest's frame clock is the wall clock whatever its CPUs are doing; CPU 0's tick keeps the GPU
-  channel work, and falls back to sending refreshes if that thread could not be made.
+  asked for 60 or 120. They now come from a thread of their own, woken by the refresh's own due time
+  rather than a poll twice a period, so the guest's frame clock is the wall clock whatever its CPUs
+  are doing and an idle Mac is quiet: the old loop woke 2,000 times a second to find nothing due.
+  CPU 0's tick keeps the GPU channel work, and falls back to sending refreshes if that thread could
+  not be made.
+- The cache's saver thread slept in 100 pieces of 10 ms to count seconds -- 100 wakeups a second for
+  the whole life of the Mac. It waits on a condvar until the save is due now and the stop path
+  signals it, so a shutdown is still immediate.
 
 ### The touch screen had a descriptor the guest could not read
 - Endpoint 0's reply buffer was 512 bytes and port 2's touch-screen report descriptor is 675,
