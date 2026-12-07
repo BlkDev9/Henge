@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A surface's page runs are remapped at once, not one at a time on the frame worker
+- Stage Manager makes a surface for every window snapshot it draws, and a surface's pages are scattered in guest
+  memory: `henge.log` (build 69d5040) counted about 131 runs for one 2080x1018 snapshot, and each run is a
+  `vm_remap` syscall made on the GPU worker that also encodes the guest's frames. The runs are named first and,
+  when there are many, remapped together on a concurrent queue; small surfaces keep the sequential walk, where
+  dispatching costs more than it saves. The runs are disjoint, so they map the same pages either way, and the
+  worker still waits for all of them before it makes the buffer over them.
+
 ### An eviction's longest stop was building its own work list, and is now spread over visits
 - The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every
   CPU stopped (`evict_slice_us`). Building the list of exits chained into the segment from other segments was not

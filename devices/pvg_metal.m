@@ -405,32 +405,94 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
    with the same element and the same pointers every boot (the same pixels stamped over the same kernel addresses,
    not chance), and an interval of 43 surfaces reported "surface setup 0.00 s in 43 (remaps 0)": every entry of
    those, taken 4x too far, was past the end of RAM, so nothing was mapped at all. Runs are still coalesced, one
-   vm_remap per run, now by the entries' own unit. */
+   vm_remap per run, now by the entries' own unit.
+
+   A surface's pages are scattered in guest memory -- henge.log (build 69d5040) counted about 131 runs for one
+   2080x1018 Stage Manager snapshot -- so the runs are named first and, when there are many, remapped on a
+   concurrent queue instead of walked one at a time on the GPU worker that also encodes the guest's frames.
+   Small surfaces keep the sequential walk: dispatching a few runs costs more than it saves. */
+/* One run of a surface's pages: a block vm_remap when the run is contiguous, page by page when it is not.
+   Returns how many remaps it made; a failure is left in *failed. */
+static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed) {
+    uint64_t made = 0;
+    uint64_t i = start;
+    if (end - i > 1) {
+        uint64_t size = (end - i) << 14;
+        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, size);
+        if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) return 1;
+    }
+    for (; i < end; i++) {
+        if (!(pages[i] & 1)) continue; /* absent: the zero-filled page stays */
+        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
+        if (!src) continue;
+        kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
+        made++;
+        if (kr != KERN_SUCCESS) *failed = kr;
+    }
+    return made;
+}
+
+/* Where a surface's many runs are remapped: off the GPU worker, on other threads at once. */
+static dispatch_queue_t surface_map_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("hengevm.surface-map",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
+}
+
 static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
     kern_return_t result = KERN_SUCCESS;
     uint64_t made = 0;
-    for (uint64_t i = 0; i < n;) {
-        uint64_t end = i + 1;
-        if (pages[i] & 1) {
-            while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
+    typedef struct { uint64_t start, end; } SurfaceRun;
+    /* Name the runs first: an entry is present when bit 0 is set, and consecutive entries of one run step by 4
+       (physical >> 12). They are disjoint, so their order does not matter and they can be made at once. */
+    SurfaceRun *runs = n ? calloc(n, sizeof *runs) : NULL;
+    uint64_t nruns = 0;
+    if (runs) {
+        for (uint64_t i = 0; i < n;) {
+            uint64_t end = i + 1;
+            if (pages[i] & 1)
+                while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
+            runs[nruns].start = i, runs[nruns].end = end, nruns++;
+            i = end;
         }
-        if (end - i > 1) {
-            uint64_t size = (end - i) << 14;
-            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, size);
-            if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) {
-                made++, i = end;
-                continue;
-            }
+    } else {
+        /* No room for the run list: walk the pages one run at a time, as this did before it was split up. */
+        for (uint64_t i = 0; i < n;) {
+            uint64_t end = i + 1;
+            if (pages[i] & 1)
+                while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
+            made += map_surface_run(lite, base, pages, i, end, &result);
+            i = end;
         }
-        for (; i < end; i++) {
-            if (!(pages[i] & 1)) continue; /* absent: the zero-filled page stays */
-            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-            if (!src) continue;
-            kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
-            made++;
-            if (kr != KERN_SUCCESS) result = kr;
-        }
+        if (remaps) *remaps += made;
+        return result;
     }
+    if (nruns >= 16) {
+        uint64_t *counts = calloc(nruns, sizeof *counts);
+        kern_return_t *errs = calloc(nruns, sizeof *errs);
+        if (counts && errs) {
+            dispatch_apply((size_t)nruns, surface_map_queue(), ^(size_t k) {
+                kern_return_t failed = KERN_SUCCESS;
+                counts[k] = map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &failed);
+                errs[k] = failed;
+            });
+            for (uint64_t k = 0; k < nruns; k++) {
+                made += counts[k];
+                if (errs[k] != KERN_SUCCESS) result = errs[k];
+            }
+            free(counts), free(errs), free(runs);
+            if (remaps) *remaps += made;
+            return result;
+        }
+        free(counts), free(errs);
+    }
+    /* Few runs, or no room for the per-run lists: the sequential walk costs less than dispatching them. */
+    for (uint64_t k = 0; k < nruns; k++) made += map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &result);
+    free(runs);
     if (remaps) *remaps += made;
     return result;
 }
