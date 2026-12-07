@@ -78,26 +78,43 @@ void hv_raise_sync(HvCpu *cpu, uint32_t ec, uint32_t iss, uint64_t far, uint64_t
     hv_take_exception(cpu, HV_EXC_SYNC, ec << 26 | 1u << 25 | (iss & 0x1ffffff), far, set_far, pc);
 }
 
+/* A guest that faults the same undefined instruction over and over (a vector built from a bad
+   ERET, a kill instruction it keeps returning to) faults in a tight loop, and this report used to
+   come out every time, backtrace and all. On the device that wrote a gigabyte of henge.log in a
+   few seconds: log writes blocked in the app, the boot stopped making progress, and the space and
+   the time the translation cache's own file needed to be written and read were gone with it. The
+   first few strikes are what bring-up needs; after that the count stands in, one line per
+   HV_UNDEF_EVERY, so the loop is still in the log without being the whole log. */
+#define HV_UNDEF_LOUD  4u
+#define HV_UNDEF_EVERY (1u << 20)
+
 void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
-    static int reported;
+    static int reported;      /* el0-in-kernel backtraces: the first few only */
+    static uint64_t undefs;   /* every undefined instruction at log level */
     if (cpu->el == 0 && ((pc >> 55) & 1) && reported++ < 3) hv_debug_el0_in_kernel(cpu, "undef");
     if (cpu->m->log) {
-        uint32_t insn = 0;
-        uint64_t pa;
-        if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &insn, 4);
-        fprintf(stderr, "undefined: pc %llx insn %08x el%u\n", (unsigned long long)pc, insn, cpu->el);
-        if (cpu->el == 1) { /* a kernel assert: its backtrace, from the frame pointers (lr first) */
-            fprintf(stderr, "  backtrace: lr %llx", (unsigned long long)(cpu->x[30] | 0xffffff8000000000ull));
-            uint64_t fp = cpu->x[29];
-            for (int i = 0; i < 24 && fp; i++) {
-                uint64_t fr[2], fpa;
-                if (hv_mmu_access(cpu, fp, HV_ACC_READ, 1, &fpa) || hv_phys_read(cpu->m, fpa, fr, 16)) break;
-                uint64_t ret = fr[1] | 0xffffff8000000000ull; /* strip the PAC bits */
-                fprintf(stderr, " %llx", (unsigned long long)ret);
-                if (fr[0] <= fp) break;
-                fp = fr[0];
+        uint64_t n = ++undefs;
+        if (n <= HV_UNDEF_LOUD) {
+            uint32_t insn = 0;
+            uint64_t pa;
+            if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &insn, 4);
+            fprintf(stderr, "undefined: pc %llx insn %08x el%u\n", (unsigned long long)pc, insn, cpu->el);
+            if (cpu->el == 1) { /* a kernel assert: its backtrace, from the frame pointers (lr first) */
+                fprintf(stderr, "  backtrace: lr %llx", (unsigned long long)(cpu->x[30] | 0xffffff8000000000ull));
+                uint64_t fp = cpu->x[29];
+                for (int i = 0; i < 24 && fp; i++) {
+                    uint64_t fr[2], fpa;
+                    if (hv_mmu_access(cpu, fp, HV_ACC_READ, 1, &fpa) || hv_phys_read(cpu->m, fpa, fr, 16)) break;
+                    uint64_t ret = fr[1] | 0xffffff8000000000ull; /* strip the PAC bits */
+                    fprintf(stderr, " %llx", (unsigned long long)ret);
+                    if (fr[0] <= fp) break;
+                    fp = fr[0];
+                }
+                fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
             }
-            fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
+        } else if ((n & (HV_UNDEF_EVERY - 1)) == 0) {
+            fprintf(stderr, "undefined: %llu so far, the last at pc %llx el%u (the first %u printed in full)\n",
+                    (unsigned long long)n, (unsigned long long)pc, cpu->el, HV_UNDEF_LOUD);
         }
     }
     hv_raise_sync(cpu, HV_EC_UNKNOWN, 0, 0, pc);

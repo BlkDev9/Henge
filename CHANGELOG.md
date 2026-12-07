@@ -9,7 +9,7 @@ Every change keeps its original author in the git history.
 ### The translation cache now runs, keeps learning, and survives a kill
 - It was never on in the app. The cache takes a path (`HV_TRANS_CACHE`) and nothing set one, so every
   start decoded every instruction again and henge.log had no `trans cache` line at all. Henge now
-  points it at `Documents/trans.cache`; a line in `henge-env.txt` still wins, and `HV_TRANS_CACHE=`
+  points it at `Documents/tmp.cache`; a line in `henge-env.txt` still wins, and `HV_TRANS_CACHE=`
   turns it off.
 - A boot that loaded a full file could not record a single new plan: `hv_trans_cache_load` sized the
   arena to what the file held, so the first miss found no room, and the cache stayed the first boot's
@@ -32,6 +32,16 @@ Every change keeps its original author in the git history.
 - `HV_TRANS_CACHE_MB` sets the arena (24 MB by default), and the interval stats line now says what
   the cache holds, how many blocks came from it and what share of translations that was, so whether it
   is working is a line in the log rather than a guess.
+
+### A fault loop can no longer fill the disk
+- Every undefined instruction was reported in full, backtrace and all, each time it was raised. A
+  guest that keeps returning to one -- the last phone log ends on `undefined: pc fffffe00168c2e64
+  insn e7ffdeff el1` -- faults thousands of times a second, and on the device that wrote a gigabyte
+  of `henge.log` in a few seconds: stderr writes starved the boot, and the translation cache never
+  got its own file written, so the next start had nothing to load. The first four strikes print in
+  full; after that one line per 2^20 counts them, so the loop is still visible in the log.
+- Loading the cache now says when there is simply no file yet, instead of reporting a first boot's
+  missing file as one from another build; the two are different problems with different fixes.
 
 ### The display's refresh no longer waits for translation
 - The refresh event and the time the Mac times its frames from (the display page's `+68`) were sent

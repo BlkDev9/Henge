@@ -158,7 +158,7 @@ enum EngineTuning {
         // one translated instead of decoding it again, and the engine writes it out while the Mac
         // runs, so a killed app keeps it too. It was opt-in offline and never on inside the app, so
         // this is what turns it on. henge-env.txt still wins last: an empty HV_TRANS_CACHE= turns it off.
-        env["HV_TRANS_CACHE"] = docs.appendingPathComponent("trans.cache").path
+        env["HV_TRANS_CACHE"] = docs.appendingPathComponent("tmp.cache").path
         let extra = lines(d.string(forKey: extraKey) ?? "", docs: docs)
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */

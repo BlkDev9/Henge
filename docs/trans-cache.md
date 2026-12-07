@@ -2,13 +2,13 @@
 
 Henge can keep the code it translated for a guest and place it again on the next boot, so the
 instructions a boot runs first are not decoded and emitted a second time. It is a cache: a block it
-cannot vouch for is translated as usual. Henge itself turns it on, at `Documents/trans.cache`; off a
+cannot vouch for is translated as usual. Henge itself turns it on, at `Documents/tmp.cache`; off a
 Mac it waits for a path, because there is no one directory a bench's cache belongs in.
 
 ## Turning it on
 
 In the app nothing needs doing: `ios/Henge/EngineTuning.swift` sets `HV_TRANS_CACHE` to
-`Documents/trans.cache` on every start. A line in `henge-env.txt` still comes last, and an empty value
+`Documents/tmp.cache` on every start. A line in `henge-env.txt` still comes last, and an empty value
 turns it off:
 
 ```
@@ -25,14 +25,14 @@ HV_TRANS_CACHE=/path/to/trans.cache
 Henge, a line in `Documents/henge-env.txt` is passed to the engine, so the Mac's name can carry it:
 
 ```
-HV_TRANS_CACHE=/var/mobile/Documents/trans.cache
+HV_TRANS_CACHE=/var/mobile/Documents/tmp.cache
 ```
 
 The log says what happened at both ends:
 
 ```
-hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/Documents/trans.cache
-hengevm: trans cache: wrote 23118 plans (18.4 MB) to /var/mobile/Documents/trans.cache
+hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/Documents/tmp.cache
+hengevm: trans cache: wrote 23118 plans (18.4 MB) to /var/mobile/Documents/tmp.cache
 ```
 
 ## What it stores
@@ -105,11 +105,11 @@ wrong translation.
 ## What the log should say
 
 ```
-hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/trans.cache
+hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/tmp.cache
 ...
   trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, 61%, 219 translated/s
 ...
-hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/trans.cache
+hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache
 ```
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came

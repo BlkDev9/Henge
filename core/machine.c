@@ -501,9 +501,17 @@ static int init_rest(HvMachine *m) {
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
         const char *lp = hv_trans_cache_load_env();
         if (lp) {
+            /* A fresh install has no file at all, and the first boot's file is the only one there
+               can be: say which it is, so "not one of this build's" is not printed for the ordinary
+               case of a cache that has never been written and nobody goes looking for a version
+               mismatch that is not there. */
+            int present = 0;
+            if (FILE *f = fopen(lp, "rb")) { present = 1; fclose(f); }
             if (hv_trans_cache_load(&m->trans_cache, lp) == 0)
                 fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
                         (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
+            else if (!present)
+                fprintf(stderr, "hengevm: trans cache: no file at %s yet; translating everything once\n", lp);
             else
                 fprintf(stderr, "hengevm: trans cache: %s is not one of this build's; translating everything\n", lp);
         }
