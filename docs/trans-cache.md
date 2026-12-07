@@ -1,10 +1,21 @@
 # Persistent translation cache
 
 Henge can keep the code it translated for a guest and place it again on the next boot, so the
-instructions a boot runs first are not decoded and emitted a second time. It is off unless a path
-is given to it, and it is a cache: a block it cannot vouch for is translated as usual.
+instructions a boot runs first are not decoded and emitted a second time. It is a cache: a block it
+cannot vouch for is translated as usual. Henge itself turns it on, at `Documents/trans.cache`; off a
+Mac it waits for a path, because there is no one directory a bench's cache belongs in.
 
 ## Turning it on
+
+In the app nothing needs doing: `ios/Henge/EngineTuning.swift` sets `HV_TRANS_CACHE` to
+`Documents/trans.cache` on every start. A line in `henge-env.txt` still comes last, and an empty value
+turns it off:
+
+```
+HV_TRANS_CACHE=
+```
+
+Off the app, or to put the file somewhere else:
 
 ```sh
 HV_TRANS_CACHE=/path/to/trans.cache
@@ -28,9 +39,11 @@ hengevm: trans cache: wrote 23118 plans (18.4 MB) to /var/mobile/Documents/trans
 
 A plan is what `hv_translate_emit` produced for one block, before `hv_translate_place` patched
 anything: the hot part's words, the cold part's (with the literal pool), the branches between the
-two parts, and the chainable exits with where each goes. Placing a plan is the second half of
-translation, run again; the first half -- decoding the guest, choosing what to emit -- does not
-happen.
+two parts, and the chainable exits with where each goes. Replaying one fills the emitter's buffers
+and returns, so the caller's placement -- patching, chaining, the slot a chain goes through -- runs
+exactly once, as it does for a fresh translation. It used to place here as well, which cost two
+copies of every replayed block in the JIT region and wrote the first placement's patched words back
+into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
 Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
 region's host pointer and its per-page code map) are written as an offset and the region's index,
@@ -60,17 +73,55 @@ A full flush keeps the plans: a plan is the translation of a page's bytes, and t
 because the JIT region was emptied. Replayed blocks are re-chained to the same targets as fresh
 ones, and their exit slots are handed out again -- a slot number means nothing across a boot.
 
-## Bounds
+## Writing it out
 
-The cache holds 65536 entries and 24 MB of plans per boot; recording stops when either is full, so
-what is kept is what a boot translated first. The arena's size is also the file's: about 24k plans
-for an ordinary mix of blocks. The two are `hv_trans_cache_init`'s arguments in `core/machine.c`.
+The file is written beside itself and renamed over itself, so a write that is cut short (a kill,
+jetsam, a device shutting down mid-write) leaves the previous cache whole instead of truncated. It is
+written:
+
+- when the machine ends (`hv_machine_free`), unless no dump path was given;
+- every `HV_TRANS_CACHE_SAVE_SEC` seconds while the Mac runs (300 by default, `0` for only at the end);
+- when the app goes to the background (`henge_vm_trans_cache_save`), because iOS can kill a
+  backgrounded app without the engine's own stop path ever running.
+
+The dump copies the entries and the arena under the cache's lock and writes the copy, so a 24 MB write
+does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
+done.
+
+## Bounds, and what happens when they are reached
+
+The cache holds 65536 entries and 24 MB of plans per boot (`HV_TRANS_CACHE_MB` changes the arena); the
+file is the arena. A boot that first fills it cannot keep anything more once full, so making room
+matters: a full cache drops the oldest plans **nothing replayed this boot**, then compacts the arena and
+builds the lookup index again, and only if that was not enough does it drop the oldest of the ones it
+did replay. It frees a quarter of the arena at a time, so this is not paid for on every plan. What a
+second boot keeps is therefore what it used, not what the first boot happened to run first -- which was
+the whole point of keeping it.
+
+Fix a file that a new emitter cannot read by deleting it: a cache from another fingerprint is refused
+whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a
+wrong translation.
+
+## What the log should say
+
+```
+hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/trans.cache
+...
+  trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, 61%, 219 translated/s
+...
+hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/trans.cache
+```
+
+The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
+from it each second, and what share of that interval's translations that was. A second boot whose
+share is near zero while the file is not empty is the measurement that says the file is not paying
+for itself on that guest.
 
 ## What is not tested here
 
-The format, the hash, the index, a file from another emitter and a damaged file are covered by
-`tests/test_trans_cache.c`. Placement from a plan runs on the same path as placement of a fresh
-translation and is not exercised without an arm64 host: the sandbox this was written in can
-syntax-check `core/translate.c` and compile the cache, not run a guest. A boot with the cache on,
-then a second boot, and the two log lines above with the second boot translating less, is the
-measurement that says whether it is worth its file.
+The format, the hash, the index, a file from another emitter, a damaged file, making room when the
+arena is full, and the file being replaced whole are covered by `tests/test_trans_cache.c`. Placement
+from a plan runs on the same path as placement of a fresh translation and is not exercised without an
+arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
+not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the
+second boot translating less, is the measurement that says whether it is worth its file.

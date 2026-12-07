@@ -169,6 +169,59 @@ int main(void) {
     CHECK(hv_trans_cache_add(&c, &z) == 0);       /* metadata still fits */
     hv_trans_cache_free(&c);
 
+    /* a full arena makes room instead of freezing for ever: the plans nothing replayed go first,
+       the plan something did replay stays, and every surviving plan still parses where it moved */
+    CHECK(hv_trans_cache_init(&c, 64, 1024) == 0);
+    size_t unit = 0;
+    HvTransCacheEntry k = { .flags = 1, .ninsns = 5 };
+    for (int i = 0; i < 64; i++) {
+        k.va = 0x10000 + (uint64_t)i * 4, k.pa = 0x20000 + (uint64_t)i * 4, k.hash = (uint64_t)i + 1;
+        if (hv_trans_cache_add_plan(&c, &k, &p) != 0) break;
+        if (!unit) unit = c.entries[0].plan_len;
+    }
+    CHECK(unit > 0 && c.count > 1);
+    CHECK(c.arena_capacity - c.arena_len < unit); /* full to the last plan that fit */
+    size_t filled = c.count;
+    uint64_t replayed_va = c.entries[0].va, replayed_pa = c.entries[0].pa;
+    c.entries[0].used = 1; /* what replay_fill marks */
+    HvTransCacheEntry extra = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
+    CHECK(hv_trans_cache_add_plan(&c, &extra, &p) == 0);
+    CHECK(c.count < filled && c.evicted > 0 && c.arena_len <= c.arena_capacity);
+    int kept = 0, newest = 0;
+    for (size_t i = 0; i < c.count; i++) {
+        if (c.entries[i].va == replayed_va) kept = 1;
+        if (c.entries[i].va == extra.va) newest = 1;
+        if (c.entries[i].plan_len) CHECK(hv_trans_cache_plan(&c, i, &back) == 0);
+    }
+    CHECK(kept && newest);
+    CHECK(c.entries[c.count - 1].used == 0); /* a new plan is not marked as replayed */
+    CHECK(hv_trans_cache_find_key(&c, replayed_va, replayed_pa, 1) >= 0); /* the index was built again */
+    CHECK(hv_trans_cache_find_key(&c, extra.va, extra.pa, 2) >= 0);
+    hv_trans_cache_free(&c);
+
+    /* a dump over the file that is there replaces it whole, and leaves no temporary beside it */
+    CHECK(hv_trans_cache_init(&c, 4, 1 << 12) == 0);
+    c.fingerprint = 11;
+    CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
+    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
+    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
+    {
+        char tmp[256];
+        snprintf(tmp, sizeof tmp, "%s.tmp", tmp_path());
+        FILE *t = fopen(tmp, "rb");
+        CHECK(t == NULL); /* renamed away, not left */
+        if (t) fclose(t);
+    }
+    /* "used" is this boot's bookkeeping: it is not in the file */
+    c.entries[0].used = 1;
+    CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
+    hv_trans_cache_free(&c);
+    CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
+    c3.fingerprint = 11;
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == 0);
+    CHECK(c3.count == 1 && c3.entries[0].used == 0);
+    hv_trans_cache_free(&c3);
+
     /* reset keeps the allocation and drops the plans */
     CHECK(hv_trans_cache_init(&c, 4, 1 << 12) == 0);
     CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);

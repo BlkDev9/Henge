@@ -316,6 +316,11 @@ static int lock_running(void) {
     pthread_rwlock_unlock(&api_lock);
     return 0;
 }
+/* The translation cache, written out when the app goes away: iOS kills a backgrounded app without
+   running the machine's own path (on_exit), so the only chance to keep a boot's translation is now.
+   The cache's own lock and the save's mutex make it safe next to the timer and a running Mac. */
+void henge_vm_trans_cache_save(void) { hv_vm_trans_cache_save(); }
+
 void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);

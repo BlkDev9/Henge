@@ -803,9 +803,17 @@ static void vblank(HvPvgLite *p) {
     hv_gicv3_pend(p->gic, p->gfx_irq);
 }
 
+/* The display's refresh, on its own beat: host/vm.c's kicker thread calls this every millisecond,
+   whatever the guest's CPUs are doing. It used to run only from hv_pvg_lite_poll, i.e. from CPU 0's
+   tick -- which arrives when CPU 0 comes back to the dispatcher. A CPU translating through a burst of
+   new code is away for milliseconds at a time, so the refreshes bunched and drifted by exactly as
+   much as translation took, and WindowServer, which times its frames from the time this writes at
+   +68, presented 15-25 frames a second where the mode asked for 60 or 120. The refresh is a clock,
+   not device work: it belongs to the thread that is not translating. */
+void hv_pvg_lite_refresh(HvPvgLite *p) { if (p) vblank(p); }
+
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
-    vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;

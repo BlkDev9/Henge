@@ -72,6 +72,10 @@ typedef struct HvTransCacheEntry {
     uint32_t plan_off;   /* into the arena; plan_len 0: metadata only, nothing to replay */
     uint32_t plan_len;
     uint8_t  ninsns;
+    /* This boot replayed it: something asked for those bytes again. The field is not in the file
+       (dump writes the fields it names and load zeroes it), so it means "replayed since the last
+       recording" -- which is what makes room keeps and what it drops. */
+    uint8_t  used;
 } HvTransCacheEntry;
 
 /* One block's translation, as a view into the arena: nothing is copied to read it. */
@@ -97,6 +101,7 @@ typedef struct HvTransCache {
     size_t index_size; /* a power of two, 0 when not built */
     uint64_t fingerprint;      /* this run's; a file written with another is refused */
     int recording;             /* append a plan as each block is placed */
+    size_t evicted;            /* plans dropped to make room for newer ones (diagnostics) */
     /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
        go in one at a time, or two of them land in the same bytes of the arena. */
     pthread_mutex_t lock;
@@ -115,8 +120,11 @@ void hv_trans_cache_reset(HvTransCache *c);
 /* Append one metadata-only entry. Returns 0 on success, -1 when full. */
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 
-/* Append one entry with its translation, copied into the arena. Returns 0 on success, -1 when the
-   entries or the arena are full (nothing is added then). */
+/* Append one entry with its translation, copied into the arena. When the entries or the arena are
+   full the oldest plans that this boot has not replayed are dropped to make room (and, only if
+   that is not enough, the oldest ones outright), so a cache that filled on an earlier boot keeps
+   taking what this one translates instead of freezing at the first boot's first 24 MB. Returns 0
+   on success, -1 when even an emptied arena cannot hold the plan (nothing is added then). */
 int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
 
 /* Read entry i's plan. Returns 0 on success, -1 when it has none or it does not parse (a damaged
@@ -142,9 +150,10 @@ uint64_t hv_trans_cache_hash(const void *bytes, size_t len);
    (a block's flags, the block's size). A file with another value is refused. */
 uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void *extra, size_t extralen);
 
-/* Write the cache to `path` (magic, version, fingerprint, counts, entries, plans).
-   Returns 0 on success, -1 on any I/O or validation failure. */
-int hv_trans_cache_dump(const HvTransCache *c, const char *path);
+/* Write the cache to `path` (magic, version, fingerprint, counts, entries, plans). The file is
+   written beside `path` and renamed over it, so a write that is cut short (a kill, jetsam) leaves
+   the previous file whole. Returns 0 on success, -1 on any I/O or validation failure. */
+int hv_trans_cache_dump(HvTransCache *c, const char *path);
 
 /* Read `path` into `c`, replacing its contents, and build the lookup index. Validates magic,
    version, fingerprint, counts, plans and trailing bytes; returns 0 on success, -1 on any failure

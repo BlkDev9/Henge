@@ -658,6 +658,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
        placement has it again without decoding one instruction. Anything else translates as before. */
     int replayed = hv_translate_replay(m, &nb, code, avail);
     failed = replayed < 0 || (replayed > 0 && hv_translate_emit(m, &nb, code, avail) != 0);
+    if (m->stats_interval && replayed == 0) m->stats.cache_replays++;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
        finds neither the bits nor a translation under way drops nothing). */
@@ -1318,6 +1319,16 @@ static void print_stats(HvCpu *cpu) {
             fprintf(stderr, "  cache reuse so far: %llu of %llu sampled blocks of the dropped cache were wanted again (%.0f%%)\n",
                     (unsigned long long)s->cold_hits, (unsigned long long)s->cold_sampled,
                     100.0 * (double)s->cold_hits / (double)s->cold_sampled);
+        /* The persistent cache, as it is doing now: what it holds and what share of this interval's
+           translations came from the file instead of the decoder. */
+        {
+            HvTransCache *tc = &m->trans_cache;
+            double from_cache = RATE(cache_replays);
+            double fresh = RATE(translations);
+            fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, %.0f%%, %.0f translated/s\n",
+                    tc->count, (double)tc->arena_len / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
+                    from_cache, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh);
+        }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
                         RATE(words_ool_kind[3]) + RATE(words_ool_kind[4]) + 1e-9;

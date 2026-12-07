@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* The format is written by hand, little-endian, fixed-width: no host pointers, no padding from
    the compiler, and the same bytes from the iOS build and the Mac bench. A plan blob is laid out
@@ -87,6 +88,8 @@ void hv_trans_cache_reset(HvTransCache *c) {
     c->index_size = 0;
 }
 
+static uint64_t key_of(uint64_t va, uint64_t pa, uint32_t flags);
+
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
     if (!c || !e) return -1;
     pthread_mutex_lock(&c->lock);
@@ -102,14 +105,68 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
     return rc;
 }
 
+/* Make room for one more plan of `need` bytes, with the lock held. A cache that loaded a full file
+   used to stop recording on its first miss and keep that first boot's plans for ever. Instead the
+   oldest plans go: first the ones this boot has not replayed (nothing asked for those bytes here),
+   and only if that cannot free enough, the oldest of the rest. The arena is compacted in place --
+   the blobs keep their order and their contents -- and the index is built again, because it holds
+   entry numbers and arena offsets that both just moved. */
+static int make_room_locked(HvTransCache *c, size_t need) {
+    if (!c->entries || !c->count) return -1;
+    /* Free the new plan's bytes, and a quarter of the arena in one go: otherwise every single plan
+       from here on would pay for a compaction. */
+    size_t room = (size_t)c->arena_capacity - c->arena_len;
+    size_t target = need > room ? need - room : 0;
+    if (c->arena_capacity / 4 > target) target = c->arena_capacity / 4;
+    size_t need_entries = c->count < c->capacity ? 0 : 1;
+    unsigned char *drop = calloc(c->count, 1);
+    if (!drop) return -1;
+    size_t freed = 0, ndropped = 0;
+    /* Two passes: what nothing replayed, then (if that was not enough) the oldest replayed plans. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < c->count; i++) {
+            if (drop[i] || (pass == 0 && c->entries[i].used)) continue;
+            if (freed >= target && ndropped >= need_entries) break;
+            drop[i] = 1;
+            freed += c->entries[i].plan_len;
+            ndropped++;
+        }
+        if (freed >= target && ndropped >= need_entries) break;
+    }
+    if (!ndropped) { free(drop); return -1; }
+    size_t w = 0, k = 0;
+    for (size_t i = 0; i < c->count; i++) {
+        HvTransCacheEntry x = c->entries[i];
+        if (drop[i]) { c->evicted++; continue; }
+        if (x.plan_len) {
+            size_t at = align8(w);
+            if (at != x.plan_off) memmove(c->arena + at, c->arena + x.plan_off, x.plan_len);
+            x.plan_off = (uint32_t)at;
+            w = at + x.plan_len;
+        }
+        c->entries[k++] = x;
+    }
+    c->count = k;
+    c->arena_len = w;
+    free(drop);
+    free(c->index);
+    c->index = NULL;
+    c->index_size = 0;
+    hv_trans_cache_index(c);
+    return 0;
+}
+
 int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p) {
     if (!c || !e || !p || !c->arena || !plan_counts_ok(p)) return -1;
     size_t need = plan_bytes(p->nhot, p->pool_at, p->npool, p->nrel, p->nsite);
-    if (need > HV_TRANS_CACHE_MAX_PLAN) return -1;
+    if (need > HV_TRANS_CACHE_MAX_PLAN || need > c->arena_capacity) return -1;
     pthread_mutex_lock(&c->lock);
     if (c->count >= c->capacity || align8(c->arena_len) + need > c->arena_capacity) {
-        pthread_mutex_unlock(&c->lock);
-        return -1;
+        if (c->count >= c->capacity || make_room_locked(c, need) != 0 ||
+            c->count >= c->capacity || align8(c->arena_len) + need > c->arena_capacity) {
+            pthread_mutex_unlock(&c->lock);
+            return -1;
+        }
     }
     size_t at = align8(c->arena_len);
     unsigned char *b = c->arena + at;
@@ -147,7 +204,20 @@ int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const H
     HvTransCacheEntry x = *e;
     x.plan_off = (uint32_t)at;
     x.plan_len = (uint32_t)need;
+    x.used = 0;
     c->entries[c->count++] = x;
+    /* The lookup index has to know about it: replay asks on every block the JIT wants a miss for,
+       and once a boot records a few thousand plans the linear walk it falls back to costs more than
+       the translation the plan saves. Keeping it current also means a block the JIT drops (a flush,
+       an eviction) is replayed from its own plan instead of being decoded again. */
+    if (!c->index || !c->index_size || (c->count + 1) * 2 > c->index_size) {
+        hv_trans_cache_index(c);   /* no index yet, or too many entries for the one there: build it */
+    } else {
+        size_t mask = c->index_size - 1;
+        size_t slot = key_of(x.va, x.pa, x.flags) & mask;
+        while (c->index[slot]) slot = (slot + 1) & mask;
+        c->index[slot] = (uint32_t)c->count;   /* entry number + 1, as the index holds them */
+    }
     pthread_mutex_unlock(&c->lock);
     return 0;
 }
@@ -263,21 +333,45 @@ uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void 
     return h;
 }
 
-int hv_trans_cache_dump(const HvTransCache *c, const char *path) {
+/* The plan blobs are copied out under the lock and written after it is released: a 24 MB write to
+   flash on the CPU that is placing blocks would be a hitch the guest can see, and while an eviction
+   moves the arena a read of it without the lock would see a plan twice or in halves. */
+int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     if (!c || !path || !*path) return -1;
     if (!c->entries && c->count) return -1;
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    pthread_mutex_lock(&c->lock);
+    size_t count = c->count, arena_len = c->arena_len;
+    uint64_t fingerprint = c->fingerprint;
+    HvTransCacheEntry *entries = count ? malloc(count * sizeof *entries) : NULL;
+    unsigned char *arena = arena_len ? malloc(arena_len) : NULL;
+    if ((count && !entries) || (arena_len && !arena)) {
+        pthread_mutex_unlock(&c->lock);
+        free(entries);
+        free(arena);
+        return -1;
+    }
+    if (count) memcpy(entries, c->entries, count * sizeof *entries);
+    if (arena_len) memcpy(arena, c->arena, arena_len);
+    pthread_mutex_unlock(&c->lock);
+    /* Written beside the file and renamed over it: a write the process does not finish (a kill,
+       jetsam, a guest panic on the way out) leaves the previous cache whole rather than truncated. */
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 5);
+    if (!tmp) { free(entries); free(arena); return -1; }
+    memcpy(tmp, path, plen);
+    memcpy(tmp + plen, ".tmp", 5);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(tmp); free(entries); free(arena); return -1; }
     int ok = 1;
     unsigned char head[8], word[8];
     put_u32(head, HV_TRANS_CACHE_MAGIC);
     put_u32(head + 4, HV_TRANS_CACHE_VERSION);
     if (fwrite(head, 1, 8, f) != 8) ok = 0;
-    if (ok) { put_u64(word, c->fingerprint); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
-    if (ok) { put_u64(word, (uint64_t)c->count); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
-    if (ok) { put_u64(word, (uint64_t)c->arena_len); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
-    for (size_t i = 0; ok && i < c->count; i++) {
-        const HvTransCacheEntry *e = &c->entries[i];
+    if (ok) { put_u64(word, fingerprint); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
+    if (ok) { put_u64(word, (uint64_t)count); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
+    if (ok) { put_u64(word, (uint64_t)arena_len); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
+    for (size_t i = 0; ok && i < count; i++) {
+        const HvTransCacheEntry *e = &entries[i];
         unsigned char rec[40];
         memset(rec, 0, sizeof rec);
         put_u64(rec + 0, e->va);
@@ -289,14 +383,31 @@ int hv_trans_cache_dump(const HvTransCache *c, const char *path) {
         rec[36] = e->ninsns;
         if (fwrite(rec, 1, sizeof rec, f) != sizeof rec) { ok = 0; break; }
     }
-    if (ok && c->arena_len && fwrite(c->arena, 1, c->arena_len, f) != c->arena_len) ok = 0;
+    if (ok && arena_len && fwrite(arena, 1, arena_len, f) != arena_len) ok = 0;
     if (fflush(f) != 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
+    free(tmp);
+    free(entries);
+    free(arena);
     return ok ? 0 : -1;
 }
 
 int hv_trans_cache_load(HvTransCache *c, const char *path) {
     if (!c || !path || !*path) return -1;
+    /* A dump that was killed mid-write leaves its half beside the file; it is never read, so it is
+       only wasted space, and picking it up here keeps a device from carrying 24 MB of it for ever. */
+    {
+        size_t plen = strlen(path);
+        char *tmp = malloc(plen + 5);
+        if (tmp) {
+            memcpy(tmp, path, plen);
+            memcpy(tmp + plen, ".tmp", 5);
+            unlink(tmp);
+            free(tmp);
+        }
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     int ok = 1;

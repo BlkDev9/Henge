@@ -476,7 +476,16 @@ static int init_rest(HvMachine *m) {
        only runs when a dump path is set; nothing is read when no load path is. The arena bounds
        what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
        the file can be. */
-    if (hv_trans_cache_init(&m->trans_cache, 1u << 16, 24u << 20) != 0) return -1;
+    /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
+       The default is what a first boot on a phone measured at: about 24k plans of an ordinary mix.
+       A larger arena is only worth its memory if a boot fills it -- what it keeps is what it
+       translated, until an eviction makes room for newer plans. */
+    {
+        size_t mb = 24;
+        const char *v = getenv("HV_TRANS_CACHE_MB");
+        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
+        if (hv_trans_cache_init(&m->trans_cache, 1u << 16, mb << 20) != 0) return -1;
+    }
     {
         /* What a plan means: the emitter's format version, every knob, and the things a block's
            code depends on that are not per block. A file written with another of these is not
@@ -792,6 +801,21 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
     return n;
 }
 
+/* Write the persistent translation cache out now, for callers that save it before the machine ends
+   (host/vm.c: a timer, and the app going to the background -- a Mac that is killed rather than shut
+   down would otherwise lose everything this boot translated). Safe while the guest runs: the dump
+   copies under the cache's lock and writes the copy. Returns 0 when a file was written. */
+int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
+    if (!m || !path || !*path || !m->trans_cache.recording) return -1;
+    if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
+        fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
+        return -1;
+    }
+    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
+            (double)m->trans_cache.arena_len / (1024.0 * 1024.0), path);
+    return 0;
+}
+
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
@@ -853,16 +877,7 @@ void hv_machine_free(HvMachine *m) {
     /* Persistent translation cache: what this boot kept goes before tearing down. A cache that was
        not recording (no dump path when it started) writes nothing: an empty file would only make
        the next boot read one. */
-    {
-        const char *dp = hv_trans_cache_dump_env();
-        if (dp && m->trans_cache.recording) {
-            if (hv_trans_cache_dump(&m->trans_cache, dp) == 0)
-                fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
-                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), dp);
-            else
-                fprintf(stderr, "hengevm: trans cache: could not write %s\n", dp);
-        }
-    }
+    hv_machine_trans_cache_save(m, hv_trans_cache_dump_env());
     hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);
 }

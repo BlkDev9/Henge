@@ -22,6 +22,7 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "trans_cache.h" /* the persistent cache's env paths, written out while the Mac runs */
 #include "platform.h" /* the identities the guest is given (dt_fixup.h includes it too) */
 #include "net_slirp.h"
 #include "sysreg.h"
@@ -39,6 +40,9 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+/* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
+   be made, and has to know before it reaches the thread's definition below. */
+static int refresh_started;
 static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
 static int machine_created, signals_installed;
 static uint64_t boot_args_offset;
@@ -155,6 +159,8 @@ static void board_poll(void) {
         }
     }
     if (net_on) hv_net_poll();
+    /* Only if the refresh thread could not be made: the display still has to keep time. */
+    if (!refresh_started) hv_pvg_lite_refresh(board.pvg);
 }
 
 static int touch_usb_connect(void *context, int connected) { return hv_xhci_touchscreen_connect(context, connected); }
@@ -284,6 +290,65 @@ uint64_t hv_vm_display_refreshes(void) {
     return pvg ? hv_pvg_lite_vblanks(pvg) : 0;
 }
 
+static void start_refresh(void);
+static void stop_refresh(void);
+static void start_cache_saver(void);
+static void stop_cache_saver(void);
+
+/* The persistent translation cache, written out while the Mac runs. A Mac that is killed -- the
+   app swiped away, jetsam, a device shutting down -- never reaches hv_vm_destroy, so waiting for
+   the end to write meant a boot's translation was lost exactly when the next start would have
+   wanted it most. Two callers: a timer (HV_TRANS_CACHE_SAVE_SEC, 300 s by default) and the app
+   going to the background. The dump copies under the cache's own lock and writes beside the file,
+   so a write cut short leaves the previous cache whole. */
+static pthread_mutex_t cache_save_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t cache_thread;
+static int cache_started;
+static volatile int cache_stopped;
+/* Cleared, under cache_save_mu, before the machine is torn down: a save that arrives from the app
+   while the Mac stops (the background call and a shutdown can be the same moment) waits for the
+   mutex, finds this at zero and touches nothing. */
+static int cache_available;
+
+void hv_vm_trans_cache_save(void) {
+    if (!machine_created) return;
+    const char *path = hv_trans_cache_dump_env();
+    if (!path) return;
+    pthread_mutex_lock(&cache_save_mu);
+    if (cache_available) hv_machine_trans_cache_save(&m, path);
+    pthread_mutex_unlock(&cache_save_mu);
+}
+
+static void *cache_loop(void *unused) {
+    (void)unused;
+    const char *v = getenv("HV_TRANS_CACHE_SAVE_SEC");
+    int every = v ? atoi(v) : 300; /* seconds; 0: only when the machine ends or the app goes away */
+    if (every <= 0) return NULL;
+    for (int second = 0; !cache_stopped; second++) {
+        for (int i = 0; i < 100 && !cache_stopped; i++) usleep(10000); /* 1 s, in pieces, so a stop is quick */
+        if (!cache_stopped && second + 1 >= every) {
+            hv_vm_trans_cache_save();
+            second = 0;
+        }
+    }
+    return NULL;
+}
+
+static void start_cache_saver(void) {
+    cache_stopped = 0;
+    pthread_mutex_lock(&cache_save_mu);
+    cache_available = m.trans_cache.recording;
+    pthread_mutex_unlock(&cache_save_mu);
+    cache_started = m.trans_cache.recording && pthread_create(&cache_thread, NULL, cache_loop, NULL) == 0;
+}
+
+static void stop_cache_saver(void) {
+    if (!cache_started) return;
+    cache_stopped = 1;
+    pthread_join(cache_thread, NULL);
+    cache_started = 0;
+}
+
 int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
     if (primary_started) {
@@ -362,6 +427,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
     atomic_store(&input_stopping, 0);
+    start_refresh();
+    start_cache_saver();
     return 0;
 }
 
@@ -377,14 +444,22 @@ void hv_vm_destroy(void) {
     atomic_store_explicit(&display_pvg, NULL, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
     stop_pointer();
+    machine_running = 0;
     hv_native_touch_set_usb(NULL);
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
+    /* Both threads touch the board and the cache: they end before either is torn down. A save that
+       is running finishes first, and one arriving after this finds nothing to save. */
+    stop_refresh();
+    pthread_mutex_lock(&cache_save_mu);
+    cache_available = 0;
+    pthread_mutex_unlock(&cache_save_mu);
+    stop_cache_saver();
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);
-    hv_machine_free(&m);
+    hv_machine_free(&m); /* writes the translation cache one last time */
     memset(cpus, 0, sizeof cpus);
     ncpus = 0;
     boot_args_offset = 0;
@@ -409,6 +484,41 @@ static void wake_kicker(void) {
 static void stop_kicker(void) {
     atomic_store(&kicker_stopped, 1);
     wake_kicker();
+}
+
+/* The display's refresh runs here, not on a guest CPU's tick: a CPU can spend milliseconds inside
+   one chain of translations, and every frame the guest times from that refresh waited for it. The
+   poll path (hv_pvg_lite_poll) keeps the GPU channel work, which is device work for CPU 0. */
+static pthread_t refresh_thread;
+static volatile int refresh_stopped;
+/* Set while the guest's CPU threads run, cleared when CPU 0 has finished with them. A restore writes
+   the display page and the device's own state between create and start, and a stopped machine's
+   board is about to go: the refresh pends interrupts, so it has to know neither is happening. */
+static volatile int machine_running;
+
+static void *refresh_loop(void *unused) {
+    (void)unused;
+    /* Twice the rate of the fastest mode (120 Hz): the refresh lands within half a period of when it
+       is due, and the guest is told the moment it was sent, not a time computed ahead. */
+    while (!refresh_stopped) {
+        HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+        if (pvg && machine_running && !hv_vm_paused()) hv_pvg_lite_refresh(pvg);
+        usleep(500);
+    }
+    return NULL;
+}
+
+static void start_refresh(void) {
+    refresh_stopped = 0;
+    refresh_started = pthread_create(&refresh_thread, NULL, refresh_loop, NULL) == 0;
+    if (!refresh_started) fprintf(stderr, "hengevm: display refresh: no thread; it runs on CPU 0's tick instead\n");
+}
+
+static void stop_refresh(void) {
+    if (!refresh_started) return;
+    refresh_stopped = 1;
+    pthread_join(refresh_thread, NULL);
+    refresh_started = 0;
 }
 
 static void *kicker_thread(void *unused) {
@@ -663,6 +773,7 @@ static void *cpu0_thread(void *unused) {
     if (kicker_started) pthread_join(kicker, NULL);
     kicker_started = 0;
     memset(secondary_started, 0, sizeof secondary_started);
+    machine_running = 0; /* the display's refresh has nothing to keep time for now */
     /* A DMA worker can still be writing after the guest CPUs have exited. */
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
@@ -700,6 +811,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
         if (!primary_started) goto failed;
     }
     pthread_attr_destroy(&attr);
+    machine_running = 1; /* from here the display's refresh keeps the guest's frame clock */
     return 0;
 failed:
     pthread_attr_destroy(&attr);

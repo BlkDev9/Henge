@@ -93,6 +93,10 @@ int64_t hv_vm_paused_wall_ns(void);
 /* After a resume (or a long pause): the network link down for 2 s, 1.5 s from now. */
 void hv_vm_link_flap(void);
 void hv_vm_flush_disks(void);
+/* Write the persistent translation cache (HV_TRANS_CACHE...) out now. Called by a timer while the Mac
+   runs and by the app on its way to the background: a Mac that is killed never reaches hv_vm_destroy,
+   and this is what keeps a boot's translation for the next one. Cheap when the cache is off. */
+void hv_vm_trans_cache_save(void);
 /* The disk and auxiliary storage files as they are now (inode, size, last change): a saved machine resumes only onto these. */
 int hv_vm_disk_identity(char *out, size_t n);
 const char *hv_vm_reason_name(int reason);

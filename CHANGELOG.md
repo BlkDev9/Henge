@@ -6,6 +6,42 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translation cache now runs, keeps learning, and survives a kill
+- It was never on in the app. The cache takes a path (`HV_TRANS_CACHE`) and nothing set one, so every
+  start decoded every instruction again and henge.log had no `trans cache` line at all. Henge now
+  points it at `Documents/trans.cache`; a line in `henge-env.txt` still wins, and `HV_TRANS_CACHE=`
+  turns it off.
+- A boot that loaded a full file could not record a single new plan: `hv_trans_cache_load` sized the
+  arena to what the file held, so the first miss found no room, and the cache stayed the first boot's
+  first 24 MB for ever. Making room drops the oldest plans nothing replayed this boot (and, only if
+  that is not enough, the oldest of the rest), compacts the arena and rebuilds the lookup index; the
+  plans a boot does use are what survive.
+- Replay placed every replayed block twice -- once itself, once through the caller's normal placement.
+  That doubled the JIT region's growth for cached blocks, and the second pass's `record_plan` then
+  wrote the first pass's *patched* words back into the cache: a chain into another block's host
+  address, which the next boot would have replayed and jumped to. Replay now only fills the emitter's
+  buffers, and placement (which patches and chains) runs once, exactly as for a fresh translation.
+- The lookup index had no entry for anything recorded during a boot, and none at all until a file was
+  loaded, so every miss in a recording boot walked up to 65,536 entries in a line. It is kept current
+  as plans go in, which also lets a block the JIT drops be replayed from its own boot's plan instead
+  of decoded again.
+- Writing it out is now atomic (beside the file, then renamed), so a write cut short leaves the
+  previous cache whole, and it is written while the Mac runs: every `HV_TRANS_CACHE_SAVE_SEC` (300 by
+  default) and when the app goes to the background. A Mac that is swiped away never reached
+  `hv_vm_destroy`, so waiting for the end to write lost exactly the work the next start wanted.
+- `HV_TRANS_CACHE_MB` sets the arena (24 MB by default), and the interval stats line now says what
+  the cache holds, how many blocks came from it and what share of translations that was, so whether it
+  is working is a line in the log rather than a guess.
+
+### The display's refresh no longer waits for translation
+- The refresh event and the time the Mac times its frames from (the display page's `+68`) were sent
+  from `hv_pvg_lite_poll`, which runs on CPU 0's timer tick -- that is, when CPU 0 comes back to the
+  dispatcher. A CPU translating through new code is away for milliseconds, so refreshes bunched and
+  drifted by as much as translation took, and the Mac presented 15-25 frames a second where the mode
+  asked for 60 or 120. They now come from a thread of their own at twice the fastest mode's rate, so
+  the guest's frame clock is the wall clock whatever its CPUs are doing; CPU 0's tick keeps the GPU
+  channel work, and falls back to sending refreshes if that thread could not be made.
+
 ### The touch screen had a descriptor the guest could not read
 - Endpoint 0's reply buffer was 512 bytes and port 2's touch-screen report descriptor is 675,
   so the guest got a short packet with the descriptor cut mid-collection. A HID driver cannot

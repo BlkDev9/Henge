@@ -143,6 +143,7 @@ typedef struct HvStats {
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
+    uint64_t cache_replays;   /* blocks placed from the persistent translation cache instead of being emitted */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
@@ -465,6 +466,9 @@ static inline HvStats *hv_cpu_stats(HvCpu *cpu) {
 }
 
 /* The machine's counters plus every CPU's own (the keyed tables small_at and flush_pc are the machine's alone). */
+/* Write the persistent translation cache to `path` now (see trans_cache.h). A no-op that returns
+   -1 when no dump path was given to this machine: recording only runs when one was. */
+int hv_machine_trans_cache_save(HvMachine *m, const char *path);
 void hv_stats_total(const HvMachine *m, HvStats *out);
 /* Blocks entered so far, every CPU's. */
 uint64_t hv_stats_blocks(const HvMachine *m);
