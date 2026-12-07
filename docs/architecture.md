@@ -104,6 +104,16 @@ reply until the helper acknowledges the mapping, so the event service is created
 already associated. The pad on port 2 stays the fallback, and a guest older than
 27.2 or without the helper never notices port 4.
 
+Port 2 offers two faces in one HID interface when The Mac's Pointer is **Touch
+screen**: a ten-contact digitizer, which needs the same display UUID as port 4 and
+therefore only reaches the desktop once the guest's helper has written it, and an
+absolute pointer (report 0x08, X and Y in 0..32767) that every macOS follows with no
+association at all. Henge sends the absolute pointer until the helper's USB
+touchscreen reports ready and the digitizer's contacts after that, so touch screen
+mode works with no helper installed: the Mac's pointer goes where the finger is, and
+the app's click lands there. A lift repeats the last place rather than the screen's
+corner, because an absolute report carries a place and not a move.
+
 ## The boot ROM
 
 The first code a virtual Mac runs is Apple's AVPBooter, which starts macOS or, for an

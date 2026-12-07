@@ -132,9 +132,20 @@ const char *hv_vm_reason_name(int r) {
     }
 }
 
+/* What port 2's touch screen sends, and how often that has been re-checked. The host
+   owns this because only the host can see whether the guest's helper has a USB
+   touchscreen ready: its digitizer contacts need a display UUID that the helper writes
+   from inside the guest, while the absolute-pointer face needs nothing at all. */
+static int touch_native, touch_native_tick;
+
 /* Host-side device work on CPU 0's thread each tick. */
 static void board_poll(void) {
     if (extra_poll) extra_poll();
+    /* Every sixteenth tick is often enough for a mode that changes once a session. */
+    if (board.usb && !(touch_native_tick++ & 15)) {
+        int native = hv_native_touch_status() == HV_TOUCH_READY;
+        if (native != touch_native) { touch_native = native; hv_xhci_set_native_touch(board.usb, native); }
+    }
     if (dt_fixup_on) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
            GPU has drawn, the kernel has the tree in its registry: stop. */
@@ -325,6 +336,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
+    touch_native = 0; /* a new controller starts on the absolute-pointer face */
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     if (board.usb && board.usb->ts_enabled) {
         HvNativeTouchUSB transport = {board.usb, touch_usb_connect, touch_usb_connected, touch_usb_report, touch_usb_keepalive, touch_usb_mapped};
@@ -854,6 +866,7 @@ void hv_vm_scroll_step(int dx, int dy) {
 void hv_vm_set_pointer_mode(int mode) {
     pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
+    touch_native = 0; /* the controller's face was reset; the next poll asks again */
 }
 int hv_vm_pointer_mode(void) { return pointer_mode; }
 

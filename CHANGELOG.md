@@ -6,6 +6,32 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The touch screen had a descriptor the guest could not read
+- Endpoint 0's reply buffer was 512 bytes and port 2's touch-screen report descriptor is 675,
+  so the guest got a short packet with the descriptor cut mid-collection. A HID driver cannot
+  parse that, which left touch-screen mode with no digitizer contacts and no absolute-mouse
+  face either, because report 0x08 is declared after the tenth finger. The reply now holds the
+  whole descriptor (2048 bytes, checked at build time), and a reply a guest asks for in several
+  data TRBs continues where the last one stopped instead of repeating its first bytes.
+- A contact report is now always the 64 bytes its descriptor declares. It was 4 + 6 x contacts,
+  so one finger went out as a 10-byte report for a report ID the driver parses as 64, and the
+  driver drops those.
+- Touch-screen mode sends the interface's absolute pointer until the Mac's touch helper reports
+  its USB touchscreen ready, and the digitizer's contacts after that. Nothing writes a display
+  UUID for port 2, so its digitizer could never reach the desktop on its own; the absolute
+  pointer needs no association and every macOS follows it, which is what makes a tap land where
+  the finger is. A lift repeats the last place instead of aiming at the screen's top left, and
+  the face no longer presses its own button - a tap's click comes from the app, and both would
+  click twice. `hv_xhci_set_native_touch` existed for this switch and nothing ever called it.
+- The desktop-adoption wait now logs which screens report multi-touch when it times out, so the
+  companion's log separates "the desktop has not adopted it" from "adopted, but the screen says
+  it cannot be touched".
+- `tests/test_usb_touchscreen.c` still expected the layout from before the fork merge (two ports
+  without the touchscreen, three with it, and the touchscreen on port 3, where the absolute
+  pointer now is), so it could not pass; it now checks the current four ports, the whole 675-byte
+  descriptor, the absolute-pointer face with its position kept across a lift, and the full-length
+  contact report.
+
 ### Native touch: the guest says which phase failed, and the mapping stops trusting the first match
 - A setup that fails inside the Mac used to arrive as one status number: 5, "the Mac could not
   connect its touchscreen". The helper knows more than that -- which of its four phases ran out

@@ -172,12 +172,25 @@ final class USBTouchTransport {
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
             try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
-            // The desktop also has to discover the newly associated service.
-            try await wait(for: "the desktop to adopt the touchscreen") {
-                !NSScreen.screens.contains(where: {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                        $0.touchCapabilities.contains(.multiTouch)
-                })
+            // The desktop also has to discover the newly associated service. This is the
+            // last gate and the only one nothing here can arrange: AppKit's capability
+            // report is how the desktop says it routed the digitizer to this display. Say
+            // what it reported when it never does, so the companion's log tells "not
+            // adopted" apart from "adopted, but the screen denies multi-touch".
+            do {
+                try await wait(for: "the desktop to adopt the touchscreen") {
+                    !NSScreen.screens.contains(where: {
+                        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                            $0.touchCapabilities.contains(.multiTouch)
+                    })
+                }
+            } catch {
+                let screens = NSScreen.screens.map { screen -> String in
+                    let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                    return "\(number):\(screen.touchCapabilities.contains(.multiTouch) ? "multi-touch" : "no multi-touch")"
+                }
+                NSLog("henge-touch: display \(displayID) was not adopted; screens \(screens.joined(separator: " "))")
+                throw error
             }
             active = true
         } catch {

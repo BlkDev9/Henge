@@ -245,6 +245,15 @@ static const struct HvXhciDev trackpad_dev = {tp_strings, tp_device_desc, tp_con
 static const struct HvXhciDev pointer_dev = {ptr_strings, ptr_device_desc, ptr_config_desc, ptr_report_desc, sizeof ptr_report_desc};
 static const struct HvXhciDev port4_ts_dev = {ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc};
 static const struct HvXhciDev port2_ts_dev = {pt_strings, pt_device_desc, pt_config_desc, pt_report_desc, sizeof pt_report_desc};
+/* A HID report descriptor comes back through endpoint 0 in one transfer and macOS asks
+   for all of it: the port-2 digitizer's is 675 bytes. The reply buffer used to be 512,
+   so the guest received a short packet with the descriptor cut mid-collection, and a HID
+   driver cannot parse that. Nothing on the port-2 touch screen worked, not even the
+   absolute-mouse face, whose report 0x08 is declared after the tenth finger. Every
+   descriptor has to fit. */
+#define HV_XHCI_REPLY_MAX 2048
+_Static_assert(sizeof tp_report_desc <= HV_XHCI_REPLY_MAX && sizeof pt_report_desc <= HV_XHCI_REPLY_MAX,
+               "endpoint 0's reply must hold the longest report descriptor");
 static const struct HvXhciDev *device(HvXhci *x, int dev) {
     if (dev == 0) return &kbd_dev;
     if (dev == 1) return x && x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN ? &port2_ts_dev : &trackpad_dev;
@@ -581,15 +590,16 @@ static void run_ep0(HvXhci *x, int slot) {
     HvXhciRing *r = &x->slots[slot].ep[1];
     uint32_t trb[4];
     uint64_t at;
-    uint8_t setup[8], reply[512];
-    int reply_len = 0, stalled = 0;
+    uint8_t setup[8], reply[HV_XHCI_REPLY_MAX];
+    int reply_len = 0, stalled = 0, data_off = 0;
     while (ring_peek(x, r, trb, &at)) {
         int type = (trb[3] >> 10) & 0x3f;
         int ioc = (trb[3] >> 5) & 1;
         if (type == TRB_SETUP) {
             memcpy(setup, trb, 8);
             uint16_t wlen = (uint16_t)(setup[6] | setup[7] << 8);
-            reply_len = control(x, slot, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
+            data_off = 0;
+            reply_len = control(x, slot, setup, reply, wlen < (int)sizeof reply ? wlen : (int)sizeof reply);
             if (reply_len == -2) {
                 x->ts_ep0_waiting |= 1u << slot;
                 return;
@@ -609,8 +619,12 @@ static void run_ep0(HvXhci *x, int slot) {
             int in = (trb[3] >> 16) & 1;
             uint32_t n = 0;
             if (in) {
-                n = reply_len < 0 ? 0 : (uint32_t)reply_len < want ? (uint32_t)reply_len : want;
-                if (n) wr(x, buf, reply, n);
+                /* A reply longer than one data TRB (a report descriptor the guest asks for
+                   in packets) continues where the last TRB stopped: writing from the start
+                   again would repeat its first bytes for every packet. */
+                uint32_t left = reply_len > data_off ? (uint32_t)(reply_len - data_off) : 0;
+                n = left < want ? left : want;
+                if (n) { wr(x, buf, reply + data_off, n); data_off += (int)n; }
             } else {
                 n = want; /* SET_REPORT and friends: take the data and ignore it */
                 if (x->slots[slot].dev == 1 && want >= 2) {
@@ -947,6 +961,7 @@ static void reset(HvXhci *x) {
     x->tp_db = 0;
     x->tp_multi_logs = 0;
     x->tp_f1_len = 0;
+    x->pt_last_x = x->pt_last_y = HV_PT_UNITS / 2; /* a lift before any finger must not aim at a corner */
     memset(x->ptr_report, 0, sizeof x->ptr_report);
     x->ptr_pending = 0;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
@@ -1314,25 +1329,30 @@ static int pt_build_report(HvXhci *x, uint8_t *out) {
     uint32_t scan = x->tp_ts * 10;
     out[2] = (uint8_t)(scan & 0xff);
     out[3] = (uint8_t)((scan >> 8) & 0xff);
-    return 4 + 6 * n;
+    /* Report 0x0d declares ten fixed six-byte slots and the count says how many of them
+       are in use. A HID input report is that whole length every time: a 10-byte report
+       for one finger is a report the guest's driver drops, because its parser read the
+       descriptor and expects 64. The unused slots stay zeroed by the memset above. */
+    return HV_PT_REPORT_LEN;
 }
+/* The absolute-pointer face: where the first finger is, so the Mac's pointer follows it
+   with no display association to arrange. The button stays clear: a tap's click comes
+   from the app's mouse button, and pressing this one as well would click twice. */
 static int pt_build_mouse(HvXhci *x, uint8_t *out) {
-    const struct HvTpFinger *first = NULL;
-    int n = 0;
     for (int i = 0; i < HV_TP_FINGERS; i++) {
         if (!x->tp_fingers[i].in) continue;
-        if (!first) first = &x->tp_fingers[i];
-        n++;
+        int px = x->tp_fingers[i].x, py = x->tp_fingers[i].y;
+        x->pt_last_x = px < 0 ? 0 : px > HV_PT_UNITS ? HV_PT_UNITS : px;
+        x->pt_last_y = py < 0 ? 0 : py > HV_PT_UNITS ? HV_PT_UNITS : py;
+        break;
     }
     memset(out, 0, 7);
     out[0] = 0x08;
-    out[1] = n == 1 ? 0x01 : 0x00;
-    if (first) {
-        out[2] = (uint8_t)(first->x & 0xff);
-        out[3] = (uint8_t)((first->x >> 8) & 0x7f);
-        out[4] = (uint8_t)(first->y & 0xff);
-        out[5] = (uint8_t)((first->y >> 8) & 0x7f);
-    }
+    out[1] = 0x00;
+    out[2] = (uint8_t)(x->pt_last_x & 0xff);
+    out[3] = (uint8_t)((x->pt_last_x >> 8) & 0x7f);
+    out[4] = (uint8_t)(x->pt_last_y & 0xff);
+    out[5] = (uint8_t)((x->pt_last_y >> 8) & 0x7f);
     return 7;
 }
 /* The report timestamp is milliseconds, as the real pad sends it: the guest divides
@@ -1584,7 +1604,11 @@ void hv_xhci_set_pointer_mode(HvXhci *x, int mode) {
     if (!x) return;
     pthread_mutex_lock(&x->mu);
     x->pointer_mode = mode == HV_XHCI_POINTER_TOUCHSCREEN ? HV_XHCI_POINTER_TOUCHSCREEN : HV_XHCI_POINTER_TRACKPAD;
-    x->native_touch = x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN;
+    /* The digitizer's contacts only reach the desktop once the guest's helper has given
+       the device a display UUID, and that helper may never run. Start with the face that
+       works without one; the host turns the contacts on when the helper is ready. */
+    x->native_touch = 0;
+    x->pt_last_x = x->pt_last_y = HV_PT_UNITS / 2;
     memset(x->tp_fingers, 0, sizeof x->tp_fingers);
     x->tp_button = 0;
     x->tp_rhead = x->tp_rtail = 0;
