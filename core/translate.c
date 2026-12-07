@@ -2223,6 +2223,13 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
+/* What the cache's whole-file fingerprint carries about the emitter itself. __TIMESTAMP__ is this
+   file's modification time, baked into the build: a build whose emitter changed refuses the file
+   instead of replaying words the code no longer agrees with -- which is what a hand-bumped
+   HV_TRANS_CACHE_FORMAT only does when somebody remembers. Across reboots of one install the value
+   is the same, which is the case a cache has to survive; a rebuild writes a new cache. */
+const char *hv_translate_emitter_stamp(void) { return __TIMESTAMP__; }
+
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     /* Decoding again: whatever the buffer held, it is no longer a plan from the cache. */
     E.replaying = 0;

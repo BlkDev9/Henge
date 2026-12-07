@@ -498,6 +498,11 @@ static int init_rest(HvMachine *m) {
         /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this
            fingerprint is taken, and a plan made with slow memory translated differently. */
         m->trans_cache.fingerprint = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
+        /* And the emitter's own stamp, so a rebuild that changed it refuses an older file by itself:
+           the format string above is bumped by hand, and was not the time replay stopped placing its
+           own copy -- which left files holding blocks with a branch to that run's host address. */
+        m->trans_cache.fingerprint = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
+                                     (m->trans_cache.fingerprint * UINT64_C(0x100000001b3));
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
         const char *lp = hv_trans_cache_load_env();
         if (lp) {

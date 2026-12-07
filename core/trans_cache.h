@@ -23,10 +23,15 @@
    see: the same bytes translated by a different emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 3u
+#define HV_TRANS_CACHE_VERSION 4u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
-   another emitter must not be replayed. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-3"
+   another emitter must not be replayed. Version 4 is the bump that follows replay no longer
+   placing what it fills: a file written before it can hold blocks whose second placement recorded
+   the first one's patched words -- a branch to a host address of that run -- and replaying one
+   runs the guest into code it never translated. hv_translate_emitter_stamp (core/translate.c) is
+   part of the fingerprint as well, so a change to the emitter refuses the file even when nobody
+   remembered this line. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-4"
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */

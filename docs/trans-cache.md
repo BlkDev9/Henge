@@ -61,6 +61,9 @@ was translated for: the same virtual address in the same physical page.
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
 The per-block hash cannot see that case: the same bytes translated by a different emitter.
+`hv_translate_emitter_stamp` (`__TIMESTAMP__` of `core/translate.c`) is part of the fingerprint too,
+so an emitter change refuses the file even when nobody bumped the format string -- which is how a
+file written before replay stopped placing its own plan went on being replayed after that fix.
 
 ## When it is used
 

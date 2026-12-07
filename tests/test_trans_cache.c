@@ -124,6 +124,20 @@ int main(void) {
     hv_trans_cache_free(&c3);
     CHECK(hv_trans_cache_dump(&c3, tmp_path()) == 0); /* an empty cache is still a file: header only */
 
+    /* a file from version 3 -- written before replay stopped placing its own copy, so its plans can
+       hold a patched branch into that run's host address -- is refused for its version, even when
+       every other thing the header carries matches */
+    f = fopen(tmp_path(), "rb+");
+    CHECK(f != NULL);
+    if (f) {
+        unsigned char v[4] = {3, 0, 0, 0};
+        fseek(f, 4, SEEK_SET);   /* magic+version: the version is the second word */
+        CHECK(fwrite(v, 1, 4, f) == 4);
+        fclose(f);
+    }
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);   /* c3's fingerprint is 0, as the file's is */
+    hv_trans_cache_free(&c3);
+
     /* corrupt: trailing byte */
     CHECK(hv_trans_cache_init(&c, 2, 1 << 12) == 0);
     c.fingerprint = 7;

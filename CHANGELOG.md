@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A cache written by another build is refused, not replayed
+- `HV_TRANS_CACHE_VERSION` is 4, so every file written before replay stopped placing what it fills
+  is refused. Those plans can carry the second placement's patched words -- a branch to a host
+  address of that run -- and replaying one runs the guest into code it never translated. On the
+  device, a boot that loaded such a file sat in an `unmapped` loop at `el1` (the `pc` inside the JIT
+  region, reads at `pa a0`, writes at `pa -0x50`), while the same build with `HV_TRANS_CACHE=`
+  booted; that is the difference between running this cache and running none at all.
+- The fingerprint now also carries `hv_translate_emitter_stamp`, `__TIMESTAMP__` of
+  `core/translate.c`. Bumping the format string is something an author has to remember on every
+  change to the emitter, and this is not: a rebuild that changed it refuses the file on its own.
+
 ### The translation cache now runs, keeps learning, and survives a kill
 - It was never on in the app. The cache takes a path (`HV_TRANS_CACHE`) and nothing set one, so every
   start decoded every instruction again and henge.log had no `trans cache` line at all. Henge now
