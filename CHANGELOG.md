@@ -6,13 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### A cache written by another build is refused, not replayed
-- `HV_TRANS_CACHE_VERSION` is 4, so every file written before replay stopped placing what it fills
-  is refused. Those plans can carry the second placement's patched words -- a branch to a host
-  address of that run -- and replaying one runs the guest into code it never translated. On the
-  device, a boot that loaded such a file sat in an `unmapped` loop at `el1` (the `pc` inside the JIT
-  region, reads at `pa a0`, writes at `pa -0x50`), while the same build with `HV_TRANS_CACHE=`
-  booted; that is the difference between running this cache and running none at all.
+### The cache keeps no host address, and a file that carries one is refused
+- The exit stub's data is `{&m->slots[slot], target VA}`, and the first of those is an address of
+  the run that emitted it -- the one host address in the emitted words that is not a pool value,
+  which `record_plan` moves. A plan kept it verbatim, so replaying one placed a stub that read its
+  chained target through the *recording* run's slot: `hv_chain_thunk` does `ldr x6, [x7]; ldr x15,
+  [x6]; br x15`, so the guest branched wherever that word happened to point. That is the `unmapped`
+  wedge after iBootStage1 (`pc` in the JIT region, reads at `pa a0`, writes at `pa -0x50`, about
+  13M exceptions a second), and it happened on a boot whose cache file did not exist at all: a plan
+  this boot recorded, for a block the JIT then dropped, is replayed by the same boot. The same
+  build with `HV_TRANS_CACHE=` boots. The emitter now leaves those two words zero and
+  `hv_translate_place` writes the slot it gave that exit, so a replayed block's stub names the slot
+  replay took for it.
+- `HV_TRANS_CACHE_VERSION` is 5, so a version 4 file (its stubs hold that slot address) is refused
+  whole, as a version 3 file (whose blocks can hold the second placement's patched words, a branch
+  to a host address of that run) already was. A replay that cannot take a slot for one of its sites
+  is abandoned for a fresh translation, because a stub with no slot has nothing to name.
 - The fingerprint now also carries `hv_translate_emitter_stamp`, `__TIMESTAMP__` of
   `core/translate.c`. Bumping the format string is something an author has to remember on every
   change to the emitter, and this is not: a rebuild that changed it refuses the file on its own.

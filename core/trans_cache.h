@@ -13,7 +13,9 @@
    and hv_translate_place is run on that when the block is first wanted, so no guest instruction
    is decoded again. Nothing written to the file is a host address: the two pool values that are
    (the RAM page's host pointer and its code map) are stored as offsets from the block's own RAM
-   region, and placement computes every other address from where it puts the code.
+   region, placement computes every other address from where it puts the code, and the address of
+   the slot an exit chains through -- the one pointer in the emitted words -- is not emitted at all
+   but written by placement, from the slot it gave that exit.
 
    A plan is used only for the exact guest bytes it was made from: an entry carries the FNV-1a of
    those bytes, and lookup() compares it against the page it is about to translate, at the same
@@ -23,15 +25,18 @@
    see: the same bytes translated by a different emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 4u
+#define HV_TRANS_CACHE_VERSION 5u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
    the first one's patched words -- a branch to a host address of that run -- and replaying one
-   runs the guest into code it never translated. hv_translate_emitter_stamp (core/translate.c) is
-   part of the fingerprint as well, so a change to the emitter refuses the file even when nobody
-   remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-4"
+   runs the guest into code it never translated. Version 5 is the bump that follows the exit stub
+   leaving its slot's address to placement: a version 4 plan holds that address in its words, and a
+   stub that branches through a slot of the run that wrote it jumps wherever that word now points
+   (hv_chain_thunk: ldr x6, [x7]; ldr x15, [x6]; br x15). hv_translate_emitter_stamp
+   (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
+   file even when nobody remembered this line. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-5"
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */

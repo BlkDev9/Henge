@@ -507,8 +507,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         put(e, 0x910001efu | offset << 10); /* add x15, x15, #offset */
     }
     put(e, BR_X(15));
-    put(e, (uint32_t)(uintptr_t)slot);
-    put(e, (uint32_t)((uintptr_t)slot >> 32));
+    /* The slot's address, left for placement (hv_translate_place): it is the one host address in the
+       emitted words that is not in the pool, and the words are what the cache keeps. */
+    put(e, 0);
+    put(e, 0);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
     if (xa) {
@@ -2407,6 +2409,13 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     hv_trans_cache_add_plan(c, &entry, &p);
 }
 
+/* Where an exit stub keeps the two things hv_chain_thunk reads through x7: the address of the slot
+   it chains with, and the target's guest VA. put_branch_exit gives the adr an alignment word when
+   the stub started on an even word, so the data is the third or fourth word along. */
+static uint32_t *stub_data(Emit *e, uint32_t stub, int cold) {
+    return (cold ? e->cold : e->hot) + stub + 3u + ((stub & 1u) ? 0u : 1u);
+}
+
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     record_plan(m, b);
@@ -2449,6 +2458,15 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (e->site[k].has_cond && hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at)))
             e->site[k].patched = 1;
         if (m->stats_interval) m->stats.chained_early++;
+    }
+    /* The slot each stub chains through, which the emitter left zero: a host address cannot be in
+       what the cache keeps, and a replayed block is placed with a slot replay took for it, not the
+       one its plan was recorded with. Written into the copy that is about to go to the JIT. */
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t *w = stub_data(e, e->site[k].stub, e->site[k].stub_cold);
+        uint64_t at = (uint64_t)(uintptr_t)&m->slots[e->site[k].slot];
+        w[0] = (uint32_t)at;
+        w[1] = (uint32_t)(at >> 32);
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
@@ -2582,7 +2600,15 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
     Emit *e = &E;
     for (uint32_t k = 0; k < e->nsite; k++) {
         uint32_t slot = slot_take(m);
-        if (slot == ~0u) { e->nsite = k; break; } /* out of slots: those exits stay unchained, as a fresh block's would */
+        if (slot == ~0u) {
+            /* A stub names a slot in its data, and placement can only name one it was given: with
+               no slot left this plan still has a stub for nothing, so translate the block fresh
+               instead (that path writes those exits without chaining when the slots are gone). */
+            e->nsite = k;
+            hv_translate_discard_slots(m);
+            e->replaying = 0;
+            return 1;
+        }
         e->site[k].slot = slot;
         e->site[k].patched = 0; /* placement chains it again if it can now */
     }

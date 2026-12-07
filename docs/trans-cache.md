@@ -47,8 +47,11 @@ into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
 Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
 region's host pointer and its per-page code map) are written as an offset and the region's index,
-and placement turns them back into this run's pointers. A block whose pool holds an address the
-format cannot move -- code in the JIT region itself -- is not cached at all.
+and placement turns them back into this run's pointers. The address of the slot an exit chains
+through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
+writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
+not the one the plan was recorded with. A block whose pool holds an address the format cannot move
+-- code in the JIT region itself -- is not cached at all.
 
 ## What makes an entry usable
 
