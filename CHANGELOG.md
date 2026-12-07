@@ -16,6 +16,30 @@ Every change keeps its original author in the git history.
   and a SEP injection case in `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings >
   Performance > Engine settings; the engine reads `0`/`off`/`false` (and an empty value) as off, since a switch
   writes its off value too.
+### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
+- `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
+  27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.
+  A TTBR0 write of the value it already holds now returns without saving or restoring its branch-cache stash; `IAR1`
+  and `IAR0` read as spurious without the GIC lock when this CPU's line is clear (xnu reads IAR once more after every
+  handler), and a spurious EOI (1023) is dropped before the lock.
+- The stats line now names the busiest MMIO sites by device and offset (`hot mmio/s:`), so a register a device is
+  being polled through can be read off directly instead of inferred from `slow mem causes: mmio N/s`.
+- An eviction's unchain -- about 800 ms of a 64 MiB segment and the larger half of it -- is undone with the guest
+  running, under the translation lock, on the path `chain()` already uses to rewrite a live branch; the segment's
+  code is intact until the ring hands it over, and a CPU that meets it leaves by its stub, where the exit is
+  translated afresh. Only the slot reclaim (`evict_drain`) stops every CPU, so the stop is now the scan (about 30 ms)
+  and the drain (about 50 ms), not the whole eviction. `hv_evict_blocks` still finishes one for a caller that drives
+  it (the tests).
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. The touched files pass a syntax check against
+  stub Mach headers; the next phone log's `evictions` and `hot mmio/s` lines are what should settle them.
+
+### A surface's page runs are remapped at once, not one at a time on the frame worker
+- Stage Manager makes a surface for every window snapshot it draws, and a surface's pages are scattered in guest
+  memory: `henge.log` (build 69d5040) counted about 131 runs for one 2080x1018 snapshot, and each run is a
+  `vm_remap` syscall made on the GPU worker that also encodes the guest's frames. The runs are named first and,
+  when there are many, remapped together on a concurrent queue; small surfaces keep the sequential walk, where
+  dispatching costs more than it saves. The runs are disjoint, so they map the same pages either way, and the
+  worker still waits for all of them before it makes the buffer over them.
 
 ### An eviction's longest stop was building its own work list, and is now spread over visits
 - The ring takes a 64 MiB segment back every ten seconds or so of a boot, and a visit is allowed 2 ms with every
@@ -726,6 +750,31 @@ Every change keeps its original author in the git history.
   which is the number to read before deciding on `HV_REVIVE`.
 - `tests/test_exc.c` gains `smc_far`: data and a new subroutine written elsewhere in the page keep the code's blocks,
   and rewriting the subroutine makes the new code run; with the knob off, all four writes drop the page.
+
+### Reusing code the guest did not rewrite (`HV_REVIVE`, off, branch `hv-revive-ab`)
+- **`HV_REVIVE`, off by default, on its own branch on top of the `HV_SMC_FINE` commit**: a write to a code page still
+  drops its blocks, and a guest JIT rewriting a page leaves the old blocks in the hash; with the knob, `lookup()` looks
+  in the bucket for a stale block of the same VA, PA and flags whose instructions still sum to what it was made from
+  and gives it the page's present generation instead of translating the same instructions again. From
+  `Tomba247/Henge`'s line, where with Claude Desktop open on the phone there were 215 rewritten pages a second, two
+  thirds of the translations were re-translations of blocks made before from the same instructions, and the code cache
+  (1.5 GB) turned over every minute or two.
+- The sum is taken while the page still counts the translation and under the generation the code was read with, so a
+  write that lands meanwhile drops the page and the block is published with no sum; a lookup's sum is read under the
+  same count. Upstream takes the sum from the translator's copy of the instructions; this port reads the page again
+  under the count, which holds the same invariant without changing the translator.
+- Exits chained within a page go on the page's list too now, so dropping a page sends every exit into it back to its
+  stub (the conditional branch as well) and a revived block is only entered where `chain()` has checked since;
+  unchaining them is one instruction-cache pass per page rather than one per exit. `chain()` lists them too, not only
+  the slots chained as a block was placed: a revived body's patched within-page exit led into a body the page's write
+  had left stale, with no page check on the way (what the iBoot stage 1 panic with the knob on looked like); with them
+  listed the knob boots macOS on the M4, two runs 2026-12-02 (`d670c4f`), `0 published stale/s` throughout. `HvBlock`
+  grows by 8 bytes for the sums (this fork's block had no spare padding).
+- Off so that one build is both arms of the A/B: `HV_REVIVE=1` against `HV_REVIVE=0` on the same base, from the
+  environment, `knob HV_REVIVE 1`, or the Engine settings field on the device. The stats line gains blocks put back/s,
+  lookups that found the page written, blocks published stale, and in-page exits unchained/s.
+- Not run here: the engine needs the macOS SDK, and upstream's `tests/test_revive.c` (arm64 Linux or qemu) was not
+  ported. With the knob at 0 the branch differs from `main` only by the sums' memory and one knob read per miss.
 
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as

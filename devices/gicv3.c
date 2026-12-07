@@ -449,6 +449,15 @@ void hv_gicv3_pend(HvGic *g, int intid) {
 }
 
 static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
+    /* Nothing is asserted for this CPU, so IAR1/IAR0 can only read spurious -- and xnu reads IAR once more after
+       every handler. The line is set under the GIC lock by whoever raises or clears an interrupt, so a stale 0 only
+       costs this read: the line stays asserted and the interrupt is taken again. */
+    if (reg == R(3, 0, 12, 12, 0) &&
+        (!cpu->pc_state || !__atomic_load_n(&cpu->pc_state->irq_line, __ATOMIC_RELAXED)))
+        return SPURIOUS; /* IAR1: Group 1 is the IRQ line */
+    if (reg == R(3, 0, 12, 8, 0) &&
+        (!cpu->pc_state || !__atomic_load_n(&cpu->pc_state->fiq_line, __ATOMIC_RELAXED)))
+        return SPURIOUS; /* IAR0: Group 0 is the FIQ line */
     pthread_mutex_lock(&((HvGic *)m->gic)->mu);
     uint64_t v_ = icc_read_body(m, cpu, reg);
     gic_unlock(m->gic);
@@ -456,6 +465,8 @@ static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
 }
 
 static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
+    /* A spurious EOI (1023) touches nothing: xnu writes one whenever a handler found no interrupt. */
+    if ((reg == R(3, 0, 12, 12, 1) || reg == R(3, 0, 12, 8, 1)) && (v & 0xffffff) >= HV_GIC_NUM_IRQS) return;
     pthread_mutex_lock(&((HvGic *)m->gic)->mu);
     icc_write_body(m, cpu, reg, v);
     gic_unlock(m->gic);

@@ -44,7 +44,7 @@ uint32_t hv_translate_placed_seg(void);
    1: nothing cached for these bytes, VA, PA and flags (translate it); -1: no room, as place. */
 int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 void hv_translate_discard_slots(HvMachine *m);
-int hv_translate_commit_slots(HvMachine *m);
+int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg);
 /* Allocate a block slot in seg (exposed for replay/population paths). */
 HvBlock *hv_alloc_block_in_seg(HvMachine *m, uint32_t seg);
 uint32_t hv_translate_last_words(void);

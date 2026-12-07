@@ -14,7 +14,7 @@
 #include "amx.h"
 #include "mmu.h"
 #include "sysreg.h"
-#include "translate.h" /* HV_MAX_BLOCK_INSNS, for the cache's fingerprint */
+#include "translate.h" /* hv_branch_retarget, for the exits HV_REVIVE unchains; HV_MAX_BLOCK_INSNS, for the cache's fingerprint */
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
@@ -26,8 +26,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_EVICT_OWN"};
-
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -43,6 +42,9 @@ static void knobs_init(void) {
     /* On: a write to a page with translated code only drops its blocks when it lands on instructions one was made
        from (hv_code_written); the value is how many other writes a page takes before it is dropped anyway. */
     if (!getenv("HV_SMC_FINE")) hv_knob[HV_K_SMCFINE] = 2048;
+    /* Off: HV_REVIVE puts back a stale block whose instructions did not change instead of translating it again. Off
+       by default so the same build can be compared with it on and off, from the knob or the phone's settings. */
+    if (!getenv("HV_REVIVE")) hv_knob[HV_K_REVIVE] = 0;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -395,6 +397,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_SYNCWAIT] = getenv("HV_SYNC_WAIT") ? atoi(getenv("HV_SYNC_WAIT")) : 1;
     /* As in knobs_init, for the tests and --phone paths, which reach the translator through here. */
     hv_knob[HV_K_SMCFINE] = getenv("HV_SMC_FINE") ? atoi(getenv("HV_SMC_FINE")) : 2048;
+    hv_knob[HV_K_REVIVE] = getenv("HV_REVIVE") ? atoi(getenv("HV_REVIVE")) : 0;
     /* HV_TLB_FLUSH_ALL=1: a whole-TLB flush clears all four tables instead of the entries logged as filled (issue #75
        measured the logged clear ~2.4-2.9 s slower over a cold boot on a Mac; off until a device A/B says the same). */
     if (getenv("HV_TLB_FLUSH_ALL")) hv_knob[HV_K_FLUSHALL] = atoi(getenv("HV_TLB_FLUSH_ALL"));
@@ -999,6 +1002,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
+    uint32_t *words[256];
+    size_t nwords = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         k = m->slot_xnext[idx];
@@ -1011,10 +1016,26 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (site) {
             uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
+            if (!hv_knob[HV_K_REVIVE]) hv_jit_finish(&m->jit, site, 1);
+            else {
+                /* HV_REVIVE lists the page's own exits here too (hundreds a page): one instruction-cache pass for them
+                   all, and the conditional branch chain() pointed at the block goes back to the exit's B. */
+                if (nwords + 2 > sizeof words / sizeof *words) hv_jit_finish_words(&m->jit, words, nwords), nwords = 0;
+                words[nwords++] = site;
+                uint32_t *cond = m->slot_xa[idx] ? NULL : hv_slot_dec(m, m->slot_cond[idx]);
+                if (cond) {
+                    insn = *cond;
+                    if (hv_branch_retarget(&insn, site - cond)) {
+                        hv_jit_write(&m->jit, cond, &insn, 4);
+                        words[nwords++] = cond;
+                    }
+                }
+                if (!m->slot_xa[idx]) m->stats.revive_unchained++;
+            }
         }
         m->nxchained--;
     }
+    if (nwords) hv_jit_finish_words(&m->jit, words, nwords);
     r->xhead[pg] = 0;
     pthread_mutex_unlock(&m->tr_mu);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the
@@ -1150,6 +1171,17 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
+/* Note one device access for the stats line: a hashed site, so the hot register shows up by name and offset. */
+static inline void mmio_note(HvMachine *m, uint64_t pa) {
+    uint32_t i = (uint32_t)((pa >> 2) ^ (pa >> 13)) & (HV_MMIO_SKETCH - 1);
+    if (__atomic_load_n(&m->mmio_hits[i].pa, __ATOMIC_RELAXED) == pa) {
+        __atomic_add_fetch(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&m->mmio_hits[i].pa, pa, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    }
+}
+
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
@@ -1159,6 +1191,7 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     if (!d->self_locked) hv_dev_lock(m);
     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
     if (!d->self_locked) hv_dev_unlock(m);
@@ -1198,6 +1231,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     uint64_t v = 0;
     memcpy(&v, buf, len);
     if (m->log >= 3)
