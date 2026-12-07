@@ -432,6 +432,12 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     return 0;
 }
 
+/* Set while the guest's CPU threads run, cleared when CPU 0 has finished with them. A restore writes
+   the display page and the device's own state between create and start, and a stopped machine's
+   board is about to go: the refresh pends interrupts, so it has to know neither is happening. It is
+   declared up here because the teardown below clears it before the refresh thread is stopped. */
+static volatile int machine_running;
+
 void hv_vm_destroy(void) {
     if (primary_started && !pthread_equal(primary_thread, pthread_self())) {
         pthread_join(primary_thread, NULL);
@@ -491,10 +497,6 @@ static void stop_kicker(void) {
    poll path (hv_pvg_lite_poll) keeps the GPU channel work, which is device work for CPU 0. */
 static pthread_t refresh_thread;
 static volatile int refresh_stopped;
-/* Set while the guest's CPU threads run, cleared when CPU 0 has finished with them. A restore writes
-   the display page and the device's own state between create and start, and a stopped machine's
-   board is about to go: the refresh pends interrupts, so it has to know neither is happening. */
-static volatile int machine_running;
 
 static void *refresh_loop(void *unused) {
     (void)unused;
