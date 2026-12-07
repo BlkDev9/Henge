@@ -1150,6 +1150,17 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
+/* Note one device access for the stats line: a hashed site, so the hot register shows up by name and offset. */
+static inline void mmio_note(HvMachine *m, uint64_t pa) {
+    uint32_t i = (uint32_t)((pa >> 2) ^ (pa >> 13)) & (HV_MMIO_SKETCH - 1);
+    if (__atomic_load_n(&m->mmio_hits[i].pa, __ATOMIC_RELAXED) == pa) {
+        __atomic_add_fetch(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&m->mmio_hits[i].pa, pa, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    }
+}
+
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
@@ -1159,6 +1170,7 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     if (!d->self_locked) hv_dev_lock(m);
     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
     if (!d->self_locked) hv_dev_unlock(m);
@@ -1198,6 +1210,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
+    mmio_note(m, pa);
     uint64_t v = 0;
     memcpy(&v, buf, len);
     if (m->log >= 3)

@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
+- `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
+  27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.
+  A TTBR0 write of the value it already holds now returns without saving or restoring its branch-cache stash; `IAR1`
+  and `IAR0` read as spurious without the GIC lock when this CPU's line is clear (xnu reads IAR once more after every
+  handler), and a spurious EOI (1023) is dropped before the lock.
+- The stats line now names the busiest MMIO sites by device and offset (`hot mmio/s:`), so a register a device is
+  being polled through can be read off directly instead of inferred from `slow mem causes: mmio N/s`.
+- An eviction's unchain -- about 800 ms of a 64 MiB segment and the larger half of it -- is undone with the guest
+  running, under the translation lock, on the path `chain()` already uses to rewrite a live branch; the segment's
+  code is intact until the ring hands it over, and a CPU that meets it leaves by its stub, where the exit is
+  translated afresh. Only the slot reclaim (`evict_drain`) stops every CPU, so the stop is now the scan (about 30 ms)
+  and the drain (about 50 ms), not the whole eviction. `hv_evict_blocks` still finishes one for a caller that drives
+  it (the tests).
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. The touched files pass a syntax check against
+  stub Mach headers; the next phone log's `evictions` and `hot mmio/s` lines are what should settle them.
+
 ### A surface's page runs are remapped at once, not one at a time on the frame worker
 - Stage Manager makes a surface for every window snapshot it draws, and a surface's pages are scattered in guest
   memory: `henge.log` (build 69d5040) counted about 131 runs for one 2080x1018 snapshot, and each run is a

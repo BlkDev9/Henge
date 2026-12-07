@@ -48,6 +48,11 @@ typedef struct HvMmio {
     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
 } HvMmio;
 
+/* The busiest MMIO addresses this interval, hashed by physical address: which device, and which of its registers,
+   the guest is polling. The stats line names them. */
+#define HV_MMIO_SKETCH 64
+typedef struct { uint64_t pa, n; } HvMmioHit;
+
 typedef struct HvBlock {
     uint64_t va, pa;
     struct HvBlock *next;
@@ -344,6 +349,7 @@ typedef struct HvMachine {
     HvRam *main_ram;     /* the largest region: guest RAM */
     HvMmio mmio[HV_MAX_MMIO];
     int nmmio;
+    HvMmioHit mmio_hits[HV_MMIO_SKETCH];
 
     HvJitRegion jit;
     HvTransCache trans_cache;  /* persistent translation cache (phase 3: every block's plan, placed again on the next boot) */

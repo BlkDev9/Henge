@@ -552,10 +552,10 @@ void hv_evict_blocks(HvMachine *m) {
        then free the segment's own slots (evict_drain). Each takes what is left of this visit's slice; the guest runs
        until the next visit is due in between. */
     if (m->evict_state == 1 && !m->evict_scan_done) evict_scan(m, deadline, gap);
+    /* The dispatcher undoes the chains with the guest running (evict_unchain_now); a caller that drives this itself
+       (the tests) has no dispatcher, so it is finished here. Only the slot reclaim needs every CPU parked. */
     if (m->evict_state == 1 && m->evict_scan_done && (!deadline || mach_absolute_time() < deadline))
         evict_unchain(m, deadline, gap);
-    /* What is left of the slice goes to the slots, when the chains were done in this visit: the same stop, not a
-       second one at once, and all of them when there is no budget. */
     if (m->evict_state == 2 && (!deadline || mach_absolute_time() < deadline)) evict_drain(m, deadline, gap);
     uint64_t dt = mach_absolute_time() - t0;
     m->stats.evict_ticks += dt;
@@ -567,6 +567,28 @@ static void request_evict(HvMachine *m) {
     int none = 0;
     __atomic_compare_exchange_n(&m->flush_pending, &none, m->jit.seg_words ? HV_FLUSH_EVICT : 1, 0, __ATOMIC_SEQ_CST,
                                 __ATOMIC_SEQ_CST);
+}
+
+/* Undo the chains into the segment being taken back without stopping the other CPUs: its code is still intact (the
+   ring keeps the writer out until hv_jit_evict_done) and a rewritten site is a valid branch either way, which is what
+   chain() already relies on for a live block. A CPU that meets the segment meanwhile runs the translation it expected
+   and leaves by its stub, where the exit is translated afresh. Only the slot reclaim (evict_drain) needs every CPU
+   parked. The translation lock is the one stop_the_world took; taken with a try so a CPU mid-publish is not waited on. */
+static void evict_unchain_now(HvMachine *m) {
+    if (m->evict_state != 1 || !m->evict_scan_done) return;
+    /* A full flush drops everything this would walk; let it have the CPUs first. */
+    if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) return;
+    if (pthread_mutex_trylock(&m->tr_mu) != 0) return; /* another CPU is mid-publish; this comes round again */
+    uint64_t t0 = mach_absolute_time();
+    int hurry = __atomic_load_n(&m->evict_hurry, __ATOMIC_RELAXED) != 0; /* the writer has no room: nothing to run in a gap */
+    uint64_t slice = hurry ? 0 : (uint64_t)m->evict_slice_us * 24u;
+    uint64_t deadline = slice ? t0 + slice : 0;
+    m->stats.evict_slices++;
+    evict_unchain(m, deadline, hurry ? 0u : m->evict_gap_us);
+    m->stats.evict_ticks += mach_absolute_time() - t0;
+    pthread_mutex_unlock(&m->tr_mu);
+    if (m->evict_state == 2) request_evict(m); /* the slot reclaim does need the stop */
 }
 
 /* Parked: not running guest code, nor using its TLB, so other CPUs need not
@@ -1456,6 +1478,25 @@ static void print_stats(HvCpu *cpu) {
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
                 RATE(slow_why[0]) / 1e3, RATE(slow_why[1]) / 1e3, RATE(slow_why[2]) / 1e3, RATE(slow_why[3]) / 1e3,
                 RATE(slow_why[4]) / 1e3, RATE(slow_why[5]) / 1e3);
+        {   /* The busiest MMIO sites this interval: the device and the register inside it the guest polls. */
+            int any = 0;
+            for (int k = 0; k < 8; k++) {
+                int bi = -1;
+                uint64_t top = 0;
+                for (int i = 0; i < HV_MMIO_SKETCH; i++) {
+                    uint64_t n = __atomic_load_n(&m->mmio_hits[i].n, __ATOMIC_RELAXED);
+                    if (n > top) top = n, bi = i;
+                }
+                if (bi < 0) break;
+                uint64_t pa = __atomic_load_n(&m->mmio_hits[bi].pa, __ATOMIC_RELAXED);
+                __atomic_store_n(&m->mmio_hits[bi].n, 0, __ATOMIC_RELAXED);
+                HvMmio *d = hv_mmio_lookup(m, pa);
+                fprintf(stderr, "%s %s+%llx %.0fK/s", k ? "," : "  hot mmio/s:", d ? d->name : "?",
+                        (unsigned long long)(d ? pa - d->pa : pa), (double)top / dt / 1e3);
+                any = 1;
+            }
+            if (any) fputc('\n', stderr);
+        }
         fprintf(stderr, "  slow mem on pages mapped under 16 KB: %.0fK/s; at (MB, el)", RATE(small_pages) / 1e3);
         for (int i = 0; i < 8 && s->small_at[i].mb; i++)
             fprintf(stderr, " %llx/%d x%llu", (unsigned long long)(s->small_at[i].mb >> 1), (int)(s->small_at[i].mb & 1), (unsigned long long)s->small_at[i].n);
@@ -1768,7 +1809,11 @@ static int run_loop(HvCpu *cpu, int one) {
         /* An eviction the guest has been let run during (hv_evict_blocks): when its next visit is due, ask for it.
            With none in flight, ask for one as soon as the writer is in the last segment it may use, so that it is a
            segment's filling ahead of the room being needed (hv_jit_evict_due) and the work can be spread over it. */
-        if (m->evict_state ? mach_absolute_time() >= m->evict_resume_at : hv_jit_evict_due(&m->jit)) request_evict(m);
+        if (m->evict_state == 1 && m->evict_scan_done) {
+            if (!m->evict_resume_at || mach_absolute_time() >= m->evict_resume_at) evict_unchain_now(m);
+        } else if (m->evict_state ? mach_absolute_time() >= m->evict_resume_at : hv_jit_evict_due(&m->jit)) {
+            request_evict(m);
+        }
         if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
             stop_the_world(cpu);
             pending_chain = NULL;
