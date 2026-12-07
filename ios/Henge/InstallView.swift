@@ -19,6 +19,8 @@ struct InstallView: View {
     @State private var confirmDeleteDownload: MacOSRelease?
     @State private var importingIPSW = false
     @State private var importError: String?
+    @State private var importedRelease: MacOSRelease?
+    @AppStorage("henge.imported.ipsw.name") private var importedName: String = ""
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
 
     var body: some View {
@@ -41,6 +43,7 @@ struct InstallView: View {
             }
             .background(Desk.page)
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
+            .onAppear { loadImported() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
@@ -55,6 +58,8 @@ struct InstallView: View {
                 Task {
                     do {
                         let imported = try await MacOSRelease.imported(url: url)
+                        importedRelease = imported
+                        importedName = imported.name
                         release = imported
                         refresh += 1
                     } catch {
@@ -69,6 +74,17 @@ struct InstallView: View {
                 Text(importError ?? "")
             }
         }
+    }
+
+    private func loadImported() {
+        guard !importedName.isEmpty else { return }
+        let url = Installer.imageDirectory.appendingPathComponent("imported.ipsw")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        let r = MacOSRelease(id: "imported", name: importedName, url: url, bytes: Int64(size),
+                            note: "Imported from a file on this device.")
+        importedRelease = r
+        if release.id != r.id && !MacOSRelease.all.contains(where: { $0.id == release.id }) { release = r }
     }
 
     // MARK: Choosing
@@ -100,13 +116,23 @@ struct InstallView: View {
                     }
                 if r.id != MacOSRelease.all.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
             }
+            if let imported = importedRelease {
+                Rectangle().fill(Desk.hairline).frame(height: 0.5)
+                HStack(spacing: 0) {
+                    Button { release = imported } label: { versionRow(imported) }
+                        .buttonStyle(.plain)
+                }
+            }
         }
         .deskCard()
         .id(refresh)
         .confirmationDialog("Delete this download?", isPresented: Binding(get: { confirmDeleteDownload != nil }, set: { if !$0 { confirmDeleteDownload = nil } }),
                             titleVisibility: .visible) {
             Button("Delete Download", role: .destructive) {
-                if let r = confirmDeleteDownload { Installer.deleteImage(r) }
+                if let r = confirmDeleteDownload {
+                    Installer.deleteImage(r)
+                    if r.id == "imported" { importedRelease = nil; importedName = "" }
+                }
                 refresh += 1
             }
         }
