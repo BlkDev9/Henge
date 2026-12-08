@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -512,11 +513,35 @@ static void test_sep_injection(void) {
     CHECK(slot > len); /* boot_args now names the bigger tree */
     CHECK(slot < 4096);
     CHECK(memmem(ram + tree_off, slot, "iop-sep,ascwrap-v4", 18)); /* new tree fits the new length */
+    /* The node a real Mac carries, not just a wrapper: the driver's device_type and role,
+       the GIC as interrupt-parent, and the nub's tz image sizes. */
+    CHECK(memmem(ram + tree_off, slot, "device_type", 12));
+    CHECK(memmem(ram + tree_off, slot, "interrupt-parent", 17));
+    CHECK(memmem(ram + tree_off, slot, "tz0-size", 9));
+    CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
     hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
     CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,ascwrap-v4", 18));
     hv_dt_fixup_stop();
     s_setenv("HV_SEP", NULL);
     free(ram);
+}
+
+/* A guest restart tears the machine down while the scan thread may still be reading RAM: stop() has to
+   wait for it. The free below is what the restart SIGSEGV was made of, and a second machine has to be
+   able to start on a fresh buffer afterwards. */
+static void test_stop_waits_for_the_scan_thread(void) {
+    uint64_t size = 8 << 20;
+    s_setenv("HV_SEP", NULL);
+    for (int round = 0; round < 2; round++) {
+        uint8_t *ram = calloc(1, size);
+        CHECK(ram != NULL);
+        if (!ram) return;
+        CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
+        hv_dt_fixup_run();
+        usleep(5000); /* let it enter a pass over the buffer */
+        hv_dt_fixup_stop();
+        free(ram); /* the thread must no longer read it */
+    }
 }
 
 int main(void) {
@@ -536,6 +561,7 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_sep_injection();
+    test_stop_waits_for_the_scan_thread();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;

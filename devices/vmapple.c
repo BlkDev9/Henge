@@ -395,6 +395,10 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->gpio);
     free(b->bdif);
     free(b->aes);
+    /* A guest that stopped before its first SEP access did not fail on the mailbox, whatever
+       the SEP switch was: the line says so in the next log instead of leaving it inferred. */
+    if (b->sep && !b->sep->noted_access)
+        fprintf(stderr, "hengevm: sep: the guest stopped without ever touching the mailbox\n");
     hv_sep_destroy(b->sep);
     free(b->ctrr);
     free(b->sealed);

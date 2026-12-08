@@ -31,6 +31,9 @@ static HvPlatformId id_pending, identity;
 static int id_ready;  /* set by hv_dt_fixup_set_identity, taken (and cleared) by start */
 static int id_active; /* this machine's identity is in `identity` */
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
+static _Atomic int scan_busy; /* 1 while the scan thread is inside a pass; stop() waits for it, so the RAM the
+                                 thread reads is never freed under it (a guest restart tore the machine down
+                                 while the thread still scanned -> SIGSEGV in hv_dt_fixup_poll) */
 static int total_changed, diag;
 static double started, last_pass;
 static uint64_t tracked[8];
@@ -203,6 +206,27 @@ static const char *adt_node_name(const uint8_t *p, uint64_t avail) {
     return NULL;
 }
 
+/* The value of a node's property `want`, or NULL; sets *out_size when found. */
+static const uint8_t *adt_prop_value(const uint8_t *p, uint64_t avail, const char *want, uint32_t *out_size) {
+    if (avail < 8) return NULL;
+    uint32_t nprop = le32(p);
+    if (nprop > 4096) return NULL;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return NULL;
+        const char *pname = (const char *)(p + off);
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return NULL;
+        if (memchr(pname, 0, 32) && !strcmp(pname, want)) {
+            if (out_size) *out_size = size;
+            return p + off;
+        }
+        off += (size + 3) & ~3u;
+    }
+    return NULL;
+}
+
 /* Find a node by path (for "/arm-io"): the first child at each step whose name matches. */
 static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, uint64_t *out_off) {
     if (!path || path[0] != '/') return NULL;
@@ -351,20 +375,30 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     }
     const char *sep_name = "sep", *sep_compat = "iop-sep,ascwrap-v4";
     const char *nub_name = "iop-sep-nub", *nub_compat = "iop-nub,sep";
+    /* A real Mac's sep node (ioreg on T6000) also carries device_type, role and the GIC's
+       phandle as its interrupt-parent, and its nub carries the tz image sizes AppleSEPManager
+       allocates its sepOS boot buffers from. Without them the node is a bare wrapper the
+       guest has no reason to probe; with them it is the node the driver expects. */
+    const char *dev_type = "sep", *role = "SEP";
     uint32_t sep_name_len = (uint32_t)strlen(sep_name) + 1;
     uint32_t sep_compat_len = (uint32_t)strlen(sep_compat) + 1;
+    uint32_t dev_type_len = (uint32_t)strlen(dev_type) + 1;
+    uint32_t role_len = (uint32_t)strlen(role) + 1;
     uint32_t nub_name_len = (uint32_t)strlen(nub_name) + 1;
     uint32_t nub_compat_len = (uint32_t)strlen(nub_compat) + 1;
     uint32_t sep_props_size = PROP_HDR + ALIGN4(sep_name_len) + PROP_HDR + ALIGN4(sep_compat_len) +
                               PROP_HDR + ALIGN4(0) + PROP_HDR + ALIGN4(4) +
-                              PROP_HDR + ALIGN4(16) + PROP_HDR + ALIGN4(16);
-    uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len);
+                              PROP_HDR + ALIGN4(16) + PROP_HDR + ALIGN4(32) +
+                              PROP_HDR + ALIGN4(dev_type_len) + PROP_HDR + ALIGN4(role_len) +
+                              PROP_HDR + ALIGN4(4) + PROP_HDR + ALIGN4(4);
+    uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len) +
+                              4 * (PROP_HDR + ALIGN4(4)); /* tz0/tz1 sizes and their set flags */
     uint32_t nub_node_size = 8 + nub_props_size;
     uint32_t sep_node_size = 8 + sep_props_size + nub_node_size;
     uint8_t *sep_buf = calloc(1, sep_node_size);
     if (!sep_buf) { adt_free_node(tree); return 0; }
     uint8_t *p = sep_buf;
-    uint32_t sep_nprop = 6, sep_nchild = 1;
+    uint32_t sep_nprop = 10, sep_nchild = 1;
     memcpy(p, &sep_nprop, 4); p += 4;
     memcpy(p, &sep_nchild, 4); p += 4;
     memcpy(p, "name", 4); memset(p + 4, 0, 28); p += 32;
@@ -385,10 +419,43 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     uint64_t pa = sep_pa, ssize = sep_size;
     memcpy(p, &pa, 8); p += 8;
     memcpy(p, &ssize, 8); p += 8;
+    /* interrupts: two cells per line, as the siblings describe theirs (specifier, flags). */
     memcpy(p, "interrupts", 9); memset(p + 9, 0, 23); p += 32;
-    sz = 16; memcpy(p, &sz, 4); p += 4;
-    for (uint32_t i = 0; i < 4; i++) { uint32_t irq = irq_base + i; memcpy(p, &irq, 4); p += 4; }
-    uint32_t nub_nprop = 2, nub_nchild = 0;
+    sz = 32; memcpy(p, &sz, 4); p += 4;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t irq = irq_base + i, flags = 0;
+        memcpy(p, &irq, 4); p += 4;
+        memcpy(p, &flags, 4); p += 4;
+    }
+    memcpy(p, "device_type", 11); memset(p + 11, 0, 21); p += 32;
+    sz = dev_type_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, dev_type, dev_type_len); p += dev_type_len;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    memcpy(p, "role", 4); memset(p + 4, 0, 28); p += 32;
+    sz = role_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, role, role_len); p += role_len;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    /* interrupt-parent: the GIC's own phandle bytes, the ones its siblings copy. */
+    uint8_t gic_ph[4] = {0x39, 0, 0, 0};
+    for (uint32_t i = 0; i < arm_io->nchild; i++) {
+        AdtNode *ch = arm_io->children[i];
+        const char *cn = adt_node_name(ch->data, ch->size);
+        if (cn && !strcmp(cn, "gic")) {
+            uint32_t vsz = 0;
+            const uint8_t *v = adt_prop_value(ch->data, ch->size, "AAPL,phandle", &vsz);
+            if (v && vsz >= 4) memcpy(gic_ph, v, 4);
+            break;
+        }
+    }
+    memcpy(p, "interrupt-parent", 16); memset(p + 16, 0, 16); p += 32;
+    sz = 4; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, gic_ph, 4); p += 4;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    memcpy(p, "AAPL,phandle", 12); memset(p + 12, 0, 20); p += 32;
+    sz = 4; memcpy(p, &sz, 4); p += 4;
+    uint32_t sep_ph = 0xf0; memcpy(p, &sep_ph, 4); p += 4;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    uint32_t nub_nprop = 6, nub_nchild = 0;
     memcpy(p, &nub_nprop, 4); p += 4;
     memcpy(p, &nub_nchild, 4); p += 4;
     memcpy(p, "name", 4); memset(p + 4, 0, 28); p += 32;
@@ -399,9 +466,24 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     sz = nub_compat_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, nub_compat, nub_compat_len); p += nub_compat_len;
     while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    /* The tz image sizes a real Mac's nub carries: AppleSEPManager reads them to size
+       the sepOS image it loads into the SEP. */
+    static const struct { const char *name; uint32_t val; } nub_props[4] = {
+        {"tz0-size", 0x01db0000u}, {"tz1-size", 0x00800000u},
+        {"tz0-size-set", 1}, {"tz1-size-set", 0},
+    };
+    for (int i = 0; i < 4; i++) {
+        uint32_t nl = (uint32_t)strlen(nub_props[i].name);
+        memcpy(p, nub_props[i].name, nl);
+        memset(p + nl, 0, 32 - nl); p += 32;
+        sz = 4; memcpy(p, &sz, 4); p += 4;
+        uint32_t v = nub_props[i].val;
+        memcpy(p, &v, 4); p += 4;
+        while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    }
     AdtNode *sep_node = calloc(1, sizeof(AdtNode));
     if (!sep_node) { free(sep_buf); adt_free_node(tree); return 0; }
-    if (!adt_parse_node(sep_buf, sep_node_size, sep_node) || sep_node->nprop != 6 || sep_node->nchild != 1) {
+    if (!adt_parse_node(sep_buf, sep_node_size, sep_node) || sep_node->nprop != 10 || sep_node->nchild != 1) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed to parse built node\n");
         free(sep_buf);
         adt_free_node(sep_node);
@@ -525,7 +607,10 @@ void hv_dt_fixup_set_identity(const HvPlatformId *id) {
     id_ready = 1;
 }
 
+static void wait_thread_done(void);
+
 int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+    wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
@@ -795,7 +880,7 @@ static void scan_pass(void) {
 }
 
 void hv_dt_fixup_poll(void) {
-    if (!active) return;
+    if (!atomic_load(&active)) return;
     double t = now();
     if (t - started > GIVE_UP) {
         fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", GIVE_UP, total_changed);
@@ -819,23 +904,33 @@ void hv_dt_fixup_poll(void) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (active) {
+    while (atomic_load(&active)) {
         hv_dt_fixup_poll();
         usleep(1000);
     }
+    atomic_store(&scan_busy, 0);
     return NULL;
 }
 
+/* Wait until no scan thread is reading ram any more. */
+static void wait_thread_done(void) {
+    while (atomic_load(&scan_busy)) usleep(1000);
+}
+
 void hv_dt_fixup_run(void) {
+    wait_thread_done(); /* a previous thread may still be draining from an earlier boot */
     pthread_t t;
-    if (pthread_create(&t, NULL, scan_thread, NULL) == 0) pthread_detach(t);
+    atomic_store(&scan_busy, 1); /* before create: the thread may finish before this call looks */
+    if (pthread_create(&t, NULL, scan_thread, NULL) != 0) atomic_store(&scan_busy, 0);
+    else pthread_detach(t);
 }
 
 void hv_dt_fixup_stop(void) {
-    if (!active) return;
-    fprintf(stderr, "hengevm: device tree: the GPU drew after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
+    int was_active = atomic_exchange(&active, 0);
+    wait_thread_done();
+    if (!was_active) return;
+    fprintf(stderr, "hengevm: device tree: scan stopped after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
             (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
             (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
             total_changed ? "" : ", the guest keeps its own name");
-    active = 0;
 }

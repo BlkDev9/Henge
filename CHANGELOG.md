@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A guest restart no longer kills Henge, and the SEP node looks like a Mac's
+- The crash report in `henge-prev.log` (`HV_SEP=1`, macOS 27, `eb59e53`) is a SIGSEGV in
+  `hv_dt_fixup_poll` on its scan thread, right after `guest requested restart on cpu 0`: the guest's
+  reset tore the machine down and freed guest RAM while the background scan still walked it.
+  `hv_dt_fixup_stop` now clears the scan flag and waits for the thread to leave its pass, and
+  `hv_vm_destroy` stops the scan before the board (and its RAM) goes. A restart at any point in the
+  boot is now handled by the next boot instead of ending the app.
+- The injected `/arm-io/sep` node now has the shape a real Mac's has (Rocket9876's field dump on a
+  T6000): `device_type`, `role`, `interrupt-parent` taken from the GIC node's own phandle, an
+  `AAPL,phandle`, two cells per interrupt line, and the nub's `tz0`/`tz1` image sizes and set flags.
+  The previous node was a bare wrapper with four single-cell interrupts, which gives the guest no
+  reason to probe it.
+- With the SEP on, the teardown now prints `sep: the guest stopped without ever touching the mailbox`
+  when the guest stopped before its first SEP access, so the next log says whether the SEP was
+  involved at all.
+- Not built or run here: no macOS toolchain or device. `test_dt_fixup` passes natively, including a
+  stop-then-free cycle of the scan thread and the new node's properties; `host/vm.c` and
+  `devices/vmapple.c` were only read through.
+
 ### A Mac's own identity instead of the firmware's placeholder
 - The guest now reports a Mac Apple shipped instead of "Apple Virtual Machine 1" / "VirtualMac2,1":
   `devices/platform.c` picks `iMac21,1`, `Mac13,1` or `Macmini9,1` from the ECID, with that model's

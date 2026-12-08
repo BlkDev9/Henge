@@ -479,6 +479,10 @@ void hv_vm_destroy(void) {
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
+    if (dt_fixup_on) { /* the scan thread reads board.ram; it must be done before the RAM goes */
+        hv_dt_fixup_stop();
+        dt_fixup_on = 0;
+    }
     /* Both threads touch the board and the cache: they end before either is torn down. A save that
        is running finishes first, and one arriving after this finds nothing to save. */
     stop_refresh();
