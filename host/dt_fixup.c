@@ -54,6 +54,15 @@ static int want_sep(void) {
     return v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0 && strcmp(v, "false") != 0;
 }
 
+/* HV_VMM_PRESENT=0 leaves the firmware's tree as it is, with no VM marker: one build can then boot a
+   guest exactly as the build before the marker did, which is how a guest that only misbehaves with
+   the marker gets attributed to it. On unless set to 0/off/false. */
+static int want_vmm_present(void) {
+    const char *v = getenv("HV_VMM_PRESENT");
+    if (!v || !*v) return 1;
+    return strcmp(v, "0") != 0 && strcmp(v, "off") != 0 && strcmp(v, "false") != 0;
+}
+
 static double now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -719,7 +728,8 @@ static int patch_final(void) {
         int ch = 0;
         adt_walk(ram + final_off, final_len, 0, &ch);
         uint64_t grown = final_len;
-        if (ensure_vmm_present(ram + final_off, final_len, ram_size - final_off, &grown) && grown != final_len) {
+        if (want_vmm_present() &&
+            ensure_vmm_present(ram + final_off, final_len, ram_size - final_off, &grown) && grown != final_len) {
             final_len = grown;
             if (ba_len_slot) {
                 uint64_t nl = grown;

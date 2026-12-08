@@ -315,6 +315,22 @@ static void test_vmm_present(void) {
     CHECK(le32(adt + at + 36) == 1);
     CHECK(le32(adt) == 2);
     CHECK(!memmem(adt + at + 47, sizeof adt - at - 47, "vmm-present", 11)); /* no duplicate */
+
+    /* HV_VMM_PRESENT=0: the tree is left exactly as the firmware built it, so one build can boot a
+       guest with and without the marker. */
+    setenv("HV_VMM_PRESENT", "0", 1);
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(0);
+    a_prop("name", "root\0", 5);
+    before = apos;
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, before) == 1);
+    hv_dt_fixup_poll();
+    CHECK(le32(adt) == 1); /* no property added */
+    CHECK(!memmem(adt, sizeof adt, "vmm-present", 11));
+    unsetenv("HV_VMM_PRESENT");
 }
 
 static void test_adt(void) {
