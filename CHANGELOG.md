@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: one connection the companion owns, and two fingers to scroll
+- The touch companion no longer borrows the sharing helper's standard-I/O pipes. It dials Henge itself over one
+  keep-alive HTTP/1.1 connection to `10.0.2.4:80`, the connection the sharing agent already uses, and keeps it
+  open across requests. That removes the per-message pipe envelope, the per-request socket setup and the 1 s
+  forwarding timer that made a busy guest look like an absent helper, which is what left the app waiting for a
+  companion that was there. The sharing helper now only launches the companion and restarts it when it exits;
+  the companion's bundle declares the Local Network purpose, so macOS asks once.
+- On the touch-screen pointer (the absolute-pointer face, used when native touch is not ready) two fingers now
+  scroll: their travel becomes wheel notches for the guest's virtual mouse. One finger still points, taps and
+  drags, and a two-finger tap is still a right click.
+- Not built or run here: this sandbox has no macOS or arm64 toolchain. The C files pass a syntax check and the
+  transport's own test now hosts a local server, but the guest behaviour needs a phone and a Mac.
+
 ### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
 - Rocket9876/Henge's SEP emulation is brought in whole, keeping this tree's machine identity (devices/
   platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`,

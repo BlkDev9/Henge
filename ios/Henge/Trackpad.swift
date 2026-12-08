@@ -37,6 +37,14 @@ struct Trackpad: UIViewRepresentable {
         private var mostFingers = 0
         private var touchesLogged = 0
 
+        /* Two-finger scrolling on the absolute-pointer face: the touch-screen pointer
+           mode without the native touchscreen. Two fingers do not drag the pointer;
+           their travel becomes wheel notches for the guest's virtio mouse. */
+        private var scrolling = false
+        private var centroid: CGPoint?
+        private var scrollLeftover = CGPoint.zero
+        private static let scrollPixelsPerNotch: CGFloat = 14
+
         /* Touchscreen-mode clicking. */
         private var holding = false
         private var holdTimer: Timer?
@@ -75,6 +83,38 @@ struct Trackpad: UIViewRepresentable {
                     Int32(min(max(y, 0), Double(Self.sensorH))))
         }
 
+        /// Two fingers on the absolute-pointer face scroll instead of dragging the
+        /// pointer. Returns true when this move belongs to the scroll, so the caller
+        /// skips the contact reports that would move the pointer.
+        private func scrollIfNeeded() -> Bool {
+            let points = fingers.map { $0.touch.location(in: self) }
+            guard points.count >= 2 else { return false }
+            let sum = points.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
+            let current = CGPoint(x: sum.x / CGFloat(points.count), y: sum.y / CGFloat(points.count))
+            guard let previous = centroid else {
+                centroid = current
+                return scrolling
+            }
+            let dx = current.x - previous.x, dy = current.y - previous.y
+            centroid = current
+            if !scrolling {
+                /* A two-finger tap must stay a right click: only travel starts a scroll. */
+                guard abs(dx) + abs(dy) > 2 else { return false }
+                scrolling = true
+            }
+            travelled += abs(dx) + abs(dy)
+            /* Natural scrolling: fingers up (negative y) move the content up, a negative
+               wheel notch; fingers right scroll left. */
+            scrollLeftover.x += -dx / Self.scrollPixelsPerNotch
+            scrollLeftover.y += dy / Self.scrollPixelsPerNotch
+            let ix = Int(scrollLeftover.x.rounded(.towardZero))
+            let iy = Int(scrollLeftover.y.rounded(.towardZero))
+            scrollLeftover.x -= CGFloat(ix)
+            scrollLeftover.y -= CGFloat(iy)
+            if ix != 0 || iy != 0 { henge_vm_mouse_scroll(Int32(ix), Int32(iy)) }
+            return true
+        }
+
         /* A touch sample's own clock, in ms. The guest derives finger speed from the
            timestamp deltas, so reports must carry the sample time, not the moment we
            process the event -- otherwise a burst of samples reads as one enormous flick
@@ -88,6 +128,9 @@ struct Trackpad: UIViewRepresentable {
                 started = Date()
                 travelled = 0
                 mostFingers = 0
+                scrolling = false
+                centroid = nil
+                scrollLeftover = .zero
                 if tapsClick { buzz.prepare() }
             }
             for t in touches {
@@ -102,6 +145,7 @@ struct Trackpad: UIViewRepresentable {
                 }
             }
             mostFingers = max(mostFingers, fingers.count)
+            if fingers.count >= 2 { centroid = nil } /* wait for the first move to seed it */
             guard tapsClick else { return }
             if fingers.count >= 2 {
                 cancelHold()
@@ -119,6 +163,8 @@ struct Trackpad: UIViewRepresentable {
             let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
             /* A drag with the iPad's own pointer, while it isn't locked: the Mac's pointer follows it. */
             if let t = touches.first(where: { $0.type == .indirectPointer }) { AbsolutePointer.move(to: t.location(in: nil)) }
+            /* Two fingers on the touch screen scroll the Mac; one finger points. */
+            if MacPointer.current == .touchscreen, fingers.count >= 2, scrollIfNeeded() { return }
             for t in touches where t.type != .indirectPointer {
                 guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
                 let now = t.location(in: self), before = t.previousLocation(in: self)
@@ -146,6 +192,7 @@ struct Trackpad: UIViewRepresentable {
                 return true
             }
             guard !lifted.isEmpty else { return }
+            if fingers.count < 2 { scrolling = false; centroid = nil; scrollLeftover = .zero }
             let ts = Self.ms(touches.map(\.timestamp).max() ?? 0)
             for id in lifted { henge_vm_touch(id, 2, 0, 0, ts) }
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */

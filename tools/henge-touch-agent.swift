@@ -37,9 +37,11 @@ private enum TouchAgent {
     @MainActor private static func run() async {
         let parent = CommandLine.arguments.dropFirst().first.flatMap(Int32.init) ?? getppid()
         diagnostic("started (parent \(parent))")
-        guard CommandLine.arguments.contains("--stdio") else { diagnostic("update the Henge sharing helper"); return }
+        // The companion dials Henge itself over one keep-alive connection, like the
+        // sharing agent: the old requirement that it run under the helper's pipes with
+        // --stdio is gone.
         let connection = GuestConnection()
-        await connection.start()
+        connection.start()
         let url = URL(string: "http://10.0.2.4/.henge/native-touch")!
         let state = AgentState()
         // A hung network operation must not leave fingers held in the guest.

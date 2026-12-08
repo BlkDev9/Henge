@@ -101,6 +101,11 @@ contact held just because the UI stopped polling status.
 USB shutdown delivers lifts and an empty frame before removal. A guest driver
 that stops servicing its interrupt ring cannot hold device teardown indefinitely.
 
+On the touch-screen pointer (the absolute-pointer face, when native touch is not
+ready) two fingers scroll instead of dragging the pointer: their travel becomes
+wheel notches for the guest's virtual mouse. One finger still points, taps and
+drags, and a two-finger tap is still a right click.
+
 External-display sessions use the phone's trackpad controls. A four-finger tap
 reveals hidden Henge controls.
 
@@ -138,8 +143,10 @@ The installer delivers two normally signed, unentitled bundles:
   `10.0.2.4`, clipboard synchronization and the shared folder mount. Its bundle
   declares the Local Network purpose so macOS can present a recognizable prompt.
 - **Henge Touch Agent.app** observes USB publication and encodes contact reports.
-  It uses bounded stdin/stdout requests through the sharing helper and has no
-  network connection or listening socket of its own.
+  It owns one keep-alive HTTP/1.1 connection to Henge at `10.0.2.4:80`, exactly as
+  the sharing agent does, and has no listening socket. The sharing helper only
+  launches it and restarts it when it exits; it no longer forwards anything for it.
+  The companion's bundle declares the Local Network purpose, so macOS asks once.
 
 Both bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before
@@ -148,8 +155,9 @@ if an update fails.
 
 The host validates command epochs, contact IDs and coordinates. USB reports carry
 an epoch plus a fixed 32-byte HID packet; stale reports cannot reactivate input
-after a mode or geometry change. Only the three native-touch HTTP endpoints can
-be requested through the companion's pipe connection.
+after a mode or geometry change. The connection is a single keep-alive HTTP/1.1
+socket the companion dials itself, so a lost link is one reconnect and not a pipe
+that has gone stale.
 
 ## Development and verification
 

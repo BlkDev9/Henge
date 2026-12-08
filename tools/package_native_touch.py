@@ -75,6 +75,9 @@ def package(args):
             'CFBundleShortVersionString': '1.0',
             'LSMinimumSystemVersion': '15.0',
             'LSUIElement': True,
+            # The companion now owns its connection to Henge instead of borrowing the
+            # sharing helper's pipes, so macOS presents its own Local Network prompt.
+            'NSLocalNetworkUsageDescription': 'Connect to Henge on your device for touch input.',
             'NSHumanReadableCopyright': 'Henge contributors',
         }))
         command = ['codesign', '--force', '--sign', args.identity or '-', '--identifier', args.bundle_id]

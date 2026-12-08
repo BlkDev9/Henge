@@ -359,7 +359,7 @@ $(B)/test_guest_connection: tests/test_guest_connection.swift tools/native-touch
 	xcrun --sdk macosx swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library $^ -o $@
 
 test-guest-connection: $(B)/test_guest_connection
-	python3 tests/test_guest_connection.py $<
+	./$(B)/test_guest_connection
 .PHONY: test-guest-connection
 
 $(B)/test_scroll_fingers: ios/Henge/ScrollFingers.swift ios/Henge/ScrollWheel.swift tests/test_scroll_fingers.swift | $(B)
