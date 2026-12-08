@@ -18,10 +18,10 @@ Every change keeps its original author in the git history.
   iBoot plants it), with the new length written back to `boot_args`. Rocket9876/Henge's field log has
   the activation screen appearing exactly when the guest stopped answering as a VM.
 - `HV_VMM_PRESENT=0` leaves the marker off, so one build can boot a guest with and without it. It
-  exists because the next logs show Sonoma 14.6 (23G93) panicking ~19 s into every boot on a build
-  that has the marker (`Invalid queue linkage @mpsc_queue.c:46`, same element addresses each time, on
-  both `HV_SEP=1` and `HV_SEP=0`), while the builds before it booted that guest. The marker is a
-  single property in the tree and nothing else in that build changed for the kernel, so the two
+  exists because the next logs show the guest panicking early in the boot with the marker in place —
+  `Invalid queue linkage @mpsc_queue.c:46`, the same element and neighbour addresses every time, on
+  eight boots spread over both `HV_SEP=1` and `HV_SEP=0`, so the SEP is not the trigger. The marker
+  is a single property in the tree and is the only kernel-visible change in that build, so the two
   cases are one boot apart and that is what the switch measures.
 - Not built or run here: no macOS toolchain or device. `test_dt_fixup` passes natively (adding the
   property, replacing a planted 0, leaving a 1 alone, and the switch leaving the tree untouched), as
