@@ -37,7 +37,20 @@ Every change keeps its original author in the git history.
 - With the SEP on, the teardown now prints `sep: the guest stopped without ever touching the mailbox`
   when the guest stopped before its first SEP access, so the next log says whether the SEP was
   involved at all.
-- Not built or run here: no macOS toolchain or device. `test_dt_fixup` passes natively, including a
+- The SEP node now carries the mailbox Apple's *virtual* boards have: `iop-sep,vpiop`, one 16-byte
+  queue in each direction, at `0x20250000` (`0x30250000` in the machine's map) and one edge interrupt
+  at INTID `0x34`. Two full `HV_SEP=1` boots with the previous `iop-sep,ascwrap-v4` node never touched
+  the window (`sep: the guest stopped without ever touching the mailbox`, twice), while the sibling
+  `aes` node at `0x20220000` is reached constantly: the node, `reg` and the `+0x10000000` `ranges`
+  translation are right, and what the guest lacked is the hardware wrapper's driver — `AppleA7IOP`'s
+  SEP personality wants a `iommu-parent` DART and power gates this board does not have. `vresearch101`
+  — the same `arm-io,vmapple1` family whose firmware builds this tree — has `iop-sep,vpiop` at exactly
+  that address and INTID, and XNU drives it with `AppleVPIOP`. `devices/sep.c` now implements that
+  mailbox (control/status/IRQ enables, the two queue windows, the pop on the last word with the queue
+  level in bits 23:20, and the one edge line that carries both events) behind the SEP protocol it
+  already had, and the first message the AP sends is printed raw as its two words even without
+  `HV_SEP_LOG=1`: the payload's framing is the one thing no document states, so the next log settles it.
+- Not built or run here: no macOS toolchain or device. `devices/sep.c` compiles with `gcc -Wall -Wextra` and `test_dt_fixup` passes natively, including a
   stop-then-free cycle of the scan thread and the new node's properties; `host/vm.c` and
   `devices/vmapple.c` were only read through.
 
@@ -77,7 +90,8 @@ Every change keeps its original author in the git history.
 ### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
 - Rocket9876/Henge's SEP emulation is brought in whole, keeping this tree's machine identity (devices/
   platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`,
-  `sep_keys.c`, `sep_acm.c` and `sep_keybag.c` implement the ASC wrapper (`iop,ascwrap-v4`), SEPROM boot, sepOS
+  `sep_keys.c`, `sep_acm.c` and `sep_keybag.c` implement the SEP itself behind the mailbox (the ASC wrapper `iop,ascwrap-v4` then, the board's
+  `iop-sep,vpiop` now), SEPROM boot, sepOS
   activation, the control endpoint and the service catalog, the keystore (0x22) with system and reference keys
   and the DER codec, the credential manager's context pool and environment, the scrd policy and environment
   commands, and the user keybags with their passcode/passphrase derivation. It is inert unless `HV_SEP` is on.

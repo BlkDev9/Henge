@@ -489,7 +489,7 @@ static void test_sep_injection(void) {
     CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
     hv_dt_fixup_poll();
     hv_dt_fixup_poll();
-    CHECK(!memmem(ram, size, "iop-sep,ascwrap-v4", 18));
+    CHECK(!memmem(ram, size, "iop-sep,vpiop", 14));
     uint64_t slot = 0;
     for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
     CHECK(slot == len); /* untouched */
@@ -505,14 +505,14 @@ static void test_sep_injection(void) {
     CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
     hv_dt_fixup_poll();
     hv_dt_fixup_poll(); /* patch_final: injection via rebuild */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,ascwrap-v4", 18));
+    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
     CHECK(memmem(ram + tree_off, size - tree_off, "iop-nub,sep", 11));
     CHECK(memmem(ram + tree_off, size - tree_off, "console", 7)); /* the old child survives */
     slot = 0;
     for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
     CHECK(slot > len); /* boot_args now names the bigger tree */
     CHECK(slot < 4096);
-    CHECK(memmem(ram + tree_off, slot, "iop-sep,ascwrap-v4", 18)); /* new tree fits the new length */
+    CHECK(memmem(ram + tree_off, slot, "iop-sep,vpiop", 14)); /* new tree fits the new length */
     /* The node a real Mac carries, not just a wrapper: the driver's device_type and role,
        the GIC as interrupt-parent, and the nub's tz image sizes. */
     CHECK(memmem(ram + tree_off, slot, "device_type", 12));
@@ -525,15 +525,14 @@ static void test_sep_injection(void) {
        below the address the machine serves it at, so the SEP is 0x20250000, not 0x30250000. */
     const uint8_t sep_reg[8] = {0x00, 0x00, 0x25, 0x20, 0, 0, 0, 0};
     CHECK(memmem(ram + tree_off, slot, sep_reg, 8));
-    /* And its cells are INTIDs, as the siblings' are: 0x34..0x37, clear of the avp-rtc's 0x33.
-       Two cells per line, so the value is four {INTID, flags} pairs. */
-    const uint8_t sep_irqs[32] = {0x34, 0, 0, 0, 0, 0, 0, 0, 0x35, 0, 0, 0, 0, 0, 0, 0,
-                                  0x36, 0, 0, 0, 0, 0, 0, 0, 0x37, 0, 0, 0, 0, 0, 0, 0};
-    CHECK(memmem(ram + tree_off, slot, sep_irqs, 32));
+    /* And its cells are INTIDs, as the siblings' are: 0x34, clear of the avp-rtc's 0x33, and the
+       only line the mailbox uses. Two cells, {INTID, flags}, and flags 1 is edge, as `aes` has. */
+    const uint8_t sep_irqs[8] = {0x34, 0, 0, 0, 1, 0, 0, 0};
+    CHECK(memmem(ram + tree_off, slot, sep_irqs, 8));
     CHECK(memmem(ram + tree_off, slot, "tz0-size", 9));
     CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
     hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,ascwrap-v4", 18));
+    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
     hv_dt_fixup_stop();
     s_setenv("HV_SEP", NULL);
     free(ram);

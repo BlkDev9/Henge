@@ -6,8 +6,9 @@
 #include <string.h>
 #include <time.h>
 
-/* The Secure Enclave, emulated. The ASC mailbox wrapper (`iop,ascwrap-v4`)
-   and the SEP protocol behind it follow Stela's stela-soc crate byte for
+/* The Secure Enclave, emulated. The mailbox is the one Apple's virtual boards
+   have (`iop-sep,vpiop`, vresearch101: a 16-byte queue in each direction),
+   and the SEP protocol behind it follows Stela's stela-soc crate byte for
    byte: Stela IS the SEP (GPL-2.0, like Henge), so its register model
    (asc.rs), SEPROM prefix (rom.rs), activation (firmware.rs), the active
    sepOS phase (os.rs, control.rs, ool.rs) and its service catalog (xart.rs,
@@ -16,33 +17,33 @@
    handshake, the same catalog, the same production security mode.
    Off unless HV_SEP is set; HV_SEP_LOG logs every access and message. */
 
-/* The ASC wrapper's registers (AppleASCWrapV4 / Stela's asc.rs):
-     +0x44   CPU_CONTROL: bit 4 RUN, bit 5 HELD (cleared with RUN on stop)
-     +0x80   IDLE_STATUS: (v & 3) != 0 means idle (kext _isIdle)
-     +0x8110 A2I_CONTROL: bit 0 enable (held), bit 16 FULL, bit 17 EMPTY
-     +0x8114 I2A_CONTROL: bit 0 outbox enable, bits 23:20 waiting count
-     +0x8800 A2I_SEND0 (payload), +0x8808 A2I_SEND1 (endpoint; store commits)
-     +0x8830 I2A_RECV0 (peek), +0x8838 I2A_RECV1 (pop; endpoint low byte,
-             pre-pop occupancy in bits 55:52)
-   A message is two 64-bit words: the payload and the endpoint in the low byte
-   of the second. The four ADT interrupt lines, in order: inbox not empty,
-   inbox empty, outbox not empty, outbox empty; all levels. */
+/* The virtual board's mailbox registers (`iop-sep,vpiop`, vresearch101):
+     +0x010 CTRL: bit 0 enable
+     +0x014 STATUS: bit 31 ready (set by writing it), bits 3:0 cause, W1C
+     +0x018 IRQ_EN: bit 4 inbox not empty, bit 5 outbox empty
+     +0x01c INBOX: bit 17 empty, bit 16 full, 7:0 count, bits 23:20 level
+     +0x020 OUTBOX: the same for the SEP's inbox (this side consumes at once)
+     +0x100 16-byte message from the SEP; reading its last word pops it
+     +0x200 16-byte message to the SEP; writing its last word sends it
+   One INTID carries both events, as an edge: a reply arriving, and room to
+   send. A message is the SEP frame in the first word and the endpoint in the
+   next, the same pair the hardware wrapper splits across its send registers. */
 
-#define CPU_CONTROL 0x44
-#define RUN (1ull << 4)
-#define CPU_CONTROL_HELD (1ull << 5)
-#define IDLE_STATUS 0x8000
-#define A2I_CONTROL 0x8110
-#define I2A_CONTROL 0x8114
-#define A2I_SEND0 0x8800
-#define A2I_SEND1 0x8808
-#define I2A_RECV0 0x8830
-#define I2A_RECV1 0x8838
-#define CONTROL_ENABLE (1ull)
-#define CONTROL_FULL (1ull << 16)
-#define CONTROL_EMPTY (1ull << 17)
-#define CONTROL_STATUS (CONTROL_FULL | CONTROL_EMPTY | (0xfull << 20))
-#define OCCUPANCY_MAX 15
+#define VP_CTRL 0x010
+#define VP_STATUS 0x014
+#define VP_IRQ_EN 0x018
+#define VP_INBOX 0x01c
+#define VP_OUTBOX 0x020
+#define VP_INBOX_MSG 0x100
+#define VP_OUTBOX_MSG 0x200
+#define VP_MSG_SIZE 16
+#define VP_FIFO_DEPTH 64 /* the outbox's own bound */
+#define VP_STATUS_READY (1ull << 31)
+#define VP_QUEUE_EMPTY (1ull << 17)
+#define VP_QUEUE_FULL (1ull << 16)
+#define VP_IRQ_INBOX (1 << 4)
+#define VP_IRQ_OUTBOX (1 << 5)
+#define VP_LEVEL_SHIFT 20
 
 /* SEP frame (payload of an endpoint-0 message; AppleSEPManager::_sendMessageGated):
    service | tag<<8 | opcode<<16 | parameter<<24 | data<<32. */
@@ -233,21 +234,22 @@ static void sep_fill(uint8_t *buf, size_t n) {
 #endif
 }
 
-static int visible(HvSep *s) { return s->outbox_enabled && s->outbox_count; }
-
-/* The four level lines, as the wrapper drives them (asc.rs update_lines):
-   inbox not empty is always low (the inbox is consumed synchronously), inbox
-   empty always high, and the outbox pair mirrors visibility. Only changes
-   are posted. */
+/* The mailbox's one line: it carries both "a reply is waiting" and "there is
+   room to send", and XNU's AppleVPIOP takes both as an edge (it turns the
+   outbox enable on around each send and expects an interrupt, not a level).
+   The SEP's inbox is consumed as each message arrives, so room to send is
+   simply that enable. A new event pulses the line even when it is already
+   high, or the edge would be lost. */
 static void sep_update_lines(HvSep *s) {
-    int vis = visible(s);
-    int want[4] = {0, 1, vis, !vis};
-    for (int i = 0; i < 4; i++) {
-        if (s->levels[i] != want[i]) {
-            s->levels[i] = want[i];
-            hv_gicv3_set_irq(s->gic, s->intid + i, want[i]);
-        }
-    }
+    int inbox = (s->vp_irq_en & VP_IRQ_INBOX) && s->outbox_count;
+    int outbox = (s->vp_irq_en & VP_IRQ_OUTBOX) != 0;
+    if ((inbox && (!s->vp_inbox_pending || (uint32_t)s->outbox_count > s->vp_inbox_seen)) ||
+        (outbox && !s->vp_outbox_pending))
+        hv_gicv3_set_irq(s->gic, s->intid, 0);
+    hv_gicv3_set_irq(s->gic, s->intid, inbox || outbox);
+    s->vp_inbox_pending = inbox;
+    s->vp_outbox_pending = outbox;
+    s->vp_inbox_seen = (uint32_t)s->outbox_count;
 }
 
 static void sep_push(HvSep *s, HvSepFrame f) {
@@ -1600,9 +1602,34 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
 
 /* ------------------------------------------------------------- registers */
 
-/* The wrapper's registers (asc.rs read): naturally sized pieces only — the
-   four status/control words at width 4, the mailbox words at width 8.
-   Anything else is refused: a logged zero on reads, a no-op on writes. */
+/* The AP's bank of the virtual board's SEP mailbox (`iop-sep,vpiop`). The AP
+   sends a message by filling the outbox and writing its last word; it reads
+   the inbox a word at a time, and the read of the last word pops the message,
+   with the queue level in bits 23:20 so a reader that batched its reads still
+   knows when the batch is done. One line carries both events. */
+
+/* One message from the AP, as the 16 bytes the mailbox carried: the SEP frame
+   in the first word and the endpoint in the next, the same pair the hardware
+   wrapper splits across its send registers. The raw words are printed once
+   even without HV_SEP_LOG, because they are the only way to see what this
+   board's guest actually sends first. */
+static void sep_deliver(HvSep *s) {
+    uint64_t payload = 0, meta = 0;
+    memcpy(&payload, s->vp_out, 8);
+    memcpy(&meta, s->vp_out + 8, 8);
+    memset(s->vp_out, 0, sizeof s->vp_out);
+    if (!s->vp_noted) {
+        s->vp_noted = 1;
+        fprintf(stderr, "hengevm: sep: first message from the AP: %016llx %016llx\n",
+                (unsigned long long)payload, (unsigned long long)meta);
+    }
+    if (s->log)
+        fprintf(stderr, "hengevm: sep: message %016llx %016llx\n", (unsigned long long)payload,
+                (unsigned long long)meta);
+    sep_receive(s, frame_from(payload));
+    sep_update_lines(s);
+}
+
 static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
     HvSep *s = opaque;
     if (!s->noted_access) {
@@ -1610,58 +1637,50 @@ static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
         fprintf(stderr, "hengevm: sep: first AP access, read of register +%llx (size %u)\n",
                 (unsigned long long)off, size);
     }
-    if (size == 4) {
-        switch (off) {
-        case CPU_CONTROL:
-            return s->cpu_control;
-        case IDLE_STATUS:
-            /* _isIdle consumes (v & 3) != 0: quiescent means no posted word
-               and no pending response. */
-            return !s->send0_set && !s->outbox_count;
-        case A2I_CONTROL:
-            return s->a2i_control | CONTROL_EMPTY;
-        case I2A_CONTROL: {
-            uint64_t waiting = visible(s) ? (uint64_t)s->outbox_count : 0;
-            if (waiting > OCCUPANCY_MAX) waiting = OCCUPANCY_MAX;
-            return (uint64_t)s->outbox_enabled | waiting << 20 | (waiting ? 0 : CONTROL_EMPTY);
-        }
-        default:
-            if (s->log)
-                fprintf(stderr, "hengevm: sep: read of unknown register +%llx (size %u)\n",
-                        (unsigned long long)off, size);
+    if (off >= VP_INBOX_MSG && off + size <= VP_INBOX_MSG + VP_MSG_SIZE) {
+        uint64_t v = 0;
+        if (!s->outbox_count) {
+            if (s->log) fprintf(stderr, "hengevm: sep: read of an empty inbox\n");
             return 0;
         }
-    }
-    if (size == 8) {
-        switch (off) {
-        case I2A_RECV0: /* the peek */
-            if (!visible(s)) {
-                if (s->log) fprintf(stderr, "hengevm: sep: load of an empty outbox\n");
-                return 0;
-            }
-            return s->outbox[s->outbox_head].payload;
-        case I2A_RECV1: { /* the pop: the endpoint, the pre-pop occupancy */
-            if (!visible(s)) {
-                if (s->log) fprintf(stderr, "hengevm: sep: load of an empty outbox\n");
-                return 0;
-            }
-            uint64_t waiting = s->outbox_count < OCCUPANCY_MAX ? (uint64_t)s->outbox_count : OCCUPANCY_MAX;
-            HvSepMsg msg = s->outbox[s->outbox_head];
+        uint8_t msg[VP_MSG_SIZE];
+        uint32_t level;
+        memset(msg, 0, sizeof msg);
+        memcpy(msg, &s->outbox[s->outbox_head].payload, 8);
+        msg[8] = s->outbox[s->outbox_head].endpoint;
+        memcpy(&level, msg + 12, 4);
+        level |= (uint32_t)(s->outbox_count < 15 ? s->outbox_count : 15) << VP_LEVEL_SHIFT;
+        memcpy(msg + 12, &level, 4);
+        memcpy(&v, msg + (off - VP_INBOX_MSG), size);
+        if (off + size == VP_INBOX_MSG + VP_MSG_SIZE) { /* the last word pops it */
             s->outbox_head = (s->outbox_head + 1) % (int)(sizeof s->outbox / sizeof *s->outbox);
             s->outbox_count--;
             sep_update_lines(s);
-            return (uint64_t)msg.endpoint | waiting << 52;
         }
-        default:
-            if (s->log)
-                fprintf(stderr, "hengevm: sep: read of unknown register +%llx (size %u)\n",
-                        (unsigned long long)off, size);
-            return 0;
-        }
+        return v;
     }
-    if (s->log)
-        fprintf(stderr, "hengevm: sep: read of unknown register +%llx (size %u)\n", (unsigned long long)off, size);
-    return 0;
+    switch (off) {
+    case VP_CTRL:
+        return s->vp_ctrl;
+    case VP_STATUS:
+        return s->vp_status;
+    case VP_IRQ_EN:
+        return s->vp_irq_en;
+    case VP_INBOX: {
+        uint64_t n = (uint64_t)s->outbox_count;
+        uint64_t v = n | (n < 15 ? n : 15) << VP_LEVEL_SHIFT;
+        if (!n) v |= VP_QUEUE_EMPTY;
+        if (n == VP_FIFO_DEPTH) v |= VP_QUEUE_FULL;
+        return v;
+    }
+    case VP_OUTBOX:
+        return VP_QUEUE_EMPTY; /* the SEP's inbox: each message is consumed as it lands */
+    default:
+        if (s->log)
+            fprintf(stderr, "hengevm: sep: read of unknown register +%llx (size %u)\n",
+                    (unsigned long long)off, size);
+        return 0;
+    }
 }
 
 static void sep_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
@@ -1671,96 +1690,29 @@ static void sep_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         fprintf(stderr, "hengevm: sep: first AP access, write of register +%llx = %llx (size %u)\n",
                 (unsigned long long)off, (unsigned long long)v, size);
     }
-    if (size == 4) {
-        switch (off) {
-        case CPU_CONTROL: {
-            if (v & ~(RUN | CPU_CONTROL_HELD)) {
-                if (s->log) fprintf(stderr, "hengevm: sep: CPU control bit is not modeled (%llx)\n",
-                                    (unsigned long long)v);
-                return;
-            }
-            int run = v & RUN;
-            if (s->running && !run) {
-                s->running = 0;
-                s->halted = 1;
-            }
-            if (run && !s->running) {
-                if (!s->halted && !s->started) {
-                    s->started = 1; /* SEPROM's start: from here on it answers */
-                    if (s->log) fprintf(stderr, "hengevm: sep: started\n");
-                }
-                s->running = 1;
-                s->halted = 0;
-            }
-            s->cpu_control = v;
-            break;
-        }
-        case A2I_CONTROL:
-            if (v & ~(CONTROL_ENABLE | CONTROL_STATUS)) {
-                if (s->log) fprintf(stderr, "hengevm: sep: mailbox control field without a model\n");
-                return;
-            }
-            s->a2i_control = v & CONTROL_ENABLE;
-            break;
-        case I2A_CONTROL:
-            if (v & ~(CONTROL_ENABLE | CONTROL_STATUS)) {
-                if (s->log) fprintf(stderr, "hengevm: sep: mailbox control field without a model\n");
-                return;
-            }
-            s->outbox_enabled = v & CONTROL_ENABLE;
-            break;
-        default:
-            if (s->log)
-                fprintf(stderr, "hengevm: sep: write of unknown register +%llx = %llx (size %u)\n",
-                        (unsigned long long)off, (unsigned long long)v, size);
-            return;
-        }
-        sep_update_lines(s);
+    if (off >= VP_OUTBOX_MSG && off + size <= VP_OUTBOX_MSG + VP_MSG_SIZE) {
+        memcpy(s->vp_out + (off - VP_OUTBOX_MSG), &v, size);
+        if (off + size == VP_OUTBOX_MSG + VP_MSG_SIZE) sep_deliver(s); /* the last word sends it */
         return;
     }
-    if (size == 8) {
-        switch (off) {
-        case A2I_SEND0:
-            s->send0 = v;
-            s->send0_set = 1;
-            sep_update_lines(s);
-            return;
-        case A2I_SEND1: {
-            /* The endpoint word commits the message (asc.rs send): the gates
-               run first and leave a posted payload standing. */
-            if (!s->running) {
-                if (s->log) fprintf(stderr, "hengevm: sep: mailbox send to a stopped coprocessor\n");
-                return;
-            }
-            if (v & ~0xffull) {
-                if (s->log)
-                    fprintf(stderr, "hengevm: sep: mailbox message bits above the endpoint (%llx)\n",
-                            (unsigned long long)v);
-                return;
-            }
-            if (!s->send0_set) {
-                if (s->log) fprintf(stderr, "hengevm: sep: mailbox send without its payload word\n");
-                return;
-            }
-            uint64_t payload = s->send0;
-            s->send0_set = 0;
-            if ((uint8_t)v == 0)
-                sep_receive(s, frame_from(payload));
-            else if (s->log)
-                fprintf(stderr, "hengevm: sep: message on endpoint %u (not modelled)\n", (unsigned)v);
-            sep_update_lines(s);
-            return;
-        }
-        default:
-            if (s->log)
-                fprintf(stderr, "hengevm: sep: write of unknown register +%llx = %llx (size %u)\n",
-                        (unsigned long long)off, (unsigned long long)v, size);
-            return;
-        }
+    switch (off) {
+    case VP_CTRL:
+        s->vp_ctrl = (uint32_t)v;
+        return;
+    case VP_STATUS:
+        s->vp_status |= (uint32_t)v & (uint32_t)VP_STATUS_READY;
+        s->vp_status &= ~((uint32_t)v & 0xfu);
+        return;
+    case VP_IRQ_EN:
+        s->vp_irq_en = (uint32_t)v;
+        sep_update_lines(s);
+        return;
+    default:
+        if (s->log)
+            fprintf(stderr, "hengevm: sep: write of unknown register +%llx = %llx (size %u)\n",
+                    (unsigned long long)off, (unsigned long long)v, size);
+        return;
     }
-    if (s->log)
-        fprintf(stderr, "hengevm: sep: write of unknown register +%llx = %llx (size %u)\n",
-                (unsigned long long)off, (unsigned long long)v, size);
 }
 
 /* ------------------------------------------------------------- lifecycle */
@@ -1773,9 +1725,9 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     s->intid = intid;
     s->log = hv_sep_env_on("HV_SEP_LOG");
     s->state = 1;          /* SEPROM */
+    s->started = 1;        /* the board's own SEP core runs from reset: the AP has no run bit */
     s->acm_logging = 0x28; /* the credential manager's initial logging level */
     sep_acm_env_init(&s->env); /* the variables InitCredentialEngine sets */
-    for (int i = 0; i < 4; i++) s->levels[i] = -1;
     /* Provision the machine roots (sep_keys.c): Stela's roots are provisioned
        per machine at the factory; Henge derives them from the ECID instead.
        An ECID of zero cannot be provisioned and leaves the roots unvalidated,
@@ -1792,8 +1744,8 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     hv_machine_add_mmio(m, pa, HV_SEP_BYTES, s, sep_read, sep_write, "sep");
     sep_update_lines(s);
     if (s->log)
-        fprintf(stderr, "hengevm: sep: ASC wrapper at %llx, lines %d..%d\n", (unsigned long long)pa, intid,
-                intid + 3);
+        fprintf(stderr, "hengevm: sep: mailbox (iop-sep,vpiop) at %llx, line %d\n", (unsigned long long)pa,
+                intid);
     return s;
 }
 

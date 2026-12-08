@@ -413,7 +413,7 @@ static void dump_arm_io(uint8_t *root, uint64_t avail) {
     }
 }
 
-/* Add a /arm-io/sep node (iop-sep,ascwrap-v4 with an iop-sep-nub child) by rebuilding the whole tree.
+/* Add a /arm-io/sep node (iop-sep,vpiop with an iop-sep-nub child) by rebuilding the whole tree.
    Returns the new tree size, or 0 on failure. room is the RAM available at root; the rebuilt tree must
    fit. Only with HV_SEP. */
 static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t room,
@@ -443,12 +443,13 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
             return 0; /* already there */
         }
     }
-    const char *sep_name = "sep", *sep_compat = "iop-sep,ascwrap-v4";
+    const char *sep_name = "sep", *sep_compat = "iop-sep,vpiop";
     const char *nub_name = "iop-sep-nub", *nub_compat = "iop-nub,sep";
-    /* A real Mac's sep node (ioreg on T6000) also carries device_type, role and the GIC's
-       phandle as its interrupt-parent, and its nub carries the tz image sizes AppleSEPManager
-       allocates its sepOS boot buffers from. Without them the node is a bare wrapper the
-       guest has no reason to probe; with them it is the node the driver expects. */
+    /* The node Apple's virtual boards carry (`iop-sep,vpiop`, the mailbox XNU's own AppleVPIOP
+       drives) also has device_type, role and the GIC's phandle as its interrupt-parent, and its
+       nub carries the tz image sizes AppleSEPManager allocates its sepOS boot buffers from.
+       Without them the node is a bare mailbox with nothing to bind; with them it is the node
+       the guest's driver expects. */
     const char *dev_type = "sep", *role = "SEP";
     uint32_t sep_name_len = (uint32_t)strlen(sep_name) + 1;
     uint32_t sep_compat_len = (uint32_t)strlen(sep_compat) + 1;
@@ -458,7 +459,7 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     uint32_t nub_compat_len = (uint32_t)strlen(nub_compat) + 1;
     uint32_t sep_props_size = PROP_HDR + ALIGN4(sep_name_len) + PROP_HDR + ALIGN4(sep_compat_len) +
                               PROP_HDR + ALIGN4(0) + PROP_HDR + ALIGN4(4) +
-                              PROP_HDR + ALIGN4(16) + PROP_HDR + ALIGN4(32) +
+                              PROP_HDR + ALIGN4(16) + PROP_HDR + ALIGN4(8) +
                               PROP_HDR + ALIGN4(dev_type_len) + PROP_HDR + ALIGN4(role_len) +
                               PROP_HDR + ALIGN4(4) + PROP_HDR + ALIGN4(4);
     uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len) +
@@ -489,14 +490,14 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     uint64_t pa = sep_pa, ssize = sep_size;
     memcpy(p, &pa, 8); p += 8;
     memcpy(p, &ssize, 8); p += 8;
-    /* interrupts: two cells per line, as the siblings describe theirs (specifier, flags). */
+    /* interrupts: one line, two cells as the siblings describe theirs (INTID, flags). This mailbox
+       carries both events on that line, and XNU configures it edge (flags 1, as `aes` does), so the
+       four level lines the hardware wrapper has would be three lines the guest never uses. */
     memcpy(p, "interrupts", 10); memset(p + 10, 0, 22); p += 32;
-    sz = 32; memcpy(p, &sz, 4); p += 4;
-    for (uint32_t i = 0; i < 4; i++) {
-        uint32_t irq = irq_base + i, flags = 0;
-        memcpy(p, &irq, 4); p += 4;
-        memcpy(p, &flags, 4); p += 4;
-    }
+    sz = 8; memcpy(p, &sz, 4); p += 4;
+    uint32_t irq = irq_base, flags = 1;
+    memcpy(p, &irq, 4); p += 4;
+    memcpy(p, &flags, 4); p += 4;
     memcpy(p, "device_type", 11); memset(p + 11, 0, 21); p += 32;
     sz = dev_type_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, dev_type, dev_type_len); p += dev_type_len;
@@ -747,10 +748,10 @@ static int patch_final(void) {
                        that space too: 0x30250000 - 0x10000000. Written at 0x30250000 the guest
                        reaches a different window instead of the wrapper, and the PCIe ECAM covers
                        it. The interrupt cells are INTIDs, as the siblings' are (aes 0x32 is the AES
-                       line at 32 + 0x12), and 0x34..0x37 is what is free: the guest's own avp-rtc
-                       node already claims 0x33. */
+                       line at 32 + 0x12), and 0x34 is what is free and is the line this board's SEP
+                       mailbox uses: the guest's own avp-rtc node already claims 0x33. */
                     uint64_t written = adt_inject_sep_rebuild(ram + final_off, final_len, ram_size - final_off,
-                                                              0x20250000ull, 0x9000, 0x34);
+                                                              0x20250000ull, 0x1000, 0x34);
                     if (written) {
                         final_len = written;
                         uint64_t nl = written;

@@ -37,6 +37,15 @@ vmapple2 boot tickets carry `snon` as twenty `0xaa` bytes. Upstream QEMU's
 `hw/vmapple/vmapple.c` has no SEP device either. So the guest boots fine, and
 `AppleSEPKeyStore` simply finds no mailbox to talk to.
 
+**Field result (2026-12-08).** Neither of two full `HV_SEP=1` boots touched the injected wrapper, while
+the sibling `aes` node was hammered: the address and the `+0x10000000` translation are right, and the
+guest simply has nothing that binds `iop-sep,ascwrap-v4`. It should not: `ascwrap` is the *hardware*
+wrapper (a real Mac's node has an `iommu-parent` DART, `power-gates` and clock gates, none of which
+this board has). The board family that builds this tree — `arm-io,vmapple1` — has a different SEP
+mailbox: **`iop-sep,vpiop`**, at the same `0x30250000`, one 16-byte queue in each direction and a
+single edge line at INTID `0x34`, driven on the guest side by XNU's `AppleVPIOP`. That is what the
+node and `devices/sep.c` carry now.
+
 Two consequences, and they decide the whole plan:
 
 1. **The device tree needs a new node**, injected by us. `dt_fixup.c` today can only
@@ -63,7 +72,8 @@ Two consequences, and they decide the whole plan:
 
 ## Protocol (recovered constants)
 
-### ASC wrapper registers (`iop,ascwrap-v4`; from Linux `rtkit-helper.c` and
+### ASC wrapper registers (`iop,ascwrap-v4`; the hardware wrapper, kept for reference — this
+board's mailbox is vpiop, Step 2; from Linux `rtkit-helper.c` and
 `apple-mailbox.c`, cross-checked against the 26A434 `AppleASCWrapV4` kext)
 
 | Offset  | Name          | Notes |
@@ -160,7 +170,7 @@ synthesizes the tree, so the dump is the only PC-side dead end left.
 
 ### Step 1 — node injection in `dt_fixup.c`
 
-Append a full node (`iop,ascwrap-v4` + `iop-nub,sep` + the `aarch64` page-size
+Append a full node (`iop-sep,vpiop` + `iop-nub,sep` + the `aarch64` page-size
 property, `reg` pointing at our MMIO window, four interrupts) into the tree's
 zero padding, and extend the tree-length boot argument — the steelbrain approach,
 already proven to work for `/filesystems` on macOS 14+ guests. This needs
@@ -169,10 +179,15 @@ length", which is a contained change: the walker already finds the tree, the
 padding is contiguous zeroes, and the length lives in the boot args the fixup
 already understands.
 
-### Step 2 — `devices/sep.c`: the ASC wrapper (skeleton landed)
+### Step 2 — `devices/sep.c`: the mailbox (vpiop, not ascwrap)
 
-MMIO at `0x30250000` (a free slot in the map, between `rtc-select` and `avp-ctrr`),
-0x9000 bytes, four lines at INTIDs `0x34..0x37`, polled from `tick_locked()`.
+MMIO at `0x30250000` (`0x20250000` in the tree), 0x1000 bytes, one line at INTID `0x34`, edge.
+The registers are vresearch101's vpiop: `+0x010` CTRL, `+0x014` STATUS (bit 31 ready, bits 3:0
+W1C), `+0x018` IRQ_EN (bit 4 inbox, bit 5 outbox), `+0x01c`/`+0x020` the two queue summaries, and
+the two 16-byte message windows at `+0x100` and `+0x200`; a message is sent by writing its last
+word and popped by reading the last word of the inbox copy, which also carries the queue level in
+bits 23:20. The hardware wrapper's `asc.rs` register model (RUN/HELD, `+0x8110`, `+0x8800`) is gone:
+it belonged to a node the guest never matched.
 
 **Field correction (2026-12-08, from the 0.3.x log's `/arm-io` dump).** The firmware
 names every `/arm-io` child `0x10000000` below the address the machine serves it at:
@@ -191,7 +206,14 @@ computed inline on send — the fastest permitted completion, which is also what
 real hardware's latency budget tolerates. Off unless `HV_SEP=1`; `HV_SEP_LOG=1`
 logs every register access.
 
-### Step 3 — control + discovery services
+### Step 3 — the message protocol, then control + discovery services
+
+What the first message carries is not documented: the frame is assumed to ride the first word (as it
+does on the hardware wrapper) and the endpoint the next, and `sep: first message from the AP: <word0>
+<word1>` prints it raw on the next boot even without `HV_SEP_LOG=1`. That line decides whether the
+SEP protocol below it can stay as it is or has to be reframed; `sep_receive` answers the service, tag,
+opcode and data the frame already defines, so nothing has to be invented before the words are seen.
+
 
 `CONTROL` (the sleep/wake/erase/self-test set above) and `DISCOVERY` (fourcc name,
 then the four capacity bytes, advertised once, name before capacities). This is

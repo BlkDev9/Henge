@@ -12,13 +12,12 @@
 #include "sep_keys.h"
 #include "sep_keybag.h"
 
-/* The Secure Enclave's ASC mailbox wrapper (`iop,ascwrap-v4`), emulated.
-   Registers and message layout per Linux's rtkit-helper.c/apple-mailbox.c and
-   the 26A434 AppleASCWrapV4; the SEP protocol behind it (frames, SEPROM, the
-   active sepOS phase with its control endpoint, out-of-line buffers and the
-   xarm/xars/sks/pnon/scrd services) per Stela's stela-soc crate, which is the
-   reference: Stela IS the SEP. Off unless HV_SEP is set; HV_SEP_LOG logs every
-   access. */
+/* The Secure Enclave's mailbox on Apple's virtual boards (`iop-sep,vpiop`),
+   emulated. The registers and the 16-byte message queue per vresearch101's
+   vpiop; the SEP protocol behind it (frames, SEPROM, the active sepOS phase
+   with its control endpoint, out-of-line buffers and the xarm/xars/sks/pnon/
+   scrd services) per Stela's stela-soc crate, which is the reference: Stela
+   IS the SEP. Off unless HV_SEP is set; HV_SEP_LOG logs every access. */
 
 /* HV_SEP and HV_SEP_LOG as switches: Settings and henge-env.txt write "1" or
    "0", so a variable's presence alone cannot mean on. An empty value, "0",
@@ -28,7 +27,7 @@ static inline int hv_sep_env_on(const char *name) {
     return v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false");
 }
 
-#define HV_SEP_BYTES 0x9000 /* the wrapper's span is 0x8840; a page more */
+#define HV_SEP_BYTES 0x1000 /* the mailbox's own window */
 
 #define HV_SEP_SVC_CONTROL 0x00
 #define HV_SEP_SVC_DISCOVERY 0xfd
@@ -86,16 +85,20 @@ typedef struct HvSepAcmSet {
 typedef struct HvSep {
     HvMachine *m;
     HvGic *gic;
-    int intid; /* the four mailbox lines: intid..intid+3 (inbox!=empty, inbox empty, outbox!=empty, outbox empty) */
+    int intid; /* the one mailbox line: replies waiting and room to send, as edges */
     int log;
     int noted_access, noted_frame, noted_refuse; /* the one-shot diagnostics go out once, log or no log */
-    uint64_t cpu_control, a2i_control;
-    int outbox_enabled, running, halted, started;
+    int started; /* the board runs its SEP core itself: the AP has no run bit */
+    /* The AP's mailbox bank: control, status, interrupt enables and the
+       16-byte message it is filling; replies ride the outbox below. */
+    uint32_t vp_ctrl, vp_status, vp_irq_en;
+    uint8_t vp_out[16];
+    int vp_noted; /* the first message's raw words are printed once, log or no log */
+    int vp_inbox_pending, vp_outbox_pending; /* the line's last events */
+    uint32_t vp_inbox_seen;                  /* the queue level at that report */
     int state; /* SEPROM state: 1 = ROM, 2 = TZ0 */
     uint8_t nonce[20];
     int nonce_valid;
-    uint64_t send0;
-    int send0_set;
     /* The active sepOS phase (Stela's firmware.rs/os.rs): */
     int image_accepted;              /* opcode 6 accepted; the 106 reply is out */
     int os_active_sent;              /* OS_ACTIVE and the catalog are out */
@@ -124,7 +127,6 @@ typedef struct HvSep {
     HvSepOol ool[HV_SEP_NSVC];
     HvSepMsg outbox[64]; /* one activation burst pushes 106 + OS_ACTIVE + 10 advertisements */
     int outbox_head, outbox_count;
-    int levels[4]; /* last reported interrupt line levels */
     /* Provisioned machine roots for system keys (Stela's system_key.rs): */
     uint8_t system_key_root[32];  /* the root secret, derived from ECID */
     int roots_valid;              /* 1 when roots are provisioned */
@@ -133,7 +135,7 @@ typedef struct HvSep {
     SepKeysCache keys;
 } HvSep;
 
-/* Builds the wrapper at pa, driving the four level lines at intid..intid+3.
+/* Builds the mailbox at pa, driving the one line at intid.
    The ecid parameter provisions the machine roots for system keys. */
 HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t ecid);
 /* Device work each tick: replies are computed on send, as Stela's
