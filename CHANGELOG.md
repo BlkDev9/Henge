@@ -18,6 +18,14 @@ Every change keeps its original author in the git history.
   `AAPL,phandle`, two cells per interrupt line, and the nub's `tz0`/`tz1` image sizes and set flags.
   The previous node was a bare wrapper with four single-cell interrupts, which gives the guest no
   reason to probe it.
+- The node's interrupt list was written under the name `interrupt` — one character short of
+  `interrupts` — so `/arm-io/sep` carried no interrupt property at all for a driver to bind, whatever
+  its `reg` said. The name is fixed, and `test_dt_fixup` asserts both that `interrupts` is there and
+  that the truncated one is gone.
+- Every boot now prints the firmware's own `/arm-io` children once (`reg`, `interrupts`,
+  `interrupt-parent`, `AAPL,phandle`, `compatible`, `device_type`), then the injected node in the same
+  form: the node has to look like its siblings and those values are built by iBoot at boot, so the
+  log is the only place they can be read.
 - With the SEP on, the teardown now prints `sep: the guest stopped without ever touching the mailbox`
   when the guest stopped before its first SEP access, so the next log says whether the SEP was
   involved at all.

@@ -343,6 +343,72 @@ static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint8_t *base, u
 #define PROP_HDR 36
 #define ALIGN4(x) (((x) + 3) & ~3u)
 
+/* One-shot ground truth for the SEP node: the firmware's own /arm-io children, as the tree the guest
+   will read has them. The node has to be shaped like its siblings (reg, interrupts, the
+   interrupt-parent phandle the firmware actually wrote), and this is the only place that can show
+   it: the tree is built by iBoot at boot, not baked into anything the app can read. */
+static int arm_io_dumped;
+
+static void dump_words(const uint8_t *node, uint64_t avail, const char *name, int words) {
+    uint32_t sz = 0;
+    const uint8_t *v = adt_prop_value(node, avail, name, &sz);
+    if (!v || !sz) return;
+    fprintf(stderr, " %s=<", name);
+    for (uint32_t i = 0; i < sz && (int)(i / 4) < words; i += 4) {
+        uint32_t w = 0;
+        memcpy(&w, v + i, 4);
+        fprintf(stderr, "%s%x", i ? " " : "", w);
+    }
+    if (sz > (uint32_t)(words * 4)) fprintf(stderr, " ...");
+    fputc('>', stderr);
+}
+
+static void dump_arm_io(uint8_t *root, uint64_t avail) {
+    if (arm_io_dumped) return;
+    arm_io_dumped = 1;
+    uint8_t *arm_io = adt_find_path(root, avail, "/arm-io", NULL);
+    if (!arm_io) {
+        fprintf(stderr, "hengevm: device tree: the tree has no /arm-io; the SEP node has no siblings to compare\n");
+        return;
+    }
+    uint64_t aavail = avail - (uint64_t)(arm_io - root);
+    uint32_t nprop = le32(arm_io), nchild = le32(arm_io + 4);
+    if (nprop > 4096 || nchild > 4096) return;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) { /* the node's own properties come first */
+        if (off + 36 > aavail) return;
+        uint32_t size = le32(arm_io + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > aavail - off) return;
+        off += (size + 3) & ~3u;
+    }
+    fprintf(stderr, "hengevm: device tree: /arm-io has %u children\n", nchild);
+    for (uint32_t i = 0; i < nchild && i < 32; i++) {
+        if (off + 8 > aavail) break;
+        uint8_t *child = arm_io + off;
+        const char *name = adt_node_name(child, aavail - off);
+        int dummy = 0;
+        uint64_t csize = adt_walk(child, aavail - off, 0, &dummy);
+        if (!csize) break;
+        fprintf(stderr, "hengevm: device tree:   /arm-io/%s", name ? name : "?");
+        dump_words(child, csize, "reg", 4);
+        dump_words(child, csize, "interrupts", 8);
+        dump_words(child, csize, "interrupt-parent", 1);
+        dump_words(child, csize, "AAPL,phandle", 1);
+        uint32_t sz = 0;
+        const uint8_t *v = adt_prop_value(child, csize, "compatible", &sz);
+        if (v) {
+            fprintf(stderr, " compatible=\"");
+            for (uint32_t k = 0; k < sz && k < 64; k++) fputc(v[k] ? (char)v[k] : ',', stderr);
+            fputc('"', stderr);
+        }
+        v = adt_prop_value(child, csize, "device_type", &sz);
+        if (v && sz) fprintf(stderr, " device_type=\"%.*s\"", (int)(sz < 32 ? sz : 32), (const char *)v);
+        fputc('\n', stderr);
+        off += csize;
+    }
+}
+
 /* Add a /arm-io/sep node (iop-sep,ascwrap-v4 with an iop-sep-nub child) by rebuilding the whole tree.
    Returns the new tree size, or 0 on failure. room is the RAM available at root; the rebuilt tree must
    fit. Only with HV_SEP. */
@@ -420,7 +486,7 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     memcpy(p, &pa, 8); p += 8;
     memcpy(p, &ssize, 8); p += 8;
     /* interrupts: two cells per line, as the siblings describe theirs (specifier, flags). */
-    memcpy(p, "interrupts", 9); memset(p + 9, 0, 23); p += 32;
+    memcpy(p, "interrupts", 10); memset(p + 10, 0, 22); p += 32;
     sz = 32; memcpy(p, &sz, 4); p += 4;
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t irq = irq_base + i, flags = 0;
@@ -630,6 +696,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     final_off = final_len = 0;
     ba_len_slot = NULL;
     sep_tried = 0;
+    arm_io_dumped = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -685,6 +752,7 @@ static int patch_final(void) {
                 }
             }
         }
+        dump_arm_io(ram + final_off, final_len);
         return ch;
     }
     return hv_dt_fixup_blob(ram + final_off, final_len);

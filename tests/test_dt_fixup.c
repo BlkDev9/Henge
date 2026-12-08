@@ -517,6 +517,10 @@ static void test_sep_injection(void) {
        the GIC as interrupt-parent, and the nub's tz image sizes. */
     CHECK(memmem(ram + tree_off, slot, "device_type", 12));
     CHECK(memmem(ram + tree_off, slot, "interrupt-parent", 17));
+    /* The property is "interrupts": the driver looks it up by that name, so a node whose name was
+       truncated to "interrupt" has no interrupt at all. */
+    CHECK(memmem(ram + tree_off, slot, "interrupts\0", 11));
+    CHECK(!memmem(ram + tree_off, slot, "interrupt\0", 10));
     CHECK(memmem(ram + tree_off, slot, "tz0-size", 9));
     CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
     hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
