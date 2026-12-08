@@ -7,10 +7,10 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-/* Twelve characters, and only the ones a real serial uses (no I, no O). */
+/* Ten characters (the 2021-and-later shape), and only the ones a real serial uses (no I, no O). */
 static int well_formed(const char *s) {
     static const char allowed[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    if (strlen(s) != 12) return 0;
+    if (strlen(s) != 10) return 0;
     for (const char *p = s; *p; p++)
         if (!strchr(allowed, *p)) return 0;
     return 1;
@@ -21,7 +21,7 @@ int main(void) {
     memset(a, 0xff, sizeof a);
     hv_serial_from_ecid(a, 0x1234);
     CHECK(well_formed(a));
-    CHECK(a[12] == 0); /* the field is read as a C string: nothing after the serial */
+    CHECK(a[10] == 0); /* the field is read as a C string: nothing after the serial */
 
     hv_serial_from_ecid(b, 0x1234);
     CHECK(!strcmp(a, b)); /* the same machine keeps its serial across boots */

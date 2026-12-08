@@ -311,7 +311,7 @@ static void test_identity_props(void) {
     hv_dt_fixup_set_identity(&id);                                 /* before start: start takes it */
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1); /* the identity alone is a reason to scan */
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                         /* took the tree */
-    CHECK(memmem(adt, apos, id.serial, 12));
+    CHECK(memmem(adt, apos, id.serial, strlen(id.serial)));
     CHECK(memmem(adt, apos, id.mlb, 17));
     CHECK(memmem(adt, apos, id.model_number, 11)); /* the model number, where the tree had a slot */
     CHECK(memmem(adt, apos, id.uuid, 16));
@@ -319,7 +319,7 @@ static void test_identity_props(void) {
     CHECK(!memmem(adt, apos, "C0212345678901234", 17));
     CHECK(!memmem(adt, apos, "Z0000000000", 11));
     CHECK(hv_dt_fixup_tree(0, apos) == 1);               /* held, and still this machine's */
-    CHECK(memmem(adt, apos, id.serial, 12));
+    CHECK(memmem(adt, apos, id.serial, strlen(id.serial)));
     /* One shot: the next machine does not inherit this one's identity. */
     build_identity_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", NULL) == 1);
@@ -327,7 +327,7 @@ static void test_identity_props(void) {
     CHECK(memmem(adt, apos, "iPhone 18 Pro Max", 17)); /* the name still goes in */
     CHECK(memmem(adt, apos, "C02XXXXXXXXX", 12));     /* the stock serial stays */
     CHECK(memmem(adt, apos, "Z0000000000", 11));      /* and the stock model number */
-    CHECK(!memmem(adt, apos, id.serial, 12));
+    CHECK(!memmem(adt, apos, id.serial, strlen(id.serial)));
 }
 
 /* iBoot's serial-number as one machine's tree carried it: eight characters and then bytes the
@@ -349,7 +349,7 @@ static void test_identity_short_serial(void) {
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(adt[len_off - 4] == 64);                       /* the slot keeps its size (little-endian ADT) */
-    CHECK(memcmp(adt + len_off, id.serial, 12) == 0);    /* the whole serial, not eight characters */
+    CHECK(memcmp(adt + len_off, id.serial, strlen(id.serial)) == 0); /* the whole serial, not eight characters */
     for (uint32_t i = 13; i < 64; i++) CHECK(adt[len_off + i] == 0); /* and nothing after it */
     CHECK(!memmem(adt, apos, "C02D5T2M", 8));
     /* A slot that cannot hold twelve characters is left as it was. */
@@ -418,7 +418,7 @@ static void test_identity_fdt(void) {
     hv_dt_fixup_set_identity(&id);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 4); /* serial, board serial, model number, system-id */
-    CHECK(memmem(blob, get32(blob + 4), id.serial, 12));
+    CHECK(memmem(blob, get32(blob + 4), id.serial, strlen(id.serial)));
     CHECK(memmem(blob, get32(blob + 4), id.mlb, 17));
     CHECK(memmem(blob, get32(blob + 4), id.model_number, 11));
     CHECK(memmem(blob, get32(blob + 4), id.uuid, 16));

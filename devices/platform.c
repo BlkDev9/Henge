@@ -6,14 +6,17 @@
 #include "serial.h"
 
 /* See platform.h. One identity per machine, not five that can disagree: the serial is the one
-   devices/serial.c already derives (and that the config region hands the firmware), the board
-   serial and the model number are made from the same ECID, and the UUID and ROM are that ECID and
-   the NIC address in the forms macOS asks for.
+   devices/serial.c derives (and that the config region hands the firmware), the model, product
+   name and chip are one of Apple's desktop profiles picked from the same ECID, and the board
+   serial, UUID, model number and MAC follow from that ECID too.
 
-   Only the shape is Apple's. A guest checks that the serial is twelve characters from the serial
-   alphabet and that the board serial is seventeen; it does not decode them, and nothing here tries
-   to. What matters is that every value is stable for a machine (so a Mac keeps its identity across
-   boots, which iCloud, Find My and a licence server all notice) and different between machines. */
+   Only the shape is Apple's, and the shape is now a Mac Apple actually shipped: a 2021-or-later
+   ten-character serial on an iMac21,1 / Mac13,1 / Macmini9,1 with the board serial and part
+   number that go with it. Desktops only: a laptop's identifier brings battery and lid semantics
+   the guest would look for and not find, and the firmware's model slot is thirteen characters,
+   which leaves out every MacBook identifier anyway. A guest checks the serial's characters and
+   the board serial's check character; nothing here tries to make a serial that decodes to its
+   model, and Apple's randomized serials do not either. */
 
 static uint64_t mix(uint64_t x) {
     /* splitmix64's finaliser: neighbouring ECIDs must not give neighbouring identities, and an
@@ -33,15 +36,56 @@ static size_t serial_value(char c) {
     return 0;
 }
 
+/* The Macs a Henge Mac can credibly claim to be: models macOS recognises, desktops only (see
+   above), each with the product name and chip its System Information shows. A profile is picked
+   from the ECID, so a machine keeps the same Mac across boots; the identifiers fit the firmware's
+   model slot (`host/dt_fixup.c` refuses longer ones). */
+typedef struct {
+    const char *model, *product_name, *soc_name;
+} MacProfile;
+
+static const MacProfile profiles[] = {
+    {"iMac21,1", "iMac", "Apple M1"},
+    {"Mac13,1", "Mac Studio", "Apple M1 Max"},
+    {"Macmini9,1", "Mac mini", "Apple M1"},
+};
+
+/* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
+static const uint8_t apple_ouis[][3] = {
+    {0x00, 0x03, 0x93}, {0x00, 0x1c, 0xb3}, {0x00, 0x23, 0x32},
+    {0x00, 0x25, 0x4b}, {0x00, 0x61, 0x71}, {0x00, 0x86, 0x3b},
+};
+
+void hv_platform_mac_from_ecid(uint64_t ecid, uint8_t out[6]) {
+    uint64_t m = mix(ecid ^ 0x4d41430000000000ull); /* "MAC" */
+    const uint8_t *oui = apple_ouis[m % (sizeof apple_ouis / sizeof apple_ouis[0])];
+    out[0] = oui[0], out[1] = oui[1], out[2] = oui[2];
+    m /= sizeof apple_ouis / sizeof apple_ouis[0];
+    out[3] = (uint8_t)m;
+    out[4] = (uint8_t)(m >> 8);
+    out[5] = (uint8_t)(m >> 16);
+}
+
+/* A string into a fixed slot the firmware defines, cut only if it would not fit. */
+static void copy_slot(char *dst, size_t n, const char *src) {
+    size_t len = strlen(src);
+    if (len >= n) len = n - 1;
+    memcpy(dst, src, len);
+    dst[len] = 0;
+}
+
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override) {
+    memset(out, 0, sizeof *out);
+    const MacProfile *p = &profiles[mix(ecid ^ 0x70726f66ull) % (sizeof profiles / sizeof profiles[0])]; /* "prof" */
+    copy_slot(out->model, sizeof out->model, p->model);
+    copy_slot(out->product_name, sizeof out->product_name, p->product_name);
+    copy_slot(out->soc_name, sizeof out->soc_name, p->soc_name);
     if (serial_override && *serial_override) {
-        snprintf(out->serial, sizeof out->serial, "%s", serial_override);
-        out->serial[12] = 0;
+        copy_slot(out->serial, sizeof out->serial, serial_override);
     } else {
         char serial[32]; /* serial.c's signature takes a 32-byte buffer: size it as it asks */
         hv_serial_from_ecid(serial, ecid);
-        memcpy(out->serial, serial, 12);
-        out->serial[12] = 0;
+        copy_slot(out->serial, sizeof out->serial, serial);
     }
     /* The board serial: the serial's plant and its own next two characters, then twelve more from
        the same alphabet. Seventeen in all, and it follows the serial, so a serial given by hand
@@ -68,7 +112,7 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
     /* The model number: the part number beside the model identifier. Apple's build-to-order part
        numbers start with Z; the ten characters after it come from their own mix of the ECID, so
        the number is stable for the machine and different between machines. Eleven characters from
-       the same alphabet, and nothing here decodes it. */
+       the same alphabet, and nothing here decodes them. */
     uint64_t n = mix(ecid ^ 0x4d4f44454c4e4full); /* "MODELN" */
     out->model_number[0] = 'Z';
     for (int i = 1; i < 11; i++) {

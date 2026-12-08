@@ -36,21 +36,27 @@ static int mlb_valid(const char *mlb) {
 static void test_shape(void) {
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x1234, mac, NULL);
-    CHECK(strlen(id.serial) == 12);
+    CHECK(strlen(id.serial) == 10);
     CHECK(strlen(id.mlb) == 17);
-    CHECK(apple_chars(id.serial, 12));
+    CHECK(apple_chars(id.serial, 10));
     CHECK(apple_chars(id.mlb, 17));
     CHECK(mlb_valid(id.mlb)); /* the last character is the check character, not a digit */
     /* The model number: eleven characters, a build-to-order part number's leading Z. */
     CHECK(strlen(id.model_number) == 11);
     CHECK(id.model_number[0] == 'Z');
     CHECK(apple_chars(id.model_number, 11));
+    /* A Mac Apple shipped: a desktop profile, with the name and chip that go with it. */
+    static const char *const models[] = {"iMac21,1", "Mac13,1", "Macmini9,1"};
+    int known = 0;
+    for (size_t i = 0; i < sizeof models / sizeof models[0]; i++) known |= !strcmp(id.model, models[i]);
+    CHECK(known);
+    CHECK(id.product_name[0] && id.soc_name[0]);
     /* The board serial follows the serial, as OpenCore's does: same plant, same next two. */
     CHECK(memcmp(id.mlb, id.serial, 5) == 0);
     /* But it is not the serial again: its last twelve characters used to come from the same
        stream the serial's digits came from, which made the board the serial shifted by three
        (C07CSCCD3LQT -> C07CSCSCCD3LQTBGD). */
-    CHECK(memcmp(id.mlb + 5, id.serial + 3, 9) != 0);
+    CHECK(memcmp(id.mlb + 5, id.serial + 3, 7) != 0);
     CHECK(memcmp(id.rom, mac, 6) == 0);
     /* A version 4 UUID: the version nibble and the RFC 4122 variant. */
     CHECK((id.uuid[6] >> 4) == 4);
@@ -70,10 +76,23 @@ static void test_stable(void) {
     CHECK(strcmp(a.mlb, c.mlb) != 0);
     CHECK(strcmp(a.model_number, c.model_number) != 0);
     CHECK(memcmp(a.uuid, c.uuid, 16) != 0);
-    CHECK(!memcmp(a.rom, c.rom, 6)); /* the NIC is the machine's, not the ECID's */
+    CHECK(!memcmp(a.rom, c.rom, 6)); /* ROM is the NIC's address, passed in */
+    /* The NIC's address is Apple's OUI and the ECID: one machine, and two machines differ. */
+    uint8_t m1[6], m2[6], m3[6];
+    hv_platform_mac_from_ecid(0x1234, m1);
+    hv_platform_mac_from_ecid(0x1234, m2);
+    CHECK(!memcmp(m1, m2, 6));
+    hv_platform_mac_from_ecid(0x1235, m3);
+    CHECK(memcmp(m1, m3, 6) != 0);
+    static const uint8_t ouis[][3] = {{0x00, 0x03, 0x93}, {0x00, 0x1c, 0xb3}, {0x00, 0x23, 0x32},
+                                      {0x00, 0x25, 0x4b}, {0x00, 0x61, 0x71}, {0x00, 0x86, 0x3b}};
+    int apple = 0;
+    for (size_t i = 0; i < sizeof ouis / sizeof ouis[0]; i++) apple |= !memcmp(m1, ouis[i], 3);
+    CHECK(apple);           /* Apple's OUI, not the firmware's locally administered placeholder */
+    CHECK((m1[0] & 1) == 0); /* unicast */
     hv_platform_from_ecid(&b, 0, mac, NULL);
-    CHECK(strlen(b.serial) == 12 && strlen(b.mlb) == 17);
-    CHECK(apple_chars(b.serial, 12) && apple_chars(b.mlb, 17));
+    CHECK(strlen(b.serial) == 10 && strlen(b.mlb) == 17);
+    CHECK(apple_chars(b.serial, 10) && apple_chars(b.mlb, 17));
     CHECK(mlb_valid(b.mlb) && strlen(b.model_number) == 11); /* ECID 0 too */
 }
 
@@ -82,8 +101,8 @@ static void test_spread(void) {
     static HvPlatformId seen[1000];
     for (int i = 0; i < 1000; i++) hv_platform_from_ecid(&seen[i], (uint64_t)i << 40 | 0xabc, mac, NULL);
     for (int i = 0; i < 1000; i++) {
-        CHECK(strlen(seen[i].serial) == 12 && strlen(seen[i].mlb) == 17);
-        CHECK(apple_chars(seen[i].serial, 12) && apple_chars(seen[i].mlb, 17));
+        CHECK(strlen(seen[i].serial) == 10 && strlen(seen[i].mlb) == 17);
+        CHECK(apple_chars(seen[i].serial, 10) && apple_chars(seen[i].mlb, 17));
         CHECK(mlb_valid(seen[i].mlb)); /* a thousand of them pass the check, not one in 34 */
         CHECK(strlen(seen[i].model_number) == 11 && seen[i].model_number[0] == 'Z');
         for (int j = i + 1; j < 1000; j++)
@@ -104,7 +123,7 @@ static void test_serial_override(void) {
     hv_platform_from_ecid(&b, 0x1234, mac, "");
     CHECK(strcmp(b.serial, a.serial) != 0);    /* empty means derived, not an empty serial */
     hv_platform_from_ecid(&b, 0x1234, mac, NULL);
-    CHECK(strlen(b.serial) == 12);
+    CHECK(strlen(b.serial) == 10);
 }
 
 static void test_uuid_text(void) {

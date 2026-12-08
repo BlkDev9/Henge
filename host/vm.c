@@ -392,27 +392,32 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
-    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
-                       .omit_sound_device = c->omit_sound_device, .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+    /* The identity this Mac reports (devices/platform.c): a Mac Apple shipped, in the ten-character
+       serial form, with the board serial, UUID, model number and ROM that go with it, all from the
+       ECID. The NIC reports the same address the ROM does, so the two cannot disagree. */
+    uint8_t mac[6];
+    hv_platform_mac_from_ecid(c->ecid, mac);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
+                       .omit_sound_device = c->omit_sound_device, .serial = id.serial,
+                       .model = c->model && *c->model ? c->model : id.model,
+                       .soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name};
+    memcpy(cfg.mac_en0, mac, 6);
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
-    /* The identities this Mac reports (devices/platform.c): one ECID and the NIC's address, in
-       the four forms macOS asks for. The ROM is mac_en0 itself, so what macOS calls the ROM and
-       what the guest's NIC calls its address cannot disagree. */
-    HvPlatformId id;
-    hv_platform_from_ecid(&id, c->ecid, cfg.mac_en0, c->serial);
     {
         char uuid[37];
         hv_platform_uuid_text(id.uuid, uuid);
-        fprintf(stderr, "hengevm: platform: serial %s, board %s, model number %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
-                id.serial, id.mlb, id.model_number, uuid, id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
+        fprintf(stderr, "hengevm: platform: %s (%s, %s), serial %s, board %s, model number %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
+                id.model, id.product_name, id.soc_name, id.serial, id.mlb, id.model_number, uuid,
+                id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
                 c->installer ? " (an install keeps the firmware's own in the tree)" : "");
     }
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
@@ -424,7 +429,11 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     hv_vmapple_reset_cpu(&board);
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
+    /* The tree's model identifier and product name become the same Mac the config region names;
+       an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
+    const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
+    const char *model_id = c->model_id && *c->model_id ? c->model_id : id.model;
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");

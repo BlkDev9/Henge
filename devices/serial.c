@@ -8,10 +8,10 @@
    is one - the disk was installed under it - so derive the serial from it instead of inventing a
    second identity that could disagree with it.
 
-   Apple's serials are twelve characters: three for the plant, then nine. The alphabet drops I and
-   O so they cannot be misread as 1 and 0. Nine base-34 digits do not hold a 62-bit ECID (34^9 is
-   about 2^46), so the ECID is mixed first and the digits are taken from the mixed value: the point
-   is a stable, well-spread string, not a decodable one. */
+   Since 2021 Apple's serials are ten characters: three for the plant, then seven. The alphabet
+   drops I and O so they cannot be misread as 1 and 0. Seven base-34 digits do not hold a 62-bit
+   ECID (34^7 is about 2^35), so the ECID is mixed first and the digits are taken from the mixed
+   value: the point is a stable, well-spread string, not a decodable one. */
 void hv_serial_from_ecid(char out[32], uint64_t ecid) {
     static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
     static const char *const plants[] = {"C02", "C07", "F5K", "FK1", "H0Y", "W80"};
@@ -22,9 +22,9 @@ void hv_serial_from_ecid(char out[32], uint64_t ecid) {
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
     x ^= x >> 31;
     memcpy(out, plants[(x >> 58) % (sizeof plants / sizeof plants[0])], 3);
-    for (int i = 3; i < 12; i++) {
+    for (int i = 3; i < 10; i++) {
         out[i] = alphabet[x % (sizeof alphabet - 1)];
         x /= sizeof alphabet - 1;
     }
-    out[12] = 0;
+    out[10] = 0;
 }

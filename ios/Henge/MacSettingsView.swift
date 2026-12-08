@@ -62,7 +62,7 @@ struct MacSettingsView: View {
         .confirmationDialog("Reset \(mac.name)'s identity?", isPresented: $confirmResetIdentity, titleVisibility: .visible) {
             Button("Reset", role: .destructive) { resetIdentity() }
         } message: {
-            Text("A new serial, board serial, UUID and ROM are derived from a fresh machine identifier. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
+            Text("A new model, serial, board serial, UUID and ROM are derived from a fresh machine identifier. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
         }
     }
 

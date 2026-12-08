@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A Mac's own identity instead of the firmware's placeholder
+- The guest now reports a Mac Apple shipped instead of "Apple Virtual Machine 1" / "VirtualMac2,1":
+  `devices/platform.c` picks `iMac21,1`, `Mac13,1` or `Macmini9,1` from the ECID, with that model's
+  product name and chip, and carries them into the config region (`devices/cfg.c`) and the device
+  tree (`host/dt_fixup.c`), so About This Mac, the installer and Apple's servers see a real model.
+  Rocket9876/Henge's `GuestIdentity` is the same idea; this keeps it in C, where this tree already
+  reads the identity from.
+- The serial and the board serial use the 2021-and-later ten-character form (three for the plant,
+  then seven) that goes with those models rather than the twelve-character one. An existing Mac
+  therefore gets a new serial at its next boot, which macOS treats as a new machine for keychain and
+  Apple-ID purposes: reset the Mac's identity or sign in again afterwards.
+- The NIC's address is an Apple OUI plus three bytes from the ECID, and the reported ROM is that
+  same address, so two Henge Macs on one network no longer share the firmware's
+  `02:48:56:4d:00:01`.
+- Not built or run here: this sandbox has no macOS toolchain or device. `test_platform`,
+  `test_serial` and `test_dt_fixup` pass natively; `host/vm.c` only got a read-through (it needs
+  Apple's headers), so the wiring into a boot is unverified. This is meant to give macOS 27's
+  activation a machine it can recognise; whether that is enough is a field question, and the
+  emulated SEP is still not in 27's attestation path.
+
 ### Native touch: one connection the companion owns, and two fingers to scroll
 - The touch companion no longer borrows the sharing helper's standard-I/O pipes. It dials Henge itself over one
   keep-alive HTTP/1.1 connection to `10.0.2.4:80`, the connection the sharing agent already uses, and keeps it
