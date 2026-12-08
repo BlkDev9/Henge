@@ -1,20 +1,16 @@
 #ifndef HENGEVM_SEP_H
 #define HENGEVM_SEP_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gicv3.h"
 #include "machine.h"
+#include "sep_acm.h"
 #include "sep_keys.h"
-
-/* HV_SEP and HV_SEP_LOG as switches: Settings > Performance writes "1" or "0", so a variable's
-   presence alone cannot mean on. An empty value, "0", "off" or "false" is off. */
-static inline int hv_sep_env_on(const char *name) {
-    const char *v = getenv(name);
-    return v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false");
-}
+#include "sep_keybag.h"
 
 /* The Secure Enclave's ASC mailbox wrapper (`iop,ascwrap-v4`), emulated.
    Registers and message layout per Linux's rtkit-helper.c/apple-mailbox.c and
@@ -23,6 +19,14 @@ static inline int hv_sep_env_on(const char *name) {
    xarm/xars/sks/pnon/scrd services) per Stela's stela-soc crate, which is the
    reference: Stela IS the SEP. Off unless HV_SEP is set; HV_SEP_LOG logs every
    access. */
+
+/* HV_SEP and HV_SEP_LOG as switches: Settings and henge-env.txt write "1" or
+   "0", so a variable's presence alone cannot mean on. An empty value, "0",
+   "off" or "false" is off (a "0" in henge-env.txt must switch it off, not on). */
+static inline int hv_sep_env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false");
+}
 
 #define HV_SEP_BYTES 0x9000 /* the wrapper's span is 0x8840; a page more */
 
@@ -55,11 +59,36 @@ typedef struct HvSepOol {
     HvSepOolBuf in, out;
 } HvSepOol;
 
+/* The credential manager's context pool (Stela's credentials/acm.rs): the
+   sets a context create hands out, holding the credentials the keystore's
+   verify reads. Credential data is at most a passphrase's 0x88 bytes. */
+#define HV_SEP_ACM_SETS 0x100
+#define HV_SEP_ACM_CREDS_PER_SET 16
+#define HV_SEP_ACM_CRED_BYTES 0x88
+
+typedef struct HvSepCred {
+    uint32_t kind; /* 1 PasscodeValidated, 2 PassphraseEntered (acm.rs) */
+    size_t len;
+    uint8_t data[HV_SEP_ACM_CRED_BYTES];
+} HvSepCred;
+
+typedef struct HvSepAcmSet {
+    int in_use;
+    uint8_t handle[16];
+    uint32_t tracking; /* its context tracking number, for the handle queries */
+    uint32_t used_at;  /* its most recent create or find, for the LRU */
+    int non_auto_disposable;
+    int externalized;
+    HvSepCred creds[HV_SEP_ACM_CREDS_PER_SET];
+    int cred_count;
+} HvSepAcmSet;
+
 typedef struct HvSep {
     HvMachine *m;
     HvGic *gic;
     int intid; /* the four mailbox lines: intid..intid+3 (inbox!=empty, inbox empty, outbox!=empty, outbox empty) */
     int log;
+    int noted_access, noted_frame, noted_refuse; /* the one-shot diagnostics go out once, log or no log */
     uint64_t cpu_control, a2i_control;
     int outbox_enabled, running, halted, started;
     int state; /* SEPROM state: 1 = ROM, 2 = TZ0 */
@@ -77,6 +106,21 @@ typedef struct HvSep {
     int ap_sleep_ready;
     uint8_t acm_logging;  /* the credential manager's logging level, 0x28 at boot */
     uint32_t acm_tracking; /* its context tracking counter, 0 before the first context */
+    uint32_t acm_uses;     /* the context pool's use counter, for the LRU eviction */
+    HvSepAcmSet acm_sets[HV_SEP_ACM_SETS]; /* the credential manager's contexts */
+    SepAcmEnv env;         /* the environment variables (sep_acm.c), as InitCredentialEngine sets them */
+    /* The user keybags (sep_keybag.c) and the derivation in flight: while one
+       runs the SEP answers no other sks request (Stela's unanswerable
+       refusal), and hv_sep_poll steps it one slice per tick. */
+    SepKeybags kb;
+    int kb_ready;
+    struct {
+        int active;
+        uint64_t payload;   /* the deferred request's frame */
+        uint8_t prefix[88]; /* its length, header and variant */
+        size_t plen;
+        SepKbPending pending;
+    } kb_deferred;
     HvSepOol ool[HV_SEP_NSVC];
     HvSepMsg outbox[64]; /* one activation burst pushes 106 + OS_ACTIVE + 10 advertisements */
     int outbox_head, outbox_count;
@@ -92,8 +136,10 @@ typedef struct HvSep {
 /* Builds the wrapper at pa, driving the four level lines at intid..intid+3.
    The ecid parameter provisions the machine roots for system keys. */
 HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t ecid);
-/* Device work each tick (none: replies are computed on send, as Stela's
-   fastest-permitted completion does within every AP latency budget). */
+/* Device work each tick: replies are computed on send, as Stela's
+   fastest-permitted completion does within every AP latency budget; the one
+   exception is a keybag passcode derivation, which steps one bounded slice
+   per tick until it completes and its request is answered. */
 void hv_sep_poll(HvSep *s);
 void hv_sep_destroy(HvSep *s);
 

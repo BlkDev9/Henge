@@ -7,15 +7,19 @@ Every change keeps its original author in the git history.
 ## Unreleased
 
 ### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
-- Rocket9876/Henge's SEP emulation is brought in on its own, keeping this tree's machine identity (devices/
-  platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`
-  and `sep_keys.c` implement the ASC wrapper (`iop,ascwrap-v4`), SEPROM boot, sepOS activation, the control
-  endpoint and the service catalog, with the keystore service. It is inert unless `HV_SEP` is set. With
-  `HV_SEP`, `host/dt_fixup.c` adds an `/arm-io/sep` node to the final device tree (rebuilding it and updating
-  the boot_args length word) so AppleSEPKeyStore can probe it. Its tests are `test_sep_crypto`, `test_sep_keys`,
-  and a SEP injection case in `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings >
-  Performance > Engine settings; the engine reads `0`/`off`/`false` (and an empty value) as off, since a switch
-  writes its off value too.
+- Rocket9876/Henge's SEP emulation is brought in whole, keeping this tree's machine identity (devices/
+  platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`,
+  `sep_keys.c`, `sep_acm.c` and `sep_keybag.c` implement the ASC wrapper (`iop,ascwrap-v4`), SEPROM boot, sepOS
+  activation, the control endpoint and the service catalog, the keystore (0x22) with system and reference keys
+  and the DER codec, the credential manager's context pool and environment, the scrd policy and environment
+  commands, and the user keybags with their passcode/passphrase derivation. It is inert unless `HV_SEP` is on.
+- The switch is read by value, not presence: a literal `HV_SEP=0` (Settings writes `0`, and `henge-env.txt` may
+  say `0`/`off`/`false`) turns the whole emulation off, the same as unsetting it. That matters because the
+  emulation's device-tree node is only injected when it is on: with it off, the tree is left untouched and a
+  macOS 27 guest boots as it did before. With `HV_SEP` on, `host/dt_fixup.c` adds an `/arm-io/sep` node to the
+  final tree (rebuilding it and updating the boot_args length word) so AppleSEPKeyStore can probe it.
+- Its tests are `test_sep_crypto`, `test_sep_keys`, `test_sep_keybag`, `test_sep_env`, and a SEP injection case in
+  `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings > Performance > Engine settings.
 ### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
 - `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
   27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.

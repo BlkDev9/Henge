@@ -182,6 +182,35 @@ enum {
 #define SCRD_SET_LOGGING_LEVEL 10
 #define SCRD_SUPPORTED_VERSION 2
 #define SCRD_BAD_PARAMETER -3
+/* The credential manager's commands and errors (credentials/acm.rs). */
+#define SCRD_CONTEXT_CREATE 1
+#define SCRD_CONTEXT_DELETE 2
+#define SCRD_VERIFY_POLICY 3
+#define SCRD_CONTAINS_CREDENTIAL_TYPE 4
+#define SCRD_ADD_CREDENTIAL 5
+#define SCRD_REMOVE_CREDENTIAL_BY_TYPE 9
+#define SCRD_SET_ENVIRONMENT_VARIABLE 24
+#define SCRD_GET_ENVIRONMENT_VARIABLE 25
+#define SCRD_HANDLE_EXISTS 18
+#define SCRD_EXTERNALIZE_CONTEXT 19
+#define SCRD_CONTEXT_CREATE_WITH_TRACKING 36
+#define SCRD_HANDLE_EXISTS_WITH_TRACKING 37
+#define SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED 44
+#define SCRD_CONTEXT_CREATE_PINNED 52
+#define SCRD_NOT_EXTERNALIZED -1
+#define SCRD_NO_CONTEXT -2
+#define SCRD_POOL_FULL -31
+#define SCRD_CREDS_PER_SET 16       /* the model's bound, not ACM's */
+#define SCRD_NON_AUTO_SETS 0xc0     /* the pinned-set cap that answers POOL_FULL */
+#define SCRD_CRED_PASSCODE_VALIDATED 1u
+#define SCRD_CRED_PASSPHRASE 2u
+#define SCRD_CRED_HEADER 0x20
+#define SCRD_PASSPHRASE_DATA 0x88
+#define SCRD_PASSPHRASE_MAX 0x80
+#define SCRD_PASSCODE_VALIDATED_DATA 0x1c
+#define SCRD_SCOPE_CONTEXT 1u
+#define SCRD_ADD_INPUT_MIN 0x34
+#define SCRD_TYPE_AND_SCOPE_INPUT 24 /* the handle, a u32 type and a u32 scope */
 
 /* The emulated SEP's machinery: the outbox, the interrupt lines, the SEPROM
    prefix, the shared-memory boot frame, the activation burst and the refusal
@@ -291,6 +320,11 @@ static void sep_activate(HvSep *s) {
    traffic from the AP and unknown services stay silent, for the client's own
    timeout. */
 static void sep_refuse(HvSep *s, HvSepFrame f) {
+    if (!s->noted_refuse) {
+        s->noted_refuse = 1;
+        fprintf(stderr, "hengevm: sep: first refusal, service %u opcode %u (image %s)\n", f.service, f.opcode,
+                s->image_accepted ? "accepted" : "pending");
+    }
     if (!s->image_accepted) {
         if (f.service == HV_SEP_SVC_ROM) sep_push(s, (HvSepFrame){HV_SEP_SVC_ROM, f.tag, ROM_FAILURE, 0, f.opcode});
         else if (s->log)
@@ -443,6 +477,10 @@ static void sep_boot(HvSep *s, HvSepFrame f) {
 
 /* One message from the AP (asc.rs send -> firmware.receive). */
 static void sep_receive(HvSep *s, HvSepFrame f) {
+    if (!s->noted_frame) {
+        s->noted_frame = 1;
+        fprintf(stderr, "hengevm: sep: first message from the AP, service %u opcode %u\n", f.service, f.opcode);
+    }
     if (s->log)
         fprintf(stderr, "hengevm: sep: message service %u tag %u opcode %u param %u data %08llx\n", f.service, f.tag,
                 f.opcode, f.parameter, (unsigned long long)f.data);
@@ -644,6 +682,120 @@ static uint8_t *sep_ool_write(HvSep *s, int id, uint64_t n) {
 
 /* ------------------------------------------------------------------ sks */
 
+/* Whether a handle is all one byte (the null and the global handle). */
+static int handle_is(const uint8_t *h, int byte) {
+    for (int i = 0; i < 16; i++)
+        if (h[i] != (uint8_t)byte) return 0;
+    return 1;
+}
+
+/* The context pool slot of a handle, or -1 (acm.rs position/find). */
+static int sk_acm_find(HvSep *s, const uint8_t handle[16]) {
+    for (int i = 0; i < HV_SEP_ACM_SETS; i++)
+        if (s->acm_sets[i].in_use && !memcmp(s->acm_sets[i].handle, handle, 16)) return i;
+    return -1;
+}
+
+/* Stela's credentials::Link against the context pool, as the keybag verify's
+   callbacks (acm.rs Link impl): the secret's ACM context must exist; its
+   passphrase is the newest entered credential's; a finished verify grants
+   the context its PasscodeValidated credential. */
+static int sk_kb_exists(void *ctx, const uint8_t context[16]) {
+    HvSep *s = ctx;
+    return !handle_is(context, 0) && sk_acm_find(s, context) >= 0;
+}
+
+static int sk_kb_passphrase(void *ctx, const uint8_t context[16], uint8_t *out, size_t outcap,
+                            size_t *outlen) {
+    HvSep *s = ctx;
+    int at = sk_acm_find(s, context);
+    if (at < 0) return -1; /* the ACM secret names no context */
+    const HvSepAcmSet *set = &s->acm_sets[at];
+    for (int i = set->cred_count; i-- > 0;) { /* the newest PassphraseEntered */
+        const HvSepCred *c = &set->creds[i];
+        if (c->kind != SCRD_CRED_PASSPHRASE) continue;
+        uint32_t n = le32(c->data + 4); /* the data's length word */
+        if (n > outcap) return -1;
+        memcpy(out, c->data + 8, n);
+        *outlen = n;
+        return 0;
+    }
+    return -1; /* the context holds no entered passphrase */
+}
+
+static int sk_kb_passcode_validated(HvSep *s, const uint8_t context[16]) {
+    int at = sk_acm_find(s, context);
+    if (at < 0) return -1; /* deleted before the verify ended */
+    HvSepAcmSet *set = &s->acm_sets[at];
+    int w = 0;
+    for (int i = 0; i < set->cred_count; i++)
+        if (set->creds[i].kind != SCRD_CRED_PASSCODE_VALIDATED) set->creds[w++] = set->creds[i];
+    set->cred_count = w;
+    if (set->cred_count >= HV_SEP_ACM_CREDS_PER_SET) {
+        memmove(&set->creds[0], &set->creds[1], sizeof set->creds[0] * (HV_SEP_ACM_CREDS_PER_SET - 1));
+        set->cred_count--;
+    }
+    set->creds[set->cred_count].kind = SCRD_CRED_PASSCODE_VALIDATED;
+    memset(set->creds[set->cred_count].data, 0, SCRD_PASSCODE_VALIDATED_DATA);
+    set->creds[set->cred_count].len = SCRD_PASSCODE_VALIDATED_DATA;
+    set->cred_count++;
+    return 0;
+}
+
+/* The keybag store's entropy callback: fresh bytes, as everywhere here. */
+static void sk_kb_fill(void *ctx, uint8_t *buf, size_t n) {
+    (void)ctx;
+    sep_fill(buf, n);
+}
+
+/* The commands the keybag store recognizes (keystore/keybag.rs
+   recognizes): create, copy, load, unload, UUID, lock state, secret change,
+   the system-bag maker, the device-state transitions and verify. */
+static int sks_keybag_command(uint8_t command) {
+    switch (command) {
+    case 0x01:
+    case 0x02:
+    case 0x03:
+    case 0x04:
+    case 0x05:
+    case 0x06:
+    case 0x07:
+    case 0x0d:
+    case 0x18:
+    case 0x21:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* The sks reply assembler (keystore.rs reply_message): the request's prefix
+   (its length, header and variant), then the fields, with the digest
+   recomputed over the reply; written through the OOL region, then the reply
+   frame. The prefix is at most 88 bytes and the fields at most a keybag
+   copy's blob, so the assembly is bounded. */
+static void sep_sks_reply(HvSep *s, HvSepFrame f, const uint8_t *prefix, size_t plen,
+                          const uint8_t *fields, size_t fields_len) {
+    uint8_t rep[88 + SEP_KB_REPLY_MAX + 8];
+    uint8_t digest[32];
+    if (plen + fields_len > sizeof rep) {
+        sep_refuse(s, f);
+        return;
+    }
+    memcpy(rep, prefix, plen);
+    memcpy(rep + plen, fields, fields_len);
+    sep_sha256(rep + SKS_VERSION_AT, plen + fields_len - SKS_VERSION_AT, digest);
+    memcpy(rep + 4, digest, 16);
+    uint8_t *out = sep_ool_write(s, SVC_SKS, plen + fields_len);
+    if (!out) {
+        sep_refuse(s, f); /* the reply does not fit the registered buffer */
+        return;
+    }
+    memcpy(out, rep, plen + fields_len);
+    sep_push(s, (HvSepFrame){SVC_SKS, f.tag | SKS_REPLY_BIT, f.opcode, 0,
+                             (uint32_t)(plen + fields_len) << 16});
+}
+
 /* The keystore IPC field cursor (keystore.rs Fields): reads advance through
    the message and stop at its end; `err` latches the first overrun. */
 typedef struct {
@@ -716,20 +868,24 @@ static size_t der_number(uint8_t *out, uint8_t value) {
 
 /* The state dictionary GET_DEVICE_STATE answers (keystore.rs device_state):
    every keybag but a loaded user keybag reports unlocked without a
-   passcode, so `ss` is 6 and the rest are zero. */
-static size_t sk_device_state(uint8_t *out) {
-    static const char *const keys[] = {"sas", "sb",  "sbo", "sfa", "sfao", "sgpe",
-                                       "sgs", "sls", "sms", "srcd"};
+   passcode, so `ss` is the bag's state (6 with none loaded) and the rest
+   are zero. */
+static size_t sk_device_state(uint32_t state, uint8_t *out) {
+    static const struct {
+        const char *key;
+        uint8_t len;
+    } entries[] = {{"sas", 3}, {"sb", 2},   {"sbo", 3},  {"sfa", 3}, {"sfao", 4},
+                   {"sgpe", 4}, {"sgs", 3}, {"sls", 3},  {"sms", 3}, {"srcd", 4}};
     size_t at = 0;
-    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+    for (size_t i = 0; i < sizeof entries / sizeof *entries; i++) {
         uint8_t pair[16]; /* tagged(12, key) + number: at most 6 + 3 bytes */
-        size_t pn = der_tagged(pair, 12, (const uint8_t *)keys[i], strlen(keys[i]));
+        size_t pn = der_tagged(pair, 12, (const uint8_t *)entries[i].key, entries[i].len);
         pn += der_number(pair + pn, 0);
         at += der_tagged(out + at, 0x30, pair, pn); /* one SEQUENCE per entry */
     }
     uint8_t pair[16];
     size_t pn = der_tagged(pair, 12, (const uint8_t *)"ss", 2);
-    pn += der_number(pair + pn, SKS_UNLOCKED_NO_PASSCODE);
+    pn += der_number(pair + pn, (uint8_t)state);
     at += der_tagged(out + at, 0x30, pair, pn);
     /* the SET header: short form below 128 bytes, one 0x81 byte at or above */
     if (at < 128) {
@@ -746,20 +902,29 @@ static size_t sk_device_state(uint8_t *out) {
 }
 
 /* The keystore service (keystore.rs serve): the startup trio, the device
-   state, the client termination and PERFORM_OPERATION (0x22, the system
-   keys of sep_keys.c). Keybags and volume keys are still refused — the
-   guest disk carries no FileVault and no data-protection classes are in
-   play; the ASC layer answers the refusal with the keystore's own failure
-   status, exactly what a no-SEP guest sees for those commands. */
+   state, the client termination, the user keybags (sep_keybag.c) and
+   PERFORM_OPERATION (0x22, the system keys of sep_keys.c). Volume keys are
+   still refused — the guest disk carries no FileVault. Keybag commands the
+   store does not serve refuse with the keystore's own failure status,
+   exactly what a no-SEP guest sees for those commands. */
 static void sep_sks(HvSep *s, HvSepFrame f) {
     if (f.tag & SKS_REPLY_BIT) return; /* the AP's own replies: silence */
+    if (s->kb_deferred.active) {
+        /* Stela's begin(): a request that arrives during a derivation is
+           unanswerable; the SEP keeps stepping and answers nothing else
+           until it ends. */
+        if (s->log)
+            fprintf(stderr, "hengevm: sep: sks request during a derivation, left unanswered\n");
+        return;
+    }
     if (f.parameter || (f.data & 0xffff)) {
         sep_refuse(s, f); /* the call flags must be zero */
         return;
     }
     uint8_t command = f.tag & 0x7f;
     if (command != SKS_GET_CAPABILITIES && command != SKS_SET_ENVIRONMENT && command != SKS_NULL_D_KEY &&
-        command != SKS_GET_DEVICE_STATE && command != SKS_CLIENT_TERMINATE && command != 0x22) {
+        command != SKS_GET_DEVICE_STATE && command != SKS_CLIENT_TERMINATE && command != 0x22 &&
+        !sks_keybag_command(command)) {
         sep_refuse(s, f);
         return;
     }
@@ -790,6 +955,54 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
         return;
     }
     uint32_t variant = le32(buf + body);
+    if (sks_keybag_command(command)) {
+        /* The user keybags (sep_keybag.c): the layout and digest checked
+           above are Stela's Message::parse, and the fields the store reads
+           start after the variant — the session word included, as the
+           store's own codecs consume it. */
+        if (!s->kb_ready) {
+            sep_refuse(s, f); /* Stela: "SEP keystore requires provisioned machine roots" */
+            return;
+        }
+        SepKbLink link = {sk_kb_exists, sk_kb_passphrase, s};
+        SepKbOutcome out;
+        memset(&out, 0, sizeof out);
+        memset(&s->kb_deferred.pending, 0, sizeof s->kb_deferred.pending);
+        SepKbStatus st = sep_keybags_request(&s->kb, command, variant, buf + body + 4,
+                                             len - (body + 4), &link, &s->kb_deferred.pending, &out);
+        if (st == SEP_KB_REFUSE) {
+            sep_keybags_pending_free(&s->kb_deferred.pending);
+            sep_refuse(s, f);
+            return;
+        }
+        if (st == SEP_KB_BAD_PASSCODE) {
+            /* keybag_refusal: a wrong passcode answers its own status. */
+            sep_keybags_pending_free(&s->kb_deferred.pending);
+            sep_push(s, (HvSepFrame){SVC_SKS, f.tag | SKS_REPLY_BIT, f.opcode, SEP_KB_BAD_PASSCODE_STATUS, 0});
+            return;
+        }
+        if (out.derived) {
+            /* Stela's Deferred: the frame and the prefix are kept while the
+               passcode KEK derives one slice per tick from hv_sep_poll; no
+               other sks request is answered until it ends. */
+            s->kb_deferred.active = 1;
+            s->kb_deferred.payload = frame_to(f);
+            memcpy(s->kb_deferred.prefix, buf, body + 4);
+            s->kb_deferred.plen = body + 4;
+            if (s->log)
+                fprintf(stderr, "hengevm: sep: keybag command %u deferred, deriving\n", command);
+            return;
+        }
+        /* The grant of a completed verify applies before the reply
+           (keystore.rs serve's grant step). */
+        uint8_t grant[16];
+        if (sep_keybags_take_grant(&s->kb, grant) && !sk_kb_passcode_validated(s, grant)) {
+            sep_refuse(s, f);
+            return;
+        }
+        sep_sks_reply(s, f, buf, body + 4, out.fields, out.fields_len);
+        return;
+    }
     SkFields fields = {buf, body + 4, len, 0};
     uint8_t rf[512]; /* the reply's fields (PERFORM_OPERATION can return large blobs) */
     size_t rfn = 0;
@@ -839,7 +1052,7 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
         }
     } else if (command == SKS_GET_DEVICE_STATE) {
         sk_lword(&fields); /* the session */
-        sk_word(&fields);  /* the handle, not interpreted */
+        uint32_t handle_word = sk_word(&fields); /* the handle, interpreted below */
         if (variant == 1) {
             size_t blobn;
             sk_blob(&fields, &blobn);
@@ -849,13 +1062,19 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
         sk_word(&fields); /* the flags */
         if (!sk_end(&fields)) ok = 0;
         if (ok) {
-            uint8_t state[128];
-            size_t sn = sk_device_state(state);
+            /* A loaded user keybag answers with its own lock state; with
+               none loaded the bag-less answer is unlocked without a
+               passcode (keystore.rs device_state). */
+            uint32_t state = SKS_UNLOCKED_NO_PASSCODE, kb_state = 0;
+            if (s->kb_ready && sep_keybags_state(&s->kb, (int32_t)handle_word, &kb_state) == 0)
+                state = kb_state;
+            uint8_t dict[128];
+            size_t sn = sk_device_state(state, dict);
             rf[0] = (uint8_t)sn;
             rf[1] = (uint8_t)(sn >> 8);
             rf[2] = (uint8_t)(sn >> 16);
             rf[3] = (uint8_t)(sn >> 24);
-            memcpy(rf + 4, state, sn);
+            memcpy(rf + 4, dict, sn);
             rfn = 4 + sn;
             while (rfn % 4) rf[rfn++] = 0;
         }
@@ -903,27 +1122,38 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
         sep_refuse(s, f);
         return;
     }
-    /* The reply: the request's length, header and variant, then the fields,
-       with the digest recomputed over the reply. The prefix is at most 88
-       bytes; the fields are at most a 0x22 result (the length word, the
-       result and its padding), so the assembly is bounded. */
-    size_t plen = body + 4;
-    uint8_t rep[88 + SEP_KEYS_RESULT_MAX + 8];
-    if (plen + rfn > sizeof rep) {
-        sep_refuse(s, f);
+    sep_sks_reply(s, f, buf, body + 4, rf, rfn);
+}
+
+/* One slice of the deferred derivation (keystore.rs resume): step it, and
+   once it completes apply the verify's grant and answer from the stored
+   prefix — or the refusal, a wrong passcode with its own status. */
+static void sep_kbd_resume(HvSep *s) {
+    HvSepFrame f = frame_from(s->kb_deferred.payload);
+    SepKbOutcome out;
+    memset(&out, 0, sizeof out);
+    int r = sep_keybags_step(&s->kb, &s->kb_deferred.pending, &out);
+    if (r == 0) return; /* another slice next tick */
+    size_t plen = s->kb_deferred.plen;
+    uint8_t prefix[88];
+    memcpy(prefix, s->kb_deferred.prefix, plen);
+    s->kb_deferred.active = 0;
+    s->kb_deferred.plen = 0;
+    if (r != 1 || out.status != SEP_KB_OK) {
+        /* keybag_refusal: a wrong passcode answers its own status. */
+        uint8_t parameter = out.status == SEP_KB_BAD_PASSCODE ? SEP_KB_BAD_PASSCODE_STATUS : SKS_FAILURE;
+        sep_push(s, (HvSepFrame){SVC_SKS, f.tag | SKS_REPLY_BIT, f.opcode, parameter, 0});
+        sep_keybags_pending_free(&s->kb_deferred.pending);
         return;
     }
-    memcpy(rep, buf, plen);
-    memcpy(rep + plen, rf, rfn);
-    sep_sha256(rep + SKS_VERSION_AT, plen + rfn - SKS_VERSION_AT, digest);
-    memcpy(rep + 4, digest, 16);
-    uint8_t *out = sep_ool_write(s, SVC_SKS, plen + rfn);
-    if (!out) {
-        sep_refuse(s, f); /* the reply does not fit the registered buffer */
+    uint8_t grant[16];
+    if (sep_keybags_take_grant(&s->kb, grant) && !sk_kb_passcode_validated(s, grant)) {
+        sep_push(s, (HvSepFrame){SVC_SKS, f.tag | SKS_REPLY_BIT, f.opcode, SKS_FAILURE, 0});
+        sep_keybags_pending_free(&s->kb_deferred.pending);
         return;
     }
-    memcpy(out, rep, plen + rfn);
-    sep_push(s, (HvSepFrame){SVC_SKS, f.tag | SKS_REPLY_BIT, f.opcode, 0, (uint32_t)(plen + rfn) << 16});
+    sep_sks_reply(s, f, prefix, plen, out.fields, out.fields_len);
+    sep_keybags_pending_free(&s->kb_deferred.pending);
 }
 
 /* ------------------------------------------------------------------ pnon */
@@ -968,10 +1198,23 @@ static void sep_pnon(HvSep *s, HvSepFrame f) {
 
 /* The credential manager (credentials.rs over credentials/acm.rs): the ACM
    transport with its response head, and the commands this SEP models — the
-   version query, the logging level and the context creations. Henge keeps no
-   context pool, so there is no eviction and no pin bound, and a 128-bit
-   random handle cannot collide; everything else is Unmodeled and answers
-   with the head alone and kIOReturnUnsupported. */
+   version query, the logging level, the context lifecycle (create, delete,
+   externalize, handle queries), the credential add/contains/remove, and
+   the context pool the keybag verify's Link reads. Everything else is
+   Unmodeled and answers with the head alone and kIOReturnUnsupported. */
+
+/* acm.rs find(): the null handle is bad, a handle in no set has no context,
+   and a found set becomes the pool's most recent. Returns the slot, or the
+   negative acm status. */
+static int sk_acm_usable(HvSep *s, const uint8_t handle[16]) {
+    if (handle_is(handle, 0)) return SCRD_BAD_PARAMETER;
+    int at = sk_acm_find(s, handle);
+    if (at < 0) return SCRD_NO_CONTEXT;
+    s->acm_uses++;
+    s->acm_sets[at].used_at = s->acm_uses;
+    return at;
+}
+
 static void sep_scrd(HvSep *s, HvSepFrame f) {
     uint32_t length = (uint32_t)f.opcode | (uint32_t)f.parameter << 8;
     if (f.tag != SCRD_TAG || length < SCRD_REQUEST_BYTES + SCRD_COMMAND_BYTES || length > SCRD_LARGEST_REQUEST) {
@@ -996,11 +1239,11 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
         sep_push(s, (HvSepFrame){SVC_SCRD, f.tag, SCRD_HEAD_BYTES, 0, SCRD_UNSUPPORTED});
         return;
     }
-    uint8_t command = cmd[4], argument = cmd[5];
+    uint8_t command = cmd[4], argument = cmd[5], version = cmd[7];
     size_t inputn = length - (SCRD_REQUEST_BYTES + SCRD_COMMAND_BYTES);
-    uint8_t served[32];
+    uint8_t served[SEP_ACM_VERIFY_REPLY_MAX]; /* a verify policy's answer is the largest */
     size_t servedn = 0;
-    int unmodeled = 0, acm = -1;
+    int unmodeled = 0, acm = 0; /* the acm status: 0 is success, errors are negative */
     switch (command) {
     case SCRD_GET_SUPPORTED_VERSION:
         if (inputn != 1) acm = SCRD_BAD_PARAMETER;
@@ -1012,29 +1255,67 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
     case SCRD_SET_LOGGING_LEVEL:
         s->acm_logging = argument;
         break;
-    case 1:  /* CONTEXT_CREATE */
-    case 36: /* CONTEXT_CREATE_WITH_TRACKING */
-    case 52: /* CONTEXT_CREATE_NON_AUTO_DISPOSABLE_WITH_TRACKING */
+    case SCRD_CONTEXT_CREATE:
+    case SCRD_CONTEXT_CREATE_WITH_TRACKING:
+    case SCRD_CONTEXT_CREATE_PINNED: {
+        /* acm.rs create(): the session UID is kept by nobody here, the
+           pinned-set cap refuses, a fresh handle is drawn against the pool,
+           and a full pool gives way to its least recently used
+           auto-disposable set. */
         if (inputn != 4) {
             acm = SCRD_BAD_PARAMETER;
             break;
         }
-        for (int tries = 0; tries < 8; tries++) {
-            int allz = 1, allff = 1;
-            sep_fill(served, 16);
-            for (int i = 0; i < 16; i++) {
-                if (served[i]) allz = 0;
-                if (served[i] != 0xff) allff = 0;
+        int non_auto = command == SCRD_CONTEXT_CREATE_PINNED;
+        int pinned = 0, used = 0, oldest = -1, slot = -1;
+        for (int i = 0; i < HV_SEP_ACM_SETS; i++) {
+            if (!s->acm_sets[i].in_use) {
+                if (slot < 0) slot = i;
+                continue;
             }
-            if (!allz && !allff) break;
-            if (tries == 7) unmodeled = 1; /* no fresh handle: the pool is lost */
+            used++;
+            if (s->acm_sets[i].non_auto_disposable) {
+                pinned++;
+            } else if (oldest < 0 || s->acm_sets[i].used_at < s->acm_sets[oldest].used_at) {
+                oldest = i;
+            }
         }
-        if (unmodeled) break;
+        if (non_auto && pinned >= SCRD_NON_AUTO_SETS) {
+            acm = SCRD_POOL_FULL;
+            break;
+        }
+        int fresh = 0;
+        for (int tries = 0; tries < 8 && !fresh; tries++) {
+            sep_fill(served, 16);
+            if (handle_is(served, 0) || handle_is(served, 0xff)) continue;
+            if (sk_acm_find(s, served) >= 0) continue;
+            fresh = 1;
+        }
+        if (!fresh) {
+            unmodeled = 1; /* no fresh handle: the pool is lost */
+            break;
+        }
+        if (used >= HV_SEP_ACM_SETS) {
+            if (oldest < 0) {
+                acm = SCRD_BAD_PARAMETER; /* nothing gives way, nothing is deleted */
+                break;
+            }
+            memset(&s->acm_sets[oldest], 0, sizeof s->acm_sets[oldest]);
+            slot = oldest;
+        }
         uint32_t tracking = s->acm_tracking % 99901 + 100;
         s->acm_tracking++;
+        s->acm_uses++;
+        HvSepAcmSet *set = &s->acm_sets[slot];
+        memcpy(set->handle, served, 16);
+        set->tracking = tracking;
+        set->used_at = s->acm_uses;
+        set->non_auto_disposable = non_auto;
+        set->cred_count = 0;
+        set->in_use = 1;
         served[16] = s->acm_logging;
         servedn = 17;
-        if (command != 1) { /* tracked */
+        if (command != SCRD_CONTEXT_CREATE) { /* tracked */
             served[17] = (uint8_t)tracking;
             served[18] = (uint8_t)(tracking >> 8);
             served[19] = (uint8_t)(tracking >> 16);
@@ -1042,11 +1323,254 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
             servedn = 21;
         }
         break;
+    }
+    case SCRD_CONTEXT_DELETE: {
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        if (inputn != 16) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (handle_is(rq, 0) || handle_is(rq, 0xff)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int at = sk_acm_find(s, rq);
+        if (at < 0) {
+            acm = SCRD_NO_CONTEXT;
+            break;
+        }
+        memset(&s->acm_sets[at], 0, sizeof s->acm_sets[at]);
+        break; /* success: the head alone */
+    }
+    case SCRD_CONTAINS_CREDENTIAL_TYPE:
+    case SCRD_REMOVE_CREDENTIAL_BY_TYPE: {
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        if (inputn != SCRD_TYPE_AND_SCOPE_INPUT) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        uint32_t kind = le32(rq + 16), scope = le32(rq + 20);
+        if (handle_is(rq, 0)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (scope != SCRD_SCOPE_CONTEXT || handle_is(rq, 0xff)) {
+            unmodeled = 1; /* the global credential set is not modeled */
+            break;
+        }
+        int r = sk_acm_usable(s, rq);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        HvSepAcmSet *set = &s->acm_sets[r];
+        if (command == SCRD_REMOVE_CREDENTIAL_BY_TYPE) {
+            int w = 0;
+            for (int i = 0; i < set->cred_count; i++)
+                if (set->creds[i].kind != kind) set->creds[w++] = set->creds[i];
+            set->cred_count = w;
+            break; /* success: the head alone */
+        }
+        uint32_t found = 0;
+        for (int i = 0; i < set->cred_count; i++)
+            if (set->creds[i].kind == kind) found = 1;
+        served[0] = (uint8_t)found;
+        served[1] = served[2] = served[3] = 0;
+        servedn = 4;
+        break;
+    }
+    case SCRD_ADD_CREDENTIAL: {
+        /* acm.rs add(): the handle, the 32-byte credential header and the
+           0x88-byte data; only the PassphraseEntered type is modeled, and
+           only in a context's own set. */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        if (inputn < SCRD_ADD_INPUT_MIN) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        uint32_t kind = le32(rq + 16), domain = le32(rq + 20), count = le32(rq + 24);
+        size_t length = le32(rq + 16 + SCRD_CRED_HEADER);
+        if (kind < 1 || kind > 0x17 || domain >= 4 || count > 0x100) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (kind != SCRD_CRED_PASSPHRASE) {
+            unmodeled = 1; /* adding this credential type is not modeled */
+            break;
+        }
+        size_t data_at = 16 + SCRD_CRED_HEADER;
+        if (length != SCRD_PASSPHRASE_DATA || inputn < data_at + length + 4) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        const uint8_t *data = rq + data_at;
+        if (le32(data + 4) > SCRD_PASSPHRASE_MAX) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        uint32_t scope = le32(rq + data_at + length);
+        if (handle_is(rq, 0)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (scope != SCRD_SCOPE_CONTEXT || handle_is(rq, 0xff)) {
+            unmodeled = 1; /* the global credential set is not modeled */
+            break;
+        }
+        int r = sk_acm_usable(s, rq);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        HvSepAcmSet *set = &s->acm_sets[r];
+        if (set->cred_count >= SCRD_CREDS_PER_SET) {
+            memmove(&set->creds[0], &set->creds[1], sizeof set->creds[0] * (SCRD_CREDS_PER_SET - 1));
+            set->cred_count--;
+        }
+        set->creds[set->cred_count].kind = kind;
+        memcpy(set->creds[set->cred_count].data, data, length);
+        set->creds[set->cred_count].len = length;
+        set->cred_count++;
+        break; /* success: the head alone */
+    }
+    case SCRD_HANDLE_EXISTS:
+    case SCRD_HANDLE_EXISTS_WITH_TRACKING: {
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        if (inputn != 16) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (handle_is(rq, 0xff)) {
+            unmodeled = 1; /* the global credential set is not modeled */
+            break;
+        }
+        int r = sk_acm_usable(s, rq);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        if (!s->acm_sets[r].externalized) {
+            acm = SCRD_NOT_EXTERNALIZED;
+            break;
+        }
+        served[0] = 1;
+        served[1] = served[2] = served[3] = served[4] = 0; /* byte 4 is not written */
+        servedn = 5;
+        if (command == SCRD_HANDLE_EXISTS_WITH_TRACKING) {
+            uint32_t tracking = s->acm_sets[r].tracking;
+            served[5] = (uint8_t)tracking;
+            served[6] = (uint8_t)(tracking >> 8);
+            served[7] = (uint8_t)(tracking >> 16);
+            served[8] = (uint8_t)(tracking >> 24);
+            servedn = 9;
+        }
+        break;
+    }
+    case SCRD_EXTERNALIZE_CONTEXT: {
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        if (inputn != 16) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        if (handle_is(rq, 0) || handle_is(rq, 0xff)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int r = sk_acm_usable(s, rq);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        s->acm_sets[r].externalized = 1;
+        break; /* success: the head alone */
+    }
+    case SCRD_VERIFY_POLICY: {
+        /* acm.rs verify_policy(): the request's handle, policy name, preflight
+           byte and parameters; a known policy over an existing context answers
+           the satisfied u32 and the requirement the head's version serializes.
+           The ACL parameters are reported, never evaluated. */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        SepAcmVerifyRequest vr;
+        if (sep_acm_verify_parse(rq, inputn, &vr) != 0) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int kind = sep_acm_policy_named(vr.name, vr.namelen);
+        if (kind == SEP_ACM_POLICY_UNKNOWN) {
+            unmodeled = 1; /* this policy is not modeled */
+            break;
+        }
+        if (handle_is(vr.handle, 0xff)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int r = sk_acm_usable(s, vr.handle);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        int passcode = 0;
+        const HvSepAcmSet *set = &s->acm_sets[r];
+        for (int i = 0; i < set->cred_count; i++)
+            if (set->creds[i].kind == SCRD_CRED_PASSCODE_VALIDATED) passcode = 1;
+        int satisfied = 0;
+        size_t reqn = kind == SEP_ACM_POLICY_BIOMETRICS
+                          ? sep_acm_policy_biometrics(served + 4, sizeof served - 4, version)
+                          : sep_acm_policy_owner(served + 4, sizeof served - 4, version, passcode,
+                                                 &satisfied);
+        if (reqn == 0) {
+            acm = SCRD_BAD_PARAMETER; /* the answer cannot happen not to fit */
+            break;
+        }
+        served[0] = (uint8_t)(satisfied != 0);
+        served[1] = served[2] = served[3] = 0;
+        servedn = 4 + reqn;
+        break;
+    }
+    case SCRD_GET_ENVIRONMENT_VARIABLE: {
+        /* acm.rs environment_variable(): the variable's data, or the
+           executor's code; Lockdown Mode reads as off (sep_acm.c). */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        size_t outlen = 0;
+        int32_t code = 0;
+        SepAcmStatus st =
+            sep_acm_env_command_get(&s->env, rq, inputn, served, sizeof served, &outlen, &code);
+        if (st == SEP_ACM_REFUSED) {
+            acm = code;
+            break;
+        }
+        if (st == SEP_ACM_UNMODELED) {
+            unmodeled = 1;
+            break;
+        }
+        servedn = outlen;
+        break;
+    }
+    case SCRD_SET_ENVIRONMENT_VARIABLE:
+    case SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED: {
+        /* acm.rs set_environment_variable(): command 24 takes the variable
+           and the rest as the data (none clears), command 44 the extended
+           layout; success answers with the head alone. */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        int32_t code = 0;
+        SepAcmStatus st = sep_acm_env_command_set(&s->env,
+                                                  command == SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED, rq,
+                                                  inputn, &code);
+        if (st == SEP_ACM_REFUSED) {
+            acm = code;
+            break;
+        }
+        if (st == SEP_ACM_UNMODELED) {
+            unmodeled = 1;
+            break;
+        }
+        break; /* success: the head alone */
+    }
     default:
         unmodeled = 1;
         break;
     }
-    uint8_t output[SCRD_HEAD_BYTES + 32];
+    uint8_t output[SCRD_HEAD_BYTES + SEP_ACM_VERIFY_REPLY_MAX];
     size_t outputn = SCRD_HEAD_BYTES;
     memcpy(output, head, outputn);
     uint32_t status;
@@ -1058,7 +1582,7 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
         sep_push(s, (HvSepFrame){SVC_SCRD, f.tag, SCRD_HEAD_BYTES, 0, SCRD_UNSUPPORTED});
         return;
     }
-    if (acm >= 0) status = (uint32_t)(int32_t)acm;
+    if (acm) status = (uint32_t)(int32_t)acm;
     else {
         status = 0;
         memcpy(output + outputn, served, servedn);
@@ -1081,6 +1605,11 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
    Anything else is refused: a logged zero on reads, a no-op on writes. */
 static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
     HvSep *s = opaque;
+    if (!s->noted_access) {
+        s->noted_access = 1;
+        fprintf(stderr, "hengevm: sep: first AP access, read of register +%llx (size %u)\n",
+                (unsigned long long)off, size);
+    }
     if (size == 4) {
         switch (off) {
         case CPU_CONTROL:
@@ -1137,6 +1666,11 @@ static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
 
 static void sep_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvSep *s = opaque;
+    if (!s->noted_access) {
+        s->noted_access = 1;
+        fprintf(stderr, "hengevm: sep: first AP access, write of register +%llx = %llx (size %u)\n",
+                (unsigned long long)off, (unsigned long long)v, size);
+    }
     if (size == 4) {
         switch (off) {
         case CPU_CONTROL: {
@@ -1240,6 +1774,7 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     s->log = hv_sep_env_on("HV_SEP_LOG");
     s->state = 1;          /* SEPROM */
     s->acm_logging = 0x28; /* the credential manager's initial logging level */
+    sep_acm_env_init(&s->env); /* the variables InitCredentialEngine sets */
     for (int i = 0; i < 4; i++) s->levels[i] = -1;
     /* Provision the machine roots (sep_keys.c): Stela's roots are provisioned
        per machine at the factory; Henge derives them from the ECID instead.
@@ -1248,6 +1783,12 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     s->ecid = ecid;
     if (sep_keys_provision(ecid, s->system_key_root) == 0)
         s->roots_valid = 1;
+    /* The user keybags live under the same machine root (Stela's keystore
+       owns them exactly when the roots are provisioned), with the
+       production passcode iterations. */
+    if (s->roots_valid &&
+        sep_keybags_init(&s->kb, s->system_key_root, SEP_KB_ITERATIONS, sk_kb_fill, s) == 0)
+        s->kb_ready = 1;
     hv_machine_add_mmio(m, pa, HV_SEP_BYTES, s, sep_read, sep_write, "sep");
     sep_update_lines(s);
     if (s->log)
@@ -1258,10 +1799,16 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
 
 void hv_sep_poll(HvSep *s) {
     if (!s) return;
-    /* Every reply is computed when the message is sent (Stela's
-       fastest-permitted completion, within every AP latency budget), so
-       there is no queued device work; the lines merely mirror the outbox. */
+    /* Replies are computed when the message is sent (Stela's
+       fastest-permitted completion, within every AP latency budget); the
+       one queued exception is a keybag passcode derivation, which steps
+       one bounded slice per tick until it completes. */
+    if (s->kb_deferred.active) sep_kbd_resume(s);
     sep_update_lines(s);
 }
 
-void hv_sep_destroy(HvSep *s) { free(s); }
+void hv_sep_destroy(HvSep *s) {
+    if (!s) return;
+    sep_keybags_pending_free(&s->kb_deferred.pending); /* a derivation may own a secret copy */
+    free(s);
+}

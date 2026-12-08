@@ -128,13 +128,35 @@ every opcode we must answer.
 
 ## The plan
 
-### Step 0 — settle the device-tree question (blocked on a field round)
+### Step 0 — settle the device-tree question (0.3.7 dumps it in the field)
 
 The guest DT is built at runtime by the Apple firmware stack (AVPBooter + iBoot),
 not baked into the ROM image. Until a DT dump from the running guest exists, the
 probe path of `AppleSEPKeyStore` (which node name, which `reg`, which interrupts)
 is inferred, not seen. The d19 diagnostic batch dumps `IODeviceTree` around
 `/arm-io` and the kext's probe logs; that decides exactly what to inject.
+
+**Update (2026-12-07): the IRQ encoding is no longer a single-source guess.** Three
+independent projects agree that the vmapple DT carries *small raw interrupt numbers*
+(UART=1, RTC=2, …), which the GIC layer maps to SPI INTIDs as `32 + number`:
+
+- mainline QEMU's vmapple irqmap (UART=1, RTC=2, GPIO=5, IOSFC=0x10, GFX=0x11,
+  AES=0x12, PCIE=0x20) wires its GIC at `32+SPI`;
+- jprx/darwin-vm's `dt_fixup.py` gives the tunnel UARTs small raw numbers 1–4 with
+  an `interrupt-parent` copied from uart0;
+- Droid-VM's `run-macos-vm.py` builds a vmapple-style FDT from scratch and converts
+  every DT interrupt to a GIC SPI with `interrupts + 32` (`gic-spi`).
+
+Henge's injection (`interrupts = <0x13..0x16>` as raw u32, `VMAPPLE_IRQ_SEP = 0x13`)
+sits in the same scheme. What remains unseen is the firmware's own tree: whether
+`/arm-io` children carry `interrupt-parent`, what the AIC node looks like there, and
+which numbers the firmware really assigns. 0.3.7 closes this with a one-shot dump:
+when boot_args names the final tree, `dt_fixup.c` logs every `/arm-io` child's
+`interrupts`/`interrupt-parent`/`device_type`/`compatible` once — field ground truth
+for the injection, no field round needed to *see* it. AVPBooter itself was extracted
+and checked (UniversalMac_14.6.1 → LZFSE+LZVN → `AVPBooter.vmapple2.bin`, 214 904 B,
+SHA-256 `fd4973e4…` = the ROM's own hash): it carries no DT template — iBoot
+synthesizes the tree, so the dump is the only PC-side dead end left.
 
 ### Step 1 — node injection in `dt_fixup.c`
 
