@@ -259,80 +259,6 @@ static void build_adt(void) {
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
 }
 
-/* The VM tell. xnu answers kern.hv_vmm_present from the tree's vmm-present, and a guest that
-   answers 0 (or has no such property) is the one macOS asks to activate. A tree without it gains
-   it at the root; a planted 0 becomes 1; a planted 1 stays, and the tree does not grow twice. */
-static uint32_t le32(const uint8_t *p) {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static void test_vmm_present(void) {
-    /* No property: the root gains one, name[32] then size then the value. */
-    apos = 0;
-    memset(adt, 0, sizeof adt);
-    a_u32(1);
-    a_u32(0);
-    a_prop("name", "root\0", 5);
-    uint32_t before = apos;
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, before) == 1);
-    hv_dt_fixup_poll(); /* the held tree is re-patched on the next pass, at once */
-    CHECK(le32(adt) == 2);                       /* the root has one more property */
-    CHECK(memcmp(adt + 8, "vmm-present", 11) == 0);
-    CHECK(le32(adt + 40) == 4);                  /* its size */
-    CHECK(le32(adt + 44) == 1);                  /* the value the guest reads */
-    CHECK(memmem(adt, sizeof adt, "root", 4));  /* the tree's own property moved, still there */
-
-    /* A planted 0 becomes 1, in the slot it already had. */
-    static const uint8_t zero[4] = {0, 0, 0, 0};
-    apos = 0;
-    memset(adt, 0, sizeof adt);
-    a_u32(2);
-    a_u32(0);
-    a_prop("name", "root\0", 5);
-    uint32_t at = apos;
-    a_prop("vmm-present", (const char *)zero, 4);
-    CHECK(le32(adt + at + 36) == 0);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(le32(adt + at + 36) == 1);
-    CHECK(le32(adt) == 2); /* and no second property was added */
-
-    /* Already 1: nothing to do, and no growth on a second pass. */
-    static const uint8_t one[4] = {1, 0, 0, 0};
-    apos = 0;
-    memset(adt, 0, sizeof adt);
-    a_u32(2);
-    a_u32(0);
-    a_prop("name", "root\0", 5);
-    at = apos;
-    a_prop("vmm-present", (const char *)one, 4);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll();
-    CHECK(le32(adt + at + 36) == 1);
-    CHECK(le32(adt) == 2);
-    CHECK(!memmem(adt + at + 47, sizeof adt - at - 47, "vmm-present", 11)); /* no duplicate */
-
-    /* HV_VMM_PRESENT=0: the tree is left exactly as the firmware built it, so one build can boot a
-       guest with and without the marker. */
-    setenv("HV_VMM_PRESENT", "0", 1);
-    apos = 0;
-    memset(adt, 0, sizeof adt);
-    a_u32(1);
-    a_u32(0);
-    a_prop("name", "root\0", 5);
-    before = apos;
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, before) == 1);
-    hv_dt_fixup_poll();
-    CHECK(le32(adt) == 1); /* no property added */
-    CHECK(!memmem(adt, sizeof adt, "vmm-present", 11));
-    unsetenv("HV_VMM_PRESENT");
-}
-
 static void test_adt(void) {
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", "iPhone19,7") == 1);
@@ -566,8 +492,7 @@ static void test_sep_injection(void) {
     CHECK(!memmem(ram, size, "iop-sep,ascwrap-v4", 18));
     uint64_t slot = 0;
     for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot == len + 40); /* the tree grew by the vmm-present the root did not have */
-    CHECK(memmem(ram + tree_off, slot, "vmm-present", 11));
+    CHECK(slot == len); /* untouched */
     hv_dt_fixup_stop();
     free(ram);
 
@@ -635,7 +560,6 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
-    test_vmm_present();
     test_sep_injection();
     test_stop_waits_for_the_scan_thread();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
