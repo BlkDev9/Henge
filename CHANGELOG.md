@@ -22,10 +22,18 @@ Every change keeps its original author in the git history.
   `interrupts` — so `/arm-io/sep` carried no interrupt property at all for a driver to bind, whatever
   its `reg` said. The name is fixed, and `test_dt_fixup` asserts both that `interrupts` is there and
   that the truncated one is gone.
+- The node's `reg` was the machine's address (`0x30250000`), but the firmware names every `/arm-io`
+  child `0x10000000` below the address the machine serves it at: `gfx` is `0x20200000` in the tree and
+  `0x30200000` in the machine's map, `gic` `0x0` and `0x10000000`, `pcie` `0x30000000` and
+  `0x40000000`. So the guest's accesses to the node's address reached nothing (the PCIe ECAM window
+  covers it) and the wrapper never saw one: it is written at `0x20250000` now. The interrupt cells
+  are INTIDs, as the siblings' are (`aes` `0x32` is the AES line at `32 + 0x12`), and moved to
+  `0x34..0x37`, clear of the `0x33` the guest's own `avp-rtc` node claims.
 - Every boot now prints the firmware's own `/arm-io` children once (`reg`, `interrupts`,
-  `interrupt-parent`, `AAPL,phandle`, `compatible`, `device_type`), then the injected node in the same
-  form: the node has to look like its siblings and those values are built by iBoot at boot, so the
-  log is the only place they can be read.
+  `interrupt-parent`, `AAPL,phandle`, `compatible`, `device_type`) beside the node's own
+  `#address-cells`/`#size-cells`/`ranges`, then the injected node in the same form: the node has to
+  look like its siblings and those values are built by iBoot at boot, so the log is the only place
+  they can be read.
 - With the SEP on, the teardown now prints `sep: the guest stopped without ever touching the mailbox`
   when the guest stopped before its first SEP access, so the next log says whether the SEP was
   involved at all.

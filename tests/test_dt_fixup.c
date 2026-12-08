@@ -521,6 +521,15 @@ static void test_sep_injection(void) {
        truncated to "interrupt" has no interrupt at all. */
     CHECK(memmem(ram + tree_off, slot, "interrupts\0", 11));
     CHECK(!memmem(ram + tree_off, slot, "interrupt\0", 10));
+    /* The node is written where the firmware names its siblings: every /arm-io child sits 0x10000000
+       below the address the machine serves it at, so the SEP is 0x20250000, not 0x30250000. */
+    const uint8_t sep_reg[8] = {0x00, 0x00, 0x25, 0x20, 0, 0, 0, 0};
+    CHECK(memmem(ram + tree_off, slot, sep_reg, 8));
+    /* And its cells are INTIDs, as the siblings' are: 0x34..0x37, clear of the avp-rtc's 0x33.
+       Two cells per line, so the value is four {INTID, flags} pairs. */
+    const uint8_t sep_irqs[32] = {0x34, 0, 0, 0, 0, 0, 0, 0, 0x35, 0, 0, 0, 0, 0, 0, 0,
+                                  0x36, 0, 0, 0, 0, 0, 0, 0, 0x37, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(memmem(ram + tree_off, slot, sep_irqs, 32));
     CHECK(memmem(ram + tree_off, slot, "tz0-size", 9));
     CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
     hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */

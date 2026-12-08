@@ -172,7 +172,18 @@ already understands.
 ### Step 2 — `devices/sep.c`: the ASC wrapper (skeleton landed)
 
 MMIO at `0x30250000` (a free slot in the map, between `rtc-select` and `avp-ctrr`),
-0x9000 bytes, four SPI lines at `32+0x13..32+0x16`, polled from `tick_locked()`.
+0x9000 bytes, four lines at INTIDs `0x34..0x37`, polled from `tick_locked()`.
+
+**Field correction (2026-12-08, from the 0.3.x log's `/arm-io` dump).** The firmware
+names every `/arm-io` child `0x10000000` below the address the machine serves it at:
+`gfx` is `0x20200000` in the tree and `0x30200000` in `vmapple.h`, `gic` `0x0` and
+`0x10000000`, `pcie` `0x30000000` and `0x40000000`. The injected node was written
+with the machine's address, so the guest went to `0x30250000` — which, in the
+machine's map, is nothing at all (and the PCIe ECAM window covers it) — and the
+wrapper never saw a single access. It is now written at `0x20250000`. The same
+dump shows the cells are INTIDs, not SPI numbers (`aes` is `0x32`, the AES line at
+`32 + 0x12`), and that the guest's own `avp-rtc` node claims `0x33`, so the SEP
+moved off `0x13` to `0x14..0x17`.
 The skeleton implements the full wrapper semantics from `asc.rs` (RUN/HELD,
 outbox enable, send/peek/pop, occupancy count, the four level lines) and the whole
 ROM phase (`PING`/`STATUS`/nonce/`RANDOM`/`CAPTURE_IBIC`/`BOOT_TZ0`), with replies

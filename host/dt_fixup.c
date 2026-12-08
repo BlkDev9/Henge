@@ -382,7 +382,11 @@ static void dump_arm_io(uint8_t *root, uint64_t avail) {
         if (size > aavail - off) return;
         off += (size + 3) & ~3u;
     }
-    fprintf(stderr, "hengevm: device tree: /arm-io has %u children\n", nchild);
+    fprintf(stderr, "hengevm: device tree: /arm-io");
+    dump_words(arm_io, aavail, "#address-cells", 1);
+    dump_words(arm_io, aavail, "#size-cells", 1);
+    dump_words(arm_io, aavail, "ranges", 8);
+    fprintf(stderr, " has %u children\n", nchild);
     for (uint32_t i = 0; i < nchild && i < 32; i++) {
         if (off + 8 > aavail) break;
         uint8_t *child = arm_io + off;
@@ -737,9 +741,16 @@ static int patch_final(void) {
                     fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; skipping injection "
                             "(boot_args length slot unknown: the tree was found by scan, not by boot_args)\n");
                 } else {
-                    /* VMAPPLE_SEP = 0x30250000, HV_SEP_BYTES = 0x9000, VMAPPLE_IRQ_SEP = 0x13 (SPI, not INTID). */
+                    /* The firmware's own /arm-io children name every device 0x10000000 below the
+                       address the machine serves it at (gfx 0x20200000 here, 0x30200000 there; gic
+                       0x0 and 0x10000000; pcie 0x30000000 and 0x40000000), so the node is written in
+                       that space too: 0x30250000 - 0x10000000. Written at 0x30250000 the guest
+                       reaches a different window instead of the wrapper, and the PCIe ECAM covers
+                       it. The interrupt cells are INTIDs, as the siblings' are (aes 0x32 is the AES
+                       line at 32 + 0x12), and 0x34..0x37 is what is free: the guest's own avp-rtc
+                       node already claims 0x33. */
                     uint64_t written = adt_inject_sep_rebuild(ram + final_off, final_len, ram_size - final_off,
-                                                              0x30250000ull, 0x9000, 0x13);
+                                                              0x20250000ull, 0x9000, 0x34);
                     if (written) {
                         final_len = written;
                         uint64_t nl = written;

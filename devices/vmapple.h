@@ -36,7 +36,9 @@
 #define VMAPPLE_AES_1      0x30220000ull
 #define VMAPPLE_AES_2      0x30230000ull
 #define VMAPPLE_RTC_SELECT 0x30240000ull /* not in QEMU's map; see vmapple.c */
-#define VMAPPLE_SEP        0x30250000ull /* the Secure Enclave's ASC wrapper; off unless HV_SEP (see sep.c) */
+#define VMAPPLE_SEP        0x30250000ull /* the Secure Enclave's ASC wrapper; off unless HV_SEP (see sep.c).
+                                             The tree names it 0x20250000: the firmware's /arm-io
+                                             children all sit 0x10000000 below these addresses. */
 #define VMAPPLE_CTRR       0x30260000ull /* macOS 27: avp-ctrr, the kernel text lock's information and registers */
 #define VMAPPLE_SEALED     0x30270000ull /* macOS 27: avp-sealed-registers */
 #define VMAPPLE_PCIE_ECAM  0x40000000ull
@@ -48,7 +50,8 @@
 #define VMAPPLE_IRQ_RTC 2
 #define VMAPPLE_IRQ_GPIO 5
 #define VMAPPLE_IRQ_AES 0x12
-#define VMAPPLE_IRQ_SEP 0x13 /* the SEP wrapper's four mailbox lines: 0x13..0x16 */
+#define VMAPPLE_IRQ_SEP 0x14 /* the SEP wrapper's four mailbox lines, INTIDs 0x34..0x37: 0x33 is the
+                                guest's avp-rtc line, and the tree names INTIDs, not SPI numbers */
 #define VMAPPLE_IRQ_PCIE 0x20
 #define VMAPPLE_MSI_BASE 96   /* INTIDs handed out through the MSI frame */
 #define VMAPPLE_MSI_COUNT 64
