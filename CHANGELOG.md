@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### macOS is told it is a virtual Mac, so it stops asking to be activated
+- `henge.log` (`HV_SEP=1` and then `0`, macOS 27) shows the guest reaching a running macOS on every
+  boot, and `sep: the guest stopped without ever touching the mailbox` on every one of them: the SEP
+  was never part of this. What macOS asks at setup is decided by one property, though — xnu answers
+  `kern.hv_vmm_present` from the device tree's `vmm-present`, and `mobileactivationd` takes the
+  activation path only when that reads 0. An emulated Mac can never finish an Apple activation (the
+  SEP behind it is Henge's, not a real one), so the demand comes back at every boot.
+- The final tree now carries `vmm-present = 1`: the value is set when it is 0 and the property is
+  added to the root when the tree has none (a config region that names a Mac no longer guarantees
+  iBoot plants it), with the new length written back to `boot_args`. Rocket9876/Henge's field log has
+  the activation screen appearing exactly when the guest stopped answering as a VM.
+- Not built or run here: no macOS toolchain or device. `test_dt_fixup` passes natively (adding the
+  property, replacing a planted 0, leaving a 1 alone), as do `test_platform` and `test_serial`.
+
 ### A guest restart no longer kills Henge, and the SEP node looks like a Mac's
 - The crash report in `henge-prev.log` (`HV_SEP=1`, macOS 27, `eb59e53`) is a SIGSEGV in
   `hv_dt_fixup_poll` on its scan thread, right after `guest requested restart on cpu 0`: the guest's

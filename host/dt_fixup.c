@@ -44,7 +44,8 @@ static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an F
    tell boot_args its new size, and whether the one attempt has been made. */
 static uint8_t *ba_len_slot;
 static int sep_tried;
-static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
+static uint64_t passes, magic_seen, magic_valid, string_hits;
+static int vmm_logged; /* the vmm-present line is worth writing once, not every pass */ /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 
 /* HV_SEP as a switch: Settings > Performance writes "1" or "0", so presence alone cannot mean on. */
@@ -225,6 +226,63 @@ static const uint8_t *adt_prop_value(const uint8_t *p, uint64_t avail, const cha
         off += (size + 3) & ~3u;
     }
     return NULL;
+}
+
+/* "Is this a virtual machine" is one property: xnu answers kern.hv_vmm_present on arm64 from
+   IODTGetDefault("vmm-present") (bsd/kern/hvg_sysctl.c), and mobileactivationd's
+   is_virtual_machine() is that same sysctl read (== 1). A guest that answers 0 is asked to
+   activate with Apple, and an emulated Mac can never finish that -- its SEP is Henge's, not a
+   real one -- so macOS asks again at every boot. Rocket9876/Henge's field log has the activation
+   screen appearing exactly when the guest stopped answering as a VM. Henge is a virtual Mac, so
+   the final tree says so here rather than trusting iBoot: with the config region naming a Mac
+   (devices/platform.c) the firmware's tree need not carry the marker at all. Sets *new_len (the
+   tree's length after the edit) and returns 1 when it changed the tree, 0 when it was right. */
+static int ensure_vmm_present(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *new_len) {
+    *new_len = avail;
+    if (avail < 8) return 0;
+    uint32_t nprop = le32(root), nchild = le32(root + 4);
+    if (nprop > 4096 || nchild > 4096) return 0;
+    uint32_t size = 0;
+    uint8_t *v = (uint8_t *)adt_prop_value(root, avail, "vmm-present", &size);
+    if (v && size >= 4) {
+        if (le32(v) == 1) {
+            if (!vmm_logged) {
+                vmm_logged = 1;
+                fprintf(stderr, "hengevm: device tree: vmm-present is 1 (the guest answers kern.hv_vmm_present as a virtual machine)\n");
+            }
+            return 0;
+        }
+        uint32_t was = le32(v), one = 1;
+        memcpy(v, &one, 4);
+        memset(v + 4, 0, size - 4);
+        vmm_logged = 1;
+        fprintf(stderr, "hengevm: device tree: vmm-present was %u; the guest answers kern.hv_vmm_present 1 "
+                        "(a virtual machine, which macOS does not ask to activate)\n", was);
+        return 1;
+    }
+    /* Absent: the tree iBoot built for a machine it thinks is hardware. Add the property to the
+       root (name[32], size, one u32) by moving the tree's body along by its size. */
+    const uint32_t add = 36 + 4;
+    if (avail + add > room) {
+        if (!vmm_logged) {
+            vmm_logged = 1;
+            fprintf(stderr, "hengevm: device tree: no vmm-present and no room to add it; the guest may be asked to activate\n");
+        }
+        return 0;
+    }
+    memmove(root + 8 + add, root + 8, avail - 8);
+    uint32_t n = nprop + 1, one = 1, sz = 4;
+    memcpy(root, &n, 4);
+    uint8_t *p = root + 8;
+    memset(p, 0, 32);
+    memcpy(p, "vmm-present", 11);
+    memcpy(p + 32, &sz, 4);
+    memcpy(p + 36, &one, 4);
+    *new_len = avail + add;
+    vmm_logged = 1;
+    fprintf(stderr, "hengevm: device tree: added vmm-present = 1 (the tree had no VM marker; the guest "
+                    "answers kern.hv_vmm_present as a virtual machine, which macOS does not ask to activate)\n");
+    return 1;
 }
 
 /* Find a node by path (for "/arm-io"): the first child at each step whose name matches. */
@@ -630,6 +688,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     final_off = final_len = 0;
     ba_len_slot = NULL;
     sep_tried = 0;
+    vmm_logged = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -659,6 +718,14 @@ static int patch_final(void) {
     if (final_adt) {
         int ch = 0;
         adt_walk(ram + final_off, final_len, 0, &ch);
+        uint64_t grown = final_len;
+        if (ensure_vmm_present(ram + final_off, final_len, ram_size - final_off, &grown) && grown != final_len) {
+            final_len = grown;
+            if (ba_len_slot) {
+                uint64_t nl = grown;
+                memcpy(ba_len_slot, &nl, 8);
+            }
+        }
         /* SEP node injection (HV_SEP): AppleSEPKeyStore only probes a SEP the device tree names. One
            attempt, and only for a tree boot_args named (ba_len_slot), because a grown tree must update
            that length or the kernel reads a truncated tree. */
