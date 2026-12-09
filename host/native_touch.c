@@ -129,7 +129,18 @@ size_t hv_native_touch_next(char *json, size_t capacity) {
     pthread_mutex_lock(&mutex); expire_locked();
     /* The companion taking the command is what tells a slow setup from an absent
        one: from here the wait covers the guest's four USB phases. */
-    if (enabled && status == HV_TOUCH_WAITING && picked < started) picked = now();
+    if (enabled && status == HV_TOUCH_WAITING && picked < started) {
+        picked = now();
+        /* One line, so the engine's log says the companion reached the host at all. */
+        fprintf(stderr, "hengevm: native touch: the Mac's companion took the command (epoch %u)\n", epoch);
+    }
+    /* The other half: a companion that asks while touch is off is there and waiting
+       for the app to enable it. Said once per epoch, not once a second. */
+    static uint32_t said_off;
+    if (!enabled && epoch != said_off) {
+        said_off = epoch;
+        fprintf(stderr, "hengevm: native touch: the Mac's companion is asking while touch is off (epoch %u)\n", epoch);
+    }
     if (!queued) {
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 250000000;

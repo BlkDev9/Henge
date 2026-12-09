@@ -60,20 +60,14 @@ final class NativeTouchSession {
             return
         }
         wasActive = true
-        // Booting the guest can take much longer than the negotiation timeout.
-        guard helperRunning else {
-            // Only before the first ask: the agent pings at most every 25 s and
-            // helperRunning is a 40 s window, so a lapse on a loaded guest is
-            // normal. Stopping here used to unplug the USB touchscreen and spend
-            // a setup retry on that churn — the device then churned epochs and a
-            // disconnect mid-flight was refused (status 6), which is what made
-            // native touch come and go. A companion that really stalled is the
-            // USB device's own watchdog's business.
-            if !attempted {
-                status = 1
-                logStatus(status, "the Mac's sharing helper is not connected")
-            }
-            return
+        // The touch companion dials Henge itself, so the sharing agent's status pings
+        // are not what says whether it is there. Waiting for them left native touch
+        // never asked at all when the agent's ping was late or absent (henge.log,
+        // 2026-12-09: "waiting for the Mac's helper" for the whole session, no
+        // request from the companion). Ask anyway: the host's own window says
+        // whether the companion took the command.
+        if !helperRunning && !attempted {
+            HengeLog.log("input", "native touch: the Mac's sharing helper is not connected; asking anyway")
         }
         if let retryAfter {
             guard now() >= retryAfter else { return }

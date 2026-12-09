@@ -13,7 +13,8 @@ import Foundation
         precondition(NativeTouchSession(defaults: defaults).requested, "The choice must survive a new session")
         session.changedRequest()
         session.poll(active: true, helperRunning: false)
-        precondition(session.status == 1 && hv_native_touch_status() == 0, "Wait for the guest helper before negotiating")
+        precondition(session.status == 1 && hv_native_touch_status() == 1,
+                     "Ask even when the sharing helper has not been heard from")
         session.poll(active: true, helperRunning: true)
         precondition(session.status == 1 && !session.ready)
         let first = hv_native_touch_epoch()
