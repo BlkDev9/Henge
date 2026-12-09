@@ -1141,7 +1141,7 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
     info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
     const HvHelperInfo *info = &info_copy;
-    if (info->op < 12 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
+    if (info->op < 13 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS)) count_reg(cpu, info);
     switch (info->op) {
     case HV_OP_MEM:
@@ -1161,6 +1161,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_EXCEPTION: {
         return hv_exception_insn(cpu, info->insn, info->pc); /* SVC: see hv_helper */
     }
+    case HV_OP_COMPAT:
+        cpu->x[8] = (cpu->nzcv & (1u << 30)) == 0; /* the original CSET w8, ne */
+        if (cpu->m->compat_apply) cpu->m->compat_apply(cpu);
+        return 0;
     case HV_OP_ERET: {
         hv_eret(cpu);
         void *code = fast_resume(cpu);

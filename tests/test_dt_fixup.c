@@ -427,164 +427,11 @@ static void test_identity_fdt(void) {
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* held */
 }
 
-/* SEP node injection (Rocket9876/Henge): a synthetic boot_args names an ADT with an /arm-io node; with
-   HV_SEP=1 the rebuild adds /arm-io/sep and updates the boot_args tree length, without HV_SEP it does not. */
-static void s_le64(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
-}
-static void s_setenv(const char *name, const char *val) {
-#ifdef _WIN32
-    if (!val) _putenv(name);
-    else { char buf[64]; snprintf(buf, sizeof buf, "%s=%s", name, val); _putenv(buf); }
-#else
-    if (!val) unsetenv(name);
-    else setenv(name, val, 1);
-#endif
-}
-/* Builds a minimal ADT (root -> chosen, arm-io -> console) at ram+tree_off, a synthetic
-   boot_args at ram+ba_off naming it, and returns the tree's length. sepfw is the value of
-   /chosen's sepfw-load-at-boot, or -1 to leave that property out: the firmware's own word on
-   whether this board has a SEP. */
-static uint64_t build_sep_test_env(uint8_t *ram, uint64_t size, uint64_t tree_off, uint64_t ba_off,
-                                   int sepfw) {
-    uint8_t *t = ram + tree_off;
-    uint32_t o = 0;
-    #define SPROP(dst, off, nm, val, vl) do { \
-        memset((dst) + (off), 0, 32); memcpy((dst) + (off), nm, strlen(nm)); \
-        (off) += 32; \
-        uint32_t _s = (vl); memcpy((dst) + (off), &_s, 4); (off) += 4; \
-        memcpy((dst) + (off), val, (vl)); (off) += ((vl) + 3) & ~3u; \
-    } while (0)
-    uint32_t one = 1, two = 2, zero = 0;
-    memcpy(t, &one, 4); memcpy(t + 4, &two, 4); o = 8;
-    SPROP(t, o, "name", "root\0", 5);
-    uint32_t cnprop = sepfw < 0 ? 1 : 2;
-    memcpy(t + o, &cnprop, 4); memcpy(t + o + 4, &zero, 4); o += 8;
-    SPROP(t, o, "name", "chosen\0", 7);
-    if (sepfw >= 0) {
-        uint32_t v = (uint32_t)sepfw;
-        SPROP(t, o, "sepfw-load-at-boot", &v, 4);
-    }
-    memcpy(t + o, &one, 4); memcpy(t + o + 4, &one, 4); o += 8;
-    SPROP(t, o, "name", "arm-io\0", 7);
-    memcpy(t + o, &one, 4); memcpy(t + o + 4, &zero, 4); o += 8;
-    SPROP(t, o, "name", "console\0", 8);
-    uint64_t len = o;
-    uint8_t *ba = ram + ba_off;
-    ba[0] = 2; ba[1] = 0;
-    ba[2] = 1; ba[3] = 0;
-    s_le64(ba + 8, 0xfffffe0000000000ull);
-    s_le64(ba + 16, 0);
-    s_le64(ba + 24, 0x1000);
-    s_le64(ba + 96, 0xfffffe0000008000ull);
-    s_le64(ba + 104, len);
-    #undef SPROP
-    (void)size;
-    return len;
-}
-
-static void test_sep_injection(void) {
-    uint64_t size = 2 << 20;
-    uint64_t tree_off = 0x8000, ba_off = 0x4000;
-
-    /* Without HV_SEP: no injection. */
-    uint8_t *ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    uint64_t len = build_sep_test_env(ram, size, tree_off, ba_off, 1);
-    s_setenv("HV_SEP", NULL);
-    /* Unlike the fork, start() is active only when it has something to do; a name stands in for the
-       identity rewrite that would normally keep the scan running, so this still exercises "HV_SEP off". */
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll();
-    CHECK(!memmem(ram, size, "iop-sep,vpiop", 14));
-    uint64_t slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot == len); /* untouched */
-    hv_dt_fixup_stop();
-    free(ram);
-
-    /* With HV_SEP=1: injection happens, boot_args length is updated. */
-    ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    len = build_sep_test_env(ram, size, tree_off, ba_off, 1);
-    s_setenv("HV_SEP", "1");
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll(); /* patch_final: injection via rebuild */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-nub,sep", 11));
-    CHECK(memmem(ram + tree_off, size - tree_off, "console", 7)); /* the old child survives */
-    slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot > len); /* boot_args now names the bigger tree */
-    CHECK(slot < 4096);
-    CHECK(memmem(ram + tree_off, slot, "iop-sep,vpiop", 14)); /* new tree fits the new length */
-    /* The node a real Mac carries, not just a wrapper: the driver's device_type and role,
-       the GIC as interrupt-parent, and the nub's tz image sizes. */
-    CHECK(memmem(ram + tree_off, slot, "device_type", 12));
-    CHECK(memmem(ram + tree_off, slot, "interrupt-parent", 17));
-    /* The property is "interrupts": the driver looks it up by that name, so a node whose name was
-       truncated to "interrupt" has no interrupt at all. */
-    CHECK(memmem(ram + tree_off, slot, "interrupts\0", 11));
-    CHECK(!memmem(ram + tree_off, slot, "interrupt\0", 10));
-    /* The node is written where the firmware names its siblings: every /arm-io child sits 0x10000000
-       below the address the machine serves it at, so the SEP is 0x20250000, not 0x30250000. */
-    const uint8_t sep_reg[8] = {0x00, 0x00, 0x25, 0x20, 0, 0, 0, 0};
-    CHECK(memmem(ram + tree_off, slot, sep_reg, 8));
-    /* And its cells are INTIDs, as the siblings' are: 0x34, clear of the avp-rtc's 0x33, and the
-       only line the mailbox uses. Two cells, {INTID, flags}, and flags 1 is edge, as `aes` has. */
-    const uint8_t sep_irqs[8] = {0x34, 0, 0, 0, 1, 0, 0, 0};
-    CHECK(memmem(ram + tree_off, slot, sep_irqs, 8));
-    CHECK(memmem(ram + tree_off, slot, "tz0-size", 9));
-    CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
-    hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
-    CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
-    hv_dt_fixup_stop();
-    free(ram);
-
-    /* The firmware's word decides: sepfw-load-at-boot = 0 means this board has no enclave, so the
-       tree stays exactly as iBoot built it and boot_args keeps its length. */
-    ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    len = build_sep_test_env(ram, size, tree_off, ba_off, 0);
-    s_setenv("HV_SEP", "1");
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll();
-    CHECK(!memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
-    slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot == len);
-    hv_dt_fixup_stop();
-    free(ram);
-
-    /* And no declaration at all is the same answer: no enclave, no node. */
-    ram = calloc(1, size);
-    CHECK(ram != NULL);
-    if (!ram) return;
-    len = build_sep_test_env(ram, size, tree_off, ba_off, -1);
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
-    hv_dt_fixup_poll();
-    hv_dt_fixup_poll();
-    CHECK(!memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
-    slot = 0;
-    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
-    CHECK(slot == len);
-    hv_dt_fixup_stop();
-    s_setenv("HV_SEP", NULL);
-    free(ram);
-}
-
 /* A guest restart tears the machine down while the scan thread may still be reading RAM: stop() has to
    wait for it. The free below is what the restart SIGSEGV was made of, and a second machine has to be
    able to start on a fresh buffer afterwards. */
 static void test_stop_waits_for_the_scan_thread(void) {
     uint64_t size = 8 << 20;
-    s_setenv("HV_SEP", NULL);
     for (int round = 0; round < 2; round++) {
         uint8_t *ram = calloc(1, size);
         CHECK(ram != NULL);
@@ -602,7 +449,6 @@ static void test_stop_waits_for_the_scan_thread(void) {
    identity has to go in too, or the guest runs as a different Mac than the previous boot showed. */
 static void build_tree_adt(void) {
     static const uint8_t stale[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    uint32_t zero = 0;
     apos = 0;
     memset(adt, 0, sizeof adt);
     a_u32(4); /* root: model, serial, board serial, system-id */
@@ -615,10 +461,9 @@ static void build_tree_adt(void) {
     a_u32(0);
     a_prop("name", "product\0", 8);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
-    a_u32(2);
+    a_u32(1);
     a_u32(0);
     a_prop("name", "chosen\0", 7);
-    a_prop_bytes("sepfw-load-at-boot", (const uint8_t *)&zero, 4);
     a_u32(2);
     a_u32(0);
     a_prop("name", "arm-io\0", 7);
@@ -636,7 +481,6 @@ static void test_adt_by_string(void) {
     build_tree_adt();
     uint64_t len = apos;
     memcpy(ram + off, adt, len);
-    s_setenv("HV_SEP", NULL);
     hv_dt_fixup_set_identity(&id);
     CHECK(hv_dt_fixup_start(ram, size, 0, "Mac mini", "Macmini9,1") == 1);
     hv_dt_fixup_poll(); /* no boot_args and no magic: the name anchor has to reach the whole tree */
@@ -670,7 +514,6 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_adt_by_string();
-    test_sep_injection();
     test_stop_waits_for_the_scan_thread();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");

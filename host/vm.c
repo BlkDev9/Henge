@@ -24,6 +24,7 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "legacy_vmm.h"
 #include "trans_cache.h" /* the persistent cache's env paths, written out while the Mac runs */
 #include "platform.h" /* the identities the guest is given (dt_fixup.h includes it too) */
 #include "net_slirp.h"
@@ -404,6 +405,15 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                        .model = c->model && *c->model ? c->model : id.model,
                        .soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name};
     memcpy(cfg.mac_en0, mac, 6);
+    /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
+       the legacy NAC signing path reads even when the guest uses Ethernet. */
+    if (!c->installer) {
+        uint8_t *other[3] = {cfg.mac_en1, cfg.mac_wifi0, cfg.mac_bt0};
+        for (unsigned i = 0; i < 3; i++) {
+            memcpy(other[i], mac, 6);
+            other[i][5] ^= (uint8_t)(i + 1);
+        }
+    }
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
@@ -428,6 +438,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         hv_native_touch_set_usb(&transport);
     }
     hv_vmapple_reset_cpu(&board);
+    hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     /* The tree's model identifier and product name become the same Mac the config region names;
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */

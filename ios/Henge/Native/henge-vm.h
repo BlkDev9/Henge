@@ -102,6 +102,11 @@ void henge_vm_set_sound_device(int enabled);
    identifier (hw.model). The chip goes through the config region; the other two
    are fixed up in the guest's device tree while iBoot runs (host/dt_fixup.c). */
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id);
+/* The serial and the model identifier the guest reports, chosen in the Mac's settings, for the next
+   boot or resume (NULL each leaves the identity its machine identifier makes): the serial in the
+   config region, both in the device tree host/dt_fixup.c rewrites. macOS keeps the identity it was
+   installed with, so these are chosen before the first start. */
+void henge_vm_set_machine_identity(const char *serial, const char *model);
 /* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
 void henge_vm_key(uint16_t code, int down);

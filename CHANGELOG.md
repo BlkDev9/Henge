@@ -6,12 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Account compatibility for iCloud, activation and the App Store
+- Ported from liukaixiang817/Henge's `codex/icloud-macos15-26-27` (`7fbc865`), and on for every guest
+  it knows, with no switch. It is not the Secure Enclave: macOS's `vmm-present` sysctl handler takes
+  its answer from one guarded `CSET` whose shape and whose kernel's exact Darwin version are both
+  checked, and only the processes that choose an identity route for Apple's account, activation and
+  cloud services get the software answer. The translator emits a helper at that one instruction; the
+  guest's memory, the disk, SIP, the boot policy and every Apple private flag are untouched, and every
+  other caller still reads the truth. The pinned kernels are 15.6.1 (`24G90`), 26.6.2 (`25G83`) and
+  27.2 (`26B123`); other builds keep the truthful answer.
+- The policy is `host/legacy_vmm_policy.c` (the handler's 26-instruction shape, the list of process
+  names, and the two measured `proc` layouts 0x5cc and 0x5bc), the machine half is
+  `host/legacy_vmm.c`, and `test_legacy_vmm` covers the shape, the processes that must keep the
+  virtual machine's answer (graphics, Bluetooth, software update, the kernel) and the layouts.
+
+### SEP emulation removed
+- `devices/sep*.c`, the keybag, its tests and `SEP_EMULATION_ANALYSIS.md` are gone, and with them the
+  `/arm-io/sep` node injection and the two Engine settings switches. The field logs had already said
+  it could not be in the path: the vma2 board's kernel has no SEP driver, and no boot of either guest
+  ever touched the mailbox, whatever the node looked like. iCloud was never behind the enclave.
+
 ### The whole identity goes into a tree no boot_args names
-- A five-boot `HV_SEP=1` field log (2026-12-09, macOS 27 and a Sonoma 14 guest) shows the SEP gate
-  working: macOS 27's `mBoot-20457` tree carries `/chosen sepfw-load-at-boot=0` and keeps its 573,440
-  bytes, the Sonoma `iBoot-10151` tree carries `1` and gets the node. No boot of either guest touched
-  the mailbox.
-- The same log shows the identity rewrite missing the tree on the macOS 27 installer stages: no
+- A five-boot field log (2026-12-09, macOS 27 and a Sonoma 14 guest) shows the identity rewrite missing the tree on the macOS 27 installer stages: no
   boot_args was found, the scan saw no FDT magic (the tree is an ADT), and only the product-name
   string was patched. The guest then ran as "Mac mini" with the stock `VirtualMac2,1` model, serial
   and UUID — a different Mac from the one the previous boot showed, and macOS ties account, FileVault
@@ -22,74 +38,24 @@ Every change keeps its original author in the git history.
   its size and address and no boot_args length has to change. `test_dt_fixup` covers a 4 MB RAM with
   no boot_args and no FDT magic.
 
-### The SEP node goes in only when the firmware declares an enclave
-- Third full `HV_SEP=1` boot (`8ba7180`, macOS 27): the guest ran for two minutes, reached its setup
-  screen, hammered `aes`, `gic`, the PCIe window and the GPU, and still never touched `0x30250000`
-  (`sep: the guest stopped without ever touching the mailbox`). Its iBoot banner names the board:
-  `Local boot, Board 0x20 (vma2ap)/Rev 0x0` — Apple's virtual Mac, `VirtualMac2,1`, the platform whose
-  boot firmware is `AVPBooter.vmapple2`. The `iop-sep,vpiop` mailbox belongs to `vresearch1`, the board
-  Apple ships `AVPSEPBooter` for; a vma2 guest has no SEP at all (public research on
-  `kernelcache.release.vma2`: "the guest's keystore is AppleVPKeyStore, without a SEP"). Its `/arm-io`
-  has no IOP node of any kind — no `aop`, `ans`, `smc` or `sep` — because the virtual board's kernel is
-  built without those drivers. Two node shapes (ascwrap, then vpiop) with a correct `reg`, a correct
-  `ranges` translation and a valid `interrupts` property produced the identical result, which is what a
-  platform with no client for the node looks like, not a node with a wrong property.
-- So the injection now asks the firmware first: `/chosen`'s `sepfw-load-at-boot` (`1` on a real Mac,
-  beside `effective-security-mode-sep`) is the board's own statement that it loaded SE firmware. The
-  value is logged once each boot (`/chosen sepfw-load-at-boot=0, effective-security-mode-sep=…`), and
-  the node is added only when it is non-zero. Without it the tree stays exactly as iBoot built it, and
-  `test_dt_fixup` covers both answers plus a tree with no `sepfw-load-at-boot` at all.
-- What this does not do: give the vma2 guest an enclave. Nothing can, from the device tree — the guest
-  has no SEP driver to bind one. A working enclave needs the `vresearch1` platform (its own boot
-  firmware, `AVPSEPBooter`, and a SEP core), which this build does not boot.
+### The serial and model are chosen in the Mac's settings
+- A Mac's serial and model identifier were derived from its machine identifier and could only be
+  changed by resetting that whole identity. They are now two fields in its settings (a serial of 10
+  to 12 letters and digits without I and O, checked as it is typed, and a model picker: `Mac13,1`,
+  `Macmini9,1`, `iMac21,1`). Empty means the derived one, as before. `henge_vm_set_machine_identity`
+  hands them to the engine, which carries the serial in the config region and both into the device
+  tree through `host/dt_fixup.c`. macOS keeps the identity it was installed with, so they are set
+  before the first start; resetting the identity clears them.
 
-### A guest restart no longer kills Henge, and the SEP node looks like a Mac's
-- The crash report in `henge-prev.log` (`HV_SEP=1`, macOS 27, `eb59e53`) is a SIGSEGV in
+### A guest restart no longer kills Henge
+- The crash report in `henge-prev.log` (macOS 27, `eb59e53`) is a SIGSEGV in
   `hv_dt_fixup_poll` on its scan thread, right after `guest requested restart on cpu 0`: the guest's
   reset tore the machine down and freed guest RAM while the background scan still walked it.
   `hv_dt_fixup_stop` now clears the scan flag and waits for the thread to leave its pass, and
   `hv_vm_destroy` stops the scan before the board (and its RAM) goes. A restart at any point in the
   boot is now handled by the next boot instead of ending the app.
-- The injected `/arm-io/sep` node now has the shape a real Mac's has (Rocket9876's field dump on a
-  T6000): `device_type`, `role`, `interrupt-parent` taken from the GIC node's own phandle, an
-  `AAPL,phandle`, two cells per interrupt line, and the nub's `tz0`/`tz1` image sizes and set flags.
-  The previous node was a bare wrapper with four single-cell interrupts, which gives the guest no
-  reason to probe it.
-- The node's interrupt list was written under the name `interrupt` — one character short of
-  `interrupts` — so `/arm-io/sep` carried no interrupt property at all for a driver to bind, whatever
-  its `reg` said. The name is fixed, and `test_dt_fixup` asserts both that `interrupts` is there and
-  that the truncated one is gone.
-- The node's `reg` was the machine's address (`0x30250000`), but the firmware names every `/arm-io`
-  child `0x10000000` below the address the machine serves it at: `gfx` is `0x20200000` in the tree and
-  `0x30200000` in the machine's map, `gic` `0x0` and `0x10000000`, `pcie` `0x30000000` and
-  `0x40000000`. So the guest's accesses to the node's address reached nothing (the PCIe ECAM window
-  covers it) and the wrapper never saw one: it is written at `0x20250000` now. The interrupt cells
-  are INTIDs, as the siblings' are (`aes` `0x32` is the AES line at `32 + 0x12`), and moved to
-  `0x34..0x37`, clear of the `0x33` the guest's own `avp-rtc` node claims.
-- Every boot now prints the firmware's own `/arm-io` children once (`reg`, `interrupts`,
-  `interrupt-parent`, `AAPL,phandle`, `compatible`, `device_type`) beside the node's own
-  `#address-cells`/`#size-cells`/`ranges`, then the injected node in the same form: the node has to
-  look like its siblings and those values are built by iBoot at boot, so the log is the only place
-  they can be read.
-- With the SEP on, the teardown now prints `sep: the guest stopped without ever touching the mailbox`
-  when the guest stopped before its first SEP access, so the next log says whether the SEP was
-  involved at all.
-- The SEP node now carries the mailbox Apple's *virtual* boards have: `iop-sep,vpiop`, one 16-byte
-  queue in each direction, at `0x20250000` (`0x30250000` in the machine's map) and one edge interrupt
-  at INTID `0x34`. Two full `HV_SEP=1` boots with the previous `iop-sep,ascwrap-v4` node never touched
-  the window (`sep: the guest stopped without ever touching the mailbox`, twice), while the sibling
-  `aes` node at `0x20220000` is reached constantly: the node, `reg` and the `+0x10000000` `ranges`
-  translation are right, and what the guest lacked is the hardware wrapper's driver — `AppleA7IOP`'s
-  SEP personality wants a `iommu-parent` DART and power gates this board does not have. `vresearch101`
-  — the same `arm-io,vmapple1` family whose firmware builds this tree — has `iop-sep,vpiop` at exactly
-  that address and INTID, and XNU drives it with `AppleVPIOP`. `devices/sep.c` now implements that
-  mailbox (control/status/IRQ enables, the two queue windows, the pop on the last word with the queue
-  level in bits 23:20, and the one edge line that carries both events) behind the SEP protocol it
-  already had, and the first message the AP sends is printed raw as its two words even without
-  `HV_SEP_LOG=1`: the payload's framing is the one thing no document states, so the next log settles it.
-- Not built or run here: no macOS toolchain or device. `devices/sep.c` compiles with `gcc -Wall -Wextra` and `test_dt_fixup` passes natively, including a
-  stop-then-free cycle of the scan thread and the new node's properties; `host/vm.c` and
-  `devices/vmapple.c` were only read through.
+- Not built or run here: no macOS toolchain or device. `test_dt_fixup` passes natively, including a
+  stop-then-free cycle of the scan thread; `host/vm.c` and `devices/vmapple.c` were only read through.
 
 ### A Mac's own identity instead of the firmware's placeholder
 - The guest now reports a Mac Apple shipped instead of "Apple Virtual Machine 1" / "VirtualMac2,1":
@@ -124,21 +90,6 @@ Every change keeps its original author in the git history.
 - Not built or run here: this sandbox has no macOS or arm64 toolchain. The C files pass a syntax check and the
   transport's own test now hosts a local server, but the guest behaviour needs a phone and a Mac.
 
-### The Secure Enclave's mailbox, emulated (off unless HV_SEP)
-- Rocket9876/Henge's SEP emulation is brought in whole, keeping this tree's machine identity (devices/
-  platform.c), its device-tree identity rewrite, and its restart and JIT work: `devices/sep.c`, `sep_crypto.c`,
-  `sep_keys.c`, `sep_acm.c` and `sep_keybag.c` implement the SEP itself behind the mailbox (the ASC wrapper `iop,ascwrap-v4` then, the board's
-  `iop-sep,vpiop` now), SEPROM boot, sepOS
-  activation, the control endpoint and the service catalog, the keystore (0x22) with system and reference keys
-  and the DER codec, the credential manager's context pool and environment, the scrd policy and environment
-  commands, and the user keybags with their passcode/passphrase derivation. It is inert unless `HV_SEP` is on.
-- The switch is read by value, not presence: a literal `HV_SEP=0` (Settings writes `0`, and `henge-env.txt` may
-  say `0`/`off`/`false`) turns the whole emulation off, the same as unsetting it. That matters because the
-  emulation's device-tree node is only injected when it is on: with it off, the tree is left untouched and a
-  macOS 27 guest boots as it did before. With `HV_SEP` on, `host/dt_fixup.c` adds an `/arm-io/sep` node to the
-  final tree (rebuilding it and updating the boot_args length word) so AppleSEPKeyStore can probe it.
-- Its tests are `test_sep_crypto`, `test_sep_keys`, `test_sep_keybag`, `test_sep_env`, and a SEP injection case in
-  `test_dt_fixup`. Both `HV_SEP` and `HV_SEP_LOG` are switches on Settings > Performance > Engine settings.
 ### The hot traps, the device behind an MMIO storm, and an eviction that lets the guest run
 - `henge-prev.log` (build `6a70e05`, iPad16,3, `HV_HZ=120`) puts the desktop phase's traps on TTBR0_EL1 written at
   27K/s (a process switch), the GIC's `IAR1`/`EOIR1` at 16K/s each and `TLBI VAE1IS` at 20K/s, not the timer reads.
