@@ -30,6 +30,12 @@ static char want_name[32], want_model[32];
 static HvPlatformId id_pending, identity;
 static int id_ready;  /* set by hv_dt_fixup_set_identity, taken (and cleared) by start */
 static int id_active; /* this machine's identity is in `identity` */
+/* The model and product name are real values already (the ECID profile's Mac13,1 / Mac Studio),
+   not the firmware's stock strings. The chosen identity must replace them, but only in the
+   machine's own tree: a copy of some other machine's tree in RAM keeps its name. The boot_args
+   tree, and the trees found by their serial-number or own product name, set this; a tree found
+   only by its magic in the scan does not. */
+static int patch_real;
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static _Atomic int scan_busy; /* 1 while the scan thread is inside a pass; stop() waits for it, so the RAM the
                                  thread reads is never freed under it (a guest restart tore the machine down
@@ -73,11 +79,7 @@ static int is_dtb(const uint8_t *b, uint64_t avail) {
            size_strings <= total - off_strings;
 }
 
-/* A shorter string is NUL-padded to the property's length: the tree is edited
-   in place, and device-tree strings are read as C strings. The slot may be
-   larger than the stock string (a fixed-size field), so only its prefix needs
-   to match. Only the stock value is replaced, so another pass changes nothing,
-   and a value iBoot put back is replaced again. */
+/* The stock-only replacement: a tree that is not the machine's keeps its own model and name. */
 static int replace(uint8_t *data, uint32_t len, const char *stock, const char *want) {
     uint32_t sl = (uint32_t)strlen(stock), n = (uint32_t)strlen(want) + 1;
     if (n > len || len < sl || memcmp(data, stock, sl)) return 0;
@@ -159,18 +161,6 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
     return 0;
 }
 
-/* One mismatch is worth the whole story: the slot's real size and value say
-   whether the firmware differs from what this expects. A value already rewritten
-   is not a mismatch. */
-static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const char *stock, const char *want) {
-    if (diag) return;
-    uint32_t wl = (uint32_t)strlen(want) + 1;
-    if (len >= wl && memcmp(data, want, wl) == 0) return;
-    diag = 1;
-    fprintf(stderr, "hengevm: device tree: %s is %u bytes \"%.*s\" (stock \"%s\", wanted \"%s\"); leaving it\n",
-            prop, len, (int)(len < 60 ? len : 60), (const char *)data, stock, want);
-}
-
 /* Apple's ADT (m1n1 proxyclient/m1n1/adt.py): no magic. A node is {u32 prop_count,
    u32 child_count, prop_count properties, child_count child nodes}; a property is
    {char name[32], u32 size, u8 value[size & 0x7fffffff]}, each property 4-aligned.
@@ -192,9 +182,11 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
             if (want_model[0] && !strcmp(name, "model"))
-                *changed += replace(p + off, size, STOCK_MODEL, want_model);
+                *changed += patch_real ? replace_identity(p + off, size, name, want_model, &taken)
+                                       : replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
-                *changed += replace(p + off, size, STOCK_NAME, want_name);
+                *changed += patch_real ? replace_identity(p + off, size, name, want_name, &taken)
+                                       : replace(p + off, size, STOCK_NAME, want_name);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
         }
@@ -328,13 +320,13 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         if (p > stop) break;
         const char *pname = (const char *)(strings + nameoff);
         if (depth == 1 && want_model[0] && !strcmp(pname, "model")) {
-            int r = replace(data, len, STOCK_MODEL, want_model);
+            int r = patch_real ? replace_identity(data, len, pname, want_model, NULL)
+                               : replace(data, len, STOCK_MODEL, want_model);
             if (r) changed += r;
-            else mismatch("model", data, len, STOCK_MODEL, want_model);
         } else if (depth == 2 && in_product && want_name[0] && !strcmp(pname, "product-name")) {
-            int r = replace(data, len, STOCK_NAME, want_name);
+            int r = patch_real ? replace_identity(data, len, pname, want_name, NULL)
+                               : replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
-            else mismatch("product-name", data, len, STOCK_NAME, want_name);
         } else {
             changed += identity_prop(pname, data, len, NULL);
         }
@@ -357,6 +349,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_size = size;
     ram_base = base;
     want_name[0] = want_model[0] = 0;
+    patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
     memset(&identity, 0, sizeof identity);
@@ -414,6 +407,7 @@ static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *spa
 
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
+    patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
         uint64_t span = final_span;
         int ch = adt_patch(ram + final_off, final_len, final_len, &span);
@@ -427,6 +421,7 @@ static int patch_final(void) {
 int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     if (!active || have_final) return have_final;
     if (offset + 40 > ram_size || len < 40 || len > (1u << 20) || offset + len > ram_size) return 0;
+    patch_real = 1; /* boot_args names this tree: it is this machine's */
     uint8_t *b = ram + offset;
     int adt = 0, n = 0;
     if (is_dtb(b, len)) {
@@ -457,6 +452,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
    replaced again. */
 static void consider(uint64_t off, uint64_t avail) {
     if (!is_dtb(ram + off, avail)) return;
+    patch_real = 0; /* only the stock strings: this may be another machine's tree */
     int known = 0;
     for (int i = 0; i < ntracked; i++) known |= tracked[i] == off;
     if (!known && ntracked < 8) tracked[ntracked++] = off;
@@ -566,6 +562,7 @@ static int patch_adt_containing(uint64_t hoff) {
            that already fit never touch a byte past the tree. */
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
+        patch_real = 1; /* the tree that owns this product name is this machine's */
         int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
         fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
@@ -591,6 +588,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
             !adt_find_path(ram + r, span, "/arm-io", NULL)) continue;
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
+        patch_real = 1; /* its serial-number names this machine's tree */
         int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
         fprintf(stderr, "hengevm: device tree: an ADT at RAM +%llx (%llu bytes) carries serial-number; "
@@ -609,6 +607,7 @@ static int patch_fdt_containing(uint64_t hoff) {
         const uint8_t *c = ram + b;
         if (c[0] != 0xd0 || c[1] != 0x0d || c[2] != 0xfe || c[3] != 0xed) continue;
         if (!is_dtb(c, ram_size - b) || b + be32(c + 4) <= hoff) continue;
+        patch_real = 1; /* its stock name or serial-number names this machine's tree */
         hv_dt_fixup_tree(b, be32(c + 4));
         return 1;
     }

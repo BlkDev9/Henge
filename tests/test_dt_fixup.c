@@ -460,6 +460,26 @@ static void b_vmapple_identity(const char *product_name) {
     b_finish();
 }
 
+/* The FDT root model and /product/product-name are the profile's real values, not the stock ones:
+   the chosen model must replace them too. */
+static void test_fdt_chosen_over_profile(void) {
+    b_reset();
+    b_begin("");
+    b_prop_slot("model", "Mac13,1", 14);
+    b_begin("product");
+    b_prop_slot("product-name", "Mac Studio", 24);
+    b_end();
+    b_end();
+    b_finish();
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "MacBook Pro 14-inch", "Mac17,13") == 1);
+    CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 1); /* the tree boot_args would name */
+    CHECK(memmem(blob, get32(blob + 4), "Mac17,13", 8));
+    CHECK(!memmem(blob, get32(blob + 4), "Mac13,1", 7));
+    CHECK(memmem(blob, get32(blob + 4), "MacBook Pro 14-inch", 19));
+    CHECK(!memmem(blob, get32(blob + 4), "Mac Studio", 10));
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* a second pass changes nothing */
+}
+
 static void test_identity_fdt(void) {
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     HvPlatformId id;
@@ -519,6 +539,39 @@ static void build_tree_adt(void) {
     a_prop("compatible", "arm-io,vmapple1\0", 18);
 }
 
+/* The tree's model and product name are the ECID profile's real ones, not the stock strings: the
+   chosen model must still replace them. A tree found by serial-number on 2026-12-09 kept Mac13,1 /
+   Mac Studio while the picker said Mac17,13, because the walk only replaced the stock values. */
+static void test_adt_chosen_over_profile(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x5151, mac, NULL);
+    uint64_t size = 4 << 20, off = 0x2f008;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint8_t *model = memmem(adt, apos, "VirtualMac2,1", 12);
+    uint8_t *name = memmem(adt, apos, "Apple Virtual Machine 1", 22);
+    CHECK(model && name);
+    if (!model || !name) { free(ram); return; }
+    memset(model, 0, 14);
+    memcpy(model, "Mac13,1", 7);
+    memset(name, 0, 24);
+    memcpy(name, "Mac Studio", 10);
+    memcpy(ram + off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Pro 14-inch", "Mac17,13") == 1);
+    hv_dt_fixup_poll(); /* no stock name: serial-number anchors the tree */
+    CHECK(memmem(ram, size, "Mac17,13", 8));
+    CHECK(memmem(ram, size, "MacBook Pro 14-inch", 19));
+    CHECK(!memmem(ram, size, "Mac13,1", 7));
+    CHECK(!memmem(ram, size, "Mac Studio", 10));
+    CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 static void test_adt_by_string(void) {
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     HvPlatformId id;
@@ -552,6 +605,7 @@ int main(void) {
     test_identity_by_serial_anchor();
     test_identity_binary_slot();
     test_identity_fdt();
+    test_fdt_chosen_over_profile();
     test_both();
     test_name_only();
     test_too_long();
@@ -564,6 +618,7 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_adt_by_string();
+    test_adt_chosen_over_profile();
     test_stop_waits_for_the_scan_thread();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");

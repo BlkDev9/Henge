@@ -400,10 +400,18 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_platform_mac_from_ecid(c->ecid, mac);
     HvPlatformId id;
     hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    /* The model chosen in About This Mac is the machine's identity for the config region and the
+       device tree, not only a name in the settings: the profile supplies the product name and the
+       chip, and the DT walk rewrites the tree's model and product-name with them. Before this the
+       tree kept the ECID's profile (Mac13,1 / Mac Studio) even when the picker said Mac17,13. */
+    if (c->model && *c->model) hv_platform_model(&id, c->model);
+    if (c->product_name && *c->product_name)
+        snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+    if (c->soc_name && *c->soc_name)
+        snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = c->model && *c->model ? c->model : id.model,
-                       .soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name};
+                       .model = id.model, .soc_name = id.soc_name};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */
