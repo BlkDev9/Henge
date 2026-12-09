@@ -2384,14 +2384,19 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     HvTransCache *c = &m->trans_cache;
     if (!c->recording || e->replaying || !c->arena) return;
-    if (!b->ninsns || c->count >= c->capacity) return;
+    /* A full table is not the end of recording when there is a spill: add_plan makes room, which
+       appends what it drops before it drops it. Without one a full table just stops, as it did. */
+    if (!b->ninsns || (c->count >= c->capacity && !c->spill)) return;
     /* What the arena holds should be what comes back. The ring hands over a 64 MiB segment every ten seconds or
        so of a boot, and the default 24 MB arena holds about 46K plans -- a second or two of translation -- so
        recording every block kept the newest sliver of the boot and dropped the rest: henge.log (build 575f06d,
        2026-12-05) recorded 9.48M plans and dropped 9.48M in 300 s. So a block not translated before in this window
        is recorded only while the arena is under half full, where a cold boot still leaves a file of what it
        translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). */
-    if (c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
+    /* With a spill file every plan is worth recording: the arena is then the fast copy of the last few
+       seconds, and what it cannot hold goes to the file instead of being lost -- which is what makes a
+       block the ring takes back placeable again instead of translated again. */
+    if (!c->spill && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
@@ -2570,49 +2575,71 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    minutes), and the second placement's record_plan then wrote the first placement's patched words
    into the cache: a chain into another block's host address, which the next boot would replay and
    jump to. Returns 0 when the buffer now holds the plan, 1 when nothing is cached for it. */
-static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
-    HvTransCache *c = &m->trans_cache;
-    int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
-    if (idx < 0) return 1;
-    const HvTransCacheEntry *entry = &c->entries[idx];
-    if (!entry->plan_len || entry->ninsns == 0 || entry->ninsns > avail || entry->ninsns > HV_MAX_BLOCK_INSNS) return 1;
-    if (hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) != entry->hash) return 1;
-    HvTransCachePlan p;
-    if (hv_trans_cache_plan(c, (size_t)idx, &p) != 0) return 1;
+/* One plan into the emitter's buffers, wherever it came from: the arena this boot holds, or the spill
+   file that keeps what making room dropped. Both are placed by exactly the same code. */
+static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns) {
     Emit *e = &E;
     /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
        into this process's mappings again; a region this machine does not have means the plan is
        not for it. */
-    for (uint32_t k = 0; k < p.npool; k++) {
-        uint8_t kind = p.kinds[k];
-        if (kind == HV_TC_POOL_PLAIN) { e->pool[k] = p.pool[k]; continue; }
+    for (uint32_t k = 0; k < p->npool; k++) {
+        uint8_t kind = p->kinds[k];
+        if (kind == HV_TC_POOL_PLAIN) { e->pool[k] = p->pool[k]; continue; }
         uint32_t region = (kind & 0x80u) ? (uint32_t)(kind & HV_TC_POOL_RAM_MASK) : (uint32_t)(kind - 1u);
         if (region >= (uint32_t)m->nram) return 1;
         const HvRam *r = &m->ram[region];
         if (!r->host) return 1;
-        e->pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + p.pool[k])
-                                    : (uint64_t)(uintptr_t)(r->host + p.pool[k]);
+        e->pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + p->pool[k])
+                                    : (uint64_t)(uintptr_t)(r->host + p->pool[k]);
     }
-    memcpy(e->hot, p.hot, (size_t)p.nhot * 4);
-    memcpy(e->cold, p.cold, (size_t)p.pool_at * 4);
-    memcpy(e->rel, p.rel, (size_t)p.nrel * sizeof *e->rel);
-    e->nhot = p.nhot;
-    e->ncold = p.ncold;
-    e->pool_at = p.pool_at;
-    e->npool = p.npool;
-    e->nrel = p.nrel;
-    e->nsite = p.nsite;
-    e->flat = p.flat;
-    if (p.nsite) memcpy(e->site, p.site, (size_t)p.nsite * sizeof *e->site);
-    /* Something asked for these bytes again: what makes room keeps this plan. */
-    c->entries[idx].used = 1;
-    b->ninsns = entry->ninsns;
+    memcpy(e->hot, p->hot, (size_t)p->nhot * 4);
+    memcpy(e->cold, p->cold, (size_t)p->pool_at * 4);
+    memcpy(e->rel, p->rel, (size_t)p->nrel * sizeof *e->rel);
+    e->nhot = p->nhot;
+    e->ncold = p->ncold;
+    e->pool_at = p->pool_at;
+    e->npool = p->npool;
+    e->nrel = p->nrel;
+    e->nsite = p->nsite;
+    e->flat = p->flat;
+    if (p->nsite) memcpy(e->site, p->site, (size_t)p->nsite * sizeof *e->site);
+    b->ninsns = ninsns;
     return 0;
+}
+
+static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    HvTransCache *c = &m->trans_cache;
+    int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
+    if (idx >= 0) {
+        const HvTransCacheEntry *entry = &c->entries[idx];
+        if (entry->plan_len && entry->ninsns && entry->ninsns <= avail && entry->ninsns <= HV_MAX_BLOCK_INSNS &&
+            hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
+            HvTransCachePlan p;
+            if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 && use_plan(m, b, &p, entry->ninsns) == 0) {
+                /* Something asked for these bytes again: what makes room keeps this plan. */
+                c->entries[idx].used = 1;
+                return 0;
+            }
+        }
+    }
+    /* Making room dropped it from the arena -- which the ring does to every block it takes back -- so
+       the spill file is asked before anything is decoded. A hit places the plan the block already had. */
+    {
+        HvTransCachePlan p;
+        uint32_t ninsns = 0;
+        if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns) == 0 &&
+            use_plan(m, b, &p, ninsns) == 0) {
+            c->spill_hits++;
+            if (m->stats_interval) m->stats.cache_spill++;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
-    if (!c->count || !c->arena || avail == 0) return 1;
+    if (avail == 0 || ((!c->count || !c->arena) && !c->spill)) return 1;
     /* The index, the entries and the arena are read together: an eviction on another CPU compacts
        the arena, and a plan read across that move would be two halves of different plans. */
     pthread_mutex_lock(&c->lock);

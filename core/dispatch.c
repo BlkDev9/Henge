@@ -1477,10 +1477,12 @@ static void print_stats(HvCpu *cpu) {
         {
             HvTransCache *tc = &m->trans_cache;
             double from_cache = RATE(cache_replays);
+            double from_spill = RATE(cache_spill);
             double fresh = RATE(translations);
-            fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, %.0f%%, %.0f translated/s\n",
+            fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s, %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
                     tc->count, (double)tc->arena_len / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
-                    from_cache, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh);
+                    from_cache, from_spill, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh,
+                    (unsigned long long)tc->spill_written, (unsigned long long)tc->spill_hits);
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +

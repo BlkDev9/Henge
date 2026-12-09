@@ -358,6 +358,86 @@ int main(void) {
         CHECK(h.hot_seen == NULL);
     }
 
+    /* the spill file: what making room drops is appended to it instead of being lost, a replay finds
+       it there, and it survives a close and a reopen -- which is what makes it a cache across the
+       ring's evictions and across boots */
+    {
+        const char *spill = "/tmp/henge-trans-cache-test";
+        const char *spill_file = "/tmp/henge-trans-cache-test.spill";
+        remove(spill_file);
+        HvTransCache s;
+        CHECK(hv_trans_cache_init(&s, 2, 4096) == 0);
+        CHECK(s.spill == NULL);   /* off until asked for */
+        s.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+        CHECK(hv_trans_cache_spill(&s, spill, 8) == 0);
+        CHECK(s.spill != NULL);
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry e[3] = {
+            { .va = 0x1000, .pa = 0x20000, .flags = 1, .ninsns = 5, .hash = 0x51 },
+            { .va = 0x2000, .pa = 0x30000, .flags = 1, .ninsns = 5, .hash = 0x52 },
+            { .va = 0x3000, .pa = 0x40000, .flags = 1, .ninsns = 5, .hash = 0x53 },
+        };
+        for (int i = 0; i < 3; i++) CHECK(hv_trans_cache_add_plan(&s, &e[i], &q) == 0);
+        /* the table holds two, so the oldest was dropped -- and spilled, not lost */
+        CHECK(s.count == 2 && s.evicted == 1 && s.spill_written == 1 && s.spill_hits == 0);
+        CHECK(hv_trans_cache_find_key(&s, e[0].va, e[0].pa, 1) < 0);
+        HvTransCachePlan back;
+        CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &back) == 0);
+        CHECK(back.nhot == 5 && back.nsite == 2 && back.site[0].target == 0x10080);
+        CHECK(memcmp(back.hot, hot_words, sizeof hot_words) == 0);
+        /* another key, other bytes, or another mapping are not it */
+        CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[0].pa, 1, e[0].hash ^ 1, NULL, 0, &back) == -1);
+        CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[1].pa, 1, e[0].hash, NULL, 0, &back) == -1);
+        CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[0].pa, 3, e[0].hash, NULL, 0, &back) == -1);
+        hv_trans_cache_free(&s);
+        CHECK(s.spill == NULL);
+        /* the next boot opens the same file and finds the plan in it */
+        HvTransCache s2;
+        CHECK(hv_trans_cache_init(&s2, 2, 4096) == 0);
+        s2.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+        CHECK(hv_trans_cache_spill(&s2, spill, 8) == 0);
+        CHECK(hv_trans_cache_spill_plan(&s2, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &back) == 0);
+        hv_trans_cache_free(&s2);
+        /* a file from another emitter is made again rather than replayed */
+        HvTransCache s3;
+        CHECK(hv_trans_cache_init(&s3, 2, 4096) == 0);
+        s3.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "other", 5);
+        CHECK(hv_trans_cache_spill(&s3, spill, 8) == 0);
+        CHECK(hv_trans_cache_spill_plan(&s3, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &back) == -1);
+        hv_trans_cache_free(&s3);
+
+        /* the ring wraps: the newest plans are there after it has, the oldest are not, and a slot
+           left naming an overwritten record cannot hand back another block's plan */
+        {
+            HvTransCache w;
+            CHECK(hv_trans_cache_init(&w, 1, 1 << 16) == 0);
+            w.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "wrap", 4);
+            CHECK(hv_trans_cache_spill(&w, spill, 8) == 0);
+            static uint32_t big[512];
+            for (uint32_t i = 0; i < 512; i++) big[i] = 0xd503201f + i;
+            HvTransCachePlan bp = sample_plan();
+            bp.nhot = 512;
+            bp.hot = big;
+            HvTransCachePlan out;
+            uint32_t added = 0;
+            /* 2232 bytes a record, so about 3500 fill the ring: 4000 wraps it */
+            for (uint32_t i = 0; i < 4000; i++) {
+                HvTransCacheEntry x = { .va = 0x100000 + (uint64_t)i * 4, .pa = 0x200000 + (uint64_t)i * 4,
+                                        .flags = 1, .ninsns = 5, .hash = 0x1000 + i };
+                if (hv_trans_cache_add_plan(&w, &x, &bp) != 0) break;
+                added++;
+            }
+            CHECK(added == 4000);
+            CHECK(w.spill_written >= 3900);
+            uint64_t last = 0x100000 + (uint64_t)(added - 2) * 4;
+            CHECK(hv_trans_cache_spill_plan(&w, last, 0x200000 + (uint64_t)(added - 2) * 4, 1, 0x1000 + added - 2, NULL, 0, &out) == 0);
+            CHECK(out.nhot == 512 && out.hot[511] == big[511]);
+            CHECK(hv_trans_cache_spill_plan(&w, 0x100000, 0x200000, 1, 0x1000, NULL, 0, &out) == -1);
+            hv_trans_cache_free(&w);
+        }
+        remove(spill_file);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

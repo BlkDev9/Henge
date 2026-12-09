@@ -108,7 +108,7 @@ own order and each entry's offset follows its blob.
 ## Bounds, and what happens when they are reached
 
 The cache holds 65536 entries and 24 MB of plans per boot (`HV_TRANS_CACHE_MB` changes the arena); the
-file is the arena. A boot that first fills it cannot keep anything more once full, so making room
+file is the arena. What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
 matters: a full cache drops the oldest plans **nothing replayed this boot**, then compacts the arena and
 builds the lookup index again, and only if that was not enough does it drop the oldest of the ones it
 did replay. It frees a quarter of the arena at a time, so this is not paid for on every plan. What a
@@ -127,15 +127,42 @@ Fix a file that a new emitter cannot read by deleting it: a cache from another f
 whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a
 wrong translation.
 
+## What making room drops is kept
+
+A plan that the arena cannot hold is appended to `<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB`
+megabytes, 256 by default, `0` turns it off) instead of being lost, and a replay that misses the arena
+asks that file before it decodes anything. The file is a mapped ring: a page of header, a directory of
+16-byte slots and a region of records. A record is the entry's key and hash, its length and the plan
+blob exactly as the arena holds it; the directory holds the key's low 32 bits, the record's offset and
+the stamp it was written with. Each plan is written once, when the arena drops it, and nothing is read
+at start-up, so a file the size of the code cache is affordable: 256 MB holds a few hundred thousand
+plans, several times the arena.
+
+The ring wraps when it is full and overwrites its oldest records. A slot that still names an
+overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
+the record's, and then the record's VA, PA, flags, guest length and FNV-1a. Everything is refused but
+a record that matches on all of them, so a wrapped ring, a write that was cut short or a file from
+another emitter costs a translation and never a wrong one.
+
+This does not make the code cache permanent -- a block must be in the JIT region to run, and that
+region is the 1.5 GB the ring already uses -- and it does not make an eviction cheaper: the chains
+undone when a segment goes away are still undone. It makes the blocks the ring took back placeable
+again without decoding them a second time.
+
 ## What the log should say
 
 ```
 hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/tmp.cache
+hengevm: trans cache: keeping what it drops in /var/mobile/.../Documents/tmp.cache.spill (256 MB)
 ...
-  trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, 61%, 219 translated/s
+  trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, of them 40 from the spill/s, 61%, 219 translated/s; spill: 812004 written, 190311 replayed
 ...
 hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache
 ```
+
+The spill's two numbers are what says whether it pays: plans appended since the boot, and replays
+that came from the file rather than the arena. A boot whose `from the spill` share is zero while
+`written` climbs had nothing come back that the ring dropped, and the file is only costing writes.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose

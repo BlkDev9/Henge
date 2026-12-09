@@ -1,9 +1,11 @@
 #include "trans_cache.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* The guest page whose plans a dump keeps together (core/machine.h HV_TLB_PAGE_BITS, 16 KB). It
@@ -19,6 +21,49 @@
    cross-part branches and (8-aligned) the exits. */
 
 #define PLAN_HEADER 28u
+
+/* ---- The spill file: what making room drops, kept instead of lost ------------------------------
+
+   The arena is what a guest can afford to hold in RAM (24 MB by default), and the code cache is
+   1.5 GB: a boot drops millions of blocks at the ring's segment boundaries, and the arena can hold a
+   few tens of thousands of their plans. So every plan it drops is appended to a file instead, and a
+   replay that misses the arena asks that file before it decodes anything. A block that comes back is
+   then placed -- patched, chained, given a slot -- without one guest instruction being decoded or one
+   word emitted.
+
+   The file is a fixed size ring: a page of header, a directory, then the records. A record is the
+   entry's key and hash, its length, and the plan blob exactly as the arena holds it, so a hit is a
+   parse of the mapping and a copy, never an allocation. The directory is a mapped open-addressing
+   table of 16-byte slots -- the key's low 32 bits, the record's offset, and the stamp it was written
+   with. A record overwritten by the ring changes its stamp, so a slot that still names its old offset
+   can never hand back another block's plan: the lookup compares the stamp, the VA, the PA, the flags
+   and the guest bytes' hash, and refuses what does not match.
+
+   Nothing is read when it is opened and nothing is rewritten when a plan goes in: the mapping is
+   MAP_SHARED, so a record costs a copy into a page and a slot costs a few bytes, and the kernel writes
+   them back. A plan is written once in the boot that drops it. That is what makes a file the size of
+   the code cache affordable to keep, which a file rewritten whole (the snapshot dump) is not. */
+
+#define SPILL_HEADER 4096u   /* magic+version, fingerprint, slots, data start and end, at, stamp */
+#define SPILL_SLOT   16u     /* key32, record offset / 8, stamp, unused */
+#define SPILL_REC    40u     /* stamp, ninsns, flags, blob length, va, pa, hash; then the blob */
+#define SPILL_PROBES 64      /* slots a lookup or an insert walks before it gives up */
+
+struct HvTransSpill {
+    unsigned char *base;
+    size_t len;
+    uint64_t data_off, data_end;  /* the ring's bytes, both page-aligned */
+    uint64_t slots;               /* a power of two */
+    uint64_t at;                  /* where the next record goes */
+    uint64_t sync_lo, sync_hi;    /* the record range written since the last msync */
+    uint32_t stamp;
+    int fd;
+};
+
+static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len);
+static void spill_sync(HvTransCache *c);
+static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                      const uint32_t *code, uint32_t avail, HvTransCachePlan *out);
 
 static void put_u32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xff);
@@ -90,6 +135,7 @@ static void release_arena(HvTransCache *c) {
 void hv_trans_cache_free(HvTransCache *c) {
     if (!c) return;
     pthread_mutex_destroy(&c->lock);
+    hv_trans_cache_spill_close(c);
     free(c->entries);
     release_arena(c);
     free(c->index);
@@ -156,6 +202,16 @@ static int make_room_locked(HvTransCache *c, size_t need) {
         if (freed >= target && ndropped >= need_entries) break;
     }
     if (!ndropped) { free(drop); return -1; }
+    /* What is going is appended to the spill file before the arena is compacted over it: a block the
+       ring takes back must still be placeable from its plan, and this is the only moment the plan's
+       bytes are known to be where the entry says they are. One copy each into the mapping, one
+       writeback for the batch (spill_sync), not one system call a plan. */
+    if (c->spill) {
+        for (size_t i = 0; i < c->count; i++)
+            if (drop[i] && c->entries[i].plan_len)
+                spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len);
+        spill_sync(c);
+    }
     size_t w = 0, k = 0;
     for (size_t i = 0; i < c->count; i++) {
         HvTransCacheEntry x = c->entries[i];
@@ -315,6 +371,204 @@ int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_
     int i = hv_trans_cache_find_key(c, va, pa, flags);
     if (i < 0 || c->entries[i].hash != hash) return -1;
     return i;
+}
+
+/* The directory holds key32 and offset>>3, so a 32 GB file still fits each of them in 32 bits. */
+static uint32_t *spill_dir(struct HvTransSpill *s) { return (uint32_t *)(s->base + SPILL_HEADER); }
+
+static size_t spill_record_len(size_t blob) { return (SPILL_REC + blob + 7u) & ~(size_t)7u; }
+
+/* Append one plan, then publish it. The record is written before the slot that names it, so a
+   process that dies between the two leaves a record nothing points at: a hit has to match the
+   slot's stamp and the record's own key, which a torn record cannot do. */
+static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len) {
+    struct HvTransSpill *s = c->spill;
+    if (!s || !e || !blob || !len || len > HV_TRANS_CACHE_MAX_PLAN) return -1;
+    size_t need = spill_record_len(len);
+    if (need > s->data_end - s->data_off) return -1;   /* a plan larger than the whole ring is not kept */
+    uint64_t at = (s->at + 7u) & ~7ull;
+    if (at < s->data_off || at + need > s->data_end) at = s->data_off;   /* the ring wraps here */
+    unsigned char *r = s->base + at;
+    uint32_t stamp = ++s->stamp;
+    put_u32(r + 0, stamp);
+    put_u32(r + 4, e->ninsns);
+    put_u32(r + 8, e->flags);
+    put_u32(r + 12, (uint32_t)len);
+    put_u64(r + 16, e->va);
+    put_u64(r + 24, e->pa);
+    put_u64(r + 32, e->hash);
+    memcpy(r + SPILL_REC, blob, len);
+    uint64_t key = key_of(e->va, e->pa, e->flags);
+    uint32_t k32 = (uint32_t)(key ^ (key >> 32));
+    uint32_t *dir = spill_dir(s);
+    uint64_t mask = s->slots - 1;
+    uint32_t *slot = NULL;
+    for (int probe = 0; probe < SPILL_PROBES; probe++) {
+        uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
+        if (!q[2]) { slot = q; break; }                                  /* empty: the chain ends here */
+        if (!slot || q[2] < slot[2]) slot = q;                           /* else the oldest seen so far */
+    }
+    if (slot) {
+        slot[0] = k32;
+        slot[1] = (uint32_t)(at >> 3);
+        slot[2] = stamp;
+        slot[3] = 0;
+    }
+    /* A full probe window is not a failure: the record is in the ring, and the slot that names it
+       comes with the next plan that hashes nearby. */
+    s->at = at + need;
+    put_u64(s->base + 40, s->at);      /* where the next record goes, so a reopen continues the ring */
+    put_u64(s->base + 48, stamp);      /* the newest stamp: an older one in a slot is stale */
+    if (s->sync_hi <= s->sync_lo || at < s->sync_lo) s->sync_lo = at;
+    if (at + need > s->sync_hi) s->sync_hi = at + need;
+    c->spill_written++;
+    return 0;
+}
+
+/* Start the writeback of what this batch added. The header's page goes too: it names where the ring
+   is, so a reopen after a kill does not append over records that are still named by their slots.
+   MS_ASYNC: this returns before the flash does, which is what a translation path needs. */
+static void spill_sync(HvTransCache *c) {
+    struct HvTransSpill *s = c->spill;
+    if (!s) return;
+    msync(s->base, SPILL_HEADER, MS_ASYNC);
+    if (s->sync_hi > s->sync_lo) {
+        uintptr_t from = (uintptr_t)(s->base + s->sync_lo) & ~(uintptr_t)(SPILL_HEADER - 1);
+        msync((void *)from, (size_t)(s->base + s->sync_hi - (unsigned char *)from), MS_ASYNC);
+        s->sync_lo = s->sync_hi = 0;
+    }
+}
+
+/* A spilled plan, as a view into the mapping: the caller has the cache's lock, which is what keeps a
+   spill on another CPU from wrapping the ring under it. */
+static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                      const uint32_t *code, uint32_t avail, HvTransCachePlan *out) {
+    struct HvTransSpill *s = c->spill;
+    if (!s || !out) return -1;
+    uint64_t key = key_of(va, pa, flags);
+    uint32_t k32 = (uint32_t)(key ^ (key >> 32));
+    uint32_t *dir = spill_dir(s);
+    uint64_t mask = s->slots - 1;
+    for (int probe = 0; probe < SPILL_PROBES; probe++) {
+        uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
+        if (!q[2]) return -1;                     /* nothing was ever published past this slot */
+        if (q[0] != k32) continue;
+        uint64_t at = (uint64_t)q[1] << 3;
+        if (at < s->data_off || at + SPILL_REC > s->data_end) continue;
+        const unsigned char *r = s->base + at;
+        uint32_t stamp = get_u32(r + 0), ninsns = get_u32(r + 4), len = get_u32(r + 12);
+        if (stamp != q[2]) continue;              /* the ring wrote over this record */
+        if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
+        if (get_u64(r + 16) != va || get_u64(r + 24) != pa || get_u32(r + 8) != flags) continue;
+        /* The record's own key and hash are what is checked: the caller has not read a length yet, so
+           the bytes it has are hashed with the length the record claims, and must match the hash the
+           record keeps. A torn or overwritten record cannot pass both. */
+        if (code) {
+            if (ninsns == 0 || ninsns > avail || ninsns > HV_TRANS_CACHE_MAX_WORDS ||
+                hv_trans_cache_hash(code, (size_t)ninsns * 4) != get_u64(r + 32)) continue;
+        } else if (get_u64(r + 32) != hash) continue;
+        if (parse_plan(r + SPILL_REC, len, out) != 0) continue;
+        return (int)ninsns;
+    }
+    return -1;
+}
+
+int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                                const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns) {
+    if (!c || !c->spill) return -1;
+    int n = spill_find(c, va, pa, flags, hash, code, avail, out);
+    if (n < 0) return -1;
+    if (ninsns) *ninsns = (uint32_t)n;
+    return 0;
+}
+
+int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out) {
+    if (!c || !c->spill) return -1;
+    pthread_mutex_lock(&c->lock);
+    int rc = hv_trans_cache_spill_replay(c, va, pa, flags, hash, code, avail, out, NULL);
+    pthread_mutex_unlock(&c->lock);
+    return rc;
+}
+
+/* The file is fixed once made: header, directory, ring. It is made again only when it cannot be
+   read (another format, another emitter, another size), because what it holds is a cache and a
+   reformat costs only the translations it had. */
+int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb) {
+    if (!c || !path || !*path || mb < 8) return -1;
+    if (mb > 4096) mb = 4096;
+    size_t plen = strlen(path);
+    char *spill_path = malloc(plen + 7);
+    if (!spill_path) return -1;
+    memcpy(spill_path, path, plen);
+    memcpy(spill_path + plen, ".spill", 7);
+    uint64_t len = ((uint64_t)mb << 20) & ~4095ull;
+    uint64_t body = len - SPILL_HEADER;
+    /* About two slots a record, at the plan size the arena measured (roughly 640 bytes a plan, a
+       header and a block's words). A table with room to spare is not optional: the probe window is
+       bounded, so a full one would start refusing plans that are there. */
+    uint64_t slots = 1024;
+    while (slots < (body / 640) * 2) slots <<= 1;
+    uint64_t data_off = (SPILL_HEADER + slots * SPILL_SLOT + 4095) & ~4095ull;
+    if (data_off + 4096 > len) { free(spill_path); return -1; }
+    int fd = open(spill_path, O_RDWR | O_CREAT, 0600);
+    int reuse = 0;
+    if (fd >= 0) {
+        struct stat st;
+        unsigned char head[56];
+        if (fstat(fd, &st) == 0 && (uint64_t)st.st_size == len && pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head &&
+            get_u32(head) == HV_TRANS_SPILL_MAGIC && get_u32(head + 4) == HV_TRANS_SPILL_VERSION &&
+            get_u64(head + 8) == c->fingerprint && get_u64(head + 16) == slots &&
+            get_u64(head + 24) == data_off && get_u64(head + 32) == len)
+            reuse = 1;
+    }
+    struct HvTransSpill *s = calloc(1, sizeof *s);
+    if (fd < 0 || !s) { free(s); if (fd >= 0) close(fd); free(spill_path); return -1; }
+    if (!reuse) {
+        if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t)len) != 0) { close(fd); free(s); free(spill_path); return -1; }
+        unsigned char head[56];
+        memset(head, 0, sizeof head);
+        put_u32(head + 0, HV_TRANS_SPILL_MAGIC);
+        put_u32(head + 4, HV_TRANS_SPILL_VERSION);
+        put_u64(head + 8, c->fingerprint);
+        put_u64(head + 16, slots);
+        put_u64(head + 24, data_off);
+        put_u64(head + 32, len);
+        put_u64(head + 40, data_off);
+        if (pwrite(fd, head, sizeof head, 0) != (ssize_t)sizeof head) { close(fd); free(s); free(spill_path); return -1; }
+    }
+    void *base = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) { close(fd); free(s); free(spill_path); return -1; }
+    s->base = base;
+    s->len = (size_t)len;
+    s->data_off = data_off;
+    s->data_end = len;
+    s->slots = slots;
+    s->fd = fd;
+    /* A reopen continues the ring where the last boot stopped; the header was written beside every
+       record it names (see spill_add), so a killed process restarts at the last published point. */
+    s->at = reuse ? get_u64((unsigned char *)base + 40) : data_off;
+    s->stamp = reuse ? (uint32_t)get_u64((unsigned char *)base + 48) : 0;
+    if (s->at < data_off || s->at > len) s->at = data_off;
+    s->sync_lo = 0;
+    s->sync_hi = SPILL_HEADER;   /* the header's page goes out with the first batch */
+    hv_trans_cache_spill_close(c);
+    c->spill = s;
+    free(spill_path);
+    return 0;
+}
+
+void hv_trans_cache_spill_close(HvTransCache *c) {
+    if (!c || !c->spill) return;
+    struct HvTransSpill *s = c->spill;
+    if (s->base) {
+        spill_sync(c);
+        msync(s->base, s->len, MS_SYNC);
+        munmap(s->base, s->len);
+    }
+    if (s->fd >= 0) close(s->fd);
+    free(s);
+    c->spill = NULL;
 }
 
 /* 1 MB for up to a few hundred thousand keys between turn-overs (a 64 MiB segment of the ring fills in

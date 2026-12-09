@@ -38,6 +38,10 @@
    file even when nobody remembered this line. */
 #define HV_TRANS_CACHE_FORMAT  "henge-trans-5"
 
+/* The spill file's own magic and version: it holds the same plan blobs, in a different container. */
+#define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */
+#define HV_TRANS_SPILL_VERSION 1u
+
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */
 #define HV_TRANS_CACHE_MAX_WORDS 16384u
@@ -124,6 +128,12 @@ typedef struct HvTransCache {
        over (make_room_locked). hv_trans_cache_hot tells the first sighting of a block from the second. */
     uint64_t *hot_seen;
     size_t hot_bits;           /* bits in it, 0 until the first call */
+    /* What making room dropped, in a file rather than lost (hv_trans_cache_spill). The arena is
+       the size a guest can afford in RAM; this file is the size its code cache is, so the plans of
+       the blocks the ring takes back are still there to be placed again, without decoding them. */
+    struct HvTransSpill *spill;
+    uint64_t spill_written;    /* plans appended to it (diagnostics) */
+    uint64_t spill_hits;       /* plans replayed from it (diagnostics) */
     /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
        go in one at a time, or two of them land in the same bytes of the arena. */
     pthread_mutex_t lock;
@@ -191,6 +201,28 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path);
    version, fingerprint, counts, plans and the file's exact length; returns 0 on success, -1 on any
    failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
+
+/* Keep what making room drops, in `path` + ".spill": a ring of `mb` megabytes that plans are
+   appended to as the arena drops them, and that a replay which misses the arena asks. Nothing is
+   read at start-up -- the file is mapped -- and it is never rewritten, so a plan costs one write in
+   the boot that drops it rather than a rewrite of the whole file. `mb` below 8 turns it off; the
+   file is refused (and reformatted) when the emitter's fingerprint differs, like the cache itself.
+   Returns 0 when it is on, -1 when it cannot be opened (the cache then works as it did). */
+int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
+
+/* Find a spilled plan. 0: `*out` views the mapping and is valid until the next spill; -1: it is
+   not there, or it was made from other guest bytes. `code` and `avail` are checked against the
+   record's own length and hash when they are given (the replay path); NULL skips that check. */
+int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out);
+
+/* The same for a caller that already holds the cache's lock (the replay path, which reads the
+   arena under it as well): 0 and the record's length in guest instructions, or -1. */
+int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                                const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns);
+
+/* Flush the spill's mapping and release it (hv_trans_cache_free calls it). */
+void hv_trans_cache_spill_close(HvTransCache *c);
 
 /* Env hook: a path the cache should use, from HV_TRANS_CACHE (or, failing
    that, HV_TRANS_CACHE_PATH / HV_CACHE_FILE). Returns NULL when none is set

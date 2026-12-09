@@ -524,6 +524,22 @@ static int init_rest(HvMachine *m) {
             else
                 fprintf(stderr, "hengevm: trans cache: %s is not one of this build's; translating everything\n", lp);
         }
+        /* HV_TRANS_CACHE_SPILL_MB: keep the plans that making room drops, in `<cache path>.spill`,
+           instead of losing them (core/trans_cache.h). 256 MB holds a few hundred thousand plans --
+           several times the arena -- and each plan is written once, when it is dropped, not once per
+           dump. 0 turns it off, and a file that cannot be mapped leaves the cache as it was: without
+           it a boot replays only what its arena holds, which is the behaviour it had before. */
+        if (m->trans_cache.recording) {
+            size_t spill_mb = 256;
+            const char *sv = getenv("HV_TRANS_CACHE_SPILL_MB");
+            if (sv) {
+                int n = atoi(sv);
+                spill_mb = n <= 0 ? 0 : (size_t)n > 4096 ? 4096 : (size_t)n;
+            }
+            const char *sp = hv_trans_cache_dump_env();
+            if (spill_mb >= 8 && hv_trans_cache_spill(&m->trans_cache, sp, spill_mb) == 0)
+                fprintf(stderr, "hengevm: trans cache: keeping what it drops in %s.spill (%zu MB)\n", sp, spill_mb);
+        }
     }
     return 0;
 }

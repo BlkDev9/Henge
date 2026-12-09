@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The plans that making room drops go to a file, not to nothing
+- The code cache is 1.5 GB and a macOS 27 boot fills it in about three minutes, so the ring takes a
+  64 MiB segment back every ten seconds or so; the translation cache's arena holds 24 MB of plans --
+  a second or two of them -- and every plan the arena dropped was lost, so the blocks the ring had
+  just dropped were decoded and emitted again the next time they ran. A boot dropped 4.8M blocks in
+  the last field log, and the file could hold about 46K of their plans.
+- `core/trans_cache.c` now keeps what making room drops in `<cache path>.spill`: a mapped ring of
+  records (the entry's key and hash, its length, and the plan blob as the arena held it) with a
+  mapped open-addressing directory, `HV_TRANS_CACHE_SPILL_MB` megabytes (256 by default, 0 turns it
+  off). A plan is written once, when the arena drops it, not once per snapshot dump, so a file this
+  size is affordable to keep -- which a file rewritten whole every five minutes is not.
+- A replay that misses the arena asks the spill before it decodes anything, and places the plan it
+  finds: no instruction is decoded and no word emitted, and an evicted block is back in the cache for
+  the price of a copy. A record is used only when its key, its stamp, the guest bytes' length and
+  their FNV-1a all match, so a wrapped ring, a torn record or a file from another emitter costs a
+  translation, never a wrong one. `tests/test_trans_cache.c` covers the round trip, a plan found
+  after a close and a reopen, another emitter's file being made again, and the ring wrapping.
+- This does not stop the ring from turning over -- the code cache is still the size it is, and a
+  block has to be in it to run -- and it does not undo the chains an eviction costs. It makes a block
+  the ring took back cost a placement instead of a translation. `HV_EVICT_OWN` and the slice knobs
+  are unchanged.
+
 ### Account compatibility for iCloud, activation and the App Store
 - Ported from liukaixiang817/Henge's `codex/icloud-macos15-26-27` (`7fbc865`), and on for every guest
   it knows, with no switch. It is not the Secure Enclave: macOS's `vmm-present` sysctl handler takes

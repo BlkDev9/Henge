@@ -155,6 +155,7 @@ typedef struct HvStats {
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t cache_replays;   /* blocks placed from the persistent translation cache instead of being emitted */
+    uint64_t cache_spill;     /* of them, from the spill file: what making room dropped and kept */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[13];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
