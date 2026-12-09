@@ -3,10 +3,11 @@
 
 #include <stdint.h>
 
-/* The identities a Mac reports. A Henge Mac claims to be a Mac Apple shipped -- one of the desktop
-   profiles in devices/platform.c -- rather than the firmware's own "Apple Virtual Machine 1" /
-   "VirtualMac2,1" placeholder, because macOS, its Setup Assistant and Apple's servers all read the
-   model identifier, the product name, the serial and the board serial as one machine's.
+/* The identities a Mac reports. A Henge Mac claims to be a Mac Apple shipped -- one of the profiles
+   in devices/platform.c, either the ECID's desktop pick or the 14-inch MacBook Pro the picker
+   offers -- rather than the firmware's own "Apple Virtual Machine 1" / "VirtualMac2,1" placeholder,
+   because macOS, its Setup Assistant and Apple's servers all read the model identifier, the
+   product name, the serial and the board serial as one machine's.
 
    Rocket9876/Henge's GuestIdentity is the same idea; this keeps it in C, where the config region
    and the device tree read it. Every value comes from the machine's ECID -- which is already its
@@ -37,7 +38,7 @@ typedef struct HvPlatformId {
        characters with the leading Z of a build-to-order machine. */
     char model_number[12];
     /* The model identifier, in the firmware's thirteen-character slot: "iMac21,1", "Mac13,1",
-       "Macmini9,1". */
+       "Macmini9,1", "Mac17,13". */
     char model[13];
     /* The product's name, in the firmware's twenty-three-character product-name slot. */
     char product_name[24];
@@ -55,6 +56,11 @@ void hv_platform_mac_from_ecid(uint64_t ecid, uint8_t out[6]);
    board serial, UUID and model number derived from the name it was given. Same ECID and serial
    always give the same identities. */
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override);
+
+/* The profile a chosen model identifier names: its model, product name and chip go into `out`;
+   the serial, board serial, UUID and model number do not change. Returns 1 when the model is one
+   this engine knows, 0 and leaves `out` alone otherwise. */
+int hv_platform_model(HvPlatformId *out, const char *model);
 
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);

@@ -54,12 +54,14 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
 }
 
 /* The machine identity the user chose in the Mac's settings (MachineIdentity, Machines.swift): the
-   serial it reports and its model identifier. Empty leaves the ECID's own, as before. */
-static char identity_serial[13], identity_machine_model[16];
+   serial it reports, its model identifier and the product name that goes with that model. Empty
+   leaves the ECID's own, as before. */
+static char identity_serial[13], identity_machine_model[16], identity_machine_name[32];
 
-void henge_vm_set_machine_identity(const char *serial, const char *model) {
+void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name) {
     snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
     snprintf(identity_machine_model, sizeof identity_machine_model, "%s", model ? model : "");
+    snprintf(identity_machine_name, sizeof identity_machine_name, "%s", product_name ? product_name : "");
 }
 
 static void on_exit(int reason) {
@@ -219,7 +221,8 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                     .omit_sound_device = omit_sound_device, .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .serial = identity_serial[0] ? identity_serial : NULL,
                     .model = identity_machine_model[0] ? identity_machine_model : NULL,
-                    .product_name = identity_name[0] ? identity_name : NULL,
+                    .product_name = identity_machine_name[0] ? identity_machine_name
+                                   : identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,

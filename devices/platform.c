@@ -12,11 +12,11 @@
 
    Only the shape is Apple's, and the shape is now a Mac Apple actually shipped: a 2021-or-later
    ten-character serial on an iMac21,1 / Mac13,1 / Macmini9,1 with the board serial and part
-   number that go with it. Desktops only: a laptop's identifier brings battery and lid semantics
-   the guest would look for and not find, and the firmware's model slot is thirteen characters,
-   which leaves out every MacBook identifier anyway. A guest checks the serial's characters and
-   the board serial's check character; nothing here tries to make a serial that decodes to its
-   model, and Apple's randomized serials do not either. */
+   number that go with it. Those three are what the ECID picks from. The identity picker can also
+   choose the 2026 14-inch MacBook Pro (Mac17,13); that profile is used only when chosen, and its
+   model, product name and chip follow the choice. A guest checks the serial's characters and the
+   board serial's check character; nothing here tries to make a serial that decodes to its model,
+   and Apple's randomized serials do not either. */
 
 static uint64_t mix(uint64_t x) {
     /* splitmix64's finaliser: neighbouring ECIDs must not give neighbouring identities, and an
@@ -48,6 +48,13 @@ static const MacProfile profiles[] = {
     {"iMac21,1", "iMac", "Apple M1"},
     {"Mac13,1", "Mac Studio", "Apple M1 Max"},
     {"Macmini9,1", "Mac mini", "Apple M1"},
+};
+
+/* A model the user can choose in About This Mac, beyond the three the ECID picks from. The
+   identity picker's 2026 14-inch MacBook Pro is a laptop; its chip is the one the model ships
+   with. It is only chosen, never picked from the ECID. */
+static const MacProfile chosen_profiles[] = {
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro"},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -129,6 +136,22 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
     out->uuid[6] = (uint8_t)((out->uuid[6] & 0x0f) | 0x40); /* version 4 */
     out->uuid[8] = (uint8_t)((out->uuid[8] & 0x3f) | 0x80); /* RFC 4122 variant */
     memcpy(out->rom, mac, 6);
+}
+
+int hv_platform_model(HvPlatformId *out, const char *model) {
+    if (!out || !model || !*model) return 0;
+    const MacProfile *all[2] = {profiles, chosen_profiles};
+    const size_t counts[2] = {sizeof profiles / sizeof profiles[0], sizeof chosen_profiles / sizeof chosen_profiles[0]};
+    for (int set = 0; set < 2; set++) {
+        for (size_t i = 0; i < counts[set]; i++) {
+            if (strcmp(all[set][i].model, model)) continue;
+            copy_slot(out->model, sizeof out->model, all[set][i].model);
+            copy_slot(out->product_name, sizeof out->product_name, all[set][i].product_name);
+            copy_slot(out->soc_name, sizeof out->soc_name, all[set][i].soc_name);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]) {

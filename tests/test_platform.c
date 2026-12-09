@@ -126,6 +126,24 @@ static void test_serial_override(void) {
     CHECK(strlen(b.serial) == 10);
 }
 
+/* The model the picker names is the machine's identity: its product name and chip come with it,
+   and the serial and board serial stay the ECID's. */
+static void test_model_choice(void) {
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x1234, mac, NULL);
+    char serial[13], mlb[18];
+    memcpy(serial, id.serial, sizeof serial);
+    memcpy(mlb, id.mlb, sizeof mlb);
+    CHECK(hv_platform_model(&id, "Mac17,13"));
+    CHECK(!strcmp(id.model, "Mac17,13"));
+    CHECK(!strcmp(id.product_name, "MacBook Pro 14-inch"));
+    CHECK(id.soc_name[0]); /* the profile names the chip; the config region reads it */
+    CHECK(!strcmp(id.serial, serial)); /* the serial, board serial and UUID do not follow the model */
+    CHECK(!strcmp(id.mlb, mlb));
+    CHECK(!hv_platform_model(&id, "Mac99,1"));
+    CHECK(!strcmp(id.model, "Mac17,13")); /* an unknown model leaves the choice alone */
+}
+
 static void test_uuid_text(void) {
     HvPlatformId id;
     char text[37];
@@ -148,6 +166,7 @@ int main(void) {
     test_stable();
     test_spread();
     test_serial_override();
+    test_model_choice();
     test_uuid_text();
     if (failures) fprintf(stderr, "test_platform: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_platform: all pass\n");

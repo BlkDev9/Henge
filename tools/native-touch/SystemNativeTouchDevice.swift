@@ -46,6 +46,7 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
 
     func start(displayID: CGDirectDisplayID) async throws {
         if let usb {
+            guard #available(macOS 27.0, *) else { throw CocoaError(.featureUnsupported) }
             try await usb.start(displayID: displayID)
             started = true
             try await dispatch(report())

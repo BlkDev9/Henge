@@ -37,6 +37,16 @@ Every change keeps its original author in the git history.
   serial, board serial, model, model number, system ID and the name. Values only, so the tree keeps
   its size and address and no boot_args length has to change. `test_dt_fixup` covers a 4 MB RAM with
   no boot_args and no FDT magic.
+- The Sonoma 14 guest showed the same stock identity with a different cause: its iBoot tree's
+  product-name was already the chosen name, so the stock-string anchor found nothing and the serial,
+  board serial, model number and UUID were left as the firmware's; the guest printed iBoot's
+  eight-character serial and the bytes after it, ending in `target-type`, as its serial. A tree with
+  no stock name is now found by its own `serial-number` property (ADT or FDT), checked against
+  `/product` and `/arm-io`, and the whole identity goes in. `test_dt_fixup` covers it.
+- A serial slot too short for the chosen serial no longer keeps the firmware's bytes: the final ADT
+  moves the rest of the tree along by the few bytes it needs, inside the buffer size boot_args
+  publishes, so About This Mac shows the whole chosen serial. A tree found only by its name uses the
+  few bytes of slack iBoot's tree buffer carries.
 
 ### The serial and model are chosen in the Mac's settings
 - A Mac's serial and model identifier were derived from its machine identifier and could only be
@@ -48,9 +58,11 @@ Every change keeps its original author in the git history.
   Pro 14-inch (`Mac17,13`, the 2026 model with the PROLED XDR display). The serial takes 10 to 12
   letters and digits without I and O, checked as it is typed.
   `henge_vm_set_machine_identity`
-  hands them to the engine, which carries the serial in the config region and both into the device
-  tree through `host/dt_fixup.c`. macOS keeps the identity it was installed with, so they are set
-  before the first start; resetting the identity clears them.
+  hands them to the engine, which carries the serial in the config region and all of them into the
+  device tree through `host/dt_fixup.c`. The chosen model also sets the tree's product name, so
+  About This Mac says "MacBook Pro 14-inch" and not the old model's name beside the new identifier.
+  macOS keeps the identity it was installed with, so they are set before the first start; resetting
+  the identity clears them.
 
 ### The Screen card has a shape and a resolution
 - The five screen segments became two pickers: shape (*This device* or *16:9*) and resolution
@@ -59,6 +71,16 @@ Every change keeps its original author in the git history.
   Performance is the same fewer pixels at either shape (1600 wide). Retina is on every device, iPhone
   too: the panel's own pixels, at 2x. The choice is stored in the same fields, so existing Macs keep
   the screen they had.
+
+### Native touch: the companion builds, starts and says why
+- The companion used `NSScreen.touchCapabilities` without an availability guard. That API is macOS
+  27 and later, while the companion is built for macOS 15, so the helper build failed and the app's
+  install carried an older companion (or none): nothing was launched, so nothing wrote a line. The
+  transport's `start` and the USB branch are now guarded for macOS 27, and the bundle builds again.
+- The companion now writes its own lines to `~/Library/Application Support/Henge/helper.log` (cut at
+  256 KB) from its first instruction, before AppKit starts, as well as to the unified log. A
+  companion started by hand in Terminal, or killed a moment after launch, leaves the "launching"
+  line and its macOS version; a guest older than 27.2 gets one sentence saying so instead of silence.
 
 ### Native touch: a change of image geometry no longer kills the setup
 - `henge.log` showed the touchscreen attaching and its display mapping accepted, then
