@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### macOS 27's TLB traffic costs less per flush
+- macOS 27 is slower than Sonoma mostly because it asks the MMU for more: 120-260 whole-TLB flushes a
+  second where Sonoma sends none, big kernel-range TLBIs hundreds of times a second, and tens of
+  thousands of TLBI-by-VA a second. Each of those did work proportional to the whole 3 x 32768-entry
+  TLB, not to what the flush could actually cover.
+- A big kernel-range TLBI now checks the kernel fill list (at most `HV_KERNEL_FILLS`, 4096 entries)
+  instead of scanning the 3 x 32768 slots the range could occupy. Every kernel entry still valid was
+  filled since the last whole-TLB flush, and that fill is in the list; a list that overflowed still
+  falls back to the scan. This is the same list `hv_tlb_flush` already trusts.
+- A big user-range TLBI whose fill list overflowed used to drop every process's entries. It now scans
+  only the slots the range's pages occupy, and keeps the entries outside the range, so a large unmap
+  of data no longer empties the code mappings of every other process.
+- A TLBI by VA for a user page first tests the hashed page filter (`ijc_pages[0]`), so a page no
+  process cached a branch target in costs one bit test instead of a probe of the 2 MB (id, page) set.
+  macOS 27 sends tens of thousands of these a second, nearly all of them data.
+- Not built or run on a device: this sandbox has no macOS or arm64 toolchain. `core/mmu.c` passes a
+  syntax check with the Makefile's `-mgeneral-regs-only`, `tests/test_mmu.c` passes one too, and a
+  scratch harness (12 checks) covers the fill-list path, its overflow, the user-range slot scan and a
+  kernel entry left alone. `tests/test_mmu.c` now records the fills its direct pokes stand for, because
+  the range flush reads that list.
+
 ### The plans that making room drops go to a file, not to nothing
 - The code cache is 1.5 GB and a macOS 27 boot fills it in about three minutes, so the ring takes a
   64 MiB segment back every ten seconds or so; the translation cache's arena holds 24 MB of plans --

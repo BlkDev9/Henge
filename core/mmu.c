@@ -329,21 +329,50 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
 }
 
+/* Is this entry a process's (TTBR0) page? */
+static int user_entry(const HvTlbEntry *e) {
+    if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) return 0;
+    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
+    return !((tag >> 55) & 1);
+}
+
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
-        hv_tlb_flush_user(cpu);
+        /* The fill list overflowed, so it cannot say which entries are live. A page's slot
+           depends only on its page number, so the range's pages name every slot that can hold
+           one of its entries: scan those, not all four tables, and keep the entries outside
+           the range (a big unmap is mostly data, and the other processes' code stays). */
+        uint64_t first = va & ~(uint64_t)PAGE_MASK;
+        uint64_t span = len + (va - first);
+        uint64_t pages = (span + PAGE_MASK) >> HV_TLB_PAGE_BITS;
+        uint32_t count = pages < HV_TLB_SIZE ? (uint32_t)pages : HV_TLB_SIZE;
+        uint32_t slot = count == HV_TLB_SIZE ? 0 : (uint32_t)(first >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        uint64_t lo = va & 0x00ffffffffffffffull;
+        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
+        while (count) {
+            uint32_t m = count < HV_TLB_SIZE - slot ? count : HV_TLB_SIZE - slot;
+            for (uint32_t i = slot; i < slot + m; i++)
+                for (int t = 0; t < 3; t++) {
+                    HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
+                    if (!user_entry(e)) continue;
+                    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
+                    uint64_t pg = tag & 0x00ffffffffffffffull;
+                    if (pg < lo + len && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
+                }
+            count -= m;
+            slot = 0;
+        }
         return;
     }
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
     uint64_t lo = va & 0x00ffffffffffffffull;
     for (uint32_t k = 0; k < n; k++) {
         HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
-        if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) continue;
+        if (!user_entry(e)) continue;
         uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-        if ((tag >> 55) & 1) continue; /* the slot holds a kernel page by now */
         /* Any overlap (a 4 KB-granule range may start inside the page); tagged addresses: by the low 56 bits. */
         uint64_t pg = tag & 0x00ffffffffffffffull;
         if (pg < lo + len && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
@@ -376,27 +405,35 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint64_t capture = hv_scroll_trace_active();
     uint64_t since = capture ? hv_scroll_trace_now() : 0;
     const uint64_t lo = first & 0x00ffffffffffffffull;
-    uint64_t pages = (span + PAGE_MASK) >> HV_TLB_PAGE_BITS;
-    uint32_t count = pages < HV_TLB_SIZE ? (uint32_t)pages : HV_TLB_SIZE;
-    uint32_t slot = count == HV_TLB_SIZE ? 0 : (uint32_t)(first >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-    /* Consecutive pages occupy consecutive slots, wrapping at the end of the cache. */
-    while (count) {
-        uint32_t n = count < HV_TLB_SIZE - slot ? count : HV_TLB_SIZE - slot;
-        if (hv_tlb_tmajor) {
-            for (int t = 0; t < 3; t++) {
-                HvTlbEntry *entries = hv_tlb_ent(cpu, slot, t);
-                for (uint32_t i = 0; i < n; i++) flush_kernel_entry(&entries[i], lo, span);
+    uint32_t nk = cpu->nkernel_fills;
+    if (nk <= HV_KERNEL_FILLS) {
+        /* Every kernel entry still valid was filled since the last whole-TLB flush, and that
+           fill is in the list: check those (at most HV_KERNEL_FILLS) instead of the 3 x 32768
+           slots the range could occupy. macOS 27 sends these ranges hundreds of times a second. */
+        for (uint32_t k = 0; k < nk; k++) flush_kernel_entry(&cpu->tlb[cpu->kernel_fills[k]], lo, span);
+    } else {
+        uint64_t pages = (span + PAGE_MASK) >> HV_TLB_PAGE_BITS;
+        uint32_t count = pages < HV_TLB_SIZE ? (uint32_t)pages : HV_TLB_SIZE;
+        uint32_t slot = count == HV_TLB_SIZE ? 0 : (uint32_t)(first >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        /* Consecutive pages occupy consecutive slots, wrapping at the end of the cache. */
+        while (count) {
+            uint32_t n = count < HV_TLB_SIZE - slot ? count : HV_TLB_SIZE - slot;
+            if (hv_tlb_tmajor) {
+                for (int t = 0; t < 3; t++) {
+                    HvTlbEntry *entries = hv_tlb_ent(cpu, slot, t);
+                    for (uint32_t i = 0; i < n; i++) flush_kernel_entry(&entries[i], lo, span);
+                }
+            } else {
+                for (uint32_t i = slot; i < slot + n; i++) {
+                    HvTlbEntry *entries = &cpu->tlb[4 * i];
+                    flush_kernel_entry(entries, lo, span);
+                    flush_kernel_entry(entries + 1, lo, span);
+                    flush_kernel_entry(entries + 2, lo, span);
+                }
             }
-        } else {
-            for (uint32_t i = slot; i < slot + n; i++) {
-                HvTlbEntry *entries = &cpu->tlb[4 * i];
-                flush_kernel_entry(entries, lo, span);
-                flush_kernel_entry(entries + 1, lo, span);
-                flush_kernel_entry(entries + 2, lo, span);
-            }
+            count -= n;
+            slot = 0;
         }
-        count -= n;
-        slot = 0;
     }
     hv_ijc_reset(cpu, 1);
     if (capture) hv_scroll_trace_range(capture, since);
@@ -491,8 +528,12 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
             uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
             drop = p->ijc_pages[0][h >> 6] >> (h & 63) & 1;
         } else {
+            /* A page no process cached a target in has nothing to drop: the hashed page filter
+               answers that without the (id, page) probe, and macOS 27 sends tens of thousands of
+               these a second, nearly all of them data. */
+            uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
             uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
-            drop = (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
+            drop = (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) && (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
         }
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
@@ -1248,12 +1289,6 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
 
 void hv_tlb_stash_drop(HvCpu *cpu, int asid) {
     if (cpu->pc_state) stash_drop(cpu->pc_state, asid);
-}
-
-static int user_entry(const HvTlbEntry *e) {
-    if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) return 0;
-    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-    return !((tag >> 55) & 1);
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {

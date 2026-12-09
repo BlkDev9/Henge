@@ -63,6 +63,19 @@ static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int 
     }
 }
 
+/* A test pokes an entry directly; a flush that trusts the fill list (as the engine's does) must
+   see it there too. */
+static void note_fill(HvCpu *cpu, uint64_t va, int table) {
+    uint16_t code = (uint16_t)hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    if (table == 0) {
+        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = code;
+        if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+    } else {
+        if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = code;
+        if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
+    }
+}
+
 int main(void) {
     static HvMachine m;
     static HvCpu cpu;
@@ -217,6 +230,7 @@ int main(void) {
                 HvTlbEntry *t = hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), 1);
                 t->read_tag = va - HV_TLB_ADJ;
                 t->addend = 0;
+                note_fill(&cpu, va, 1);
             }
             uint64_t uva = 0x100000000ull + ((uint64_t)7000 << 14); /* a process's page, in a slot outside the range's */
             HvTlbEntry *u = hv_tlb_ent(&cpu, (uva >> 14) & (HV_TLB_SIZE - 1), 0);
@@ -250,6 +264,7 @@ int main(void) {
         int layout = hv_tlb_tmajor;
         for (int tmajor = 0; tmajor <= 1; tmajor++) {
             hv_tlb_tmajor = tmajor;
+            cpu.nkernel_fills = 0; /* the codes below are for this layout */
             for (unsigned b = 0; b < sizeof bases / sizeof *bases; b++) {
                 const int offsets[] = {-1, 0, 4, 8191, 8192};
                 for (unsigned k = 0; k < sizeof offsets / sizeof *offsets; k++) {
@@ -262,6 +277,7 @@ int main(void) {
                         if (table == 0) e->read_tag = tag - HV_TLB_ADJ;
                         if (table == 1) e->write_tag = tag - HV_TLB_ADJ;
                         if (table == 2) e->exec_tag = hv_exec_key(tag, e->addend);
+                        note_fill(&cpu, va, table);
                         hv_tlb_flush_kernel_range(&cpu, bases[b] + 4096, 8192 * page - 4096);
                         int gone = e->read_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID;
                         checks++;
