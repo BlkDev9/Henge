@@ -44,7 +44,10 @@ static void reset_locked(void) {
    at the end, so a shorter window cut off a slow setup and dropped the one sentence
    that says which phase gave up. */
 #ifndef HV_TOUCH_ABSENT_SECONDS
-#define HV_TOUCH_ABSENT_SECONDS 5.0
+/* A guest at 1-2 frames a second can take longer than five seconds to poll for the command;
+   the helper is slow, not absent. A helper that never takes it is still found absent, 20 s
+   later, and the trackpad face stays until then. */
+#define HV_TOUCH_ABSENT_SECONDS 20.0
 #endif
 #ifndef HV_TOUCH_SETUP_SECONDS
 #define HV_TOUCH_SETUP_SECONDS 90.0

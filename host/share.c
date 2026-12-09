@@ -1072,6 +1072,11 @@ static int serve_henge(Conn *c, Request *r) {
         free(body);
         if (!valid) return respond_empty(c, r, 400, "Bad Request");
         int accepted = action == 2 ? hv_native_touch_usb_mapped(generation) : hv_native_touch_usb_connect(generation, action);
+        /* A reset moves the epoch and unplugs the device itself; the helper's disconnect for the
+           session it was setting up then arrives for an epoch the host has left. There is nothing
+           left to undo, so accept it: refusing it left the helper retrying a dead handshake and
+           never taking the next command (henge.log, 2026-12-09). */
+        if (!accepted && action == 0 && generation != hv_native_touch_epoch()) accepted = 1;
         /* The helper's half of the negotiation, in the same log as the engine's: a refusal
            here (an expired epoch, or touch just turned off) is why nothing follows. */
         fprintf(stderr, "hengevm: native touch: %s %s (gen %u, epoch %u, status %d)\n",

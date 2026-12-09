@@ -44,7 +44,16 @@ struct NativeTouchSurface: UIViewRepresentable {
             }
             if imageRect != rect {
                 cancel()
-                if imageRect != .zero { hv_native_touch_reset() }
+                // A layout change (the controls, a rotation) moves the image in the view, but the
+                // guest's display keeps its shape. Resetting the guest's touch session for that
+                // unplugged a ready touchscreen and asked the helper to set it up again; under a
+                // full code cache the helper missed the new command and the session timed out.
+                // Only a change of the display's shape is a new mapping.
+                let oldAspect = imageRect.width / max(imageRect.height, 1)
+                let newAspect = rect.width / max(rect.height, 1)
+                if imageRect != .zero, abs(oldAspect - newAspect) > 0.01 {
+                    hv_native_touch_reset()
+                }
                 imageRect = rect
                 generation = hv_native_touch_epoch()
                 waitForLift = !held.isEmpty
