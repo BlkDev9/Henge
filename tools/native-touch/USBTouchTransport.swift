@@ -2,21 +2,15 @@ import AppKit
 import Foundation
 import IOKit
 
-/// Adds the display identity before the touchscreen's event service is created.
+/// Adds the display identity before the touchscreen's event service is matched.
 /// This observes ordinary USB hardware; it never creates a virtual HID device.
-///
-/// macOS routes a digitizer to the desktop only when its HID service carries a
-/// `displayUUID` from the moment the service is made, and only the service's provider
-/// may supply it: setting the property on an existing service does not take. So the UUID
-/// is written on the USB HID device as it is published, which is before the event driver
-/// matches, and the controller holds its Report Rate feature reply until the write is
-/// confirmed, so the driver cannot finish initializing first.
 @MainActor
 private final class USBDisplayMapper {
     private var port: IONotificationPortRef?
     private var iterator: io_iterator_t = 0
     private var displayUUID = ""
-    private var wrote = false
+    private(set) var lastError: kern_return_t = KERN_SUCCESS
+    private var mappedRegistryID: UInt64 = 0
 
     static func matching(_ serviceClass: String) -> CFDictionary {
         let matching = IOServiceMatching(serviceClass)! as NSMutableDictionary
@@ -50,56 +44,46 @@ private final class USBDisplayMapper {
         while true {
             let device = IOIteratorNext(iterator)
             guard device != 0 else { return }
-            write(device)
+            lastError = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
+            if lastError == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
             IOObjectRelease(device)
         }
     }
 
-    private func write(_ device: io_service_t) {
-        if IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString) == KERN_SUCCESS {
-            wrote = true
-        }
+    var devicePresent: Bool {
+        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
+        guard device != 0 else { return false }
+        IOObjectRelease(device)
+        return true
     }
 
-    /// Any matching service, not the first one: a device that re-enumerates leaves two
-    /// entries for a moment, and the first match is the one macOS is about to drop. Asking
-    /// only that one made a write that landed on the live device look like it failed.
-    private func any(_ serviceClass: String, _ test: (io_service_t) -> Bool) -> Bool {
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, Self.matching(serviceClass), &iterator) == KERN_SUCCESS else {
-            return false
-        }
-        defer { IOObjectRelease(iterator) }
-        var found = false
-        while true {
-            let service = IOIteratorNext(iterator)
-            guard service != 0 else { return found }
-            if !found && test(service) { found = true }
-            IOObjectRelease(service)
-        }
+    var mapped: Bool {
+        guard mappedRegistryID != 0 else { return false }
+        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
+        guard device != 0 else { return false }
+        defer { IOObjectRelease(device) }
+        var identifier: UInt64 = 0
+        IORegistryEntryGetRegistryEntryID(device, &identifier)
+        let value = IORegistryEntrySearchCFProperty(device, kIOServicePlane, "displayUUID" as CFString, nil, 0)
+        return identifier == mappedRegistryID && value as? String == displayUUID
     }
 
-    private func carriesDisplay(_ service: io_service_t) -> Bool {
-        // The property sits on the device and is looked for through the service's parents
-        // as well as its children, which is where the event service inherits it from.
+    func prepareAttachment() { mappedRegistryID = 0; lastError = KERN_SUCCESS }
+
+    func isAssociated() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDEventService"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
         let value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, "displayUUID" as CFString, nil,
             IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
-        return value as? String == displayUUID
+        return value as? String == displayUUID && lastError == KERN_SUCCESS
     }
-
-    var devicePresent: Bool { any("IOHIDDevice") { _ in true } }
-
-    var mapped: Bool { wrote && any("IOHIDDevice", carriesDisplay) }
-
-    func prepareAttachment() { wrote = false }
-
-    func isAssociated() -> Bool { any("IOHIDEventService", carriesDisplay) }
 
     func stop() {
         if let port { IONotificationPortDestroy(port) }
         port = nil
         if iterator != 0 { IOObjectRelease(iterator); iterator = 0 }
-        wrote = false
+        mappedRegistryID = 0
     }
 }
 
@@ -139,10 +123,6 @@ final class USBTouchTransport {
         return state
     }
 
-    // NSScreen.touchCapabilities is macOS 27 and later. Without this annotation the whole
-    // companion fails to compile against the macOS 15 deployment target, and the bundle the
-    // installer carries is then an older one (or none), which is why it never logged a thing.
-    @available(macOS 27.0, *)
     func start(displayID: CGDirectDisplayID) async throws {
         guard #available(macOS 27.2, *),
               let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else {
@@ -152,69 +132,39 @@ final class USBTouchTransport {
         try mapper.start(displayUUID: displayUUID)
         do {
             // A prior session can leave a service with a cached display identity.
-            // Wait for its actual removal before attaching the replacement. The
-            // removal and the new device's enumeration are independent waits: on
-            // an emulated Mac the guest's USB stack can take seconds to drop the
-            // old device, and one shared deadline let that teardown eat the time
-            // the attach needed, so a healthy attach timed out as a whole. Each
-            // phase now gets its own window, and its name is in the failure so
-            // the companion's log says which half ran out of time.
+            // Wait for its actual removal before attaching the replacement.
             try await setConnected(false)
-            try await wait(for: "the previous touchscreen to detach") {
-                try await state().connected || mapper.devicePresent
+            let deadline = ProcessInfo.processInfo.systemUptime + 4
+            while try await state().connected || mapper.devicePresent {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
             }
             mapper.prepareAttachment()
             try await setConnected(true)
-            try await wait(for: "the touchscreen to attach") { !mapper.mapped }
-            // The guest's USB stack must have connected the device before the
-            // mapping can be acknowledged: the host refuses an acknowledgement
-            // for a device it has not yet enumerated.
-            try await wait(for: "the guest to connect the touchscreen") {
-                !(try await state().connected)
+            while !mapper.mapped {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(10))
             }
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
-            try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
-            // The desktop also has to discover the newly associated service. This is the
-            // last gate and the only one nothing here can arrange: AppKit's capability
-            // report is how the desktop says it routed the digitizer to this display. Say
-            // what it reported when it never does, so the companion's log tells "not
-            // adopted" apart from "adopted, but the screen denies multi-touch".
-            do {
-                try await wait(for: "the desktop to adopt the touchscreen") {
-                    !NSScreen.screens.contains(where: {
-                        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                            $0.touchCapabilities.contains(.multiTouch)
-                    })
-                }
-            } catch {
-                let screens = NSScreen.screens.map { screen -> String in
-                    let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-                    return "\(number):\(screen.touchCapabilities.contains(.multiTouch) ? "multi-touch" : "no multi-touch")"
-                }
-                NSLog("henge-touch: display \(displayID) was not adopted; screens \(screens.joined(separator: " "))")
-                throw error
+            while !mapper.isAssociated() {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            // The desktop also has to discover the newly associated service.
+            while !NSScreen.screens.contains(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                    $0.touchCapabilities.contains(.multiTouch)
+            }) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
             }
             active = true
         } catch {
             await stop()
             throw error
-        }
-    }
-
-    /// Polls until `waiting` is false, with an eight-second window for this phase.
-    /// The phase name goes into the timeout error, which the companion logs as
-    /// `setup failed:`; that is what tells a slow teardown apart from a slow
-    /// enumeration on the next run.
-    private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 20
-        while try await waiting() {
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
-                              userInfo: [NSLocalizedDescriptionKey: "timed out waiting for \(phase)"])
-            }
-            try await Task.sleep(for: .milliseconds(25))
         }
     }
 

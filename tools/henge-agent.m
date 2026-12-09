@@ -160,25 +160,69 @@ static void keepMounted(void) {
     [task launchAndReturnError:NULL];
 }
 
-// The companion runs on its own and dials Henge at 10.0.2.4 itself, exactly as this
-// helper does: no standard-I/O pipes to forward through, and nothing to go stale if
-// this helper restarts. This helper only starts it and restarts it when it exits.
+// The companion shares this helper's existing private connection. Keep its
+// protocol bounded and forward only touch endpoints; it never needs its own
+// network access, listening socket, or restricted HID entitlement.
 static NSTask *launchTouchCompanion(NSString *companion) {
     NSTask *touch = [NSTask new];
+    NSPipe *commands = [NSPipe pipe], *replies = [NSPipe pipe];
     touch.executableURL = [NSURL fileURLWithPath:companion];
-    // Its parent's pid: the companion leaves when this helper does.
-    touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()]];
-    touch.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    touch.standardOutput = NSFileHandle.fileHandleWithNullDevice;
-    touch.standardError = NSFileHandle.fileHandleWithNullDevice;
-    // The reason a companion never starts is the only useful thing here: a refused launch
-    // (a signature macOS will not accept, quarantine, a path it will not run) says so, and an
-    // empty error is itself the news that it is not macOS refusing it.
+    touch.arguments = @[[NSString stringWithFormat:@"%d", getpid()], @"--stdio"];
+    touch.standardInput = replies;
+    touch.standardOutput = commands;
     NSError *error = nil;
     if (![touch launchAndReturnError:&error]) {
         hengeLog(@"touch companion did not launch: %@", error.localizedDescription ?: @"no error given");
         return nil;
     }
+    [commands.fileHandleForWriting closeAndReturnError:NULL];
+    [replies.fileHandleForReading closeAndReturnError:NULL];
+    NSLock *outputLock = [NSLock new];
+    NSFileHandle *input = commands.fileHandleForReading, *output = replies.fileHandleForWriting;
+    [NSThread detachNewThreadWithBlock:^{
+        NSMutableData *buffer = [NSMutableData data];
+        NSData *newline = [NSData dataWithBytes:"\n" length:1];
+        for (;;) { @autoreleasepool {
+            NSData *chunk = input.availableData;
+            if (!chunk.length) break;
+            [buffer appendData:chunk];
+            if (buffer.length > 16384) { [touch terminate]; break; }
+            for (;;) {
+                NSRange end = [buffer rangeOfData:newline options:0 range:NSMakeRange(0, buffer.length)];
+                if (end.location == NSNotFound) break;
+                NSData *line = [buffer subdataWithRange:NSMakeRange(0, end.location)];
+                [buffer replaceBytesInRange:NSMakeRange(0, NSMaxRange(end)) withBytes:NULL length:0];
+                id decoded = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                if (![decoded isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *message = decoded;
+                NSNumber *identifier = message[@"id"];
+                NSString *method = message[@"method"], *path = message[@"path"];
+                NSString *encodedBody = message[@"body"];
+                if (![identifier isKindOfClass:NSNumber.class]) continue;
+                BOOL valid = [message[@"version"] isEqual:@1] &&
+                    ([method isEqual:@"GET"] || [method isEqual:@"PUT"]) &&
+                    ([path isEqual:@"/.henge/native-touch"] || [path isEqual:@"/.henge/native-touch-usb"] ||
+                     [path isEqual:@"/.henge/native-touch-usb/report"]) &&
+                    (!encodedBody || ([encodedBody isKindOfClass:NSString.class] && encodedBody.length <= 128));
+                NSData *body = valid && encodedBody ? [[NSData alloc] initWithBase64EncodedString:encodedBody options:0] : nil;
+                valid = valid && (!encodedBody || body) && body.length <= 64;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+                    int status = valid ? 0 : 400;
+                    NSData *data = valid ? request(method, path, body, &status, NULL) : nil;
+                    NSDictionary *response = @{@"version":@1, @"id":identifier, @"status":@(status),
+                        @"body":[(data ?: [NSData data]) base64EncodedStringWithOptions:0]};
+                    NSMutableData *encoded = [[NSJSONSerialization dataWithJSONObject:response options:0 error:NULL] mutableCopy];
+                    [encoded appendData:newline];
+                    [outputLock lock];
+                    @try { [output writeData:encoded]; } @catch (NSException *exception) { (void)exception; }
+                    [outputLock unlock];
+                }});
+            }
+        }}
+        [outputLock lock];
+        [output closeAndReturnError:NULL];
+        [outputLock unlock];
+    }];
     return touch;
 }
 

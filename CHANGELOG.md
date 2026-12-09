@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch goes back to the helper's pipes
+- Native touch stopped answering after the companion was given its own socket. It is back
+  to the implementation that was tested on hardware (`1e016c2`): the sharing helper starts
+  it with `--stdio`, and it sends its three requests (status, USB connect, report) as JSON
+  lines through the helper's standard-I/O pipes. The helper forwards only those endpoints
+  and still restarts the companion when it exits.
+- The companion keeps its line in `~/Library/Application Support/Henge/helper.log`, so a
+  setup that fails still says which USB phase gave up.
+- Not built or run here: this sandbox has no macOS or Swift toolchain. The companion's
+  touch files are those of `1e016c2`, except the helper.log sink; the sharing helper keeps
+  its later supervision and restart loop.
+
 ### The spill file writes only the plans that came back
 - The first field log with the spill file (2026-12-09) appended 8.8M plans in 350 s and replayed 5. A
   boot drops tens of thousands of plans a second, so the 256 MB ring turned over in about twenty
