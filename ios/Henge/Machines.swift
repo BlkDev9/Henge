@@ -27,6 +27,12 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// With reportHostIdentity: also report the device's model identifier (hw.model).
     /// Experimental — it may bring the device's icon, and may confuse macOS.
     var reportHostModelID: Bool?
+    /// The serial this Mac reports, chosen in its settings. nil: the one its machine identifier
+    /// (ECID) derives. Set before the first start: macOS keeps its own copy of what it was
+    /// installed with.
+    var serial: String?
+    /// The model identifier it reports ("Mac13,1"), chosen in its settings. nil: the ECID's own.
+    var model: String?
     var isRetina: Bool { retinaWide == true || (Device.isPad && (retina ?? false)) }
     var screen: (width: Int, height: Int) {
         if retinaWide == true { return Device.retinaWidescreen }
@@ -43,6 +49,33 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
     var disk: URL { directory.appendingPathComponent("disk.img") }
     var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
+}
+
+/// The two identity fields a Mac can be given: the serial it reports and its model identifier.
+/// Both go through the engine at boot, which writes them into the guest's device tree.
+enum MachineIdentity {
+    /// The models Henge can boot: each is one whose firmware and device tree it knows.
+    static let models = ["Mac13,1", "Macmini9,1", "iMac21,1"]
+
+    /// Why a serial cannot be used, or nil if it can: 10 to 12 letters and digits, without I or O,
+    /// the shape Apple's own serials have. Empty means the machine identifier's own.
+    static func problem(_ serial: String) -> String? {
+        let s = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if s.isEmpty { return nil }
+        guard (10...12).contains(s.count) else { return "A serial has 10 to 12 characters." }
+        guard s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return "Use letters and digits only."
+        }
+        guard !s.contains("I"), !s.contains("O") else { return "Apple's serials have no I or O in them." }
+        return nil
+    }
+
+    /// Hands the choice to the engine. Call before henge_vm_boot or henge_vm_resume.
+    static func apply(_ mac: VirtualMac) {
+        let serial = mac.serial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        let usable = problem(serial) == nil && !serial.isEmpty
+        henge_vm_set_machine_identity(usable ? serial : nil, mac.model)
+    }
 }
 
 /// How much RAM a Mac gets. The engine first asks the kernel to leave it out of Henge's footprint,

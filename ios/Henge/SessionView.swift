@@ -740,6 +740,8 @@ struct SessionView: View {
         } else {
             henge_vm_set_identity(nil, nil, nil)
         }
+        MachineIdentity.apply(mac)
+        HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the machine identifier")")
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */

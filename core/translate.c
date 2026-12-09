@@ -102,6 +102,7 @@ typedef struct {
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
     int no_ijc;          /* indirect branches always go to the dispatcher (breakpoints, tests' stop PC) */
     HvMachine *m;
+    HvCpu *cpu;          /* the CPU synchronously emitting this block (0 when no CPU did) */
     uint64_t cur_pc;     /* guest PC of the instruction being translated (or whose out-of-line exit is) */
     /* Grouped accesses (Group). */
     Group grp[MAX_GROUPS];
@@ -1831,6 +1832,14 @@ static int is_fp_insn(uint32_t insn) {
 
 /* Returns 1 if the instruction ends the block. */
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
+    /* Account compatibility: this one instruction (CSET w8, ne) is the verified vmm-present sysctl
+       handler's guarded answer. The machine's matcher decides, for this exact PC only, and nothing
+       is changed if the kernel is not one the policy knows. */
+    if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && e->cpu && e->m->compat_match &&
+        e->m->compat_match(e->cpu, pc)) {
+        put_helper(e, pc, insn, HV_OP_COMPAT);
+        return 0;
+    }
     HvInsnKind kind = hv_classify(insn);
     e->mem_live = e->copy_live;
     if (kind != HV_INSN_COPY) e->copy_live = 0;
@@ -2258,6 +2267,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     e->no_ijc = !m->chain;
     e->m = m;
+    e->cpu = b->maker && b->maker <= HV_MAX_CPUS ? m->cpus[b->maker - 1] : NULL;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
     e->copy_live = 0;

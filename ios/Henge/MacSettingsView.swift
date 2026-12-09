@@ -25,6 +25,7 @@ struct MacSettingsView: View {
                 processorsSection
                 soundSection
                 aboutSection
+                identitySection
                 screenSection
                 storageSection
                 DeskHeading("Manage")
@@ -62,7 +63,7 @@ struct MacSettingsView: View {
         .confirmationDialog("Reset \(mac.name)'s identity?", isPresented: $confirmResetIdentity, titleVisibility: .visible) {
             Button("Reset", role: .destructive) { resetIdentity() }
         } message: {
-            Text("A new model, serial, board serial, UUID and ROM are derived from a fresh machine identifier. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
+            Text("A new model, serial, board serial, UUID and ROM are derived from a fresh machine identifier, and the serial and model chosen above are cleared. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
         }
     }
 
@@ -176,6 +177,31 @@ struct MacSettingsView: View {
                     Text(modelReport)
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The Identity card: the serial and model this Mac reports, instead of the ones its machine
+    /// identifier makes. macOS keeps the identity it was installed with, so they are chosen before
+    /// the first start.
+    private var identitySection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Identity")
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Serial", text: serialText)
+                    .font(.system(size: 16, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit(save)
+                Picker("Model", selection: modelChoice) {
+                    Text("From the machine identifier").tag("")
+                    ForEach(MachineIdentity.models, id: \.self) { Text($0).tag($0) }
+                }
+                Text(identitySummary)
+                    .font(.system(size: 13)).foregroundStyle(identityProblem == nil ? Desk.dim : Desk.bad)
             }
             .padding(17)
             .deskCard()
@@ -368,10 +394,27 @@ struct MacSettingsView: View {
         return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
     }
 
+    /// The Identity card's two fields: the serial is saved as typed and checked by identityProblem;
+    /// the picker's empty tag is "no choice", the ECID's own model.
+    private var serialText: Binding<String> {
+        Binding(get: { mac.serial ?? "" }, set: { mac.serial = $0.isEmpty ? nil : $0 })
+    }
+    private var modelChoice: Binding<String> {
+        Binding(get: { mac.model ?? "" }, set: { mac.model = $0.isEmpty ? nil : $0; save() })
+    }
+
     /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
     /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
     /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
     private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
+    private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
+    /// What the Identity card says: the serial's problem if it has one, else what the fields do.
+    /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
+    /// inside is what timed the type checker out before.
+    private var identitySummary: String {
+        if let problem = identityProblem { return problem }
+        return "The serial and model this Mac reports. Empty means the one its machine identifier makes. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
+    }
 
     /// Which segment the Mac's screen is on: the value side of screenChoice.
     private var selectedScreen: String {
@@ -415,6 +458,8 @@ struct MacSettingsView: View {
         InstantResume.discard(for: mac)
         mac.ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
         mac.seed = 0
+        mac.serial = nil
+        mac.model = nil
         save()
         HengeLog.log("machines", "reset identity for \(mac.name): new ECID \(mac.ecid)")
     }
