@@ -44,9 +44,9 @@ Every change keeps its original author in the git history.
   identity picker and a serial field. The picker holds *From the machine identifier* (the derived
   one, as before), *This device* (the name and chip of the device Henge runs on, which the separate
   *Report this iPad* toggle used to do; its *Also report a model identifier* switch stays) and these
-  models: Mac Studio (`Mac13,1`), Mac mini (`Macmini9,1`), iMac 24-inch (`iMac21,1`) and the MacBook
-  Ultra (`Mac17,13`, the model that shipped as the 2026 14-inch MacBook Pro with the PROLED XDR
-  display). The serial takes 10 to 12 letters and digits without I and O, checked as it is typed.
+  models: Mac Studio (`Mac13,1`), Mac mini (`Macmini9,1`), iMac 24-inch (`iMac21,1`) and MacBook
+  Pro 14-inch (M5 Pro or M5 Max) (`Mac17,13`, the 2026 model with the PROLED XDR display). The
+  serial takes 10 to 12 letters and digits without I and O, checked as it is typed.
   `henge_vm_set_machine_identity`
   hands them to the engine, which carries the serial in the config region and both into the device
   tree through `host/dt_fixup.c`. macOS keeps the identity it was installed with, so they are set

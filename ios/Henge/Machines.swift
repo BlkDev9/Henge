@@ -63,14 +63,13 @@ enum MachineIdentity {
         var label: String { "\(name) (\(identifier))" }
     }
 
-    /// The models the Mac can report: the three its machine identifier picks from, and the MacBook
-    /// Ultra. Apple shipped the machine the Ultra reports described as the 2026 14-inch MacBook Pro
-    /// with the PROLED XDR display, whose model identifier is `Mac17,13`.
+    /// The models the Mac can report: the three its machine identifier picks from, and the 2026
+    /// 14-inch MacBook Pro with the PROLED XDR display (`Mac17,13`).
     static let models = [
         Model(identifier: "Mac13,1", name: "Mac Studio"),
         Model(identifier: "Macmini9,1", name: "Mac mini"),
         Model(identifier: "iMac21,1", name: "iMac 24-inch"),
-        Model(identifier: "Mac17,13", name: "MacBook Ultra"),
+        Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch (M5 Pro or M5 Max)"),
     ]
 
     /// Why a serial cannot be used, or nil if it can: 10 to 12 letters and digits, without I or O,
