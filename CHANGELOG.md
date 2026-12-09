@@ -40,9 +40,14 @@ Every change keeps its original author in the git history.
 
 ### The serial and model are chosen in the Mac's settings
 - A Mac's serial and model identifier were derived from its machine identifier and could only be
-  changed by resetting that whole identity. They are now two fields in its settings (a serial of 10
-  to 12 letters and digits without I and O, checked as it is typed, and a model picker: `Mac13,1`,
-  `Macmini9,1`, `iMac21,1`). Empty means the derived one, as before. `henge_vm_set_machine_identity`
+  changed by resetting that whole identity. They are now in the *About This Mac* box, as one
+  identity picker and a serial field. The picker holds *From the machine identifier* (the derived
+  one, as before), *This device* (the name and chip of the device Henge runs on, which the separate
+  *Report this iPad* toggle used to do; its *Also report a model identifier* switch stays) and these
+  models: Mac Studio (`Mac13,1`), Mac mini (`Macmini9,1`), iMac 24-inch (`iMac21,1`) and the MacBook
+  Ultra (`Mac17,13`, the model that shipped as the 2026 14-inch MacBook Pro with the PROLED XDR
+  display). The serial takes 10 to 12 letters and digits without I and O, checked as it is typed.
+  `henge_vm_set_machine_identity`
   hands them to the engine, which carries the serial in the config region and both into the device
   tree through `host/dt_fixup.c`. macOS keeps the identity it was installed with, so they are set
   before the first start; resetting the identity clears them.

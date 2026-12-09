@@ -25,7 +25,6 @@ struct MacSettingsView: View {
                 processorsSection
                 soundSection
                 aboutSection
-                identitySection
                 screenSection
                 storageSection
                 DeskHeading("Manage")
@@ -160,45 +159,31 @@ struct MacSettingsView: View {
         }
     }
 
-    /// The About This Mac card.
+    /// The About This Mac card: what the Mac says it is, and the serial and model it says it with.
+    /// The identity choices sit here, as one picker: the device Henge runs on, the model its machine
+    /// identifier makes, or one of the models in MachineIdentity. macOS keeps the identity it was
+    /// installed with, so they are chosen before the first start.
     private var aboutSection: some View {
         VStack(spacing: 0) {
             DeskHeading("About This Mac")
             VStack(alignment: .leading, spacing: 12) {
-                Toggle(isOn: reportsHostIdentity) {
-                    Text("Report this \(Device.name)").font(.system(size: 16))
+                Picker("Identity", selection: identityChoice) {
+                    Text("From the machine identifier").tag("")
+                    Text("This device").tag(Self.deviceIdentity)
+                    ForEach(MachineIdentity.models) { Text($0.label).tag($0.identifier) }
                 }
-                Text(reportedIdentity)
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                if mac.reportHostIdentity == true {
-                    Toggle(isOn: reportsHostModelID) {
-                        Text("Also report a model identifier").font(.system(size: 16))
-                    }
-                    Text(modelReport)
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                }
-            }
-            .padding(17)
-            .deskCard()
-        }
-    }
-
-    /// The Identity card: the serial and model this Mac reports, instead of the ones its machine
-    /// identifier makes. macOS keeps the identity it was installed with, so they are chosen before
-    /// the first start.
-    private var identitySection: some View {
-        VStack(spacing: 0) {
-            DeskHeading("Identity")
-            VStack(alignment: .leading, spacing: 12) {
                 TextField("Serial", text: serialText)
                     .font(.system(size: 16, design: .monospaced))
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
                     .submitLabel(.done)
                     .onSubmit(save)
-                Picker("Model", selection: modelChoice) {
-                    Text("From the machine identifier").tag("")
-                    ForEach(MachineIdentity.models, id: \.self) { Text($0).tag($0) }
+                if mac.reportHostIdentity == true {
+                    Toggle(isOn: reportsHostModelID) {
+                        Text("Also report a model identifier").font(.system(size: 16))
+                    }
+                    Text(modelReport)
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 Text(identitySummary)
                     .font(.system(size: 13)).foregroundStyle(identityProblem == nil ? Desk.dim : Desk.bad)
@@ -353,18 +338,11 @@ struct MacSettingsView: View {
         Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
     }
 
-    /// The three toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
+    /// The two toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
     /// expression whose type the compiler has to work out around the label closure.
     private var soundOn: Binding<Bool> {
         Binding(get: { mac.soundEnabled ?? true }, set: {
             mac.soundEnabled = $0
-            save()
-        })
-    }
-    private var reportsHostIdentity: Binding<Bool> {
-        Binding(get: { mac.reportHostIdentity ?? false }, set: {
-            mac.reportHostIdentity = $0
-            if !$0 { mac.reportHostModelID = false }
             save()
         })
     }
@@ -373,7 +351,7 @@ struct MacSettingsView: View {
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for
-    /// the reason given on reportedIdentity.
+    /// the reason given on screenSummary.
     private var modelReport: String {
         "Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model."
     }
@@ -387,20 +365,34 @@ struct MacSettingsView: View {
     }
 
     /// The paragraph under the Screen picker: the size, what 16:9 Retina costs in pixels and speed, the iPad-only note
-    /// on Performance, and when the change takes effect. Hoisted for the same reason as reportedIdentity: as one
+    /// on Performance, and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
         let performance = Device.isPad ? "Performance renders about 30% fewer pixels. " : ""
         return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
     }
 
-    /// The Identity card's two fields: the serial is saved as typed and checked by identityProblem;
-    /// the picker's empty tag is "no choice", the ECID's own model.
+    /// The serial is saved as typed and checked by identityProblem.
     private var serialText: Binding<String> {
         Binding(get: { mac.serial ?? "" }, set: { mac.serial = $0.isEmpty ? nil : $0 })
     }
-    private var modelChoice: Binding<String> {
-        Binding(get: { mac.model ?? "" }, set: { mac.model = $0.isEmpty ? nil : $0; save() })
+
+    /// The identity picker's tag for the device Henge runs on, where the "Report this iPad" toggle
+    /// used to be.
+    private static let deviceIdentity = "device"
+
+    /// The identity picker: its empty tag is "no choice" (the machine identifier's own model), the
+    /// device tag turns on reportHostIdentity, and anything else is a model identifier.
+    private var identityChoice: Binding<String> {
+        Binding(get: {
+            if mac.reportHostIdentity == true { return Self.deviceIdentity }
+            return mac.model ?? ""
+        }, set: { choice in
+            mac.reportHostIdentity = choice == Self.deviceIdentity
+            if choice != Self.deviceIdentity { mac.reportHostModelID = false }
+            mac.model = (choice.isEmpty || choice == Self.deviceIdentity) ? nil : choice
+            save()
+        })
     }
 
     /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
@@ -408,12 +400,12 @@ struct MacSettingsView: View {
     /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
     private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
     private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
-    /// What the Identity card says: the serial's problem if it has one, else what the fields do.
+    /// What the card says: the serial's problem if it has one, else what the identity choices do.
     /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
     /// inside is what timed the type checker out before.
     private var identitySummary: String {
         if let problem = identityProblem { return problem }
-        return "The serial and model this Mac reports. Empty means the one its machine identifier makes. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
+        return "\"This device\" makes About This Mac report the \(Device.name) Henge runs on, its name and chip, as \"Report this \(Device.name)\" did. \"From the machine identifier\" reports the model that identifier makes; any other choice reports that model and the serial below. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
     }
 
     /// Which segment the Mac's screen is on: the value side of screenChoice.
@@ -437,14 +429,6 @@ struct MacSettingsView: View {
         default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         }
         save()
-    }
-
-    /// "The Mac says it is <name>[ with the <chip> chip]. Changes apply the next time this Mac starts." Built here,
-    /// outside the view body: inlined into Text's interpolation as one expression, Swift 6's type checker gave up on
-    /// it ("the compiler is unable to type-check this expression in reasonable time").
-    private var reportedIdentity: String {
-        let chip = Device.chipName.map { " with the \($0) chip" } ?? ""
-        return "The Mac says it is \(Device.marketingName)\(chip). Changes apply the next time this Mac starts."
     }
 
     private func save() {
