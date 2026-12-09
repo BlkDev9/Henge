@@ -8,15 +8,15 @@ Every change keeps its original author in the git history.
 
 ### The spill file writes only the plans that came back
 - The first field log with the spill file (2026-12-09) appended 8.8M plans in 350 s and replayed 5. A
-  boot drops about 100K plans a second, so the 256 MB ring turned over every few seconds, while a
-  block sits in the 1.5 GB code cache for minutes: the plan of a block the ring gave back was always
-  overwritten. Writing every plan also kept the arena turning over, so the plans that did come back
-  were dropped again.
+  boot drops tens of thousands of plans a second, so the 256 MB ring turned over in about twenty
+  seconds, while a block sits in the 1.5 GB code cache for minutes: the plan of a block the ring gave
+  back was always overwritten. Writing every plan also kept the arena turning over, so the plans that
+  did come back were dropped again.
 - `core/translate.c` records a cold plan only while the arena is under half full again, as it did
   before the spill existed, so the arena keeps what came back instead of the newest few seconds.
   `core/trans_cache.c` appends a plan to the spill only when this boot replayed it (`used`). What came
   back is about 1% of the translations, so 256 MB now covers the whole time a block stays in the
-  ring instead of four seconds. With no written plan and no replay, the file costs nothing.
+  ring instead of twenty seconds. With no written plan and no replay, the file costs nothing.
 - The log's `spill:` pair is the check: `written` should stay near the number of arena replays, not
   the number of plans dropped, and `replayed` should climb in a long session. Not built or run on a
   device: `tests/test_trans_cache.c` covers a plan that came back being spilled, a plan that did not

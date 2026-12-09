@@ -2394,8 +2394,8 @@ static void record_plan(HvMachine *m, HvBlock *b) {
        is recorded only while the arena is under half full, where a cold boot still leaves a file of what it
        translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). A spill file does not
        change that: it also holds a second or two of drops, and a field log (2026-12-09) recorded every plan into
-       it -- 8.8M written, 5 replayed in 350 s -- because the 256 MB ring turned over every few seconds while a
-       block sits in the code cache for minutes. Recording every plan would also evict the ones that came back. */
+       it -- 8.8M written, 5 replayed in 350 s -- because the 256 MB ring turned over in about twenty seconds
+       while a block sits in the code cache for minutes. Recording every plan would also evict the ones that came back. */
     if (c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;

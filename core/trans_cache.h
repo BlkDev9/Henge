@@ -206,8 +206,8 @@ int hv_trans_cache_load(HvTransCache *c, const char *path);
    a ring of `mb` megabytes that a replay which misses the arena asks. Nothing is read at start-up
    -- the file is mapped -- and it is never rewritten, so a plan costs one write in the boot that
    drops it rather than a rewrite of the whole file. A plan nothing replayed is not written: a boot
-   drops about 100K plans a second, so the ring would hold seconds of them and turn over long before
-   the code cache gives a block back. `mb` below 8 turns it off; the file is refused (and
+   drops tens of thousands of plans a second, so the ring would hold about twenty seconds of them and
+   turn over long before the code cache gives a block back. `mb` below 8 turns it off; the file is refused (and
    reformatted) when the emitter's fingerprint differs, like the cache itself. Returns 0 when it is
    on, -1 when it cannot be opened (the cache then works as it did). */
 int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);

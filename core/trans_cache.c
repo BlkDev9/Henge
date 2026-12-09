@@ -205,9 +205,10 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     /* What is going and that something asked for again is appended to the spill file before the
        arena is compacted over it: a block the ring takes back must still be placeable from its plan,
        and this is the only moment the plan's bytes are known to be where the entry says they are.
-       Only a plan this boot replayed is written. Every plan is not affordable: a boot drops about
-       100K plans a second, so a 256 MB ring held only a few seconds of them, and a block the ring
-       takes back runs minutes later -- a field log showed 8.8M written and 5 replayed. What comes
+       Only a plan this boot replayed is written. Every plan is not affordable: a boot drops tens of
+       thousands of plans a second (8.8M in 350 s in a field log), so a 256 MB ring held about twenty
+       seconds of them, and a block the ring takes back runs minutes later; that log showed 8.8M
+       written and 5 replayed. What comes
        back is about 1% of that, and it fits for as long as the block is in the code cache. One copy
        each into the mapping, one writeback for the batch (spill_sync), not one system call a plan. */
     if (c->spill) {

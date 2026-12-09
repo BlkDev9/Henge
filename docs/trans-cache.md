@@ -137,11 +137,11 @@ the entry's key and hash, its length and the plan blob exactly as the arena hold
 holds the key's low 32 bits, the record's offset and the stamp it was written with. Each plan is
 written once, when the arena drops it, and nothing is read at start-up.
 
-A plan nothing replayed is not written. A boot drops about 100K plans a second -- the first field log
-with this file (2026-12-09) appended 8.8M in 350 s and replayed 5 -- so a 256 MB ring held only a few
-seconds of drops, while the code cache keeps a block for minutes: the plan of a block the ring gave
-back was always overwritten. What came back is about 1% of the translations, so the same 256 MB now
-holds the plans that matter for the whole time their blocks are in the ring.
+A plan nothing replayed is not written. A boot drops tens of thousands of plans a second -- the first
+field log with this file (2026-12-09) appended 8.8M in 350 s and replayed 5 -- so a 256 MB ring held
+about twenty seconds of drops, while the code cache keeps a block for minutes: the plan of a block
+the ring gave back was always overwritten. What came back is about 1% of the translations, so the
+same 256 MB now holds the plans that matter for the whole time their blocks are in the ring.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
