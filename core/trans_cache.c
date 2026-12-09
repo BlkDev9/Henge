@@ -202,13 +202,17 @@ static int make_room_locked(HvTransCache *c, size_t need) {
         if (freed >= target && ndropped >= need_entries) break;
     }
     if (!ndropped) { free(drop); return -1; }
-    /* What is going is appended to the spill file before the arena is compacted over it: a block the
-       ring takes back must still be placeable from its plan, and this is the only moment the plan's
-       bytes are known to be where the entry says they are. One copy each into the mapping, one
-       writeback for the batch (spill_sync), not one system call a plan. */
+    /* What is going and that something asked for again is appended to the spill file before the
+       arena is compacted over it: a block the ring takes back must still be placeable from its plan,
+       and this is the only moment the plan's bytes are known to be where the entry says they are.
+       Only a plan this boot replayed is written. Every plan is not affordable: a boot drops about
+       100K plans a second, so a 256 MB ring held only a few seconds of them, and a block the ring
+       takes back runs minutes later -- a field log showed 8.8M written and 5 replayed. What comes
+       back is about 1% of that, and it fits for as long as the block is in the code cache. One copy
+       each into the mapping, one writeback for the batch (spill_sync), not one system call a plan. */
     if (c->spill) {
         for (size_t i = 0; i < c->count; i++)
-            if (drop[i] && c->entries[i].plan_len)
+            if (drop[i] && c->entries[i].plan_len && c->entries[i].used)
                 spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len);
         spill_sync(c);
     }

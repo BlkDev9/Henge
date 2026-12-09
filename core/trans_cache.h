@@ -202,12 +202,14 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path);
    failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
-/* Keep what making room drops, in `path` + ".spill": a ring of `mb` megabytes that plans are
-   appended to as the arena drops them, and that a replay which misses the arena asks. Nothing is
-   read at start-up -- the file is mapped -- and it is never rewritten, so a plan costs one write in
-   the boot that drops it rather than a rewrite of the whole file. `mb` below 8 turns it off; the
-   file is refused (and reformatted) when the emitter's fingerprint differs, like the cache itself.
-   Returns 0 when it is on, -1 when it cannot be opened (the cache then works as it did). */
+/* Keep the plans that making room drops after something came back for them, in `path` + ".spill":
+   a ring of `mb` megabytes that a replay which misses the arena asks. Nothing is read at start-up
+   -- the file is mapped -- and it is never rewritten, so a plan costs one write in the boot that
+   drops it rather than a rewrite of the whole file. A plan nothing replayed is not written: a boot
+   drops about 100K plans a second, so the ring would hold seconds of them and turn over long before
+   the code cache gives a block back. `mb` below 8 turns it off; the file is refused (and
+   reformatted) when the emitter's fingerprint differs, like the cache itself. Returns 0 when it is
+   on, -1 when it cannot be opened (the cache then works as it did). */
 int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
 
 /* Find a spilled plan. 0: `*out` views the mapping and is valid until the next spill; -1: it is

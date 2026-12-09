@@ -377,7 +377,28 @@ int main(void) {
             { .va = 0x2000, .pa = 0x30000, .flags = 1, .ninsns = 5, .hash = 0x52 },
             { .va = 0x3000, .pa = 0x40000, .flags = 1, .ninsns = 5, .hash = 0x53 },
         };
-        for (int i = 0; i < 3; i++) CHECK(hv_trans_cache_add_plan(&s, &e[i], &q) == 0);
+        /* a plan nothing came back for is not written: the ring would turn over before the code
+           cache gives that block back */
+        {
+            const char *unused = "/tmp/henge-trans-cache-test-unused";
+            const char *unused_file = "/tmp/henge-trans-cache-test-unused.spill";
+            remove(unused_file);
+            HvTransCache u;
+            CHECK(hv_trans_cache_init(&u, 2, 4096) == 0);
+            u.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+            CHECK(hv_trans_cache_spill(&u, unused, 8) == 0);
+            for (int i = 0; i < 3; i++) CHECK(hv_trans_cache_add_plan(&u, &e[i], &q) == 0);
+            CHECK(u.count == 2 && u.evicted == 1 && u.spill_written == 0);
+            HvTransCachePlan missing;
+            CHECK(hv_trans_cache_spill_plan(&u, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &missing) == -1);
+            hv_trans_cache_free(&u);
+            remove(unused_file);
+        }
+        for (int i = 0; i < 3; i++) {
+            /* the two in the table came back: worth keeping when they go */
+            if (i == 2) for (size_t k = 0; k < s.count; k++) s.entries[k].used = 1;
+            CHECK(hv_trans_cache_add_plan(&s, &e[i], &q) == 0);
+        }
         /* the table holds two, so the oldest was dropped -- and spilled, not lost */
         CHECK(s.count == 2 && s.evicted == 1 && s.spill_written == 1 && s.spill_hits == 0);
         CHECK(hv_trans_cache_find_key(&s, e[0].va, e[0].pa, 1) < 0);
@@ -425,6 +446,7 @@ int main(void) {
                 HvTransCacheEntry x = { .va = 0x100000 + (uint64_t)i * 4, .pa = 0x200000 + (uint64_t)i * 4,
                                         .flags = 1, .ninsns = 5, .hash = 0x1000 + i };
                 if (hv_trans_cache_add_plan(&w, &x, &bp) != 0) break;
+                w.entries[w.count - 1].used = 1;   /* stands for a plan that came back */
                 added++;
             }
             CHECK(added == 4000);
