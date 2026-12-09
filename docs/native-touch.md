@@ -67,9 +67,11 @@ device, which no setting inside Henge changes. The engine's side is in Henge's l
 `hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
 that show the guest enumerating the device. A setup that times out is retried three
 times before the state stays put. The host waits for the companion's first report
-from when the companion takes the command: up to twenty seconds, because the setup
-runs four phases one after another and each may take four seconds (five when it never
-takes the command, so an absent companion is still reported promptly). A single
+from when the companion takes the command: up to ninety seconds, because the setup
+runs four phases one after another, each with its own twenty-second limit, and the
+companion reports once, at the end (five seconds when it never takes the command, so an
+absent companion is still reported promptly). A shorter window cut off a slow setup and
+dropped the sentence that names the phase that gave up. A single
 five-second window used to expire a healthy setup halfway, which moved the epoch,
 discarded the READY report and made the app enable a new session (unplugging and
 replugging the USB touchscreen) for ever. A session that reaches ready and then
@@ -93,7 +95,9 @@ It keeps finger identities stable through motion and lift, including the brief
 lift-report interval that macOS needs before a contact slot is reused.
 
 Opening a Henge panel, backgrounding the app or changing image geometry releases
-the contacts. Sender and helper heartbeats protect stationary touches. If either
+the contacts. A change of image geometry during setup does not move the session's
+epoch, because the companion's connect, mapping and READY all carry it: moving it
+there threw a healthy setup away and made Henge retry for ever. Sender and helper heartbeats protect stationary touches. If either
 stops for 0.7 seconds, the host releases input and restores trackpad mode. The
 USB device also has an independent watchdog, so a stalled helper cannot leave a
 contact held just because the UI stopped polling status.

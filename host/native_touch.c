@@ -39,12 +39,15 @@ static void reset_locked(void) {
    the epoch moved on under a helper that was still configuring, its READY report
    was stale, and the app re-enabled on the timeout for ever, unplugging and
    replugging the touchscreen with every attempt. A companion that never takes the
-   command is absent rather than slow, and still says so promptly. */
+   command is absent rather than slow, and still says so promptly. The window must
+   also outlast the helper's own four 20-second phase limits: the helper reports once,
+   at the end, so a shorter window cut off a slow setup and dropped the one sentence
+   that says which phase gave up. */
 #ifndef HV_TOUCH_ABSENT_SECONDS
 #define HV_TOUCH_ABSENT_SECONDS 5.0
 #endif
 #ifndef HV_TOUCH_SETUP_SECONDS
-#define HV_TOUCH_SETUP_SECONDS 20.0
+#define HV_TOUCH_SETUP_SECONDS 90.0
 #endif
 static void expire_locked(void) {
     double t = now();
@@ -64,7 +67,18 @@ uint32_t hv_native_touch_enable(int on) {
     uint32_t value = epoch; pthread_mutex_unlock(&mutex); return value;
 }
 uint32_t hv_native_touch_reset(void) {
-    pthread_mutex_lock(&mutex); reset_locked(); uint32_t value = epoch;
+    pthread_mutex_lock(&mutex);
+    /* A geometry change releases contacts. While the companion is setting up it must not
+       move the epoch: its connect, its mapping acknowledgement and its READY report all
+       carry that epoch, and a geometry change during setup threw a healthy setup away.
+       henge.log showed it as "mapping accepted" at one epoch, then "the Mac's touch helper
+       did not answer" at the next, over and over, with the touchscreen attached the whole
+       time. The device in flight is not unplugged either. */
+    if (enabled && status == HV_TOUCH_WAITING) {
+        queued = 0; memset(&current, 0, sizeof current);
+        uint32_t value = epoch; pthread_mutex_unlock(&mutex); return value;
+    }
+    reset_locked(); uint32_t value = epoch;
     pthread_mutex_unlock(&mutex); return value;
 }
 uint32_t hv_native_touch_epoch(void) {

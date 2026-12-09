@@ -26,8 +26,9 @@ enum Device {
     static var performanceWidescreen: (width: Int, height: Int) { (1600, 900) }
 
     /// The panel itself, on its side: every physical pixel, and its real size in mm so that macOS
-    /// sees a Retina density and draws at 2x (looks like half the pixels, sharp as the iPad's own UI).
-    /// Every iPad with an M chip is 264 ppi.
+    /// sees a Retina density and draws at 2x (looks like half the pixels, sharp as the device's own UI).
+    /// Every iPad with an M chip is 264 ppi; a phone's panel is denser, so macOS reads the same
+    /// 2x density but a smaller physical screen. The density is what makes macOS draw at 2x.
     static var retinaScreen: (width: Int, height: Int) {
         let n = UIScreen.main.nativeBounds.size
         return (Int(max(n.width, n.height)), Int(min(n.width, n.height)))

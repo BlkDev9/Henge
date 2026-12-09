@@ -56,9 +56,20 @@ Every change keeps its original author in the git history.
 - The five screen segments became two pickers: shape (*This device* or *16:9*) and resolution
   (*Default*, *Retina* or *Performance*). Every pair has a size: This device and 16:9 are 1920 wide
   as before, Retina is the panel's own pixels at this device's shape or 3840 × 2160 at 16:9, and
-  Performance is the same fewer pixels at either shape (1600 wide). Retina at this device's shape is
-  an iPad-only choice, as before; the choice is stored in the same fields, so existing Macs keep
+  Performance is the same fewer pixels at either shape (1600 wide). Retina is on every device, iPhone
+  too: the panel's own pixels, at 2x. The choice is stored in the same fields, so existing Macs keep
   the screen they had.
+
+### Native touch: a change of image geometry no longer kills the setup
+- `henge.log` showed the touchscreen attaching and its display mapping accepted, then
+  "the Mac's touch helper did not answer" at the next epoch, over and over: a geometry change (the
+  guest's display settling on its size is one) called `hv_native_touch_reset`, which moved the epoch
+  while the companion was still setting up, so its connect, mapping and READY all arrived for a
+  generation the host had abandoned. The reset now releases contacts and keeps the epoch while a
+  setup is in flight, and unplugs as before once a session is ready.
+- The host's setup window is 90 seconds instead of 20: the companion reports once, at the end of
+  four phases that each allow 20 seconds, so a slower setup was cut off and the sentence naming the
+  phase that gave up never arrived.
 
 ### A guest restart no longer kills Henge
 - The crash report in `henge-prev.log` (macOS 27, `eb59e53`) is a SIGSEGV in
