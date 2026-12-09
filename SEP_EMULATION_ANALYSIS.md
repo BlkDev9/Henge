@@ -59,6 +59,16 @@ node was not the variable, the platform is. The injection now reads `/chosen`'s 
 that is non-zero, logging the value once per boot. An enclave on this VM needs the `vresearch1`
 platform, not another property.
 
+**Field result (2026-12-09, two guests, five boots).** The gate now answers from the firmware itself, and
+the two guests answer differently: the macOS 27 tree (`mBoot-20457.61.4`, `Macmini9,1`, 573,440 bytes)
+says `/chosen sepfw-load-at-boot=0` and keeps its tree untouched; the Sonoma 14 tree
+(`iBoot-10151.140.19`, `Mac13,1`, 556,812 bytes) says `1, effective-security-mode-sep=0` and gets the
+node (556,812 → 557,508). Neither guest touched the mailbox, in any of the five boots. So on this
+board the node changes nothing either way, and the two screens seen in this round (macOS 27 asking to
+reinstall, Sonoma's login window with no users) are not the enclave's: they are install-state
+screens, and the one identity defect the log does show is a tree that Henge never found, which left
+the guest half-identified at install time (see `CHANGELOG.md`).
+
 Two consequences, and they decide the whole plan:
 
 1. **The device tree needs a new node**, injected by us. `dt_fixup.c` today can only

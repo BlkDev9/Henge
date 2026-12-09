@@ -597,6 +597,62 @@ static void test_stop_waits_for_the_scan_thread(void) {
     }
 }
 
+/* A tree no boot_args names: macOS 27's installer and recovery stages kept an ADT the boot code did
+   not point at, and only the product-name string was found (field log, 2026-12-09). The rest of the
+   identity has to go in too, or the guest runs as a different Mac than the previous boot showed. */
+static void build_tree_adt(void) {
+    static const uint8_t stale[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    uint32_t zero = 0;
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(4); /* root: model, serial, board serial, system-id */
+    a_u32(3); /* product, chosen, arm-io */
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_prop("serial-number", "C02XXXXXXXXX\0", 13);
+    a_prop("mlb-serial-number", "C0212345678901234\0", 18);
+    a_prop_bytes("system-id", stale, 16);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "chosen\0", 7);
+    a_prop_bytes("sepfw-load-at-boot", (const uint8_t *)&zero, 4);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "arm-io\0", 7);
+    a_prop("compatible", "arm-io,vmapple1\0", 18);
+}
+
+static void test_adt_by_string(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x3141, mac, NULL);
+    uint64_t size = 4 << 20, off = 0x1f004; /* neither page nor 16-byte aligned: only the name finds it */
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint64_t len = apos;
+    memcpy(ram + off, adt, len);
+    s_setenv("HV_SEP", NULL);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "Mac mini", "Macmini9,1") == 1);
+    hv_dt_fixup_poll(); /* no boot_args and no magic: the name anchor has to reach the whole tree */
+    CHECK(memmem(ram, size, "Mac mini", 8));
+    CHECK(memmem(ram, size, "Macmini9,1", 10));
+    CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
+    CHECK(memmem(ram, size, id.mlb, strlen(id.mlb)));
+    CHECK(memmem(ram, size, id.uuid, 16));
+    CHECK(!memmem(ram, size, "C02XXXXXXXXX", 12));
+    CHECK(!memmem(ram, size, "C0212345678901234", 17));
+    CHECK(!memmem(ram, size, "VirtualMac2,1", 12)); /* the model went in with the rest */
+    CHECK(ram[off + len] == 0);                     /* values only: the tree did not grow */
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -613,6 +669,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_adt_by_string();
     test_sep_injection();
     test_stop_waits_for_the_scan_thread();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");

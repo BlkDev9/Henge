@@ -158,8 +158,10 @@ static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const 
    u32 child_count, prop_count properties, child_count child nodes}; a property is
    {char name[32], u32 size, u8 value[size & 0x7fffffff]}, each property 4-aligned.
    Patch identity properties by name and stock value — "model" by name leaves the
-   "compatible" array (driver matching) alone. Returns bytes consumed, 0 on error. */
-static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
+   "compatible" array (driver matching) alone. Returns bytes consumed, 0 on error.
+   apply=0 only measures the node: the same walk checks a candidate root before
+   anything is written to it. */
+static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, int apply) {
     if (depth > 64 || avail < 8) return 0;
     uint32_t nprop = le32(p), nchild = le32(p + 4);
     if (nprop > 4096 || nchild > 4096) return 0;
@@ -170,7 +172,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
         uint32_t size = le32(p + off + 32) & 0x7fffffff;
         off += 36;
         if (size > avail - off) return 0;
-        if (memchr(name, 0, 32)) {
+        if (apply && memchr(name, 0, 32)) {
             if (want_model[0] && !strcmp(name, "model"))
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
@@ -182,7 +184,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
     }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
-        uint64_t used = adt_walk(p + off, avail - off, depth + 1, changed);
+        uint64_t used = adt_walk(p + off, avail - off, depth + 1, changed, apply);
         if (!used) return 0;
         off += used;
     }
@@ -259,7 +261,7 @@ static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, u
             const char *cname = adt_node_name(child, avail - (cur_off + off));
             if (cname && !strcmp(cname, name)) { cur = child; cur_off += off; found = 1; break; }
             int dummy = 0;
-            uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy);
+            uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy, 0);
             if (!child_size) return NULL;
             off += child_size;
         }
@@ -393,7 +395,7 @@ static void dump_arm_io(uint8_t *root, uint64_t avail) {
         uint8_t *child = arm_io + off;
         const char *name = adt_node_name(child, aavail - off);
         int dummy = 0;
-        uint64_t csize = adt_walk(child, aavail - off, 0, &dummy);
+        uint64_t csize = adt_walk(child, aavail - off, 0, &dummy, 0);
         if (!csize) break;
         fprintf(stderr, "hengevm: device tree:   /arm-io/%s", name ? name : "?");
         dump_words(child, csize, "reg", 4);
@@ -613,7 +615,7 @@ static int has_sep_child(uint8_t *arm_io) {
         const char *cname = adt_node_name(child, avail - off);
         if (cname && !strcmp(cname, "sep")) return 1;
         int dummy = 0;
-        uint64_t child_size = adt_walk(child, avail - off, 0, &dummy);
+        uint64_t child_size = adt_walk(child, avail - off, 0, &dummy, 0);
         if (!child_size) return 1;
         off += child_size;
     }
@@ -767,7 +769,7 @@ static int sep_firmware_declared(void) {
 static int patch_final(void) {
     if (final_adt) {
         int ch = 0;
-        adt_walk(ram + final_off, final_len, 0, &ch);
+        adt_walk(ram + final_off, final_len, 0, &ch, 1);
         /* SEP node injection (HV_SEP): AppleSEPKeyStore only probes a SEP the device tree names. One
            attempt, and only for a tree boot_args named (ba_len_slot), because a grown tree must update
            that length or the kernel reads a truncated tree. */
@@ -796,7 +798,7 @@ static int patch_final(void) {
                         fprintf(stderr, "hengevm: device tree: SEP node injected; boot_args tree length now %llu bytes\n",
                                 (unsigned long long)written);
                         int dummy = 0;
-                        adt_walk(ram + final_off, final_len, 0, &dummy);
+                        adt_walk(ram + final_off, final_len, 0, &dummy, 0);
                     }
                 }
             }
@@ -816,7 +818,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         n = hv_dt_fixup_blob(b, len);
     } else {
         int ch = 0;
-        if (!adt_walk(b, len, 0, &ch)) return 0; /* neither an FDT blob nor an ADT */
+        if (!adt_walk(b, len, 0, &ch, 1)) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;
     }
@@ -921,6 +923,42 @@ static void patch_name_in_place(uint64_t off) {
     fprintf(stderr, "hengevm: device tree: patched product-name in place at RAM +%llx\n", (unsigned long long)off);
 }
 
+/* The final tree is not always one boot_args names. On macOS 27's installer and recovery stages
+   (field log, 2026-12-09: five boots, the tree found on one of them) no readable boot_args names
+   an ADT, the scan sees no FDT magic because the tree is an ADT, and only the product name's
+   string is anchored. Patching that string alone leaves a Mac whose name says one thing while its
+   model, serial, board serial and UUID are still the stock VirtualMac2,1 ones — a different machine
+   from the one the previous boot showed, and the machine identity is what account, FileVault and
+   activation state are tied to. Every identity property is in the same ADT, so find the node that
+   owns the string, check that it is the boot tree (/product's product-name, /arm-io beside it), and
+   rewrite the whole identity in place. Values only: the tree keeps its size and address, so no
+   length has to be published. */
+static int patch_adt_containing(uint64_t hoff) {
+    uint64_t floor = hoff > (1u << 21) ? hoff - (1u << 21) : 0; /* a boot tree is under 1 MB */
+    for (uint64_t r = hoff & ~3ull; r > floor; r -= 4) {
+        uint32_t nprop = le32(ram + r), nchild = le32(ram + r + 4);
+        if (!nprop || nprop > 256 || !nchild || nchild > 256) continue;
+        int dummy = 0;
+        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0);
+        if (!span || span > ram_size - r || r + span <= hoff) continue;
+        uint8_t *product = adt_find_path(ram + r, span, "/product", NULL);
+        uint32_t psz = 0;
+        if (!product) continue;
+        const uint8_t *name = adt_prop_value(product, span - (uint64_t)(product - (ram + r)),
+                                             "product-name", &psz);
+        if (name != ram + hoff) continue;
+        if (!adt_find_path(ram + r, span, "/arm-io", NULL)) continue;
+        int changed = 0;
+        adt_walk(ram + r, span, 0, &changed, 1);
+        fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
+                "naming it): rewrote %d identity string%s in place\n", (unsigned long long)r,
+                (unsigned long long)span, changed, changed == 1 ? "" : "s");
+        total_changed += changed;
+        return 1;
+    }
+    return 0;
+}
+
 static void find_by_string(void) {
     if (have_final) return;
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
@@ -949,6 +987,7 @@ static void find_by_string(void) {
             break;
         }
         if (found) return;
+        if (patch_adt_containing(hoff)) return; /* the tree itself, found by the name it carries */
         if (hits <= 3)
             fprintf(stderr, "hengevm: device tree: no tree magic before the string at +%llx; patching the string\n",
                     (unsigned long long)hoff);

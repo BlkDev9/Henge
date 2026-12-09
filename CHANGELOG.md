@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The whole identity goes into a tree no boot_args names
+- A five-boot `HV_SEP=1` field log (2026-12-09, macOS 27 and a Sonoma 14 guest) shows the SEP gate
+  working: macOS 27's `mBoot-20457` tree carries `/chosen sepfw-load-at-boot=0` and keeps its 573,440
+  bytes, the Sonoma `iBoot-10151` tree carries `1` and gets the node. No boot of either guest touched
+  the mailbox.
+- The same log shows the identity rewrite missing the tree on the macOS 27 installer stages: no
+  boot_args was found, the scan saw no FDT magic (the tree is an ADT), and only the product-name
+  string was patched. The guest then ran as "Mac mini" with the stock `VirtualMac2,1` model, serial
+  and UUID — a different Mac from the one the previous boot showed, and macOS ties account, FileVault
+  and activation state to that identity.
+- `dt_fixup` now walks back from the product-name string to the ADT that owns it — checked to be
+  `/product`'s `product-name`, with `/arm-io` beside it — and rewrites the whole identity in place:
+  serial, board serial, model, model number, system ID and the name. Values only, so the tree keeps
+  its size and address and no boot_args length has to change. `test_dt_fixup` covers a 4 MB RAM with
+  no boot_args and no FDT magic.
+
 ### The SEP node goes in only when the firmware declares an enclave
 - Third full `HV_SEP=1` boot (`8ba7180`, macOS 27): the guest ran for two minutes, reached its setup
   screen, hammered `aes`, `gic`, the PCIe window and the GPU, and still never touched `0x30250000`
