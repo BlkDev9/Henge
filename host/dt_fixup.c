@@ -44,6 +44,7 @@ static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an F
    tell boot_args its new size, and whether the one attempt has been made. */
 static uint8_t *ba_len_slot;
 static int sep_tried;
+static int sep_decl = -1; /* cached answer from /chosen: -1 until the final tree is held */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 
@@ -701,6 +702,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     final_off = final_len = 0;
     ba_len_slot = NULL;
     sep_tried = 0;
+    sep_decl = -1;
     arm_io_dumped = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
@@ -726,6 +728,41 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     return active;
 }
 
+/* Whether the firmware itself says it loaded Secure Enclave firmware at boot, from the /chosen node:
+   a real Mac's carries `sepfw-load-at-boot = 1` (with `effective-security-mode-sep`), the boot tree of
+   a board with no enclave does not. A node that names a SEP nothing on the board can answer is worse
+   than no node at all: the guest then believes the machine has an enclave it can never reach, and the
+   first SEP request fails. So the node goes in only when the firmware declares one. The answer is
+   cached: the same /chosen is read once, and logged once, per machine. */
+static int sep_firmware_declared(void) {
+    if (sep_decl >= 0) return sep_decl;
+    uint8_t *chosen = adt_find_path(ram + final_off, final_len, "/chosen", NULL);
+    uint32_t lsz = 0, msz = 0;
+    const uint8_t *load = NULL, *mode = NULL;
+    if (chosen) {
+        uint64_t avail = ram_size - (uint64_t)(chosen - ram);
+        load = adt_prop_value(chosen, avail, "sepfw-load-at-boot", &lsz);
+        mode = adt_prop_value(chosen, avail, "effective-security-mode-sep", &msz);
+    }
+    if (!chosen) {
+        fprintf(stderr, "hengevm: device tree: the tree has no /chosen: the firmware declares no SEP, no SEP node\n");
+        return sep_decl = 0;
+    }
+    if (!load || !lsz) {
+        fprintf(stderr, "hengevm: device tree: /chosen has no sepfw-load-at-boot: this board declares no SEP "
+                        "firmware, no SEP node\n");
+        return sep_decl = 0;
+    }
+    uint32_t loaded = lsz >= 4 ? le32(load) : load[0];
+    if (mode && msz >= 4)
+        fprintf(stderr, "hengevm: device tree: /chosen sepfw-load-at-boot=%u, effective-security-mode-sep=%u: %s SEP node\n",
+                loaded, le32(mode), loaded ? "adding the" : "not adding a");
+    else
+        fprintf(stderr, "hengevm: device tree: /chosen sepfw-load-at-boot=%u: %s SEP node\n", loaded,
+                loaded ? "adding the" : "not adding a");
+    return sep_decl = loaded != 0;
+}
+
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
     if (final_adt) {
@@ -734,7 +771,7 @@ static int patch_final(void) {
         /* SEP node injection (HV_SEP): AppleSEPKeyStore only probes a SEP the device tree names. One
            attempt, and only for a tree boot_args named (ba_len_slot), because a grown tree must update
            that length or the kernel reads a truncated tree. */
-        if (want_sep() && !sep_tried) {
+        if (want_sep() && !sep_tried && sep_firmware_declared()) {
             uint8_t *arm_io = adt_find_path(ram + final_off, final_len, "/arm-io", NULL);
             if (arm_io && !has_sep_child(arm_io)) {
                 sep_tried = 1;

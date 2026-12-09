@@ -441,9 +441,12 @@ static void s_setenv(const char *name, const char *val) {
     else setenv(name, val, 1);
 #endif
 }
-/* Builds a minimal ADT (root -> arm-io -> console) at ram+tree_off, a synthetic
-   boot_args at ram+ba_off naming it, and returns the tree's length. */
-static uint64_t build_sep_test_env(uint8_t *ram, uint64_t size, uint64_t tree_off, uint64_t ba_off) {
+/* Builds a minimal ADT (root -> chosen, arm-io -> console) at ram+tree_off, a synthetic
+   boot_args at ram+ba_off naming it, and returns the tree's length. sepfw is the value of
+   /chosen's sepfw-load-at-boot, or -1 to leave that property out: the firmware's own word on
+   whether this board has a SEP. */
+static uint64_t build_sep_test_env(uint8_t *ram, uint64_t size, uint64_t tree_off, uint64_t ba_off,
+                                   int sepfw) {
     uint8_t *t = ram + tree_off;
     uint32_t o = 0;
     #define SPROP(dst, off, nm, val, vl) do { \
@@ -452,12 +455,18 @@ static uint64_t build_sep_test_env(uint8_t *ram, uint64_t size, uint64_t tree_of
         uint32_t _s = (vl); memcpy((dst) + (off), &_s, 4); (off) += 4; \
         memcpy((dst) + (off), val, (vl)); (off) += ((vl) + 3) & ~3u; \
     } while (0)
-    uint32_t one = 1;
-    memcpy(t, &one, 4); memcpy(t + 4, &one, 4); o = 8;
+    uint32_t one = 1, two = 2, zero = 0;
+    memcpy(t, &one, 4); memcpy(t + 4, &two, 4); o = 8;
     SPROP(t, o, "name", "root\0", 5);
+    uint32_t cnprop = sepfw < 0 ? 1 : 2;
+    memcpy(t + o, &cnprop, 4); memcpy(t + o + 4, &zero, 4); o += 8;
+    SPROP(t, o, "name", "chosen\0", 7);
+    if (sepfw >= 0) {
+        uint32_t v = (uint32_t)sepfw;
+        SPROP(t, o, "sepfw-load-at-boot", &v, 4);
+    }
     memcpy(t + o, &one, 4); memcpy(t + o + 4, &one, 4); o += 8;
     SPROP(t, o, "name", "arm-io\0", 7);
-    uint32_t zero = 0;
     memcpy(t + o, &one, 4); memcpy(t + o + 4, &zero, 4); o += 8;
     SPROP(t, o, "name", "console\0", 8);
     uint64_t len = o;
@@ -482,7 +491,7 @@ static void test_sep_injection(void) {
     uint8_t *ram = calloc(1, size);
     CHECK(ram != NULL);
     if (!ram) return;
-    uint64_t len = build_sep_test_env(ram, size, tree_off, ba_off);
+    uint64_t len = build_sep_test_env(ram, size, tree_off, ba_off, 1);
     s_setenv("HV_SEP", NULL);
     /* Unlike the fork, start() is active only when it has something to do; a name stands in for the
        identity rewrite that would normally keep the scan running, so this still exercises "HV_SEP off". */
@@ -500,7 +509,7 @@ static void test_sep_injection(void) {
     ram = calloc(1, size);
     CHECK(ram != NULL);
     if (!ram) return;
-    len = build_sep_test_env(ram, size, tree_off, ba_off);
+    len = build_sep_test_env(ram, size, tree_off, ba_off, 1);
     s_setenv("HV_SEP", "1");
     CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
     hv_dt_fixup_poll();
@@ -533,6 +542,38 @@ static void test_sep_injection(void) {
     CHECK(memmem(ram + tree_off, slot, "tz1-size-set", 12));
     hv_dt_fixup_poll(); /* a second pass: sep exists now, no further injection */
     CHECK(memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* The firmware's word decides: sepfw-load-at-boot = 0 means this board has no enclave, so the
+       tree stays exactly as iBoot built it and boot_args keeps its length. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    len = build_sep_test_env(ram, size, tree_off, ba_off, 0);
+    s_setenv("HV_SEP", "1");
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    hv_dt_fixup_poll();
+    CHECK(!memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
+    slot = 0;
+    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
+    CHECK(slot == len);
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* And no declaration at all is the same answer: no enclave, no node. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    len = build_sep_test_env(ram, size, tree_off, ba_off, -1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    hv_dt_fixup_poll();
+    CHECK(!memmem(ram + tree_off, size - tree_off, "iop-sep,vpiop", 14));
+    slot = 0;
+    for (int i = 0; i < 8; i++) slot |= (uint64_t)ram[ba_off + 104 + i] << (8 * i);
+    CHECK(slot == len);
     hv_dt_fixup_stop();
     s_setenv("HV_SEP", NULL);
     free(ram);

@@ -46,6 +46,19 @@ mailbox: **`iop-sep,vpiop`**, at the same `0x30250000`, one 16-byte queue in eac
 single edge line at INTID `0x34`, driven on the guest side by XNU's `AppleVPIOP`. That is what the
 node and `devices/sep.c` carry now.
 
+**Field result (2026-12-09).** A third full `HV_SEP=1` boot (`8ba7180`) ran for two minutes, reached
+setup, and again never touched the mailbox — with a correct `reg`, a working `ranges` translation and a
+valid `interrupts` property. The iBoot banner says why: `Local boot, Board 0x20 (vma2ap)/Rev 0x0`.
+`Board 0x20` is `VirtualMac2,1`, whose boot firmware is `AVPBooter.vmapple2`, and a vma2 guest has no
+Secure Enclave: Apple ships `AVPSEPBooter` only for `vresearch1`, and the vma2 kernel's keystore is
+`AppleVPKeyStore`, without a SEP (vmapple-cli research notes, `kernelcache.release.vma2`). The tree
+agrees — its `/arm-io` has no IOP node of any kind, no `aop`, `ans`, `smc` or `sep`, because the
+virtual board's kernel is built without those drivers. So neither wrapper shape could ever bind: the
+node was not the variable, the platform is. The injection now reads `/chosen`'s `sepfw-load-at-boot`
+(the board's own statement that it loaded SE firmware; `1` on a real Mac) and adds the node only when
+that is non-zero, logging the value once per boot. An enclave on this VM needs the `vresearch1`
+platform, not another property.
+
 Two consequences, and they decide the whole plan:
 
 1. **The device tree needs a new node**, injected by us. `dt_fixup.c` today can only

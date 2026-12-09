@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The SEP node goes in only when the firmware declares an enclave
+- Third full `HV_SEP=1` boot (`8ba7180`, macOS 27): the guest ran for two minutes, reached its setup
+  screen, hammered `aes`, `gic`, the PCIe window and the GPU, and still never touched `0x30250000`
+  (`sep: the guest stopped without ever touching the mailbox`). Its iBoot banner names the board:
+  `Local boot, Board 0x20 (vma2ap)/Rev 0x0` — Apple's virtual Mac, `VirtualMac2,1`, the platform whose
+  boot firmware is `AVPBooter.vmapple2`. The `iop-sep,vpiop` mailbox belongs to `vresearch1`, the board
+  Apple ships `AVPSEPBooter` for; a vma2 guest has no SEP at all (public research on
+  `kernelcache.release.vma2`: "the guest's keystore is AppleVPKeyStore, without a SEP"). Its `/arm-io`
+  has no IOP node of any kind — no `aop`, `ans`, `smc` or `sep` — because the virtual board's kernel is
+  built without those drivers. Two node shapes (ascwrap, then vpiop) with a correct `reg`, a correct
+  `ranges` translation and a valid `interrupts` property produced the identical result, which is what a
+  platform with no client for the node looks like, not a node with a wrong property.
+- So the injection now asks the firmware first: `/chosen`'s `sepfw-load-at-boot` (`1` on a real Mac,
+  beside `effective-security-mode-sep`) is the board's own statement that it loaded SE firmware. The
+  value is logged once each boot (`/chosen sepfw-load-at-boot=0, effective-security-mode-sep=…`), and
+  the node is added only when it is non-zero. Without it the tree stays exactly as iBoot built it, and
+  `test_dt_fixup` covers both answers plus a tree with no `sepfw-load-at-boot` at all.
+- What this does not do: give the vma2 guest an enclave. Nothing can, from the device tree — the guest
+  has no SEP driver to bind one. A working enclave needs the `vresearch1` platform (its own boot
+  firmware, `AVPSEPBooter`, and a SEP core), which this build does not boot.
+
 ### A guest restart no longer kills Henge, and the SEP node looks like a Mac's
 - The crash report in `henge-prev.log` (`HV_SEP=1`, macOS 27, `eb59e53`) is a SIGSEGV in
   `hv_dt_fixup_poll` on its scan thread, right after `guest requested restart on cpu 0`: the guest's
