@@ -87,11 +87,17 @@ enum MachineIdentity {
         return nil
     }
 
+    /// The name macOS shows for a model the picker offers. About This Mac's title comes from
+    /// the tree's product-name; changing only the identifier left it saying the old Mac's name.
+    static func productName(for model: String?) -> String? {
+        model.flatMap { chosen in models.first { $0.identifier == chosen }?.name }
+    }
+
     /// Hands the choice to the engine. Call before henge_vm_boot or henge_vm_resume.
     static func apply(_ mac: VirtualMac) {
         let serial = mac.serial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
         let usable = problem(serial) == nil && !serial.isEmpty
-        henge_vm_set_machine_identity(usable ? serial : nil, mac.model)
+        henge_vm_set_machine_identity(usable ? serial : nil, mac.model, productName(for: mac.model))
     }
 }
 

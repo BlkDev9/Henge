@@ -2,9 +2,35 @@ import AppKit
 import Foundation
 import Darwin
 
-private func diagnostic(_ message: String) {
+/* The companion is started by the sharing helper with its standard I/O on /dev/null, so NSLog
+   alone left no trace a person could read: a companion that never started, or died before its
+   first NSLog, looked identical to one that was never launched. The same directory the sharing
+   helper writes helper.log in is used here, and each line is flushed before the next, so a
+   companion run by hand in Terminal leaves the line even if macOS kills it a moment later. */
+private let helperLogPath = (NSHomeDirectory() as NSString)
+    .appendingPathComponent("Library/Application Support/Henge/helper.log")
+
+private func helperLog(_ message: String) {
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm:ss"
+    let data = Data("\(clock.string(from: Date())) touch: \(message)\n".utf8)
+    let files = FileManager.default
+    let folder = (helperLogPath as NSString).deletingLastPathComponent
+    try? files.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    if let size = (try? files.attributesOfItem(atPath: helperLogPath))?[.size] as? NSNumber,
+       size.intValue > 256 * 1024 {
+        try? files.removeItem(atPath: helperLogPath)
+    }
+    if !files.fileExists(atPath: helperLogPath) { files.createFile(atPath: helperLogPath, contents: nil) }
+    if let file = FileHandle(forWritingAtPath: helperLogPath) {
+        try? file.seekToEnd()
+        try? file.write(contentsOf: data)
+        try? file.close()
+    }
     NSLog("Henge touch: %@", message)
 }
+
+private func diagnostic(_ message: String) { helperLog(message) }
 
 private struct Command: Decodable {
     let version: Int
@@ -23,6 +49,9 @@ private struct Command: Decodable {
 @main
 private enum TouchAgent {
     @MainActor static func main() {
+        // Before AppKit: a reason this process cannot start is the one line that was missing.
+        helperLog("launching pid \(getpid()), parent \(getppid()), macOS "
+            + ProcessInfo.processInfo.operatingSystemVersionString)
         // USB publication callbacks need the main CFRunLoop as well as the
         // main actor used by contact handling.
         let application = NSApplication.shared
@@ -96,7 +125,13 @@ private enum TouchAgent {
                                 state.reason = error.localizedDescription
                             }
                         }
-                    } else { state.failure = 3; state.reason = "this Mac is older than 27.2" }
+                    } else {
+                        // Said once in the helper's own log: on a guest older than 27.2 the
+                        // honest answer is this sentence, not a companion that says nothing.
+                        state.failure = 3; state.reason = "this Mac is older than 27.2"
+                        diagnostic("native touch needs macOS 27.2; this Mac is "
+                            + ProcessInfo.processInfo.operatingSystemVersionString)
+                    }
                 }
                 if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
                     (command.usb != true && !AXIsProcessTrusted())) {

@@ -333,8 +333,8 @@ static void test_identity_props(void) {
 
 /* iBoot's serial-number as one machine's tree carried it: eight characters and then bytes the
    firmware never set, in a slot with room for a real serial -- what a guest printed as
-   "C02D5T2M" followed by symbols. It is replaced; a slot too short for the value cannot take it
-   and keeps its bytes. */
+   "C02D5T2M" followed by symbols. It is replaced; a slot too short for the value grows in the
+   buffer boot_args publishes, so the guest reads the whole chosen serial. */
 static void test_identity_short_serial(void) {
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     static const uint8_t stub[64] = {'C', '0', '2', 'D', '5', 'T', '2', 'M', 0x91, 0x24, 0x20, 0xc3, 0x9c, 0x21};
@@ -353,7 +353,9 @@ static void test_identity_short_serial(void) {
     CHECK(memcmp(adt + len_off, id.serial, strlen(id.serial)) == 0); /* the whole serial, not eight characters */
     for (uint32_t i = 13; i < 64; i++) CHECK(adt[len_off + i] == 0); /* and nothing after it */
     CHECK(!memmem(adt, apos, "C02D5T2M", 8));
-    /* A slot that cannot hold twelve characters is left as it was. */
+    /* A slot too short for the chosen serial grows in the buffer boot_args published: the rest
+       of the tree moves along, and the guest reads the whole serial instead of the firmware's
+       eight characters and the next property's name. */
     apos = 0;
     memset(adt, 0, sizeof adt);
     a_u32(1);
@@ -361,8 +363,55 @@ static void test_identity_short_serial(void) {
     a_prop_bytes("serial-number", stub, 8);
     hv_dt_fixup_set_identity(&id);
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    CHECK(memcmp(adt + 44, stub, 8) == 0);
+    CHECK(hv_dt_fixup_tree(0, sizeof adt) == 1); /* the whole buffer is the room it may use */
+    CHECK(adt[40] == 11);                        /* the property's size, now eleven bytes */
+    CHECK(memcmp(adt + 44, id.serial, strlen(id.serial) + 1) == 0);
+    CHECK(!memmem(adt, sizeof adt, "C02D5T2M", 8));
+    /* Growing the slot moves the rest of the tree along: the properties after it still line up
+       and are patched too. */
+    static const uint8_t other[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(3);
+    a_u32(0);
+    a_prop_bytes("serial-number", stub, 8);
+    a_prop("mlb-serial-number", "C0212345678901234\0", 18);
+    a_prop_bytes("system-id", other, 16);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, sizeof adt) == 1);
+    CHECK(memcmp(adt + 44, id.serial, strlen(id.serial) + 1) == 0);
+    CHECK(memmem(adt, sizeof adt, id.mlb, strlen(id.mlb)));
+    CHECK(memmem(adt, sizeof adt, id.uuid, 16));
+}
+
+static void build_tree_adt(void);
+
+/* A tree whose product name is already the chosen one (iBoot on a Sonoma guest builds it that
+   way) has no stock string to anchor on. Its serial-number property is the anchor. */
+static void test_identity_by_serial_anchor(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6161, mac, NULL);
+    uint64_t size = 4 << 20, off = 0x1f004; /* neither page nor 16-byte aligned */
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint8_t *name = memmem(adt, apos, "Apple Virtual Machine 1", 22);
+    CHECK(name != NULL);
+    if (name) { /* the name is already the chosen one */
+        memset(name, 0, 24);
+        memcpy(name, "iMac", 5);
+    }
+    memcpy(ram + off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    hv_dt_fixup_poll(); /* no stock name, no boot_args, no FDT magic: serial-number is the anchor */
+    CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
+    CHECK(!memmem(ram, size, "C02XXXXXXXXX", 12));
+    hv_dt_fixup_stop();
+    free(ram);
 }
 
 static void test_identity_binary_slot(void) {
@@ -500,6 +549,7 @@ static void test_adt_by_string(void) {
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
+    test_identity_by_serial_anchor();
     test_identity_binary_slot();
     test_identity_fdt();
     test_both();

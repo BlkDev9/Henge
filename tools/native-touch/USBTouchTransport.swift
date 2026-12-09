@@ -139,6 +139,10 @@ final class USBTouchTransport {
         return state
     }
 
+    // NSScreen.touchCapabilities is macOS 27 and later. Without this annotation the whole
+    // companion fails to compile against the macOS 15 deployment target, and the bundle the
+    // installer carries is then an older one (or none), which is why it never logged a thing.
+    @available(macOS 27.0, *)
     func start(displayID: CGDirectDisplayID) async throws {
         guard #available(macOS 27.2, *),
               let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else {

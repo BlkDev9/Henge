@@ -42,6 +42,12 @@ static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
+static uint64_t final_span; /* the held ADT's walked size; a short slot can grow it */
+/* A tree found by boot_args sits in a buffer whose size the firmware published, so a value too
+   long for its slot can grow in place. These say which buffer a patch may grow, and by how much. */
+static uint8_t *grow_root;
+static uint64_t grow_span, grow_room;
+static double property_scan_at; /* find_by_property's throttle, reset for each new machine */
 
 static double now(void) {
     struct timespec ts;
@@ -87,14 +93,36 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
    followed by symbols (`C02D5T2M` then `ё$ æ≥;…`) -- the printable-string test below left that
    alone, so that is the value a Mac reported. A slot too short for the value is said once and left.
    The check is only for the log: what is written is this machine's identity either way. */
-static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const char *want) {
+static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const char *want, uint32_t *grown) {
     uint32_t wl = (uint32_t)strlen(want) + 1;
     if (len < wl) {
+        /* iBoot sometimes writes an eight-character serial into a slot only that big: a guest then
+           prints those characters and whatever follows them in the tree, often the next property's
+           name, as the serial. A tree found by boot_args publishes the buffer's size, so move the
+           rest of the tree along and take the extra bytes from that buffer's slack. */
+        uint32_t oldpad = (len + 3) & ~3u, newpad = (wl + 3) & ~3u;
+        uint64_t delta = (uint64_t)newpad - oldpad;
+        uint64_t at = grow_root ? (uint64_t)(data - grow_root) : 0;
+        if (!grow_root || at + oldpad > grow_span || grow_span + delta > grow_room || delta > 64) {
+            if (!diag) {
+                diag = 1;
+                fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; leaving it\n", prop, len, want);
+            }
+            return 0;
+        }
+        memmove(grow_root + at + newpad, grow_root + at + oldpad, grow_span - (at + oldpad));
+        const uint8_t size_le[4] = {(uint8_t)wl, (uint8_t)(wl >> 8), (uint8_t)(wl >> 16), (uint8_t)(wl >> 24)};
+        memcpy(data - 4, size_le, 4); /* the property's size field, just before its value */
+        memcpy(data, want, wl);
+        memset(data + wl, 0, newpad - wl);
+        grow_span += delta;
         if (!diag) {
             diag = 1;
-            fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; leaving it\n", prop, len, want);
+            fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; grew it to %u\n",
+                    prop, len, want, wl);
         }
-        return 0;
+        if (grown) *grown = wl;
+        return 1;
     }
     if (memcmp(data, want, wl) == 0) return 0; /* already this machine's */
     if (!diag) {
@@ -115,15 +143,15 @@ static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const
 }
 
 /* The identity properties, by name, in one place: the ADT walk and the FDT walk both use it. */
-static int identity_prop(const char *name, uint8_t *data, uint32_t len) {
+static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t *grown) {
     if (!id_active) return 0;
-    if (!strcmp(name, "serial-number")) return replace_identity(data, len, name, identity.serial);
-    if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb);
+    if (!strcmp(name, "serial-number")) return replace_identity(data, len, name, identity.serial, grown);
+    if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb, grown);
     /* The part number System Information shows beside the model identifier. The firmware's tree
        may leave it as a reference into its own configuration ("syscfg/Mod#/..."), which no guest
        reads as a model number, so it is replaced by name like the serials. */
     if (!strcmp(name, "model-number") && identity.model_number[0])
-        return replace_identity(data, len, name, identity.model_number);
+        return replace_identity(data, len, name, identity.model_number, grown);
     if (!strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;
@@ -161,15 +189,16 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         uint32_t size = le32(p + off + 32) & 0x7fffffff;
         off += 36;
         if (size > avail - off) return 0;
+        uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
             if (want_model[0] && !strcmp(name, "model"))
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
             else
-                *changed += identity_prop(name, p + off, size);
+                *changed += identity_prop(name, p + off, size, &taken);
         }
-        off += (size + 3) & ~3u;
+        off += (taken + 3) & ~3u;
     }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
@@ -307,7 +336,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
         } else {
-            changed += identity_prop(pname, data, len);
+            changed += identity_prop(pname, data, len, NULL);
         }
     }
     return changed;
@@ -340,7 +369,9 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
        identity this machine started with. */
     int have_identity = identity.serial[0] || identity.mlb[0] || identity.uuid[0];
     id_active = have_identity ? 1 : 0;
-    final_off = final_len = 0;
+    final_off = final_len = final_span = 0;
+    grow_root = NULL;
+    property_scan_at = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -364,11 +395,30 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     return active;
 }
 
+/* Patch an ADT, measuring it first so a value can grow within `room` bytes of root (0: only the
+   tree's own span, so nothing outside it can move). Returns strings changed, or -1 for no tree. */
+static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out) {
+    int dummy = 0;
+    uint64_t span = adt_walk(root, avail, 0, &dummy, 0);
+    if (!span) return -1;
+    if (!room) room = span;
+    grow_root = root;
+    grow_span = span;
+    grow_room = room;
+    int changed = 0;
+    adt_walk(root, avail, 0, &changed, 1);
+    if (span_out) *span_out = grow_span;
+    grow_root = NULL;
+    return changed;
+}
+
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
     if (final_adt) {
-        int ch = 0;
-        adt_walk(ram + final_off, final_len, 0, &ch, 1);
+        uint64_t span = final_span;
+        int ch = adt_patch(ram + final_off, final_len, final_len, &span);
+        if (ch < 0) return 0;
+        final_span = span;
         return ch;
     }
     return hv_dt_fixup_blob(ram + final_off, final_len);
@@ -382,10 +432,12 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     if (is_dtb(b, len)) {
         n = hv_dt_fixup_blob(b, len);
     } else {
-        int ch = 0;
-        if (!adt_walk(b, len, 0, &ch, 1)) return 0; /* neither an FDT blob nor an ADT */
+        uint64_t span = 0;
+        int ch = adt_patch(b, len, len, &span);
+        if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;
+        final_span = span;
     }
     have_final = 1;
     final_off = offset;
@@ -509,8 +561,13 @@ static int patch_adt_containing(uint64_t hoff) {
                                              "product-name", &psz);
         if (name != ram + hoff) continue;
         if (!adt_find_path(ram + r, span, "/arm-io", NULL)) continue;
-        int changed = 0;
-        adt_walk(ram + r, span, 0, &changed, 1);
+        /* A tree found by its name has no published buffer size. iBoot's tree buffers carry a few
+           kilobytes more than the tree itself, so a short serial may use a little of that; values
+           that already fit never touch a byte past the tree. */
+        uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
+        uint64_t after = span;
+        int changed = adt_patch(ram + r, room, room, &after);
+        if (changed < 0) changed = 0;
         fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
                 "naming it): rewrote %d identity string%s in place\n", (unsigned long long)r,
                 (unsigned long long)span, changed, changed == 1 ? "" : "s");
@@ -518,6 +575,65 @@ static int patch_adt_containing(uint64_t hoff) {
         return 1;
     }
     return 0;
+}
+
+/* The same backward walk, but anchored by a property name rather than a value: a tree whose
+   product name is not the stock one still carries serial-number and the rest. */
+static int patch_adt_containing_prop(uint64_t hoff) {
+    uint64_t floor = hoff > (1u << 21) ? hoff - (1u << 21) : 0;
+    for (uint64_t r = hoff & ~3ull; r > floor; r -= 4) {
+        uint32_t nprop = le32(ram + r), nchild = le32(ram + r + 4);
+        if (!nprop || nprop > 256 || !nchild || nchild > 256) continue;
+        int dummy = 0;
+        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0);
+        if (!span || hoff < r || hoff >= r + span) continue;
+        if (!adt_find_path(ram + r, span, "/product", NULL) ||
+            !adt_find_path(ram + r, span, "/arm-io", NULL)) continue;
+        uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
+        uint64_t after = span;
+        int changed = adt_patch(ram + r, room, room, &after);
+        if (changed < 0) changed = 0;
+        fprintf(stderr, "hengevm: device tree: an ADT at RAM +%llx (%llu bytes) carries serial-number; "
+                "rewrote %d identity string%s in place\n", (unsigned long long)r,
+                (unsigned long long)span, changed, changed == 1 ? "" : "s");
+        total_changed += changed;
+        return 1;
+    }
+    return 0;
+}
+
+/* The magic of an FDT whose strings block holds the hit. */
+static int patch_fdt_containing(uint64_t hoff) {
+    uint64_t floor = hoff > (1u << 20) ? hoff - (1u << 20) : 0;
+    for (uint64_t b = hoff & ~3ull; b > floor; b -= 4) {
+        const uint8_t *c = ram + b;
+        if (c[0] != 0xd0 || c[1] != 0x0d || c[2] != 0xfe || c[3] != 0xed) continue;
+        if (!is_dtb(c, ram_size - b) || b + be32(c + 4) <= hoff) continue;
+        hv_dt_fixup_tree(b, be32(c + 4));
+        return 1;
+    }
+    return 0;
+}
+
+/* A tree is not always found by its product name: iBoot on a Sonoma guest builds one whose name
+   is already the chosen one, while its serial, board serial, model number and UUID are still the
+   firmware's. Every one of those trees has a serial-number property, so its name anchors the tree
+   even when no stock string is left. */
+static void find_by_property(void) {
+    double t = now();
+    if (t - property_scan_at < 1) return; /* the scan repeats; this need not run on each pass */
+    property_scan_at = t;
+    static const char marker[] = "serial-number";
+    uint64_t pos = 0;
+    int hits = 0;
+    while (pos + sizeof marker <= ram_size && hits < 8) {
+        const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
+        if (!hit) break;
+        uint64_t hoff = (uint64_t)(hit - ram);
+        hits++;
+        if (patch_fdt_containing(hoff) || patch_adt_containing_prop(hoff)) return;
+        pos = hoff + sizeof marker;
+    }
 }
 
 static void find_by_string(void) {
@@ -555,6 +671,7 @@ static void find_by_string(void) {
         patch_name_in_place(hoff);
         pos = hoff + nlen;
     }
+    find_by_property();
 }
 
 /* One scan pass. Runs on the background thread (or, in tests, inline). */

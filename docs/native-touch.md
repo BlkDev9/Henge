@@ -82,10 +82,14 @@ find it.
 
 Those lines also go to `~/Library/Application Support/Henge/helper.log` (cut at 256 KB),
 which the set up command prints when the companion is missing: the unified log had the
-reason and nothing showed it. Every companion exit is recorded there with its exit status
-or the signal that ended it — a companion macOS killed is a signal, a crash of its own is a
-status — and a companion that would not launch at all is recorded with the reason macOS
-gave for refusing it, which is the case "it never starts" usually is.
+reason and nothing showed it. The companion writes them itself, from its first instruction
+and before AppKit starts, so a companion run by hand in Terminal always leaves the
+"launching" line and its macOS version, and one macOS kills a moment later still leaves it.
+Every companion exit is recorded there with its exit status or the signal that ended it — a
+companion macOS killed is a signal, a crash of its own is a status — and a companion that
+would not launch at all is recorded with the reason macOS gave for refusing it, which is the
+case "it never starts" usually is. Native touch needs macOS 27.2; on an older Mac the
+companion says so in one line instead of failing without a word.
 
 ## Behaviour
 
