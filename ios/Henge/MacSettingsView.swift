@@ -205,9 +205,7 @@ struct MacSettingsView: View {
                 .pickerStyle(.segmented)
                 Picker("Resolution", selection: resolutionChoice) {
                     Text("Default").tag("default")
-                    if Device.isPad || selectedAspect == "wide" {
-                        Text("Retina").tag("retina")
-                    }
+                    Text("Retina").tag("retina")
                     Text("Performance").tag("performance")
                 }
                 .pickerStyle(.segmented)
@@ -369,8 +367,7 @@ struct MacSettingsView: View {
     /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
-        let retina = Device.isPad || selectedAspect == "wide" ? "Retina draws each pixel twice, at half the desktop size: sharper and slower. " : ""
-        return "\(mac.screen.width) × \(mac.screen.height). This \(Device.name) keeps the shape macOS fills without bars; 16:9 is the classic widescreen shape. \(retina)Performance renders about 30% fewer pixels, for speed. Changes apply the next time this Mac starts."
+        return "\(mac.screen.width) × \(mac.screen.height). This device keeps the shape macOS fills without bars; 16:9 is the classic widescreen shape. Retina draws each pixel twice, at half the desktop size: sharper and slower. Performance renders about 30% fewer pixels, for speed. Changes apply the next time this Mac starts."
     }
 
     /// The serial is saved as typed and checked by identityProblem.
@@ -433,12 +430,9 @@ struct MacSettingsView: View {
         return "default"
     }
 
-    /// Choosing a shape keeps the resolution; choosing a resolution keeps the shape. A resolution
-    /// this device cannot show at its own shape (Retina on an iPhone) falls back to Default.
+    /// Choosing a shape keeps the resolution; choosing a resolution keeps the shape.
     private func setAspect(_ aspect: String) {
-        var resolution = selectedResolution
-        if aspect == "device", resolution == "retina", !Device.isPad { resolution = "default" }
-        setScreen(aspect: aspect, resolution: resolution)
+        setScreen(aspect: aspect, resolution: selectedResolution)
     }
 
     private func setResolution(_ resolution: String) {

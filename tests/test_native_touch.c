@@ -143,6 +143,21 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
 
+    // A geometry change while the companion sets up releases contacts but keeps the
+    // epoch: moving it there threw a healthy setup away and left the log saying
+    // "mapping accepted", then "did not answer" for ever. A ready session still
+    // replugs, as before.
+    e = hv_native_touch_enable(1);
+    next(); /* the companion takes the command */
+    assert(hv_native_touch_reset() == e);
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING);
+    hv_native_touch_report(e, HV_TOUCH_READY);
+    assert(hv_native_touch_status() == HV_TOUCH_READY);
+    assert(hv_native_touch_reset() != e);
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING);
+    hv_native_touch_enable(0);
+    assert(hv_native_touch_status() == HV_TOUCH_OFF);
+
     // Exercise the real guest HTTP endpoints and their status validation.
     char directory[] = "/tmp/henge-touch-test-XXXXXX"; assert(mkdtemp(directory));
     char socket_path[108]; snprintf(socket_path, sizeof socket_path, "%s/s", directory);

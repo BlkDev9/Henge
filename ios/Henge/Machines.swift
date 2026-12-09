@@ -17,7 +17,7 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// The size macOS is told its screen is. Macs made before this was a choice have none: 16:9.
     var screenWidth: Int?
     var screenHeight: Int?
-    /// Use the iPad's native panel resolution and Retina density.
+    /// Use this device's native panel resolution and Retina density (iPad or iPhone).
     var retina: Bool?
     /// 16:9 at Retina density instead of the panel's shape: any device, and never together with `retina`.
     var retinaWide: Bool?
@@ -33,7 +33,9 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var serial: String?
     /// The model identifier it reports ("Mac13,1"), chosen in its settings. nil: the ECID's own.
     var model: String?
-    var isRetina: Bool { retinaWide == true || (Device.isPad && (retina ?? false)) }
+    /// Retina is the panel's own pixels at this device's shape, on an iPad or an iPhone, or a
+    /// 16:9 screen at twice 1920 × 1080. Both are a choice now, on every device.
+    var isRetina: Bool { retinaWide == true || (retina ?? false) }
     var screen: (width: Int, height: Int) {
         if retinaWide == true { return Device.retinaWidescreen }
         return isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080)
