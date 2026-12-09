@@ -22,6 +22,9 @@ enum Device {
         return (1600, Int((Double(fit.height) * 5 / 6 / 8).rounded()) * 8)
     }
 
+    /// 16:9 at the performance size: the same fewer pixels, in the widescreen shape.
+    static var performanceWidescreen: (width: Int, height: Int) { (1600, 900) }
+
     /// The panel itself, on its side: every physical pixel, and its real size in mm so that macOS
     /// sees a Retina density and draws at 2x (looks like half the pixels, sharp as the iPad's own UI).
     /// Every iPad with an M chip is 264 ppi.

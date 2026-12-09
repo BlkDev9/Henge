@@ -54,8 +54,23 @@ struct VirtualMac: Identifiable, Codable, Hashable {
 /// The two identity fields a Mac can be given: the serial it reports and its model identifier.
 /// Both go through the engine at boot, which writes them into the guest's device tree.
 enum MachineIdentity {
-    /// The models Henge can boot: each is one whose firmware and device tree it knows.
-    static let models = ["Mac13,1", "Macmini9,1", "iMac21,1"]
+    /// One model the Mac can report: the identifier macOS reads as its model (`hw.model`) and the name
+    /// the settings show beside it.
+    struct Model: Identifiable {
+        let identifier: String
+        let name: String
+        var id: String { identifier }
+        var label: String { "\(name) (\(identifier))" }
+    }
+
+    /// The models the Mac can report: the three its machine identifier picks from, and the 2026
+    /// 14-inch MacBook Pro with the PROLED XDR display (`Mac17,13`).
+    static let models = [
+        Model(identifier: "Mac13,1", name: "Mac Studio"),
+        Model(identifier: "Macmini9,1", name: "Mac mini"),
+        Model(identifier: "iMac21,1", name: "iMac 24-inch"),
+        Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch"),
+    ]
 
     /// Why a serial cannot be used, or nil if it can: 10 to 12 letters and digits, without I or O,
     /// the shape Apple's own serials have. Empty means the machine identifier's own.

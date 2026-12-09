@@ -25,7 +25,6 @@ struct MacSettingsView: View {
                 processorsSection
                 soundSection
                 aboutSection
-                identitySection
                 screenSection
                 storageSection
                 DeskHeading("Manage")
@@ -160,45 +159,31 @@ struct MacSettingsView: View {
         }
     }
 
-    /// The About This Mac card.
+    /// The About This Mac card: what the Mac says it is, and the serial and model it says it with.
+    /// The identity choices sit here, as one picker: the device Henge runs on, the model its machine
+    /// identifier makes, or one of the models in MachineIdentity. macOS keeps the identity it was
+    /// installed with, so they are chosen before the first start.
     private var aboutSection: some View {
         VStack(spacing: 0) {
             DeskHeading("About This Mac")
             VStack(alignment: .leading, spacing: 12) {
-                Toggle(isOn: reportsHostIdentity) {
-                    Text("Report this \(Device.name)").font(.system(size: 16))
+                Picker("Identity", selection: identityChoice) {
+                    Text("From the machine identifier").tag("")
+                    Text("This device").tag(Self.deviceIdentity)
+                    ForEach(MachineIdentity.models) { Text($0.label).tag($0.identifier) }
                 }
-                Text(reportedIdentity)
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                if mac.reportHostIdentity == true {
-                    Toggle(isOn: reportsHostModelID) {
-                        Text("Also report a model identifier").font(.system(size: 16))
-                    }
-                    Text(modelReport)
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                }
-            }
-            .padding(17)
-            .deskCard()
-        }
-    }
-
-    /// The Identity card: the serial and model this Mac reports, instead of the ones its machine
-    /// identifier makes. macOS keeps the identity it was installed with, so they are chosen before
-    /// the first start.
-    private var identitySection: some View {
-        VStack(spacing: 0) {
-            DeskHeading("Identity")
-            VStack(alignment: .leading, spacing: 12) {
                 TextField("Serial", text: serialText)
                     .font(.system(size: 16, design: .monospaced))
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
                     .submitLabel(.done)
                     .onSubmit(save)
-                Picker("Model", selection: modelChoice) {
-                    Text("From the machine identifier").tag("")
-                    ForEach(MachineIdentity.models, id: \.self) { Text($0).tag($0) }
+                if mac.reportHostIdentity == true {
+                    Toggle(isOn: reportsHostModelID) {
+                        Text("Also report a model identifier").font(.system(size: 16))
+                    }
+                    Text(modelReport)
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 Text(identitySummary)
                     .font(.system(size: 13)).foregroundStyle(identityProblem == nil ? Desk.dim : Desk.bad)
@@ -213,16 +198,17 @@ struct MacSettingsView: View {
         VStack(spacing: 0) {
             DeskHeading("Screen")
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Screen", selection: screenChoice) {
-                    if Device.isPad {
+                Picker("Shape", selection: aspectChoice) {
+                    Text("This device").tag("device")
+                    Text("16:9").tag("wide")
+                }
+                .pickerStyle(.segmented)
+                Picker("Resolution", selection: resolutionChoice) {
+                    Text("Default").tag("default")
+                    if Device.isPad || selectedAspect == "wide" {
                         Text("Retina").tag("retina")
                     }
-                    Text("16:9 Retina").tag("wideRetina")
-                    if Device.isPad {
-                        Text("Performance").tag("performance")
-                        Text("Fit this \(Device.name)").tag("fit")
-                    }
-                    Text("16:9").tag("wide")
+                    Text("Performance").tag("performance")
                 }
                 .pickerStyle(.segmented)
                 Text(screenSummary)
@@ -347,24 +333,17 @@ struct MacSettingsView: View {
     }
 
     /// The memory figure and the Memory stepper's value, in GB. The stepper takes an explicitly typed Binding, for the
-    /// same reason as screenChoice: get/set closures passed inline make the whole call one big inference.
+    /// same reason as aspectChoice: get/set closures passed inline make the whole call one big inference.
     private var memoryGBShown: Int { mac.ramMB / 1024 }
     private var memoryGB: Binding<Int> {
         Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
     }
 
-    /// The three toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
+    /// The two toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
     /// expression whose type the compiler has to work out around the label closure.
     private var soundOn: Binding<Bool> {
         Binding(get: { mac.soundEnabled ?? true }, set: {
             mac.soundEnabled = $0
-            save()
-        })
-    }
-    private var reportsHostIdentity: Binding<Bool> {
-        Binding(get: { mac.reportHostIdentity ?? false }, set: {
-            mac.reportHostIdentity = $0
-            if !$0 { mac.reportHostModelID = false }
             save()
         })
     }
@@ -373,7 +352,7 @@ struct MacSettingsView: View {
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for
-    /// the reason given on reportedIdentity.
+    /// the reason given on screenSummary.
     private var modelReport: String {
         "Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model."
     }
@@ -386,65 +365,98 @@ struct MacSettingsView: View {
         Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } })
     }
 
-    /// The paragraph under the Screen picker: the size, what 16:9 Retina costs in pixels and speed, the iPad-only note
-    /// on Performance, and when the change takes effect. Hoisted for the same reason as reportedIdentity: as one
+    /// The paragraph under the Screen pickers: the size they make, what Retina and Performance cost,
+    /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
-        let performance = Device.isPad ? "Performance renders about 30% fewer pixels. " : ""
-        return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
+        let retina = Device.isPad || selectedAspect == "wide" ? "Retina draws each pixel twice, at half the desktop size: sharper and slower. " : ""
+        return "\(mac.screen.width) × \(mac.screen.height). This \(Device.name) keeps the shape macOS fills without bars; 16:9 is the classic widescreen shape. \(retina)Performance renders about 30% fewer pixels, for speed. Changes apply the next time this Mac starts."
     }
 
-    /// The Identity card's two fields: the serial is saved as typed and checked by identityProblem;
-    /// the picker's empty tag is "no choice", the ECID's own model.
+    /// The serial is saved as typed and checked by identityProblem.
     private var serialText: Binding<String> {
         Binding(get: { mac.serial ?? "" }, set: { mac.serial = $0.isEmpty ? nil : $0 })
     }
-    private var modelChoice: Binding<String> {
-        Binding(get: { mac.model ?? "" }, set: { mac.model = $0.isEmpty ? nil : $0; save() })
+
+    /// The identity picker's tag for the device Henge runs on, where the "Report this iPad" toggle
+    /// used to be.
+    private static let deviceIdentity = "device"
+
+    /// The identity picker: its empty tag is "no choice" (the machine identifier's own model), the
+    /// device tag turns on reportHostIdentity, and anything else is a model identifier.
+    private var identityChoice: Binding<String> {
+        Binding(get: {
+            if mac.reportHostIdentity == true { return Self.deviceIdentity }
+            return mac.model ?? ""
+        }, set: { choice in
+            mac.reportHostIdentity = choice == Self.deviceIdentity
+            if choice != Self.deviceIdentity { mac.reportHostModelID = false }
+            mac.model = (choice.isEmpty || choice == Self.deviceIdentity) ? nil : choice
+            save()
+        })
     }
 
-    /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
-    /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
-    /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
-    private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
+    /// The two Screen pickers' selections, as explicitly typed Binding<String>. Built inline, their
+    /// get/set closures cost Swift 6's type checker more than it will spend inferring Binding's Value
+    /// through a Picker (MacSettingsView.swift:136, "unable to type-check this expression in
+    /// reasonable time").
+    private var aspectChoice: Binding<String> { Binding(get: { selectedAspect }, set: setAspect) }
+    private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
     private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
-    /// What the Identity card says: the serial's problem if it has one, else what the fields do.
+    /// What the card says: the serial's problem if it has one, else what the identity choices do.
     /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
     /// inside is what timed the type checker out before.
     private var identitySummary: String {
         if let problem = identityProblem { return problem }
-        return "The serial and model this Mac reports. Empty means the one its machine identifier makes. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
+        return "\"This device\" makes About This Mac report the \(Device.name) Henge runs on, its name and chip, as \"Report this \(Device.name)\" did. \"From the machine identifier\" reports the model that identifier makes; any other choice reports that model and the serial below. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
     }
 
-    /// Which segment the Mac's screen is on: the value side of screenChoice.
-    private var selectedScreen: String {
-        if mac.retinaWide == true { return "wideRetina" }
+    /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three
+    /// performance sizes have a width of their own (1600), so the size tells shape and resolution
+    /// apart without another stored field.
+    private var selectedAspect: String {
+        if mac.retinaWide == true { return "wide" }
+        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
+        if mac.screen.width == Device.performanceWidescreen.width,
+           mac.screen.height == Device.performanceWidescreen.height { return "wide" }
+        return "device"
+    }
+
+    /// Which resolution segment the Mac's screen is on: the value side of resolutionChoice.
+    private var selectedResolution: String {
+        if mac.retinaWide == true { return "retina" }
         if mac.isRetina { return "retina" }
         if mac.screen.width == Device.performanceScreen.width,
            mac.screen.height == Device.performanceScreen.height { return "performance" }
-        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-        return "fit"
+        if mac.screen.width == Device.performanceWidescreen.width,
+           mac.screen.height == Device.performanceWidescreen.height { return "performance" }
+        return "default"
     }
 
-    /// What choosing a Screen segment writes: the retina flags, then the size the segment names.
-    private func setScreen(_ choice: String) {
-        mac.retinaWide = choice == "wideRetina"
-        mac.retina = choice == "retina"
-        switch choice {
-        case "retina", "wideRetina": break
-        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-        case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+    /// Choosing a shape keeps the resolution; choosing a resolution keeps the shape. A resolution
+    /// this device cannot show at its own shape (Retina on an iPhone) falls back to Default.
+    private func setAspect(_ aspect: String) {
+        var resolution = selectedResolution
+        if aspect == "device", resolution == "retina", !Device.isPad { resolution = "default" }
+        setScreen(aspect: aspect, resolution: resolution)
+    }
+
+    private func setResolution(_ resolution: String) {
+        setScreen(aspect: selectedAspect, resolution: resolution)
+    }
+
+    /// What choosing shape and resolution writes: the retina flags, then the size that pair names.
+    /// Retina is the panel's own pixels at this device's shape, or 3840 × 2160 at 16:9.
+    private func setScreen(aspect: String, resolution: String) {
+        mac.retinaWide = aspect == "wide" && resolution == "retina"
+        mac.retina = aspect == "device" && resolution == "retina"
+        switch (aspect, resolution) {
+        case ("wide", "default"): (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+        case ("wide", "performance"): (mac.screenWidth, mac.screenHeight) = Device.performanceWidescreen
+        case ("device", "performance"): (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
         default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         }
         save()
-    }
-
-    /// "The Mac says it is <name>[ with the <chip> chip]. Changes apply the next time this Mac starts." Built here,
-    /// outside the view body: inlined into Text's interpolation as one expression, Swift 6's type checker gave up on
-    /// it ("the compiler is unable to type-check this expression in reasonable time").
-    private var reportedIdentity: String {
-        let chip = Device.chipName.map { " with the \($0) chip" } ?? ""
-        return "The Mac says it is \(Device.marketingName)\(chip). Changes apply the next time this Mac starts."
     }
 
     private func save() {
