@@ -198,16 +198,17 @@ struct MacSettingsView: View {
         VStack(spacing: 0) {
             DeskHeading("Screen")
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Screen", selection: screenChoice) {
-                    if Device.isPad {
+                Picker("Shape", selection: aspectChoice) {
+                    Text("This device").tag("device")
+                    Text("16:9").tag("wide")
+                }
+                .pickerStyle(.segmented)
+                Picker("Resolution", selection: resolutionChoice) {
+                    Text("Default").tag("default")
+                    if Device.isPad || selectedAspect == "wide" {
                         Text("Retina").tag("retina")
                     }
-                    Text("16:9 Retina").tag("wideRetina")
-                    if Device.isPad {
-                        Text("Performance").tag("performance")
-                        Text("Fit this \(Device.name)").tag("fit")
-                    }
-                    Text("16:9").tag("wide")
+                    Text("Performance").tag("performance")
                 }
                 .pickerStyle(.segmented)
                 Text(screenSummary)
@@ -332,7 +333,7 @@ struct MacSettingsView: View {
     }
 
     /// The memory figure and the Memory stepper's value, in GB. The stepper takes an explicitly typed Binding, for the
-    /// same reason as screenChoice: get/set closures passed inline make the whole call one big inference.
+    /// same reason as aspectChoice: get/set closures passed inline make the whole call one big inference.
     private var memoryGBShown: Int { mac.ramMB / 1024 }
     private var memoryGB: Binding<Int> {
         Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
@@ -364,12 +365,12 @@ struct MacSettingsView: View {
         Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } })
     }
 
-    /// The paragraph under the Screen picker: the size, what 16:9 Retina costs in pixels and speed, the iPad-only note
-    /// on Performance, and when the change takes effect. Hoisted for the same reason as identitySummary: as one
+    /// The paragraph under the Screen pickers: the size they make, what Retina and Performance cost,
+    /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
-        let performance = Device.isPad ? "Performance renders about 30% fewer pixels. " : ""
-        return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
+        let retina = Device.isPad || selectedAspect == "wide" ? "Retina draws each pixel twice, at half the desktop size: sharper and slower. " : ""
+        return "\(mac.screen.width) × \(mac.screen.height). This \(Device.name) keeps the shape macOS fills without bars; 16:9 is the classic widescreen shape. \(retina)Performance renders about 30% fewer pixels, for speed. Changes apply the next time this Mac starts."
     }
 
     /// The serial is saved as typed and checked by identityProblem.
@@ -395,10 +396,12 @@ struct MacSettingsView: View {
         })
     }
 
-    /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
-    /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
-    /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
-    private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
+    /// The two Screen pickers' selections, as explicitly typed Binding<String>. Built inline, their
+    /// get/set closures cost Swift 6's type checker more than it will spend inferring Binding's Value
+    /// through a Picker (MacSettingsView.swift:136, "unable to type-check this expression in
+    /// reasonable time").
+    private var aspectChoice: Binding<String> { Binding(get: { selectedAspect }, set: setAspect) }
+    private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
     private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
     /// What the card says: the serial's problem if it has one, else what the identity choices do.
     /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
@@ -408,24 +411,49 @@ struct MacSettingsView: View {
         return "\"This device\" makes About This Mac report the \(Device.name) Henge runs on, its name and chip, as \"Report this \(Device.name)\" did. \"From the machine identifier\" reports the model that identifier makes; any other choice reports that model and the serial below. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
     }
 
-    /// Which segment the Mac's screen is on: the value side of screenChoice.
-    private var selectedScreen: String {
-        if mac.retinaWide == true { return "wideRetina" }
+    /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three
+    /// performance sizes have a width of their own (1600), so the size tells shape and resolution
+    /// apart without another stored field.
+    private var selectedAspect: String {
+        if mac.retinaWide == true { return "wide" }
+        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
+        if mac.screen.width == Device.performanceWidescreen.width,
+           mac.screen.height == Device.performanceWidescreen.height { return "wide" }
+        return "device"
+    }
+
+    /// Which resolution segment the Mac's screen is on: the value side of resolutionChoice.
+    private var selectedResolution: String {
+        if mac.retinaWide == true { return "retina" }
         if mac.isRetina { return "retina" }
         if mac.screen.width == Device.performanceScreen.width,
            mac.screen.height == Device.performanceScreen.height { return "performance" }
-        if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-        return "fit"
+        if mac.screen.width == Device.performanceWidescreen.width,
+           mac.screen.height == Device.performanceWidescreen.height { return "performance" }
+        return "default"
     }
 
-    /// What choosing a Screen segment writes: the retina flags, then the size the segment names.
-    private func setScreen(_ choice: String) {
-        mac.retinaWide = choice == "wideRetina"
-        mac.retina = choice == "retina"
-        switch choice {
-        case "retina", "wideRetina": break
-        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-        case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+    /// Choosing a shape keeps the resolution; choosing a resolution keeps the shape. A resolution
+    /// this device cannot show at its own shape (Retina on an iPhone) falls back to Default.
+    private func setAspect(_ aspect: String) {
+        var resolution = selectedResolution
+        if aspect == "device", resolution == "retina", !Device.isPad { resolution = "default" }
+        setScreen(aspect: aspect, resolution: resolution)
+    }
+
+    private func setResolution(_ resolution: String) {
+        setScreen(aspect: selectedAspect, resolution: resolution)
+    }
+
+    /// What choosing shape and resolution writes: the retina flags, then the size that pair names.
+    /// Retina is the panel's own pixels at this device's shape, or 3840 × 2160 at 16:9.
+    private func setScreen(aspect: String, resolution: String) {
+        mac.retinaWide = aspect == "wide" && resolution == "retina"
+        mac.retina = aspect == "device" && resolution == "retina"
+        switch (aspect, resolution) {
+        case ("wide", "default"): (mac.screenWidth, mac.screenHeight) = (1920, 1080)
+        case ("wide", "performance"): (mac.screenWidth, mac.screenHeight) = Device.performanceWidescreen
+        case ("device", "performance"): (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
         default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         }
         save()

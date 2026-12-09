@@ -52,6 +52,14 @@ Every change keeps its original author in the git history.
   tree through `host/dt_fixup.c`. macOS keeps the identity it was installed with, so they are set
   before the first start; resetting the identity clears them.
 
+### The Screen card has a shape and a resolution
+- The five screen segments became two pickers: shape (*This device* or *16:9*) and resolution
+  (*Default*, *Retina* or *Performance*). Every pair has a size: This device and 16:9 are 1920 wide
+  as before, Retina is the panel's own pixels at this device's shape or 3840 × 2160 at 16:9, and
+  Performance is the same fewer pixels at either shape (1600 wide). Retina at this device's shape is
+  an iPad-only choice, as before; the choice is stored in the same fields, so existing Macs keep
+  the screen they had.
+
 ### A guest restart no longer kills Henge
 - The crash report in `henge-prev.log` (macOS 27, `eb59e53`) is a SIGSEGV in
   `hv_dt_fixup_poll` on its scan thread, right after `guest requested restart on cpu 0`: the guest's
