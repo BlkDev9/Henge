@@ -40,7 +40,7 @@ static _Atomic int active; /* the scan thread reads it; stop() clears it from th
 static _Atomic int scan_busy; /* 1 while the scan thread is inside a pass; stop() waits for it, so the RAM the
                                  thread reads is never freed under it (a guest restart tore the machine down
                                  while the thread still scanned -> SIGSEGV in hv_dt_fixup_poll) */
-static int total_changed, diag;
+static int total_changed, diag, identity_logged;
 static double started, last_pass;
 static uint64_t tracked[8];
 static int ntracked;
@@ -95,7 +95,8 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
    followed by symbols (`C02D5T2M` then `ё$ æ≥;…`) -- the printable-string test below left that
    alone, so that is the value a Mac reported. A slot too short for the value is said once and left.
    The check is only for the log: what is written is this machine's identity either way. */
-static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const char *want, uint32_t *grown) {
+static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const char *want, uint32_t *grown,
+                            int may_truncate) {
     uint32_t wl = (uint32_t)strlen(want) + 1;
     if (len < wl) {
         /* iBoot sometimes writes an eight-character serial into a slot only that big: a guest then
@@ -106,6 +107,21 @@ static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const
         uint64_t delta = (uint64_t)newpad - oldpad;
         uint64_t at = grow_root ? (uint64_t)(data - grow_root) : 0;
         if (!grow_root || at + oldpad > grow_span || grow_span + delta > grow_room || delta > 64) {
+            /* No room to grow. A serial slot iBoot made eight bytes wide then keeps the
+               firmware's bytes, and the guest prints them and the next property's name as
+               the serial (Sonoma, 2026-12-09). A NUL-terminated prefix is still a string. */
+            if (may_truncate && len >= 2) {
+                uint32_t take = len - 1;
+                memcpy(data, want, take);
+                data[take] = 0;
+                if (!diag) {
+                    diag = 1;
+                    fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; wrote \"%.*s\"\n",
+                            prop, len, want, (int)take, want);
+                }
+                if (grown) *grown = len;
+                return 1;
+            }
             if (!diag) {
                 diag = 1;
                 fprintf(stderr, "hengevm: device tree: %s is %u bytes, too short for \"%s\"; leaving it\n", prop, len, want);
@@ -147,13 +163,13 @@ static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const
 /* The identity properties, by name, in one place: the ADT walk and the FDT walk both use it. */
 static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t *grown) {
     if (!id_active) return 0;
-    if (!strcmp(name, "serial-number")) return replace_identity(data, len, name, identity.serial, grown);
-    if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb, grown);
+    if (!strcmp(name, "serial-number")) return replace_identity(data, len, name, identity.serial, grown, 1);
+    if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb, grown, 1);
     /* The part number System Information shows beside the model identifier. The firmware's tree
        may leave it as a reference into its own configuration ("syscfg/Mod#/..."), which no guest
        reads as a model number, so it is replaced by name like the serials. */
     if (!strcmp(name, "model-number") && identity.model_number[0])
-        return replace_identity(data, len, name, identity.model_number, grown);
+        return replace_identity(data, len, name, identity.model_number, grown, 0);
     if (!strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;
@@ -181,11 +197,14 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         if (size > avail - off) return 0;
         uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
-            if (want_model[0] && !strcmp(name, "model"))
-                *changed += patch_real ? replace_identity(p + off, size, name, want_model, &taken)
+            /* target-type is the model identifier macOS 27's System Information shows
+               ("Model Identifier"), beside the root model that hw.model reads. Both are
+               this machine's model, so both follow the choice. */
+            if (want_model[0] && (!strcmp(name, "model") || !strcmp(name, "target-type")))
+                *changed += patch_real ? replace_identity(p + off, size, name, want_model, &taken, 0)
                                        : replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
-                *changed += patch_real ? replace_identity(p + off, size, name, want_name, &taken)
+                *changed += patch_real ? replace_identity(p + off, size, name, want_name, &taken, 0)
                                        : replace(p + off, size, STOCK_NAME, want_name);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
@@ -238,6 +257,48 @@ static const uint8_t *adt_prop_value(const uint8_t *p, uint64_t avail, const cha
         off += (size + 3) & ~3u;
     }
     return NULL;
+}
+
+/* Say what the machine's tree holds for the identity, once: the next log then shows which
+   property a guest reads a value from, instead of leaving it to guesswork. */
+static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) {
+    if (depth > 64 || avail < 8 || *left <= 0) return;
+    uint32_t nprop = le32(p), nchild = le32(p + 4);
+    if (nprop > 4096 || nchild > 4096) return;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop && *left > 0; i++) {
+        if (off + 36 > avail) return;
+        const char *name = (const char *)(p + off);
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return;
+        static const char *wanted[] = {"model", "target-type", "product-name", "serial-number",
+                                       "mlb-serial-number", "model-number", "system-id"};
+        for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
+            if (strcmp(name, wanted[k])) continue;
+            char value[25];
+            uint32_t n = 0;
+            while (n < size && n < sizeof value - 1 && p[off + n] >= 0x20 && p[off + n] <= 0x7e) {
+                value[n] = (char)p[off + n];
+                n++;
+            }
+            value[n] = 0;
+            fprintf(stderr, "hengevm: device tree:   %s = \"%s\" (%u bytes)\n", name, value, size);
+            (*left)--;
+            break;
+        }
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < nchild && *left > 0; i++) {
+        if (off >= avail) return;
+        uint64_t before = off;
+        log_identity_node(p + off, avail - off, depth + 1, left);
+        int dummy = 0;
+        uint64_t used = adt_walk(p + off, avail - off, 0, &dummy, 0);
+        if (!used) return;
+        off += used;
+        if (off <= before) return;
+    }
 }
 
 /* Find a node by path (for "/arm-io"): the first child at each step whose name matches. */
@@ -319,12 +380,12 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         p += (len + 3) & ~3u;
         if (p > stop) break;
         const char *pname = (const char *)(strings + nameoff);
-        if (depth == 1 && want_model[0] && !strcmp(pname, "model")) {
-            int r = patch_real ? replace_identity(data, len, pname, want_model, NULL)
+        if (want_model[0] && (depth == 1 ? !strcmp(pname, "model") : !strcmp(pname, "target-type"))) {
+            int r = patch_real ? replace_identity(data, len, pname, want_model, NULL, 0)
                                : replace(data, len, STOCK_MODEL, want_model);
             if (r) changed += r;
         } else if (depth == 2 && in_product && want_name[0] && !strcmp(pname, "product-name")) {
-            int r = patch_real ? replace_identity(data, len, pname, want_name, NULL)
+            int r = patch_real ? replace_identity(data, len, pname, want_name, NULL, 0)
                                : replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
         } else {
@@ -350,7 +411,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = 0;
     patch_real = 0;
-    active = total_changed = ntracked = have_final = final_adt = diag = 0;
+    active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
     memset(&identity, 0, sizeof identity);
     if (id_ready) {
@@ -433,6 +494,11 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         adt = 1;
         n = ch;
         final_span = span;
+        if (!identity_logged) {
+            identity_logged = 1;
+            int left = 8;
+            log_identity_node(b, len, 0, &left);
+        }
     }
     have_final = 1;
     final_off = offset;
