@@ -394,13 +394,7 @@ struct MacSettingsView: View {
         return "\(mac.screen.width) × \(mac.screen.height). 16:9 Retina is 16:9 drawn at 2x (3840 × 2160, the same 1920 × 1080 desktop with four times the pixels): sharper and slower. \(performance)Changes apply the next time this Mac starts."
     }
 
-    /// The Screen picker's selection, as an explicitly typed Binding<String>.
-    /// (Declared after the Identity bindings above; the layout of the file is otherwise unchanged.) Built inline, its get/set closures cost
-    /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
-    /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
-    private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
-
-    /// The Identity card's two fields. The serial is saved as typed and checked by identityProblem;
+    /// The Identity card's two fields: the serial is saved as typed and checked by identityProblem;
     /// the picker's empty tag is "no choice", the ECID's own model.
     private var serialText: Binding<String> {
         Binding(get: { mac.serial ?? "" }, set: { mac.serial = $0.isEmpty ? nil : $0 })
@@ -408,6 +402,11 @@ struct MacSettingsView: View {
     private var modelChoice: Binding<String> {
         Binding(get: { mac.model ?? "" }, set: { mac.model = $0.isEmpty ? nil : $0; save() })
     }
+
+    /// The Screen picker's selection, as an explicitly typed Binding<String>. Built inline, its get/set closures cost
+    /// Swift 6's type checker more than it will spend inferring Binding's Value through the Picker
+    /// (MacSettingsView.swift:136, "unable to type-check this expression in reasonable time").
+    private var screenChoice: Binding<String> { Binding(get: { selectedScreen }, set: setScreen) }
     private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
     /// What the Identity card says: the serial's problem if it has one, else what the fields do.
     /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
