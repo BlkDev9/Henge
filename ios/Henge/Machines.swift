@@ -69,7 +69,7 @@ enum MachineIdentity {
         Model(identifier: "Mac13,1", name: "Mac Studio"),
         Model(identifier: "Macmini9,1", name: "Mac mini"),
         Model(identifier: "iMac21,1", name: "iMac 24-inch"),
-        Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch (M5 Pro or M5 Max)"),
+        Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch"),
     ]
 
     /// Why a serial cannot be used, or nil if it can: 10 to 12 letters and digits, without I or O,
