@@ -31,7 +31,7 @@ struct SessionView: View {
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
     @AppStorage("henge.cursor.scale") private var cursorScale = Device.isPad ? 1 : 3
     @AppStorage("henge.cursor.sharp") private var sharpCursor = true
-    @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
+    @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
     @State private var zoomed = false
@@ -221,7 +221,6 @@ struct SessionView: View {
             VolumeClicks.shared.start()
         }
         .onDisappear {
-            nativeTouch.stop()
             UIApplication.shared.isIdleTimerDisabled = false
             QuickActions.clear()
             zoomFollowing?.cancel()
@@ -268,7 +267,7 @@ struct SessionView: View {
                 .transition(.opacity)
                 .allowsHitTesting(false)
         } else if showWallpaperTip {
-            Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
+            Label("For more speed, give this Mac a still wallpaper.", systemImage: "speedometer")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.leading)
@@ -395,8 +394,6 @@ struct SessionView: View {
                 Spacer()
                 tool("info.circle", "Details") { showDetails = true }
                 Spacer()
-                tool("pause.fill", "Pause") { pauseTapped() }
-                Spacer()
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
             }
             .padding(.horizontal, 22)
@@ -406,39 +403,6 @@ struct SessionView: View {
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
-        trackpadPanel(layout)
-    }
-
-    private func trackpadPanel(_ layout: Layout) -> some View {
-        let compact = layout.pad.height < 260
-        return VStack(spacing: 0) {
-            ZStack {
-                Trackpad()
-                if compact {
-                    Text("Trackpad").font(.system(size: 14)).foregroundStyle(Desk.faint).allowsHitTesting(false)
-                } else {
-                    VStack(spacing: 6) {
-                        hint("Drag", "to move")
-                        hint("Tap", "to click")
-                        hint("Hold, then drag", "to grab")
-                        hint("Two fingers", "to scroll")
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-            Rectangle().fill(Desk.hairline).frame(height: 0.5)
-            HStack(spacing: 0) {
-                MouseButton(title: "Click", button: 0)
-                Rectangle().fill(Desk.hairline).frame(width: 0.5)
-                MouseButton(title: "Right-click", button: 1)
-            }
-            .frame(height: compact ? 50 : 70)
-        }
-        .background(Desk.card)
-        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
-        .frame(width: layout.pad.width, height: layout.pad.height)
-        .position(x: layout.pad.midX, y: layout.pad.midY)
     }
 
     private func hint(_ strong: String, _ rest: String) -> some View {
@@ -464,6 +428,7 @@ struct SessionView: View {
         revealHintsShown += 1
         showRevealHint = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
@@ -644,7 +609,7 @@ struct SessionView: View {
                     .pickerStyle(.menu)
                     if macPointer == .touchscreen {
                         Toggle("Native touch (experimental)", isOn: $nativeTouch.requested)
-                        Text("Requires macOS 27.2 or later and the updated Henge sharing helper. Allow Local Network for Henge Sharing Agent if macOS asks. If unavailable, the screen continues to work as a trackpad.")
+                        Text("Requires macOS 27.2 or later and the updated Henge sharing helper. Allow Local Network for Henge Sharing Agent if macOS asks. If unavailable, the screen continues to work as single touch.")
                             .font(.footnote).foregroundStyle(.secondary)
                         switch nativeTouch.status {
                         case 1: Text(helperRunning
@@ -655,7 +620,7 @@ struct SessionView: View {
                         case 4: Text("Allow Accessibility for henge-touch-agent in the Mac. Using trackpad.")
                         case 5: Text("The Mac could not connect its touchscreen. Type the Helper Update command on the Mac and try again. Using trackpad.")
                         case 6: Text("The touch helper did not respond. Retrying automatically while you use the trackpad.")
-                        default: Text("Trackpad is active. Native touch connects after you close Details.")
+                        default: Text("Native touch connects after you close Details.")
                         }
                     }
                 }
@@ -671,23 +636,12 @@ struct SessionView: View {
                          : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
-                    Text("What you copy on this iPad goes to the Mac's clipboard too, as soon as you're back in Henge; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
+                    Text("What you copy on this iPad goes to the Mac's clipboard too. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Open Settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
                 }
-                Section("Lighter macOS") {
-                    Button("Type the Lighter macOS Command") {
-                        typeDetailsCommand(Sharing.lightenCommand)
-                    }
-                    Button("Type the Undo Command") {
-                        typeDetailsCommand(Sharing.unlightenCommand)
-                    }
-                    Text("Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go, and macOS stops downloading updates by itself (look for them in System Settings, Software Update). Open Terminal on the Mac, tap the button and press Return, type the Mac's password when it asks, then log out and back in. Also turn on Reduce Motion and Reduce Transparency in the Mac's System Settings, Accessibility. Undo puts it back, apart from the wallpaper. Needs the Mac's keyboard layout to be U.S.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                SequoiaAudioSection(typeCommand: typeDetailsCommand)
                 Section("Log") {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(log.enumerated()), id: \.offset) { _, line in
@@ -716,7 +670,7 @@ struct SessionView: View {
         switch state {
         case .nominal: return "Normal"
         case .fair: return "Warm"
-        case .serious: return "Hot — performance reduced"
+        case .serious: return "Hot, performance reduced"
         case .critical: return "Critical"
         @unknown default: return "Unknown"
         }
