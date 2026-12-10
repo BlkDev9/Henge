@@ -456,7 +456,7 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         return;
     }
     for (int k = 0; k < 3; k++) {
-        uint64_t c = h >> (16 * k) & 0xffff;
+        uint64_t c = h >> (HV_WHINT_BITS * k) & ((1ull << HV_WHINT_BITS) - 1);
         if (!c) continue;
         HvTlbEntry *e = &cpu->tlb[0] + (c - 1);
         if (maps_writable(e, host_page)) e->write_tag = HV_TLB_INVALID;
@@ -646,12 +646,12 @@ static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     if (old & HV_WHINT_MANY) return;
     /* A restored entry often already has its hint. */
     for (int k = 0; k < 3; k++)
-        if (((old >> (16 * k)) & 0xffff) == mine) return;
+        if (((old >> (HV_WHINT_BITS * k)) & ((1ull << HV_WHINT_BITS) - 1)) == mine) return;
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
     for (int k = 0; k < 3; k++) {
-        uint64_t c = (old >> (16 * k)) & 0xffff;
+        uint64_t c = (old >> (HV_WHINT_BITS * k)) & ((1ull << HV_WHINT_BITS) - 1);
         if (!c || !maps_writable(&cpu->tlb[c - 1], host_page)) {
-            uint64_t now = (old & ~(0xffffull << (16 * k))) | (mine << (16 * k));
+            uint64_t now = (old & ~(((1ull << HV_WHINT_BITS) - 1) << (HV_WHINT_BITS * k))) | (mine << (HV_WHINT_BITS * k));
             __atomic_store_n(hint, now, __ATOMIC_RELAXED);
             return;
         }
@@ -788,10 +788,10 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
     if (!((page_va >> 55) & 1)) {
-        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
+        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = hv_tlb_code(slot, table);
         if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
     } else {
-        if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
+        if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
     }
     e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
@@ -1399,7 +1399,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint32_t k = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
-            uint16_t code = cpu->user_fills[i];
+            uint32_t code = cpu->user_fills[i];
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
             if (s) {

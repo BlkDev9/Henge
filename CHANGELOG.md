@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The fill lists hold a whole TLB code again
+- `HV_TLB_BITS` went to 15 some time ago, which made a TLB code (`hv_tlb_code`, the index into
+  `cpu->tlb`) need 17 bits: up to 131070 slot-major, 98303 table-major. `user_fills` and
+  `kernel_fills` were still `uint16_t`, as were the stash slots and the three code fields packed
+  into a page's write hint, so a code past 65535 wrapped onto another entry. A flush that trusts
+  the list (`hv_tlb_flush`, and the big kernel-range drop that checks the kernel list instead of
+  scanning) then cleared the wrong entry and left the entry it meant still valid, and a write
+  hint could drop the write tag of an entry that maps some other page while leaving the one it
+  meant writable onto a page that had become code.
+- `tests/test_mmu.c` said so all along and was recorded as passing: 26 failures, all in the
+  kernel-range test at offsets 0, 4 and 8191 across tables and layouts, exactly the codes that
+  wrap. Both lists and the stash slots are `uint32_t` now, the hint fields are 21 bits
+  (`HV_WHINT_BITS`, three fields and the MANY bit still fit a word), and the test's own
+  `note_fill` logs by the address's half as `tlb_fill` does, whichever table was filled.
+- `test_mmu` is 223 checks, 0 failures; `test_mem`, `test_jit`, `test_exc`, `test_classify` and
+  `test_operands` pass as before. Not run on a device.
+
 ### A paused Mac no longer comes back as the Mac it was installed as
 - A save holds the guest's RAM, and the device tree in that RAM holds the identity the Mac
   was started with. The save's key named the build, the Mac, the RAM, the CPUs and the

@@ -4,7 +4,7 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/amx.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o $(B)/trans_cache.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_surface.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/serial.o $(B)/platform.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
@@ -121,7 +121,7 @@ $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 $(B)/test_net_wait: tests/test_net_wait.c $(B)/net_wait.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(B)/test_share: tests/test_share.c $(B)/share.o
+$(B)/test_share: tests/test_share.c $(B)/share.o $(B)/native_touch.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/usb_host.o

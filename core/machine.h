@@ -24,7 +24,7 @@ typedef struct HvRam {
     uint8_t *xlating;
     uint16_t *code_quiet;
     /* Per page and CPU: up to three TLB entries (slot << 2 | table, plus 1;
-       16 bits each) that mapped the page writable, or HV_WHINT_MANY when there
+       HV_WHINT_BITS bits each) that mapped the page writable, or HV_WHINT_MANY when there
        were more. When the page becomes code only those are dropped, not a whole
        TLB scanned. */
     uint64_t *whint;     /* CPU-major: whint[cpu * npages + page], so CPUs filling the same pages write their own lines */
@@ -164,7 +164,8 @@ typedef struct HvStats {
 
 #define HV_MAX_CPUS 8
 _Static_assert(HV_MAX_CPUS <= UINT8_MAX, "block maker must hold every CPU index plus one");
-#define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
+#define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, HV_WHINT_BITS bits each */
+#define HV_WHINT_BITS 21 /* a TLB code is 17 bits since HV_TLB_BITS went to 15 (131070 max, +1); three fields and MANY fit in 64 */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
    structs around, so it lives here, by CPU index): its indirect-branch cache and
@@ -182,7 +183,7 @@ typedef struct HvTlbStash {
     uint32_t saved_gen;  /* gen when the entries were saved */
     uint32_t n;
     uint64_t used;       /* for replacing the least recently saved */
-    uint16_t *slot;      /* slot << 2 | table, as user_fills */
+    uint32_t *slot;      /* hv_tlb_code, as user_fills */
     HvTlbEntry *ent;
 } HvTlbStash;
 

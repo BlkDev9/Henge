@@ -138,12 +138,12 @@ typedef struct HvCpu {
        last user flush, so a context switch clears those instead of scanning all
        three tables. More than HV_USER_FILLS means: scan. */
 #define HV_USER_FILLS 2048
-    uint16_t user_fills[HV_USER_FILLS];
+    uint32_t user_fills[HV_USER_FILLS]; /* hv_tlb_code: 17 bits since HV_TLB_BITS went to 15, so not uint16_t */
     uint32_t nuser_fills;
     /* The same for kernel entries, so a whole-TLB flush (macOS 27 asks for hundreds a second) clears
        what was filled since the last one instead of all four tables (2 MB). More than HV_KERNEL_FILLS: all. */
 #define HV_KERNEL_FILLS 4096
-    uint16_t kernel_fills[HV_KERNEL_FILLS];
+    uint32_t kernel_fills[HV_KERNEL_FILLS];
     uint32_t nkernel_fills;
     /* ASIDs given a user id since the user half was last started over: that drop clears just these. */
 #define HV_ASID_LOG 512

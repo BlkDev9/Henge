@@ -66,8 +66,8 @@ static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int 
 /* A test pokes an entry directly; a flush that trusts the fill list (as the engine's does) must
    see it there too. */
 static void note_fill(HvCpu *cpu, uint64_t va, int table) {
-    uint16_t code = (uint16_t)hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
-    if (table == 0) {
+    uint32_t code = hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    if (!((va >> 55) & 1)) { /* tlb_fill logs by the address's half, whichever table it filled */
         if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = code;
         if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
     } else {
@@ -542,7 +542,7 @@ int main(void) {
                 HvTlbEntry *e = &cpu.tlb[slot];
                 e->read_tag = e->write_tag = va - HV_TLB_ADJ;
                 e->addend = (int64_t)((uintptr_t)host_page - va);
-                cpu.user_fills[cpu.nuser_fills++] = (uint16_t)slot;
+                cpu.user_fills[cpu.nuser_fills++] = slot;
             }
             for (int pass = 0; pass < 3; pass++) {
                 cpu.ttbr0_el1 = b;
