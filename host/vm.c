@@ -452,6 +452,16 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
     const char *model_id = c->model_id && *c->model_id ? c->model_id : id.model;
+    /* A Mac whose model has its own screen (iMac, MacBook Pro) tells macOS its display is the
+       built-in one, which turns on the built-in display's behaviour; a Mac mini or Mac Studio
+       keeps an external screen, as a real one has none. HV_DISPLAY_EXTERNAL=1 puts the old
+       external answer back. */
+    if (board.pvg) {
+        int external = getenv("HV_DISPLAY_EXTERNAL") != NULL;
+        hv_pvg_lite_set_builtin_display(!external && hv_platform_model_has_screen(model_id));
+        fprintf(stderr, "hengevm: display: %s (%s)\n",
+                hv_platform_model_has_screen(model_id) && !external ? "built-in" : "external", model_id);
+    }
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {

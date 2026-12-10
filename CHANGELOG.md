@@ -6,6 +6,51 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The display reports as the built-in one on Macs that have a screen
+- A Mac with an iMac or MacBook Pro identity (iMac21,1, Mac17,13) now tells macOS its display is
+  the machine's own rather than an external one, which turns on the built-in display's behaviour:
+  the native scaling options, the larger menu bar and the Dynamic Island. A Mac mini or Mac Studio
+  keeps an external screen, as a real one has none. `HV_DISPLAY_EXTERNAL=1` puts the old answer
+  back.
+- The guest's own driver decides this, and how it decides was read out of AppleParavirtDisplay's
+  binary in macOS 27.2.1's kernelcache: the display's shared state page carries a flag word at
+  +0x60 (bit 0: this is the Mac's own display, which makes createDisplayAttributes publish
+  "primary" and never the external property; bit 1: it is an external one -- left 0, the driver
+  publishes "external" = 1 itself), and gfx register +0x1234 carries two bits per display port
+  naming the connection's type, which start() reads whenever the negotiated protocol version's
+  feature list allows it (byte +0x31 of getAPVFeaturesForVersion, set from 0xc8 up; Henge answers
+  0xfc). Type 0 resolves to external and marks the port external; type 1 is internal and leaves it
+  alone. Both now carry the answer for a model with a screen (`devices/pvg_lite.c`,
+  `hv_platform_model_has_screen` in `devices/platform.c`), and the choice is logged at boot
+  (`host/vm.c`).
+- `tests/test_pvg_mapper.c` checks both answers on the display page and the register for the
+  external and built-in settings; `tests/test_platform.c` checks which models have a screen.
+
+### Native touch: the touchscreen negotiation is the one from 27d4e90 again
+- A guest whose helper.log (2026-12-10) showed every setup reaching the last phase and the
+  desktop never adopting the touchscreen made the touchscreen logic that had worked on that
+  Mac the baseline again: commit `27d4e90` (Sharing: start the Mac's helper at login). The
+  companion's setup is that negotiation once more -- one shared four-second window over the
+  previous touchscreen detaching, the new one attaching, the display associating it and the
+  desktop adopting it, the mapping acknowledged as soon as the device is published -- and
+  the host's session keeps its five-second window, its 0.7-second ready heartbeats, and a
+  reset that moves the epoch. The phase sentences that travelled with a failure (the host's
+  reason transport in native_touch.c and share.c, the companion's per-phase windows and
+  names, the app's Details sentence and `NativeTouchSession`'s retry budget and
+  leave-the-waiting-session-alone behaviour, and their tests) went with the logic they
+  belonged to, as did the pause-freeze of the host's touch windows.
+- Kept despite the revert: helper.log writing in the companion, the sharing agent's
+  disconnect for a stale epoch still being accepted, the install script and its login
+  auto-start system as `main` has them, the surface reset that only fires on a change of
+  the image's shape, and the pointer, scroll and descriptor-delivery work in the xHCI
+  device.
+
+### The spill file size is a dropdown
+- Engine settings has a "Spill size" dropdown for `HV_TRANS_CACHE_SPILL_MB` (Off, 256 MB,
+  512 MB, 1 GB; 256 MB as before), stored like the switches and applied the same way:
+  after the legacy `KEY=VALUE` lines, still overridden by `Documents/henge-env.txt`.
+  Stale wording that quoted measurements went out of the settings text.
+
 ### Native touch: opening the panel mid-setup no longer kills it, and each USB phase gets its own window
 - The older log where the helper was running shows the touchscreen attaching and its display
   mapping accepted, then "the Mac's touch helper did not answer" at the next epoch, over and

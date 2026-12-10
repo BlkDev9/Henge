@@ -165,6 +165,21 @@ static uint32_t display_w = 1920, display_h = 1080;
 /* The panel's real size, when known: macOS works out the pixel density from it and
    picks HiDPI (2x) for a Retina-dense panel, as on a real Mac. 0 = the old 400 mm. */
 static uint32_t display_mm_w, display_mm_h;
+/* The display reports itself as the Mac's built-in one (an iMac or MacBook Pro identity), not an
+   external one. Two places carry the answer, both read from AppleParavirtDisplay's binary in the
+   guest's kernelcache (macOS 27.2.1):
+     - gfx register +0x1234: two bits per display port naming the connection's type. Start() only
+       looks at it when the negotiated protocol version's feature list says it may (byte +0x31 of
+       getAPVFeaturesForVersion, set from 0xc8 up; Henge answers 0xfc). Type 0 resolves to external
+       and marks the port external; type 1 is internal and leaves it alone.
+     - display state page +0x60: a flag word. createDisplayAttributes publishes the IOMFB property
+       "external" = 1 whenever (word & ~2) is zero, and "primary" = the port when it is not -- so
+       bit 0 (this display is the Mac's own) keeps the external property away and marks it primary.
+   With the register left at 0 (the old behaviour) macOS sees an external display: no native
+   scaling options of a built-in panel, no larger menu bar, no Dynamic Island. */
+static int builtin_display;
+
+void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm) {
     display_mm_w = width_mm;
@@ -198,6 +213,10 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUT32(0x20, 3);
     PUTF(0x24, (float)width_mm);
     PUTF(0x28, (float)height_mm);
+    /* +0x60: the display's flags. Bit 0: this is the Mac's own display (createDisplayAttributes
+       then publishes "primary" and never the external property); bit 1: it is an external one.
+       Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
+    PUT32(0x60, builtin_display ? 1 : 0);
     PUT32(0x208, 1); /* one mode: */
     PUT32(0x210, display_h << 16 | display_w);
     {   /* m4 fork: 120 Hz on ProMotion (HV_HZ), so WindowServer animates at the panel's rate */
@@ -839,6 +858,10 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         v = __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
         break;
     case 0x122c: v = 1; break;
+    case 0x1234: /* the display ports' connection types: two bits each, port 0 first
+                    (see hv_pvg_lite_set_builtin_display) */
+        v = builtin_display ? 1 : 0;
+        break;
     default:
         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
         break;

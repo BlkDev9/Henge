@@ -42,19 +42,20 @@ static size_t serial_value(char c) {
    model slot (`host/dt_fixup.c` refuses longer ones). */
 typedef struct {
     const char *model, *product_name, *soc_name;
+    int has_screen; /* the machine has its own display: iMac, MacBook Pro; not Mac mini, Mac Studio */
 } MacProfile;
 
 static const MacProfile profiles[] = {
-    {"iMac21,1", "iMac", "Apple M1"},
-    {"Mac13,1", "Mac Studio", "Apple M1 Max"},
-    {"Macmini9,1", "Mac mini", "Apple M1"},
+    {"iMac21,1", "iMac", "Apple M1", 1},
+    {"Mac13,1", "Mac Studio", "Apple M1 Max", 0},
+    {"Macmini9,1", "Mac mini", "Apple M1", 0},
 };
 
 /* A model the user can choose in About This Mac, beyond the three the ECID picks from. The
    identity picker's 2026 14-inch MacBook Pro is a laptop; its chip is the one the model ships
    with. It is only chosen, never picked from the ECID. */
 static const MacProfile chosen_profiles[] = {
-    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro"},
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", 1},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -151,6 +152,19 @@ int hv_platform_model(HvPlatformId *out, const char *model) {
             return 1;
         }
     }
+    return 0;
+}
+
+/* Whether this model identifier is a Mac that has its own display. The display reports itself
+   as the built-in one for these (hv_pvg_lite_set_builtin_display); on a Mac mini or Mac Studio
+   the screen stays an external one, as a real one has none. */
+int hv_platform_model_has_screen(const char *model) {
+    if (!model || !*model) return 0;
+    const MacProfile *all[2] = {profiles, chosen_profiles};
+    const size_t counts[2] = {sizeof profiles / sizeof profiles[0], sizeof chosen_profiles / sizeof chosen_profiles[0]};
+    for (int set = 0; set < 2; set++)
+        for (size_t i = 0; i < counts[set]; i++)
+            if (!strcmp(all[set][i].model, model)) return all[set][i].has_screen;
     return 0;
 }
 

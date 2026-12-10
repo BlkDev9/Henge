@@ -70,6 +70,10 @@ int hv_pvg_trace_on(void);
 void hv_pvg_lite_set_mode(uint32_t width, uint32_t height);
 void hv_pvg_lite_mode(uint32_t *width, uint32_t *height);
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
+/* The display reports itself as the Mac's built-in one instead of an external one (see
+   pvg_lite.c): for an iMac or MacBook Pro identity, whose machine has its own screen. Set before
+   the machine starts. */
+void hv_pvg_lite_set_builtin_display(int builtin);
 
 /* Instant resume (host/snapshot.c). State blobs: called with out NULL they return the size needed. */
 size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap);

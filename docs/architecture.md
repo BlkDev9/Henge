@@ -76,6 +76,18 @@ macOS draws through Apple's paravirtual GPU. iOS has no ParavirtualizedGraphics
 framework, so `devices/pvg_lite.c` takes the guest's command streams and
 `devices/pvg_metal.m` replays them with Metal.
 
+The display reports itself as the Mac's built-in one when the model identifier
+names a machine with its own screen (iMac, MacBook Pro), and as external
+otherwise, as a real Mac mini or Studio has none. How the guest decides this was
+read out of `AppleParavirtDisplay`'s binary in macOS 27.2.1's kernelcache: the
+display's shared state page carries a flag word at +0x60 (bit 0: the machine's
+own display, which makes the driver publish "primary" and never the external
+property; bit 1: external — left 0, the driver publishes "external" = 1 itself),
+and gfx register +0x1234 carries two bits per display port naming the
+connection's type, which the driver reads when the negotiated protocol version's
+feature list allows it (byte +0x31 of `getAPVFeaturesForVersion`, set from 0xc8
+up; Henge answers 0xfc). `HV_DISPLAY_EXTERNAL=1` puts the external answer back.
+
 ## The trackpad
 
 The device's screen is the Mac's trackpad. It is presented to the guest as a

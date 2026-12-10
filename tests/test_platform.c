@@ -144,6 +144,18 @@ static void test_model_choice(void) {
     CHECK(!strcmp(id.model, "Mac17,13")); /* an unknown model leaves the choice alone */
 }
 
+/* The Macs that have their own display (iMac, MacBook Pro) are the ones whose display reports
+   itself as the built-in one; the screenless desktops do not, and an unknown model is not one. */
+static void test_model_has_screen(void) {
+    CHECK(hv_platform_model_has_screen("iMac21,1"));
+    CHECK(hv_platform_model_has_screen("Mac17,13"));
+    CHECK(!hv_platform_model_has_screen("Mac13,1"));
+    CHECK(!hv_platform_model_has_screen("Macmini9,1"));
+    CHECK(!hv_platform_model_has_screen("Mac99,1"));
+    CHECK(!hv_platform_model_has_screen(NULL));
+    CHECK(!hv_platform_model_has_screen(""));
+}
+
 static void test_uuid_text(void) {
     HvPlatformId id;
     char text[37];
@@ -167,6 +179,7 @@ int main(void) {
     test_spread();
     test_serial_override();
     test_model_choice();
+    test_model_has_screen();
     test_uuid_text();
     if (failures) fprintf(stderr, "test_platform: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_platform: all pass\n");

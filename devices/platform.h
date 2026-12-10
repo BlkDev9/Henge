@@ -62,6 +62,11 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
    this engine knows, 0 and leaves `out` alone otherwise. */
 int hv_platform_model(HvPlatformId *out, const char *model);
 
+/* Whether this model identifier is a Mac that has its own display (iMac, MacBook Pro): the
+   display reports itself as the built-in one for these, which macOS answers with its built-in
+   display behaviour. 0 for the screenless desktops and for anything unknown. */
+int hv_platform_model_has_screen(const char *model);
+
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);
 

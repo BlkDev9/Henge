@@ -67,9 +67,35 @@ int main(void) {
     ram = aligned_alloc(0x4000, 0x4000);
     if (!ram || hv_machine_add_ram(&machine, RAM_PA, 0x4000, ram, 0)) return 1;
     memset(ram, 0, 0x4000);
+    /* The display's shared state page, one op 1 command away from the device. */
+    uint8_t *dpage = aligned_alloc(0x4000, 0x4000);
+    const uint64_t DPAGE_PA = RAM_PA + 0x40000;
+    if (!dpage || hv_machine_add_ram(&machine, DPAGE_PA, 0x4000, dpage, 0)) return 1;
+    memset(dpage, 0, 0x4000);
     hv_cpu_reset(&cpu, &machine);
     HvGic *gic = hv_gicv3_create(&machine, 0x10000000, 0x10400000);
     lite = hv_pvg_lite_create(&machine, gic, 0x30200000, IOSFC_PA, 40, 41);
+    uint32_t dcmd[5] = {1, 20, 1, 0, (uint32_t)(DPAGE_PA >> 14)};
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    uint32_t v = 0;
+    hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
+    check("external display leaves the page flags alone", v == 0);
+    hv_phys_read(&machine, 0x30200000 + 0x1234, &v, 4);
+    check("external display's port type is external", v == 0);
+    hv_pvg_lite_set_builtin_display(1);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
+    check("built-in display says so in the page flags", v == 1);
+    hv_phys_read(&machine, 0x30200000 + 0x1234, &v, 4);
+    check("built-in display's port type is internal", v == 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
+    check("the page still names the mode list", v == 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the page still offers the mode", v == (uint32_t)(1080 << 16 | 1920));
+    hv_pvg_lite_set_builtin_display(0);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
+    check("turning built-in off puts the external answer back", v == 0);
     wr(0x1000, RAM_PA);
     wr(0x1008, RING_SIZE);
     submit(1, 2);
@@ -116,6 +142,7 @@ int main(void) {
     free(gic);
     hv_machine_free(&machine);
     free(ram);
+    free(dpage);
     printf("PVG mapper: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
