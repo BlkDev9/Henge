@@ -49,6 +49,14 @@ static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an F
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 static uint64_t final_span; /* the held ADT's walked size; a short slot can grow it */
+static uint64_t final_pub_len; /* DeviceTree length as boot_args publishes it */
+static uint64_t final_len_off; /* RAM offset of that length field, if boot_args named the tree */
+static int have_final_len_off;
+/* ADTs found by the scan anchors (not boot_args): patched once is not enough, because iBoot
+   writes its placeholders (the eight-character serial, the stock target-type) into the buffer
+   when it finalizes the tree, after an early patch. Remembered and re-patched every pass. */
+static uint64_t tracked_adt[8], tracked_adt_span[8];
+static int ntracked_adt;
 /* A tree found by boot_args sits in a buffer whose size the firmware published, so a value too
    long for its slot can grow in place. These say which buffer a patch may grow, and by how much. */
 static uint8_t *grow_root;
@@ -380,7 +388,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         p += (len + 3) & ~3u;
         if (p > stop) break;
         const char *pname = (const char *)(strings + nameoff);
-        if (want_model[0] && (depth == 1 ? !strcmp(pname, "model") : !strcmp(pname, "target-type"))) {
+        if (want_model[0] && (!strcmp(pname, "target-type") || (depth == 1 && !strcmp(pname, "model")))) {
             int r = patch_real ? replace_identity(data, len, pname, want_model, NULL, 0)
                                : replace(data, len, STOCK_MODEL, want_model);
             if (r) changed += r;
@@ -424,6 +432,9 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     int have_identity = identity.serial[0] || identity.mlb[0] || identity.uuid[0];
     id_active = have_identity ? 1 : 0;
     final_off = final_len = final_span = 0;
+    final_pub_len = final_len_off = 0;
+    have_final_len_off = 0;
+    ntracked_adt = 0;
     grow_root = NULL;
     property_scan_at = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
@@ -460,10 +471,29 @@ static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *spa
     grow_span = span;
     grow_room = room;
     int changed = 0;
-    adt_walk(root, avail, 0, &changed, 1);
+    adt_walk(root, room, 0, &changed, 1); /* room >= span: a value grown past the tree's old span still walks */
     if (span_out) *span_out = grow_span;
     grow_root = NULL;
     return changed;
+}
+
+/* Remember a scan-found ADT so every pass re-patches it (see tracked_adt above). */
+static void track_adt(uint64_t off, uint64_t span) {
+    for (int i = 0; i < ntracked_adt; i++) {
+        if (tracked_adt[i] != off) continue;
+        if (span > tracked_adt_span[i]) tracked_adt_span[i] = span;
+        return;
+    }
+    if (ntracked_adt < 8) {
+        tracked_adt[ntracked_adt] = off;
+        tracked_adt_span[ntracked_adt++] = span;
+    }
+}
+
+static int in_tracked_adt(uint64_t hoff) {
+    for (int i = 0; i < ntracked_adt; i++)
+        if (hoff >= tracked_adt[i] && hoff < tracked_adt[i] + tracked_adt_span[i]) return 1;
+    return 0;
 }
 
 /* Rewrite the held final tree in its own format. */
@@ -471,8 +501,19 @@ static int patch_final(void) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
         uint64_t span = final_span;
-        int ch = adt_patch(ram + final_off, final_len, final_len, &span);
+        /* Published length plus the slack a grown value needs: a slot iBoot made
+           eight bytes wide holds the full serial only if the tree may grow. */
+        uint64_t bound = (final_len > final_span ? final_len : final_span) + 64;
+        if (bound > ram_size - final_off) bound = ram_size - final_off;
+        int ch = adt_patch(ram + final_off, bound, bound, &span);
         if (ch < 0) return 0;
+        /* A grown tree is longer than the length boot_args published: publish
+           the new length there too, or the kernel copies a tree missing its tail. */
+        if (span > final_pub_len && have_final_len_off) {
+            memcpy(ram + final_len_off, &span, 8);
+            final_pub_len = span;
+        }
+        if (span > final_len) final_len = span;
         final_span = span;
         return ch;
     }
@@ -480,29 +521,52 @@ static int patch_final(void) {
 }
 
 int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
-    if (!active || have_final) return have_final;
+    if (!active) return 0;
+    if (have_final && (offset == final_off || !len)) return 1;
     if (offset + 40 > ram_size || len < 40 || len > (1u << 20) || offset + len > ram_size) return 0;
     patch_real = 1; /* boot_args names this tree: it is this machine's */
     uint8_t *b = ram + offset;
     int adt = 0, n = 0;
+    uint64_t span = 0;
     if (is_dtb(b, len)) {
         n = hv_dt_fixup_blob(b, len);
     } else {
-        uint64_t span = 0;
-        int ch = adt_patch(b, len, len, &span);
+        /* Room past the published length: a short slot (the eight-byte serial) grows
+           into the buffer's slack, and patch_final publishes the longer length. */
+        uint64_t room = len + 64;
+        if (room > ram_size - offset) room = ram_size - offset;
+        int ch = adt_patch(b, room, room, &span);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;
-        final_span = span;
         if (!identity_logged) {
             identity_logged = 1;
             int left = 8;
             log_identity_node(b, len, 0, &left);
         }
     }
+    if (have_final) {
+        /* A second copy (iBoot's template, or a tree it built from one): patch and
+           track it, but the tree boot_args named stays the held final one. */
+        if (adt) track_adt(offset, span);
+        else {
+            int known = 0;
+            for (int i = 0; i < ntracked; i++) known |= tracked[i] == offset;
+            if (!known && ntracked < 8) tracked[ntracked++] = offset;
+        }
+        if (n) {
+            fprintf(stderr, "hengevm: device tree at RAM +%llx: rewrote %d string%s\n",
+                    (unsigned long long)offset, n, n == 1 ? "" : "s");
+            total_changed += n;
+        }
+        return 1;
+    }
     have_final = 1;
     final_off = offset;
     final_len = len;
+    final_pub_len = len;
+    have_final_len_off = 0;
+    final_span = span;
     final_adt = adt;
     fprintf(stderr, "hengevm: device tree: holding the final tree at RAM +%llx (%llu bytes, %s)\n",
             (unsigned long long)offset, (unsigned long long)len, adt ? "Apple ADT" : "FDT");
@@ -578,6 +642,10 @@ static void find_boot_args_tree(void) {
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
             if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
+                if (c == 0) { /* the length field patch_final republishs after a grow */
+                    final_len_off = off + 104;
+                    have_final_len_off = 1;
+                }
                 return;
             }
         }
@@ -631,6 +699,7 @@ static int patch_adt_containing(uint64_t hoff) {
         patch_real = 1; /* the tree that owns this product name is this machine's */
         int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
+        else track_adt(r, after); /* iBoot may write its placeholders into it later: keep patching */
         fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
                 "naming it): rewrote %d identity string%s in place\n", (unsigned long long)r,
                 (unsigned long long)span, changed, changed == 1 ? "" : "s");
@@ -657,6 +726,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
         patch_real = 1; /* its serial-number names this machine's tree */
         int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
+        else track_adt(r, after);
         fprintf(stderr, "hengevm: device tree: an ADT at RAM +%llx (%llu bytes) carries serial-number; "
                 "rewrote %d identity string%s in place\n", (unsigned long long)r,
                 (unsigned long long)span, changed, changed == 1 ? "" : "s");
@@ -691,18 +761,36 @@ static void find_by_property(void) {
     static const char marker[] = "serial-number";
     uint64_t pos = 0;
     int hits = 0;
-    while (pos + sizeof marker <= ram_size && hits < 8) {
+    /* Every copy in RAM, not the first: iBoot's template precedes the tree it builds
+       the final one from, and patching the template alone left the guest with the
+       firmware's eight-character serial and stock target-type written in afterwards
+       (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
+       already tracked or held need no search, so their hits are skipped. */
+    while (pos + sizeof marker <= ram_size && hits < 64) {
         const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
         if (!hit) break;
         uint64_t hoff = (uint64_t)(hit - ram);
         hits++;
-        if (patch_fdt_containing(hoff) || patch_adt_containing_prop(hoff)) return;
         pos = hoff + sizeof marker;
+        if (in_tracked_adt(hoff)) continue;
+        if (have_final && hoff >= final_off && hoff < final_off + final_span) continue;
+        int tracked_fdt = 0;
+        for (int i = 0; i < ntracked; i++) {
+            uint64_t t = tracked[i];
+            if (t + 40 <= ram_size && is_dtb(ram + t, ram_size - t) &&
+                hoff >= t && hoff < t + be32(ram + t + 4))
+                tracked_fdt = 1;
+        }
+        if (tracked_fdt) continue;
+        patch_fdt_containing(hoff);
+        patch_adt_containing_prop(hoff);
     }
 }
 
 static void find_by_string(void) {
-    if (have_final) return;
+    /* No have_final early-out: a held final tree does not cover the other copies
+       iBoot built (or its template), and those are the ones a later finalization
+       overwrites. The anchors below skip what patch_final already owns. */
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
     uint64_t pos = 0;
     int hits = 0;
@@ -728,8 +816,8 @@ static void find_by_string(void) {
             found = 1;
             break;
         }
-        if (found) return;
-        if (patch_adt_containing(hoff)) return; /* the tree itself, found by the name it carries */
+        if (found) { find_by_property(); return; } /* other copies may still be waiting */
+        if (patch_adt_containing(hoff)) { find_by_property(); return; }
         if (hits <= 3)
             fprintf(stderr, "hengevm: device tree: no tree magic before the string at +%llx; patching the string\n",
                     (unsigned long long)hoff);

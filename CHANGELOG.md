@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The device tree fixup patches every copy iBoot makes, and publishes a grown tree's length
+- iBoot builds the guest's tree from a template, and writes its own placeholders (the
+  eight-character serial, the stock target-type) into the copies when it finalizes them -- after
+  an early patch had already run. Patching only the tree boot_args named left the guest with
+  Sonoma's garbled serial and macOS 27's `VirtualMac2,1` model identifier. The fixup now patches
+  every copy it finds in RAM: the scan's ADT anchors (the stock product name, a serial-number
+  property) are remembered and re-patched on every pass, `find_by_property` visits each of the
+  serial-number copies rather than the first, and a second tree found after the final one is held
+  is patched and tracked beside it, with the tree boot_args named staying the held final one.
+- A value too long for its slot (the serial, iBoot's eight-byte one) grows into the buffer's
+  slack, and the tree's published length is updated with it: the length field boot_args copies
+  from is rewritten after a grow, so the kernel takes the whole tree instead of one missing its
+  tail. The walk covers the room a grown value needs, not only the tree's old span.
+- `target-type` is patched by name wherever it sits, and the root's `model` only at the root, so
+  a child node's own `model` property is no longer rewritten with the machine's identifier.
+
 ### The display reports as the built-in one on Macs that have a screen
 - A Mac with an iMac or MacBook Pro identity (iMac21,1, Mac17,13) now tells macOS its display is
   the machine's own rather than an external one, which turns on the built-in display's behaviour:
