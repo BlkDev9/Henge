@@ -132,56 +132,39 @@ final class USBTouchTransport {
         try mapper.start(displayUUID: displayUUID)
         do {
             // A prior session can leave a service with a cached display identity.
-            // Wait for its actual removal before attaching the replacement. The
-            // removal and the new device's enumeration are independent waits: on
-            // an emulated Mac the guest's USB stack can take seconds to drop the
-            // old device, and one shared deadline let that teardown eat the time
-            // the attach needed, so a healthy attach timed out as a whole. Each
-            // phase now gets its own window, and its name is in the failure so
-            // the companion's log says which half ran out of time.
+            // Wait for its actual removal before attaching the replacement.
             try await setConnected(false)
-            try await wait(for: "previous touchscreen to detach") {
-                try await state().connected || mapper.devicePresent
+            let deadline = ProcessInfo.processInfo.systemUptime + 4
+            while try await state().connected || mapper.devicePresent {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
             }
             mapper.prepareAttachment()
             try await setConnected(true)
-            try await wait(for: "touchscreen to attach") { !mapper.mapped }
-            // The guest's USB stack must have connected the device before the
-            // mapping can be acknowledged: the host refuses an acknowledgement
-            // for a device it has not yet enumerated.
-            try await wait(for: "guest to connect the touchscreen") {
-                !(try await state().connected)
+            while !mapper.mapped {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(10))
             }
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
-            try await wait(for: "display to associate the touchscreen") { !mapper.isAssociated() }
+            while !mapper.isAssociated() {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(25))
+            }
             // The desktop also has to discover the newly associated service.
-            try await wait(for: "desktop to adopt the touchscreen") {
-                !NSScreen.screens.contains(where: {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                        $0.touchCapabilities.contains(.multiTouch)
-                })
+            while !NSScreen.screens.contains(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                    $0.touchCapabilities.contains(.multiTouch)
+            }) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
             }
             active = true
         } catch {
             await stop()
             throw error
-        }
-    }
-
-    /// Polls until `waiting` is false, with a twenty-second window for this phase.
-    /// The phase name goes into the timeout error, which the companion logs as
-    /// `setup failed:`; that is what tells a slow teardown apart from a slow
-    /// enumeration on the next run.
-    private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 20
-        while try await waiting() {
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
-                              userInfo: [NSLocalizedDescriptionKey: "timed out waiting for \(phase)"])
-            }
-            try await Task.sleep(for: .milliseconds(25))
         }
     }
 

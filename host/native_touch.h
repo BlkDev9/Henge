@@ -13,12 +13,6 @@ int hv_native_touch_submit(uint32_t epoch, const uint8_t *ids, const double *x, 
 /* Guest helper transport. next waits at most 250 ms; new input wakes it immediately. */
 size_t hv_native_touch_next(char *json, size_t capacity);
 void hv_native_touch_report(uint32_t epoch, int status);
-#define HV_TOUCH_REASON_MAX 160
-/* What the guest's helper said about a failure, in its own words. Only it knows which
-   phase gave up - the USB touchscreen attaching, the display associating it, the desktop
-   adopting it - and the engine cannot see inside the guest. Cleared by a READY report. */
-void hv_native_touch_reason(const char *text);
-const char *hv_native_touch_last_reason(void);
 /* The emulator supplies this transport; the guest only associates the USB
    device with its display and encodes reports. No virtual-HID grant is needed. */
 typedef struct HvNativeTouchUSB {

@@ -21,9 +21,9 @@ private func helperLog(_ message: String) {
     }
     if !files.fileExists(atPath: helperLogPath) { files.createFile(atPath: helperLogPath, contents: nil) }
     if let file = FileHandle(forWritingAtPath: helperLogPath) {
-        try? file.seekToEnd()
-        try? file.write(contentsOf: data)
-        try? file.close()
+        _ = try? file.seekToEnd()
+        _ = try? file.write(contentsOf: data)
+        _ = try? file.close()
     }
     NSLog("Henge touch: %@", message)
 }
@@ -90,41 +90,25 @@ private enum TouchAgent {
                 state.lastCommand = ProcessInfo.processInfo.systemUptime
                 if command.epoch != state.generation || !command.enabled {
                     await state.device?.stop(); state.device = nil
-                    state.generation = command.epoch; state.failure = 0; state.reason = nil; state.neutralRequired = true
+                    state.generation = command.epoch; state.failure = 0; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
-                        if command.usb != true && !AXIsProcessTrusted() {
-                            state.failure = 4; state.reason = "Accessibility is not allowed for the touch helper"
-                        }
+                        if command.usb != true && !AXIsProcessTrusted() { state.failure = 4 }
                         else {
                             diagnostic("configuring \(command.usb == true ? "USB" : "CoreHID") touch")
                             let transport = command.usb == true ? USBTouchTransport(connection: connection, epoch: command.epoch) : nil
                             let next = SystemNativeTouchDevice(usb: transport)
-                            next.onFailure = { reason in
-                                diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
-                            }
+                            next.onFailure = { reason in diagnostic("report failed: \(reason)"); state.failure = 5 }
                             do {
                                 state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
                                 try await next.start(displayID: state.display)
-                                state.device = next; state.reason = nil
+                                state.device = next
                                 diagnostic("touchscreen ready")
-                            } catch {
-                                // The phase that ran out (attach, associate, adopt) is in the
-                                // error, and goes on to Henge: the engine cannot see it.
-                                diagnostic("setup failed: \(error)")
-                                await next.stop(); state.failure = 5
-                                state.reason = error.localizedDescription
-                            }
+                            } catch { diagnostic("setup failed: \(error)"); await next.stop(); state.failure = 5 }
                         }
-                    } else {
-                        // Said once in the helper's own log: on a guest older than 27.2 the
-                        // honest answer is this sentence, not a companion that says nothing.
-                        state.failure = 3; state.reason = "this Mac is older than 27.2"
-                        diagnostic("native touch needs macOS 27.2; this Mac is "
-                            + ProcessInfo.processInfo.operatingSystemVersionString)
-                    }
+                    } else { state.failure = 3 }
                 }
                 if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
                     (command.usb != true && !AXIsProcessTrusted())) {
@@ -137,13 +121,7 @@ private enum TouchAgent {
                 }
                 var report = URLRequest(url: url)
                 report.httpMethod = "PUT"
-                // A failure carries the helper's sentence about it, so Henge's log says
-                // which phase gave up instead of only that native touch is off. The
-                // sentence is cut to fit the forwarder's 64-byte body bound with the
-                // two numbers in front of it.
-                var said = ""
-                if state.failure != 0, let reason = state.reason { said = " \(reason.prefix(48))" }
-                report.httpBody = Data("\(state.generation) \(state.failure == 0 ? 2 : state.failure)\(said)".utf8)
+                report.httpBody = Data("\(state.generation) \(state.failure == 0 ? 2 : state.failure)".utf8)
                 let (_, acknowledgment) = try await connection.data(for: report)
                 guard (acknowledgment as? HTTPURLResponse)?.statusCode == 204 else { throw URLError(.badServerResponse) }
                 state.lastError = nil
@@ -168,7 +146,6 @@ private final class AgentState {
     var display: CGDirectDisplayID = 0
     var bounds = CGRect.zero
     var failure = 0
-    var reason: String?
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?

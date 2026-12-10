@@ -21,8 +21,8 @@ unavailable.
 
 The setting is saved. The USB path needs neither Accessibility nor Input
 Monitoring permission. Details reports connection failures and falls back to
-trackpad mode. A timeout and a failed setup are each retried three times per
-activation, and then the state stays put.
+trackpad mode. A timeout is retried every two seconds; a failed setup is
+retried three times, and then the state stays put.
 
 ## Starting by itself
 
@@ -54,29 +54,16 @@ again from Sharing, which enables the LaunchAgent as well as bootstrapping it �
 a disabled override for a label across logins, and then the helper never starts with
 the system even though loading its plist by hand works (allow Henge under System
 Settings, General, Login Items if it was refused there). If it says the Mac could not
-connect its touchscreen, the USB half failed. The companion names the phase it gave up on,
-and that sentence now travels with its status: Henge's
-log prints it as `hengevm: native touch: the Mac says: …`, Details shows it under Touch
-input, and the same words are in the Mac's own log
-(`log show --last 5m --predicate 'process == "henge-touch-agent"'`, as `setup failed: …`).
-The phases are: the previous touchscreen detaching, the new one attaching, the display
-associating it (`timed out waiting for the display to associate the touchscreen`), and
-the desktop adopting it (`timed out waiting for the desktop to adopt the touchscreen`).
-The first two are the guest's USB stack being slow; the last two are macOS refusing the
-device, which no setting inside Henge changes. The engine's side is in Henge's log as
-`hengevm: native touch:` (connect, mapping, reports) beside the `hengevm: xhci:` lines
-that show the guest enumerating the device. A setup that times out is retried three
-times before the state stays put. The host waits for the companion's first report
-from when the companion takes the command: up to ninety seconds, because the setup
-runs four phases one after another, each with its own twenty-second limit, and the
-companion reports once, at the end (five seconds when it never takes the command, so an
-absent companion is still reported promptly). A shorter window cut off a slow setup and
-dropped the sentence that names the phase that gave up. A single
-five-second window used to expire a healthy setup halfway, which moved the epoch,
-discarded the READY report and made the app enable a new session (unplugging and
-replugging the USB touchscreen) for ever. A session that reaches ready and then
-drops soon after has not recovered, so its retries stay counted; only one that stays
-ready for ten seconds earns a fresh budget. The helper update command itself now ends
+connect its touchscreen, the USB half failed inside the guest. The companion's own lines
+are in the Mac's `~/Library/Application Support/Henge/helper.log` as `setup failed: …`,
+and the engine's side is in Henge's log as `hengevm: native touch:` (connect, mapping,
+reports) beside the `hengevm: xhci:` lines that show the guest enumerating the device.
+The setup is one negotiation with a four-second window: the previous touchscreen
+detaching, the new one attaching, the display associating it, and the desktop adopting
+it. The last two are macOS's decision about the device, which no setting inside Henge
+changes. The host waits five seconds for the companion's first status report, and keeps
+a ready session alive on the helper's and the sender's 0.7-second heartbeats.
+The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
 find it.
 
@@ -98,10 +85,11 @@ helper preserves changes in contact membership and coalesces ordinary movement.
 It keeps finger identities stable through motion and lift, including the brief
 lift-report interval that macOS needs before a contact slot is reused.
 
-Opening a Henge panel, backgrounding the app or changing image geometry releases
-the contacts. A change of image geometry during setup does not move the session's
-epoch, because the companion's connect, mapping and READY all carry it: moving it
-there threw a healthy setup away and made Henge retry for ever. Sender and helper heartbeats protect stationary touches. If either
+Opening a Henge panel or backgrounding the app releases the contacts and ends the
+session; it starts again when the surface is back. A change of the image's shape
+(a rotation, a different screen) is a new mapping and resets the session too; a
+layout change that leaves the image's shape alone does not. Sender and helper
+heartbeats protect stationary touches. If either
 stops for 0.7 seconds, the host releases input and restores trackpad mode. The
 USB device also has an independent watchdog, so a stalled helper cannot leave a
 contact held just because the UI stopped polling status.

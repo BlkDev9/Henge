@@ -13,18 +13,10 @@ import Foundation
         precondition(NativeTouchSession(defaults: defaults).requested, "The choice must survive a new session")
         session.changedRequest()
         session.poll(active: true, helperRunning: false)
-        precondition(session.status == 1 && hv_native_touch_status() == 1,
-                     "Ask even when the sharing helper has not been heard from")
+        precondition(session.status == 1 && hv_native_touch_status() == 0, "Wait for the guest helper before negotiating")
         session.poll(active: true, helperRunning: true)
         precondition(session.status == 1 && !session.ready)
         let first = hv_native_touch_epoch()
-        // Losing the active surface mid-setup (the panel opens to look at the status) must not
-        // move the epoch: the companion's connect, mapping and READY all carry it.
-        session.poll(active: false, helperRunning: true)
-        precondition(hv_native_touch_status() == 1 && hv_native_touch_epoch() == first,
-                     "Opening a panel during setup must not throw the setup away")
-        session.poll(active: true, helperRunning: true)
-        precondition(hv_native_touch_epoch() == first && session.status == 1)
         hv_native_touch_report(first, 2)
         session.poll(active: true, helperRunning: true)
         precondition(session.ready)
@@ -65,40 +57,10 @@ import Foundation
         hv_native_touch_report(hv_native_touch_epoch(), 2)
         session.poll(active: true, helperRunning: true)
         precondition(session.ready)
-
-        // Staying ready earns a fresh budget; reaching ready for a moment does not.
-        time += 11
-        session.poll(active: true, helperRunning: true)
-        precondition(session.ready)
-
-        // A touchscreen that comes up and immediately fails again must not restart
-        // the whole negotiation for ever: each attempt unplugs and replugs it. The
-        // budget is per activation, and a ready that does not last keeps it spent.
-        var reconnects = 0
-        for _ in 0..<6 {
-            hv_native_touch_report(hv_native_touch_epoch(), 5)
-            session.poll(active: true, helperRunning: true)
-            precondition(!session.ready && session.status == 5)
-            time += 3
-            session.poll(active: true, helperRunning: true)
-            guard session.status == 1 else { break }  // no retry left: the state stays put
-            reconnects += 1
-            hv_native_touch_report(hv_native_touch_epoch(), 2)
-            session.poll(active: true, helperRunning: true)
-            precondition(session.ready)
-        }
-        precondition(reconnects == 3, "Three attempts per activation, then it gives up")
-        let exhausted = hv_native_touch_epoch()
-        time += 60
-        for _ in 0..<3 { session.poll(active: true, helperRunning: true) }
-        precondition(session.status == 5 && hv_native_touch_epoch() == exhausted,
-                     "Spent attempts must not start a new negotiation")
-        // Losing the helper's pings alone neither releases nor renegotiates: the companion
-        // dials Henge itself, so stale pings say nothing about it (649af84). The exhausted
-        // budget stays put until stop() releases the session.
         session.poll(active: true, helperRunning: false)
-        precondition(!session.ready && session.status == 5 && hv_native_touch_epoch() == exhausted,
-                     "Stale helper pings must not release or renegotiate the session")
+        precondition(!session.ready && hv_native_touch_status() == 0, "Losing the helper must release native input")
+        session.poll(active: true, helperRunning: true)
+        precondition(session.status == 1)
         session.stop()
         precondition(!session.ready && hv_native_touch_status() == 0)
         precondition(NativeTouchSession(defaults: defaults).requested, "Stopping must preserve the choice")
