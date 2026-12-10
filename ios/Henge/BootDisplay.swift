@@ -27,12 +27,12 @@ struct BootDisplay: View {
                         Image(decorative: image, scale: 1).resizable().interpolation(.medium).aspectRatio(contentMode: .fit)
                         if image.height > image.width {
                             Image(systemName: "apple.logo")
-                                .font(.system(size: 44))
+                                .font(.system(size: 128))
                                 .foregroundStyle(.white)
                         }
                     } else {
                         Image(systemName: "apple.logo")
-                            .font(.system(size: 44))
+                            .font(.system(size: 128))
                             .foregroundStyle(.white)
                     }
                 }
