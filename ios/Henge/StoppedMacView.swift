@@ -28,6 +28,8 @@ struct StoppedMacView: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "power").font(.system(size: 30))
+                .contentTransition(.symbolEffect(.replace.downUp))
+                .animation(.spring(.snappy), value: title)
             Text(title).font(.headline)
             Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.7))
                 .multilineTextAlignment(.center)

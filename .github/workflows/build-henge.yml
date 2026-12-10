@@ -23,8 +23,7 @@ on:
           but when its capacity is short the job sits queued and dies at GitHub's runner
           acquisition attempts ("not acquired by Runner of type hosted") -- if that happens,
           dispatch again with `macos-latest` (macOS 26, Arm64) instead. Henge builds with the
-          iOS SDK either image carries; a first step prints the Xcode and SDK the chosen image
-          has, so a fallback build is judged with its tools.
+          iOS SDK either image carries; the step below picks the newest Xcode the image has.
         required: false
         default: xcode-27
         type: string

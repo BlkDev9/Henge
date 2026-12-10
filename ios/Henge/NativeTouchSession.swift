@@ -66,7 +66,7 @@ final class NativeTouchSession {
         if !attempted {
             attempted = true
             let epoch = hv_native_touch_enable(1)
-            HengeLog.log("input", "native touch: asked the Mac's helper, epoch \(epoch)")
+            HengeLog.log("input", "Asked the Mac's helper, epoch \(epoch)")
         }
         status = hv_native_touch_status()
         ready = status == 2
