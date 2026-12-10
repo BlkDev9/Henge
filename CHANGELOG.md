@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A paused Mac no longer comes back as the Mac it was installed as
+- A save holds the guest's RAM, and the device tree in that RAM holds the identity the Mac
+  was started with. The save's key named the build, the Mac, the RAM, the CPUs and the
+  screen, but not the serial, the model or the "report this device" choice. So a Mac
+  paused before the identity was chosen resumed with the old tree: macOS 27 showed
+  `VirtualMac2,1` as its Model Identifier, Sonoma a serial followed by junk, although the
+  host had the chosen identity. The key now carries those choices, so a save made under
+  another identity is not used and the Mac starts cold with the chosen one.
+- Not built or run here (no macOS or Swift toolchain in this sandbox); the change is one
+  string in `ios/Henge/InstantResume.swift`.
+
 ### Native touch goes back to the helper's pipes
 - Native touch stopped answering after the companion was given its own socket. It is back
   to the implementation that was tested on hardware (`1e016c2`): the sharing helper starts

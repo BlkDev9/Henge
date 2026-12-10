@@ -25,7 +25,10 @@ enum InstantResume {
         let commit = info["HengeBuildCommit"] as? String ?? "unstamped"
         let stamp = info["HengeBuildDate"] as? String ?? "?"
         return "Henge \(version) (\(build)) \(commit) \(stamp) mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
-            + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)" + (sound ? "" : " sound off")
+            + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)"
+            + " serial \(mac.serial ?? "-") model \(mac.model ?? "-")"
+            + " host \(mac.reportHostIdentity == true ? 1 : 0) hostmodel \(mac.reportHostModelID == true ? 1 : 0)"
+            + (sound ? "" : " sound off")
     }
 
     /// A saved Mac resumes with its original hardware: its CPUs and sound card as they were, even if the next boot
