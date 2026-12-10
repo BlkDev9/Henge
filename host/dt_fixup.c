@@ -205,10 +205,14 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         if (size > avail - off) return 0;
         uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
-            /* target-type is the model identifier macOS 27's System Information shows
-               ("Model Identifier"), beside the root model that hw.model reads. Both are
-               this machine's model, so both follow the choice. */
-            if (want_model[0] && (!strcmp(name, "model") || !strcmp(name, "target-type")))
+            /* The model identifier lives in the root's model (what hw.model reads) and,
+               on a real Mac's tree, in /device-tree's sub-product-type and fdr-product-type
+               beside it (a Mac mini's tree: all three "Mac16,11"). target-type is the board's
+               own name there ("J773s"), not the identifier, but it is patched too: iBoot's
+               placeholder is the one macOS 27's System Information was seen showing. All of
+               them are this machine's model, so all follow the choice. */
+            if (want_model[0] && (!strcmp(name, "model") || !strcmp(name, "target-type") ||
+                                  !strcmp(name, "sub-product-type") || !strcmp(name, "fdr-product-type")))
                 *changed += patch_real ? replace_identity(p + off, size, name, want_model, &taken, 0)
                                        : replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
@@ -280,7 +284,8 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         uint32_t size = le32(p + off + 32) & 0x7fffffff;
         off += 36;
         if (size > avail - off) return;
-        static const char *wanted[] = {"model", "target-type", "product-name", "serial-number",
+        static const char *wanted[] = {"model", "target-type", "sub-product-type", "fdr-product-type",
+                                       "product-name", "serial-number",
                                        "mlb-serial-number", "model-number", "system-id"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
@@ -388,7 +393,8 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         p += (len + 3) & ~3u;
         if (p > stop) break;
         const char *pname = (const char *)(strings + nameoff);
-        if (want_model[0] && (!strcmp(pname, "target-type") || (depth == 1 && !strcmp(pname, "model")))) {
+        if (want_model[0] && (!strcmp(pname, "target-type") || !strcmp(pname, "sub-product-type") ||
+                              !strcmp(pname, "fdr-product-type") || (depth == 1 && !strcmp(pname, "model")))) {
             int r = patch_real ? replace_identity(data, len, pname, want_model, NULL, 0)
                                : replace(data, len, STOCK_MODEL, want_model);
             if (r) changed += r;

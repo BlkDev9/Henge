@@ -90,8 +90,12 @@ int main(void) {
     check("built-in display's port type is internal", v == 1);
     hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
     check("the page still names the mode list", v == 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the page offers the mode ladder", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
-    check("the page still offers the mode", v == (uint32_t)(1080 << 16 | 1920));
+    check("the first mode is the native one", v == (uint32_t)(1080 << 16 | 1920));
+    hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
+    check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
     hv_pvg_lite_set_builtin_display(0);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);

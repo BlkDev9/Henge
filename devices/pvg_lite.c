@@ -217,12 +217,32 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
     PUT32(0x60, builtin_display ? 1 : 0);
-    PUT32(0x208, 1); /* one mode: */
-    PUT32(0x210, display_h << 16 | display_w);
-    {   /* m4 fork: 120 Hz on ProMotion (HV_HZ), so WindowServer animates at the panel's rate */
-        const char *hz = getenv("HV_HZ");
-        uint32_t r = hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
-        PUT32(0x214, r << 16);
+    /* The mode list: the panel's native mode first (the first is macOS's default), then the
+       HiDPI backings of the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
+       width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
+       guest's createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4, the
+       dimensions as u16s at +0/+2, the rate at +4, flags at +8 with both bits clear for a plain
+       mode). macOS offers each mode's half-size points as a HiDPI option of a built-in display,
+       so the ladder gives Larger Text (2/3, 1/2) and More Space (6/5, 3/2) at twice their
+       points; with the native mode alone, macOS's own options drew one-to-one and only the
+       default was HiDPI. */
+    {
+        const char *hzenv = getenv("HV_HZ");
+        uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
+        static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
+        for (size_t k = 0; k < sizeof scales / sizeof scales[0]; k++) {
+            uint8_t *m = d + 0x210 + 16 * k;
+            uint32_t w = display_w, h = display_h;
+            if (scales[k][0] != 1 || scales[k][1] != 1) {
+                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+            }
+            *(uint16_t *)(m + 0) = (uint16_t)w;
+            *(uint16_t *)(m + 2) = (uint16_t)h;
+            *(uint32_t *)(m + 4) = hz << 16;
+            m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
+        }
+        PUT32(0x208, sizeof scales / sizeof scales[0]); /* the mode count, read as a u16 */
     }
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);

@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The scaled resolutions are HiDPI, and the model identifier follows the choice
+- The display's mode list now offers a ladder around the panel's native mode instead of one
+  mode: the native one first (macOS's default) and the HiDPI backings of the scaled options
+  around it (6/5 and 3/2 above it, 2/3 and 1/2 below), every mode at the panel's refresh. The
+  entries are 16 bytes at +0x210 of the display's state page -- {u16 width, u16 height, u32
+  refresh as 16.16, u8 flags} -- the stride and the flags byte the guest's createDisplay
+  Attributes reads (macOS 27.2.1's kernelcache: entry = page + 0x210 + i << 4, dimensions as
+  u16s at +0/+2, rate at +4, flags at +8 with both bits clear for a plain mode). macOS offers
+  each mode's half-size points as a HiDPI option of a built-in display, so Larger Text and
+  More Space now draw at twice their points, where the native mode alone left every option but
+  the default drawn one-to-one (`devices/pvg_lite.c`).
+- The Model Identifier follows the chosen Mac everywhere a real tree carries it. Decoding a
+  real Mac's DeviceTree (macOS 27 era) settled where that is: the root's `model` is the
+  identifier (`Mac16,11` on a Mac mini), and `/device-tree`'s `sub-product-type` and
+  `fdr-product-type` carry the same value beside it, while `target-type` is the board's own
+  name (`J773s`), not the identifier. All four are patched with the chosen model now
+  (`host/dt_fixup.c`); the tree log names each one it rewrote.
+
 ### The device tree fixup patches every copy iBoot makes, and publishes a grown tree's length
 - iBoot builds the guest's tree from a template, and writes its own placeholders (the
   eight-character serial, the stock target-type) into the copies when it finalizes them -- after
@@ -42,19 +60,19 @@ Every change keeps its original author in the git history.
 - `tests/test_pvg_mapper.c` checks both answers on the display page and the register for the
   external and built-in settings; `tests/test_platform.c` checks which models have a screen.
 
-### Native touch: the touchscreen negotiation is the one from 27d4e90 again
-- A guest whose helper.log (2026-12-10) showed every setup reaching the last phase and the
-  desktop never adopting the touchscreen made the touchscreen logic that had worked on that
-  Mac the baseline again: commit `27d4e90` (Sharing: start the Mac's helper at login). The
-  companion's setup is that negotiation once more -- one shared four-second window over the
-  previous touchscreen detaching, the new one attaching, the display associating it and the
-  desktop adopting it, the mapping acknowledged as soon as the device is published -- and
-  the host's session keeps its five-second window, its 0.7-second ready heartbeats, and a
-  reset that moves the epoch. The phase sentences that travelled with a failure (the host's
-  reason transport in native_touch.c and share.c, the companion's per-phase windows and
-  names, the app's Details sentence and `NativeTouchSession`'s retry budget and
-  leave-the-waiting-session-alone behaviour, and their tests) went with the logic they
-  belonged to, as did the pause-freeze of the host's touch windows.
+### Native touch: each USB phase gets a window that fits an emulated Mac, and names itself
+- The one four-second window over the guest's whole four-phase setup ended healthy negotiations
+  halfway on a slow guest: helper.log (2026-12-10) shows every attempt dead at the window's
+  edge as `Error Code=-1001 "(null)"`, with the host's own five-second wait re-enabling the
+  session behind it -- epochs 2..10, the touchscreen unplugged and replugged each time, and no
+  word about which phase ran out. Each phase now has its own twenty-second window and its name
+  in the timeout error (`setup failed: timed out waiting for the touchscreen to attach`), and
+  the host waits five seconds for a companion to take the command at all and then up to ninety
+  seconds for its first report, because the companion reports once, at the end
+  (`HV_TOUCH_ABSENT_SECONDS` / `HV_TOUCH_SETUP_SECONDS`). Only the helper's own reports keep a
+  ready session alive, and the log says when the companion takes the command, so a slow setup
+  is told apart from an absent companion (`host/native_touch.c`,
+  `tools/native-touch/USBTouchTransport.swift`).
 - Kept despite the revert: helper.log writing in the companion, the sharing agent's
   disconnect for a stale epoch still being accepted, the install script and its login
   auto-start system as `main` has them, the surface reset that only fires on a change of
