@@ -127,6 +127,22 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
 
+    // A companion that took the command is setting up, not absent: the guest's four
+    // USB phases may each take seconds, and a window that only covers the first one
+    // expired healthy setups halfway. The epoch then moved, the READY report was
+    // stale, and the app enabled a new session for ever. With the setup window
+    // shortened for the test, the wait runs from the command being taken.
+    setenv("HV_TOUCH_SETUP_SECONDS", "2", 1);
+    e = hv_native_touch_enable(1);
+    next(); /* the companion takes the command */
+    usleep(400000);
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING);
+    assert(hv_native_touch_epoch() == e);
+    usleep(1900000);
+    assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
+    assert(hv_native_touch_epoch() != e);
+    unsetenv("HV_TOUCH_SETUP_SECONDS");
+
     // Exercise the real guest HTTP endpoints and their status validation.
     char directory[] = "/tmp/henge-touch-test-XXXXXX"; assert(mkdtemp(directory));
     char socket_path[108]; snprintf(socket_path, sizeof socket_path, "%s/s", directory);

@@ -132,39 +132,48 @@ final class USBTouchTransport {
         try mapper.start(displayUUID: displayUUID)
         do {
             // A prior session can leave a service with a cached display identity.
-            // Wait for its actual removal before attaching the replacement.
+            // Wait for its actual removal before attaching the replacement. Each of
+            // the four phases gets its own window: on an emulated Mac the guest's USB
+            // stack can take seconds for a single phase, and one shared deadline let
+            // the teardown eat the time the attach needed, so a healthy attach timed
+            // out as a whole. The phase's name is in the timeout error, which the
+            // companion logs as `setup failed:` -- that is what tells a slow teardown
+            // apart from a slow enumeration on the next run, and a plain
+            // NSURLErrorTimedOut otherwise says "(null)".
             try await setConnected(false)
-            let deadline = ProcessInfo.processInfo.systemUptime + 4
-            while try await state().connected || mapper.devicePresent {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
-                try await Task.sleep(for: .milliseconds(25))
+            try await wait(for: "the previous touchscreen to detach") {
+                try await state().connected || mapper.devicePresent
             }
             mapper.prepareAttachment()
             try await setConnected(true)
-            while !mapper.mapped {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            try await wait(for: "the touchscreen to attach") { !mapper.mapped }
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
-            while !mapper.isAssociated() {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
-                try Task.checkCancellation()
-                try await Task.sleep(for: .milliseconds(25))
-            }
+            try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
             // The desktop also has to discover the newly associated service.
-            while !NSScreen.screens.contains(where: {
-                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                    $0.touchCapabilities.contains(.multiTouch)
-            }) {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
-                try await Task.sleep(for: .milliseconds(25))
+            try await wait(for: "the desktop to adopt the touchscreen") {
+                !NSScreen.screens.contains(where: {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                        $0.touchCapabilities.contains(.multiTouch)
+                })
             }
             active = true
         } catch {
             await stop()
             throw error
+        }
+    }
+
+    /// Polls until `waiting` is false, with a twenty-second window for this phase.
+    private func wait(for phase: String, _ waiting: () async throws -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        while try await waiting() {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
+                              userInfo: [NSLocalizedDescriptionKey: "timed out waiting for \(phase)"])
+            }
+            try await Task.sleep(for: .milliseconds(25))
         }
     }
 

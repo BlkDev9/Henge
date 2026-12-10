@@ -58,11 +58,17 @@ connect its touchscreen, the USB half failed inside the guest. The companion's o
 are in the Mac's `~/Library/Application Support/Henge/helper.log` as `setup failed: …`,
 and the engine's side is in Henge's log as `hengevm: native touch:` (connect, mapping,
 reports) beside the `hengevm: xhci:` lines that show the guest enumerating the device.
-The setup is one negotiation with a four-second window: the previous touchscreen
-detaching, the new one attaching, the display associating it, and the desktop adopting
-it. The last two are macOS's decision about the device, which no setting inside Henge
-changes. The host waits five seconds for the companion's first status report, and keeps
-a ready session alive on the helper's and the sender's 0.7-second heartbeats.
+The setup is one negotiation over four phases -- the previous touchscreen
+detaching, the new one attaching, the display associating it, and the desktop
+adopting it -- each with its own twenty-second window, and the phase's name is
+in the timeout error the companion logs (`setup failed: timed out waiting for
+…`). The last two are macOS's decision about the device, which no setting
+inside Henge changes. The host waits five seconds for a companion to take the
+command at all, and then up to ninety seconds for its first status report,
+because the companion reports once, at the end; a shorter window moved the
+epoch under a still-configuring helper and made the app replug the touchscreen
+for ever. A ready session stays alive on the helper's and the sender's
+0.7-second heartbeats.
 The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
 find it.
