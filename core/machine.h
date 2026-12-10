@@ -112,6 +112,7 @@ typedef struct HvStats {
     uint64_t cold_sampled, cold_hits; /* the cache the last flush dropped: blocks sampled, and how many were wanted again */
     uint64_t refills;
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
+    uint64_t page_end_inline; /* page-end accesses run inline: the next page is the next page's host memory (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */

@@ -50,6 +50,8 @@ typedef struct {
     /* Loads and stores: redo the TLB check exactly (the fast one rejects an
        access in a page's last HV_TLB_ADJ bytes) and go back if it passes. */
     uint8_t recheck, addr, t, u, bytes;
+    uint8_t base, table; /* the refill's way back computes T from this base register, for this TLB table; base 0xff: it
+                            cannot, so hv_tlb_refill sends a page-end access to the helper (see emit_ool) */
     uint32_t tag_off;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
@@ -1168,11 +1170,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* A base register with nothing added (see `direct`), never x30: the thunk returns through it, so it holds the
+       way back, not the guest's, until the block loads it again — and the refill's way back computes T from it and
+       runs the access itself, so a page-end access whose next page is host-contiguous leaves its slow path there.
+       Bit 10 says the opposite: such an access is the helper's, as before. */
+    int inline_base = can_refill && direct && op.mode == HV_ADDR_OFFSET && op.rn != 30;
+    if (can_refill && !inline_base) rflags |= 1u << 10;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
-                     .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                     .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes, .base = (uint8_t)(inline_base ? op.rn : 0xff),
+                     .table = (uint8_t)el_idx,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
@@ -2048,11 +2057,15 @@ static void emit_ool(Emit *e) {
         uint32_t before = e->n;
         int why = o->recheck ? 3 : o->kind == OOL_EXIT ? 0 : o->kind == OOL_GROUP ? 4 : refill ? 2 : 1;
 #define TALLY_WORDS() do { if (e->m->stats_interval) e->m->stats.words_ool_kind[why] += e->n - before; } while (0)
-        if (refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && (o->base < 32 || !e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
+            /* A plain base register: T is computed here from it (hv_tlb_refill has checked the page itself), and the
+               access runs where the hot part would have run it, so a page-end access whose next page is contiguous in
+               host memory never reaches the helper. */
+            if (o->base < 32) put_tlb_slot(e, o->t, o->base, o->table);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->retry, 0);
+            plink(e, e->n - 1, 1, o->base < 32 ? o->at + 1 : o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */

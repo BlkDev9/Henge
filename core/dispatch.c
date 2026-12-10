@@ -1546,9 +1546,9 @@ static void print_stats(HvCpu *cpu) {
                 s->stash_hits - last->stash_hits ? (double)(s->stash_entries - last->stash_entries) / (s->stash_hits - last->stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
-        fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
+        fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f; of the page ends, run inline %.0fK/s\n",
                 RATE(slow_why[0]) / 1e3, RATE(slow_why[1]) / 1e3, RATE(slow_why[2]) / 1e3, RATE(slow_why[3]) / 1e3,
-                RATE(slow_why[4]) / 1e3, RATE(slow_why[5]) / 1e3);
+                RATE(slow_why[4]) / 1e3, RATE(slow_why[5]) / 1e3, RATE(page_end_inline) / 1e3);
         {   /* The busiest MMIO sites this interval: the device and the register inside it the guest polls. */
             int any = 0;
             for (int k = 0; k < 8; k++) {

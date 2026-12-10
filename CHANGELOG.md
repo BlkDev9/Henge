@@ -6,6 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An access at a page's end whose next page follows it in memory runs on
+- The 6-vCPU log (iPad16,3, 1 GB JIT region, `3bf8cb43bfc2`) puts `page end` at 475K/s of `slow mem
+  causes` — with `tlb miss` and the boot's MMIO storm the only causes near it — and every one of those
+  accesses made the helper decode the instruction again and walk the second page.
+- `hv_tlb_refill` now walks both pages of a page-end access (each walk inside `walk_begin`/`walk_end` as
+  ever) and answers 2 when the next page's addend is this page's: the two are one run of host memory, so
+  the access itself reads or writes both.
+- A load or store whose base register has nothing added (a `[xn]` with no offset) leaves its slow path at
+  a word that computes T from that base — the refill has checked the page itself — and runs the access in
+  the hot part, so it never reaches the helper. Every other access takes the helper as before: bit 10 of
+  the refill flags says its translated code has no such way back, and then a page-end access is not walked
+  at all.
+- Costs 2-3 words in those accesses' out-of-line tails (`put_tlb_slot`), nothing in the hot path. A
+  page-end access whose next page is elsewhere in host memory, or one the helper must see (a write to a
+  code page, a ROM, a watched page, a fault of either page), is the helper's as before. `hv_tlb_refill`
+  counts the ones that run on — `page end ... run inline` in the stats line — so the next log says how
+  many of the `page end` accesses are contiguous, which is what a version for every access's shape would
+  buy.
+- Not built or run here as a guest. The engine builds and `test_mmu` (223 checks), `test_jit`, `test_exc`,
+  `test_classify` and `test_operands` pass; `test_mem`'s `pageend` program takes the new path (a
+  temporary print counted it in all three MMU modes) and every word of its data still compares with the
+  native run. `test_mem`'s 27 failures, all `nzcv` alone, are the same with the path taken or off.
+
 ### Native touch goes back to the helper's pipes
 - Native touch stopped answering after the companion was given its own socket. It is back
   to the implementation that was tested on hardware (`1e016c2`): the sharing helper starts

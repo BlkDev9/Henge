@@ -1017,18 +1017,55 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     return p;
 }
 
+/* A page-end access (hv_tlb_refill): walk and fill both pages, and say whether the access itself can run
+   inline on the two (2: the next page's host memory is where it would be after this one's, so one access
+   reads or writes both) or the helper has to do it (1). Each walk is bracketed by walk_begin and walk_end
+   as ever, so a TLBI of either page that races one is caught. */
+static int refill_page_end(HvCpu *cpu, uint64_t va, int write, int table, int el) {
+    int acc = write ? HV_ACC_WRITE : HV_ACC_READ;
+    uint64_t page = va & ~(uint64_t)PAGE_MASK, next = page + PAGE_MASK + 1;
+    HvWalk w1, w2;
+    walk_begin(cpu, va);
+    hv_mmu_walk(cpu, va, acc, el, &w1);
+    if (!w1.fsc) tlb_fill(cpu, va, el, &w1);
+    walk_end(cpu);
+    if (w1.fsc) return 1;
+    walk_begin(cpu, next);
+    hv_mmu_walk(cpu, next, acc, el, &w2);
+    if (!w2.fsc) tlb_fill(cpu, next, el, &w2);
+    walk_end(cpu);
+    if (w2.fsc) return 1;
+    /* Both entries, for this access's permissions (a write to a code page, a ROM or a watched page has none),
+       and the same host addend: the next page is the next page's memory here too. */
+    HvTlbEntry *e1 = hv_tlb_ent(cpu, (page >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    HvTlbEntry *e2 = hv_tlb_ent(cpu, (next >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    uint64_t t1 = write ? e1->write_tag : e1->read_tag, t2 = write ? e2->write_tag : e2->read_tag;
+    if (t1 == HV_TLB_INVALID || t1 + HV_TLB_ADJ != page || t2 == HV_TLB_INVALID || t2 + HV_TLB_ADJ != next ||
+        e1->addend != e2->addend)
+        return 1;
+    if (cpu->m->stats_interval) hv_cpu_stats(cpu)->page_end_inline++;
+    return 2;
+}
+
 /* A TLB miss in translated code, before the full helper: walk and fill, and
    say whether the fast path will now succeed (0) or the helper must do the
    access (a fault, device memory, a write to a code page, an unusual spot in
    the page). Called by hv_helper_thunk with the guest's SIMD registers live,
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
-   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
+   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3
+   bytes - 1, bit 10: the translated code cannot run the access itself after
+   a refill (see emit_ool), so a page-end one is the helper's.
+
+   A page-end access whose next page is contiguous in host memory is 2: both
+   pages are filled, and the way back runs the access inline rather than the
+   helper. */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int write = flags & 1, table = (flags >> 1) & 3;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
-    if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
+    if (off + bytes > PAGE_MASK + 1) /* crosses into the next page */
+        return flags & (1u << 10) ? 1 : refill_page_end(cpu, va, write, table, el);
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;

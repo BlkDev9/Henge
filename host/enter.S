@@ -223,6 +223,8 @@ _hv_helper_entry:
 _hv_helper_thunk:
     // A memory access whose op word names refill flags (bits 18..8): try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
+    // It answers 0 (filled), 2 (a page-end access whose next page is contiguous
+    // in host memory: the access itself runs) or 1 (the helper's).
     ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
     cbz w15, 3f
@@ -261,8 +263,10 @@ _hv_helper_thunk:
     ldp x16, x17, [x28, #128]
     ldr x30, [x28, #CPU_REFILL_RET]
     ldr x6, [x28, #0x130]
-    cbnz x7, 3f
-    // Filled: back to the start of the access, (op >> 19) words before where the helper would resume.
+    cmp x7, #1
+    b.eq 3f
+    // Filled (0), or a page-end access whose next page is contiguous in host memory (2): back to the start of the
+    // access, (op >> 19) words before where the helper would resume (for 2 that place runs the access itself).
     ldr w15, [x6, #12]
     lsr w15, w15, #19
     sub x6, x30, x15, lsl #2
