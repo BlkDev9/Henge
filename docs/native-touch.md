@@ -54,11 +54,11 @@ again from Sharing, which enables the LaunchAgent as well as bootstrapping it �
 a disabled override for a label across logins, and then the helper never starts with
 the system even though loading its plist by hand works (allow Henge under System
 Settings, General, Login Items if it was refused there). If it says the Mac could not
-connect its touchscreen, the USB half failed. The companion names the phase it gave up on
-in the Mac's own log
-(`log show --last 5m --predicate 'process == "henge-touch-agent"'`, as `setup failed: …`)
-and in `~/Library/Application Support/Henge/helper.log`; Henge's log says only that the
-companion did not answer.
+connect its touchscreen, the USB half failed. The companion names the phase it gave up on,
+and that sentence now travels with its status: Henge's
+log prints it as `hengevm: native touch: the Mac says: …`, Details shows it under Touch
+input, and the same words are in the Mac's own log
+(`log show --last 5m --predicate 'process == "henge-touch-agent"'`, as `setup failed: …`).
 The phases are: the previous touchscreen detaching, the new one attaching, the display
 associating it (`timed out waiting for the display to associate the touchscreen`), and
 the desktop adopting it (`timed out waiting for the desktop to adopt the touchscreen`).

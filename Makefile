@@ -338,8 +338,8 @@ restore-objs: $(RESTORE_OBJ)
 $(B)/test_native_touch: tests/test_native_touch.c host/native_touch.c host/native_touch.h host/share.c host/share.h | $(B)
 	$(CC) $(CFLAGS) -DHV_TOUCH_ABSENT_SECONDS=0.3 -DHV_TOUCH_SETUP_SECONDS=1.2 tests/test_native_touch.c host/native_touch.c host/share.c -o $@
 
-$(B)/test_native_touch_session: tests/test_native_touch_session.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o
-	xcrun --sdk macosx swiftc -parse-as-library -import-objc-header host/native_touch.h tests/test_native_touch_session.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o -o $@
+$(B)/test_native_touch_session: tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o
+	xcrun --sdk macosx swiftc -parse-as-library -import-objc-header host/native_touch.h tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o -o $@
 
 test-native-touch: $(B)/test_native_touch $(B)/test_native_touch_session
 	./$(B)/test_native_touch
@@ -350,7 +350,7 @@ $(B)/test_guest_connection: tests/test_guest_connection.swift tools/native-touch
 	xcrun --sdk macosx swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library $^ -o $@
 
 test-guest-connection: $(B)/test_guest_connection
-	./$(B)/test_guest_connection
+	python3 tests/test_guest_connection.py $(B)/test_guest_connection
 .PHONY: test-guest-connection
 
 $(B)/test_scroll_fingers: ios/Henge/ScrollFingers.swift ios/Henge/ScrollWheel.swift tests/test_scroll_fingers.swift | $(B)

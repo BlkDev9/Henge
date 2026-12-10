@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: opening the panel mid-setup no longer kills it, and each USB phase gets its own window
+- The older log where the helper was running shows the touchscreen attaching and its display
+  mapping accepted, then "the Mac's touch helper did not answer" at the next epoch, over and
+  over. Two things in the current code still produce that shape. Opening Details (or
+  backgrounding) while a setup is in flight called `hv_native_touch_enable(0)`, which moves the
+  epoch under the companion: its connect, mapping and READY all carry the old one, so the host
+  refuses them and the session times out. A waiting session is now left alone when the active
+  surface goes away; a ready one still stops and releases its contacts, and turning the setting
+  off still disables immediately.
+- Restoring the pipe transport (`85b9c9f`) also restored the single shared four-second deadline
+  in the companion's USB setup, where the own-socket version had a twenty-second window per
+  phase (detach, attach, guest connect, associate, adopt) -- the windows `docs/native-touch.md`
+  and the host's ninety-second setup window still describe. On an emulated Mac the teardown
+  alone can eat four seconds, so a healthy attach timed out as a whole and reported a bare
+  timeout with no phase. Each phase has its window again, the timeout names the phase, and the
+  sentence travels with the companion's failure status (cut to the forwarder's 64-byte body
+  bound), so Henge's log prints `the Mac says: …` instead of only "did not answer".
+- `make test-guest-connection` runs the Python pipe driver again: the target ran the harness
+  binary with no mode argument and died on an index out of range.
+- Not run on a device. `tests/test_native_touch_session.swift` covers the panel-during-setup
+  case; the companion and transport compile in `build/henge-touch-agent.tar.gz`.
+
 ### The spill file writes what making room drops again
 - A whole boot's log (2026-12-10, build `02c8f7ea45a6`) reads `spill: 0 written, 0 replayed` at
   every interval, 178K arena plans evicted by 250 s. Making room appended a dropped plan only when

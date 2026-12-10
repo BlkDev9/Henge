@@ -55,7 +55,13 @@ final class NativeTouchSession {
     func poll(active: Bool, helperRunning: Bool) {
         let wantsInput = requested && active
         if !wantsInput {
-            if wasActive { stop() }
+            // Opening a panel (or backgrounding) during setup must not move the epoch: the
+            // companion's connect, mapping and READY all carry it, and disabling here threw a
+            // healthy setup away -- henge.log showed "mapping accepted", then "did not answer"
+            // at the next epoch, over and over, each time the panel was opened to look. A ready
+            // session still stops (its contacts must be released); a waiting one is left to
+            // finish or time out on the host's own windows.
+            if wasActive && hv_native_touch_status() != 1 { stop() }
             wasActive = false
             return
         }

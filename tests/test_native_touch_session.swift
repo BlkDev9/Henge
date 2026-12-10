@@ -18,6 +18,13 @@ import Foundation
         session.poll(active: true, helperRunning: true)
         precondition(session.status == 1 && !session.ready)
         let first = hv_native_touch_epoch()
+        // Losing the active surface mid-setup (the panel opens to look at the status) must not
+        // move the epoch: the companion's connect, mapping and READY all carry it.
+        session.poll(active: false, helperRunning: true)
+        precondition(hv_native_touch_status() == 1 && hv_native_touch_epoch() == first,
+                     "Opening a panel during setup must not throw the setup away")
+        session.poll(active: true, helperRunning: true)
+        precondition(hv_native_touch_epoch() == first && session.status == 1)
         hv_native_touch_report(first, 2)
         session.poll(active: true, helperRunning: true)
         precondition(session.ready)
@@ -86,10 +93,12 @@ import Foundation
         for _ in 0..<3 { session.poll(active: true, helperRunning: true) }
         precondition(session.status == 5 && hv_native_touch_epoch() == exhausted,
                      "Spent attempts must not start a new negotiation")
+        // Losing the helper's pings alone neither releases nor renegotiates: the companion
+        // dials Henge itself, so stale pings say nothing about it (649af84). The exhausted
+        // budget stays put until stop() releases the session.
         session.poll(active: true, helperRunning: false)
-        precondition(!session.ready && hv_native_touch_status() == 0, "Losing the helper must release native input")
-        session.poll(active: true, helperRunning: true)
-        precondition(session.status == 1)
+        precondition(!session.ready && session.status == 5 && hv_native_touch_epoch() == exhausted,
+                     "Stale helper pings must not release or renegotiate the session")
         session.stop()
         precondition(!session.ready && hv_native_touch_status() == 0)
         precondition(NativeTouchSession(defaults: defaults).requested, "Stopping must preserve the choice")
