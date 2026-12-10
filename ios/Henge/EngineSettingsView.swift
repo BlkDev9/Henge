@@ -18,6 +18,9 @@ struct EngineSettingsView: View {
                     ForEach(section.knobs) { knob in
                         KnobSwitch(knob: knob).id("\(reload)-\(knob.name)")
                     }
+                    ForEach(section.choices) { choice in
+                        KnobChoice(choice: choice).id("\(reload)-\(choice.name)")
+                    }
                 } header: {
                     Text(section.title)
                 }
@@ -28,7 +31,7 @@ struct EngineSettingsView: View {
                     reload += 1
                 }
             } footer: {
-                Text("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS and HV_JIT_CAP take a count rather than on or off, and the HV_K1-K3 switches are experiment hooks for the tests: those stay in the file.")
+                Text("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS takes a count rather than on or off, and the HV_K1-K3 switches are experiment hooks: those stay in the file.")
             }
         }
         .navigationTitle("Engine settings")
@@ -62,6 +65,43 @@ private struct KnobSwitch: View {
         }
         .onChange(of: on) { value in
             EngineTuning.setKnob(knob, on: value)
+        }
+    }
+}
+
+/// One size knob: a picker over the values the engine accepts, written through to UserDefaults and
+/// the environment like a switch.
+private struct KnobChoice: View {
+    let choice: EngineTuning.Choice
+    @State private var value: String
+
+    init(choice: EngineTuning.Choice) {
+        self.choice = choice
+        _value = State(initialValue: EngineTuning.choiceState(choice))
+    }
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(choice.title)
+                Text(choice.name)
+                    .font(.caption2)
+                    .monospaced()
+                    .foregroundStyle(.secondary)
+                Text(choice.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Picker(choice.title, selection: $value) {
+                ForEach(choice.options) { option in
+                    Text(option.label).tag(option.value)
+                }
+            }
+            .pickerStyle(.menu)
+        }
+        .onChange(of: value) { newValue in
+            EngineTuning.setChoice(choice, value: newValue)
         }
     }
 }

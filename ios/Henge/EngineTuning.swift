@@ -2,9 +2,9 @@ import Foundation
 
 /// Engine settings, without a rebuild. Defaults below, then the Performance settings, then the
 /// KEY=VALUE lines typed in Settings > Performance > Engine settings (before the switches
-/// replaced that field; still read, so nobody's lines stopped working), then the switches
-/// (`knobSections`), then Documents/henge-env.txt (the same format; {Documents} in a value is
-/// that folder), which overrides them all.
+/// replaced that field; still read, so nobody's lines stopped working), then the switches and
+/// the size dropdowns (`knobSections`), then Documents/henge-env.txt (the same format; {Documents}
+/// in a value is that folder), which overrides them all.
 /// Applied at launch and again before each Mac starts, so changes need no relaunch.
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
@@ -39,22 +39,42 @@ enum EngineTuning {
     struct KnobSection: Identifiable {
         let title: String
         let knobs: [Knob]
+        var choices: [Choice] = []
         var id: String { title }
+    }
+
+    /// One engine knob as a size or other choice rather than a switch: the variable's name, the
+    /// values it can take and the engine's own default (shown before anything is chosen). The
+    /// names are the engine's variables, and every choice is written on every apply, so what the
+    /// screen shows is what the engine was given.
+    struct Choice: Identifiable {
+        struct Option: Identifiable, Hashable {
+            let label: String
+            let value: String
+            var id: String { value }
+        }
+        let name: String
+        let title: String
+        let detail: String
+        let defaultValue: String
+        let options: [Option]
+        var id: String { name }
+        var key: String { "henge.choice." + name }
     }
 
     /// The knobs the Performance screen does not own (refresh rate, superblocks, grouped
     /// accesses, idle spin, disk flush are there; HV_K1-K3 are experiment hooks for the tests;
-    /// HV_JIT_SEGMENTS and HV_JIT_CAP take a count, not an on/off).
+    /// HV_JIT_SEGMENTS takes a count, not an on/off).
     static let knobSections: [KnobSection] = [
         KnobSection(title: "Translation", knobs: [
             Knob(name: "HV_TLBT", title: "Table-major TLB",
-                 detail: "9-20% faster in five of six paired rounds of the Mac mix.",
+                 detail: "Each TLB table's entries sit together, so a lookup's cache line holds neighbouring pages instead of one page's four tables. Changing it stops the world and empties every TLB.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_MOVIMM", title: "Build constants in registers",
-                 detail: "Not loaded from the literal pool: bigger code, no measured gain (24.1 s either way).",
+                 detail: "Not loaded from the literal pool: bigger code, and no gain.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_HOIST_CHECK", title: "Hoist the page-end check",
-                 detail: "Checks the loop's first access before the block, not in every one.",
+                 detail: "The page-end check is made once at the block's start instead of after every access.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Every return looks itself up instead of hinting with the return-address stack.",
@@ -62,7 +82,7 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Memory and TLB", knobs: [
             Knob(name: "HV_RECHECK", title: "Exact check for a page's last 15 bytes",
-                 detail: "About 13% more code a block; without it those accesses go to the helper (80-240K/s on a phone).",
+                 detail: "Generates a byte-exact check for accesses near a page's end. Off, those accesses are handled by the helper instead.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WALK_LOG", title: "Log walks for remote TLB flushes",
                  detail: "On, a remote flush skips the walks another CPU had already redone.",
@@ -74,20 +94,20 @@ enum EngineTuning {
                  detail: "One pass for a range of up to 256 pages instead of a call a page.",
                  on: "256", off: "0", defaultOn: true),
             Knob(name: "HV_TLB_FLUSH_ALL", title: "Clear the whole TLB on a flush",
-                 detail: "Instead of the entries logged as filled: 2.4-2.9 s slower over a cold boot on a Mac.",
+                 detail: "Clears every TLB entry on a flush rather than only the entries known to have been filled. Simpler, and slower.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_IJC_PAGES", title: "Keep branch-cache entries other pages use",
                  detail: "A code change drops only the written page's targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "Worth about 3% on a spawn loop, but a kept user entry was caught stale: off since 2026-11-09.",
+                 detail: "Off by default: a process switch can leave a stale user entry behind.",
                  on: "1", off: "0", defaultOn: false),
         ]),
         KnobSection(title: "Code cache", knobs: [
             // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,
             // or the switch that replaced the text field would be the one setting it cannot make.
             Knob(name: "HV_REVIVE", title: "Put back a block whose instructions did not change",
-                 detail: "This build only: a block dropped by a write is reused when its bytes still match, instead of translated again.",
+                 detail: "A block dropped by a write is reused when its guest bytes still match, instead of being translated again.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_EVICT_OWN", title: "Skip chains that die with their segment",
                  detail: "An eviction leaves the chains whose site is in the segment it is dropping; the drain frees them.",
@@ -96,12 +116,23 @@ enum EngineTuning {
                  detail: "A page is dropped only when the write landed on instructions, or after 2048 such writes.",
                  on: "2048", off: "0", defaultOn: true),
             Knob(name: "HV_JIT_CAP", title: "Cap the code cache at 512 MB",
-                 detail: "Off, it uses as much of the region as the machine has (1.5 GB on a phone).",
+                 detail: "Off, it uses as much of the JIT region as there is.",
                  on: "512", off: "0", defaultOn: false),
+        ]),
+        KnobSection(title: "Translation cache", knobs: [], choices: [
+            Choice(name: "HV_TRANS_CACHE_SPILL_MB", title: "Spill size",
+                   detail: "Plans the persistent translation cache drops are kept in a spill file beside it, so they can be placed again later instead of decoded a second time. The file is mapped from disk, not held in memory.",
+                   defaultValue: "256",
+                   options: [
+                       Choice.Option(label: "Off", value: "0"),
+                       Choice.Option(label: "256 MB", value: "256"),
+                       Choice.Option(label: "512 MB", value: "512"),
+                       Choice.Option(label: "1 GB", value: "1024"),
+                   ]),
         ]),
         KnobSection(title: "Power", knobs: [
             Knob(name: "HV_EFFICIENCY", title: "Slow the CPUs down when the Mac is idle",
-                 detail: "Off by default (the engine's own default since 2026-12-02). On, the CPU threads take the background class after 3 s without input and while the guest is lightly loaded, which runs cooler but measured app launches slower. Related tuning stays in the file: HV_EFFICIENCY_HOLD_MS and _UP/_DOWN.",
+                 detail: "Off by default. On, the CPU threads take the background class after a few seconds without input while the guest is lightly loaded, which runs cooler but starts the next work slower. Related tuning stays in the file: HV_EFFICIENCY_HOLD_MS and _UP/_DOWN.",
                  on: "background", off: "off", defaultOn: false),
         ]),
         KnobSection(title: "Host and measuring", knobs: [
@@ -109,12 +140,13 @@ enum EngineTuning {
                  detail: "The guest's resolver asks the host's, which knows what the NAT answered.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_PREDSTAT", title: "Send every memory access through the helper",
-                 detail: "Measuring only: it makes the guest very slow.",
+                 detail: "Instrumentation only: it makes the guest far slower.",
                  on: "1", off: "0", defaultOn: false),
         ]),
     ]
 
     static var knobs: [Knob] { knobSections.flatMap(\.knobs) }
+    static var choices: [Choice] { knobSections.flatMap(\.choices) }
 
     /// What a switch shows: the choice made, or the engine's default before one is made.
     static func knobState(_ knob: Knob) -> Bool {
@@ -128,9 +160,21 @@ enum EngineTuning {
         apply()
     }
 
-    /// Back to "nothing chosen": every switch shows the engine's default again.
+    /// Back to "nothing chosen": every switch and size shows the engine's default again.
     static func resetKnobs() {
         for knob in knobs { UserDefaults.standard.removeObject(forKey: knob.key) }
+        for choice in choices { UserDefaults.standard.removeObject(forKey: choice.key) }
+        apply()
+    }
+
+    /// What a size shows: the choice made, or the engine's default before one is made.
+    static func choiceState(_ choice: Choice) -> String {
+        UserDefaults.standard.string(forKey: choice.key) ?? choice.defaultValue
+    }
+
+    /// Records a size and applies it at once, as the switches do.
+    static func setChoice(_ choice: Choice, value: String) {
+        UserDefaults.standard.set(value, forKey: choice.key)
         apply()
     }
 
@@ -168,8 +212,10 @@ enum EngineTuning {
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */
         extraApplied = Set(extra.keys)
-        // The switches last but for the file: they are what the screen shows, so a line left in the
-        // old text field (or typed before this screen had switches) must not quietly win over them.
+        // The switches and the sizes last but for the file: they are what the screen shows, so a
+        // line left in the old text field (or typed before this screen had switches) must not
+        // quietly win over them.
+        for choice in choices { env[choice.name] = choiceState(choice) }
         for knob in knobs { env[knob.name] = knobState(knob) ? knob.on : knob.off }
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
