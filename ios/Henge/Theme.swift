@@ -18,6 +18,8 @@ enum Desk {
     static let warn = tone(light: (184, 119, 0), dark: (255, 188, 46))
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
+    /// The light a powered-on screen throws: only ever behind a Mac's picture or its session.
+    static let glow = Color(red: 122 / 255, green: 158 / 255, blue: 1)
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
@@ -101,6 +103,7 @@ extension View {
 /// The one action a screen is for.
 struct DeskButtonStyle: ButtonStyle {
     var enabled = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 19, weight: .bold))
@@ -109,8 +112,32 @@ struct DeskButtonStyle: ButtonStyle {
             .frame(height: 58)
             .background(enabled ? Desk.accent : Desk.raised, in: Capsule())
             .opacity(configuration.isPressed ? 0.85 : 1)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+    }
+}
+
+/// The Desk's motion: springs that answer a hand, and nothing else moving on its own.
+/// Reduce Motion drops every one of these; what is left is the change itself.
+enum DeskMotion {
+    /// A change the interface made on its own, arriving once: cards, notices, the hero.
+    static var appear: Animation { .spring(duration: 0.45, bounce: 0.18) }
+    /// Something answered a press or a toggle: quick, with a little give.
+    static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
+    /// A panel the user asked for or dismissed: the screen's own furniture moving over.
+    static var panel: Animation { .spring(duration: 0.4, bounce: 0.16) }
+    /// What each of these becomes when the user asked for less motion.
+    static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
+}
+
+/// A session control floating over the Mac's screen: it gives under the finger.
+struct DeskToolButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.86 : 1)
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
     }
 }
 
@@ -212,6 +239,7 @@ extension View {
 /// The one action a screen is for (the JIT setup screens use it).
 struct PrimaryButtonStyle: ButtonStyle {
     var enabled = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -221,17 +249,18 @@ struct PrimaryButtonStyle: ButtonStyle {
             .padding(.vertical, 15)
             .background(enabled ? Desk.accent : Desk.raised, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .opacity(configuration.isPressed ? 0.85 : 1)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
     }
 }
 
 /// A card that is also a button: it moves a little under the finger.
 struct CardButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
     }
 }

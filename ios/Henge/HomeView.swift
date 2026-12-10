@@ -11,6 +11,9 @@ struct HomeView: View {
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The page arrives once: cards settle into place with a single spring.
+    @State private var arrived = false
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -38,6 +41,8 @@ struct HomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
                 .deskColumn()
+                .opacity(arrived ? 1 : 0)
+                .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
             }
             .background(Desk.page)
             .navigationTitle("Henge")
@@ -62,25 +67,37 @@ struct HomeView: View {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
+            .onAppear {
+                guard !arrived else { return }
+                withAnimation(reduceMotion ? nil : DeskMotion.appear.delay(0.05)) { arrived = true }
+            }
         }
     }
 
     @ViewBuilder private var notices: some View {
-        if Device.chipTooOld {
-            NoticeRow(symbol: "exclamationmark.triangle.fill", text: Device.chipTooOldText, tint: Desk.bad)
-        }
-        if installer.busy {
-            Button { tab = .install } label: {
-                NoticeRow(symbol: "arrow.down.circle.fill", text: "Installing \(installer.machineName)…", trailing: "See")
+        VStack(spacing: 10) {
+            if Device.chipTooOld {
+                NoticeRow(symbol: "exclamationmark.triangle.fill", text: Device.chipTooOldText, tint: Desk.bad)
+            }
+            if installer.busy {
+                Button { tab = .install } label: {
+                    NoticeRow(symbol: "arrow.down.circle.fill", text: "Installing \(installer.machineName)…", trailing: "See")
+                }
+                .buttonStyle(CardButtonStyle())
+            }
+            if let name = machines.importing {
+                NoticeRow(symbol: "square.and.arrow.down.fill",
+                          text: machines.unpacked > 0 ? String(format: "Unpacking %@'s disk… %.0f%%", name, machines.unpacked * 100) : "Bringing in \(name)…")
+            }
+            if let error = machines.lastError {
+                NoticeRow(symbol: "exclamationmark.triangle.fill", text: error, tint: Desk.bad)
             }
         }
-        if let name = machines.importing {
-            NoticeRow(symbol: "square.and.arrow.down.fill",
-                      text: machines.unpacked > 0 ? String(format: "Unpacking %@'s disk… %.0f%%", name, machines.unpacked * 100) : "Bringing in \(name)…")
-        }
-        if let error = machines.lastError {
-            NoticeRow(symbol: "exclamationmark.triangle.fill", text: error, tint: Desk.bad)
-        }
+        // A notice is news: it slides in from the top edge the page reads from, and leaves the same way.
+        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+        .animation(reduceMotion ? nil : DeskMotion.panel, value: installer.busy)
+        .animation(reduceMotion ? nil : DeskMotion.panel, value: machines.importing)
+        .animation(reduceMotion ? nil : DeskMotion.panel, value: machines.lastError)
     }
 
     private var firstMac: some View {
@@ -122,6 +139,7 @@ struct HomeView: View {
                         .padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
+                    .buttonStyle(CardButtonStyle())
                     if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
                 }
             }
@@ -158,6 +176,7 @@ private struct MacHero: View {
     let turnOnJIT: () -> Void
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         @State private var confirmFresh = false
 
@@ -170,14 +189,11 @@ private struct MacHero: View {
                 VStack(spacing: 0) {
                     preview
                     HStack {
-                        Text(mac.name).font(.system(size: 24, weight: .bold)).foregroundStyle(Desk.text).lineLimit(1)
+                        Text(mac.name)
+                            .font(.system(.title2, design: .rounded, weight: .bold))
+                            .foregroundStyle(Desk.text).lineLimit(1)
                         Spacer()
-                        Text(jitReady ? "JIT on" : "JIT off")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background((jitReady ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
+                        jitBadge
                         Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
                     }
                     .padding(.top, 15)
@@ -241,6 +257,29 @@ private struct MacHero: View {
         .deskCard(radius: 30)
     }
 
+    /// JIT off is a state wanting attention: its capsule breathes until it is dealt with.
+    /// The one thing on the page that moves without a hand (iOS 18's breathing effect; older
+    /// systems show the capsule still).
+    @ViewBuilder private var jitBadge: some View {
+        if #available(iOS 18.0, *) {
+            jitCapsule
+                .symbolEffect(.breathe, isActive: !jitReady)
+                .symbolEffectsRemoved(reduceMotion)
+        } else {
+            jitCapsule
+        }
+    }
+
+    private var jitCapsule: some View {
+        Text(jitReady ? "JIT on" : "JIT off")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background((jitReady ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
+            .animation(DeskMotion.press, value: jitReady)
+    }
+
     @ViewBuilder private var preview: some View {
         ZStack {
             Desk.raised.opacity(0.5)
@@ -255,6 +294,13 @@ private struct MacHero: View {
         .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
+        // The screen's own light, only here: the machine's picture sits on it.
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(Desk.glow.opacity(0.16))
+                .blur(radius: 22)
+                .padding(-10)
+        )
         .accessibilityHidden(true)
     }
 }
@@ -265,7 +311,11 @@ private struct FactTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(size: 13)).foregroundStyle(Desk.dim)
-            Text(value).font(.system(size: 21, weight: .bold)).foregroundStyle(Desk.text).lineLimit(1).minimumScaleFactor(0.7)
+            Text(value)
+                .font(.system(.title3, design: .rounded, weight: .bold))
+                .foregroundStyle(Desk.text).lineLimit(1).minimumScaleFactor(0.7)
+                .contentTransition(.numericText())
+                .animation(DeskMotion.press, value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(15)
@@ -283,6 +333,7 @@ struct NoticeRow: View {
         HStack(spacing: 11) {
             Image(systemName: symbol).foregroundStyle(tint)
             Text(text).font(.system(size: 15)).foregroundStyle(Desk.text).multilineTextAlignment(.leading)
+                .contentTransition(.numericText())
             Spacer(minLength: 4)
             if let trailing { Text(trailing).font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight) }
         }

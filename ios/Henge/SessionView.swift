@@ -55,6 +55,7 @@ struct SessionView: View {
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 
     var body: some View {
@@ -114,71 +115,33 @@ struct SessionView: View {
                     } else {
                         floatingControls(layout)
                     }
-                    if showRevealHint {
-                        Label("Tap with four fingers to show the controls", systemImage: "hand.tap")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
-                            .position(x: full.width / 2, y: insets.top + 40)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
-                    if let resumeNote, !showRevealHint {
-                        Label(resumeNote, systemImage: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: min(full.width - 40, 520))
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .position(x: full.width / 2, y: insets.top + 56)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
-                    if showWallpaperTip && !showRevealHint && resumeNote == nil {
-                        Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: min(full.width - 40, 520))
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .position(x: full.width / 2, y: insets.top + 56)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
+                    hints(insets: insets, width: full.width)
                 }
-                if state == 2 && !pausing {
-                    StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
-                                   start: { bootAttempt += 1 }, close: close)
-                        .frame(width: min(layout.touch.width - 32, 360))
-                        .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
+                stoppedCard(layout)
+                if let error {
+                    errorCard(error, layout)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                 }
-                if let error { errorCard(error, layout) }
-                if pausing { pausingCard(full) }
+                if pausing {
+                    pausingCard(full)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+                }
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
             .ignoresSafeArea()
-            .animation(.easeInOut(duration: 0.25), value: zoomed)
-            .animation(.easeInOut(duration: 0.25), value: typing)
-            .animation(.easeInOut(duration: 0.25), value: controlsHidden)
-            .animation(.easeInOut(duration: 0.25), value: showRevealHint)
-            .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
-            .animation(.easeInOut(duration: 0.25), value: resumeNote)
-            .animation(.easeInOut(duration: 0.2), value: pausing)
+            .animation(reduceMotion ? nil : DeskMotion.panel, value: chromeMotion)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
                 controlsHidden = false
                 showRevealHint = false
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
-                if note.userInfo?["hidden"] as? Bool ?? false {
-                    if !controlsHidden { hideControls() }
-                } else {
+                guard let hidden = note.userInfo?["hidden"] as? Bool, hidden else {
                     controlsHidden = false
                     showRevealHint = false
+                    return
                 }
+                if !controlsHidden { hideControls() }
             }
             .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
             .onContinuousHover(coordinateSpace: .local) { phase in
@@ -281,8 +244,72 @@ struct SessionView: View {
         }
     }
 
+    /// The session's floating notes: the four-finger reveal hint, the resume note and the
+    /// wallpaper tip. One at a time, over the top edge.
+    @ViewBuilder private func hints(insets: EdgeInsets, width: CGFloat) -> some View {
+        if showRevealHint {
+            Label("Tap with four fingers to show the controls", systemImage: "hand.tap")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .deskGlass(in: Capsule())
+                .position(x: width / 2, y: insets.top + 40)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        } else if let resumeNote {
+            Label(resumeNote, systemImage: "arrow.clockwise")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: min(width - 40, 520))
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .position(x: width / 2, y: insets.top + 56)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        } else if showWallpaperTip {
+            Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: min(width - 40, 520))
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .position(x: width / 2, y: insets.top + 56)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        }
+    }
+
+    /// The Mac as it ended, over everything, when it is no longer running.
+    @ViewBuilder private func stoppedCard(_ layout: Layout) -> some View {
+        if state == 2 && !pausing {
+            StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
+                           start: { bootAttempt += 1 }, close: close)
+                .frame(width: min(layout.touch.width - 32, 360))
+                .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+        }
+    }
+
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
     private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
+
+    /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
+    /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
+    private var chromeMotion: Int {
+        var tag = 0
+        if zoomed { tag |= 1 << 0 }
+        if typing { tag |= 1 << 1 }
+        if controlsHidden { tag |= 1 << 2 }
+        if showRevealHint { tag |= 1 << 3 }
+        if showWallpaperTip { tag |= 1 << 4 }
+        if resumeNote != nil { tag |= 1 << 5 }
+        if pausing { tag |= 1 << 6 }
+        if state == 2 { tag |= 1 << 7 }
+        if error != nil { tag |= 1 << 8 }
+        return tag
+    }
 
     // MARK: Layout
 
@@ -377,7 +404,7 @@ struct SessionView: View {
             .background(Desk.card, in: Capsule())
             .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
-            .transition(.opacity)
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
         trackpadPanel(layout)
     }
@@ -447,6 +474,7 @@ struct SessionView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
+        .buttonStyle(DeskToolButtonStyle())
         .accessibilityLabel(label)
     }
 
@@ -468,6 +496,7 @@ struct SessionView: View {
         .padding(.horizontal, 8)
         .frame(height: 50)
         .deskGlass(in: Capsule())
+        .transition(reduceMotion ? .opacity : .move(edge: landscape ? .top : .bottom).combined(with: .opacity))
         if controlsHidden {
             EmptyView()
         } else if let barY = layout.barY {
