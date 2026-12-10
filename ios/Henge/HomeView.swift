@@ -257,20 +257,8 @@ private struct MacHero: View {
         .deskCard(radius: 30)
     }
 
-    /// JIT off is a state wanting attention: its capsule breathes until it is dealt with.
-    /// The one thing on the page that moves without a hand (iOS 18's breathing effect; older
-    /// systems show the capsule still).
+    /// JIT off is a state wanting attention: its capsule shows it in the warning colour, still.
     @ViewBuilder private var jitBadge: some View {
-        if #available(iOS 18.0, *) {
-            jitCapsule
-                .symbolEffect(.breathe, isActive: !jitReady)
-                .symbolEffectsRemoved(reduceMotion)
-        } else {
-            jitCapsule
-        }
-    }
-
-    private var jitCapsule: some View {
         Text(jitReady ? "JIT on" : "JIT off")
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(jitReady ? Desk.good : Desk.warn)
