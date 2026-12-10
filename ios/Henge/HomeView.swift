@@ -282,12 +282,13 @@ private struct MacHero: View {
         .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
-        // The screen's own light, only here: the machine's picture sits on it.
+        // The screen's own light, only here: the machine's picture sits on it. Wider spread,
+        // quieter, so it reads as the room lit by the screen rather than a halo round it.
         .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Desk.glow.opacity(0.16))
-                .blur(radius: 22)
-                .padding(-10)
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(Desk.glow.opacity(0.10))
+                .blur(radius: 30)
+                .padding(-18)
         )
         .accessibilityHidden(true)
     }

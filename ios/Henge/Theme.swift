@@ -5,7 +5,9 @@ import UIKit
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
 /// a running Mac's session is always dark.
 enum Desk {
-    static let page = tone(light: (242, 243, 247), dark: (11, 12, 16))
+    /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
+    /// page by far (the light appearance keeps its pale page: black there would hide the text).
+    static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
     static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
     static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
