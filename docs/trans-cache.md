@@ -129,7 +129,7 @@ wrong translation.
 
 ## What making room drops is kept
 
-A plan that the arena cannot hold **and that something has replayed this boot** is appended to
+A plan that the arena cannot hold is appended to
 `<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB` megabytes, 256 by default, `0` turns it off) instead
 of being lost, and a replay that misses the arena asks that file before it decodes anything. The file
 is a mapped ring: a page of header, a directory of 16-byte slots and a region of records. A record is
@@ -137,11 +137,15 @@ the entry's key and hash, its length and the plan blob exactly as the arena hold
 holds the key's low 32 bits, the record's offset and the stamp it was written with. Each plan is
 written once, when the arena drops it, and nothing is read at start-up.
 
-A plan nothing replayed is not written. A boot drops tens of thousands of plans a second -- the first
-field log with this file (2026-12-09) appended 8.8M in 350 s and replayed 5 -- so a 256 MB ring held
-about twenty seconds of drops, while the code cache keeps a block for minutes: the plan of a block
-the ring gave back was always overwritten. What came back is about 1% of the translations, so the
-same 256 MB now holds the plans that matter for the whole time their blocks are in the ring.
+Every dropped plan is written, replayed or not. Gating the write on an arena replay made it
+unreachable: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
+is dropped long before anything asks for its bytes again, and a whole boot's log (2026-12-10) read
+`spill: 0 written, 0 replayed` at every interval. What bounds the writes is the recording gate above
+(nothing cold is recorded past a half-full arena), not this loop: that boot dropped 178K plans in
+250 s, about 700 a second, where recording everything dropped 100K a second (8.8M in the 2026-12-09
+log, 5 replayed) and turned a 256 MB ring over in seconds. About 700 a second leaves the ring
+holding roughly ten minutes of drops, which is the time a block sits in the ring between being
+translated and being taken back.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
@@ -166,10 +170,12 @@ hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/t
 ```
 
 The spill's two numbers are what says whether it pays: plans appended since the boot, and replays
-that came from the file rather than the arena. `written` should stay close to the number of arena
-replays, because only a plan that came back is written; if it climbs with the translation rate, the
-file is only costing writes. A zero `from the spill` share in a short boot is normal -- the ring has
-not given a block back yet.
+that came from the file rather than the arena. `written` should stay close to the number of plans
+the arena dropped (the `evicted` count), because every dropped plan is written; the recording
+gate is what keeps that number at hundreds a second rather than the translation rate. A `written`
+stuck at 0 is the bug this section used to have (only replayed plans were written, and the arena
+drops a plan long before its block comes back). A zero `from the spill` share in a short boot is
+normal -- the ring has not given a block back yet.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose

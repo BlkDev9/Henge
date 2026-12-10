@@ -377,8 +377,9 @@ int main(void) {
             { .va = 0x2000, .pa = 0x30000, .flags = 1, .ninsns = 5, .hash = 0x52 },
             { .va = 0x3000, .pa = 0x40000, .flags = 1, .ninsns = 5, .hash = 0x53 },
         };
-        /* a plan nothing came back for is not written: the ring would turn over before the code
-           cache gives that block back */
+        /* a plan nothing came back for is written too: the arena drops it seconds after it was
+           recorded and the code cache gives its block back minutes later, so gating the write on
+           an arena replay wrote nothing at all in a whole boot's log */
         {
             const char *unused = "/tmp/henge-trans-cache-test-unused";
             const char *unused_file = "/tmp/henge-trans-cache-test-unused.spill";
@@ -388,9 +389,9 @@ int main(void) {
             u.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
             CHECK(hv_trans_cache_spill(&u, unused, 8) == 0);
             for (int i = 0; i < 3; i++) CHECK(hv_trans_cache_add_plan(&u, &e[i], &q) == 0);
-            CHECK(u.count == 2 && u.evicted == 1 && u.spill_written == 0);
-            HvTransCachePlan missing;
-            CHECK(hv_trans_cache_spill_plan(&u, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &missing) == -1);
+            CHECK(u.count == 2 && u.evicted == 1 && u.spill_written == 1);
+            HvTransCachePlan kept;
+            CHECK(hv_trans_cache_spill_plan(&u, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &kept) == 0);
             hv_trans_cache_free(&u);
             remove(unused_file);
         }

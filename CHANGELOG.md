@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The spill file writes what making room drops again
+- A whole boot's log (2026-12-10, build `02c8f7ea45a6`) reads `spill: 0 written, 0 replayed` at
+  every interval, 178K arena plans evicted by 250 s. Making room appended a dropped plan only when
+  this boot had replayed it from the arena (`used`), and the arena turns over in seconds while the
+  code cache keeps a block for minutes, so a plan was dropped long before anything asked for its
+  bytes again: nothing was ever marked used, nothing was ever written, and the file cost its
+  open without ever paying.
+- Every dropped plan is written again, as when the file was introduced. What bounds the writes is
+  the recording gate that came with the used-only rule (nothing cold is recorded past a half-full
+  arena), not the spill loop: that log dropped about 700 plans a second, where recording
+  everything dropped 100K a second and turned the 256 MB ring over in seconds. At 700 a second
+  the ring holds roughly ten minutes of drops, the time a block sits in the ring between being
+  translated and being taken back.
+- `tests/test_trans_cache.c` now expects a never-replayed dropped plan in the file. Not run on a
+  device: the check is the log's `spill:` pair climbing (`written` with the evictions, `replayed`
+  once the ring starts giving blocks back) and `from the spill` rising off zero.
+
 ### The fill lists hold a whole TLB code again
 - `HV_TLB_BITS` went to 15 some time ago, which made a TLB code (`hv_tlb_code`, the index into
   `cpu->tlb`) need 17 bits: up to 131070 slot-major, 98303 table-major. `user_fills` and

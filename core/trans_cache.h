@@ -202,12 +202,15 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path);
    failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
-/* Keep the plans that making room drops after something came back for them, in `path` + ".spill":
+/* Keep the plans that making room drops, in `path` + ".spill":
    a ring of `mb` megabytes that a replay which misses the arena asks. Nothing is read at start-up
    -- the file is mapped -- and it is never rewritten, so a plan costs one write in the boot that
-   drops it rather than a rewrite of the whole file. A plan nothing replayed is not written: a boot
-   drops tens of thousands of plans a second, so the ring would hold about twenty seconds of them and
-   turn over long before the code cache gives a block back. `mb` below 8 turns it off; the file is refused (and
+   drops it rather than a rewrite of the whole file. Every dropped plan is written, replayed or
+   not: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
+   is dropped long before its block comes back, and gating the write on an arena replay left a
+   whole boot's log at 0 written. What bounds the writes is the recording gate (record_plan),
+   which keeps the drops to hundreds a second where recording everything dropped 100K a second
+   and turned the ring over in seconds. `mb` below 8 turns it off; the file is refused (and
    reformatted) when the emitter's fingerprint differs, like the cache itself. Returns 0 when it is
    on, -1 when it cannot be opened (the cache then works as it did). */
 int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);

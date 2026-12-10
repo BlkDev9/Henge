@@ -202,18 +202,21 @@ static int make_room_locked(HvTransCache *c, size_t need) {
         if (freed >= target && ndropped >= need_entries) break;
     }
     if (!ndropped) { free(drop); return -1; }
-    /* What is going and that something asked for again is appended to the spill file before the
-       arena is compacted over it: a block the ring takes back must still be placeable from its plan,
-       and this is the only moment the plan's bytes are known to be where the entry says they are.
-       Only a plan this boot replayed is written. Every plan is not affordable: a boot drops tens of
-       thousands of plans a second (8.8M in 350 s in a field log), so a 256 MB ring held about twenty
-       seconds of them, and a block the ring takes back runs minutes later; that log showed 8.8M
-       written and 5 replayed. What comes
-       back is about 1% of that, and it fits for as long as the block is in the code cache. One copy
-       each into the mapping, one writeback for the batch (spill_sync), not one system call a plan. */
+    /* What is going is appended to the spill file before the arena is compacted over it: a block the
+       ring takes back must still be placeable from its plan, and this is the only moment the plan's
+       bytes are known to be where the entry says they are. Every dropped plan is written, replayed
+       or not. Gating the write on `used` (replayed from the arena this boot) made it unreachable: a
+       whole field log (2026-12-10, 250 s) wrote 0 plans and replayed 0 from the file, because the
+       arena turns over in seconds while the code cache keeps a block for minutes, so a plan is
+       dropped long before anything asks for its bytes again -- and nothing is ever marked used.
+       What bounds the writes now is the recording gate in record_plan (nothing cold is recorded
+       past a half-full arena), not this loop: that log dropped 178K plans in 250 s, about 700 a
+       second, where the ungated boot of 2026-12-09 dropped 100K a second and turned the ring over
+       in seconds. One copy each into the mapping, one writeback for the batch (spill_sync), not
+       one system call a plan. */
     if (c->spill) {
         for (size_t i = 0; i < c->count; i++)
-            if (drop[i] && c->entries[i].plan_len && c->entries[i].used)
+            if (drop[i] && c->entries[i].plan_len)
                 spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len);
         spill_sync(c);
     }
