@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Every tab pill is the same height, with the same padding
+- The symbols are not all the same height at 14 pt, so the Macs pill's capsule was shorter than
+  Install's and Settings' and the bar's 4-point padding around it looked bigger. Every label now
+  takes a 20-point height with 15 points on each side, and the gap between pills matches the
+  4 points at the bar's ends (`ios/Henge/HengeApp.swift`).
+
 ### Every page's title starts at the same height, and the + is gone
 - The home page kept an empty navigation bar above its title, while Install and Settings hid it,
   and the Form moved Settings' title a little again. All three pages now keep the same empty

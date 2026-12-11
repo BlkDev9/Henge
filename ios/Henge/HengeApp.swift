@@ -123,7 +123,7 @@ struct RootView: View {
 
     /// The tabs: a pill of the three, on the cards' tone.
     private var tabBar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
                 Button {
                     withAnimation(reduceMotion ? nil : DeskMotion.panel) { tab = t }
@@ -136,9 +136,13 @@ struct RootView: View {
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
+                    // The symbols do not all have the same height at this size, so the Macs pill
+                    // was shorter than the other two and the bar's padding round it looked
+                    // bigger. One height for every label makes every capsule the same size.
+                    .frame(height: 20)
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 6)
                     .background(tab == t ? Desk.accentLight.opacity(0.14) : Color.clear, in: Capsule())
                     .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
                 }
@@ -146,6 +150,8 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
+        // The same 4 points between the pills as at the bar's two ends: no pill gets a
+        // different gap from its neighbours.
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
         // The cards' tone, a hair off it, in both appearances: on a light page the thin material
