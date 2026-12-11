@@ -72,9 +72,13 @@ struct HomeView: View {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
-            .onAppear {
+            .task {
+                // Arrive after the first frame is on screen: in the same transaction as the
+                // appearance, the 0→1 coalesces and the page would simply be there.
                 guard !arrived else { return }
-                withAnimation(reduceMotion ? nil : DeskMotion.appear.delay(0.05)) { arrived = true }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : DeskMotion.appear) { arrived = true }
             }
         }
     }

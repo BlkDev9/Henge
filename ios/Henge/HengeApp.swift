@@ -49,19 +49,14 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            TabView(selection: $tab) {
-                HomeView(running: $running, tab: $tab)
-                    .tabItem { Label("Macs", systemImage: "macwindow") }
-                    .tag(Tab.macs)
-                InstallView()
-                    .tabItem { Label("Install", systemImage: "arrow.down.circle") }
-                    .tag(Tab.install)
-                SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-                    .tag(Tab.settings)
+            VStack(spacing: 0) {
+                tabBar
+                ZStack {
+                    page(HomeView(running: $running, tab: $tab), .macs)
+                    page(InstallView(), .install)
+                    page(SettingsView(), .settings)
+                }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tab)
-            .tint(Desk.accentLight)
             if let running {
                 SessionView(mac: running) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
@@ -107,6 +102,54 @@ struct RootView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = mac }
             }
         }
+    }
+
+    /// One tab's page, kept alive so its state survives a switch, and faded in when its tab is
+    /// chosen: TabView swaps pages without an animated transaction, so its selection never fades.
+    private func page(_ content: some View, _ t: Tab) -> some View {
+        content
+            .opacity(tab == t ? 1 : 0)
+            .allowsHitTesting(tab == t)
+            .accessibilityHidden(tab != t)
+            .animation(reduceMotion ? nil : DeskMotion.panel, value: tab)
+            .tint(Desk.accentLight)
+    }
+
+    /// The tabs: a floating pill of the three, reading as the Desk's own glass.
+    private var tabBar: some View {
+        HStack(spacing: 2) {
+            ForEach([Tab.macs, .install, .settings], id: \.self) { t in
+                Button {
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) { tab = t }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: t.symbol)
+                        Text(t.title)
+                    }
+                    .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
+                    .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 7)
+                    .background(tab == t ? Desk.accentLight.opacity(0.14) : Color.clear, in: Capsule())
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(tab == t ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .deskGlass(in: Capsule())
+        .padding(.top, 6)
+        .padding(.horizontal, 16)
+    }
+}
+
+extension RootView.Tab {
+    var title: String {
+        switch self { case .macs: "Macs"; case .install: "Install"; case .settings: "Settings" }
+    }
+    var symbol: String {
+        switch self { case .macs: "macwindow"; case .install: "arrow.down.circle"; case .settings: "gearshape" }
     }
 }
 
