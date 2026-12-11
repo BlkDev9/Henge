@@ -74,7 +74,7 @@ struct SettingsView: View {
                     DeskTitle("Settings")
                         .padding(.top, Device.isPad ? Desk.tabPillClearance + 4 : 4) // the Form keeps a small top inset of its own
                         .padding(.bottom, 4)
-                        .listRowInsets(EdgeInsets(top: 0, leading: -4, trailing: 0, bottom: 0))
+                        .listRowInsets(EdgeInsets(top: 0, leading: -4, bottom: 0, trailing: 0))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
