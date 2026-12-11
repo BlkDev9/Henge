@@ -58,6 +58,9 @@ connect its touchscreen, the USB half failed inside the guest. The companion's o
 are in the Mac's `~/Library/Application Support/Henge/helper.log` as `setup failed: …`,
 and the engine's side is in Henge's log as `hengevm: native touch:` (connect, mapping,
 reports) beside the `hengevm: xhci:` lines that show the guest enumerating the device.
+A failure carries the companion's sentence about the phase that gave up: the engine logs
+it as `hengevm: native touch: the Mac says: …`, and the session's own `native touch:`
+line ends with the same words.
 The setup is one negotiation over four phases -- the previous touchscreen
 detaching, the new one attaching, the display associating it, and the desktop
 adopting it -- each with its own twenty-second window, and the phase's name is

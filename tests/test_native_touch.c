@@ -53,6 +53,13 @@ static void http_bytes(const char *path, const void *body, size_t length, char *
 static void http(const char *path, const char *body, char *result, size_t size, const char *socket_path) {
     http_bytes(path, body, body ? strlen(body) : 0, result, size, socket_path);
 }
+/* usleep can return early when a caught signal interrupts it -- the Objective-C
+   runtime suspends threads with SIGURG -- so an expiry assert waits for its status
+   against a deadline instead of trusting one sleep's length. */
+static void settle(int wanted) {
+    double deadline = monotonic_time() + 4.0;
+    while (hv_native_touch_status() != wanted && monotonic_time() < deadline) usleep(100000);
+}
 typedef struct { int connected, reports, heartbeats; uint8_t last[32]; } USB;
 static int usb_connect(void *context, int connected) { ((USB *)context)->connected = connected; return 1; }
 static int usb_connected(void *context) { return ((USB *)context)->connected; }
@@ -118,12 +125,12 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_DEVICE);
     next(); assert(strstr(json, "\"contacts\":[]"));
     e = hv_native_touch_enable(1); hv_native_touch_report(e, HV_TOUCH_READY); submit(e, 1, 0.5);
-    usleep(800000); assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
+    settle(HV_TOUCH_TIMEOUT); assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e); next(); assert(strstr(json, "\"enabled\":false"));
 
     // An absent companion must also fall back without ever advertising readiness.
     e = hv_native_touch_enable(1);
-    usleep(5100000);
+    settle(HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
 
@@ -138,21 +145,34 @@ int main(void) {
     usleep(400000);
     assert(hv_native_touch_status() == HV_TOUCH_WAITING);
     assert(hv_native_touch_epoch() == e);
-    usleep(1900000);
+    settle(HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
     unsetenv("HV_TOUCH_SETUP_SECONDS");
 
-    // Exercise the real guest HTTP endpoints and their status validation.
-    char directory[] = "/tmp/henge-touch-test-XXXXXX"; assert(mkdtemp(directory));
-    char socket_path[108]; snprintf(socket_path, sizeof socket_path, "%s/s", directory);
+    // Exercise the real guest HTTP endpoints and their status validation. The fixture
+    // goes where TMPDIR says: a sandboxed build machine has no writable /tmp.
+    const char *root = getenv("TMPDIR");
+    if (!root || !*root) root = "/tmp";
+    char directory[280];
+    snprintf(directory, sizeof directory, "%s%s/henge-touch-test-XXXXXX",
+             root, root[strlen(root)-1] == '/' ? "" : "/");
+    assert(mkdtemp(directory));
+    char socket_path[108];
+    snprintf(socket_path, sizeof socket_path, "%s/s", directory);
+    /* A deep sandbox has no room for the absolute path in sockaddr_un's 108 bytes: bind
+       and connect resolve a relative path against the fixture directory itself. */
+    if (strlen(socket_path) >= sizeof ((struct sockaddr_un *)0)->sun_path) {
+        assert(chdir(directory) == 0);
+        snprintf(socket_path, sizeof socket_path, "s");
+    }
     char agent_path[256], touch_path[256];
     snprintf(agent_path, sizeof agent_path, "%s/henge-agent.gz", directory);
     snprintf(touch_path, sizeof touch_path, "%s/henge-touch-agent.tar.gz", directory);
     FILE *archive = fopen(touch_path, "wb"); assert(archive);
     fputs("touch archive fixture", archive); assert(fclose(archive) == 0);
     assert(hv_share_start(directory, socket_path, agent_path, NULL) == 0);
-    char response[65536], body[64]; /* the install script is several pages of shell */
+    char response[65536], body[256]; /* the install script is several pages of shell */
     http("/.henge/touch-agent", NULL, response, sizeof response, socket_path);
     assert(strstr(response, "200 OK") && strstr(response, "touch archive fixture"));
     http("/.henge/install", NULL, response, sizeof response, socket_path);
@@ -205,10 +225,25 @@ int main(void) {
     assert(strstr(response, "409 Conflict") && usb.reports == reports);
     http_bytes("/.henge/native-touch-usb/report", packet, 35, response, sizeof response, socket_path);
     assert(strstr(response, "400 Bad Request"));
-    usleep(800000);
+    settle(HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT && !usb.connected);
     assert(!hv_native_touch_usb_report(e, report));
     hv_native_touch_set_usb(NULL);
+    /* The guest's own words about a failure reach the engine's log and status: the
+       phase it gave up on is the one thing a status number cannot say. */
+    unsigned failed = hv_native_touch_enable(1);
+    snprintf(body, sizeof body, "%u 5 timed out waiting for the display to associate the touchscreen", failed);
+    http("/.henge/native-touch", body, response, sizeof response, socket_path);
+    assert(strstr(response, "204 No Content") && hv_native_touch_status() == HV_TOUCH_DEVICE);
+    assert(!strcmp(hv_native_touch_last_reason(), "timed out waiting for the display to associate the touchscreen"));
+    http("/.henge/native-touch", NULL, response, sizeof response, socket_path);
+    assert(strstr(response, "\"reason\":\"timed out waiting for the display"));
+    hv_native_touch_report(hv_native_touch_enable(1), HV_TOUCH_READY);
+    assert(!hv_native_touch_last_reason()[0]);
+    /* A retry with an epoch that has moved on must not put the note back. */
+    snprintf(body, sizeof body, "%u 5 timed out waiting again", failed);
+    http("/.henge/native-touch", body, response, sizeof response, socket_path);
+    assert(strstr(response, "204 No Content") && !hv_native_touch_last_reason()[0]);
     unlink(touch_path); unlink(socket_path); rmdir(directory);
     puts("native touch: idle polling, immediate wake, transitions, validation, generations, fallback, timeout and HTTP passed");
 }

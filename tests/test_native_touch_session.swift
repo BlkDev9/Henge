@@ -31,6 +31,14 @@ import Foundation
         time = 100
         session.poll(active: true, helperRunning: true)
         precondition(hv_native_touch_epoch() == failed, "Failures must not cause a retry loop")
+        // The Mac's own sentence about which phase gave up travels with the failure.
+        // The failed status above disabled the session, so a fresh enable first.
+        let reported = hv_native_touch_enable(1)
+        hv_native_touch_reason("timed out waiting for the desktop to adopt the touchscreen")
+        hv_native_touch_report(reported, 5)
+        session.poll(active: true, helperRunning: true)
+        precondition(session.status == 5 && !session.lastFailure.isEmpty
+                     && session.lastFailure.contains("adopt"), "The phase's sentence reaches the session")
         session.requested = false
         precondition(!NativeTouchSession(defaults: defaults).requested, "Disabling native touch must also persist")
         session.changedRequest()

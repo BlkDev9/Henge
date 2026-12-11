@@ -9,13 +9,27 @@ private final class USBDisplayMapper {
     private var port: IONotificationPortRef?
     private var iterator: io_iterator_t = 0
     private var displayUUID = ""
-    private(set) var lastError: kern_return_t = KERN_SUCCESS
     private var mappedRegistryID: UInt64 = 0
 
     static func matching(_ serviceClass: String) -> CFDictionary {
         let matching = IOServiceMatching(serviceClass)! as NSMutableDictionary
         matching["IOPropertyMatch"] = ["VendorID": 0x1209, "ProductID": 0xD007]
         return matching as CFDictionary
+    }
+
+    /// Visits every matching service. A device that re-enumerates briefly leaves two:
+    /// reading only the first can judge the live device's identity missing while the
+    /// entry macOS was about to drop answered the query.
+    private func forEachMatching(_ serviceClass: String, _ body: (io_registry_entry_t) -> Void) {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, Self.matching(serviceClass), &iterator) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iterator) }
+        while true {
+            let device = IOIteratorNext(iterator)
+            guard device != 0 else { return }
+            body(device)
+            IOObjectRelease(device)
+        }
     }
 
     func start(displayUUID: String) throws {
@@ -44,39 +58,40 @@ private final class USBDisplayMapper {
         while true {
             let device = IOIteratorNext(iterator)
             guard device != 0 else { return }
-            lastError = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
-            if lastError == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
+            let written = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
+            if written == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
             IOObjectRelease(device)
         }
     }
 
     var devicePresent: Bool {
-        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
-        guard device != 0 else { return false }
-        IOObjectRelease(device)
-        return true
+        var present = false
+        forEachMatching("IOHIDDevice") { _ in present = true }
+        return present
     }
 
     var mapped: Bool {
         guard mappedRegistryID != 0 else { return false }
-        let device = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDDevice"))
-        guard device != 0 else { return false }
-        defer { IOObjectRelease(device) }
-        var identifier: UInt64 = 0
-        IORegistryEntryGetRegistryEntryID(device, &identifier)
-        let value = IORegistryEntrySearchCFProperty(device, kIOServicePlane, "displayUUID" as CFString, nil, 0)
-        return identifier == mappedRegistryID && value as? String == displayUUID
+        var found = false
+        forEachMatching("IOHIDDevice") { device in
+            guard !found else { return }
+            let value = IORegistryEntrySearchCFProperty(device, kIOServicePlane, "displayUUID" as CFString, nil, 0)
+            found = value as? String == displayUUID
+        }
+        return found
     }
 
-    func prepareAttachment() { mappedRegistryID = 0; lastError = KERN_SUCCESS }
+    func prepareAttachment() { mappedRegistryID = 0 }
 
     func isAssociated() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, Self.matching("IOHIDEventService"))
-        guard service != 0 else { return false }
-        defer { IOObjectRelease(service) }
-        let value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, "displayUUID" as CFString, nil,
-            IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
-        return value as? String == displayUUID && lastError == KERN_SUCCESS
+        var associated = false
+        forEachMatching("IOHIDEventService") { service in
+            guard !associated else { return }
+            let value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, "displayUUID" as CFString, nil,
+                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
+            associated = value as? String == displayUUID
+        }
+        return associated
     }
 
     func stop() {
@@ -151,12 +166,26 @@ final class USBTouchTransport {
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
             try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
-            // The desktop also has to discover the newly associated service.
-            try await wait(for: "the desktop to adopt the touchscreen") {
-                !NSScreen.screens.contains(where: {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                        $0.touchCapabilities.contains(.multiTouch)
-                })
+            // The desktop also has to discover the newly associated service. A timeout here
+            // is macOS's own decision, so the screens it was choosing between go into the
+            // error: "adopted, but the screen says it cannot be touched" is a different
+            // answer from "the desktop has not adopted it at all".
+            do {
+                try await wait(for: "the desktop to adopt the touchscreen") {
+                    !NSScreen.screens.contains(where: {
+                        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
+                            $0.touchCapabilities.contains(.multiTouch)
+                    })
+                }
+            } catch {
+                let failure = error as NSError
+                let screens = NSScreen.screens.map { screen -> String in
+                    let identifier = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                    return "screen \(identifier): \(screen.touchCapabilities.contains(.multiTouch) ? "multi-touch" : "no touch")"
+                }
+                throw NSError(domain: failure.domain, code: failure.code, userInfo: [
+                    NSLocalizedDescriptionKey: "\(failure.localizedDescription) (\(screens.isEmpty ? "no screens" : screens.joined(separator: ", ")))",
+                ])
             }
             active = true
         } catch {

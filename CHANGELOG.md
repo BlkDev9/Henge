@@ -6,6 +6,37 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: the setup window no longer hangs on a clock-tick comparison, the Mac's phase sentence travels with a failure, and the mapper reads every matching service
+- Which setup window a waiting session gets -- five seconds for a companion that never
+  takes the command, ninety for one that has -- was decided by `picked > started`. The
+  companion parked in the long poll is woken by the enable itself (reset_locked
+  broadcasts the condvar), so its taking the command can land in the same clock tick as
+  the enable: the comparison then read false, the session kept the five-second absent
+  window, timed out under a helper that was still configuring ("configuring USB touch"
+  again and again, the epoch moving on every attempt), and the app replugged the
+  touchscreen for ever. The decision is now an explicit `taken` flag
+  (`host/native_touch.c`). The flaky test that found it had also drifted from the code:
+  the Makefile's `-DHV_TOUCH_ABSENT_SECONDS`/`-DHV_TOUCH_SETUP_SECONDS` defines were
+  dead (the expire logic hardcoded 5.0/90.0 as the env fallbacks), so the absent-window
+  check was really waiting out five seconds; the defines are the defaults again, and the
+  expiry asserts wait against a deadline instead of trusting one sleep's length.
+- The pipe-transport revert (85b9c9f, kept when the per-phase windows came back in
+  1756670) also dropped two of 02f692c's fixes. The touchscreen mapping and its
+  association check read whichever IOHIDDevice or IOHIDEventService matched first; a
+  device that re-enumerates briefly leaves two, so a UUID that had landed on the live
+  device could be judged missing while the entry macOS was about to drop answered the
+  query -- and the setup died at "the touchscreen to attach" or "the display to
+  associate" on every attempt. Every match is considered now, and only a successful
+  write is required (`tools/native-touch/USBTouchTransport.swift`).
+- A failed setup carries the companion's own sentence about the phase that gave up with
+  its status: share.c forwards it to the engine's log (`hengevm: native touch: the Mac
+  says: …`), the command JSON carries it as `reason`, and the session's `native touch:`
+  line ends with the same words (`host/native_touch.c`, `host/share.c`,
+  `tools/henge-touch-agent.swift`, `ios/Henge/NativeTouchSession.swift`). The
+  desktop-adoption timeout names which screens reported multi-touch, so "adopted, but
+  the screen says it cannot be touched" is told apart from "the desktop has not adopted
+  it at all" without opening the Mac's helper.log.
+
 ### The scaled resolutions are HiDPI, and the model identifier follows the choice
 - The display's mode list now offers a ladder around the panel's native mode instead of one
   mode: the native one first (macOS's default) and the HiDPI backings of the scaled options
