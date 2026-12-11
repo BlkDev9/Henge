@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/AppIcon-macOS-Default-1024x1024@1x.png" width="120" height="120" alt="Henge">
+  <img src="docs/AppIcon-macOS-Default-1024x1024@1x.png" width="150" height="150" alt="Henge">
 </p>
 
 <h1 align="center">Henge</h1>
