@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### No black area above the content
+- The tab pill holds its own row above the pages, and the page behind it was pitch black in the
+  dark appearance, so the row read as a black band behind the pill. The dark page is now a deep
+  blue-gray, with the cards, the pill and the raised fill a little lighter, so the row is the
+  page's own tone (`ios/Henge/Theme.swift`).
+
 ### The titles sit lower and scroll, and Settings keeps the same column
 - Every page's content starts 12 points below the tab pill, so its title is not tight under it
   (`ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`).

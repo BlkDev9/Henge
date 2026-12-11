@@ -5,13 +5,14 @@ import UIKit
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
 /// a running Mac's session is always dark.
 enum Desk {
-    /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
-    /// page by far (the light appearance keeps its pale page: black there would hide the text).
-    static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
-    static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
+    /// A deep gray in the dark appearance, not black: the tab pill holds a row above the pages,
+    /// and a black page made that row read as a black bar behind the pill. The Mac's screen is
+    /// still the brightest thing by far (the light appearance keeps its pale page).
+    static let page = tone(light: (242, 243, 247), dark: (16, 18, 23))
+    static let card = tone(light: (255, 255, 255), dark: (28, 30, 38))
     /// The tab pill: the cards' tone, a hair off it, so the pill reads as its own surface.
-    static let pill = tone(light: (250, 251, 254), dark: (27, 29, 37))
-    static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
+    static let pill = tone(light: (250, 251, 254), dark: (34, 36, 45))
+    static let raised = tone(light: (228, 230, 236), dark: (43, 46, 56))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
     static let faint = tone(light: (138, 143, 157), dark: (106, 111, 126))
