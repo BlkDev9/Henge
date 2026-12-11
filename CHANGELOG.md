@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Every page's title starts at the same height, and the + is gone
+- The home page kept an empty navigation bar above its title, while Install and Settings hid it,
+  and the Form moved Settings' title a little again. All three pages now keep the same empty
+  inline bar and draw the title the home page's way: leading 8 on the page's 16, no padding
+  above. Settings' title sits above its Form, so the Form's top inset cannot move it. The Home
+  page's + menu is removed (`ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`,
+  `ios/Henge/SettingsView.swift`, `ios/Henge/Theme.swift`).
+
 ### The translation cache stopped on the first block of a boot, and the pill holds the top of the page
 - `hv_translate_replay` takes `c->lock` for the whole replay, and `replay_fill` then asked
   `hv_trans_cache_spill_replay_content`, which takes the same lock again. It is a plain mutex, so

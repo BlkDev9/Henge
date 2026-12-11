@@ -164,8 +164,9 @@ struct DeskHeading: View {
 }
 
 /// A page's title, drawn as content rather than carried by the navigation bar: the bar
-/// stays empty (inline, no text), which is what keeps scrolling from drawing its slab,
-/// and the title reads centred, as the home page's does.
+/// stays empty (inline, no text), which is what keeps scrolling from drawing its slab.
+/// It is laid out exactly as the home page's title is, so every page's title starts at
+/// the same height: a leading 8 on the page's own 16, and no padding above it.
 struct DeskTitle: View {
     let title: String
     init(_ title: String) { self.title = title }
@@ -173,10 +174,8 @@ struct DeskTitle: View {
         Text(title)
             .font(.system(.largeTitle, design: .rounded, weight: .bold))
             .foregroundStyle(Desk.text)
-            // The tab pill holds its own row above the pages, so this only keeps the title off
-            // the top edge.
-            .padding(.top, 12)
-            .padding(.bottom, 14)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

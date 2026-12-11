@@ -27,8 +27,8 @@ struct InstallView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    // The title lives in the content, centred, as the home page's does: the
-                    // navigation bar stays hidden, so the pill above it is the only top furniture.
+                    // The title lives in the content, as the home page's does, with the same
+                    // empty bar above it, so it starts at the same height on every page.
                     DeskTitle(installer.busy ? "Installing" : "Install macOS")
                     switch installer.phase {
                     case .idle: chooser
@@ -45,9 +45,10 @@ struct InstallView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            // The tab pill holds its own row above the pages, so nothing here can start under
-            // it; the bar stays hidden so its slab never draws while scrolling.
-            .toolbar(.hidden, for: .navigationBar)
+            // The same empty bar the home page keeps above its title: this is what puts
+            // every page's title at the same height below the tab pill.
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
             .onAppear { loadImported() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug

@@ -52,17 +52,6 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationTitle("")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Button("Install macOS…") { tab = .install }
-                        Button("Bring in a Mac from a computer…") { picking = true }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("Add a Mac")
-                }
-            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
