@@ -711,6 +711,15 @@ struct SessionView: View {
         }
         MachineIdentity.apply(mac)
         HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the device")")
+        // The display's built-in flags and mode ladder are the 27-era driver's; a guest older
+        // than Sequoia runs the old one, which misreads them (Sonoma's black regions, missing UI).
+        if let os = mac.osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression),
+           let major = Int(os[r].prefix(while: { $0.isNumber })), major < 15 {
+            setenv("HV_DISPLAY_LEGACY", "1", 1)
+            HengeLog.log("session", "\(os) runs the old GPU driver: the display keeps the page it read before")
+        } else {
+            unsetenv("HV_DISPLAY_LEGACY")
+        }
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
