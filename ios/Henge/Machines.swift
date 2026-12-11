@@ -68,12 +68,15 @@ enum MachineIdentity {
         var label: String { "\(name) (\(identifier))" }
     }
 
-    /// The models the Mac can report: the three its machine identifier picks from, and the 2026
-    /// 14-inch MacBook Pro with the PROLED XDR display (`Mac17,13`).
+    /// The models the Mac can report: the three its machine identifier picks from, and the M5
+    /// laptops it can claim to be instead.
     static let models = [
         Model(identifier: "Mac13,1", name: "Mac Studio"),
         Model(identifier: "Macmini9,1", name: "Mac mini"),
         Model(identifier: "iMac21,1", name: "iMac 24-inch"),
+        Model(identifier: "Mac17,3", name: "MacBook Air 13-inch (M5)"),
+        Model(identifier: "Mac17,4", name: "MacBook Air 15-inch (M5)"),
+        Model(identifier: "Mac17,5", name: "MacBook Pro 14-inch (M5)"),
         Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch"),
     ]
 

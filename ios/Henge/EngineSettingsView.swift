@@ -52,11 +52,12 @@ private struct KnobSwitch: View {
 
     var body: some View {
         Toggle(isOn: $on) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(knob.title)
                 Text(knob.name)
                     .font(.caption2)
                     .monospaced()
+                    .fontWeight(.medium)
                     .foregroundStyle(.secondary)
                 Text(knob.detail)
                     .font(.caption)
@@ -81,24 +82,27 @@ private struct KnobChoice: View {
     }
 
     var body: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(choice.title)
                 Text(choice.name)
                     .font(.caption2)
                     .monospaced()
+                    .fontWeight(.medium)
                     .foregroundStyle(.secondary)
                 Text(choice.detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Picker(choice.title, selection: $value) {
+            // Hidden label: the row title already names it, and a menu picker's own label said it a second time.
+            Picker("", selection: $value) {
                 ForEach(choice.options) { option in
                     Text(option.label).tag(option.value)
                 }
             }
             .pickerStyle(.menu)
+            .labelsHidden()
         }
         .onChange(of: value) { newValue in
             EngineTuning.setChoice(choice, value: newValue)

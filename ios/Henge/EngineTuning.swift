@@ -128,6 +128,7 @@ enum EngineTuning {
                        Choice.Option(label: "256 MB", value: "256"),
                        Choice.Option(label: "512 MB", value: "512"),
                        Choice.Option(label: "1 GB", value: "1024"),
+                       Choice.Option(label: "2 GB", value: "2048"),
                    ]),
         ]),
         KnobSection(title: "Power", knobs: [

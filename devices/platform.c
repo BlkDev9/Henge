@@ -51,10 +51,13 @@ static const MacProfile profiles[] = {
     {"Macmini9,1", "Mac mini", "Apple M1", 0},
 };
 
-/* A model the user can choose in About This Mac, beyond the three the ECID picks from. The
-   identity picker's 2026 14-inch MacBook Pro is a laptop; its chip is the one the model ships
-   with. It is only chosen, never picked from the ECID. */
+/* A model the user can choose in About This Mac, beyond the three the ECID picks from. These are
+   the 2025 M5 laptops: a laptop claims to have its own display, and its chip is the one the model
+   ships with. They are only chosen, never picked from the ECID. */
 static const MacProfile chosen_profiles[] = {
+    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", 1},
+    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", 1},
+    {"Mac17,5", "MacBook Pro 14-inch (M5)", "Apple M5", 1},
     {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", 1},
 };
 
