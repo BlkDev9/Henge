@@ -27,6 +27,9 @@ struct InstallView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
+                    // The title lives in the content, centred, as the home page's does: the
+                    // navigation bar stays empty, so scrolling never draws its slab.
+                    DeskTitle(installer.busy ? "Installing" : "Install macOS")
                     switch installer.phase {
                     case .idle: chooser
                     case .checking:
@@ -42,7 +45,8 @@ struct InstallView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            .navigationTitle(installer.busy ? "Installing" : "Install macOS")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
             .onAppear { loadImported() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug

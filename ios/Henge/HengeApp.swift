@@ -143,7 +143,9 @@ struct RootView: View {
         .padding(4)
         // Glass over what scrolls beneath: readable over the title a page carries up, without
         // the black slab the bar used to be (the material is this pill's size, not the row's).
-        .deskGlass(in: Capsule())
+        // One step thicker than the session's glass: a white card scrolling under left the
+        // labels unreadable through ultra-thin.
+        .deskGlass(in: Capsule(), thick: true)
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }

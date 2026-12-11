@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Install and Settings titles are the home page's, and the tab pill's glass is one step thicker
+- Install and Settings carried their titles in the navigation bar's large title, which
+  collapses on scroll and draws the bar's slab behind it. Both now draw the title as
+  content, centred, the way the home page's is (HomeView has always used an empty inline
+  bar) -- `DeskTitle` in Theme.swift -- and the bar stays empty, so scrolling never paints
+  it (`ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
+- The tab pill's glass takes `.thinMaterial` where it sat on `.ultraThinMaterial`: a white
+  card scrolling beneath left its labels unreadable. It is a parameter now
+  (`deskGlass(in:thick:)`), because the session's overlays sit on a Mac's dark screen and
+  keep the quieter glass (`ios/Henge/Theme.swift`).
+
 ### The translator's cheap exits: a page-end access costs a hit, a masked due timer keeps the block, and the 1 ms kicker stops waking every CPU
 - A refill refused to fill for an access the fast TLB check cannot pass -- one crossing into
   the next page, or one sitting in a page's last 15 bytes -- and returned at once, so the

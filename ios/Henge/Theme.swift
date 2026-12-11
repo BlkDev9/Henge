@@ -77,11 +77,14 @@ struct WindowStyle: UIViewRepresentable {
 }
 
 extension View {
-    /// The material under controls floating over a Mac's screen: the pre-26 thin material,
+    /// The material under controls floating over content: the pre-26 thin material,
     /// deliberately, on every OS — Liquid Glass kept out of the Desk. (It used to take
     /// `glassEffect` where the iOS 26 SDK had it; it does not any more.)
-    @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
-        background(.ultraThinMaterial, in: shape)
+    /// `thick` takes the step up in opacity for a control whose text must survive a white
+    /// card scrolling beneath it (the tab pill); the session's overlays sit on a Mac's dark
+    /// screen and keep the quieter glass.
+    @ViewBuilder func deskGlass<S: Shape>(in shape: S, thick: Bool = false) -> some View {
+        background(thick ? AnyShapeStyle(Material.thin) : AnyShapeStyle(Material.ultraThin), in: shape)
     }
 
     /// Keeps a page's content a readable width on a big screen.
@@ -156,6 +159,21 @@ struct DeskHeading: View {
             .padding(.top, 18)
             .padding(.bottom, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A page's title, drawn as content rather than carried by the navigation bar: the bar
+/// stays empty (inline, no text), which is what keeps scrolling from drawing its slab,
+/// and the title reads centred, as the home page's does.
+struct DeskTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title)
+            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+            .foregroundStyle(Desk.text)
+            .padding(.top, 8)
+            .padding(.bottom, 14)
     }
 }
 

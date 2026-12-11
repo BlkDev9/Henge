@@ -66,6 +66,15 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    // The title lives in the content, centred, as the home page's does: the
+                    // navigation bar stays empty, so scrolling never draws its slab.
+                    DeskTitle("Settings")
+                        .frame(maxWidth: .infinity)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
                 Section("JIT") {
                     LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
                     Picker("Method", selection: $jit.method) {
@@ -202,7 +211,8 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Desk.page)
-            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
             .navigationDestination(for: Page.self) { page in
                 switch page {
                 case .keyboard: KeyboardSettingsView()
