@@ -41,7 +41,7 @@ struct InstallView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, Device.isPad ? Desk.tabPillClearance + 12 : 12)
                 .padding(.bottom, 24)
                 .deskColumn()
             }

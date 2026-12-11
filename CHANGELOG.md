@@ -6,11 +6,11 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### No black area above the content
-- The tab pill holds its own row above the pages, and the page behind it was pitch black in the
-  dark appearance, so the row read as a black band behind the pill. The dark page is now a deep
-  blue-gray, with the cards, the pill and the raised fill a little lighter, so the row is the
-  page's own tone (`ios/Henge/Theme.swift`).
+### The pages scroll behind the pill
+- On iPad, the tab pill now floats over the pages instead of sitting in a row above them. A page
+  keeps its title clear of the pill, then its content passes behind the pill as it scrolls, so no
+  black row shows between the pill and the page (`ios/Henge/HengeApp.swift`,
+  `ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
 
 ### The titles sit lower and scroll, and Settings keeps the same column
 - Every page's content starts 12 points below the tab pill, so its title is not tight under it

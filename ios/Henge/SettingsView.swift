@@ -72,7 +72,7 @@ struct SettingsView: View {
                 // 24-point line as the other two (16 of page + 8 of DeskTitle).
                 Section {
                     DeskTitle("Settings")
-                        .padding(.top, 4) // the Form keeps a small top inset of its own
+                        .padding(.top, Device.isPad ? Desk.tabPillClearance + 4 : 4) // the Form keeps a small top inset of its own
                         .padding(.bottom, 4)
                         .listRowInsets(EdgeInsets(top: 0, leading: -4, trailing: 0, bottom: 0))
                         .listRowBackground(Color.clear)

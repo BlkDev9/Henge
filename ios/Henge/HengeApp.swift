@@ -49,18 +49,19 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            // The pill holds its own row instead of floating over the pages: a page's title
-            // then starts below it by construction, whatever its navigation bar does. iPad
-            // keeps the pill on top, iPhone at the bottom.
+            // On iPad the pill floats over the pages, so a page's content passes behind it as it
+            // scrolls. The pages keep their titles clear of the pill themselves. iPhone keeps
+            // the pill in a row at the bottom.
             VStack(spacing: 0) {
-                if Device.isPad { tabBar }
-                ZStack {
-                    page(HomeView(running: $running, tab: $tab), .macs)
-                    page(InstallView(), .install)
-                    page(SettingsView(), .settings)
+                if Device.isPad {
+                    ZStack(alignment: .top) {
+                        pages
+                        tabBar
+                    }
+                } else {
+                    pages
+                    tabBar.padding(.bottom, 4)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !Device.isPad { tabBar.padding(.bottom, 4) }
             }
             .background(Desk.page.ignoresSafeArea())
             if let running {
@@ -108,6 +109,16 @@ struct RootView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = mac }
             }
         }
+    }
+
+    /// The three pages, in one place whether the pill floats over them or sits below them.
+    private var pages: some View {
+        ZStack {
+            page(HomeView(running: $running, tab: $tab), .macs)
+            page(InstallView(), .install)
+            page(SettingsView(), .settings)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// One tab's page, kept alive so its state survives a switch, and faded in when its tab is
