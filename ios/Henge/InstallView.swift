@@ -29,7 +29,7 @@ struct InstallView: View {
                 VStack(spacing: 0) {
                     // The title lives in the content, as the home page's does, with the same
                     // empty bar above it, so it starts at the same height on every page.
-                    DeskTitle(installer.busy ? "Installing" : "Install macOS")
+                    DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
                     switch installer.phase {
                     case .idle: chooser
                     case .checking:
