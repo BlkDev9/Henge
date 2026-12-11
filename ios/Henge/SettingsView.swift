@@ -202,7 +202,19 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Desk.page)
-            .navigationTitle("Settings")
+            // The tab pill floats over the navigation bar, where a large title would run under it
+            // and be cut. The title is drawn in the content instead, below the pill.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Text("Settings")
+                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    .foregroundStyle(Desk.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
+                    .background(Desk.page)
+            }
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Page.self) { page in
                 switch page {
                 case .keyboard: KeyboardSettingsView()
@@ -233,5 +245,6 @@ private struct KeyboardSettingsView: View {
         .scrollContentBackground(.hidden)
         .background(Desk.page)
         .navigationTitle("Keyboard")
+        .toolbar(.visible, for: .navigationBar) /* the page it was pushed from hides it */
     }
 }

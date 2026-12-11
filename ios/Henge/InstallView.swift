@@ -27,6 +27,7 @@ struct InstallView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
+                    pageTitle
                     switch installer.phase {
                     case .idle: chooser
                     case .checking:
@@ -42,7 +43,9 @@ struct InstallView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            .navigationTitle(installer.busy ? "Installing" : "Install macOS")
+            // The tab pill floats over the navigation bar, where a large title would run under it.
+            // The title is the page's own first row instead, below the pill.
+            .toolbar(.hidden, for: .navigationBar)
             .onAppear { loadImported() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
@@ -74,6 +77,18 @@ struct InstallView: View {
                 Text(importError ?? "")
             }
         }
+    }
+
+    /// The page's title, drawn in the content: the tab pill floats over the navigation bar, where a
+    /// large title would run under it and be cut.
+    private var pageTitle: some View {
+        Text(installer.busy ? "Installing" : "Install macOS")
+            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+            .foregroundStyle(Desk.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 12)
     }
 
     private func loadImported() {

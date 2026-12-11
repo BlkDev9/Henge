@@ -140,10 +140,19 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
-        .padding(4)
+        .padding(.vertical, 4)
+        // The first glyph carries its own side bearing, so the same padding reads as a smaller gap
+        // at the left edge than the last label's text does at the right one. Three points more on
+        // the left makes both ends look like one inset.
+        .padding(.leading, 7)
+        .padding(.trailing, 4)
+        // A light page shows almost nothing through the thin material alone: the card tone under
+        // it gives the capsule a body, and the hairline draws its edge in both appearances.
+        .background(Desk.card.opacity(0.72), in: Capsule())
         // Glass over what scrolls beneath: readable over the title a page carries up, without
         // the black slab the bar used to be (the material is this pill's size, not the row's).
         .deskGlass(in: Capsule())
+        .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }
