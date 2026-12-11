@@ -106,7 +106,12 @@ that stops servicing its interrupt ring cannot hold device teardown indefinitely
 On the touch-screen pointer (the absolute-pointer face, when native touch is not
 ready) two fingers scroll instead of dragging the pointer: their travel becomes
 wheel notches for the guest's virtual mouse. One finger still points, taps and
-drags, and a two-finger tap is still a right click.
+drags, and a two-finger tap is still a right click. A right click lands where
+the first finger planted: on both the touch-screen pointer and a ready
+touchscreen, a later finger reports the first finger's position while the
+gesture is still a tap, so the pointer never jumps to the second finger's
+landing spot. Travel past a tap's worth un-ghosts the fingers for a scroll,
+pinch or Spaces swipe.
 
 External-display sessions use the phone's trackpad controls. A four-finger tap
 reveals hidden Henge controls.

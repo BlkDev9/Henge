@@ -137,11 +137,16 @@ struct Trackpad: UIViewRepresentable {
                 guard let id = freeIds.min() else { break }
                 freeIds.remove(id)
                 fingers.append(Finger(touch: t, id: id))
-                let (x, y) = sensor(t)
-                henge_vm_touch(id, 0, x, y, Self.ms(t.timestamp))
+                /* On the touch screen a later finger lands where the first one is (for
+                   the first finger itself, fingers[0] is it): the guest's pointer must
+                   not jump to a second finger, and its tap still reads as a second
+                   finger beside the first. Its own position says nothing. */
+                let at = MacPointer.current == .touchscreen
+                    ? sensor(fingers[0].touch) : sensor(t)
+                henge_vm_touch(id, 0, at.0, at.1, Self.ms(t.timestamp))
                 if touchesLogged < 12 {
                     touchesLogged += 1
-                    HengeLog.log("input", "trackpad: finger \(id) down at \(x),\(y)")
+                    HengeLog.log("input", "trackpad: finger \(id) down at \(at.0),\(at.1)")
                 }
             }
             mostFingers = max(mostFingers, fingers.count)
@@ -169,8 +174,12 @@ struct Trackpad: UIViewRepresentable {
                 guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
                 let now = t.location(in: self), before = t.previousLocation(in: self)
                 travelled += abs(now.x - before.x) + abs(now.y - before.y)
-                let (x, y) = sensor(t)
-                henge_vm_touch(fingers[i].id, 1, x, y, ts)
+                /* On the touch screen a later finger reports where the first one is, for
+                   as long as this is a tap (moves start the scroll, whose contacts are
+                   skipped anyway): the pointer stays where the tap was planted. */
+                let at = MacPointer.current == .touchscreen && i > 0
+                    ? sensor(fingers[0].touch) : sensor(t)
+                henge_vm_touch(fingers[i].id, 1, at.0, at.1, ts)
                 moved = true
             }
             /* Moving means pointing or a gesture, not a tap or a press-to-drag. */
