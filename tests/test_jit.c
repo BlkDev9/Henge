@@ -254,6 +254,20 @@ static int test_evict_slices(void) {
     bad |= c.seg_slots_len[0] != 1 || c.seg_slots[0][0] != 640 || !c.slots[640] || !c.slots[641];
     bad |= !(hv_incoming_bits(&c, 0)[641 >> 6] & (UINT64_C(1) << (641 & 63)));
     hv_machine_free(&c);
+    /* The dispatcher path: the stop only begins the eviction, and hv_evict_run scans and unchains with the guest
+       running. The tables it leaves behind are the ones the inline path left. */
+    static HvMachine d;
+    bad |= evict_setup(&d);
+    d.evict_slice_us = 0, d.evict_slice_slots = 7, d.evict_background = 1;
+    visits = 0;
+    do {
+        hv_evict_blocks(&d);
+        if (d.evict_state == 1) hv_evict_run(&d);
+        visits++;
+    } while (d.evict_state && visits < 4096);
+    bad |= d.evict_state != 0 || visits < 8;
+    bad |= evict_same(&a, &d);
+    hv_machine_free(&d);
     hv_machine_free(&a);
     hv_machine_free(&b);
     printf("an eviction in %d visits and in one: %s\n", visits, bad ? "FAIL" : "ok");

@@ -475,7 +475,8 @@ static int init_rest(HvMachine *m) {
         }
     }
     /* Persistent translation cache (phase 3): a plan per block, placed again when the guest bytes
-       at that VA, PA and flags are the same. Recording costs a copy of each block's words, so it
+       at that VA and flags are the same (the physical page may differ). Recording costs a copy of
+       each block's words, so it
        only runs when a dump path is set; nothing is read when no load path is. The arena bounds
        what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
        the file can be. */

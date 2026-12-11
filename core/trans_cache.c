@@ -63,7 +63,7 @@ struct HvTransSpill {
 static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len);
 static void spill_sync(HvTransCache *c);
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, HvTransCachePlan *out);
+                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out);
 
 static void put_u32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xff);
@@ -139,6 +139,7 @@ void hv_trans_cache_free(HvTransCache *c) {
     free(c->entries);
     release_arena(c);
     free(c->index);
+    free(c->content);
     free(c->hot_seen);
     memset(c, 0, sizeof *c);
 }
@@ -150,6 +151,9 @@ void hv_trans_cache_reset(HvTransCache *c) {
     free(c->index);
     c->index = NULL;
     c->index_size = 0;
+    free(c->content);
+    c->content = NULL;
+    c->content_size = 0;
     if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
 }
 
@@ -301,13 +305,18 @@ int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const H
        and once a boot records a few thousand plans the linear walk it falls back to costs more than
        the translation the plan saves. Keeping it current also means a block the JIT drops (a flush,
        an eviction) is replayed from its own plan instead of being decoded again. */
-    if (!c->index || !c->index_size || (c->count + 1) * 2 > c->index_size) {
+    if (!c->index || !c->index_size || !c->content || !c->content_size ||
+        (c->count + 1) * 2 > c->index_size) {
         hv_trans_cache_index(c);   /* no index yet, or too many entries for the one there: build it */
     } else {
         size_t mask = c->index_size - 1;
         size_t slot = key_of(x.va, x.pa, x.flags) & mask;
         while (c->index[slot]) slot = (slot + 1) & mask;
         c->index[slot] = (uint32_t)c->count;   /* entry number + 1, as the index holds them */
+        size_t cmask = c->content_size - 1;
+        size_t cslot = key_of(x.va, 0, x.flags) & cmask;   /* the same table's size, indexed by content */
+        while (c->content[cslot]) cslot = (cslot + 1) & cmask;
+        c->content[cslot] = (uint32_t)c->count;
     }
     pthread_mutex_unlock(&c->lock);
     return 0;
@@ -386,9 +395,30 @@ static uint32_t *spill_dir(struct HvTransSpill *s) { return (uint32_t *)(s->base
 
 static size_t spill_record_len(size_t blob) { return (SPILL_REC + blob + 7u) & ~(size_t)7u; }
 
+/* Publish a record under one key. The oldest slot in the probe window is reused when the window is
+   full, so repeated writes to one key keep the newest records reachable. */
+static void spill_publish(struct HvTransSpill *s, uint64_t key, uint64_t at, uint32_t stamp) {
+    uint32_t k32 = (uint32_t)(key ^ (key >> 32));
+    uint32_t *dir = spill_dir(s);
+    uint64_t mask = s->slots - 1;
+    uint32_t *slot = NULL;
+    for (int probe = 0; probe < SPILL_PROBES; probe++) {
+        uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
+        if (!q[2]) { slot = q; break; }                                  /* empty: the chain ends here */
+        if (!slot || q[2] < slot[2]) slot = q;                           /* else the oldest seen so far */
+    }
+    if (slot) {
+        slot[0] = k32;
+        slot[1] = (uint32_t)(at >> 3);
+        slot[2] = stamp;
+        slot[3] = 0;
+    }
+}
+
 /* Append one plan, then publish it. The record is written before the slot that names it, so a
    process that dies between the two leaves a record nothing points at: a hit has to match the
-   slot's stamp and the record's own key, which a torn record cannot do. */
+   slot's stamp and the record's own key, which a torn record cannot do. The key is (VA, flags), not
+   (VA, PA, flags): a page that was mapped again keeps its plan, and the record's hash decides. */
 static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len) {
     struct HvTransSpill *s = c->spill;
     if (!s || !e || !blob || !len || len > HV_TRANS_CACHE_MAX_PLAN) return -1;
@@ -406,22 +436,7 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
     put_u64(r + 24, e->pa);
     put_u64(r + 32, e->hash);
     memcpy(r + SPILL_REC, blob, len);
-    uint64_t key = key_of(e->va, e->pa, e->flags);
-    uint32_t k32 = (uint32_t)(key ^ (key >> 32));
-    uint32_t *dir = spill_dir(s);
-    uint64_t mask = s->slots - 1;
-    uint32_t *slot = NULL;
-    for (int probe = 0; probe < SPILL_PROBES; probe++) {
-        uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
-        if (!q[2]) { slot = q; break; }                                  /* empty: the chain ends here */
-        if (!slot || q[2] < slot[2]) slot = q;                           /* else the oldest seen so far */
-    }
-    if (slot) {
-        slot[0] = k32;
-        slot[1] = (uint32_t)(at >> 3);
-        slot[2] = stamp;
-        slot[3] = 0;
-    }
+    spill_publish(s, key_of(e->va, 0, e->flags), at, stamp);
     /* A full probe window is not a failure: the record is in the ring, and the slot that names it
        comes with the next plan that hashes nearby. */
     s->at = at + need;
@@ -450,10 +465,10 @@ static void spill_sync(HvTransCache *c) {
 /* A spilled plan, as a view into the mapping: the caller has the cache's lock, which is what keeps a
    spill on another CPU from wrapping the ring under it. */
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, HvTransCachePlan *out) {
+                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out) {
     struct HvTransSpill *s = c->spill;
     if (!s || !out) return -1;
-    uint64_t key = key_of(va, pa, flags);
+    uint64_t key = key_of(va, 0, flags);   /* the directory is content-addressed; PA is checked below */
     uint32_t k32 = (uint32_t)(key ^ (key >> 32));
     uint32_t *dir = spill_dir(s);
     uint64_t mask = s->slots - 1;
@@ -467,7 +482,8 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
         uint32_t stamp = get_u32(r + 0), ninsns = get_u32(r + 4), len = get_u32(r + 12);
         if (stamp != q[2]) continue;              /* the ring wrote over this record */
         if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
-        if (get_u64(r + 16) != va || get_u64(r + 24) != pa || get_u32(r + 8) != flags) continue;
+        if (get_u64(r + 16) != va || get_u32(r + 8) != flags) continue;
+        if (!any_pa && get_u64(r + 24) != pa) continue;
         /* The record's own key and hash are what is checked: the caller has not read a length yet, so
            the bytes it has are hashed with the length the record claims, and must match the hash the
            record keeps. A torn or overwritten record cannot pass both. */
@@ -484,7 +500,19 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
 int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns) {
     if (!c || !c->spill) return -1;
-    int n = spill_find(c, va, pa, flags, hash, code, avail, out);
+    int n = spill_find(c, va, pa, flags, hash, code, avail, 0, out);
+    if (n < 0) return -1;
+    if (ninsns) *ninsns = (uint32_t)n;
+    return 0;
+}
+
+int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
+                                        const uint32_t *code, uint32_t avail,
+                                        HvTransCachePlan *out, uint32_t *ninsns) {
+    if (!c || !c->spill || !code || avail == 0) return -1;
+    pthread_mutex_lock(&c->lock);
+    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out);
+    pthread_mutex_unlock(&c->lock);
     if (n < 0) return -1;
     if (ninsns) *ninsns = (uint32_t)n;
     return 0;
@@ -604,23 +632,61 @@ int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags
 int hv_trans_cache_index(HvTransCache *c) {
     if (!c) return -1;
     free(c->index);
+    free(c->content);
     c->index = NULL;
+    c->content = NULL;
     c->index_size = 0;
+    c->content_size = 0;
     if (c->count == 0) return 0;
     size_t size = 16;
     while (size < c->count * 2) size *= 2;
     uint32_t *table = calloc(size, sizeof *table);
-    if (!table) return -1;
+    uint32_t *ctable = calloc(size, sizeof *ctable);
+    if (!table || !ctable) { free(table); free(ctable); return -1; }
     size_t mask = size - 1;
     for (size_t i = 0; i < c->count; i++) {
         const HvTransCacheEntry *e = &c->entries[i];
         size_t at = key_of(e->va, e->pa, e->flags) & mask;
         while (table[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
         table[at] = (uint32_t)i + 1u;
+        size_t cat = key_of(e->va, 0, e->flags) & mask;
+        while (ctable[cat]) cat = (cat + 1) & mask;   /* several pages, or versions, can share a VA */
+        ctable[cat] = (uint32_t)i + 1u;
     }
     c->index = table;
+    c->content = ctable;
     c->index_size = size;
+    c->content_size = size;
     return 0;
+}
+
+/* The content-addressed lookup: hash each candidate at the entry's own length, so a page that moved
+   to another physical page still matches, and a page whose bytes changed does not. The VA and flags
+   still have to match: the plan names guest addresses and is only placed where it was made. */
+int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
+                                const uint32_t *code, uint32_t avail, uint32_t *ninsns) {
+    if (!c || !c->entries || !code || avail == 0) return -1;
+    if (c->content && c->content_size) {
+        size_t mask = c->content_size - 1;
+        for (size_t probe = 0; probe <= mask; probe++) {
+            uint32_t slot = c->content[(key_of(va, 0, flags) + probe) & mask];
+            if (!slot) return -1;
+            const HvTransCacheEntry *e = &c->entries[slot - 1];
+            if (e->va != va || e->flags != flags || !e->plan_len || !e->ninsns || e->ninsns > avail) continue;
+            if (hv_trans_cache_hash(code, (size_t)e->ninsns * 4) != e->hash) continue;
+            if (ninsns) *ninsns = e->ninsns;
+            return (int)(slot - 1);
+        }
+        return -1;
+    }
+    for (size_t i = 0; i < c->count; i++) {   /* no index (an allocation failure): the same rule, slower */
+        const HvTransCacheEntry *e = &c->entries[i];
+        if (e->va != va || e->flags != flags || !e->plan_len || !e->ninsns || e->ninsns > avail) continue;
+        if (hv_trans_cache_hash(code, (size_t)e->ninsns * 4) != e->hash) continue;
+        if (ninsns) *ninsns = e->ninsns;
+        return (int)i;
+    }
+    return -1;
 }
 
 uint64_t hv_trans_cache_hash(const void *bytes, size_t len) {
@@ -865,6 +931,7 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
         if (n.map_base) munmap(n.map_base, n.map_len);
         else free(n.arena);
         free(n.index);
+        free(n.content);
         hv_trans_cache_reset(c);
         return -1;
     }
@@ -873,6 +940,7 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
     free(c->entries);
     release_arena(c);
     free(c->index);
+    free(c->content);
     c->entries = n.entries;
     c->capacity = n.capacity;
     c->count = n.count;
@@ -884,6 +952,8 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
     c->mapped = n.mapped;
     c->index = n.index;
     c->index_size = n.index_size;
+    c->content = n.content;
+    c->content_size = n.content_size;
     c->fingerprint = n.fingerprint;
     return 0;
 }

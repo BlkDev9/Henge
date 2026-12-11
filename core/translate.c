@@ -2565,9 +2565,9 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
                "the cache's limits are the emitter's buffers");
 
 /* Phase 3, the reading half: fill the emitter's buffers from a cached plan instead of decoding and
-   emitting again. The caller matched the block's bytes (their hash), VA, PA and flags against the
-   entry, so a plan can never place code for a page that holds something else, and a block is only
-   replayed at the address it was translated for.
+   emitting again. The caller matched the block's bytes (their hash), VA and flags against the
+   entry (the physical page may differ), so a plan can never place code for a page that holds
+   something else, and a block is only replayed at the virtual address it was translated for.
 
    This does not place anything: the caller places what is in the buffer exactly as it places a
    fresh translation. It used to place here as well, and the caller placed the same words a second
@@ -2622,12 +2622,34 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             }
         }
     }
+    /* The same VA and the same bytes, in another physical page: the plan holds no physical address,
+       so it still applies. The entry's own length hashes the bytes the page holds now; a page whose
+       code changed, or a different one, is refused. */
+    {
+        uint32_t ninsns = 0;
+        int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns);
+        if (cidx >= 0 && cidx != idx) {
+            HvTransCachePlan p;
+            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 && use_plan(m, b, &p, ninsns) == 0) {
+                c->entries[cidx].used = 1;
+                return 0;
+            }
+        }
+    }
     /* Making room dropped it from the arena -- which the ring does to every block it takes back -- so
        the spill file is asked before anything is decoded. A hit places the plan the block already had. */
     {
         HvTransCachePlan p;
         uint32_t ninsns = 0;
         if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns) == 0 &&
+            use_plan(m, b, &p, ninsns) == 0) {
+            c->spill_hits++;
+            if (m->stats_interval) m->stats.cache_spill++;
+            return 0;
+        }
+        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the physical page is not part
+           of the question there either. */
+        if (hv_trans_cache_spill_replay_content(c, b->va, b->flags, code, avail, &p, &ninsns) == 0 &&
             use_plan(m, b, &p, ninsns) == 0) {
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;

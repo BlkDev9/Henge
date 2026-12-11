@@ -451,6 +451,8 @@ typedef struct HvMachine {
     int evict_hurry;             /* the writer found no room (hv_translate's `evict`): the guest cannot place a block until
                                     the segment is handed over, so the slices' gaps have nothing to let run and the next
                                     visit does the rest in one go. Set by the translator, read by hv_evict_blocks. */
+    int evict_background;        /* the dispatcher runs the scan with the guest running (evict_unchain_now); 0: the caller
+                                    drives it inline, as the tests do (hv_evict_blocks). Set by run_loop. */
     /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
     uint32_t block_chunk, nblock_chunks, free_chunk_head;
     uint16_t *chunk_len, *chunk_seg;

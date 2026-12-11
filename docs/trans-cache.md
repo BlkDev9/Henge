@@ -56,10 +56,13 @@ not the one the plan was recorded with. A block whose pool holds an address the 
 ## What makes an entry usable
 
 The exact guest bytes. An entry keeps the FNV-1a of the instructions it was translated from, and
-`lookup()` compares it against the page it is about to translate, at the same VA, PA and flags.
+`lookup()` compares it against the page it is about to translate, at the same VA and flags.
 So a cache from another boot, another macOS build or another machine is skipped block by block,
 and a page whose code changed never runs a stale translation. A block is only replayed where it
-was translated for: the same virtual address in the same physical page.
+was translated for: the same virtual address. The physical page may differ: a plan holds no
+physical address, so the cache also indexes entries by (VA, flags) and hashes the page with the
+entry's own length. That is the content-addressed lookup; it does not follow a block to another
+virtual address, because the plan's words name guest addresses.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
@@ -134,8 +137,10 @@ A plan that the arena cannot hold is appended to
 of being lost, and a replay that misses the arena asks that file before it decodes anything. The file
 is a mapped ring: a page of header, a directory of 16-byte slots and a region of records. A record is
 the entry's key and hash, its length and the plan blob exactly as the arena holds it; the directory
-holds the key's low 32 bits, the record's offset and the stamp it was written with. Each plan is
-written once, when the arena drops it, and nothing is read at start-up.
+holds the (VA, flags) key's low 32 bits, the record's offset and the stamp it was written with. The
+physical page is checked only by the exact lookup; the content lookup keeps the same VA and bytes
+and lets the page move. Each plan is written once, when the arena drops it, and nothing is read at
+start-up.
 
 Every dropped plan is written, replayed or not. Gating the write on an arena replay made it
 unreachable: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
@@ -149,9 +154,9 @@ translated and being taken back.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
-the record's, and then the record's VA, PA, flags, guest length and FNV-1a. Everything is refused but
-a record that matches on all of them, so a wrapped ring, a write that was cut short or a file from
-another emitter costs a translation and never a wrong one.
+the record's, and then the record's VA, PA (for the exact lookup), flags, guest length and FNV-1a.
+Everything is refused but a record that matches on all of them, so a wrapped ring, a write that was
+cut short or a file from another emitter costs a translation and never a wrong one.
 
 This does not make the code cache permanent -- a block must be in the JIT region to run, and that
 region is the 1.5 GB the ring already uses -- and it does not make an eviction cheaper: the chains
@@ -186,8 +191,9 @@ for itself on that guest.
 
 The format, the hash, the index, a file from another emitter, a damaged file, making room when the
 arena is full, the file being replaced whole, a mapped load whose plans still read back, plans
-written grouped by page, recording into a mapped cache, and a file smaller than the configured arena
-(all of it and none of it) are covered by `tests/test_trans_cache.c`. Placement
+written grouped by page, recording into a mapped cache, a file smaller than the configured arena
+(all of it and none of it), and the content-addressed lookup in the arena and the spill are covered
+by `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
 not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the

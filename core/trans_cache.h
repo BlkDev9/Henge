@@ -19,10 +19,13 @@
 
    A plan is used only for the exact guest bytes it was made from: an entry carries the FNV-1a of
    those bytes, and lookup() compares it against the page it is about to translate, at the same
-   VA, PA and flags. A cache from another boot, another macOS build or another machine is skipped
-   block by block, and a block whose code changed never runs a stale translation. The file as a
-   whole is refused when the emitter's fingerprint differs, which is what the per-block hash cannot
-   see: the same bytes translated by a different emitter. */
+   VA and flags. The physical page may differ: the plan holds no physical address, so a page the
+   guest mapped again keeps its plan (hv_trans_cache_find_content). A plan is still placed only at
+   the VA it was made for, because its words name guest addresses. A cache from another boot,
+   another macOS build or another machine is skipped block by block, and a block whose code changed
+   never runs a stale translation. The file as a whole is refused when the emitter's fingerprint
+   differs, which is what the per-block hash cannot see: the same bytes translated by a different
+   emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
 #define HV_TRANS_CACHE_VERSION 5u
@@ -40,7 +43,7 @@
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container. */
 #define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */
-#define HV_TRANS_SPILL_VERSION 1u
+#define HV_TRANS_SPILL_VERSION 2u
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */
@@ -121,6 +124,11 @@ typedef struct HvTransCache {
     int mapped;
     uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
     size_t index_size; /* a power of two, 0 when not built */
+    /* The content-addressed view: (va, flags) -> entry + 1, so a plan whose physical page moved is still
+       found, and several content versions of one virtual address can be walked by their hash. The plan
+       itself stays address-specific: it is only placed at the VA it was translated for. */
+    uint32_t *content;
+    size_t content_size;
     uint64_t fingerprint;      /* this run's; a file written with another is refused */
     int recording;             /* append a plan as each block is placed */
     size_t evicted;            /* plans dropped to make room for newer ones (diagnostics) */
@@ -166,6 +174,13 @@ int hv_trans_cache_plan(const HvTransCache *c, size_t i, HvTransCachePlan *out);
 /* Find an entry matching all of va, pa, flags and the guest bytes' hash. Returns its index, or -1.
    Uses the index when hv_trans_cache_index built one. */
 int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash);
+
+/* Find the plan for these guest bytes at this VA and flags, whatever physical page they are in: a page
+   that was mapped again with the same code keeps its plan. The bytes are hashed with the entry's own
+   length, so a different version of the page -- or one whose first word is the same -- is refused.
+   `*ninsns` receives the matching entry's length. Returns the entry index, or -1. */
+int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
+                                const uint32_t *code, uint32_t avail, uint32_t *ninsns);
 
 /* The entry for (va, pa, flags), whatever bytes it was made from, or -1: the caller has to read
    the entry's length before it can hash the bytes, so the hash is checked in a second step. */
@@ -225,6 +240,12 @@ int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_
    arena under it as well): 0 and the record's length in guest instructions, or -1. */
 int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns);
+
+/* The content-addressed spill lookup: the same VA, flags and guest bytes, in whatever physical page the
+   record was made from. The record's own hash is checked against `code` with the record's length. */
+int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
+                                        const uint32_t *code, uint32_t avail,
+                                        HvTransCachePlan *out, uint32_t *ninsns);
 
 /* Flush the spill's mapping and release it (hv_trans_cache_free calls it). */
 void hv_trans_cache_spill_close(HvTransCache *c);

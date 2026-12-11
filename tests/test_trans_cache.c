@@ -103,6 +103,31 @@ int main(void) {
     CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 2, 0xdeadbeef) == -1);  /* other flags */
     CHECK(hv_trans_cache_find(&c2, 0x4001, 0x8000, 1, 0xdeadbeef) == -1);  /* other VA */
 
+    /* content-addressed: the same VA and bytes in another physical page keep their plan, the
+       entry's own length decides how much is hashed, and another version of the page does not */
+    {
+        static const uint32_t code_a[5] = { 1, 2, 3, 4, 5 }, code_b[5] = { 1, 2, 3, 4, 6 }, code_c[5] = { 1, 2, 3, 4, 7 };
+        HvTransCache cc;
+        CHECK(hv_trans_cache_init(&cc, 8, 1 << 12) == 0);
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry ea = { .va = 0x7000, .pa = 0x9000, .flags = 1, .ninsns = 5,
+                                 .hash = hv_trans_cache_hash(code_a, sizeof code_a) };
+        HvTransCacheEntry eb = { .va = 0x7000, .pa = 0xA000, .flags = 1, .ninsns = 5,
+                                 .hash = hv_trans_cache_hash(code_b, sizeof code_b) };
+        CHECK(hv_trans_cache_add_plan(&cc, &ea, &q) == 0);
+        CHECK(hv_trans_cache_add_plan(&cc, &eb, &q) == 0);
+        uint32_t n = 0;
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_a, 5, &n) == 0 && n == 5);
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 5, &n) == 1 && n == 5);
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 4, &n) == -1); /* not enough words */
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 3, code_a, 5, &n) == -1); /* other flags */
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_c, 5, &n) == -1); /* other bytes */
+        CHECK(hv_trans_cache_find_key(&cc, 0x7000, 0xA000, 1) == 1);            /* the exact index too */
+        free(cc.content); cc.content = NULL; cc.content_size = 0;              /* no index: the same rule, walked */
+        CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 5, &n) == 1);
+        hv_trans_cache_free(&cc);
+    }
+
     /* a file from another emitter is refused whole */
     HvTransCache c3;
     memset(&c3, 0, sizeof c3);
@@ -285,7 +310,9 @@ int main(void) {
         HvTransCache big, mapped;
         CHECK(hv_trans_cache_init(&big, 8, 1 << 16) == 0);
         big.fingerprint = 21;
-        HvTransCacheEntry a = { .va = 0x1000, .pa = 0x20000, .flags = 1, .ninsns = 5, .hash = 0xa1 };
+        static const uint32_t acode[5] = { 0xaaaa0001, 0xaaaa0002, 0xaaaa0003, 0xaaaa0004, 0xaaaa0005 };
+        HvTransCacheEntry a = { .va = 0x1000, .pa = 0x20000, .flags = 1, .ninsns = 5,
+                                .hash = hv_trans_cache_hash(acode, sizeof acode) };
         HvTransCacheEntry b = { .va = 0x3000, .pa = 0x60000, .flags = 1, .ninsns = 5, .hash = 0xb1 };
         HvTransCacheEntry a2 = { .va = 0x1004, .pa = 0x20004, .flags = 1, .ninsns = 5, .hash = 0xa2 };
         HvTransCachePlan q = sample_plan();
@@ -305,6 +332,8 @@ int main(void) {
             int ia = hv_trans_cache_find_key(&mapped, a.va, a.pa, 1);
             int ia2 = hv_trans_cache_find_key(&mapped, a2.va, a2.pa, 1);
             CHECK(ia >= 0 && ia2 >= 0);
+            uint32_t n = 0;
+            CHECK(hv_trans_cache_find_content(&mapped, a.va, 1, acode, 5, &n) == ia && n == 5);
             uint32_t oa = mapped.entries[ia].plan_off, oa2 = mapped.entries[ia2].plan_off;
             uint32_t la = mapped.entries[ia].plan_len, la2 = mapped.entries[ia2].plan_len;
             CHECK(oa < oa2 ? oa2 == ((oa + la + 7u) & ~7u) : oa == ((oa2 + la2 + 7u) & ~7u));
@@ -312,7 +341,9 @@ int main(void) {
         HvTransCachePlan back2;
         CHECK(hv_trans_cache_plan(&mapped, 0, &back2) == 0 && memcmp(back2.hot, hot_words, sizeof hot_words) == 0);
         /* recording into a mapping makes room inside it and the file is still one cache */
-        HvTransCacheEntry fresh = { .va = 0x9000, .pa = 0x20080, .flags = 1, .ninsns = 5, .hash = 0xc1 };
+        static const uint32_t fcode[5] = { 0xbbbb0001, 0xbbbb0002, 0xbbbb0003, 0xbbbb0004, 0xbbbb0005 };
+        HvTransCacheEntry fresh = { .va = 0x9000, .pa = 0x20080, .flags = 1, .ninsns = 5,
+                                    .hash = hv_trans_cache_hash(fcode, sizeof fcode) };
         CHECK(hv_trans_cache_add_plan(&mapped, &fresh, &q) == 0);
         CHECK(hv_trans_cache_find_key(&mapped, fresh.va, fresh.pa, 1) >= 0);
         CHECK(hv_trans_cache_dump(&mapped, tmp_path()) == 0);
@@ -323,6 +354,8 @@ int main(void) {
         again.fingerprint = 21;
         CHECK(hv_trans_cache_load(&again, tmp_path()) == 0);
         CHECK(hv_trans_cache_find_key(&again, fresh.va, fresh.pa, 1) >= 0);
+        uint32_t n = 0;
+        CHECK(hv_trans_cache_find_content(&again, fresh.va, 1, fcode, 5, &n) >= 0);
         hv_trans_cache_free(&again);
     }
 
@@ -372,8 +405,11 @@ int main(void) {
         CHECK(hv_trans_cache_spill(&s, spill, 8) == 0);
         CHECK(s.spill != NULL);
         HvTransCachePlan q = sample_plan();
+        static const uint32_t sp_code[5] = { 0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555 };
+        static const uint32_t sp_other[5] = { 0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555556 };
         HvTransCacheEntry e[3] = {
-            { .va = 0x1000, .pa = 0x20000, .flags = 1, .ninsns = 5, .hash = 0x51 },
+            { .va = 0x1000, .pa = 0x20000, .flags = 1, .ninsns = 5,
+              .hash = hv_trans_cache_hash(sp_code, sizeof sp_code) },
             { .va = 0x2000, .pa = 0x30000, .flags = 1, .ninsns = 5, .hash = 0x52 },
             { .va = 0x3000, .pa = 0x40000, .flags = 1, .ninsns = 5, .hash = 0x53 },
         };
@@ -411,6 +447,14 @@ int main(void) {
         CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[0].pa, 1, e[0].hash ^ 1, NULL, 0, &back) == -1);
         CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[1].pa, 1, e[0].hash, NULL, 0, &back) == -1);
         CHECK(hv_trans_cache_spill_plan(&s, e[0].va, e[0].pa, 3, e[0].hash, NULL, 0, &back) == -1);
+        /* the same bytes at the same VA, in another physical page, are found by content */
+        {
+            uint32_t n = 0;
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_code, 5, &back, &n) == 0 && n == 5);
+            CHECK(memcmp(back.hot, hot_words, sizeof hot_words) == 0);
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_other, 5, &back, &n) == -1);
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 3, sp_code, 5, &back, &n) == -1);
+        }
         hv_trans_cache_free(&s);
         CHECK(s.spill == NULL);
         /* the next boot opens the same file and finds the plan in it */
@@ -419,6 +463,7 @@ int main(void) {
         s2.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
         CHECK(hv_trans_cache_spill(&s2, spill, 8) == 0);
         CHECK(hv_trans_cache_spill_plan(&s2, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &back) == 0);
+        CHECK(hv_trans_cache_spill_replay_content(&s2, e[0].va, 1, sp_code, 5, &back, NULL) == 0);
         hv_trans_cache_free(&s2);
         /* a file from another emitter is made again rather than replayed */
         HvTransCache s3;

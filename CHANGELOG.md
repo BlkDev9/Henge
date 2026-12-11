@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction's scan runs with the guest, not under its stop
+- The scan that builds the list of exits chained into a segment reads each slot's placement site, an array
+  80 MB away, 100-260K times a segment. It ran in the stop-the-world visit that takes the segment out of
+  the hash, so its slice could become the longest stop the guest felt (15.1 ms in the 2026-12-11 field log).
+  The dispatcher now runs it under the translation lock with the guest running, in the same sliced visit as
+  the undo of the chains it finds; the stop keeps only the bookkeeping that must happen with every CPU parked.
+- `hv_evict_run` is the dispatcher's half. `hv_evict_blocks` keeps the inline scan for a caller with no
+  dispatcher (the tests), so both paths leave the same tables. Not built or run on a device here: the sandbox
+  has no arm64 toolchain; `tests/test_jit` compares the two paths.
+
+### A translation plan follows its bytes to another physical page
+- A plan was found by (VA, PA, flags), so a page that the guest mapped again at the same virtual address lost
+  its translation even when the bytes were identical. The cache now also indexes entries by (VA, flags) and
+  hashes the page with the entry's own length: the same bytes at the same VA are replayed whatever physical
+  page they are in, and a different version of the page is refused. The plan is still placed only at the VA it
+  was translated for, because its words name guest addresses; this does not make a cache from another boot
+  usable when KASLR moved the VA.
+- The spill file's directory is keyed the same way, so a replaced page finds its plan there too. Its version is
+  bumped, so an older file is made again rather than read with the old key.
+- Not built or run on a device: `tests/test_trans_cache` covers two content versions of one VA, another
+  physical page, a short buffer and another flags value, in the arena and in the spill.
+
 ### Native touch: a parked command no longer holds the absent window, and the digitizer tells macOS it belongs to the machine
 - The helper's log now said every attempt died at the desktop-adoption wait ("screen 1:
   no touch"), and the engine's log showed sessions expiring at five seconds while the
