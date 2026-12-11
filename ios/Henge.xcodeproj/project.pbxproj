@@ -1,0 +1,949 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		07F22CB3EA4BC93FAD3BE7E5 /* HengeJITMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F35E08F8BCE86772834256F /* HengeJITMessages.swift */; };
+		0CEEAB6A06373BEE467DBD53 /* JITBuiltIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55D40639A3BB267169B3AF64 /* JITBuiltIn.swift */; };
+		0E98A9EC75A4CC606782E73E /* HengeJITHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 313EB28A612820B38DE122A4 /* HengeJITHelper.swift */; };
+		1041B23A246D98C44899B72D /* LICENSES-rppairing-crates.txt in Resources */ = {isa = PBXBuildFile; fileRef = D112ABDFAB69B2BC714F8519 /* LICENSES-rppairing-crates.txt */; };
+		13D4A55E1341545E10E13F24 /* EngineSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2084559B6E3465D79674C3FA /* EngineSettingsView.swift */; };
+		17B4712D6F1E7460A635390D /* RSDPortScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991FA32736D4B4085CD530EA /* RSDPortScanner.swift */; };
+		17CBD3E5562F89E2A8A6BB1A /* InstallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 008C2380D50D9C5C29D2A4A5 /* InstallView.swift */; };
+		1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0573A97D3E9B88296B09324 /* Sharing.swift */; };
+		22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0824C7894FFD7D70B69158B /* ScrollWheel.swift */; };
+		2599DAF31771D043FF9CB15F /* SequoiaAudioSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */; };
+		29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */; };
+		2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */; };
+		3501B6BD765E0A90F59CEB5D /* Entitlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9458546F575805B8B3BB8280 /* Entitlements.swift */; };
+		3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */; };
+		3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CF3B5232759C987D49B9BDA /* Theme.swift */; };
+		42254A9D53DA130FCB9E8124 /* MacPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62B76FC1B3CE792C45AFC28 /* MacPresentation.swift */; };
+		425D08F40794511D66D0B985 /* HardwareShortcutMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */; };
+		4622DB1660A30302D7E9D209 /* LegacyExternalDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */; };
+		4BB8ADAB8EFB7213BEC61CF2 /* henge-brk.S in Sources */ = {isa = PBXBuildFile; fileRef = 541800E1DD1F41CCBAFB6B7F /* henge-brk.S */; };
+		4F4CCC66A48E4AEF4245BE79 /* SessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59FABB10F5A85F8A36A49CDD /* SessionView.swift */; };
+		57A2518CAC48CEE6DD315D83 /* LICENSE-StikJIT-MPL-2.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7CFB9F148DECE45801909E2A /* LICENSE-StikJIT-MPL-2.0.txt */; };
+		599D0B9ADD838FA8353E5D74 /* HengeLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E431CB130CFE32DDD88978F /* HengeLog.swift */; };
+		5E855E7B6B0426FA69DFBD85 /* HengeJITHelper.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 7C36A823CC324CFBFEAA51B3 /* HengeJITHelper.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		68AF8EACC2866384123E8037 /* BootDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4D5576AF8AD8225A2146E9F /* BootDisplay.swift */; };
+		69DCA1A19F48B01D044B6E95 /* JITPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF9F4546F889C462A61DBAF9 /* JITPairing.swift */; };
+		6DCDF5769B30343E460C6267 /* PhysicalMouseButtons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */; };
+		6EA3C487EC91920A9182E5DF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9BE904F1491A24361E07A9B5 /* Assets.xcassets */; };
+		746B354F16E814F14DB86A36 /* EngineTuning.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88A0A31E4AF1BA22A20F071 /* EngineTuning.swift */; };
+		7C482EB728B220DF590132D3 /* ExternalDisplaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */; };
+		7D9C6824AFB2D9BC9DD74816 /* DeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F30897B8059BB7BB32545D1 /* DeviceIdentity.swift */; };
+		7EAC6F69F319BECFEA50EDB3 /* ExternalMacDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CBA4B4D12094C4B3FA6FD68 /* ExternalMacDisplay.swift */; };
+		84F2C2B0C67F68E1D82C7B73 /* ExternalScreenPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A508E5E9A31C7E5B23143A /* ExternalScreenPlan.swift */; };
+		8B06FFAD3499CC8B31C9C015 /* JITSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 952173CFB0A57028E3626CD3 /* JITSetupView.swift */; };
+		8D83911592165E1B6ADAC653 /* Machines.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5C273A028C9C8DA1A67AB6E /* Machines.swift */; };
+		90F0D594B889658EB1C65B9C /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB1019E6BBB68BB9061254E9 /* HomeView.swift */; };
+		94655015B1D114710B0EBA7B /* VolumeClicks.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2D90A50D8A7FE29C1B15166 /* VolumeClicks.swift */; };
+		98577E538532CA551CD32789 /* Input.swift in Sources */ = {isa = PBXBuildFile; fileRef = 536A6BA783DC2C70796E8325 /* Input.swift */; };
+		9AA445A3E92DB6F305AED656 /* henge-ios-jit.c in Sources */ = {isa = PBXBuildFile; fileRef = 1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */; };
+		ABA15BD97286B8309F446B2E /* DisplayRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */; };
+		AC508AC4007BD725CF6D6533 /* QuickActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F8C318E15DEAB537DDC2D00 /* QuickActions.swift */; };
+		AC7041EF7630AD1A9B242334 /* LICENSE-idevice-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */; };
+		AE389525FC41454538946D31 /* RSDPortResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */; };
+		B140FFA37E63B5B805C8AF36 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 8E193EBCC4426989933FE722 /* AppIcon.icon */; };
+		B26CDE7687F34B82593806CB /* RangedDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CD434100531EF349A2BE04 /* RangedDownload.swift */; };
+		B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17CD4DF57D36DE39932CF8E /* Autopilot.swift */; };
+		B56BEF86C1830D7A5D56BB25 /* HengeJITMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F35E08F8BCE86772834256F /* HengeJITMessages.swift */; };
+		B5A6170DBE48622D03886C8B /* StikJIT.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */; };
+		B6EBAD02CF88FA7A718D373B /* henge-vm.c in Sources */ = {isa = PBXBuildFile; fileRef = 2C267D27F802A9A83E5D624A /* henge-vm.c */; };
+		B7C30C15BC29844AED66F772 /* guest-audio-routing.sh in Resources */ = {isa = PBXBuildFile; fileRef = 49A947262979C3E8BD0FAC20 /* guest-audio-routing.sh */; };
+		C0C00E8EBEDE33490B794F85 /* JITNetworkAdvice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */; };
+		C11C789FC53D493212E1A1D7 /* MacSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */; };
+		C43BE704423F5A5490F3AB84 /* DisplayTargetSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34705E8C24BDDB869764A2D0 /* DisplayTargetSelection.swift */; };
+		C6702DC7998BA81E2B8FC296 /* NativeTouchSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FBE31A47FC2AAF2CFF6FB38 /* NativeTouchSession.swift */; };
+		CCFE0E132151FA6639DC9439 /* InstantResume.swift in Sources */ = {isa = PBXBuildFile; fileRef = 318099265D35CCEA979A920D /* InstantResume.swift */; };
+		D44A0F05EFA78FFABA131118 /* henge-jit.js in Resources */ = {isa = PBXBuildFile; fileRef = D21C670A3670007F9B0F70E4 /* henge-jit.js */; };
+		D4DE77B5166A509E27CE8B19 /* Installer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5358C80732EDF4CA8BC7AFFB /* Installer.swift */; };
+		D9C1A0C9B110496E994EB9D3 /* HengeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 320E8A0FB62061DF0B055BA6 /* HengeApp.swift */; };
+		DAE4D44797FB6964F14E3534 /* Trackpad.swift in Sources */ = {isa = PBXBuildFile; fileRef = 070B106508162613180EB014 /* Trackpad.swift */; };
+		DDEAA579961CA60877686048 /* BootROM.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E13DFBA55A5B2FB4AFEA8BA /* BootROM.swift */; };
+		E7A19277470E31A19B2B2F3B /* JITSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC1806412328B2038D0D4428 /* JITSetup.swift */; };
+		F858A004935F8C43ACF5E40D /* HengeAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D8802DEB29D2470D85080F9 /* HengeAppDelegate.swift */; };
+		F954FA07878C4125B40F7D97 /* NativeTouchSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93FC6BFC875B3C0644CEEF53 /* NativeTouchSurface.swift */; };
+		FEC983E5FAC2BC03A0F4A798 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD58820C6C3DD406745C7C01 /* SettingsView.swift */; };
+		FFF372C4DAEEF3C901E3A0F6 /* Hardware.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3F88256533CBDE81610A80C /* Hardware.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		68D4DF8E29A6E7B620FE9220 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2D66C29C389DCBAE92E74D92 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 7F287C1CD9260CD09630E0D2;
+			remoteInfo = HengeJITHelper;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		6BF98BB2FB2279545B770E47 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				5E855E7B6B0426FA69DFBD85 /* HengeJITHelper.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		008C2380D50D9C5C29D2A4A5 /* InstallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallView.swift; sourceTree = "<group>"; };
+		016E06DAE5CFA1025A1D045D /* HuskRPPairing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HuskRPPairing.h; sourceTree = "<group>"; };
+		027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITNetworkAdvice.swift; sourceTree = "<group>"; };
+		070B106508162613180EB014 /* Trackpad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Trackpad.swift; sourceTree = "<group>"; };
+		0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = StikJIT.xcframework; path = deps/StikJIT.xcframework; sourceTree = "<group>"; };
+		10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayRouter.swift; sourceTree = "<group>"; };
+		15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareShortcutMapper.swift; sourceTree = "<group>"; };
+		1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-ios-jit.c"; sourceTree = "<group>"; };
+		2084559B6E3465D79674C3FA /* EngineSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineSettingsView.swift; sourceTree = "<group>"; };
+		20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequoiaAudioSection.swift; sourceTree = "<group>"; };
+		21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyExternalDisplay.swift; sourceTree = "<group>"; };
+		2C267D27F802A9A83E5D624A /* henge-vm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-vm.c"; sourceTree = "<group>"; };
+		2E431CB130CFE32DDD88978F /* HengeLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeLog.swift; sourceTree = "<group>"; };
+		2F8C318E15DEAB537DDC2D00 /* QuickActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActions.swift; sourceTree = "<group>"; };
+		30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSDPortResolver.swift; sourceTree = "<group>"; };
+		313EB28A612820B38DE122A4 /* HengeJITHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeJITHelper.swift; sourceTree = "<group>"; };
+		318099265D35CCEA979A920D /* InstantResume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstantResume.swift; sourceTree = "<group>"; };
+		320E8A0FB62061DF0B055BA6 /* HengeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeApp.swift; sourceTree = "<group>"; };
+		34705E8C24BDDB869764A2D0 /* DisplayTargetSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayTargetSelection.swift; sourceTree = "<group>"; };
+		3F35E08F8BCE86772834256F /* HengeJITMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeJITMessages.swift; sourceTree = "<group>"; };
+		49A947262979C3E8BD0FAC20 /* guest-audio-routing.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "guest-audio-routing.sh"; sourceTree = "<group>"; };
+		4D8802DEB29D2470D85080F9 /* HengeAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeAppDelegate.swift; sourceTree = "<group>"; };
+		4E13DFBA55A5B2FB4AFEA8BA /* BootROM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootROM.swift; sourceTree = "<group>"; };
+		5358C80732EDF4CA8BC7AFFB /* Installer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Installer.swift; sourceTree = "<group>"; };
+		536A6BA783DC2C70796E8325 /* Input.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Input.swift; sourceTree = "<group>"; };
+		541800E1DD1F41CCBAFB6B7F /* henge-brk.S */ = {isa = PBXFileReference; path = "henge-brk.S"; sourceTree = "<group>"; };
+		55D40639A3BB267169B3AF64 /* JITBuiltIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITBuiltIn.swift; sourceTree = "<group>"; };
+		57AF404FD14CBF29412ACFDB /* henge-vm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "henge-vm.h"; sourceTree = "<group>"; };
+		59FABB10F5A85F8A36A49CDD /* SessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionView.swift; sourceTree = "<group>"; };
+		5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-idevice-MIT.txt"; sourceTree = "<group>"; };
+		6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalMouseButtons.swift; sourceTree = "<group>"; };
+		69CA2EA2FD7E00A0A82B45C0 /* tcg-apple-jit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "tcg-apple-jit.h"; sourceTree = "<group>"; };
+		6CF3B5232759C987D49B9BDA /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSettingsView.swift; sourceTree = "<group>"; };
+		6EAF65CF40D244D8DF7EDA2B /* HengeBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HengeBridge.h; sourceTree = "<group>"; };
+		7C36A823CC324CFBFEAA51B3 /* HengeJITHelper.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = HengeJITHelper.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoppedMacView.swift; sourceTree = "<group>"; };
+		7CBA4B4D12094C4B3FA6FD68 /* ExternalMacDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalMacDisplay.swift; sourceTree = "<group>"; };
+		7CFB9F148DECE45801909E2A /* LICENSE-StikJIT-MPL-2.0.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-StikJIT-MPL-2.0.txt"; sourceTree = "<group>"; };
+		8E193EBCC4426989933FE722 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		8F30897B8059BB7BB32545D1 /* DeviceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentity.swift; sourceTree = "<group>"; };
+		93FC6BFC875B3C0644CEEF53 /* NativeTouchSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTouchSurface.swift; sourceTree = "<group>"; };
+		9458546F575805B8B3BB8280 /* Entitlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Entitlements.swift; sourceTree = "<group>"; };
+		952173CFB0A57028E3626CD3 /* JITSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITSetupView.swift; sourceTree = "<group>"; };
+		991FA32736D4B4085CD530EA /* RSDPortScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSDPortScanner.swift; sourceTree = "<group>"; };
+		9BE904F1491A24361E07A9B5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		9FBE31A47FC2AAF2CFF6FB38 /* NativeTouchSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTouchSession.swift; sourceTree = "<group>"; };
+		A17CD4DF57D36DE39932CF8E /* Autopilot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Autopilot.swift; sourceTree = "<group>"; };
+		A88A0A31E4AF1BA22A20F071 /* EngineTuning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineTuning.swift; sourceTree = "<group>"; };
+		A9A508E5E9A31C7E5B23143A /* ExternalScreenPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalScreenPlan.swift; sourceTree = "<group>"; };
+		B0573A97D3E9B88296B09324 /* Sharing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sharing.swift; sourceTree = "<group>"; };
+		B3F88256533CBDE81610A80C /* Hardware.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hardware.swift; sourceTree = "<group>"; };
+		B5C273A028C9C8DA1A67AB6E /* Machines.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Machines.swift; sourceTree = "<group>"; };
+		BF8002139C35065B5401ECA2 /* Henge.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Henge.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalDisplaySceneDelegate.swift; sourceTree = "<group>"; };
+		C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollFingers.swift; sourceTree = "<group>"; };
+		CF64CD92D6B3417EDEF68C7E /* henge-tl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "henge-tl.h"; sourceTree = "<group>"; };
+		D112ABDFAB69B2BC714F8519 /* LICENSES-rppairing-crates.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSES-rppairing-crates.txt"; sourceTree = "<group>"; };
+		D21C670A3670007F9B0F70E4 /* henge-jit.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "henge-jit.js"; sourceTree = "<group>"; };
+		D2D90A50D8A7FE29C1B15166 /* VolumeClicks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeClicks.swift; sourceTree = "<group>"; };
+		E0824C7894FFD7D70B69158B /* ScrollWheel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollWheel.swift; sourceTree = "<group>"; };
+		E8CD434100531EF349A2BE04 /* RangedDownload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangedDownload.swift; sourceTree = "<group>"; };
+		EF9F4546F889C462A61DBAF9 /* JITPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITPairing.swift; sourceTree = "<group>"; };
+		F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITBootstrap.swift; sourceTree = "<group>"; };
+		F40152BE3118E36DCA7684CF /* henge-ios-jit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "henge-ios-jit.h"; sourceTree = "<group>"; };
+		F4D5576AF8AD8225A2146E9F /* BootDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootDisplay.swift; sourceTree = "<group>"; };
+		F62B76FC1B3CE792C45AFC28 /* MacPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPresentation.swift; sourceTree = "<group>"; };
+		FB1019E6BBB68BB9061254E9 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		FC1806412328B2038D0D4428 /* JITSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITSetup.swift; sourceTree = "<group>"; };
+		FD58820C6C3DD406745C7C01 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		BE72F4B4E8F2ED84A79129EB /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B5A6170DBE48622D03886C8B /* StikJIT.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		13A00D68459A08823C8FDCE6 /* Henge */ = {
+			isa = PBXGroup;
+			children = (
+				CA541958C7D996DF4F1CE6FD /* tools */,
+			);
+			name = Henge;
+			path = ..;
+			sourceTree = "<group>";
+		};
+		150EE4B506B30E427B5520A3 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				D21C670A3670007F9B0F70E4 /* henge-jit.js */,
+				BCD5E4FE29BC43A1F859EC02 /* legal */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		261E779C2D0F6BCCA16F83BA /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BF8002139C35065B5401ECA2 /* Henge.app */,
+				7C36A823CC324CFBFEAA51B3 /* HengeJITHelper.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		2DF78E8CFF623DF95C71DFD0 /* Native */ = {
+			isa = PBXGroup;
+			children = (
+				541800E1DD1F41CCBAFB6B7F /* henge-brk.S */,
+				1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */,
+				F40152BE3118E36DCA7684CF /* henge-ios-jit.h */,
+				CF64CD92D6B3417EDEF68C7E /* henge-tl.h */,
+				2C267D27F802A9A83E5D624A /* henge-vm.c */,
+				57AF404FD14CBF29412ACFDB /* henge-vm.h */,
+				016E06DAE5CFA1025A1D045D /* HuskRPPairing.h */,
+				69CA2EA2FD7E00A0A82B45C0 /* tcg-apple-jit.h */,
+			);
+			path = Native;
+			sourceTree = "<group>";
+		};
+		802DE5B153FEE5F2982A13AB /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		9CDECB30F9419E802C22C6FC /* Henge */ = {
+			isa = PBXGroup;
+			children = (
+				8E193EBCC4426989933FE722 /* AppIcon.icon */,
+				9BE904F1491A24361E07A9B5 /* Assets.xcassets */,
+				A17CD4DF57D36DE39932CF8E /* Autopilot.swift */,
+				F4D5576AF8AD8225A2146E9F /* BootDisplay.swift */,
+				4E13DFBA55A5B2FB4AFEA8BA /* BootROM.swift */,
+				8F30897B8059BB7BB32545D1 /* DeviceIdentity.swift */,
+				10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */,
+				34705E8C24BDDB869764A2D0 /* DisplayTargetSelection.swift */,
+				2084559B6E3465D79674C3FA /* EngineSettingsView.swift */,
+				A88A0A31E4AF1BA22A20F071 /* EngineTuning.swift */,
+				9458546F575805B8B3BB8280 /* Entitlements.swift */,
+				C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */,
+				7CBA4B4D12094C4B3FA6FD68 /* ExternalMacDisplay.swift */,
+				A9A508E5E9A31C7E5B23143A /* ExternalScreenPlan.swift */,
+				B3F88256533CBDE81610A80C /* Hardware.swift */,
+				15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */,
+				320E8A0FB62061DF0B055BA6 /* HengeApp.swift */,
+				4D8802DEB29D2470D85080F9 /* HengeAppDelegate.swift */,
+				6EAF65CF40D244D8DF7EDA2B /* HengeBridge.h */,
+				2E431CB130CFE32DDD88978F /* HengeLog.swift */,
+				FB1019E6BBB68BB9061254E9 /* HomeView.swift */,
+				536A6BA783DC2C70796E8325 /* Input.swift */,
+				5358C80732EDF4CA8BC7AFFB /* Installer.swift */,
+				008C2380D50D9C5C29D2A4A5 /* InstallView.swift */,
+				318099265D35CCEA979A920D /* InstantResume.swift */,
+				21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */,
+				B5C273A028C9C8DA1A67AB6E /* Machines.swift */,
+				F62B76FC1B3CE792C45AFC28 /* MacPresentation.swift */,
+				6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */,
+				9FBE31A47FC2AAF2CFF6FB38 /* NativeTouchSession.swift */,
+				93FC6BFC875B3C0644CEEF53 /* NativeTouchSurface.swift */,
+				6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */,
+				2F8C318E15DEAB537DDC2D00 /* QuickActions.swift */,
+				E8CD434100531EF349A2BE04 /* RangedDownload.swift */,
+				C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */,
+				E0824C7894FFD7D70B69158B /* ScrollWheel.swift */,
+				20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */,
+				59FABB10F5A85F8A36A49CDD /* SessionView.swift */,
+				FD58820C6C3DD406745C7C01 /* SettingsView.swift */,
+				B0573A97D3E9B88296B09324 /* Sharing.swift */,
+				7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */,
+				6CF3B5232759C987D49B9BDA /* Theme.swift */,
+				070B106508162613180EB014 /* Trackpad.swift */,
+				D2D90A50D8A7FE29C1B15166 /* VolumeClicks.swift */,
+				FA15D647654125B58380BA4D /* JIT */,
+				2DF78E8CFF623DF95C71DFD0 /* Native */,
+				150EE4B506B30E427B5520A3 /* Resources */,
+			);
+			path = Henge;
+			sourceTree = "<group>";
+		};
+		ABF335388395951D16FB41EB /* HengeJITHelper */ = {
+			isa = PBXGroup;
+			children = (
+				313EB28A612820B38DE122A4 /* HengeJITHelper.swift */,
+				3F35E08F8BCE86772834256F /* HengeJITMessages.swift */,
+				30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */,
+				991FA32736D4B4085CD530EA /* RSDPortScanner.swift */,
+			);
+			path = HengeJITHelper;
+			sourceTree = "<group>";
+		};
+		BCD5E4FE29BC43A1F859EC02 /* legal */ = {
+			isa = PBXGroup;
+			children = (
+				5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */,
+				7CFB9F148DECE45801909E2A /* LICENSE-StikJIT-MPL-2.0.txt */,
+				D112ABDFAB69B2BC714F8519 /* LICENSES-rppairing-crates.txt */,
+			);
+			path = legal;
+			sourceTree = "<group>";
+		};
+		CA541958C7D996DF4F1CE6FD /* tools */ = {
+			isa = PBXGroup;
+			children = (
+				49A947262979C3E8BD0FAC20 /* guest-audio-routing.sh */,
+			);
+			path = tools;
+			sourceTree = "<group>";
+		};
+		E46255B453FF345463E0E351 = {
+			isa = PBXGroup;
+			children = (
+				9CDECB30F9419E802C22C6FC /* Henge */,
+				13A00D68459A08823C8FDCE6 /* Henge */,
+				ABF335388395951D16FB41EB /* HengeJITHelper */,
+				802DE5B153FEE5F2982A13AB /* Frameworks */,
+				261E779C2D0F6BCCA16F83BA /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		FA15D647654125B58380BA4D /* JIT */ = {
+			isa = PBXGroup;
+			children = (
+				F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */,
+				55D40639A3BB267169B3AF64 /* JITBuiltIn.swift */,
+				027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */,
+				EF9F4546F889C462A61DBAF9 /* JITPairing.swift */,
+				FC1806412328B2038D0D4428 /* JITSetup.swift */,
+				952173CFB0A57028E3626CD3 /* JITSetupView.swift */,
+			);
+			path = JIT;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		034ABC4C86AE5F2E461BEB3F /* Henge */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F96A9E642D596DF10D955533 /* Build configuration list for PBXNativeTarget "Henge" */;
+			buildPhases = (
+				004891C4496A93DCE58072EC /* Build the engine */,
+				A4C153DF59260F65CF9B57C1 /* Sources */,
+				F8DFC3FF23CD6DAFB7940AF2 /* Resources */,
+				6BF98BB2FB2279545B770E47 /* Embed Foundation Extensions */,
+				F75A985658AC27F1FD5D7DF2 /* Bundle the Mac helper */,
+				7F29BC259EDA1CAEBF9ED92A /* Embed StikJIT */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8D1869B3B96467C423CB9F95 /* PBXTargetDependency */,
+			);
+			name = Henge;
+			packageProductDependencies = (
+			);
+			productName = Henge;
+			productReference = BF8002139C35065B5401ECA2 /* Henge.app */;
+			productType = "com.apple.product-type.application";
+		};
+		7F287C1CD9260CD09630E0D2 /* HengeJITHelper */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8A26098E12C034DC9B7ECA11 /* Build configuration list for PBXNativeTarget "HengeJITHelper" */;
+			buildPhases = (
+				212E83DD104D20B73D686E1B /* Sources */,
+				BE72F4B4E8F2ED84A79129EB /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HengeJITHelper;
+			packageProductDependencies = (
+			);
+			productName = HengeJITHelper;
+			productReference = 7C36A823CC324CFBFEAA51B3 /* HengeJITHelper.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2D66C29C389DCBAE92E74D92 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					034ABC4C86AE5F2E461BEB3F = {
+						ProvisioningStyle = Automatic;
+					};
+					7F287C1CD9260CD09630E0D2 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = A52ED57F9067414E79D12FF6 /* Build configuration list for PBXProject "Henge" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = E46255B453FF345463E0E351;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 261E779C2D0F6BCCA16F83BA /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				034ABC4C86AE5F2E461BEB3F /* Henge */,
+				7F287C1CD9260CD09630E0D2 /* HengeJITHelper */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F8DFC3FF23CD6DAFB7940AF2 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B140FFA37E63B5B805C8AF36 /* AppIcon.icon in Resources */,
+				6EA3C487EC91920A9182E5DF /* Assets.xcassets in Resources */,
+				57A2518CAC48CEE6DD315D83 /* LICENSE-StikJIT-MPL-2.0.txt in Resources */,
+				AC7041EF7630AD1A9B242334 /* LICENSE-idevice-MIT.txt in Resources */,
+				1041B23A246D98C44899B72D /* LICENSES-rppairing-crates.txt in Resources */,
+				B7C30C15BC29844AED66F772 /* guest-audio-routing.sh in Resources */,
+				D44A0F05EFA78FFABA131118 /* henge-jit.js in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		004891C4496A93DCE58072EC /* Build the engine */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build the engine";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\ncd \"$SRCROOT/..\"\nunset SDKROOT IPHONEOS_DEPLOYMENT_TARGET\nmake ios-lib build/henge-agent.gz build/tl-samples.dmg build/henge-touch-agent.tar.gz\n./tools/build_ios_restore.sh\n";
+		};
+		7F29BC259EDA1CAEBF9ED92A /* Embed StikJIT */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed StikJIT";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nSRC=\"$SRCROOT/deps/StikJIT.xcframework/ios-arm64/StikJIT.framework\"\nDST=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/StikJIT.framework\"\nrm -rf \"$DST\"\nmkdir -p \"$(dirname \"$DST\")\"\nditto \"$SRC\" \"$DST\"\nrm -rf \"$DST/Headers\" \"$DST/Modules\"\nPLIST=\"$DST/Info.plist\"\nif [ ! -f \"$PLIST\" ]; then\n  plutil -create xml1 \"$PLIST\"\n  plutil -insert CFBundleIdentifier -string \"$PRODUCT_BUNDLE_IDENTIFIER.StikJIT\" \"$PLIST\"\n  plutil -insert CFBundleExecutable -string StikJIT \"$PLIST\"\n  plutil -insert CFBundleName -string StikJIT \"$PLIST\"\n  plutil -insert CFBundlePackageType -string FMWK \"$PLIST\"\n  plutil -insert CFBundleInfoDictionaryVersion -string 6.0 \"$PLIST\"\n  plutil -insert CFBundleShortVersionString -string 1.9.0 \"$PLIST\"\n  plutil -insert CFBundleVersion -string 1.9.0 \"$PLIST\"\n  plutil -insert MinimumOSVersion -string 17.4 \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms -array \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms.0 -string iPhoneOS \"$PLIST\"\nfi\nif [ -n \"$EXPANDED_CODE_SIGN_IDENTITY\" ] && [ \"$CODE_SIGNING_ALLOWED\" != \"NO\" ]; then\n  codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none \"$DST\"\nfi\n";
+		};
+		F75A985658AC27F1FD5D7DF2 /* Bundle the Mac helper */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle the Mac helper";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\ncp \"$SRCROOT/../build/henge-agent.gz\" \"$SRCROOT/../build/henge-touch-agent.tar.gz\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/\"\nrm -f \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg\"\ncp -X \"$SRCROOT/../build/tl-samples.dmg\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		212E83DD104D20B73D686E1B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0E98A9EC75A4CC606782E73E /* HengeJITHelper.swift in Sources */,
+				B56BEF86C1830D7A5D56BB25 /* HengeJITMessages.swift in Sources */,
+				AE389525FC41454538946D31 /* RSDPortResolver.swift in Sources */,
+				17B4712D6F1E7460A635390D /* RSDPortScanner.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A4C153DF59260F65CF9B57C1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */,
+				68AF8EACC2866384123E8037 /* BootDisplay.swift in Sources */,
+				DDEAA579961CA60877686048 /* BootROM.swift in Sources */,
+				7D9C6824AFB2D9BC9DD74816 /* DeviceIdentity.swift in Sources */,
+				ABA15BD97286B8309F446B2E /* DisplayRouter.swift in Sources */,
+				C43BE704423F5A5490F3AB84 /* DisplayTargetSelection.swift in Sources */,
+				13D4A55E1341545E10E13F24 /* EngineSettingsView.swift in Sources */,
+				746B354F16E814F14DB86A36 /* EngineTuning.swift in Sources */,
+				3501B6BD765E0A90F59CEB5D /* Entitlements.swift in Sources */,
+				7C482EB728B220DF590132D3 /* ExternalDisplaySceneDelegate.swift in Sources */,
+				7EAC6F69F319BECFEA50EDB3 /* ExternalMacDisplay.swift in Sources */,
+				84F2C2B0C67F68E1D82C7B73 /* ExternalScreenPlan.swift in Sources */,
+				FFF372C4DAEEF3C901E3A0F6 /* Hardware.swift in Sources */,
+				425D08F40794511D66D0B985 /* HardwareShortcutMapper.swift in Sources */,
+				D9C1A0C9B110496E994EB9D3 /* HengeApp.swift in Sources */,
+				F858A004935F8C43ACF5E40D /* HengeAppDelegate.swift in Sources */,
+				07F22CB3EA4BC93FAD3BE7E5 /* HengeJITMessages.swift in Sources */,
+				599D0B9ADD838FA8353E5D74 /* HengeLog.swift in Sources */,
+				90F0D594B889658EB1C65B9C /* HomeView.swift in Sources */,
+				98577E538532CA551CD32789 /* Input.swift in Sources */,
+				17CBD3E5562F89E2A8A6BB1A /* InstallView.swift in Sources */,
+				D4DE77B5166A509E27CE8B19 /* Installer.swift in Sources */,
+				CCFE0E132151FA6639DC9439 /* InstantResume.swift in Sources */,
+				29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */,
+				0CEEAB6A06373BEE467DBD53 /* JITBuiltIn.swift in Sources */,
+				C0C00E8EBEDE33490B794F85 /* JITNetworkAdvice.swift in Sources */,
+				69DCA1A19F48B01D044B6E95 /* JITPairing.swift in Sources */,
+				E7A19277470E31A19B2B2F3B /* JITSetup.swift in Sources */,
+				8B06FFAD3499CC8B31C9C015 /* JITSetupView.swift in Sources */,
+				4622DB1660A30302D7E9D209 /* LegacyExternalDisplay.swift in Sources */,
+				42254A9D53DA130FCB9E8124 /* MacPresentation.swift in Sources */,
+				C11C789FC53D493212E1A1D7 /* MacSettingsView.swift in Sources */,
+				8D83911592165E1B6ADAC653 /* Machines.swift in Sources */,
+				C6702DC7998BA81E2B8FC296 /* NativeTouchSession.swift in Sources */,
+				F954FA07878C4125B40F7D97 /* NativeTouchSurface.swift in Sources */,
+				6DCDF5769B30343E460C6267 /* PhysicalMouseButtons.swift in Sources */,
+				AC508AC4007BD725CF6D6533 /* QuickActions.swift in Sources */,
+				B26CDE7687F34B82593806CB /* RangedDownload.swift in Sources */,
+				2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */,
+				22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */,
+				2599DAF31771D043FF9CB15F /* SequoiaAudioSection.swift in Sources */,
+				4F4CCC66A48E4AEF4245BE79 /* SessionView.swift in Sources */,
+				FEC983E5FAC2BC03A0F4A798 /* SettingsView.swift in Sources */,
+				1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */,
+				3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */,
+				3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */,
+				DAE4D44797FB6964F14E3534 /* Trackpad.swift in Sources */,
+				94655015B1D114710B0EBA7B /* VolumeClicks.swift in Sources */,
+				4BB8ADAB8EFB7213BEC61CF2 /* henge-brk.S in Sources */,
+				9AA445A3E92DB6F305AED656 /* henge-ios-jit.c in Sources */,
+				B6EBAD02CF88FA7A718D373B /* henge-vm.c in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8D1869B3B96467C423CB9F95 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 7F287C1CD9260CD09630E0D2 /* HengeJITHelper */;
+			targetProxy = 68D4DF8E29A6E7B620FE9220 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0FEAEE6058A497837B6BF35A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_C_LANGUAGE_STANDARD = c11;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_BITCODE = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HENGE_BUNDLE_IDENTIFIER = com.henge.app;
+				HENGE_ENTITLEMENTS = Henge/Henge.entitlements;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		43F18A8D0F765CD2F01A36BC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"deps\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/compat/include",
+				);
+				INFOPLIST_FILE = HengeJITHelper/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-I$(SRCROOT)/compat/include",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HENGE_BUNDLE_IDENTIFIER).JITHelper";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		639CCEA2401BB28F431865C9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(HENGE_ENTITLEMENTS)";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"HENGE_FULL_MACOS_ONLY=1",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/compat/include",
+					"$(SRCROOT)/../core",
+					"$(SRCROOT)/../host",
+					"$(SRCROOT)/../devices",
+				);
+				INFOPLIST_FILE = Henge/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../build/ios",
+					"$(SRCROOT)/deps/lib",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lhengevm",
+					"-lhengerestore",
+					"-lz",
+					"-lslirp",
+					"-lglib-2.0",
+					"-lintl",
+					"-lpcre2-8",
+					"-liconv",
+					"-lresolv",
+					"-lcompression",
+					"-lhusk_rppairing",
+					"-framework",
+					Metal,
+					"-framework",
+					IOSurface,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					AVFAudio,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					ImageIO,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					UniformTypeIdentifiers,
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-I$(SRCROOT)/compat/include",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HENGE_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = Henge;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = Henge/HengeBridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		6FB897D07168C52321D205DE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"deps\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/compat/include",
+				);
+				INFOPLIST_FILE = HengeJITHelper/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-I$(SRCROOT)/compat/include",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HENGE_BUNDLE_IDENTIFIER).JITHelper";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A6D7241AADAD724035F7AE49 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(HENGE_ENTITLEMENTS)";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"HENGE_FULL_MACOS_ONLY=1",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/compat/include",
+					"$(SRCROOT)/../core",
+					"$(SRCROOT)/../host",
+					"$(SRCROOT)/../devices",
+				);
+				INFOPLIST_FILE = Henge/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../build/ios",
+					"$(SRCROOT)/deps/lib",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lhengevm",
+					"-lhengerestore",
+					"-lz",
+					"-lslirp",
+					"-lglib-2.0",
+					"-lintl",
+					"-lpcre2-8",
+					"-liconv",
+					"-lresolv",
+					"-lcompression",
+					"-lhusk_rppairing",
+					"-framework",
+					Metal,
+					"-framework",
+					IOSurface,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					AVFAudio,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					ImageIO,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					UniformTypeIdentifiers,
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-I$(SRCROOT)/compat/include",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HENGE_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = Henge;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = Henge/HengeBridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E97C20FD182BA0A1B2D43DDD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_C_LANGUAGE_STANDARD = c11;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_BITCODE = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HENGE_BUNDLE_IDENTIFIER = com.henge.app;
+				HENGE_ENTITLEMENTS = Henge/Henge.entitlements;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		8A26098E12C034DC9B7ECA11 /* Build configuration list for PBXNativeTarget "HengeJITHelper" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43F18A8D0F765CD2F01A36BC /* Debug */,
+				6FB897D07168C52321D205DE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A52ED57F9067414E79D12FF6 /* Build configuration list for PBXProject "Henge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E97C20FD182BA0A1B2D43DDD /* Debug */,
+				0FEAEE6058A497837B6BF35A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F96A9E642D596DF10D955533 /* Build configuration list for PBXNativeTarget "Henge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A6D7241AADAD724035F7AE49 /* Debug */,
+				639CCEA2401BB28F431865C9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 2D66C29C389DCBAE92E74D92 /* Project object */;
+}
