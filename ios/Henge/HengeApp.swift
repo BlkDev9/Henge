@@ -140,6 +140,10 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
+        .padding(4)
+        // Glass over what scrolls beneath: readable over the title a page carries up, without
+        // the black slab the bar used to be (the material is this pill's size, not the row's).
+        .deskGlass(in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }
