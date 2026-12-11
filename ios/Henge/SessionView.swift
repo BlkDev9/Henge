@@ -50,7 +50,6 @@ struct SessionView: View {
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
-    @AppStorage(MacPointer.key) private var macPointer = MacPointer.trackpad
     @State private var helperRunning = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
@@ -599,29 +598,6 @@ struct SessionView: View {
                     Slider(value: $scrollSpeed, in: 0.1...1.5)
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
                         .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Touch input") {
-                    Picker("The Mac's Pointer", selection: $macPointer) {
-                        Text("Magic Trackpad 2").tag(MacPointer.trackpad)
-                        Text("Touch screen").tag(MacPointer.touchscreen)
-                    }
-                    .pickerStyle(.menu)
-                    if macPointer == .touchscreen {
-                        Toggle("Native touch (experimental)", isOn: $nativeTouch.requested)
-                        Text("Requires macOS 27.2 or later and the updated Henge sharing helper. Allow Local Network for Henge Sharing Agent if macOS asks. If unavailable, the screen continues to work as single touch.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        switch nativeTouch.status {
-                        case 1: Text(helperRunning
-                            ? "Waiting for the Mac's touch helper to answer. The first connection can take a few seconds."
-                            : "The Mac's sharing helper is not running, so native touch cannot start. Type the Set Up command on the Mac once, then allow Henge in Login Items when macOS asks.")
-                        case 2: Text("Native touch is ready.")
-                        case 3: Text("This guest needs macOS 27.2 or later. Using trackpad.")
-                        case 4: Text("Allow Accessibility for henge-touch-agent in the Mac. Using trackpad.")
-                        case 5: Text("The Mac could not connect its touchscreen. Type the Helper Update command on the Mac and try again. Using trackpad.")
-                        case 6: Text("The touch helper did not respond. Retrying automatically while you use the trackpad.")
-                        default: Text("Native touch connects after you close Details.")
-                        }
-                    }
                 }
                 Section("Sharing") {
                     LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
