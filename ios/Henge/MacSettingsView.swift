@@ -162,6 +162,11 @@ struct MacSettingsView: View {
                     Text("This \(Device.name)").tag(Self.deviceIdentity)
                     ForEach(MachineIdentity.models) { Text($0.label).tag($0.identifier) }
                 }
+                // Full width, like the Screen pickers beside it: a menu picker otherwise
+                // stops at its label's width, shorter than every other control on the card.
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
                 Button("Generate New Serials", action: generateSerials)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
                 if mac.reportsThisDevice {
