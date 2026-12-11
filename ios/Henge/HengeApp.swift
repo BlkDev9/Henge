@@ -45,6 +45,7 @@ struct RootView: View {
     @State private var running: VirtualMac?
     @State private var tab = Tab.macs
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -59,6 +60,7 @@ struct RootView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(Tab.settings)
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tab)
             .tint(Desk.accentLight)
             if let running {
                 SessionView(mac: running) { self.running = nil }

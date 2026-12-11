@@ -102,10 +102,10 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.menu)
                     if macPointer == .touchscreen {
-                        Text("The screen is a HID touch screen, so macOS 27's own touch engine (CoreHID) reads the fingers: a tap clicks where it lands, a held finger drags, and apps that react to touches get them. A macOS that doesn't use it still gets the pointer and its clicks.")
+                        Text("macOS reads the fingers as a touch screen. A tap clicks where it lands.")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
-                        Text("The screen is a Magic Trackpad 2, and the Mac's own multitouch engine does the pointing, scrolling and gestures.")
+                        Text("A Magic Trackpad 2: two fingers scroll, and the Mac's gestures work.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("Applies the next time a Mac starts.")

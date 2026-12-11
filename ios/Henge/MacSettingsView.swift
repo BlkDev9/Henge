@@ -6,7 +6,6 @@ struct MacSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
-    @State private var confirmResetIdentity = false
     @State private var movingExport = false
     // 3, not 4: with the Mac at 5 CPUs every CPU thread ran only 33% of the interval on an M4
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
@@ -58,11 +57,6 @@ struct MacSettingsView: View {
             }
         } message: {
             Text("Its disk is removed from this \(Device.name).")
-        }
-        .confirmationDialog("Reset \(mac.name)'s identity?", isPresented: $confirmResetIdentity, titleVisibility: .visible) {
-            Button("Reset", role: .destructive) { resetIdentity() }
-        } message: {
-            Text("A new model, serial, board serial, UUID and ROM are derived from a fresh machine identifier, and the serial and model chosen above are cleared. The Mac must be shut down first. macOS keeps its own copy of the identity it was installed with, so a reinstalled Mac is unaffected; this only changes what Henge reports at boot.")
         }
     }
 
@@ -119,7 +113,7 @@ struct MacSettingsView: View {
             .padding(.horizontal, 17)
             .padding(.vertical, 10)
             .deskCard()
-            Text("3 is the quickest on an iPad: a fourth and fifth CPU thread each leave their translated code for the host a thousand times a second and mostly take time from the cores that translate and draw. More CPUs only help work that keeps several cores busy at once.")
+            Text("Extra CPUs help only work that keeps several cores busy. 3 is the quickest on an iPad.")
                 .font(.system(size: 13)).foregroundStyle(Desk.dim)
         }
     }
@@ -159,25 +153,17 @@ struct MacSettingsView: View {
         }
     }
 
-    /// The About This Mac card: what the Mac says it is, and the serial and model it says it with.
-    /// The identity choices sit here, as one picker: the device Henge runs on, the model its machine
-    /// identifier makes, or one of the models in MachineIdentity. macOS keeps the identity it was
-    /// installed with, so they are chosen before the first start.
+    /// The About This Mac card: the model and the name it reports, and new serials for it.
     private var aboutSection: some View {
         VStack(spacing: 0) {
             DeskHeading("About This Mac")
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Identity", selection: identityChoice) {
-                    Text("From the machine identifier").tag("")
-                    Text("This device").tag(Self.deviceIdentity)
+                Picker("Model", selection: identityChoice) {
+                    Text("This \(Device.name)").tag(Self.deviceIdentity)
                     ForEach(MachineIdentity.models) { Text($0.label).tag($0.identifier) }
                 }
-                TextField("Serial", text: serialText)
-                    .font(.system(size: 16, design: .monospaced))
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .onSubmit(save)
+                Button("Generate New Serials", action: generateSerials)
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
                 if mac.reportHostIdentity == true {
                     Toggle(isOn: reportsHostModelID) {
                         Text("Also report a model identifier").font(.system(size: 16))
@@ -186,7 +172,7 @@ struct MacSettingsView: View {
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 Text(identitySummary)
-                    .font(.system(size: 13)).foregroundStyle(identityProblem == nil ? Desk.dim : Desk.bad)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)
             .deskCard()
@@ -301,8 +287,6 @@ struct MacSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             divider
-            row("Reset Machine Identity", symbol: "arrow.counterclockwise", tint: Desk.accentLight) { confirmResetIdentity = true }
-            divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }
         }
         .deskCard()
@@ -367,28 +351,23 @@ struct MacSettingsView: View {
     /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
-        return "\(mac.screen.width) × \(mac.screen.height). This device keeps the shape macOS fills without bars; 16:9 is the classic widescreen shape. Retina draws each pixel twice, at half the desktop size: sharper and slower. Performance renders about 30% fewer pixels, for speed. Changes apply the next time this Mac starts."
-    }
-
-    /// The serial is saved as typed and checked by identityProblem.
-    private var serialText: Binding<String> {
-        Binding(get: { mac.serial ?? "" }, set: { mac.serial = $0.isEmpty ? nil : $0 })
+        return "\(mac.screen.width) × \(mac.screen.height). Retina is sharper and slower. Performance draws about 30% fewer pixels. Applies the next time this Mac starts."
     }
 
     /// The identity picker's tag for the device Henge runs on, where the "Report this iPad" toggle
     /// used to be.
     private static let deviceIdentity = "device"
 
-    /// The identity picker: its empty tag is "no choice" (the machine identifier's own model), the
-    /// device tag turns on reportHostIdentity, and anything else is a model identifier.
+    /// The identity picker: the device Henge runs on, or one of the models in MachineIdentity. A Mac with
+    /// no model chosen reports the device's own identity, as the picker's first entry says.
     private var identityChoice: Binding<String> {
         Binding(get: {
             if mac.reportHostIdentity == true { return Self.deviceIdentity }
-            return mac.model ?? ""
+            return mac.model ?? Self.deviceIdentity
         }, set: { choice in
             mac.reportHostIdentity = choice == Self.deviceIdentity
             if choice != Self.deviceIdentity { mac.reportHostModelID = false }
-            mac.model = (choice.isEmpty || choice == Self.deviceIdentity) ? nil : choice
+            mac.model = choice == Self.deviceIdentity ? nil : choice
             save()
         })
     }
@@ -399,13 +378,9 @@ struct MacSettingsView: View {
     /// reasonable time").
     private var aspectChoice: Binding<String> { Binding(get: { selectedAspect }, set: setAspect) }
     private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
-    private var identityProblem: String? { MachineIdentity.problem(mac.serial ?? "") }
-    /// What the card says: the serial's problem if it has one, else what the identity choices do.
-    /// Hoisted like the other summaries here: it is read twice, and a computed Text with a ternary
-    /// inside is what timed the type checker out before.
+    /// What the card says: short, and what the choices do.
     private var identitySummary: String {
-        if let problem = identityProblem { return problem }
-        return "\"This device\" makes About This Mac report the \(Device.name) Henge runs on, its name and chip, as \"Report this \(Device.name)\" did. \"From the machine identifier\" reports the model that identifier makes; any other choice reports that model and the serial below. macOS keeps the identity it was installed with, so choose them before the first start; changing them later does not move an installed macOS to the new Mac. macOS 15.6.1, 26.6.2 and 27.2 guests also report a software machine to the account, activation and cloud services, whatever these fields say, so iCloud and the App Store work."
+        "This \(Device.name) reports its own name and chip. A model reports that Mac. Set before the first start."
     }
 
     /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three
@@ -459,14 +434,9 @@ struct MacSettingsView: View {
         machines.update(mac)
     }
 
-    private func resetIdentity() {
-        guard [0, 2].contains(henge_vm_state()) else { mac.name = mac.name; machines.lastError = "Shut the Mac down first."; return }
-        InstantResume.discard(for: mac)
-        mac.ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
-        mac.seed = 0
-        mac.serial = nil
-        mac.model = nil
+    private func generateSerials() {
+        mac.serial = MachineIdentity.randomSerial()
         save()
-        HengeLog.log("machines", "reset identity for \(mac.name): new ECID \(mac.ecid)")
+        HengeLog.log("machines", "new serial for \(mac.name), model \(mac.model ?? "from the device")")
     }
 }

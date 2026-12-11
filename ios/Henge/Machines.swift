@@ -87,6 +87,12 @@ enum MachineIdentity {
         return nil
     }
 
+    /// A new serial in Apple's shape: ten characters from the alphabet without I or O.
+    static func randomSerial() -> String {
+        let alphabet = Array("0123456789ABCDEFGHJKLMNPQRSTUVWXYZ")
+        return String((0..<10).map { _ in alphabet.randomElement()! })
+    }
+
     /// The name macOS shows for a model the picker offers. About This Mac's title comes from
     /// the tree's product-name; changing only the identifier left it saying the old Mac's name.
     static func productName(for model: String?) -> String? {

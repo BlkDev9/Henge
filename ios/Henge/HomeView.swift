@@ -14,6 +14,9 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The page arrives once: cards settle into place with a single spring.
     @State private var arrived = false
+    /// The version swaps for the build's commit for two seconds.
+    @State private var commitShown = false
+    @State private var commitHide: Task<Void, Never>?
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -25,6 +28,7 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
+                    header
                     notices
                     if let mac {
                         MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
@@ -45,7 +49,8 @@ struct HomeView: View {
                 .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
             }
             .background(Desk.page)
-            .navigationTitle("Henge")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -71,6 +76,41 @@ struct HomeView: View {
                 guard !arrived else { return }
                 withAnimation(reduceMotion ? nil : DeskMotion.appear.delay(0.05)) { arrived = true }
             }
+        }
+    }
+
+    /// The title, the build's version beside it (tap for the commit), and the JIT state under it.
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("Henge")
+                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    .foregroundStyle(Desk.text)
+                Button(action: showCommit) {
+                    ZStack(alignment: .leading) {
+                        Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
+                        Text(HengeBuild.commit).opacity(commitShown ? 1 : 0)
+                    }
+                    .font(.system(size: 15, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Desk.dim)
+                    .animation(.easeInOut(duration: 0.25), value: commitShown)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Version \(HengeBuild.version)")
+            }
+            JITBadge(ready: jitReady)
+        }
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func showCommit() {
+        commitHide?.cancel()
+        commitShown = true
+        commitHide = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            commitShown = false
         }
     }
 
@@ -193,7 +233,6 @@ private struct MacHero: View {
                             .font(.system(.title2, design: .rounded, weight: .bold))
                             .foregroundStyle(Desk.text).lineLimit(1)
                         Spacer()
-                        jitBadge
                         Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
                     }
                     .padding(.top, 15)
@@ -257,17 +296,6 @@ private struct MacHero: View {
         .deskCard(radius: 30)
     }
 
-    /// JIT off is a state wanting attention: its capsule shows it in the warning colour, still.
-    @ViewBuilder private var jitBadge: some View {
-        Text(jitReady ? "JIT on" : "JIT off")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background((jitReady ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
-            .animation(DeskMotion.press, value: jitReady)
-    }
-
     @ViewBuilder private var preview: some View {
         ZStack {
             Desk.raised.opacity(0.5)
@@ -291,6 +319,26 @@ private struct MacHero: View {
                 .padding(-18)
         )
         .accessibilityHidden(true)
+    }
+}
+
+/// The app's version, and the commit it was built from (package_ipa.sh stamps HengeBuildCommit).
+enum HengeBuild {
+    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?" }
+    static var commit: String { Bundle.main.object(forInfoDictionaryKey: "HengeBuildCommit") as? String ?? "unknown" }
+}
+
+/// JIT on or off. Off is a state wanting attention: its capsule shows it in the warning colour, still.
+private struct JITBadge: View {
+    let ready: Bool
+    var body: some View {
+        Text(ready ? "JIT on" : "JIT off")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(ready ? Desk.good : Desk.warn)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background((ready ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
+            .animation(DeskMotion.press, value: ready)
     }
 }
 
