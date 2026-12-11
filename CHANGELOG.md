@@ -6,6 +6,16 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A Mac whose memory is beyond the device's says so instead of freezing the boot
+- An 8 GB iPad running a 12 GB Mac hung before the guest's first instruction, silently and
+  on every attempt (henge.log, two boots, both silent at the same line): the Mac's memory
+  is taken out of Henge's footprint, which the kernel allows once the debugger has
+  attached, but the pages still have to come from the device, and past about one and a half
+  times its own memory the boot stalls in the memory system. A start now refuses such a Mac
+  with the device's memory and the setting to lower in its error
+  (`ios/Henge/SessionView.swift`). The memory picker's own warning ("iOS may close Henge
+  when macOS gets busy") understated this end of the range.
+
 ### The Install and Settings titles are the home page's, and the tab pill's glass is one step thicker
 - Install and Settings carried their titles in the navigation bar's large title, which
   collapses on scroll and draws the bar's slab behind it. Both now draw the title as
