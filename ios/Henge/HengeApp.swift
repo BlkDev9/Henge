@@ -127,9 +127,18 @@ struct RootView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                        Text(t.title)
+                        // The chosen tab's semibold copy reserves the width underneath, so
+                        // switching never reshapes the row: the weight change would otherwise
+                        // widen the text and nudge its neighbours.
+                        ZStack {
+                            Text(t.title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .hidden()
+                                .accessibilityHidden(true)
+                            Text(t.title)
+                                .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
+                        }
                     }
-                    .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 7)

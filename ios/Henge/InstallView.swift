@@ -27,7 +27,9 @@ struct InstallView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    pageTitle
+                    // The title lives in the content, centred, as the home page's does: the
+                    // navigation bar stays hidden, so the pill above it is the only top furniture.
+                    DeskTitle(installer.busy ? "Installing" : "Install macOS")
                     switch installer.phase {
                     case .idle: chooser
                     case .checking:
@@ -43,8 +45,9 @@ struct InstallView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            // The tab pill floats over the navigation bar, where a large title would run under it.
-            // The title is the page's own first row instead, below the pill.
+            // The tab pill floats over the page. An empty navigation bar still stands under it
+            // and pushes the title up into it; hiding the bar leaves the pill's own inset as the
+            // only top space, so the title starts below the pill.
             .toolbar(.hidden, for: .navigationBar)
             .onAppear { loadImported() }
             .task {
@@ -77,18 +80,6 @@ struct InstallView: View {
                 Text(importError ?? "")
             }
         }
-    }
-
-    /// The page's title, drawn in the content: the tab pill floats over the navigation bar, where a
-    /// large title would run under it and be cut.
-    private var pageTitle: some View {
-        Text(installer.busy ? "Installing" : "Install macOS")
-            .font(.system(.largeTitle, design: .rounded, weight: .bold))
-            .foregroundStyle(Desk.text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 8)
-            .padding(.top, 2)
-            .padding(.bottom, 12)
     }
 
     private func loadImported() {

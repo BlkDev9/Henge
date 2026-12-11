@@ -176,18 +176,11 @@ int hv_trans_cache_plan(const HvTransCache *c, size_t i, HvTransCachePlan *out);
 int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash);
 
 /* Find the plan for these guest bytes at this VA and flags, whatever physical page they are in: a page
-   that was mapped again with the same code keeps its plan when the plan is pa-free (see below). The
-   bytes are hashed with the entry's own length, so a different version of the page -- or one whose
-   first word is the same -- is refused. `*ninsns` receives the matching entry's length. Returns the
-   entry index, or -1. */
+   that was mapped again with the same code keeps its plan. The bytes are hashed with the entry's own
+   length, so a different version of the page -- or one whose first word is the same -- is refused.
+   `*ninsns` receives the matching entry's length. Returns the entry index, or -1. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
                                 const uint32_t *code, uint32_t avail, uint32_t *ninsns);
-
-/* 1 when the plan holds no host pointer: every pool value is guest data or a guest address. Such
-   a plan can be replayed for the same bytes at another physical page. A plan with a host pointer
-   (a fast memory access's literal, an offset into the RAM region or its code map) names the
-   physical page it was made in, so it is replayed only for that page. */
-int hv_trans_cache_plan_pa_free(const HvTransCachePlan *p);
 
 /* The entry for (va, pa, flags), whatever bytes it was made from, or -1: the caller has to read
    the entry's length before it can hash the bytes, so the hash is checked in a second step. */

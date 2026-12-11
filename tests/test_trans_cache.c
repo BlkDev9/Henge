@@ -9,7 +9,20 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-static const char *tmp_path(void) { return "/tmp/henge-trans-cache-test.bin"; }
+/* A writable fixture root: a sandboxed build machine has no writable /tmp. */
+static const char *fixture_root(void) {
+    static char with_slash[280];
+    const char *root = getenv("TMPDIR");
+    if (!root || !*root) root = "/tmp";
+    snprintf(with_slash, sizeof with_slash, "%s%s", root, root[strlen(root)-1] == '/' ? "" : "/");
+    return with_slash;
+}
+
+static const char *tmp_path(void) {
+    static char path[280];
+    snprintf(path, sizeof path, "%shenge-trans-cache-test.bin", fixture_root());
+    return path;
+}
 
 /* A plan shaped like a small block: two exits, one branch between the parts, one pool pointer. */
 static const uint32_t hot_words[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
@@ -126,27 +139,6 @@ int main(void) {
         free(cc.content); cc.content = NULL; cc.content_size = 0;              /* no index: the same rule, walked */
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 5, &n) == 1);
         hv_trans_cache_free(&cc);
-    }
-
-    /* A plan that carries a RAM pointer (a fast memory access's literal) names the physical page it
-       was made in: the content lookup may find its entry, but it is replayed only at that page. A
-       plan of guest data and guest addresses moves with its bytes. */
-    {
-        HvTransCachePlan plain = sample_plan();
-        static const uint8_t plain_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_PLAIN };
-        plain.kinds = plain_kinds;
-        CHECK(hv_trans_cache_plan_pa_free(&plain) == 1);
-        HvTransCachePlan mapped = sample_plan();
-        static const uint8_t mapped_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_RAM_HOST(0) };
-        mapped.kinds = mapped_kinds;
-        CHECK(hv_trans_cache_plan_pa_free(&mapped) == 0);
-        HvTransCachePlan none = plain;
-        none.npool = 0;
-        none.kinds = NULL;
-        CHECK(hv_trans_cache_plan_pa_free(&none) == 1);
-        HvTransCachePlan stored;
-        CHECK(hv_trans_cache_plan(&c2, 0, &stored) == 0);
-        CHECK(hv_trans_cache_plan_pa_free(&stored) == 0);   /* the sample's code-map pointer */
     }
 
     /* a file from another emitter is refused whole */
@@ -416,8 +408,9 @@ int main(void) {
        it there, and it survives a close and a reopen -- which is what makes it a cache across the
        ring's evictions and across boots */
     {
-        const char *spill = "/tmp/henge-trans-cache-test";
-        const char *spill_file = "/tmp/henge-trans-cache-test.spill";
+        char spill[280], spill_file[288];
+        snprintf(spill, sizeof spill, "%shenge-trans-cache-test", fixture_root());
+        snprintf(spill_file, sizeof spill_file, "%s.spill", spill);
         remove(spill_file);
         HvTransCache s;
         CHECK(hv_trans_cache_init(&s, 2, 4096) == 0);
@@ -438,8 +431,9 @@ int main(void) {
            recorded and the code cache gives its block back minutes later, so gating the write on
            an arena replay wrote nothing at all in a whole boot's log */
         {
-            const char *unused = "/tmp/henge-trans-cache-test-unused";
-            const char *unused_file = "/tmp/henge-trans-cache-test-unused.spill";
+            static char unused[280], unused_file[288];
+            snprintf(unused, sizeof unused, "%shenge-trans-cache-test-unused", fixture_root());
+            snprintf(unused_file, sizeof unused_file, "%s.spill", unused);
             remove(unused_file);
             HvTransCache u;
             CHECK(hv_trans_cache_init(&u, 2, 4096) == 0);

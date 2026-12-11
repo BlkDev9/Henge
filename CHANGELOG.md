@@ -6,6 +6,82 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The tab pills keep their width, and one glass under everything that floats
+- Switching tabs widened the chosen pill's label (the weight steps to semibold) and nudged its
+  neighbours. Each label now sits over a hidden semibold copy of itself that reserves the width
+  (`ios/Henge/HengeApp.swift`).
+- The session's floating overlays took the quieter ultra-thin glass where the tab pill had taken
+  thin; the Desk now floats everything on one material (`ios/Henge/Theme.swift`).
+
+### A content-addressed replay may only place a plan with no RAM pointer in its pool
+- The content lookup from 6a007bc finds the same VA and bytes at another physical page, but
+  `use_plan` resolves a plan's RAM pool values as the region's base plus the offset recorded for
+  the page the plan was made from: replayed at another page, the emitted code's baked data pointer
+  and its code-map guard would name the old page -- memory the guest has since released. The
+  exact lookup never had this (its PA matched). A content hit now passes a plan with any RAM pool
+  kind by and translates fresh; the exact lookups keep them (`core/translate.c`).
+
+### The 1 ms kicker stops waking every CPU, and a masked due timer keeps its block
+- A kick a CPU does not need is an exit and a dispatcher pass each, and four CPUs a thousand
+  times a second were most of the platform's 27-31K idle wakeups a second. CPU 0 keeps its
+  millisecond floor; the other CPUs' QoS and accounting visit comes every fourth, which their
+  own timers and the requests other CPUs post reach far sooner. `hv_machine_kick_cpu` is the
+  per-CPU form; the stats line says what it now counts (`core/machine.c`, `host/vm.c`).
+- The masked due timer keeping its block is re-landed from the cheap-exits work (as the kicker
+  was; the page-end refill stays out). They live in one commit, so a boot that breaks again
+  bisects at the commit before them (`core/dispatch.c`).
+
+### A Mac whose memory is beyond the device's says so instead of freezing the boot
+- An 8 GB iPad running a 12 GB Mac hung before the guest's first instruction, silently and
+  on every attempt (henge.log, two boots, both silent at the same line): the Mac's memory
+  is taken out of Henge's footprint, which the kernel allows once the debugger has
+  attached, but the pages still have to come from the device, and past a point the boot
+  stalls in the memory system. A start refuses such a Mac with the device's memory and the
+  setting to lower in its error (`ios/Henge/SessionView.swift`). The memory picker's own
+  warning ("iOS may close Henge when macOS gets busy") understated this end of the range.
+- The first limit was one and a half times the device's memory, which the 8 GB iPad's log
+  of 2026-12-11 (7455 MiB, an 8 GB Mac) shows is too high: that boot entered no translated
+  block and swapped no frame for a minute, while the same device boots a 7 GB Mac. A Mac
+  whose memory is more than the device's own is refused now; the 1.5 figure came from a
+  12 GB Mac on the same device and is the far end, not the edge.
+
+### The Install and Settings titles are the home page's, and the tab pill's glass is one step thicker
+- Install and Settings carried their titles in the navigation bar's large title, which
+  collapses on scroll and draws the bar's slab behind it. Both now draw the title as
+  content, centred, the way the home page's is (HomeView has always used an empty inline
+  bar) -- `DeskTitle` in Theme.swift -- and the bar stays empty, so scrolling never paints
+  it (`ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
+- The tab pill's glass takes `.thinMaterial` where it sat on `.ultraThinMaterial`: a white
+  card scrolling beneath left its labels unreadable. It is a parameter now
+  (`deskGlass(in:thick:)`), because the session's overlays sit on a Mac's dark screen and
+  keep the quieter glass (`ios/Henge/Theme.swift`).
+
+### The translator's cheap exits: a page-end access costs a hit, a masked due timer keeps the block, and the 1 ms kicker stops waking every CPU
+- A refill refused to fill for an access the fast TLB check cannot pass -- one crossing into
+  the next page, or one sitting in a page's last 15 bytes -- and returned at once, so the
+  helper's own access walked the page tables on every execution: `hv_mmu_access`'s TLB-first
+  path found no entry. The refill fills the entry now, with a filled-already shortcut, so a
+  crossing access in a loop costs a hit instead of a walk. Page ends were the second-largest
+  slow-memory cause, 26-260K a second in the field log. The refill still returns 1: it never
+  claims the fast check passes for an access it cannot hold (`core/mmu.c`;
+  test_mem's 4 modes and test_mmu cover it).
+- `fast_resume` refused every time the CPU's own timer was due, masked or not, which was a
+  full dispatcher round trip per timer. A due timer with interrupts masked is a pending line,
+  exactly as in hardware: the line-only tick (`hv_timer_update`, which the ISR_EL1 read and
+  the WFE wait already run from guest context) now runs right there and the block keeps
+  running; the line stays raised until the guest unmasks, and the next fast resume after
+  that refuses through the interrupt check and the dispatcher delivers. Unmasked, the
+  interrupt is being taken now and the CPU still leaves (`core/dispatch.c`).
+- The 1 ms kicker woke all four vCPUs every millisecond: kick all 800-1000/s in the field
+  log, most of the platform's 27-31K idle wakeups a second, each kick an exit and a
+  dispatcher pass the CPU did not need. CPU 0 keeps the device-poll floor every millisecond;
+  the other CPUs need only the QoS and accounting visit, which every fourth millisecond is
+  plenty for -- their own timers and the requests other CPUs post reach the dispatcher
+  sooner. `hv_machine_kick_cpu` is the per-CPU form (`core/machine.c`, `host/vm.c`).
+- `test_trans_cache`'s fixtures honour TMPDIR (a sandboxed build machine has no writable
+  /tmp) and `test_bench` builds again: two locals it renamed mid-edit were redeclared in one
+  scope.
+
 ### An eviction's scan runs with the guest, not under its stop
 - The scan that builds the list of exits chained into a segment reads each slot's placement site, an array
   80 MB away, 100-260K times a segment. It ran in the stop-the-world visit that takes the segment out of
@@ -25,7 +101,8 @@ Every change keeps its original author in the git history.
   map -- names the page it was made in, so it is replayed only for that page; using it on another one would read
   and write the wrong guest memory. The plan is still placed only at the VA it was translated for, because its
   words name guest addresses; this does not make a cache from another boot usable when KASLR moved the VA.
-  `hv_trans_cache_plan_pa_free` is the check; both the arena and the spill replay paths use it.
+  `plan_is_relocatable` is the check in `replay_fill`; both the arena and the spill content paths use
+  it.
 - The spill file's directory is keyed the same way, so a replaced page finds its plan there too. Its version is
   bumped, so an older file is made again rather than read with the old key.
 - Not built or run on a device: `tests/test_trans_cache` covers two content versions of one VA, another

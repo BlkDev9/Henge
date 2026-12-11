@@ -680,6 +680,20 @@ struct SessionView: View {
         guard !Task.isCancelled else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
+        // A Mac's memory is taken out of Henge's footprint, which the kernel allows once the
+        // debugger has attached -- but the pages still have to come from the device. Past a
+        // point the boot stalls in the memory system before the guest's first instruction,
+        // silently and every time. The 2026-12-11 log (an 8 GB iPad, 7455 MiB, starting an
+        // 8 GB Mac) shows that point is the device's own memory, not one and a half times it:
+        // that boot entered no translated block and swapped no frame for a minute, where the
+        // same device boots a 7 GB Mac. Refuse above it, instead of freezing on the boot
+        // display.
+        let physicalMB = Int64(ProcessInfo.processInfo.physicalMemory >> 20)
+        if mac.ramMB > Int(physicalMB) {
+            error = "This \(Device.name) has \(ByteText.floored(physicalMB << 20)) of memory, and a Mac of "
+                + "\(mac.ramMB / 1024) GB cannot be backed by it. Set the Mac's memory lower in its settings."
+            return
+        }
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {

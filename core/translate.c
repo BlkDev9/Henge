@@ -2577,6 +2577,17 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    jump to. Returns 0 when the buffer now holds the plan, 1 when nothing is cached for it. */
 /* One plan into the emitter's buffers, wherever it came from: the arena this boot holds, or the spill
    file that keeps what making room dropped. Both are placed by exactly the same code. */
+/* A plan nothing in whose pool was a host pointer into RAM: it can be placed wherever its bytes are
+   found again, because nothing in it names a page of this boot's RAM. use_plan resolves a RAM pool
+   value as the region's base plus the offset recorded for the page the plan was made from, so a plan
+   replayed at another physical page would point its baked data -- and its code-map guard -- at the
+   old page. The exact lookup never did that (its PA matched); the content lookup must ask. */
+static int plan_is_relocatable(const HvTransCachePlan *p) {
+    for (uint32_t k = 0; k < p->npool; k++)
+        if (p->kinds[k] != HV_TC_POOL_PLAIN) return 0;
+    return 1;
+}
+
 static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns) {
     Emit *e = &E;
     /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
@@ -2622,18 +2633,18 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             }
         }
     }
-    /* The same VA and the same bytes, in another physical page: when the plan's own words carry no
-       host pointer into a RAM region, it still applies. A plan with one (a fast memory access's
-       literal) holds an offset into the region, which names the page it was made in: that plan is
-       replayed only for that page. The entry's own length hashes the bytes the page holds now; a
-       page whose code changed, or a different one, is refused. */
+    /* The same VA and the same bytes, in another physical page: the plan holds no physical address,
+       so it still applies -- but only if nothing in it was baked for the old one. A pool value that
+       was a host pointer resolves as the region's base plus the offset recorded for the OLD page, so
+       a plan replayed at another page would read its baked data from (or guard against) memory the
+       guest has since released. Such a plan is only ever replayed for the exact page above; the
+       content hit passes it by and the block is translated fresh. */
     {
         uint32_t ninsns = 0;
         int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns);
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
-            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
-                (c->entries[cidx].pa == b->pa || hv_trans_cache_plan_pa_free(&p)) &&
+            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 && plan_is_relocatable(&p) &&
                 use_plan(m, b, &p, ninsns) == 0) {
                 c->entries[cidx].used = 1;
                 return 0;
@@ -2651,11 +2662,10 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;
         }
-        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the same bytes at another page
-           can be found there too; only one whose words carry no RAM pointer may be used. */
+        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the physical page is not part
+           of the question there either -- with the same rule for a plan baked for its old page. */
         if (hv_trans_cache_spill_replay_content(c, b->va, b->flags, code, avail, &p, &ninsns) == 0 &&
-            hv_trans_cache_plan_pa_free(&p) &&
-            use_plan(m, b, &p, ninsns) == 0) {
+            plan_is_relocatable(&p) && use_plan(m, b, &p, ninsns) == 0) {
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;

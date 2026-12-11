@@ -660,21 +660,10 @@ int hv_trans_cache_index(HvTransCache *c) {
     return 0;
 }
 
-/* 1 when a plan's own words can be placed for the same guest bytes at any physical page: every pool
-   value is guest data or a guest address. A fast memory access's literal is an offset into the RAM
-   region (or its code map), so it names the page it was made in; such a plan is replayed only for
-   that page. */
-int hv_trans_cache_plan_pa_free(const HvTransCachePlan *p) {
-    if (!p || !p->kinds) return p && p->npool == 0 ? 1 : 0;
-    for (uint32_t k = 0; k < p->npool; k++)
-        if (p->kinds[k] != HV_TC_POOL_PLAIN) return 0;
-    return 1;
-}
-
 /* The content-addressed lookup: hash each candidate at the entry's own length, so a page that moved
    to another physical page still matches, and a page whose bytes changed does not. The VA and flags
-   still have to match: the plan names guest addresses and is only placed where it was made. The
-   caller also refuses a plan that is not pa-free when the page is not the one it came from. */
+   still have to match: the plan names guest addresses and is only placed where it was made. A plan
+   whose pool names the page it was made in is refused by the caller when the page differs. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
                                 const uint32_t *code, uint32_t avail, uint32_t *ninsns) {
     if (!c || !c->entries || !code || avail == 0) return -1;
