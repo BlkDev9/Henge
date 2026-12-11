@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import IOKit
+import IOKit.hid
 
 /// Adds the display identity before the touchscreen's event service is matched.
 /// This observes ordinary USB hardware; it never creates a virtual HID device.
@@ -59,7 +60,19 @@ private final class USBDisplayMapper {
             let device = IOIteratorNext(iterator)
             guard device != 0 else { return }
             let written = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
-            if written == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
+            if written == KERN_SUCCESS {
+                // The display's identity alone associates the digitizer; making the screen
+                // touchable also needs the digitizer to say it belongs to the machine, the
+                // way a built-in touchscreen's does. Without it the event service reaches
+                // the desktop with no touch to give, and the screen reports multiTouch as
+                // absent for ever ("screen 1: no touch"). The CoreHID provider sets this
+                // key when it creates its device; here it is written on the USB device as
+                // it publishes, before the event driver matches, so its event service
+                // inherits it the same way it inherits displayUUID.
+                let integrated = IORegistryEntrySetCFProperty(device, kIOHIDDisplayIntegratedKey as CFString,
+                                                              NSNumber(value: true))
+                if integrated == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
+            }
             IOObjectRelease(device)
         }
     }

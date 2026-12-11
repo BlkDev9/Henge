@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: a parked command no longer holds the absent window, and the digitizer tells macOS it belongs to the machine
+- The helper's log now said every attempt died at the desktop-adoption wait ("screen 1:
+  no touch"), and the engine's log showed sessions expiring at five seconds while the
+  companion was mid-setup. Two things produced both shapes.
+  First, the long poll: a GET parked in `hv_native_touch_next`'s 250 ms wait is woken by
+  the enable itself, and that parked GET is the one carrying the new epoch with enabled
+  true -- but the "companion took the command" marker fired when the request arrived,
+  while touch was still off, so the session kept the five-second absent window and the
+  host timed it out under a helper that was still configuring, moving the epoch and
+  replugging the touchscreen with every attempt ("configuring USB touch", epochs 3..27).
+  The taking is now marked when the command is served, on the state the companion is
+  about to read.
+  Second, the adoption wait itself: the display's identity alone associates the digitizer,
+  but a screen only becomes touchable when the digitizer says it belongs to the machine,
+  the way a built-in touchscreen's does. The USB device never said so, so the desktop
+  received an event service with no touch to give and every setup died at the adoption
+  wait on a model with its own screen. The companion now writes `DisplayIntegrated`
+  beside `displayUUID` on the USB device as it publishes, before the event driver
+  matches, so its event service inherits it the way it inherits the UUID; the CoreHID
+  provider has always set this key on its virtual device
+  (`host/native_touch.c`, `tools/native-touch/USBTouchTransport.swift`).
+
 ### Native touch: the setup window no longer hangs on a clock-tick comparison, the Mac's phase sentence travels with a failure, and the mapper reads every matching service
 - Which setup window a waiting session gets -- five seconds for a companion that never
   takes the command, ninety for one that has -- was decided by `picked > started`. The

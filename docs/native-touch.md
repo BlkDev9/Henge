@@ -145,6 +145,14 @@ association and the display's multitouch capability before advertising readiness
 is why the setting remains experimental. Henge does not change SIP, boot policy
 or the private external-touch feature flag.
 
+Being associated is not the whole of it: for the screen to become touchable the
+digitizer also has to say it belongs to the machine, the way a built-in
+touchscreen's does. The companion writes `DisplayIntegrated` on the USB device
+beside the UUID, before the event driver matches, so the desktop receives an
+integrated digitizer instead of one with no touch to give ("screen 1: no
+touch"). The CoreHID provider sets the same key when it creates its virtual
+device.
+
 ## Guest helpers and transport
 
 The installer delivers two normally signed, unentitled bundles:

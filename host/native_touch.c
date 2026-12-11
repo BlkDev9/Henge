@@ -118,13 +118,6 @@ void hv_native_touch_report(uint32_t generation, int value) {
 size_t hv_native_touch_next(char *json, size_t capacity) {
     if (capacity < 1024) return 0;
     pthread_mutex_lock(&mutex); expire_locked();
-    /* The companion taking the command is what tells a slow setup from an absent one: from
-       here the wait covers the guest's whole four-phase run. Said once, so the engine's log
-       says the companion reached the host at all. */
-    if (enabled && status == HV_TOUCH_WAITING && !taken) {
-        picked = now(); taken = 1;
-        fprintf(stderr, "hengevm: native touch: the Mac's companion took the command (epoch %u)\n", epoch);
-    }
     if (!queued) {
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 250000000;
@@ -132,6 +125,18 @@ size_t hv_native_touch_next(char *json, size_t capacity) {
         pthread_cond_timedwait(&changed, &mutex, &until); expire_locked();
     }
     if (queued) { current = queue[0]; memmove(queue, queue+1, (--queued)*sizeof(Frame)); }
+    /* The companion taking the command is what tells a slow setup from an absent one: from
+       here the wait covers the guest's whole four-phase run. Said once per epoch, so the
+       engine's log says the companion reached the host at all. The taking is marked when the
+       command is SERVED, not when the request arrived: the long poll above wakes on the
+       enable itself, so a GET that arrived while touch was off is the one that carries the
+       new epoch with enabled true -- marking it at arrival left the session on the absent
+       window, and the host timed it out at five seconds under a helper that was still
+       configuring, moving the epoch and replugging the touchscreen with every attempt. */
+    if (enabled && status == HV_TOUCH_WAITING && !taken) {
+        picked = now(); taken = 1;
+        fprintf(stderr, "hengevm: native touch: the Mac's companion took the command (epoch %u)\n", epoch);
+    }
     size_t n = (size_t)snprintf(json, capacity, "{\"version\":1,\"epoch\":%u,\"enabled\":%s,\"usb\":%s,\"contacts\":[", epoch, enabled ? "true" : "false", usb.connect ? "true" : "false");
     for (size_t i = 0; i < current.count; i++) n += (size_t)snprintf(json+n, capacity-n,
         "%s{\"id\":%u,\"x\":%.9f,\"y\":%.9f}", i ? "," : "", current.ids[i], current.x[i], current.y[i]);

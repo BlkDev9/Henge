@@ -35,6 +35,7 @@ static void *delayed_contact(void *generation) {
     submit(*(uint32_t *)generation, 1, 0.6);
     return NULL;
 }
+static void *parked_get(void *unused) { (void)unused; next(); return NULL; }
 static void http_bytes(const char *path, const void *body, size_t length, char *result, size_t size, const char *socket_path) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0); assert(fd >= 0);
     struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -149,6 +150,22 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_epoch() != e);
     unsetenv("HV_TOUCH_SETUP_SECONDS");
+
+    // A GET parked in the long poll is woken by the enable itself and serves the new
+    // epoch with enabled true. The taking is marked when that command is served: marked
+    // at the request's arrival instead, the session kept the absent window and the host
+    // timed the setup out while the companion was still configuring.
+    pthread_t parked;
+    assert(pthread_create(&parked, NULL, parked_get, NULL) == 0);
+    usleep(50000);
+    e = hv_native_touch_enable(1);
+    assert(pthread_join(parked, NULL) == 0);
+    assert(strstr(json, "\"enabled\":true"));
+    usleep(400000); /* the absent window (0.3 s here) has passed */
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING);
+    assert(hv_native_touch_epoch() == e);
+    settle(HV_TOUCH_TIMEOUT);
+    assert(hv_native_touch_epoch() != e);
 
     // Exercise the real guest HTTP endpoints and their status validation. The fixture
     // goes where TMPDIR says: a sandboxed build machine has no writable /tmp.
