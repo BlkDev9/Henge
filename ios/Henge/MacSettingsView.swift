@@ -109,46 +109,11 @@ struct MacSettingsView: View {
                     Spacer()
                     Text("\(cpus)").font(.system(size: 16, weight: .semibold))
                 }
+                Text("Extra CPUs help only work that keeps several cores busy. 3 is the quickest on an iPad.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(.horizontal, 17)
             .padding(.vertical, 10)
-            .deskCard()
-            Text("Extra CPUs help only work that keeps several cores busy. 3 is the quickest on an iPad.")
-                .font(.system(size: 13)).foregroundStyle(Desk.dim)
-        }
-    }
-
-    /// The Sound card.
-    private var soundSection: some View {
-        VStack(spacing: 0) {
-            DeskHeading("Sound")
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle(isOn: soundOn) {
-                    Text("Mac audio output").font(.system(size: 16))
-                }
-                Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
-                    DisclosureGroup("Keep sound on in Sequoia") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
-                            Button("Copy audio tool to Shared") { copyAudioTool(tool) }
-                            if let audioToolMessage {
-                                Text(audioToolMessage)
-                            }
-                            Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
-                            Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh apply")
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                            Text("To undo, run the same command with restore in place of apply and restart.")
-                        }
-                        .padding(.top, 8)
-                        .font(.footnote)
-                    }
-                    .font(.system(size: 15))
-                }
-            }
-            .padding(17)
             .deskCard()
         }
     }
