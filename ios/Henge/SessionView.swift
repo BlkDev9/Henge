@@ -428,7 +428,6 @@ struct SessionView: View {
         revealHintsShown += 1
         showRevealHint = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
-        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
