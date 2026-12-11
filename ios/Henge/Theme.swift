@@ -99,14 +99,21 @@ extension View {
 /// The one action a screen is for.
 struct DeskButtonStyle: ButtonStyle {
     var enabled = true
+    /// Corner radius for a button that sits inside a card: the card's outer radius minus the
+    /// card's padding keeps the corners concentric (the hero's 30 under 14 of padding is 16).
+    /// nil keeps the capsule a free-standing button has always had.
+    var corner: CGFloat? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var shape: AnyShape {
+        corner.map { AnyShape(RoundedRectangle(cornerRadius: $0, style: .continuous)) } ?? AnyShape(Capsule())
+    }
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 19, weight: .bold))
             .foregroundStyle(enabled ? Color.white : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
-            .background(enabled ? Desk.accent : Desk.raised, in: Capsule())
+            .background(enabled ? Desk.accent : Desk.raised, in: shape)
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
@@ -147,7 +154,7 @@ struct DeskHeading: View {
             .foregroundStyle(Desk.dim)
             .padding(.horizontal, 18)
             .padding(.top, 18)
-            .padding(.bottom, 8)
+            .padding(.bottom, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

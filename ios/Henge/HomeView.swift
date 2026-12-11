@@ -155,7 +155,7 @@ struct HomeView: View {
             Text("No Mac yet").font(.system(size: 24, weight: .bold))
             Text("Install macOS on this \(Device.name), or bring in a Mac made on a computer.")
                 .font(.system(size: 15)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
-            Button("Install macOS") { tab = .install }.buttonStyle(DeskButtonStyle())
+            Button("Install macOS") { tab = .install }.buttonStyle(DeskButtonStyle(corner: 16))
             Button("Bring in a Mac") { picking = true }
                 .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
         }
@@ -268,7 +268,7 @@ private struct MacHero: View {
                         Label("Start", systemImage: "play.fill")
                     }
                 }
-                .buttonStyle(DeskButtonStyle())
+                .buttonStyle(DeskButtonStyle(corner: 16))
                 .padding(.top, 15)
                 if pausedAt != nil {
                     Button("Start Up Fresh Instead") { confirmFresh = true }
@@ -292,7 +292,7 @@ private struct MacHero: View {
                         .padding(.top, 10)
                 }
                 Button("Turn On JIT", action: turnOnJIT)
-                    .buttonStyle(DeskButtonStyle())
+                    .buttonStyle(DeskButtonStyle(corner: 16))
                     .padding(.top, 15)
             }
         }
