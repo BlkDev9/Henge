@@ -1,0 +1,41 @@
+# .github/workflows/generate-xcodeproj.yml
+#
+# Keeps ios/Henge.xcodeproj committed, so the project opens in Xcode directly
+# without xcodegen. It regenerates on every push to main and skips the commit
+# when xcodegen produced nothing new (GITHUB_TOKEN pushes don't retrigger, so
+# there is no loop).
+
+name: Generate the Xcode project
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate the project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Commit it when it changed
+        run: |
+          git config user.name "henge-project-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add ios/Henge.xcodeproj
+          if git diff --cached --quiet; then
+            echo "ios/Henge.xcodeproj is already up to date."
+          else
+            git commit -m "The generated Xcode project"
+            git push
+          fi
