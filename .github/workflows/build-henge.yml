@@ -18,12 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: >-
-          Hosted macOS image to build on. `xcode-27` is the newest image and the first choice,
-          but when its capacity is short the job sits queued and dies at GitHub's runner
-          acquisition attempts ("not acquired by Runner of type hosted") -- if that happens,
-          dispatch again with `macos-latest` (macOS 26, Arm64) instead. Henge builds with the
-          iOS SDK either image carries; the step below picks the newest Xcode the image has.
+        description: Hosted macOS image (xcode-27, or macos-latest if xcode-27 queues)
         required: false
         default: xcode-27
         type: string
