@@ -1028,24 +1028,10 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
-    if (off + bytes > PAGE_MASK + 1 || (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK)) {
-        /* The fast check cannot pass for this access, whatever the entry holds: it crosses
-           into the next page, or it sits in the page's last HV_TLB_ADJ bytes. Fill the entry
-           anyway -- the helper's own TLB-first path (hv_mmu_access) then answers the access
-           without a walk, so a crossing access in a loop costs a hit instead of a page-table
-           walk every execution. Page ends were the second-largest slow-memory cause
-           (26-260K a second in the field log). Returning 1 is unchanged: the refill never
-           claims the fast check passes for an access it cannot hold. */
-        const HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
-        uint64_t tag = write ? e->write_tag : e->read_tag;
-        if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK)) return 1; /* filled already */
-        HvWalk w;
-        walk_begin(cpu, va);
-        hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
-        if (!w.fsc) tlb_fill(cpu, va, el, &w);
-        walk_end(cpu);
-        return 1;
-    }
+    if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
+    /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
+       page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
+    if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
