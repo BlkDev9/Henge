@@ -65,15 +65,20 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                // The title lives in the content, as the home page's does, and outside the Form
-                // so the Form's own top inset cannot move it: every page's title starts at the
-                // same height below the tab pill.
-                DeskTitle("Settings")
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                Form {
-                    Section("JIT") {
+            Form {
+                // The title is the Form's first row, so it scrolls away with the options as
+                // the Home and Install titles scroll with their pages. The row's leading
+                // inset cancels the Form's own margin, so the title starts on the same
+                // 24-point line as the other two (16 of page + 8 of DeskTitle).
+                Section {
+                    DeskTitle("Settings")
+                        .padding(.top, 4) // the Form keeps a small top inset of its own
+                        .padding(.bottom, 4)
+                        .listRowInsets(EdgeInsets(top: 0, leading: -4, trailing: 0, bottom: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                Section("JIT") {
                         LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
                         Picker("Method", selection: $jit.method) {
                             ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
@@ -208,13 +213,12 @@ struct SettingsView: View {
                     .listRowBackground(Desk.card)
                 }
                 .scrollContentBackground(.hidden)
+                .deskColumn()
                 .background(Desk.page)
-            }
-            .background(Desk.page)
-            // The same empty bar the home page keeps above its title: this is what puts
-            // every page's title at the same height below the tab pill.
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("")
+                // The same empty bar the home page keeps above its title: this is what puts
+                // every page's title at the same height below the tab pill.
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationTitle("")
             .navigationDestination(for: Page.self) { page in
                 switch page {
                 case .keyboard: KeyboardSettingsView()

@@ -6,6 +6,13 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The titles sit lower and scroll, and Settings keeps the same column
+- Every page's content starts 12 points below the tab pill, so its title is not tight under it
+  (`ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`).
+- Settings' title is the Form's first row, so it scrolls away with the options as the Home and
+  Install titles do. The Form is capped at the same 680-point column as those pages and centered,
+  so its title and options start on the same line as the other pages' (`ios/Henge/SettingsView.swift`).
+
 ### Every tab pill is the same height, with the same padding
 - The symbols are not all the same height at 14 pt, so the Macs pill's capsule was shorter than
   Install's and Settings' and the bar's 4-point padding around it looked bigger. Every label now
