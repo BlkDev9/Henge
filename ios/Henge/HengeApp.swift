@@ -49,13 +49,16 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            VStack(spacing: 0) {
+            ZStack {
+                page(HomeView(running: $running, tab: $tab), .macs)
+                page(InstallView(), .install)
+                page(SettingsView(), .settings)
+            }
+            // The pill as an inset, not a bar: content ends above it instead of being cut, the
+            // page runs behind it, and iPhone holds it at the bottom while iPad keeps it on top.
+            .safeAreaInset(edge: Device.isPad ? .top : .bottom) {
                 tabBar
-                ZStack {
-                    page(HomeView(running: $running, tab: $tab), .macs)
-                    page(InstallView(), .install)
-                    page(SettingsView(), .settings)
-                }
+                    .padding(.bottom, Device.isPad ? 0 : 4)
             }
             if let running {
                 SessionView(mac: running) { self.running = nil }
@@ -137,8 +140,6 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
-        .padding(4)
-        .deskGlass(in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }
