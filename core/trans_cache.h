@@ -178,7 +178,8 @@ int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_
 /* Find the plan for these guest bytes at this VA and flags, whatever physical page they are in: a page
    that was mapped again with the same code keeps its plan. The bytes are hashed with the entry's own
    length, so a different version of the page -- or one whose first word is the same -- is refused.
-   `*ninsns` receives the matching entry's length. Returns the entry index, or -1. */
+   `*ninsns` receives the matching entry's length. Returns the entry index, or -1: the caller reads the
+   entry's `pa` to move the plan's RAM pointers to the page it is placing them in. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
                                 const uint32_t *code, uint32_t avail, uint32_t *ninsns);
 
@@ -242,10 +243,11 @@ int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint3
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns);
 
 /* The content-addressed spill lookup: the same VA, flags and guest bytes, in whatever physical page the
-   record was made from. The record's own hash is checked against `code` with the record's length. */
+   record was made from. The record's own hash is checked against `code` with the record's length, and
+   `pa` receives the record's physical page (the replay moves the plan's RAM pointers by its delta). */
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
-                                        HvTransCachePlan *out, uint32_t *ninsns);
+                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa);
 
 /* Flush the spill's mapping and release it (hv_trans_cache_free calls it). */
 void hv_trans_cache_spill_close(HvTransCache *c);

@@ -155,13 +155,9 @@ struct RootView: View {
         // the left makes both ends look like one inset.
         .padding(.leading, 7)
         .padding(.trailing, 4)
-        // A light page shows almost nothing through the thin material alone: the card tone under
-        // it gives the capsule a body, and the hairline draws its edge in both appearances.
-        .background(Desk.card.opacity(0.72), in: Capsule())
-        // Glass over what scrolls beneath: readable over the title a page carries up, without
-        // the black slab the bar used to be (the material is this pill's size, not the row's).
-        .deskGlass(in: Capsule())
-        .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
+        // The cards' own tone, in both appearances: on a light page the thin material alone left
+        // the capsule almost invisible, and an edge line is not what gives it a body.
+        .background(Desk.card, in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }

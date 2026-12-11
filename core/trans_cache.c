@@ -63,7 +63,7 @@ struct HvTransSpill {
 static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len);
 static void spill_sync(HvTransCache *c);
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out);
+                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out, uint64_t *found_pa);
 
 static void put_u32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xff);
@@ -465,7 +465,7 @@ static void spill_sync(HvTransCache *c) {
 /* A spilled plan, as a view into the mapping: the caller has the cache's lock, which is what keeps a
    spill on another CPU from wrapping the ring under it. */
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out) {
+                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out, uint64_t *found_pa) {
     struct HvTransSpill *s = c->spill;
     if (!s || !out) return -1;
     uint64_t key = key_of(va, 0, flags);   /* the directory is content-addressed; PA is checked below */
@@ -492,6 +492,7 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
                 hv_trans_cache_hash(code, (size_t)ninsns * 4) != get_u64(r + 32)) continue;
         } else if (get_u64(r + 32) != hash) continue;
         if (parse_plan(r + SPILL_REC, len, out) != 0) continue;
+        if (found_pa) *found_pa = get_u64(r + 24);
         return (int)ninsns;
     }
     return -1;
@@ -500,7 +501,7 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
 int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns) {
     if (!c || !c->spill) return -1;
-    int n = spill_find(c, va, pa, flags, hash, code, avail, 0, out);
+    int n = spill_find(c, va, pa, flags, hash, code, avail, 0, out, NULL);
     if (n < 0) return -1;
     if (ninsns) *ninsns = (uint32_t)n;
     return 0;
@@ -508,10 +509,10 @@ int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint3
 
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
-                                        HvTransCachePlan *out, uint32_t *ninsns) {
+                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa) {
     if (!c || !c->spill || !code || avail == 0) return -1;
     pthread_mutex_lock(&c->lock);
-    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out);
+    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out, pa);
     pthread_mutex_unlock(&c->lock);
     if (n < 0) return -1;
     if (ninsns) *ninsns = (uint32_t)n;

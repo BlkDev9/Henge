@@ -1048,16 +1048,16 @@ static void *fast_resume(HvCpu *cpu) {
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[2]++; return NULL; }
     if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
-        /* A due timer with interrupts masked is a pending line, exactly as in hardware: run the
-           line's tick here -- the model already runs from guest context, the ISR_EL1 read does
-           the same -- and keep the block. The line stays raised until the guest unmasks, and the
-           next fast resume after that refuses (the interrupt check above) and the dispatcher
-           delivers. Unmasked, the interrupt is being taken now: leave. */
-        if (!(cpu->daif & HV_PSTATE_I) || !m->timer_tick) {
+        /* A due timer with interrupts masked is a pending line, exactly as in hardware, and the
+           block keeps running while that line is up: it stays raised until the guest unmasks, and
+           the interrupt check above then sends the dispatcher to deliver it. The first tick still
+           leaves -- raising the line is the dispatcher's tick, under the device lock, as every
+           timer event is, and the fast path only reads what that tick left. Unmasked, the
+           interrupt is being taken now: leave. */
+        if (!(cpu->daif & HV_PSTATE_I) || !p->irq_line) {
             if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[3]++;
             return NULL;
         }
-        cpu->timer_due = m->timer_tick(m, cpu);
     }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;

@@ -13,37 +13,35 @@ Every change keeps its original author in the git history.
 - The session's floating overlays took the quieter ultra-thin glass where the tab pill had taken
   thin; the Desk now floats everything on one material (`ios/Henge/Theme.swift`).
 
-### A content-addressed replay may only place a plan with no RAM pointer in its pool
+### A content-addressed replay moves a plan's RAM pointers to the page it is placed in
 - The content lookup from 6a007bc finds the same VA and bytes at another physical page, but
-  `use_plan` resolves a plan's RAM pool values as the region's base plus the offset recorded for
+  `use_plan` resolved a plan's RAM pool values as the region's base plus the offset recorded for
   the page the plan was made from: replayed at another page, the emitted code's baked data pointer
-  and its code-map guard would name the old page -- memory the guest has since released. The
-  exact lookup never had this (its PA matched). A content hit now passes a plan with any RAM pool
-  kind by and translates fresh; the exact lookups keep them (`core/translate.c`).
+  and its code-map guard named the old page -- memory the guest has since released. Refusing every
+  plan with such a value gave the feature up for most blocks, so the values move instead: a content
+  hit adds the page delta to each one, after checking that it names the plan's own page (the
+  region's code map is one value every page shares). A value that names any other page refuses the
+  hit, as before, and the exact lookups are unchanged (`core/translate.c`, `core/trans_cache.c`).
 
 ### The 1 ms kicker stops waking every CPU, and a masked due timer keeps its block
 - A kick a CPU does not need is an exit and a dispatcher pass each, and four CPUs a thousand
   times a second were most of the platform's 27-31K idle wakeups a second. CPU 0 keeps its
-  millisecond floor; the other CPUs' QoS and accounting visit comes every fourth, which their
-  own timers and the requests other CPUs post reach far sooner. `hv_machine_kick_cpu` is the
-  per-CPU form; the stats line says what it now counts (`core/machine.c`, `host/vm.c`).
-- The masked due timer keeping its block is re-landed from the cheap-exits work (as the kicker
-  was; the page-end refill stays out). They live in one commit, so a boot that breaks again
-  bisects at the commit before them (`core/dispatch.c`).
+  millisecond floor (its tick polls the devices); the other CPUs' QoS and accounting visit comes
+  every fourth. The kicker now also kicks a CPU the moment its own timer is due, so a run of
+  chained blocks that has not reached an exit still gets the dispatcher's tick.
+  `hv_machine_kick_cpu` is the per-CPU form; the stats line says what it now counts
+  (`core/machine.c`, `host/vm.c`).
+- A due timer with interrupts masked keeps its block (from the cheap-exits work; the page-end
+  refill stays out). The fast path only reads the line: the first tick leaves, so the dispatcher
+  raises the line under the device lock as every timer event does, and a later fast resume while
+  the line is up keeps the block. Nothing here runs the timer model from inside a block, and
+  nothing here wakes the CPU it is running on (`core/dispatch.c`).
 
-### A Mac whose memory is beyond the device's says so instead of freezing the boot
-- An 8 GB iPad running a 12 GB Mac hung before the guest's first instruction, silently and
-  on every attempt (henge.log, two boots, both silent at the same line): the Mac's memory
-  is taken out of Henge's footprint, which the kernel allows once the debugger has
-  attached, but the pages still have to come from the device, and past a point the boot
-  stalls in the memory system. A start refuses such a Mac with the device's memory and the
-  setting to lower in its error (`ios/Henge/SessionView.swift`). The memory picker's own
-  warning ("iOS may close Henge when macOS gets busy") understated this end of the range.
-- The first limit was one and a half times the device's memory, which the 8 GB iPad's log
-  of 2026-12-11 (7455 MiB, an 8 GB Mac) shows is too high: that boot entered no translated
-  block and swapped no frame for a minute, while the same device boots a 7 GB Mac. A Mac
-  whose memory is more than the device's own is refused now; the 1.5 figure came from a
-  12 GB Mac on the same device and is the far end, not the edge.
+### The ceiling on a Mac's memory is gone
+- The guard added at 89a9204 is removed: a start refused a Mac whose memory was more than the
+  device's, after an 8 GB iPad stalled before the guest's first instruction. The memory was not
+  the stall: the same build refused a 4 GB Mac too (`ac1fea5`), and what that build carried is
+  fixed above. The memory picker's own warning is the only limit again (`ios/Henge/SessionView.swift`).
 
 ### The Install and Settings titles are the home page's, and the tab pill's glass is one step thicker
 - Install and Settings carried their titles in the navigation bar's large title, which
@@ -51,10 +49,10 @@ Every change keeps its original author in the git history.
   content, centred, the way the home page's is (HomeView has always used an empty inline
   bar) -- `DeskTitle` in Theme.swift -- and the bar stays empty, so scrolling never paints
   it (`ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
-- The tab pill's glass takes `.thinMaterial` where it sat on `.ultraThinMaterial`: a white
-  card scrolling beneath left its labels unreadable. It is a parameter now
-  (`deskGlass(in:thick:)`), because the session's overlays sit on a Mac's dark screen and
-  keep the quieter glass (`ios/Henge/Theme.swift`).
+- The tab pill sits on the cards' own tone (a light gray page showed almost nothing through
+  the material alone), and it has no edge line: an outline is not what gives it a body. The
+  capsule's fill is `Desk.card`, the same in both appearances, like the cards beneath it
+  (`ios/Henge/HengeApp.swift`).
 
 ### The translator's cheap exits: a page-end access costs a hit, a masked due timer keeps the block, and the 1 ms kicker stops waking every CPU
 - A refill refused to fill for an access the fast TLB check cannot pass -- one crossing into

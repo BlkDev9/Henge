@@ -465,10 +465,12 @@ int main(void) {
         /* the same bytes at the same VA, in another physical page, are found by content */
         {
             uint32_t n = 0;
-            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_code, 5, &back, &n) == 0 && n == 5);
+            uint64_t from = 0;
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_code, 5, &back, &n, &from) == 0 && n == 5);
+            CHECK(from == e[0].pa);   /* the page the plan was made in: the replay moves its pointers from it */
             CHECK(memcmp(back.hot, hot_words, sizeof hot_words) == 0);
-            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_other, 5, &back, &n) == -1);
-            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 3, sp_code, 5, &back, &n) == -1);
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_other, 5, &back, &n, NULL) == -1);
+            CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 3, sp_code, 5, &back, &n, NULL) == -1);
         }
         hv_trans_cache_free(&s);
         CHECK(s.spill == NULL);
@@ -478,7 +480,7 @@ int main(void) {
         s2.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
         CHECK(hv_trans_cache_spill(&s2, spill, 8) == 0);
         CHECK(hv_trans_cache_spill_plan(&s2, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &back) == 0);
-        CHECK(hv_trans_cache_spill_replay_content(&s2, e[0].va, 1, sp_code, 5, &back, NULL) == 0);
+        CHECK(hv_trans_cache_spill_replay_content(&s2, e[0].va, 1, sp_code, 5, &back, NULL, NULL) == 0);
         hv_trans_cache_free(&s2);
         /* a file from another emitter is made again rather than replayed */
         HvTransCache s3;
