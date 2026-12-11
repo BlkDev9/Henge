@@ -794,6 +794,18 @@ void hv_machine_kick_all(HvMachine *m) {
     __asm__ volatile("sev" ::: "memory");
 }
 
+/* The same exit request one CPU at a time. The 1 ms kicker uses it to keep the
+   device-poll floor on CPU 0 while the other CPUs need only a far less frequent
+   QoS and accounting visit: a kick a CPU does not need is an exit and a dispatcher
+   pass each, and four CPUs a thousand times a second were most of the platform's
+   idle wakeups (henge.log: kick all 800-1000/s, idle wakeups 27-31K/s). */
+void hv_machine_kick_cpu(HvMachine *m, int i) {
+    if (i < 0 || i >= m->ncpus || !m->cpus[i]) return;
+    if (m->stats_interval) m->stats.kick_src[2]++;
+    __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+    __asm__ volatile("sev" ::: "memory");
+}
+
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason) {
     for (int i = 0; i < m->ncpus; i++) if (m->cpus[i]) {
         /* CPU_ON resets a parked CPU under this lock. It must not erase a

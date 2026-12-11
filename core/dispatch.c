@@ -1047,7 +1047,18 @@ static void *fast_resume(HvCpu *cpu) {
         return NULL;
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[3]++; return NULL; }
+    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
+        /* A due timer with interrupts masked is a pending line, exactly as in hardware: run the
+           line's tick here -- the model already runs from guest context, the ISR_EL1 read does
+           the same -- and keep the block. The line stays raised until the guest unmasks, and the
+           next fast resume after that refuses (the interrupt check above) and the dispatcher
+           delivers. Unmasked, the interrupt is being taken now: leave. */
+        if (!(cpu->daif & HV_PSTATE_I) || !m->timer_tick) {
+            if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[3]++;
+            return NULL;
+        }
+        cpu->timer_due = m->timer_tick(m, cpu);
+    }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
@@ -1553,7 +1564,7 @@ static void print_stats(HvCpu *cpu) {
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s (nothing monitored %.0f/s, ISR_EL1 polls %.0f/s); exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n",
                 RATE(wfe_waits), RATE(wfe_idle), RATE(isr_waits), RATE(chained_early), RATE(fast_resumes));
-        fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
+        fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kicker %.0f (exit requests, one CPU each since the staggered kicker), own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));

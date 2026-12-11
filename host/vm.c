@@ -608,10 +608,17 @@ static void *kicker_thread(void *unused) {
         }
         usleep(1000);
         if (any_cpu_active()) {
-            hv_machine_kick_all(&m);
-            static unsigned kicks;
+            /* CPU 0 keeps the device-poll floor every millisecond. The other CPUs' only need
+               from the kicker is the QoS and accounting visit, and their own timers and the
+               requests other CPUs post reach the dispatcher far sooner than every fourth
+               millisecond -- a kick a CPU does not need is an exit and a dispatcher pass
+               each, and four CPUs a thousand times a second were most of the platform's
+               idle wakeups (henge.log: kick all 800-1000/s, idle wakeups 27-31K/s). */
+            hv_machine_kick_cpu(&m, 0);
+            if (!(++kicks & 3))
+                for (int i = 1; i < m.ncpus; i++) hv_machine_kick_cpu(&m, i);
             /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
-            if ((m.stats_interval || m.qos.on) && !(++kicks & 3)) hv_proc_sample_all(&m);
+            if ((m.stats_interval || m.qos.on) && !(kicks & 3)) hv_proc_sample_all(&m);
         }
     }
     return NULL;
