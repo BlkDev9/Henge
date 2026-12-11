@@ -154,6 +154,9 @@ static void test_model_has_screen(void) {
     CHECK(!hv_platform_model_has_screen("Mac99,1"));
     CHECK(!hv_platform_model_has_screen(NULL));
     CHECK(!hv_platform_model_has_screen(""));
+    /* The device's own identity (SessionView's device choice) has that device's screen. */
+    CHECK(hv_platform_model_has_screen("iPad16,3"));
+    CHECK(hv_platform_model_has_screen("iPhone18,2"));
 }
 
 static void test_uuid_text(void) {

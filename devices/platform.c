@@ -160,6 +160,9 @@ int hv_platform_model(HvPlatformId *out, const char *model) {
    the screen stays an external one, as a real one has none. */
 int hv_platform_model_has_screen(const char *model) {
     if (!model || !*model) return 0;
+    /* The identity can also be the device Henge runs on (an iPad or iPhone model identifier,
+       SessionView's device choice): its display is that device's own screen, so built-in. */
+    if (!strncmp(model, "iPad", 4) || !strncmp(model, "iPhone", 6)) return 1;
     const MacProfile *all[2] = {profiles, chosen_profiles};
     const size_t counts[2] = {sizeof profiles / sizeof profiles[0], sizeof chosen_profiles / sizeof chosen_profiles[0]};
     for (int set = 0; set < 2; set++)
