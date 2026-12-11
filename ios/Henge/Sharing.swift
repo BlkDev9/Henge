@@ -11,6 +11,10 @@ enum Sharing {
     }
 
     static let setUpCommand = "curl -s http://10.0.2.4/.henge/install | sh"
+    /// Clears the Apple Account identity cache (`adid`'s ADI data) and restarts the account
+    /// processes: what a failed Apple sign-in asks for before trying again.
+    static let fixSignInCommand =
+        #"sudo sh -c 'rm -rf "/var/root/Library/Application Support/com.apple.adid"/* /Users/Shared/adi/* /var/db/adi/*' && sudo killall -9 adid akd"#
     /// Less background work and drawing in macOS (host/share.c, lighten_script), and back.
     static let lightenCommand = "curl -s http://10.0.2.4/.henge/lighten | sh"
     static let unlightenCommand = "curl -s http://10.0.2.4/.henge/unlighten | sh"

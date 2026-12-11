@@ -641,6 +641,13 @@ struct SessionView: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
                 }
+                Section("Apple Account") {
+                    Button("Fix Apple Sign In") {
+                        typeDetailsCommand(Sharing.fixSignInCommand)
+                    }
+                    Text("Sign-in failing with a verification error: open Terminal on the Mac, tap this, then press Return and type the account password. It clears the account's cached identity and restarts the account processes, then sign in again. Needs the Mac's keyboard layout to be U.S.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("Log") {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(log.enumerated()), id: \.offset) { _, line in
