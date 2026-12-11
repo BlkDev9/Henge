@@ -164,7 +164,7 @@ struct MacSettingsView: View {
                 }
                 Button("Generate New Serials", action: generateSerials)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
-                if mac.reportHostIdentity == true {
+                if mac.reportsThisDevice {
                     Toggle(isOn: reportsHostModelID) {
                         Text("Also report a model identifier").font(.system(size: 16))
                     }
@@ -330,7 +330,7 @@ struct MacSettingsView: View {
         })
     }
     private var reportsHostModelID: Binding<Bool> {
-        Binding(get: { mac.reportHostModelID ?? false }, set: { mac.reportHostModelID = $0; save() })
+        Binding(get: { mac.reportHostModelID ?? true }, set: { mac.reportHostModelID = $0; save() })
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for

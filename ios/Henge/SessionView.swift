@@ -712,16 +712,22 @@ struct SessionView: View {
         let mm = mac.displayMM
         henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        if mac.reportHostIdentity == true {
+        if mac.reportsThisDevice {
+            // The device is the default identity: this iPad, its name, chip and model identifier.
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
-            henge_vm_set_identity(Device.chipName, Device.marketingName,
-                                  mac.reportHostModelID == true ? modelID : nil)
+            henge_vm_set_identity(Device.chipName, Device.marketingName, modelID)
             HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
         } else {
             henge_vm_set_identity(nil, nil, nil)
         }
+        if mac.reportsThisDevice && mac.serial == nil {
+            // The machine identifier's serial is a MacBook's: give an iPad identity its own serial.
+            var updated = mac
+            updated.serial = MachineIdentity.randomSerial()
+            Machines.shared.update(updated)
+        }
         MachineIdentity.apply(mac)
-        HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the machine identifier")")
+        HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the device")")
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */

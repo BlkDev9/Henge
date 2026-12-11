@@ -24,6 +24,9 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// About This Mac reports the device Henge runs on (its name and chip) instead of the
     /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
     var reportHostIdentity: Bool?
+    /// Reports this device unless a model was chosen. A Mac with neither a choice nor a model reports
+    /// the device, which is the default.
+    var reportsThisDevice: Bool { model == nil || reportHostIdentity == true }
     /// With reportHostIdentity: also report the device's model identifier (hw.model).
     /// Experimental — it may bring the device's icon, and may confuse macOS.
     var reportHostModelID: Bool?
