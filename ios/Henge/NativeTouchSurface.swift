@@ -16,6 +16,7 @@ struct NativeTouchSurface: UIViewRepresentable {
             let touch: UITouch
             let id: UInt8
             var point: CGPoint
+            let start: CGPoint
         }
         private var fingers: [Finger] = []
         private var imageRect = CGRect.zero
@@ -23,6 +24,12 @@ struct NativeTouchSurface: UIViewRepresentable {
         private var heartbeat: Timer?
         private var waitForLift = false
         private var held = Set<UITouch>()
+        /// A later finger reports where the first one is while this is a tap: the
+        /// guest's pointer must not jump to it, and the two-finger tap still reads
+        /// as two fingers, side by side at the spot the first planted. Travel past
+        /// a tap's worth (a scroll, a pinch, a Spaces swipe) un-ghosts them.
+        private static let ghostTravel: CGFloat = 24
+        private var unghosted = false
         private let controlsTap = UITapGestureRecognizer()
 
         override init(frame: CGRect) {
@@ -86,11 +93,12 @@ struct NativeTouchSurface: UIViewRepresentable {
             let direct = touches.filter { $0.type == .direct }
             held.formUnion(direct)
             guard !waitForLift, hv_native_touch_status() == 2 else { waitForLift = true; return }
+            if fingers.isEmpty { unghosted = false }
             for touch in direct where fingers.count < 5 {
                 let point = touch.location(in: self)
                 guard imageRect.contains(point) else { continue }
                 let id = (UInt8(1)...UInt8(127)).first { candidate in !fingers.contains { $0.id == candidate } }!
-                fingers.append(Finger(touch: touch, id: id, point: point))
+                fingers.append(Finger(touch: touch, id: id, point: point, start: point))
             }
             send()
         }
@@ -99,6 +107,9 @@ struct NativeTouchSurface: UIViewRepresentable {
             guard !waitForLift else { return }
             for index in fingers.indices where touches.contains(fingers[index].touch) {
                 fingers[index].point = fingers[index].touch.location(in: self)
+                let dx = fingers[index].point.x - fingers[index].start.x
+                let dy = fingers[index].point.y - fingers[index].start.y
+                if abs(dx) + abs(dy) > Self.ghostTravel { unghosted = true }
             }
             send()
         }
@@ -117,8 +128,14 @@ struct NativeTouchSurface: UIViewRepresentable {
                 generation = hv_native_touch_epoch()
             }
             let ids = fingers.map(\.id)
-            let x = fingers.map { min(1, max(0, Double(($0.point.x-imageRect.minX)/imageRect.width))) }
-            let y = fingers.map { min(1, max(0, Double(($0.point.y-imageRect.minY)/imageRect.height))) }
+            /* A later finger's sent position is the first finger's while this is a tap. */
+            let points = fingers.map { finger -> CGPoint in
+                let ghost = !unghosted, first = finger.id == fingers[0].id
+                let at = ghost && !first ? fingers[0].point : finger.point
+                return at
+            }
+            let x = points.map { min(1, max(0, Double(($0.x-imageRect.minX)/imageRect.width))) }
+            let y = points.map { min(1, max(0, Double(($0.y-imageRect.minY)/imageRect.height))) }
             _ = hv_native_touch_submit(generation, ids, x, y, ids.count)
         }
     }

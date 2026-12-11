@@ -58,6 +58,9 @@ connect its touchscreen, the USB half failed inside the guest. The companion's o
 are in the Mac's `~/Library/Application Support/Henge/helper.log` as `setup failed: …`,
 and the engine's side is in Henge's log as `hengevm: native touch:` (connect, mapping,
 reports) beside the `hengevm: xhci:` lines that show the guest enumerating the device.
+A failure carries the companion's sentence about the phase that gave up: the engine logs
+it as `hengevm: native touch: the Mac says: …`, and the session's own `native touch:`
+line ends with the same words.
 The setup is one negotiation over four phases -- the previous touchscreen
 detaching, the new one attaching, the display associating it, and the desktop
 adopting it -- each with its own twenty-second window, and the phase's name is
@@ -106,7 +109,12 @@ that stops servicing its interrupt ring cannot hold device teardown indefinitely
 On the touch-screen pointer (the absolute-pointer face, when native touch is not
 ready) two fingers scroll instead of dragging the pointer: their travel becomes
 wheel notches for the guest's virtual mouse. One finger still points, taps and
-drags, and a two-finger tap is still a right click.
+drags, and a two-finger tap is still a right click. A right click lands where
+the first finger planted: on both the touch-screen pointer and a ready
+touchscreen, a later finger reports the first finger's position while the
+gesture is still a tap, so the pointer never jumps to the second finger's
+landing spot. Travel past a tap's worth un-ghosts the fingers for a scroll,
+pinch or Spaces swipe.
 
 External-display sessions use the phone's trackpad controls. A four-finger tap
 reveals hidden Henge controls.
@@ -136,6 +144,14 @@ association and the display's multitouch capability before advertising readiness
 `displayUUID` routing is undocumented and can change with macOS updates. This
 is why the setting remains experimental. Henge does not change SIP, boot policy
 or the private external-touch feature flag.
+
+Being associated is not the whole of it: for the screen to become touchable the
+digitizer also has to say it belongs to the machine, the way a built-in
+touchscreen's does. The companion writes `DisplayIntegrated` on the USB device
+beside the UUID, before the event driver matches, so the desktop receives an
+integrated digitizer instead of one with no touch to give ("screen 1: no
+touch"). The CoreHID provider sets the same key when it creates its virtual
+device.
 
 ## Guest helpers and transport
 

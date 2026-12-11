@@ -100,6 +100,23 @@ int main(void) {
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
     check("turning built-in off puts the external answer back", v == 0);
+    /* An old driver (Sonoma's) keeps the page it read before the ladder: the display left
+       external and the native mode alone, whatever the machine's model says it has. */
+    setenv("HV_DISPLAY_LEGACY", "1", 1);
+    hv_pvg_lite_set_builtin_display(1);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
+    check("the old driver reads the external display even on a model with a screen", v == 0);
+    hv_phys_read(&machine, 0x30200000 + 0x1234, &v, 4);
+    check("the old driver's port type is external too", v == 0);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the old driver reads the native mode alone", v == 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the old driver's native mode is the one the ladder's first entry was", v == (uint32_t)(1080 << 16 | 1920));
+    unsetenv("HV_DISPLAY_LEGACY");
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("without the legacy name the ladder is back", v == 5);
     wr(0x1000, RAM_PA);
     wr(0x1008, RING_SIZE);
     submit(1, 2);

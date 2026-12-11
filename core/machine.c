@@ -475,7 +475,8 @@ static int init_rest(HvMachine *m) {
         }
     }
     /* Persistent translation cache (phase 3): a plan per block, placed again when the guest bytes
-       at that VA, PA and flags are the same. Recording costs a copy of each block's words, so it
+       at that VA and flags are the same (the physical page may differ). Recording costs a copy of
+       each block's words, so it
        only runs when a dump path is set; nothing is read when no load path is. The arena bounds
        what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
        the file can be. */
@@ -790,6 +791,18 @@ void hv_machine_kick_all(HvMachine *m) {
     if (m->stats_interval) m->stats.kick_src[2]++;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+    __asm__ volatile("sev" ::: "memory");
+}
+
+/* The same exit request one CPU at a time. The 1 ms kicker uses it to keep the
+   device-poll floor on CPU 0 while the other CPUs need only a far less frequent
+   QoS and accounting visit: a kick a CPU does not need is an exit and a dispatcher
+   pass each, and four CPUs a thousand times a second were most of the platform's
+   idle wakeups (henge.log: kick all 800-1000/s, idle wakeups 27-31K/s). */
+void hv_machine_kick_cpu(HvMachine *m, int i) {
+    if (i < 0 || i >= m->ncpus || !m->cpus[i]) return;
+    if (m->stats_interval) m->stats.kick_src[2]++;
+    __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
 }
 

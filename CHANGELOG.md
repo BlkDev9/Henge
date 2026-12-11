@@ -6,6 +6,187 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Every tab pill is the same height, with the same padding
+- The symbols are not all the same height at 14 pt, so the Macs pill's capsule was shorter than
+  Install's and Settings' and the bar's 4-point padding around it looked bigger. Every label now
+  takes a 20-point height with 15 points on each side, and the gap between pills matches the
+  4 points at the bar's ends (`ios/Henge/HengeApp.swift`).
+
+### Every page's title starts at the same height, and the + is gone
+- The home page kept an empty navigation bar above its title, while Install and Settings hid it,
+  and the Form moved Settings' title a little again. All three pages now keep the same empty
+  inline bar and draw the title the home page's way: leading 8 on the page's 16, no padding
+  above. Settings' title sits above its Form, so the Form's top inset cannot move it. The Home
+  page's + menu is removed (`ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`,
+  `ios/Henge/SettingsView.swift`, `ios/Henge/Theme.swift`).
+
+### The translation cache stopped on the first block of a boot, and the pill holds the top of the page
+- `hv_translate_replay` takes `c->lock` for the whole replay, and `replay_fill` then asked
+  `hv_trans_cache_spill_replay_content`, which takes the same lock again. It is a plain mutex, so
+  the first block of every boot with a spill file (the default, 2048 MB) stopped there before its
+  first instruction -- no crash, no error, `blocks/s` 0. The content lookup has a form without the
+  lock for that caller; the public one still locks (`core/trans_cache.c`, `core/trans_cache.h`,
+  `core/translate.c`).
+- The tab pill holds its own row above the pages instead of floating over them, so a page's title
+  starts below it whatever its navigation bar does -- Install and Settings were still drawing
+  "Install macOS" and "Settings" under it. Every label is semibold: the hidden semibold copy that
+  reserved the width made each pill's inner padding a different size, and the chosen tab's colour
+  says which is chosen. The fill is `Desk.pill`, a hair off the cards' tone
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### The tab pills keep their width, and one glass under everything that floats
+- Switching tabs widened the chosen pill's label (the weight steps to semibold) and nudged its
+  neighbours. Each label now sits over a hidden semibold copy of itself that reserves the width
+  (`ios/Henge/HengeApp.swift`).
+- The session's floating overlays took the quieter ultra-thin glass where the tab pill had taken
+  thin; the Desk now floats everything on one material (`ios/Henge/Theme.swift`).
+
+### A content-addressed replay moves a plan's RAM pointers to the page it is placed in
+- The content lookup from 6a007bc finds the same VA and bytes at another physical page, but
+  `use_plan` resolved a plan's RAM pool values as the region's base plus the offset recorded for
+  the page the plan was made from: replayed at another page, the emitted code's baked data pointer
+  and its code-map guard named the old page -- memory the guest has since released. Refusing every
+  plan with such a value gave the feature up for most blocks, so the values move instead: a content
+  hit adds the page delta to each one, after checking that it names the plan's own page (the
+  region's code map is one value every page shares). A value that names any other page refuses the
+  hit, as before, and the exact lookups are unchanged (`core/translate.c`, `core/trans_cache.c`).
+
+### The 1 ms kicker stops waking every CPU, and a masked due timer keeps its block
+- A kick a CPU does not need is an exit and a dispatcher pass each, and four CPUs a thousand
+  times a second were most of the platform's 27-31K idle wakeups a second. CPU 0 keeps its
+  millisecond floor (its tick polls the devices); the other CPUs' QoS and accounting visit comes
+  every fourth. The kicker now also kicks a CPU the moment its own timer is due, so a run of
+  chained blocks that has not reached an exit still gets the dispatcher's tick.
+  `hv_machine_kick_cpu` is the per-CPU form; the stats line says what it now counts
+  (`core/machine.c`, `host/vm.c`).
+- A due timer with interrupts masked keeps its block (from the cheap-exits work; the page-end
+  refill stays out). The fast path only reads the line: the first tick leaves, so the dispatcher
+  raises the line under the device lock as every timer event does, and a later fast resume while
+  the line is up keeps the block. Nothing here runs the timer model from inside a block, and
+  nothing here wakes the CPU it is running on (`core/dispatch.c`).
+
+### The ceiling on a Mac's memory is gone
+- The guard added at 89a9204 is removed: a start refused a Mac whose memory was more than the
+  device's, after an 8 GB iPad stalled before the guest's first instruction. The memory was not
+  the stall: the same build refused a 4 GB Mac too (`ac1fea5`), and what that build carried is
+  fixed above. The memory picker's own warning is the only limit again (`ios/Henge/SessionView.swift`).
+
+### The Install and Settings titles are the home page's, and the tab pill's glass is one step thicker
+- Install and Settings carried their titles in the navigation bar's large title, which
+  collapses on scroll and draws the bar's slab behind it. Both now draw the title as
+  content, centred, the way the home page's is (HomeView has always used an empty inline
+  bar) -- `DeskTitle` in Theme.swift -- and the bar stays empty, so scrolling never paints
+  it (`ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
+- The tab pill sits on the cards' own tone (a light gray page showed almost nothing through
+  the material alone), and it has no edge line: an outline is not what gives it a body. The
+  capsule's fill is `Desk.card`, the same in both appearances, like the cards beneath it
+  (`ios/Henge/HengeApp.swift`).
+
+### The translator's cheap exits: a page-end access costs a hit, a masked due timer keeps the block, and the 1 ms kicker stops waking every CPU
+- A refill refused to fill for an access the fast TLB check cannot pass -- one crossing into
+  the next page, or one sitting in a page's last 15 bytes -- and returned at once, so the
+  helper's own access walked the page tables on every execution: `hv_mmu_access`'s TLB-first
+  path found no entry. The refill fills the entry now, with a filled-already shortcut, so a
+  crossing access in a loop costs a hit instead of a walk. Page ends were the second-largest
+  slow-memory cause, 26-260K a second in the field log. The refill still returns 1: it never
+  claims the fast check passes for an access it cannot hold (`core/mmu.c`;
+  test_mem's 4 modes and test_mmu cover it).
+- `fast_resume` refused every time the CPU's own timer was due, masked or not, which was a
+  full dispatcher round trip per timer. A due timer with interrupts masked is a pending line,
+  exactly as in hardware: the line-only tick (`hv_timer_update`, which the ISR_EL1 read and
+  the WFE wait already run from guest context) now runs right there and the block keeps
+  running; the line stays raised until the guest unmasks, and the next fast resume after
+  that refuses through the interrupt check and the dispatcher delivers. Unmasked, the
+  interrupt is being taken now and the CPU still leaves (`core/dispatch.c`).
+- The 1 ms kicker woke all four vCPUs every millisecond: kick all 800-1000/s in the field
+  log, most of the platform's 27-31K idle wakeups a second, each kick an exit and a
+  dispatcher pass the CPU did not need. CPU 0 keeps the device-poll floor every millisecond;
+  the other CPUs need only the QoS and accounting visit, which every fourth millisecond is
+  plenty for -- their own timers and the requests other CPUs post reach the dispatcher
+  sooner. `hv_machine_kick_cpu` is the per-CPU form (`core/machine.c`, `host/vm.c`).
+- `test_trans_cache`'s fixtures honour TMPDIR (a sandboxed build machine has no writable
+  /tmp) and `test_bench` builds again: two locals it renamed mid-edit were redeclared in one
+  scope.
+
+### An eviction's scan runs with the guest, not under its stop
+- The scan that builds the list of exits chained into a segment reads each slot's placement site, an array
+  80 MB away, 100-260K times a segment. It ran in the stop-the-world visit that takes the segment out of
+  the hash, so its slice could become the longest stop the guest felt (15.1 ms in the 2026-12-11 field log).
+  The dispatcher now runs it under the translation lock with the guest running, in the same sliced visit as
+  the undo of the chains it finds; the stop keeps only the bookkeeping that must happen with every CPU parked.
+- `hv_evict_run` is the dispatcher's half. `hv_evict_blocks` keeps the inline scan for a caller with no
+  dispatcher (the tests), so both paths leave the same tables. Not built or run on a device here: the sandbox
+  has no arm64 toolchain; `tests/test_jit` compares the two paths.
+
+### A translation plan follows its bytes to another physical page
+- A plan was found by (VA, PA, flags), so a page that the guest mapped again at the same virtual address lost
+  its translation even when the bytes were identical. The cache now also indexes entries by (VA, flags) and
+  hashes the page with the entry's own length: the same bytes at the same VA are replayed on another physical
+  page when the plan's words carry no host pointer into a RAM region, and a different version of the page is
+  refused. A plan with such a pointer -- a fast memory access's literal, an offset into the region or its code
+  map -- names the page it was made in, so it is replayed only for that page; using it on another one would read
+  and write the wrong guest memory. The plan is still placed only at the VA it was translated for, because its
+  words name guest addresses; this does not make a cache from another boot usable when KASLR moved the VA.
+  `plan_is_relocatable` is the check in `replay_fill`; both the arena and the spill content paths use
+  it.
+- The spill file's directory is keyed the same way, so a replaced page finds its plan there too. Its version is
+  bumped, so an older file is made again rather than read with the old key.
+- Not built or run on a device: `tests/test_trans_cache` covers two content versions of one VA, another
+  physical page, a short buffer and another flags value, in the arena and in the spill.
+
+### Native touch: a parked command no longer holds the absent window, and the digitizer tells macOS it belongs to the machine
+- The helper's log now said every attempt died at the desktop-adoption wait ("screen 1:
+  no touch"), and the engine's log showed sessions expiring at five seconds while the
+  companion was mid-setup. Two things produced both shapes.
+  First, the long poll: a GET parked in `hv_native_touch_next`'s 250 ms wait is woken by
+  the enable itself, and that parked GET is the one carrying the new epoch with enabled
+  true -- but the "companion took the command" marker fired when the request arrived,
+  while touch was still off, so the session kept the five-second absent window and the
+  host timed it out under a helper that was still configuring, moving the epoch and
+  replugging the touchscreen with every attempt ("configuring USB touch", epochs 3..27).
+  The taking is now marked when the command is served, on the state the companion is
+  about to read.
+  Second, the adoption wait itself: the display's identity alone associates the digitizer,
+  but a screen only becomes touchable when the digitizer says it belongs to the machine,
+  the way a built-in touchscreen's does. The USB device never said so, so the desktop
+  received an event service with no touch to give and every setup died at the adoption
+  wait on a model with its own screen. The companion now writes `DisplayIntegrated`
+  beside `displayUUID` on the USB device as it publishes, before the event driver
+  matches, so its event service inherits it the way it inherits the UUID; the CoreHID
+  provider has always set this key on its virtual device
+  (`host/native_touch.c`, `tools/native-touch/USBTouchTransport.swift`).
+
+### Native touch: the setup window no longer hangs on a clock-tick comparison, the Mac's phase sentence travels with a failure, and the mapper reads every matching service
+- Which setup window a waiting session gets -- five seconds for a companion that never
+  takes the command, ninety for one that has -- was decided by `picked > started`. The
+  companion parked in the long poll is woken by the enable itself (reset_locked
+  broadcasts the condvar), so its taking the command can land in the same clock tick as
+  the enable: the comparison then read false, the session kept the five-second absent
+  window, timed out under a helper that was still configuring ("configuring USB touch"
+  again and again, the epoch moving on every attempt), and the app replugged the
+  touchscreen for ever. The decision is now an explicit `taken` flag
+  (`host/native_touch.c`). The flaky test that found it had also drifted from the code:
+  the Makefile's `-DHV_TOUCH_ABSENT_SECONDS`/`-DHV_TOUCH_SETUP_SECONDS` defines were
+  dead (the expire logic hardcoded 5.0/90.0 as the env fallbacks), so the absent-window
+  check was really waiting out five seconds; the defines are the defaults again, and the
+  expiry asserts wait against a deadline instead of trusting one sleep's length.
+- The pipe-transport revert (85b9c9f, kept when the per-phase windows came back in
+  1756670) also dropped two of 02f692c's fixes. The touchscreen mapping and its
+  association check read whichever IOHIDDevice or IOHIDEventService matched first; a
+  device that re-enumerates briefly leaves two, so a UUID that had landed on the live
+  device could be judged missing while the entry macOS was about to drop answered the
+  query -- and the setup died at "the touchscreen to attach" or "the display to
+  associate" on every attempt. Every match is considered now, and only a successful
+  write is required (`tools/native-touch/USBTouchTransport.swift`).
+- A failed setup carries the companion's own sentence about the phase that gave up with
+  its status: share.c forwards it to the engine's log (`hengevm: native touch: the Mac
+  says: …`), the command JSON carries it as `reason`, and the session's `native touch:`
+  line ends with the same words (`host/native_touch.c`, `host/share.c`,
+  `tools/henge-touch-agent.swift`, `ios/Henge/NativeTouchSession.swift`). The
+  desktop-adoption timeout names which screens reported multi-touch, so "adopted, but
+  the screen says it cannot be touched" is told apart from "the desktop has not adopted
+  it at all" without opening the Mac's helper.log.
+
 ### The scaled resolutions are HiDPI, and the model identifier follows the choice
 - The display's mode list now offers a ladder around the panel's native mode instead of one
   mode: the native one first (macOS's default) and the HiDPI backings of the scaled options

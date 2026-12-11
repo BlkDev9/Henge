@@ -2565,9 +2565,9 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
                "the cache's limits are the emitter's buffers");
 
 /* Phase 3, the reading half: fill the emitter's buffers from a cached plan instead of decoding and
-   emitting again. The caller matched the block's bytes (their hash), VA, PA and flags against the
-   entry, so a plan can never place code for a page that holds something else, and a block is only
-   replayed at the address it was translated for.
+   emitting again. The caller matched the block's bytes (their hash), VA and flags against the
+   entry (the physical page may differ), so a plan can never place code for a page that holds
+   something else, and a block is only replayed at the virtual address it was translated for.
 
    This does not place anything: the caller places what is in the buffer exactly as it places a
    fresh translation. It used to place here as well, and the caller placed the same words a second
@@ -2576,9 +2576,17 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    into the cache: a chain into another block's host address, which the next boot would replay and
    jump to. Returns 0 when the buffer now holds the plan, 1 when nothing is cached for it. */
 /* One plan into the emitter's buffers, wherever it came from: the arena this boot holds, or the spill
-   file that keeps what making room dropped. Both are placed by exactly the same code. */
-static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns) {
+   file that keeps what making room dropped. Both are placed by exactly the same code.
+   `from_pa` is the physical page the plan was made in: the block's own page for the exact lookups,
+   an entry's page for the content lookup, whose page holds the same bytes. A pool value that was a
+   host pointer is the region offset of a byte of a page, so a content hit moves it by the page
+   delta: the same byte of the same code at the new page. A value that names another page than the
+   plan's cannot be moved that way -- it is not this plan at the new page -- and refuses the hit. */
+static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa) {
     Emit *e = &E;
+    const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    const int moved = b->pa != from_pa;
+    const uint64_t delta = b->pa - from_pa; /* both pages are aligned: in-page offsets stay as they were */
     /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
        into this process's mappings again; a region this machine does not have means the plan is
        not for it. */
@@ -2589,8 +2597,27 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
         if (region >= (uint32_t)m->nram) return 1;
         const HvRam *r = &m->ram[region];
         if (!r->host) return 1;
-        e->pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + p->pool[k])
-                                    : (uint64_t)(uintptr_t)(r->host + p->pool[k]);
+        uint64_t off = p->pool[k];
+        if (moved) {
+            /* A code map is one byte a page, so its offset is a page index: 0 is the region's array
+               itself, which every page of it shares. Any other value names one page, and this plan
+               can only move when that page is the one it was made from and the new page is in the
+               same region (the delta is the region's). */
+            if (!(kind & 0x80u)) {
+                if (((r->pa + off) & ~page_mask) != (from_pa & ~page_mask)) return 1;
+                if (b->pa < r->pa || b->pa - r->pa >= r->size) return 1;
+                off += delta;
+            } else if (off == 0) {
+                e->pool[k] = (uint64_t)(uintptr_t)r->code_pages;
+                continue;
+            } else {
+                if (r->pa + (off << HV_TLB_PAGE_BITS) != from_pa) return 1;
+                if (b->pa < r->pa || b->pa - r->pa >= r->size) return 1;
+                off += delta >> HV_TLB_PAGE_BITS;
+            }
+        }
+        e->pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + off)
+                                    : (uint64_t)(uintptr_t)(r->host + off);
     }
     memcpy(e->hot, p->hot, (size_t)p->nhot * 4);
     memcpy(e->cold, p->cold, (size_t)p->pool_at * 4);
@@ -2615,9 +2642,23 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         if (entry->plan_len && entry->ninsns && entry->ninsns <= avail && entry->ninsns <= HV_MAX_BLOCK_INSNS &&
             hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
             HvTransCachePlan p;
-            if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 && use_plan(m, b, &p, entry->ninsns) == 0) {
+            if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 && use_plan(m, b, &p, entry->ninsns, b->pa) == 0) {
                 /* Something asked for these bytes again: what makes room keeps this plan. */
                 c->entries[idx].used = 1;
+                return 0;
+            }
+        }
+    }
+    /* The same VA and the same bytes, in another physical page: the plan holds no physical address,
+       so it still applies with its RAM pointers moved to the new page (use_plan). */
+    {
+        uint32_t ninsns = 0;
+        int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns);
+        if (cidx >= 0 && cidx != idx) {
+            HvTransCachePlan p;
+            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
+                use_plan(m, b, &p, ninsns, c->entries[cidx].pa) == 0) {
+                c->entries[cidx].used = 1;
                 return 0;
             }
         }
@@ -2628,7 +2669,18 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         HvTransCachePlan p;
         uint32_t ninsns = 0;
         if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns) == 0 &&
-            use_plan(m, b, &p, ninsns) == 0) {
+            use_plan(m, b, &p, ninsns, b->pa) == 0) {
+            c->spill_hits++;
+            if (m->stats_interval) m->stats.cache_spill++;
+            return 0;
+        }
+        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the physical page is not part
+           of the question there either: the record's own page moves the plan's RAM pointers. */
+        uint64_t spa = 0;
+        /* The locked form here would take c->lock again under hv_translate_replay's own hold:
+           the first block of a boot with a spill file never came back from it. */
+        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa) == 0 &&
+            use_plan(m, b, &p, ninsns, spa) == 0) {
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;

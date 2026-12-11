@@ -16,8 +16,21 @@ static size_t queued;
 static uint32_t epoch = 1;
 static int enabled, status;
 static double last_sender, last_helper, started, picked;
+static int taken; /* the companion has taken the command: the setup window, not the absent one */
 static HvNativeTouchUSB usb;
+/* The guest's account of why a setup failed. A status number says native touch is off;
+   this says which of the helper's four phases gave up, which is the one thing the
+   engine's log otherwise cannot tell apart (an unassociated touchscreen and a desktop
+   that never adopted it both end as the same device error). */
+static char reason[HV_TOUCH_REASON_MAX];
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+/* The windows may be set at build time (the timeout tests do) or at run time. */
+#ifndef HV_TOUCH_ABSENT_SECONDS
+#define HV_TOUCH_ABSENT_SECONDS 5.0
+#endif
+#ifndef HV_TOUCH_SETUP_SECONDS
+#define HV_TOUCH_SETUP_SECONDS 90.0
+#endif
 static double env_seconds(const char *name, double fallback) {
     const char *v = getenv(name);
     return v && atof(v) > 0 ? atof(v) : fallback;
@@ -26,7 +39,7 @@ static void reset_locked(void) {
     if (usb.connect) usb.connect(usb.context, 0);
     if (++epoch == 0) epoch = 1;
     queued = 0; memset(&current, 0, sizeof current);
-    started = last_sender = now(); last_helper = 0; picked = 0;
+    started = last_sender = now(); last_helper = 0; picked = 0; taken = 0;
     status = enabled ? HV_TOUCH_WAITING : HV_TOUCH_OFF;
     pthread_cond_broadcast(&changed);
 }
@@ -41,11 +54,15 @@ static void expire_locked(void) {
        command epoch 2..10, each setup dead at the four-second window). The window for a
        companion that has taken the command is long enough for its whole run; one that never
        takes it is absent rather than slow, and still says so promptly. Only the helper's own
-       reports keep a ready session alive. */
+       reports keep a ready session alive. Which window applies is a flag, not a picked>started
+       comparison: the companion parked in the long poll is woken by the enable itself, and its
+       taking can land in the same clock tick as the enable -- the comparison then read false,
+       the session kept the five-second absent window, timed out under a helper that was still
+       configuring, and the epoch moved on for ever. */
     if (enabled && ((status == HV_TOUCH_READY && (t-last_helper > 0.7 || t-last_sender > 0.7)) ||
-                    (status == HV_TOUCH_WAITING && t-(picked > started ? picked : started) >
-                        (picked > started ? env_seconds("HV_TOUCH_SETUP_SECONDS", 90.0)
-                                          : env_seconds("HV_TOUCH_ABSENT_SECONDS", 5.0))))) {
+                    (status == HV_TOUCH_WAITING && t-(taken ? picked : started) >
+                        (taken ? env_seconds("HV_TOUCH_SETUP_SECONDS", HV_TOUCH_SETUP_SECONDS)
+                               : env_seconds("HV_TOUCH_ABSENT_SECONDS", HV_TOUCH_ABSENT_SECONDS))))) {
         enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
     }
 }
@@ -90,6 +107,7 @@ void hv_native_touch_report(uint32_t generation, int value) {
     pthread_mutex_lock(&mutex); expire_locked();
     if (enabled && generation == epoch && value >= HV_TOUCH_READY && value <= HV_TOUCH_DEVICE) {
         last_helper = now(); if (status == HV_TOUCH_WAITING) last_sender = last_helper; status = value;
+        if (value == HV_TOUCH_READY) reason[0] = 0; /* it worked: last time's words are stale */
         if (value != HV_TOUCH_READY) {
             enabled = 0; queued = 0; memset(&current, 0, sizeof current);
             if (usb.connect) usb.connect(usb.context, 0);
@@ -100,13 +118,6 @@ void hv_native_touch_report(uint32_t generation, int value) {
 size_t hv_native_touch_next(char *json, size_t capacity) {
     if (capacity < 1024) return 0;
     pthread_mutex_lock(&mutex); expire_locked();
-    /* The companion taking the command is what tells a slow setup from an absent one: from
-       here the wait covers the guest's whole four-phase run. Said once, so the engine's log
-       says the companion reached the host at all. */
-    if (enabled && status == HV_TOUCH_WAITING && picked < started) {
-        picked = now();
-        fprintf(stderr, "hengevm: native touch: the Mac's companion took the command (epoch %u)\n", epoch);
-    }
     if (!queued) {
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 250000000;
@@ -114,11 +125,55 @@ size_t hv_native_touch_next(char *json, size_t capacity) {
         pthread_cond_timedwait(&changed, &mutex, &until); expire_locked();
     }
     if (queued) { current = queue[0]; memmove(queue, queue+1, (--queued)*sizeof(Frame)); }
+    /* The companion taking the command is what tells a slow setup from an absent one: from
+       here the wait covers the guest's whole four-phase run. Said once per epoch, so the
+       engine's log says the companion reached the host at all. The taking is marked when the
+       command is SERVED, not when the request arrived: the long poll above wakes on the
+       enable itself, so a GET that arrived while touch was off is the one that carries the
+       new epoch with enabled true -- marking it at arrival left the session on the absent
+       window, and the host timed it out at five seconds under a helper that was still
+       configuring, moving the epoch and replugging the touchscreen with every attempt. */
+    if (enabled && status == HV_TOUCH_WAITING && !taken) {
+        picked = now(); taken = 1;
+        fprintf(stderr, "hengevm: native touch: the Mac's companion took the command (epoch %u)\n", epoch);
+    }
     size_t n = (size_t)snprintf(json, capacity, "{\"version\":1,\"epoch\":%u,\"enabled\":%s,\"usb\":%s,\"contacts\":[", epoch, enabled ? "true" : "false", usb.connect ? "true" : "false");
     for (size_t i = 0; i < current.count; i++) n += (size_t)snprintf(json+n, capacity-n,
         "%s{\"id\":%u,\"x\":%.9f,\"y\":%.9f}", i ? "," : "", current.ids[i], current.x[i], current.y[i]);
-    n += (size_t)snprintf(json+n, capacity-n, "]}");
+    n += (size_t)snprintf(json+n, capacity-n, "]");
+    if (reason[0] && n + 12 < capacity) {
+        char quoted[HV_TOUCH_REASON_MAX * 2]; size_t q = 0;
+        for (size_t i = 0; reason[i] && q + 3 < sizeof quoted; i++) {
+            if (reason[i] == '"' || reason[i] == '\\') quoted[q++] = '\\';
+            quoted[q++] = reason[i];
+        }
+        quoted[q] = 0;
+        n += (size_t)snprintf(json+n, capacity-n, ",\"reason\":\"%s\"", quoted);
+    }
+    n += (size_t)snprintf(json+n, capacity-n, "}");
     pthread_mutex_unlock(&mutex); return n;
+}
+
+void hv_native_touch_reason(const char *text) {
+    pthread_mutex_lock(&mutex);
+    size_t n = 0;
+    /* One log line, so control bytes (a newline, a terminal escape) are dropped rather
+       than pasted into the engine's output. */
+    for (; text && *text && n + 1 < sizeof reason; text++) {
+        unsigned char ch = (unsigned char)*text;
+        if (ch < 0x20 || ch > 0x7e) continue;
+        reason[n++] = (char)ch;
+    }
+    reason[n] = 0;
+    pthread_mutex_unlock(&mutex);
+}
+
+const char *hv_native_touch_last_reason(void) {
+    static char copy[HV_TOUCH_REASON_MAX];
+    pthread_mutex_lock(&mutex);
+    memcpy(copy, reason, sizeof copy);
+    pthread_mutex_unlock(&mutex);
+    return copy;
 }
 
 void hv_native_touch_set_usb(const HvNativeTouchUSB *transport) {

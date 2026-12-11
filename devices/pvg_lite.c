@@ -181,6 +181,16 @@ static int builtin_display;
 
 void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
+/* The built-in display's signals and the mode ladder are what the 27-era driver reads (they were
+   decoded from macOS 27.2.1's kernelcache). The old one (macOS 14 Sonoma seen) reads the mode
+   count and fits the panel to a mode it cannot scan out, which drew black regions and missing
+   UI. A guest older than Sequoia runs that driver (it never sends command 0x44), so it keeps the
+   page the way it was before: the display left external, the native mode alone. The app names
+   such a guest with HV_DISPLAY_LEGACY=1, before the driver is met. */
+static int legacy_display(HvPvgLite *p) {
+    return p->old_driver || getenv("HV_DISPLAY_LEGACY") != NULL;
+}
+
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm) {
     display_mm_w = width_mm;
     display_mm_h = height_mm;
@@ -216,7 +226,7 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     /* +0x60: the display's flags. Bit 0: this is the Mac's own display (createDisplayAttributes
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
-    PUT32(0x60, builtin_display ? 1 : 0);
+    PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
     /* The mode list: the panel's native mode first (the first is macOS's default), then the
        HiDPI backings of the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
        width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
@@ -225,12 +235,15 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        mode). macOS offers each mode's half-size points as a HiDPI option of a built-in display,
        so the ladder gives Larger Text (2/3, 1/2) and More Space (6/5, 3/2) at twice their
        points; with the native mode alone, macOS's own options drew one-to-one and only the
-       default was HiDPI. */
+       default was HiDPI. The old driver keeps the native mode alone: it read one mode there
+       before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
+       the ladder's first entry is. */
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
         static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
-        for (size_t k = 0; k < sizeof scales / sizeof scales[0]; k++) {
+        size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
+        for (size_t k = 0; k < modes; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
             uint32_t w = display_w, h = display_h;
             if (scales[k][0] != 1 || scales[k][1] != 1) {
@@ -242,7 +255,7 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
             *(uint32_t *)(m + 4) = hz << 16;
             m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
         }
-        PUT32(0x208, sizeof scales / sizeof scales[0]); /* the mode count, read as a u16 */
+        PUT32(0x208, (uint32_t)modes); /* the mode count, read as a u16 */
     }
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
@@ -879,8 +892,9 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         break;
     case 0x122c: v = 1; break;
     case 0x1234: /* the display ports' connection types: two bits each, port 0 first
-                    (see hv_pvg_lite_set_builtin_display) */
-        v = builtin_display ? 1 : 0;
+                    (see hv_pvg_lite_set_builtin_display). The old driver keeps the
+                    external answer, like the page's flags above it. */
+        v = builtin_display && !legacy_display(p) ? 1 : 0;
         break;
     default:
         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];

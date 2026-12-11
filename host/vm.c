@@ -594,6 +594,7 @@ static void stop_refresh(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    unsigned kicks = 0;
     while (!atomic_load(&kicker_stopped)) {
         if (!any_cpu_active()) {
             pthread_mutex_lock(&kicker_mu);
@@ -607,10 +608,24 @@ static void *kicker_thread(void *unused) {
         }
         usleep(1000);
         if (any_cpu_active()) {
-            hv_machine_kick_all(&m);
-            static unsigned kicks;
+            /* CPU 0 keeps the device-poll floor every millisecond. The other CPUs need the QoS
+               and accounting visit, which every fourth millisecond is plenty for -- a kick a CPU
+               does not need is an exit and a dispatcher pass each, and four CPUs a thousand
+               times a second were most of the platform's idle wakeups (henge.log: kick all
+               800-1000/s, idle wakeups 27-31K/s). A CPU whose own timer has come due is kicked at
+               once: its timer is the dispatcher's to raise, and a run of chained blocks that has
+               not reached an exit would otherwise wait for the fourth. */
+            uint64_t now = mach_absolute_time();
+            int sample = !(++kicks & 3);
+            hv_machine_kick_cpu(&m, 0);
+            for (int i = 1; i < m.ncpus; i++) {
+                HvCpu *c = m.cpus[i];
+                if (c && (sample || (__atomic_load_n(&c->timer_due, __ATOMIC_RELAXED) &&
+                                     now >= __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED))))
+                    hv_machine_kick_cpu(&m, i);
+            }
             /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
-            if ((m.stats_interval || m.qos.on) && !(++kicks & 3)) hv_proc_sample_all(&m);
+            if ((m.stats_interval || m.qos.on) && sample) hv_proc_sample_all(&m);
         }
     }
     return NULL;

@@ -1108,15 +1108,41 @@ static int serve_henge(Conn *c, Request *r) {
         return respond(c, r, 200, "OK", "Content-Type: application/json\r\n", json, n);
     }
     if (!strcmp(what, "native-touch") && !strcmp(r->method, "PUT")) {
-        if (r->chunked || r->length < 0 || r->length > 64) { r->close = 1; return respond_empty(c, r, 400, "Bad Request"); }
+        if (r->chunked || r->length < 0 || r->length > 224) { r->close = 1; return respond_empty(c, r, 400, "Bad Request"); }
         size_t length; char *body = body_small(c, r, &length);
         unsigned generation; int state; char extra;
         if (!body) return -1;
-        int valid = sscanf(body, "%u %d %c", &generation, &state, &extra) == 2 &&
+        int valid = sscanf(body, "%u %d %c", &generation, &state, &extra) >= 2 &&
                     state >= HV_TOUCH_READY && state <= HV_TOUCH_DEVICE;
+        /* A failure may carry the helper's own sentence about the phase that gave up,
+           after the two numbers. It is the only account of what happened inside the
+           guest, so it goes to the log rather than being dropped with the body. */
+        const char *said = NULL;
+        if (valid) {
+            const char *at = body;
+            for (int field = 0; field < 2 && *at; field++) {
+                if (field) while (*at == ' ') at++;
+                while (*at && *at != ' ') at++;
+            }
+            while (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n') at++;
+            if (*at >= ' ' && *at <= '~') said = at;
+        }
+        char note[HV_TOUCH_REASON_MAX]; size_t note_length = 0;
+        for (; said && *said && note_length + 1 < sizeof note; said++) {
+            if (*said == '\r' || *said == '\n') break;
+            note[note_length++] = *said;
+        }
+        note[note_length] = 0;
         free(body);
         if (!valid) return respond_empty(c, r, 400, "Bad Request");
+        /* A failure ends the session, so the helper's retries carry an epoch that has moved
+           on. Only the report that applies is worth a line: the rest would repeat it. */
+        int applies = generation == hv_native_touch_epoch();
         hv_native_touch_report(generation, state);
+        if (note_length && applies) {
+            hv_native_touch_reason(note);
+            fprintf(stderr, "hengevm: native touch: the Mac says: %s (gen %u)\n", note, generation);
+        }
         return respond_empty(c, r, 204, "No Content");
     }
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);

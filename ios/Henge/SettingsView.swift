@@ -65,144 +65,156 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("JIT") {
-                    LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
-                    Picker("Method", selection: $jit.method) {
-                        ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
-                    }
-                    Text(methodNote)
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button("Set up JIT") { jit.showSetup = true }
-                    Toggle("Turn on JIT when Henge opens", isOn: $jitAtLaunch)
-                    if jitAtLaunch {
-                        Text("Henge connects LocalDevVPN first when it is off, and comes back.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("Code region", value: codeRegionText)
-                }
-                .listRowBackground(Desk.card)
-                Section("Memory") {
-                    LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
-                    LabeledContent("Henge's limit", value: memoryLimitText)
-                    LabeledContent("Free for Henge", value: freeMemoryText)
-                    Text(Entitlements.increasedMemory
-                         ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
-                         : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .listRowBackground(Desk.card)
-                Section {
-                    NavigationLink("Keyboard", value: Page.keyboard)
-                }
-                .listRowBackground(Desk.card)
-                Section("The Mac's Pointer") {
-                    Picker("Mac sees", selection: $macPointer) {
-                        Text("Magic Trackpad 2").tag(MacPointer.trackpad)
-                        Text("Touch screen").tag(MacPointer.touchscreen)
-                    }
-                    .pickerStyle(.menu)
-                    if macPointer == .touchscreen {
-                        Text("macOS reads the fingers as a touch screen. A tap clicks where it lands.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    } else {
-                        Text("A Magic Trackpad 2: two fingers scroll, and the Mac's gestures work.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Text("Applies the next time a Mac starts.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Native touch", isOn: $nativeTouch)
-                    Text("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once the Mac's sharing helper is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .listRowBackground(Desk.card)
-                if Device.isPad {
-                    Section("Mouse and Trackpad") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Pointer speed")
-                            Slider(value: $mouseSpeed, in: 0.5...3)
+            VStack(spacing: 0) {
+                // The title lives in the content, as the home page's does, and outside the Form
+                // so the Form's own top inset cannot move it: every page's title starts at the
+                // same height below the tab pill.
+                DeskTitle("Settings")
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                Form {
+                    Section("JIT") {
+                        LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
+                        Picker("Method", selection: $jit.method) {
+                            ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
                         }
-                        HardwareScrollPicker()
-                        Toggle("Reverse scrolling", isOn: $reverseScrolling)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Scroll speed")
-                            Slider(value: $scrollSpeed, in: 0.1...1.5)
-                        }
-                        Toggle("Swap physical right and middle buttons", isOn: $swapMouseButtons)
-                        Text("Only enable this if your physical mouse's right and middle buttons are reversed in the Mac. Touch controls stay unchanged. Restart the Mac session to apply.")
+                        Text(methodNote)
                             .font(.footnote).foregroundStyle(.secondary)
-                        Text("A Magic Keyboard or a Bluetooth mouse moves the Mac's pointer. Pointer speed changes apply the next time a Mac starts; scroll speed changes apply immediately.")
+                        Button("Set up JIT") { jit.showSetup = true }
+                        Toggle("Turn on JIT when Henge opens", isOn: $jitAtLaunch)
+                        if jitAtLaunch {
+                            Text("Henge connects LocalDevVPN first when it is off, and comes back.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        LabeledContent("Code region", value: codeRegionText)
+                    }
+                    .listRowBackground(Desk.card)
+                    Section("Memory") {
+                        LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
+                        LabeledContent("Henge's limit", value: memoryLimitText)
+                        LabeledContent("Free for Henge", value: freeMemoryText)
+                        Text(Entitlements.increasedMemory
+                             ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
+                             : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     .listRowBackground(Desk.card)
-                }
-                if !Device.isPad {
-                    Section("Trackpad") {
-                        Picker("Input mode", selection: $inputMode) {
-                            Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
-                            Text("Volume buttons").tag(VolumeClicks.InputMode.volumeButtons)
+                    Section {
+                        NavigationLink("Keyboard", value: Page.keyboard)
+                    }
+                    .listRowBackground(Desk.card)
+                    Section("The Mac's Pointer") {
+                        Picker("Mac sees", selection: $macPointer) {
+                            Text("Magic Trackpad 2").tag(MacPointer.trackpad)
+                            Text("Touch screen").tag(MacPointer.touchscreen)
                         }
                         .pickerStyle(.menu)
-                        if inputMode == .volumeButtons {
-                            Picker("Button mode", selection: $volumeMode) {
-                                Text("Delay hold").tag(VolumeClicks.Mode.delayHold)
-                                Text("Tap then drag").tag(VolumeClicks.Mode.tapThenDrag)
-                                Text("Camera intercept").tag(VolumeClicks.Mode.intercept)
-                            }
-                            .pickerStyle(.menu)
-                            Toggle("Swap buttons", isOn: $swapButtons)
+                        if macPointer == .touchscreen {
+                            Text("macOS reads the fingers as a touch screen. A tap clicks where it lands.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Text("A Magic Trackpad 2: two fingers scroll, and the Mac's gestures work.")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
+                        Text("Applies the next time a Mac starts.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Toggle("Native touch", isOn: $nativeTouch)
+                        Text("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once the Mac's sharing helper is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     .listRowBackground(Desk.card)
-                }
-                Section("Performance") {
-                    Picker("Mac refresh rate", selection: $refreshRate) {
-                        Text("30 Hz").tag(30)
-                        Text("60 Hz").tag(60)
-                        Text("120 Hz").tag(120)
+                    if Device.isPad {
+                        Section("Mouse and Trackpad") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Pointer speed")
+                                Slider(value: $mouseSpeed, in: 0.5...3)
+                            }
+                            HardwareScrollPicker()
+                            Toggle("Reverse scrolling", isOn: $reverseScrolling)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Scroll speed")
+                                Slider(value: $scrollSpeed, in: 0.1...1.5)
+                            }
+                            Toggle("Swap physical right and middle buttons", isOn: $swapMouseButtons)
+                            Text("Only enable this if your physical mouse's right and middle buttons are reversed in the Mac. Touch controls stay unchanged. Restart the Mac session to apply.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            Text("A Magic Keyboard or a Bluetooth mouse moves the Mac's pointer. Pointer speed changes apply the next time a Mac starts; scroll speed changes apply immediately.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        .listRowBackground(Desk.card)
                     }
-                    .pickerStyle(.segmented)
-                    Toggle("Faster disk writes", isOn: $fastFlush)
-                    Toggle("Quicker wake from idle", isOn: $wfiSpin)
-                    Toggle("Grouped memory accesses", isOn: $groups)
-                    Toggle("Superblocks (experimental)", isOn: $superblocks)
-                    Picker("Code cache", selection: $codeCacheMB) {
-                        Text("512 MB").tag(512)
-                        Text("1 GB").tag(1024)
-                        Text("1.5 GB").tag(1536)
+                    if !Device.isPad {
+                        Section("Trackpad") {
+                            Picker("Input mode", selection: $inputMode) {
+                                Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
+                                Text("Volume buttons").tag(VolumeClicks.InputMode.volumeButtons)
+                            }
+                            .pickerStyle(.menu)
+                            if inputMode == .volumeButtons {
+                                Picker("Button mode", selection: $volumeMode) {
+                                    Text("Delay hold").tag(VolumeClicks.Mode.delayHold)
+                                    Text("Tap then drag").tag(VolumeClicks.Mode.tapThenDrag)
+                                    Text("Camera intercept").tag(VolumeClicks.Mode.intercept)
+                                }
+                                .pickerStyle(.menu)
+                                Toggle("Swap buttons", isOn: $swapButtons)
+                            }
+                            Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        .listRowBackground(Desk.card)
                     }
-                    Text("A bigger code cache empties less often and takes more memory (about 1.75 times its size in MB); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Text("macOS draws a frame for every refresh: 30 Hz leaves the most of the emulated CPU to apps, at the cost of choppier animation; 60/120 Hz is smoother. Faster disk writes order them without waiting for a full sync; a sudden power loss could lose the last ones. Quicker wake keeps an idle CPU watching for work for 50 µs, at some battery cost. Grouped memory accesses check a page once for several accesses next to each other, at the cost of a little more code. Superblocks let translated code run past conditional branches. Changes apply the next time a Mac starts.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    NavigationLink("Engine settings") { EngineSettingsView() }
-                }
-                .listRowBackground(Desk.card)
-                Section("Instant Resume") {
-                    Toggle("Resume where you left off", isOn: $instantResume)
-                    Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .listRowBackground(Desk.card)
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(DeskAppearance.allCases) { Text($0.title).tag($0) }
+                    Section("Performance") {
+                        Picker("Mac refresh rate", selection: $refreshRate) {
+                            Text("30 Hz").tag(30)
+                            Text("60 Hz").tag(60)
+                            Text("120 Hz").tag(120)
+                        }
+                        .pickerStyle(.segmented)
+                        Toggle("Faster disk writes", isOn: $fastFlush)
+                        Toggle("Quicker wake from idle", isOn: $wfiSpin)
+                        Toggle("Grouped memory accesses", isOn: $groups)
+                        Toggle("Superblocks (experimental)", isOn: $superblocks)
+                        Picker("Code cache", selection: $codeCacheMB) {
+                            Text("512 MB").tag(512)
+                            Text("1 GB").tag(1024)
+                            Text("1.5 GB").tag(1536)
+                        }
+                        Text("A bigger code cache empties less often and takes more memory (about 1.75 times its size in MB); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Text("macOS draws a frame for every refresh: 30 Hz leaves the most of the emulated CPU to apps, at the cost of choppier animation; 60/120 Hz is smoother. Faster disk writes order them without waiting for a full sync; a sudden power loss could lose the last ones. Quicker wake keeps an idle CPU watching for work for 50 µs, at some battery cost. Grouped memory accesses check a page once for several accesses next to each other, at the cost of a little more code. Superblocks let translated code run past conditional branches. Changes apply the next time a Mac starts.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        NavigationLink("Engine settings") { EngineSettingsView() }
                     }
-                    .pickerStyle(.segmented)
-                    Text("System follows the \(Device.name)'s Light or Dark setting. Henge stays dark while a Mac is running.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    .listRowBackground(Desk.card)
+                    Section("Instant Resume") {
+                        Toggle("Resume where you left off", isOn: $instantResume)
+                        Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .listRowBackground(Desk.card)
+                    Section("Appearance") {
+                        Picker("Appearance", selection: $appearance) {
+                            ForEach(DeskAppearance.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        Text("System follows the \(Device.name)'s Light or Dark setting. Henge stays dark while a Mac is running.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .listRowBackground(Desk.card)
+                    Section("Log") {
+                        ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
+                    }
+                    .listRowBackground(Desk.card)
                 }
-                .listRowBackground(Desk.card)
-                Section("Log") {
-                    ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
-                }
-                .listRowBackground(Desk.card)
+                .scrollContentBackground(.hidden)
+                .background(Desk.page)
             }
-            .scrollContentBackground(.hidden)
             .background(Desk.page)
-            .navigationTitle("Settings")
+            // The same empty bar the home page keeps above its title: this is what puts
+            // every page's title at the same height below the tab pill.
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
             .navigationDestination(for: Page.self) { page in
                 switch page {
                 case .keyboard: KeyboardSettingsView()
@@ -233,5 +245,6 @@ private struct KeyboardSettingsView: View {
         .scrollContentBackground(.hidden)
         .background(Desk.page)
         .navigationTitle("Keyboard")
+        .toolbar(.visible, for: .navigationBar) /* the page it was pushed from hides it */
     }
 }

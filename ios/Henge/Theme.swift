@@ -9,6 +9,8 @@ enum Desk {
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
     static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
     static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
+    /// The tab pill: the cards' tone, a hair off it, so the pill reads as its own surface.
+    static let pill = tone(light: (250, 251, 254), dark: (27, 29, 37))
     static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
@@ -77,11 +79,13 @@ struct WindowStyle: UIViewRepresentable {
 }
 
 extension View {
-    /// The material under controls floating over a Mac's screen: the pre-26 thin material,
+    /// The material under controls floating over content: the pre-26 thin material,
     /// deliberately, on every OS — Liquid Glass kept out of the Desk. (It used to take
-    /// `glassEffect` where the iOS 26 SDK had it; it does not any more.)
+    /// `glassEffect` where the iOS 26 SDK had it; it does not any more.) The session's
+    /// floating overlays take it; the tab pill takes the cards' tone instead, so a light
+    /// page still shows it.
     @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
-        background(.ultraThinMaterial, in: shape)
+        background(.thinMaterial, in: shape)
     }
 
     /// Keeps a page's content a readable width on a big screen.
@@ -155,6 +159,22 @@ struct DeskHeading: View {
             .padding(.horizontal, 18)
             .padding(.top, 18)
             .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A page's title, drawn as content rather than carried by the navigation bar: the bar
+/// stays empty (inline, no text), which is what keeps scrolling from drawing its slab.
+/// It is laid out exactly as the home page's title is, so every page's title starts at
+/// the same height: a leading 8 on the page's own 16, and no padding above it.
+struct DeskTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title)
+            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+            .foregroundStyle(Desk.text)
+            .padding(.leading, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

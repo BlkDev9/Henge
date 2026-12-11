@@ -99,7 +99,7 @@ typedef struct HvStats {
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
-    uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
+    uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all and the kicker's per-CPU kicks, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
     uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
     uint64_t sync_len[4], sync_len_ticks[4]; /* those waits by length: under 10 us, 100 us, 1 ms, longer */
     uint64_t sync_probe[4];            /* a wait 100 us long looks at the other CPU: thread off a core, on one, mid walk, mid cache fill */
@@ -451,6 +451,8 @@ typedef struct HvMachine {
     int evict_hurry;             /* the writer found no room (hv_translate's `evict`): the guest cannot place a block until
                                     the segment is handed over, so the slices' gaps have nothing to let run and the next
                                     visit does the rest in one go. Set by the translator, read by hv_evict_blocks. */
+    int evict_background;        /* the dispatcher runs the scan with the guest running (evict_unchain_now); 0: the caller
+                                    drives it inline, as the tests do (hv_evict_blocks). Set by run_loop. */
     /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
     uint32_t block_chunk, nblock_chunks, free_chunk_head;
     uint16_t *chunk_len, *chunk_seg;
@@ -657,6 +659,9 @@ void hv_big_unlock(HvMachine *m);
 void hv_big_yield(HvMachine *m);
 /* Make every CPU leave its block at the next exit. */
 void hv_machine_kick_all(HvMachine *m);
+/* The same exit request, one CPU (the 1 ms kicker keeps CPU 0's device-poll floor
+   while the other CPUs need only a QoS and accounting visit). */
+void hv_machine_kick_cpu(HvMachine *m, int i);
 /* Publish a terminal reason, then wake all CPUs, including CPU_OFF waits.
    A later host stop must not overwrite the guest's shutdown/panic reason. */
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);

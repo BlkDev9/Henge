@@ -248,6 +248,7 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     m->evict_slots_at = 0;
     m->evict_slots_n = m->seg_slots_len[seg];
     m->evict_poison = poison_on();
+    __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED); /* the dispatcher may scan at once */
     /* Optimistic, unless the writer is already at the ring's end: then it cannot place a block until this eviction hands
        the segment over, so there is nothing for a gap to let run (evict_hurry). */
     {
@@ -551,11 +552,13 @@ void hv_evict_blocks(HvMachine *m) {
     /* An eviction's visits build its work list first (evict_scan), then undo the chains it names (evict_unchain),
        then free the segment's own slots (evict_drain). Each takes what is left of this visit's slice; the guest runs
        until the next visit is due in between. */
-    if (m->evict_state == 1 && !m->evict_scan_done) evict_scan(m, deadline, gap);
-    /* The dispatcher undoes the chains with the guest running (evict_unchain_now); a caller that drives this itself
-       (the tests) has no dispatcher, so it is finished here. Only the slot reclaim needs every CPU parked. */
-    if (m->evict_state == 1 && m->evict_scan_done && (!deadline || mach_absolute_time() < deadline))
-        evict_unchain(m, deadline, gap);
+    if (!m->evict_background) {
+        if (m->evict_state == 1 && !m->evict_scan_done) evict_scan(m, deadline, gap);
+        /* The dispatcher undoes the chains with the guest running (evict_unchain_now); a caller that drives this itself
+           (the tests) has no dispatcher, so it is finished here. Only the slot reclaim needs every CPU parked. */
+        if (m->evict_state == 1 && m->evict_scan_done && (!deadline || mach_absolute_time() < deadline))
+            evict_unchain(m, deadline, gap);
+    }
     if (m->evict_state == 2 && (!deadline || mach_absolute_time() < deadline)) evict_drain(m, deadline, gap);
     uint64_t dt = mach_absolute_time() - t0;
     m->stats.evict_ticks += dt;
@@ -575,7 +578,7 @@ static void request_evict(HvMachine *m) {
    and leaves by its stub, where the exit is translated afresh. Only the slot reclaim (evict_drain) needs every CPU
    parked. The translation lock is the one stop_the_world took; taken with a try so a CPU mid-publish is not waited on. */
 static void evict_unchain_now(HvMachine *m) {
-    if (m->evict_state != 1 || !m->evict_scan_done) return;
+    if (m->evict_state != 1) return;
     /* A full flush drops everything this would walk; let it have the CPUs first. */
     if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) return;
@@ -585,11 +588,23 @@ static void evict_unchain_now(HvMachine *m) {
     uint64_t slice = hurry ? 0 : (uint64_t)m->evict_slice_us * 24u;
     uint64_t deadline = slice ? t0 + slice : 0;
     m->stats.evict_slices++;
+    /* The scan reads each chained slot's placement site, an array 80 MB away, 100-260K times a segment. It ran in
+       the stop the ring began with (15.1 ms longest in the 2026-12-11 field log); here it runs under the translation
+       lock with the guest running, in the same slice as the chains it finds. Nothing can add a bit to the bitmap
+       meanwhile: the segment's blocks are already out of the hash and no chain can be made into them. */
+    if (!m->evict_scan_done) {
+        evict_scan(m, deadline, hurry ? 0u : m->evict_gap_us);
+        if (m->evict_state != 1 || !m->evict_scan_done) goto out; /* the scan used the slice */
+        if (deadline && mach_absolute_time() >= deadline) goto out;
+    }
     evict_unchain(m, deadline, hurry ? 0u : m->evict_gap_us);
+out:
     m->stats.evict_ticks += mach_absolute_time() - t0;
     pthread_mutex_unlock(&m->tr_mu);
     if (m->evict_state == 2) request_evict(m); /* the slot reclaim does need the stop */
 }
+
+void hv_evict_run(HvMachine *m) { evict_unchain_now(m); }
 
 /* Parked: not running guest code, nor using its TLB, so other CPUs need not
    wait for it (TLBIs, a flush). It catches up with requests on the way back. */
@@ -1032,7 +1047,18 @@ static void *fast_resume(HvCpu *cpu) {
         return NULL;
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[3]++; return NULL; }
+    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
+        /* A due timer with interrupts masked is a pending line, exactly as in hardware, and the
+           block keeps running while that line is up: it stays raised until the guest unmasks, and
+           the interrupt check above then sends the dispatcher to deliver it. The first tick still
+           leaves -- raising the line is the dispatcher's tick, under the device lock, as every
+           timer event is, and the fast path only reads what that tick left. Unmasked, the
+           interrupt is being taken now: leave. */
+        if (!(cpu->daif & HV_PSTATE_I) || !p->irq_line) {
+            if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[3]++;
+            return NULL;
+        }
+    }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
@@ -1538,7 +1564,7 @@ static void print_stats(HvCpu *cpu) {
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s (nothing monitored %.0f/s, ISR_EL1 polls %.0f/s); exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n",
                 RATE(wfe_waits), RATE(wfe_idle), RATE(isr_waits), RATE(chained_early), RATE(fast_resumes));
-        fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
+        fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kicker %.0f (exit requests, one CPU each since the staggered kicker), own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
@@ -1881,12 +1907,13 @@ static int run_loop(HvCpu *cpu, int one) {
     uint32_t chain_flags = 0;
     uint32_t last_reason = HV_EXIT_BRANCH;
     hv_self = cpu;
+    m->evict_background = 1; /* the dispatcher scans and unchains between guest runs; not in the stop */
     unpark(cpu);
     for (;;) {
         /* An eviction the guest has been let run during (hv_evict_blocks): when its next visit is due, ask for it.
            With none in flight, ask for one as soon as the writer is in the last segment it may use, so that it is a
            segment's filling ahead of the room being needed (hv_jit_evict_due) and the work can be spread over it. */
-        if (m->evict_state == 1 && m->evict_scan_done) {
+        if (m->evict_state == 1) {
             if (!m->evict_resume_at || mach_absolute_time() >= m->evict_resume_at) evict_unchain_now(m);
         } else if (m->evict_state ? mach_absolute_time() >= m->evict_resume_at : hv_jit_evict_due(&m->jit)) {
             request_evict(m);

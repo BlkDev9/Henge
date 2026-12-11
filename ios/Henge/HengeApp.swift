@@ -49,17 +49,20 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            ZStack {
-                page(HomeView(running: $running, tab: $tab), .macs)
-                page(InstallView(), .install)
-                page(SettingsView(), .settings)
+            // The pill holds its own row instead of floating over the pages: a page's title
+            // then starts below it by construction, whatever its navigation bar does. iPad
+            // keeps the pill on top, iPhone at the bottom.
+            VStack(spacing: 0) {
+                if Device.isPad { tabBar }
+                ZStack {
+                    page(HomeView(running: $running, tab: $tab), .macs)
+                    page(InstallView(), .install)
+                    page(SettingsView(), .settings)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !Device.isPad { tabBar.padding(.bottom, 4) }
             }
-            // The pill as an inset, not a bar: content ends above it instead of being cut, the
-            // page runs behind it, and iPhone holds it at the bottom while iPad keeps it on top.
-            .safeAreaInset(edge: Device.isPad ? .top : .bottom) {
-                tabBar
-                    .padding(.bottom, Device.isPad ? 0 : 4)
-            }
+            .background(Desk.page.ignoresSafeArea())
             if let running {
                 SessionView(mac: running) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
@@ -118,21 +121,28 @@ struct RootView: View {
             .tint(Desk.accentLight)
     }
 
-    /// The tabs: a floating pill of the three, reading as the Desk's own glass.
+    /// The tabs: a pill of the three, on the cards' tone.
     private var tabBar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
                 Button {
                     withAnimation(reduceMotion ? nil : DeskMotion.panel) { tab = t }
                 } label: {
+                    // One weight for every label: a weight that stepped to semibold on the chosen
+                    // tab widened it, and the hidden copy that held the width back made each
+                    // pill's inner padding a different size. Colour alone says which is chosen.
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
                         Text(t.title)
+                            .font(.system(size: 14, weight: .semibold))
                     }
-                    .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
+                    // The symbols do not all have the same height at this size, so the Macs pill
+                    // was shorter than the other two and the bar's padding round it looked
+                    // bigger. One height for every label makes every capsule the same size.
+                    .frame(height: 20)
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 6)
                     .background(tab == t ? Desk.accentLight.opacity(0.14) : Color.clear, in: Capsule())
                     .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
                 }
@@ -140,10 +150,13 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
-        .padding(4)
-        // Glass over what scrolls beneath: readable over the title a page carries up, without
-        // the black slab the bar used to be (the material is this pill's size, not the row's).
-        .deskGlass(in: Capsule())
+        // The same 4 points between the pills as at the bar's two ends: no pill gets a
+        // different gap from its neighbours.
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+        // The cards' tone, a hair off it, in both appearances: on a light page the thin material
+        // alone left the capsule almost invisible, and an edge line is not what gives it a body.
+        .background(Desk.pill, in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }
