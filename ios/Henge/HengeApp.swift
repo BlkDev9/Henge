@@ -127,9 +127,18 @@ struct RootView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                        Text(t.title)
+                        // The chosen tab's semibold copy reserves the width underneath, so
+                        // switching never reshapes the row: the weight change would otherwise
+                        // widen the text and nudge its neighbours.
+                        ZStack {
+                            Text(t.title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .hidden()
+                                .accessibilityHidden(true)
+                            Text(t.title)
+                                .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
+                        }
                     }
-                    .font(.system(size: 14, weight: tab == t ? .semibold : .regular))
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 7)
@@ -143,9 +152,7 @@ struct RootView: View {
         .padding(4)
         // Glass over what scrolls beneath: readable over the title a page carries up, without
         // the black slab the bar used to be (the material is this pill's size, not the row's).
-        // One step thicker than the session's glass: a white card scrolling under left the
-        // labels unreadable through ultra-thin.
-        .deskGlass(in: Capsule(), thick: true)
+        .deskGlass(in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }

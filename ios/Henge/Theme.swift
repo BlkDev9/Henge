@@ -79,12 +79,11 @@ struct WindowStyle: UIViewRepresentable {
 extension View {
     /// The material under controls floating over content: the pre-26 thin material,
     /// deliberately, on every OS — Liquid Glass kept out of the Desk. (It used to take
-    /// `glassEffect` where the iOS 26 SDK had it; it does not any more.)
-    /// `thick` takes the step up in opacity for a control whose text must survive a white
-    /// card scrolling beneath it (the tab pill); the session's overlays sit on a Mac's dark
-    /// screen and keep the quieter glass.
-    @ViewBuilder func deskGlass<S: Shape>(in shape: S, thick: Bool = false) -> some View {
-        background(thick ? AnyShapeStyle(Material.thin) : AnyShapeStyle(Material.ultraThin), in: shape)
+    /// `glassEffect` where the iOS 26 SDK had it; it does not any more.) The tab pill and
+    /// the session's floating overlays take the same glass, so one thickness is what the
+    /// interface floats on everywhere.
+    @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
+        background(.thinMaterial, in: shape)
     }
 
     /// Keeps a page's content a readable width on a big screen.

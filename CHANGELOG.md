@@ -6,6 +6,31 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The tab pills keep their width, and one glass under everything that floats
+- Switching tabs widened the chosen pill's label (the weight steps to semibold) and nudged its
+  neighbours. Each label now sits over a hidden semibold copy of itself that reserves the width
+  (`ios/Henge/HengeApp.swift`).
+- The session's floating overlays took the quieter ultra-thin glass where the tab pill had taken
+  thin; the Desk now floats everything on one material (`ios/Henge/Theme.swift`).
+
+### A content-addressed replay may only place a plan with no RAM pointer in its pool
+- The content lookup from 6a007bc finds the same VA and bytes at another physical page, but
+  `use_plan` resolves a plan's RAM pool values as the region's base plus the offset recorded for
+  the page the plan was made from: replayed at another page, the emitted code's baked data pointer
+  and its code-map guard would name the old page -- memory the guest has since released. The
+  exact lookup never had this (its PA matched). A content hit now passes a plan with any RAM pool
+  kind by and translates fresh; the exact lookups keep them (`core/translate.c`).
+
+### The 1 ms kicker stops waking every CPU, and a masked due timer keeps its block
+- A kick a CPU does not need is an exit and a dispatcher pass each, and four CPUs a thousand
+  times a second were most of the platform's 27-31K idle wakeups a second. CPU 0 keeps its
+  millisecond floor; the other CPUs' QoS and accounting visit comes every fourth, which their
+  own timers and the requests other CPUs post reach far sooner. `hv_machine_kick_cpu` is the
+  per-CPU form; the stats line says what it now counts (`core/machine.c`, `host/vm.c`).
+- The masked due timer keeping its block is re-landed from the cheap-exits work (as the kicker
+  was; the page-end refill stays out). They live in one commit, so a boot that breaks again
+  bisects at the commit before them (`core/dispatch.c`).
+
 ### A Mac whose memory is beyond the device's says so instead of freezing the boot
 - An 8 GB iPad running a 12 GB Mac hung before the guest's first instruction, silently and
   on every attempt (henge.log, two boots, both silent at the same line): the Mac's memory
