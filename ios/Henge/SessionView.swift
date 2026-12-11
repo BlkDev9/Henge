@@ -46,6 +46,8 @@ struct SessionView: View {
     @AppStorage("henge.tips.stillWallpaperShown") private var stillWallpaperTipShown = false
     @State private var showWallpaperTip = false
     @State private var confirmStop = false
+    @State private var shuttingDown = false
+    @State private var confirmForce = false
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
@@ -125,6 +127,10 @@ struct SessionView: View {
                     pausingCard(full)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
                 }
+                if shuttingDown {
+                    shuttingDownCard(full)
+                        .transition(.opacity)
+                }
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -161,9 +167,15 @@ struct SessionView: View {
         .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
         .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Pause Instead") { pauseTapped() }
-            Button("Shut Down", role: .destructive) { finish() }
+            Button("Shut Down") { shutDown() }
         } message: {
-            Text("Shutting down turns the Mac off at once; anything not saved on it is lost. Pausing saves it as it is, to pick up where you left off.")
+            Text("macOS will shut down and save its own state, so the next start is clean. Henge asks before it turns the Mac off by force. Pausing saves the Mac as it is, to pick up where you left off.")
+        }
+        .confirmationDialog("The Mac did not shut down", isPresented: $confirmForce, titleVisibility: .visible) {
+            Button("Force Shut Down", role: .destructive) { forceShutDown() }
+            Button("Cancel", role: .cancel) { shuttingDown = false }
+        } message: {
+            Text("macOS is still running. Force shut down turns it off at once; anything not saved on it is lost.")
         }
         .alert(pauseTitle, isPresented: showingPauseError) {
             Button("OK", role: .cancel) {}
@@ -206,7 +218,7 @@ struct SessionView: View {
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
             if phase == .inactive && !pausing { InstantResume.pause() }
-            if phase == .background && bootRAM > 0 && !pausing { InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) }
+            if phase == .background && bootRAM > 0 && !pausing && !shuttingDown { InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) }
         }
         .onChange(of: showDetails) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
@@ -291,7 +303,7 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
+    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
@@ -306,6 +318,8 @@ struct SessionView: View {
         if pausing { tag |= 1 << 6 }
         if state == 2 { tag |= 1 << 7 }
         if error != nil { tag |= 1 << 8 }
+        if shuttingDown { tag |= 1 << 9 }
+        if confirmForce { tag |= 1 << 10 }
         return tag
     }
 
@@ -850,6 +864,45 @@ struct SessionView: View {
         if state == 1 { confirmStop = true } else { close() }
     }
 
+    /// Asks macOS to shut down with its virtual power button. macOS closes its apps and flushes
+    /// its disks itself, so the next start has no unexpected-shutdown note to recover from.
+    /// `waitForShutdown` offers the force only if it does not finish.
+    private func shutDown() {
+        guard state == 1 else { finish(); return }
+        typing = false
+        showDetails = false
+        confirmStop = false
+        zoomFollowing?.cancel()
+        StickyKeys.shared.releaseAll()
+        HardwareKeys.shared.releaseAll()
+        HardwareMouse.shared.releaseButtons()
+        MacPreview.saveNow(for: mac)
+        if henge_vm_power_button() != 0 {
+            finish() /* the guest would not take the press: the old path is all that is left */
+            return
+        }
+        shuttingDown = true
+        HengeLog.log("session", "asked macOS to shut down")
+        Task { await waitForShutdown() }
+    }
+
+    private func waitForShutdown() async {
+        for _ in 0..<360 { /* 90 s: macOS 27 can take a while to close its apps */
+            if Task.isCancelled { return }
+            if henge_vm_state() != 1 { shuttingDown = false; return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        shuttingDown = false
+        confirmForce = true
+        HengeLog.log("session", "macOS did not shut down within 90 s")
+    }
+
+    private func forceShutDown() {
+        shuttingDown = false
+        HengeLog.log("session", "forcing the Mac off")
+        finish()
+    }
+
     /// Saves the Mac as it is and closes it; starting it again picks it up there (InstantResume.pauseAndRelease).
     private func pauseTapped() {
         pauseWanted = false
@@ -911,7 +964,28 @@ struct SessionView: View {
         .accessibilityIdentifier("pausing-mac")
     }
 
+    private func shuttingDownCard(_ full: CGSize) -> some View {
+        ZStack {
+            Color.black.opacity(0.45).contentShape(Rectangle()).onTapGesture {} /* nothing reaches the Mac meanwhile */
+            VStack(spacing: 12) {
+                ProgressView().tint(.white).controlSize(.large)
+                Text("Shutting down \(mac.name)…").font(.headline)
+                Text("macOS is closing its apps and saving its state.")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+            }
+            .foregroundStyle(.white)
+            .padding(24)
+            .frame(maxWidth: 340)
+            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22))
+        }
+        .frame(width: full.width, height: full.height)
+        .transition(.opacity)
+        .accessibilityIdentifier("shutting-down-mac")
+    }
+
     private func finish() {
+        shuttingDown = false
+        confirmForce = false
         nativeTouch.stop()
         if state == 1 || state == 4 {
             MacPreview.saveNow(for: mac)

@@ -35,6 +35,19 @@ closing the session and opening a Mac again also works in the same app process.
 Each successful boot increments a generation counter so the display discards
 the previous boot's frame and watches for the new GPU output.
 
+## A shutdown the host asks for
+
+The session's Shut Down presses the Mac's virtual power button (PL061 pin 3) instead of ending the
+machine: macOS logs out, closes its apps and flushes its disks, then calls PSCI `SYSTEM_OFF`. The
+result is still `HV_HALT_SHUTDOWN`. A press macOS does not finish becomes a "Force Shut Down"
+question after 90 seconds; only that answer uses the old immediate stop.
+
+`0xe7ffdeff` and `0xe7ffdefe` are XNU's `TRAP_DEBUGGER`, which `Debugger()` executes. The guest is
+panicking or asking for a debugger, not running an instruction the decoder does not know. Henge
+raises it to XNU's vector as Apple silicon does, prints the panic text it finds in the first GiB of
+RAM once per machine, and stops the machine with `HV_HALT_PANIC` after 64 repeats at one pc, so a
+panic that cannot finish does not leave the Mac running for ever.
+
 This applies to normal boots of installed guests. The installer has separate
 long-lived USB restore workers and retains its existing reopen-the-app
 restriction; this change does not release a board still owned by those workers.

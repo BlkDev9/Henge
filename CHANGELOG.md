@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Shut Down asks macOS, and XNU's debugger trap is named
+- The session's Shut Down cut the Mac's power through `henge_vm_stop`. It now presses the virtual
+  power button (PL061 pin 3, QEMU's vmapple wiring) and lets macOS close its apps and flush its
+  disks, so the next start does not find an unexpected shutdown. A 90-second wait ends in a "Force
+  Shut Down" question, not an automatic cut (`ios/Henge/SessionView.swift`, `host/vm.c`,
+  `ios/Henge/Native/henge-vm.c`).
+- `0xe7ffdeff` is XNU's `TRAP_DEBUGGER`, which `Debugger()` executes (`osfmk/kern/debug.c`), not a
+  word the translator failed to decode. Henge now says so, looks for the panic text in the first
+  GiB of guest RAM once per machine, and stops the machine with a guest panic after 64 repeats at
+  one pc. A panic that cannot finish then shows as a stopped Mac instead of running in the trap for
+  ever (`core/exception.c`, `devices/vmapple.c`).
+
 ### The pages scroll behind the pill
 - On iPad, the tab pill now floats over the pages instead of sitting in a row above them. A page
   keeps its title clear of the pill, then its content passes behind the pill as it scrolls, so no

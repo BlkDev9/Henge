@@ -983,6 +983,24 @@ void hv_vm_mouse_move(int dx, int dy) {
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
 
+/* The Mac's power button: PL061 pin 3, which is what QEMU's vmapple wires and what macOS's
+   platform driver treats as the power key. A press asks macOS to shut down and lets it close its
+   apps and flush its disks itself; cutting the machine's power at once is what leaves the next
+   start reporting an unexpected shutdown. The pin is released 150 ms later, as a real short press. */
+int hv_vm_power_button(void) {
+    if (!machine_created || !board.gpio || !machine_running) return -1;
+    hv_dev_lock(&m);
+    hv_pl061_set_input(board.gpio, 3, 1);
+    hv_dev_unlock(&m);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!machine_created || !board.gpio || !machine_running) return;
+        hv_dev_lock(&m);
+        hv_pl061_set_input(board.gpio, 3, 0);
+        hv_dev_unlock(&m);
+    });
+    return 0;
+}
+
 /* Include both zero deltas on a stationary click or scroll, as for motion above. */
 static void mouse_action(uint16_t type, uint16_t code, int value) {
     const HvInputEvent report[] = {

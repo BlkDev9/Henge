@@ -247,6 +247,44 @@ void hv_debug_args(HvCpu *cpu) {
     }
 }
 
+/* XNU's Debugger() (osfmk/kern/debug.c) executes .long 0xe7ffdeff; 0xe7ffdefe is the ARM32-ancestor
+   spelling. On Apple silicon both raise an unknown-reason exception, which XNU's own vector turns
+   into kdp_trap -> handle_debugger_trap. So this is a guest panic or an explicit Debugger() call,
+   never a gap in the decoder. A panic that cannot finish re-executes the trap at the same pc for
+   ever -- the Mac then never powers off, which is what a shutdown that hits it looks like. Count
+   them and stop the machine after HV_GUEST_TRAP_GIVE_UP, so the UI shows a guest panic instead of
+   a Mac that hangs. */
+#define HV_GUEST_TRAP          0xe7ffdeffu
+#define HV_GUEST_TRAP_ARM32    0xe7ffdefeu
+#define HV_GUEST_TRAP_GIVE_UP  64u
+static uint64_t trap_pc;
+static unsigned trap_hits;
+
+static int guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+    if (insn != HV_GUEST_TRAP && insn != HV_GUEST_TRAP_ARM32) return 0;
+    unsigned n = 1;
+    if (__atomic_load_n(&trap_pc, __ATOMIC_RELAXED) == pc) n = __atomic_fetch_add(&trap_hits, 1, __ATOMIC_RELAXED) + 1;
+    else {
+        __atomic_store_n(&trap_pc, pc, __ATOMIC_RELAXED);
+        __atomic_store_n(&trap_hits, 1, __ATOMIC_RELAXED);
+    }
+    if (n == 1) {
+        if (cpu->m->log)
+            fprintf(stderr, "hengevm: guest ran XNU's debugger trap (insn %08x) at pc %llx el%u: a panic or Debugger()\n",
+                    insn, (unsigned long long)pc, cpu->el);
+        if (cpu->m->guest_trap) cpu->m->guest_trap(cpu->m, pc);
+    }
+    if (n >= HV_GUEST_TRAP_GIVE_UP) {
+        fprintf(stderr, "hengevm: guest trap repeated %u times at pc %llx: it cannot finish the panic, stopping it\n",
+                n, (unsigned long long)pc);
+        hv_machine_halt(cpu->m, HV_HALT_PANIC);
+        cpu->exit_reason = HV_EXIT_HALT;
+        return 1; /* no exception: the CPU leaves the block */
+    }
+    hv_raise_undef(cpu, pc); /* XNU's vector gets it, as on Apple silicon (EC 0, unknown reason) */
+    return 1;
+}
+
 int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint32_t imm16 = (insn >> 5) & 0xffff;
     uint32_t opc = (insn >> 21) & 7, ll = insn & 3;
@@ -269,6 +307,7 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_BRK << 26 | 1u << 25 | imm16, 0, 0, pc);
         return 1;
     }
+    if (guest_debugger_trap(cpu, insn, pc)) return 1;
     /* SMC with no EL3, HVC from EL0, HLT without halting debug, DCPS: undefined. */
     hv_raise_undef(cpu, pc);
     return 1;

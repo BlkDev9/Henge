@@ -27,15 +27,13 @@ static uint64_t pvpanic_read(void *opaque, uint64_t off, unsigned size) {
     return 3;
 }
 
-static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
-    (void)off, (void)size;
-    HvVmapple *b = opaque;
-    b->panic_events = v;
-    fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
-    /* The panic text, wherever the kernel formatted it (pram is not always
-       where the log ends up, e.g. in the restore OS). */
+/* The panic text, wherever the kernel formatted it (pram is not always where the log ends up,
+   e.g. in the restore OS). `limit` bounds the scan; 0 means all of guest RAM. */
+static void dump_panic_text(HvVmapple *b, uint64_t limit) {
     const char key[] = "panic(cpu ";
-    for (uint8_t *p = b->ram, *end = b->ram + b->ram_size; p && p < end;) {
+    if (!b->ram) return;
+    if (!limit || limit > b->ram_size) limit = b->ram_size;
+    for (uint8_t *p = b->ram, *end = b->ram + limit; p && p < end;) {
         p = memmem(p, (size_t)(end - p), key, sizeof key - 1);
         if (!p) break;
         size_t n = 0;
@@ -55,6 +53,23 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
         }
         p += sizeof key - 1;
     }
+}
+
+void hv_vmapple_debugger_trap(HvVmapple *b) {
+    if (!b || b->trap_dumped) return;
+    b->trap_dumped = 1;
+    fprintf(stderr, "hengevm: guest ran XNU's debugger trap (0xe7ffdeff): it panicked or called Debugger()\n");
+    /* The kernel's panic buffer is in the first part of RAM; a full scan of a big Mac would hold
+       every CPU for seconds at a moment the guest is already stopped. */
+    dump_panic_text(b, 1ull << 30);
+}
+
+static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+    (void)off, (void)size;
+    HvVmapple *b = opaque;
+    b->panic_events = v;
+    fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
+    dump_panic_text(b, 0);
     if (v & 1) hv_machine_halt(b->m, HV_HALT_PANIC);
 }
 
@@ -251,6 +266,13 @@ static uint64_t timer_tick(HvMachine *m, HvCpu *cpu) {
     return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu);
 }
 
+/* XNU's Debugger() executes 0xe7ffdeff (osfmk/kern/debug.c): a deliberate trap, not a word the
+   translator failed to know. The board looks for the panic text once per machine. */
+static void guest_trap(HvMachine *m, uint64_t pc) {
+    (void)pc;
+    hv_vmapple_debugger_trap(m->tick_opaque);
+}
+
 int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size, HvDisk *root, HvDisk *aux,
                       const HvCfgParams *cfg, const uint8_t mac[6]) {
     memset(b, 0, sizeof *b);
@@ -341,6 +363,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     m->tick = tick;
     m->timer_tick = timer_tick;
     m->tick_opaque = b;
+    m->guest_trap = guest_trap;
     cpu->m = m;
     return 0;
 }

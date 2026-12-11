@@ -74,6 +74,7 @@ typedef struct HvVmapple {
     uint64_t ram_size;
     int ram_fd;              /* the file under guest RAM, kept open for the balloon's holes, or -1 */
     uint64_t panic_events;   /* last pvpanic event the guest reported */
+    int trap_dumped;         /* the panic text was looked for at XNU's debugger trap */
     void *ctrr, *sealed;
     pthread_t prefault_thread;
     int prefault_started;
@@ -90,6 +91,9 @@ int hv_vmapple_load_rom(HvVmapple *b, const char *path);
 void hv_vmapple_reset_cpu(HvVmapple *b);
 /* No CPU or host device callback may be using the board. */
 void hv_vmapple_destroy(HvVmapple *b);
+/* The guest ran XNU's TRAP_DEBUGGER (0xe7ffdeff): it panicked or called Debugger(). Prints the
+   panic text once per machine, so the reason is in the log without a reboot. */
+void hv_vmapple_debugger_trap(HvVmapple *b);
 uint8_t *hv_vmapple_avp_regs(void *avp);
 
 #endif

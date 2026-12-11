@@ -373,6 +373,9 @@ typedef struct HvMachine {
     /* Timer-only tick (no device lock or device polling): called immediately on timer MSR writes. */
     uint64_t (*timer_tick)(struct HvMachine *m, HvCpu *cpu);
     void *tick_opaque;
+    /* The guest executed XNU's debugger trap (0xe7ffdeff, Debugger()/panic). The board prints the
+       panic text it can find, once per machine. NULL until a board sets it. */
+    void (*guest_trap)(struct HvMachine *m, uint64_t pc);
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
     void (*icc_write)(struct HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v);

@@ -335,6 +335,15 @@ static int lock_running(void) {
    The cache's own lock and the save's mutex make it safe next to the timer and a running Mac. */
 void henge_vm_trans_cache_save(void) { hv_vm_trans_cache_save(); }
 
+int henge_vm_power_button(void) {
+    if (state != 1) return -1;
+    pthread_rwlock_rdlock(&api_lock);
+    int r = state == 1 ? hv_vm_power_button() : -1;
+    pthread_rwlock_unlock(&api_lock);
+    fprintf(stderr, "henge: asked macOS to shut down with the power button%s\n", r ? " -- it could not" : "");
+    return r;
+}
+
 void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);
