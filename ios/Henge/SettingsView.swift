@@ -21,6 +21,7 @@ struct SettingsView: View {
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
     @AppStorage(MacPointer.key) private var macPointer = MacPointer.trackpad
+    @AppStorage(NativeTouchSession.key) private var nativeTouch = false
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
@@ -109,6 +110,9 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("Applies the next time a Mac starts.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Native touch", isOn: $nativeTouch)
+                    Text("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once the Mac's sharing helper is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

@@ -5,11 +5,12 @@ import Observation
 @MainActor @Observable
 final class NativeTouchSession {
     var requested = false {
-        didSet { defaults.set(requested, forKey: Self.preferenceKey) }
+        didSet { defaults.set(requested, forKey: Self.key) }
     }
     private(set) var ready = false
     private(set) var status: Int32 = 0
-    private static let preferenceKey = "nativeTouchRequested"
+    /// The switch's key, also read directly by Settings's toggle.
+    static let key = "nativeTouchRequested"
     /// A setup that runs out of time is tried again this many times: the Mac has to
     /// enumerate the USB device inside the helper's window, and an emulated macOS
     /// that is busy can miss it once. Permission and version failures are not retried.
@@ -28,7 +29,7 @@ final class NativeTouchSession {
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
         self.now = now
-        requested = defaults.bool(forKey: Self.preferenceKey)
+        requested = defaults.bool(forKey: Self.key)
         // The companion travels in the app bundle, and the helper update command installs it
         // from there. Without it the Mac's helper has nothing to launch, and nothing else says so.
         let package = Bundle.main.path(forResource: "henge-touch-agent.tar", ofType: "gz")
@@ -43,6 +44,12 @@ final class NativeTouchSession {
     }
 
     func poll(active: Bool, helperRunning: Bool) {
+        // The switch now lives in Settings, not beside this session: read what it stored, and
+        // a change made while the Mac runs acts like a toggle here.
+        if defaults.bool(forKey: Self.key) != requested {
+            requested = defaults.bool(forKey: Self.key)
+            changedRequest()
+        }
         let wantsInput = requested && active
         if !wantsInput {
             if wasActive { stop() }
