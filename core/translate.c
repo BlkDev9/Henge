@@ -2677,7 +2677,9 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         /* The spill keeps plans by (VA, flags) and the bytes' hash, so the physical page is not part
            of the question there either: the record's own page moves the plan's RAM pointers. */
         uint64_t spa = 0;
-        if (hv_trans_cache_spill_replay_content(c, b->va, b->flags, code, avail, &p, &ninsns, &spa) == 0 &&
+        /* The locked form here would take c->lock again under hv_translate_replay's own hold:
+           the first block of a boot with a spill file never came back from it. */
+        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa) == 0 &&
             use_plan(m, b, &p, ninsns, spa) == 0) {
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;

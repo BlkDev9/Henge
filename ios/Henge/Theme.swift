@@ -9,6 +9,8 @@ enum Desk {
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
     static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
     static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
+    /// The tab pill: the cards' tone, a hair off it, so the pill reads as its own surface.
+    static let pill = tone(light: (250, 251, 254), dark: (27, 29, 37))
     static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
@@ -171,8 +173,8 @@ struct DeskTitle: View {
         Text(title)
             .font(.system(.largeTitle, design: .rounded, weight: .bold))
             .foregroundStyle(Desk.text)
-            // The floating tab pill ends here: 12 points keep the two apart at rest, on both
-            // pages whose title this is.
+            // The tab pill holds its own row above the pages, so this only keeps the title off
+            // the top edge.
             .padding(.top, 12)
             .padding(.bottom, 14)
     }

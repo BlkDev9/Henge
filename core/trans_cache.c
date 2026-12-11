@@ -507,16 +507,28 @@ int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint3
     return 0;
 }
 
+/* The lookup without the lock, for a caller that already holds it (hv_translate_replay holds
+   c->lock across the whole replay: the entries, the arena and the spill must not move under the
+   plan it is reading). Taking it again here is a deadlock, not a nested wait: the lock is a
+   plain mutex, and the first block of a boot with a spill file stopped on exactly that. */
+int hv_trans_cache_spill_replay_content_locked(HvTransCache *c, uint64_t va, uint32_t flags,
+                                               const uint32_t *code, uint32_t avail,
+                                               HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa) {
+    if (!c || !c->spill || !code || avail == 0) return -1;
+    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out, pa);
+    if (n < 0) return -1;
+    if (ninsns) *ninsns = (uint32_t)n;
+    return 0;
+}
+
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
                                         HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa) {
     if (!c || !c->spill || !code || avail == 0) return -1;
     pthread_mutex_lock(&c->lock);
-    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out, pa);
+    int rc = hv_trans_cache_spill_replay_content_locked(c, va, flags, code, avail, out, ninsns, pa);
     pthread_mutex_unlock(&c->lock);
-    if (n < 0) return -1;
-    if (ninsns) *ninsns = (uint32_t)n;
-    return 0;
+    return rc;
 }
 
 int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,

@@ -245,6 +245,11 @@ int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint3
 /* The content-addressed spill lookup: the same VA, flags and guest bytes, in whatever physical page the
    record was made from. The record's own hash is checked against `code` with the record's length, and
    `pa` receives the record's physical page (the replay moves the plan's RAM pointers by its delta). */
+/* The same lookup for a caller that already holds c->lock (core/translate.c's replay_fill runs
+   under hv_translate_replay's hold); the public form locks for everyone else. */
+int hv_trans_cache_spill_replay_content_locked(HvTransCache *c, uint64_t va, uint32_t flags,
+                                               const uint32_t *code, uint32_t avail,
+                                               HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa);
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
                                         HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa);

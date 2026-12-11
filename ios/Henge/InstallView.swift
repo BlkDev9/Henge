@@ -45,9 +45,8 @@ struct InstallView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            // The tab pill floats over the page. An empty navigation bar still stands under it
-            // and pushes the title up into it; hiding the bar leaves the pill's own inset as the
-            // only top space, so the title starts below the pill.
+            // The tab pill holds its own row above the pages, so nothing here can start under
+            // it; the bar stays hidden so its slab never draws while scrolling.
             .toolbar(.hidden, for: .navigationBar)
             .onAppear { loadImported() }
             .task {

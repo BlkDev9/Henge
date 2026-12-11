@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translation cache stopped on the first block of a boot, and the pill holds the top of the page
+- `hv_translate_replay` takes `c->lock` for the whole replay, and `replay_fill` then asked
+  `hv_trans_cache_spill_replay_content`, which takes the same lock again. It is a plain mutex, so
+  the first block of every boot with a spill file (the default, 2048 MB) stopped there before its
+  first instruction -- no crash, no error, `blocks/s` 0. The content lookup has a form without the
+  lock for that caller; the public one still locks (`core/trans_cache.c`, `core/trans_cache.h`,
+  `core/translate.c`).
+- The tab pill holds its own row above the pages instead of floating over them, so a page's title
+  starts below it whatever its navigation bar does -- Install and Settings were still drawing
+  "Install macOS" and "Settings" under it. Every label is semibold: the hidden semibold copy that
+  reserved the width made each pill's inner padding a different size, and the chosen tab's colour
+  says which is chosen. The fill is `Desk.pill`, a hair off the cards' tone
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
 ### The tab pills keep their width, and one glass under everything that floats
 - Switching tabs widened the chosen pill's label (the weight steps to semibold) and nudged its
   neighbours. Each label now sits over a hidden semibold copy of itself that reserves the width
