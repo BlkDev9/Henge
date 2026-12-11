@@ -128,6 +128,27 @@ int main(void) {
         hv_trans_cache_free(&cc);
     }
 
+    /* A plan that carries a RAM pointer (a fast memory access's literal) names the physical page it
+       was made in: the content lookup may find its entry, but it is replayed only at that page. A
+       plan of guest data and guest addresses moves with its bytes. */
+    {
+        HvTransCachePlan plain = sample_plan();
+        static const uint8_t plain_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_PLAIN };
+        plain.kinds = plain_kinds;
+        CHECK(hv_trans_cache_plan_pa_free(&plain) == 1);
+        HvTransCachePlan mapped = sample_plan();
+        static const uint8_t mapped_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_RAM_HOST(0) };
+        mapped.kinds = mapped_kinds;
+        CHECK(hv_trans_cache_plan_pa_free(&mapped) == 0);
+        HvTransCachePlan none = plain;
+        none.npool = 0;
+        none.kinds = NULL;
+        CHECK(hv_trans_cache_plan_pa_free(&none) == 1);
+        HvTransCachePlan stored;
+        CHECK(hv_trans_cache_plan(&c2, 0, &stored) == 0);
+        CHECK(hv_trans_cache_plan_pa_free(&stored) == 0);   /* the sample's code-map pointer */
+    }
+
     /* a file from another emitter is refused whole */
     HvTransCache c3;
     memset(&c3, 0, sizeof c3);

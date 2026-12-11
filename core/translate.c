@@ -2622,15 +2622,19 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             }
         }
     }
-    /* The same VA and the same bytes, in another physical page: the plan holds no physical address,
-       so it still applies. The entry's own length hashes the bytes the page holds now; a page whose
-       code changed, or a different one, is refused. */
+    /* The same VA and the same bytes, in another physical page: when the plan's own words carry no
+       host pointer into a RAM region, it still applies. A plan with one (a fast memory access's
+       literal) holds an offset into the region, which names the page it was made in: that plan is
+       replayed only for that page. The entry's own length hashes the bytes the page holds now; a
+       page whose code changed, or a different one, is refused. */
     {
         uint32_t ninsns = 0;
         int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns);
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
-            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 && use_plan(m, b, &p, ninsns) == 0) {
+            if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
+                (c->entries[cidx].pa == b->pa || hv_trans_cache_plan_pa_free(&p)) &&
+                use_plan(m, b, &p, ninsns) == 0) {
                 c->entries[cidx].used = 1;
                 return 0;
             }
@@ -2647,9 +2651,10 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;
         }
-        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the physical page is not part
-           of the question there either. */
+        /* The spill keeps plans by (VA, flags) and the bytes' hash, so the same bytes at another page
+           can be found there too; only one whose words carry no RAM pointer may be used. */
         if (hv_trans_cache_spill_replay_content(c, b->va, b->flags, code, avail, &p, &ninsns) == 0 &&
+            hv_trans_cache_plan_pa_free(&p) &&
             use_plan(m, b, &p, ninsns) == 0) {
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;

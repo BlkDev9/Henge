@@ -19,10 +19,13 @@ Every change keeps its original author in the git history.
 ### A translation plan follows its bytes to another physical page
 - A plan was found by (VA, PA, flags), so a page that the guest mapped again at the same virtual address lost
   its translation even when the bytes were identical. The cache now also indexes entries by (VA, flags) and
-  hashes the page with the entry's own length: the same bytes at the same VA are replayed whatever physical
-  page they are in, and a different version of the page is refused. The plan is still placed only at the VA it
-  was translated for, because its words name guest addresses; this does not make a cache from another boot
-  usable when KASLR moved the VA.
+  hashes the page with the entry's own length: the same bytes at the same VA are replayed on another physical
+  page when the plan's words carry no host pointer into a RAM region, and a different version of the page is
+  refused. A plan with such a pointer -- a fast memory access's literal, an offset into the region or its code
+  map -- names the page it was made in, so it is replayed only for that page; using it on another one would read
+  and write the wrong guest memory. The plan is still placed only at the VA it was translated for, because its
+  words name guest addresses; this does not make a cache from another boot usable when KASLR moved the VA.
+  `hv_trans_cache_plan_pa_free` is the check; both the arena and the spill replay paths use it.
 - The spill file's directory is keyed the same way, so a replaced page finds its plan there too. Its version is
   bumped, so an older file is made again rather than read with the old key.
 - Not built or run on a device: `tests/test_trans_cache` covers two content versions of one VA, another

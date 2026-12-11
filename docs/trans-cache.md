@@ -59,10 +59,12 @@ The exact guest bytes. An entry keeps the FNV-1a of the instructions it was tran
 `lookup()` compares it against the page it is about to translate, at the same VA and flags.
 So a cache from another boot, another macOS build or another machine is skipped block by block,
 and a page whose code changed never runs a stale translation. A block is only replayed where it
-was translated for: the same virtual address. The physical page may differ: a plan holds no
-physical address, so the cache also indexes entries by (VA, flags) and hashes the page with the
-entry's own length. That is the content-addressed lookup; it does not follow a block to another
-virtual address, because the plan's words name guest addresses.
+was translated for: the same virtual address. The physical page may differ only when the plan
+holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags) and hashes
+the page with the entry's own length. A plan with such a pointer -- a fast memory access's
+literal, an offset into the region or its code map -- names the page it was made in, so it is
+replayed only for that physical page. The lookup does not follow a block to another virtual
+address, because the plan's words name guest addresses.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
@@ -139,8 +141,8 @@ is a mapped ring: a page of header, a directory of 16-byte slots and a region of
 the entry's key and hash, its length and the plan blob exactly as the arena holds it; the directory
 holds the (VA, flags) key's low 32 bits, the record's offset and the stamp it was written with. The
 physical page is checked only by the exact lookup; the content lookup keeps the same VA and bytes
-and lets the page move. Each plan is written once, when the arena drops it, and nothing is read at
-start-up.
+and lets the page move, but only a plan with no RAM pointer is accepted from it. Each plan is
+written once, when the arena drops it, and nothing is read at start-up.
 
 Every dropped plan is written, replayed or not. Gating the write on an arena replay made it
 unreachable: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
