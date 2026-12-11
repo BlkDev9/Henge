@@ -6,6 +6,32 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translator's cheap exits: a page-end access costs a hit, a masked due timer keeps the block, and the 1 ms kicker stops waking every CPU
+- A refill refused to fill for an access the fast TLB check cannot pass -- one crossing into
+  the next page, or one sitting in a page's last 15 bytes -- and returned at once, so the
+  helper's own access walked the page tables on every execution: `hv_mmu_access`'s TLB-first
+  path found no entry. The refill fills the entry now, with a filled-already shortcut, so a
+  crossing access in a loop costs a hit instead of a walk. Page ends were the second-largest
+  slow-memory cause, 26-260K a second in the field log. The refill still returns 1: it never
+  claims the fast check passes for an access it cannot hold (`core/mmu.c`;
+  test_mem's 4 modes and test_mmu cover it).
+- `fast_resume` refused every time the CPU's own timer was due, masked or not, which was a
+  full dispatcher round trip per timer. A due timer with interrupts masked is a pending line,
+  exactly as in hardware: the line-only tick (`hv_timer_update`, which the ISR_EL1 read and
+  the WFE wait already run from guest context) now runs right there and the block keeps
+  running; the line stays raised until the guest unmasks, and the next fast resume after
+  that refuses through the interrupt check and the dispatcher delivers. Unmasked, the
+  interrupt is being taken now and the CPU still leaves (`core/dispatch.c`).
+- The 1 ms kicker woke all four vCPUs every millisecond: kick all 800-1000/s in the field
+  log, most of the platform's 27-31K idle wakeups a second, each kick an exit and a
+  dispatcher pass the CPU did not need. CPU 0 keeps the device-poll floor every millisecond;
+  the other CPUs need only the QoS and accounting visit, which every fourth millisecond is
+  plenty for -- their own timers and the requests other CPUs post reach the dispatcher
+  sooner. `hv_machine_kick_cpu` is the per-CPU form (`core/machine.c`, `host/vm.c`).
+- `test_trans_cache`'s fixtures honour TMPDIR (a sandboxed build machine has no writable
+  /tmp) and `test_bench` builds again: two locals it renamed mid-edit were redeclared in one
+  scope.
+
 ### An eviction's scan runs with the guest, not under its stop
 - The scan that builds the list of exits chained into a segment reads each slot's placement site, an array
   80 MB away, 100-260K times a segment. It ran in the stop-the-world visit that takes the segment out of
