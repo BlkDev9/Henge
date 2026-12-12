@@ -376,6 +376,8 @@ typedef struct HvMachine {
     /* The guest executed XNU's debugger trap (0xe7ffdeff, Debugger()/panic). The board prints the
        panic text it can find, once per machine. NULL until a board sets it. */
     void (*guest_trap)(struct HvMachine *m, uint64_t pc);
+    _Atomic int power_off_asked; /* the host pressed the virtual power button: a debugger trap from here
+                                    on is a panic on the way out, not one to ride out for 64 repeats */
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
     void (*icc_write)(struct HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v);
@@ -668,6 +670,10 @@ void hv_machine_kick_cpu(HvMachine *m, int i);
 /* Publish a terminal reason, then wake all CPUs, including CPU_OFF waits.
    A later host stop must not overwrite the guest's shutdown/panic reason. */
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);
+/* The host asked the guest to power off (the virtual power button). From here a debugger trap is a
+   panic during an asked-for shutdown -- the user already said stop -- so the panic give-up ends it in
+   repeats, not dozens (exception.c). */
+void hv_machine_power_off_asked(HvMachine *m);
 /* Wake one CPU out of WFI (and make it leave its block). */
 void hv_cpu_wake(HvCpu *cpu);
 /* Efficiency cores (HvQos): the class the host gave the CPU threads (hv_vm_cpu_qos sets it before they start), user

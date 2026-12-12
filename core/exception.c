@@ -1,6 +1,7 @@
 #include "exception.h"
 
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,10 +254,15 @@ void hv_debug_args(HvCpu *cpu) {
    never a gap in the decoder. A panic that cannot finish re-executes the trap at the same pc for
    ever -- the Mac then never powers off, which is what a shutdown that hits it looks like. Count
    them and stop the machine after HV_GUEST_TRAP_GIVE_UP, so the UI shows a guest panic instead of
-   a Mac that hangs. */
+   a Mac that hangs. During a shutdown the host asked for (the power button, hence power_off_asked)
+   the trap can only be a panic on the way out -- the user already said stop -- so the give-up comes
+   after a few repeats: each one is a whole panic re-entry through a guest that is already dying, and
+   64 of them read on screen as a shutdown that never ends (on Sonoma, 2026-12-12: "asked macOS to shut
+   down", then the trap repeated at one pc while the card spun). */
 #define HV_GUEST_TRAP          0xe7ffdeffu
 #define HV_GUEST_TRAP_ARM32    0xe7ffdefeu
 #define HV_GUEST_TRAP_GIVE_UP  64u
+#define HV_GUEST_TRAP_POWER_OFF_GIVE_UP 4u
 static uint64_t trap_pc;
 static unsigned trap_hits;
 
@@ -274,7 +280,8 @@ static int guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                     insn, (unsigned long long)pc, cpu->el);
         if (cpu->m->guest_trap) cpu->m->guest_trap(cpu->m, pc);
     }
-    if (n >= HV_GUEST_TRAP_GIVE_UP) {
+    if (n >= HV_GUEST_TRAP_GIVE_UP ||
+        (atomic_load(&cpu->m->power_off_asked) && n >= HV_GUEST_TRAP_POWER_OFF_GIVE_UP)) {
         fprintf(stderr, "hengevm: guest trap repeated %u times at pc %llx: it cannot finish the panic, stopping it\n",
                 n, (unsigned long long)pc);
         hv_machine_halt(cpu->m, HV_HALT_PANIC);

@@ -107,6 +107,30 @@ static void stop_during_cpu_on(void) {
     hv_machine_free(&machine);
 }
 
+/* The debugger-trap give-up: without a power-off asked, the trap rides out 64 repeats at one pc
+   before the machine stops as panicked; once the host has asked for power-off (the virtual power
+   button), a trap is a panic on the way out and the give-up comes after four -- this is what a
+   shutdown that hit a panic looked like from the app: the card spun while the guest re-entered its
+   panic dozens of times. hv_raise_undef raises to the vector each time; the test's vbar is 0, so
+   the vector lands at 0x200 and the pc comes straight back in the next call. */
+static void trap_give_up(int power_off_asked, int expected) {
+    if (hv_machine_init(&machine, 4 << 20)) exit(1);
+    hv_cpu_reset_index(&cpus[0], &machine, 0);
+    if (power_off_asked) hv_machine_power_off_asked(&machine);
+    /* A distinct pc per case: the trap counter is file-static and keyed by pc, so reusing the first
+       case's pc would inherit its count. */
+    uint64_t pc = power_off_asked ? 0x10100 : 0x10000;
+    int took = 0;
+    /* Stop feeding traps the moment the machine halts: a real CPU leaves its block there, while this
+       loop would otherwise keep counting past the give-up. */
+    for (int i = 0; i < 80 && !atomic_load(&cpus[0].halted); i++)
+        if (hv_exception_insn(&cpus[0], 0xe7ffdeff, pc)) took++;
+    check(power_off_asked ? "panic during asked-for shutdown stops after 4 traps"
+                          : "panic alone stops after 64 traps", took == expected);
+    check("panic give-up halts panicked", cpus[0].halted == HV_HALT_PANIC);
+    hv_machine_free(&machine);
+}
+
 int main(void) {
     alarm(15);
     for (int caller = 0; caller < 2; caller++) {
@@ -114,6 +138,8 @@ int main(void) {
         power_request(0x84000009, caller);
     }
     stop_during_cpu_on();
+    trap_give_up(0, 64);
+    trap_give_up(1, 4);
     printf("Guest shutdown/reset: %d failures\n", failures);
     return failures != 0;
 }

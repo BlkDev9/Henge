@@ -892,9 +892,9 @@ struct SessionView: View {
             if henge_vm_state() != 1 { shuttingDown = false; return }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        shuttingDown = false
-        confirmForce = true
-        HengeLog.log("session", "macOS did not shut down within 90 s")
+        /* The shutdown card offers Force itself, so this only logs: raising the dialog here would
+           present it over a card the user can already act on. */
+        HengeLog.log("session", "macOS did not shut down within 90 s; the card offers Force Shut Down")
     }
 
     private func forceShutDown() {
@@ -972,6 +972,12 @@ struct SessionView: View {
                 Text("Shutting down \(mac.name)…").font(.headline)
                 Text("macOS is closing its apps and saving its state.")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                /* The card is the only way out: the 90 s timeout's dialog waited behind it (the card
+                   covers the screen), so a guest that never finishes -- panicked on the way out, say --
+                   spun here for ever with nowhere to tap. Force is on the card itself, at once. */
+                Button("Force Shut Down", role: .destructive) { confirmForce = true }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
             }
             .foregroundStyle(.white)
             .padding(24)

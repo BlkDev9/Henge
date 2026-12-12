@@ -989,6 +989,9 @@ void hv_vm_mouse_move(int dx, int dy) {
    start reporting an unexpected shutdown. The pin is released 150 ms later, as a real short press. */
 int hv_vm_power_button(void) {
     if (!machine_created || !board.gpio || !machine_running) return -1;
+    /* From here a debugger trap is a panic during an asked-for shutdown: the guest trap gives up in
+       repeats instead of dozens (exception.c), so the power-off the user asked for finishes. */
+    hv_machine_power_off_asked(&m);
     hv_dev_lock(&m);
     hv_pl061_set_input(board.gpio, 3, 1);
     hv_dev_unlock(&m);
