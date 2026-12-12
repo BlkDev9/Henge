@@ -174,7 +174,7 @@ int main(void) {
     /* A guest that stops servicing its IN ring cannot hold teardown forever. */
     delayed->ts_release_limit_ns = 1; hv_xhci_poll(delayed);
     assert(!hv_xhci_touchscreen_connected(delayed));
-    /* Port 2 as a touch screen. Its digitizer's report descriptor is 675 bytes, so
+    /* Port 2 as a touch screen. Its digitizer's report descriptor is 677 bytes, so
        endpoint 0 has to return all of it: a 512-byte reply was a short packet with the
        descriptor cut mid-collection, and the guest's HID driver then had nothing to
        parse - neither the contacts nor the absolute-mouse face declared after them. */

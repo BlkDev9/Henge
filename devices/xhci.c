@@ -142,7 +142,11 @@ static const uint8_t pt_report_desc[] = {
     0x85, 0x0a, 0x09, 0x55, 0x15, 0x00, 0x25, HV_PT_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x02,
     0x85, 0x0d,
     0x09, 0x54, 0x15, 0x00, 0x25, HV_PT_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
-    0x09, 0x56, 0x16, 0x00, 0x00, 0x26, 0xff, 0xff, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    /* Scan Time: a 16-bit field, so its logical maximum is declared in the four-byte
+       form (0x47). In the two-byte encoding 0xffff sign-extends to -1, a range of
+       0..-1 the HID parser rejects on the descriptor macOS reads before it will
+       adopt the screen. The value written already wraps at 16 bits. */
+    0x09, 0x56, 0x16, 0x00, 0x00, 0x47, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
     TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT,
     TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT, TS_FINGER_PT,
     0xc0,
@@ -251,7 +255,7 @@ static const struct HvXhciDev pointer_dev = {ptr_strings, ptr_device_desc, ptr_c
 static const struct HvXhciDev port4_ts_dev = {ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc};
 static const struct HvXhciDev port2_ts_dev = {pt_strings, pt_device_desc, pt_config_desc, pt_report_desc, sizeof pt_report_desc};
 /* A HID report descriptor comes back through endpoint 0 in one transfer and macOS asks
-   for all of it: the port-2 digitizer's is 675 bytes. The reply buffer used to be 512,
+   for all of it: the port-2 digitizer's is 677 bytes. The reply buffer used to be 512,
    so the guest received a short packet with the descriptor cut mid-collection, and a HID
    driver cannot parse that. Nothing on the port-2 touch screen worked, not even the
    absolute-mouse face, whose report 0x08 is declared after the tenth finger. Every
