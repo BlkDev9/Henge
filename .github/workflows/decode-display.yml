@@ -256,11 +256,15 @@ jobs:
               # the page, record the object ivar it is next stored to. Joined
               # with the property -> object-ivar map from createDisplayAttributes
               # (append_pairs), this names the page field behind each property.
+              # setupSharedState keeps `this` in x19 (x0 is overwritten at
+              # entry), so seed x19/x20 as `this` too. Page origins propagate
+              # through plain `mov xN, #imm` reformulations and through
+              # add/sub on the page register itself.
               nxt = nxt_text(a)
               o = to_off(a)
               if o is None:
                   return []
-              origin = {'x0': ('this', 0)}
+              origin = {'x0': ('this', 0), 'x19': ('this', 0), 'x20': ('this', 0)}
               pending = {}   # register -> page offset it was loaded from
               out = []
 
@@ -284,12 +288,16 @@ jobs:
                       if len(parts) == 2 and m:
                           origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
                       continue
-                  if mn == 'mov':
+                  if mn in ('mov', 'movz', 'movk'):
                       parts = op.split(', ')
                       if len(parts) == 2:
                           d, s = norm(parts[0]), norm(parts[1])
-                          origin[d] = origin.get(s)
-                          pending[d] = pending.get(s)
+                          if s.startswith('x') or s.startswith('w'):
+                              origin[d] = origin.get(s)
+                              pending[d] = pending.get(s)
+                          else:
+                              origin.pop(d, None)
+                              pending.pop(d, None)
                       continue
                   if mn in ('add', 'sub') and ', #' in op:
                       parts = op.split(', ')
@@ -305,6 +313,9 @@ jobs:
                               origin[dst] = ('deref', so[1], so[2] + imm)
                           elif dst == src:
                               origin.pop(dst, None)
+                              pending.pop(dst, None)
+                          if src in pending:
+                              pending[dst] = pending[src]
                       continue
                   if mn.startswith('st'):
                       base, off = mem3(op)
