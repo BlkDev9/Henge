@@ -9,8 +9,6 @@ enum Desk {
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
     static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
     static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
-    /// The tab pill: the cards' tone, a hair off it, so the pill reads as its own surface.
-    static let pill = tone(light: (250, 251, 254), dark: (27, 29, 37))
     static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
@@ -28,6 +26,11 @@ enum Desk {
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, 4 inside the bar,
     /// and 6 above the bar. A page keeps this space clear at the top, then scrolls behind the pill.
     static let tabPillClearance: CGFloat = 46
+
+    /// Where every page's title starts: the tab pill's clearance on iPad, then the gap the
+    /// Settings page had from its Form, which was the one at the right distance. Home and
+    /// Install used to sit closer to the pill; all three use this now.
+    static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 24 : 24
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
@@ -86,8 +89,7 @@ extension View {
     /// The material under controls floating over content: the pre-26 thin material,
     /// deliberately, on every OS — Liquid Glass kept out of the Desk. (It used to take
     /// `glassEffect` where the iOS 26 SDK had it; it does not any more.) The session's
-    /// floating overlays take it; the tab pill takes the cards' tone instead, so a light
-    /// page still shows it.
+    /// floating overlays take it, and so does the tab pill.
     @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
         background(.thinMaterial, in: shape)
     }

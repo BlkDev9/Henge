@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### One page layout for Home, Install and Settings, and a thin-material tab bar
+- Settings was a Form capped at the same 680-point column as the other pages, so on iPad its
+  scroll bar sat at the column's edge while the Home and Install bars sat at the screen's. All
+  three pages are now the same full-width ScrollView with the content in one centered column,
+  so the scroll bar is in the same place on every page (`ios/Henge/SettingsView.swift`).
+- Every title starts at the same height (`Desk.pageTop`): 24 points below the pill's clearance
+  on iPad, 24 on iPhone. Home and Install were 12 points closer than Settings, which had the
+  right distance (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`,
+  `ios/Henge/InstallView.swift`).
+- The tab bar's capsule takes the thin material of the session's floating controls, not a plain
+  colour, so the page blurs behind it as it scrolls (`ios/Henge/HengeApp.swift`).
+
 ### Shut Down asks macOS, and XNU's debugger trap is named
 - The session's Shut Down cut the Mac's power through `henge_vm_stop`. It now presses the virtual
   power button (PL061 pin 3, QEMU's vmapple wiring) and lets macOS close its apps and flush its

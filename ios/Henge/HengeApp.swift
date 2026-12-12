@@ -132,7 +132,7 @@ struct RootView: View {
             .tint(Desk.accentLight)
     }
 
-    /// The tabs: a pill of the three, on the cards' tone.
+    /// The tabs: a pill of the three, on the session's thin material.
     private var tabBar: some View {
         HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
@@ -165,9 +165,9 @@ struct RootView: View {
         // different gap from its neighbours.
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
-        // The cards' tone, a hair off it, in both appearances: on a light page the thin material
-        // alone left the capsule almost invisible, and an edge line is not what gives it a body.
-        .background(Desk.pill, in: Capsule())
+        // The thin material the session's floating controls take, so the bar reads as the same
+        // surface as the rest of Henge: the page behind it blurs as it scrolls past.
+        .deskGlass(in: Capsule())
         .padding(.top, 6)
         .padding(.horizontal, 16)
     }

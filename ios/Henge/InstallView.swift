@@ -41,7 +41,7 @@ struct InstallView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, Device.isPad ? Desk.tabPillClearance + 12 : 12)
+                .padding(.top, Desk.pageTop) // the same title height as Home and Settings
                 .padding(.bottom, 24)
                 .deskColumn()
             }
