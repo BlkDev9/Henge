@@ -161,12 +161,15 @@ jobs:
               # key x1) and the origins of every value argument register
               # (x2..x6 / w2..w6). A page load into one of those registers --
               # or a value spilled to a stack slot and reloaded -- names the
-              # field the property is published from.
+              # field the property is published from. The load instruction
+              # itself is recorded too, so an untracked value still shows
+              # where it came from.
               nxt = nxt_text(a)
               o = to_off(a)
               if o is None:
                   return []
               origin = {'x0': ('this', 0)}
+              loaded = {}
               stack = {}
               pairs = []
 
@@ -182,14 +185,17 @@ jobs:
 
               for ins in md.disasm(data[o:o + (nxt - a)], a):
                   mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
                   if mn == 'bl':
                       m = re.search(r'0x([0-9a-f]+)', op)
                       callee = sym_by_addr.get(int(m.group(1), 16)) if m else None
                       if callee and 'append' in callee:
                           pairs.append((callee.split('(')[0],
-                                        [origin.get('x%d' % i) for i in range(1, 7)]))
+                                        [origin.get('x%d' % i) for i in range(1, 7)],
+                                        [loaded.get('x%d' % i) for i in range(1, 7)]))
                       for i in range(19):
                           origin.pop('x%d' % i, None)
+                          loaded.pop('x%d' % i, None)
                       continue
                   if mn == 'adrp':
                       parts = op.split(', ')
@@ -201,6 +207,7 @@ jobs:
                       d = src_reg(op)
                       if d:
                           origin[d] = origin.get(norm(op.split(', ')[1]))
+                          loaded[d] = loaded.get(norm(op.split(', ')[1]))
                       continue
                   if mn in ('add', 'sub') and ', #' in op:
                       parts = op.split(', ')
@@ -225,6 +232,7 @@ jobs:
                           continue
                       borig = origin.get(norm(base))
                       dest = norm(op.split(',')[0].strip().lstrip('['))
+                      loaded[dest] = text
                       if base == 'sp' and off in stack:
                           origin[dest] = stack[off]
                       elif borig and borig[0] == 'this':
@@ -419,11 +427,14 @@ jobs:
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
-              for fn, args in append_pairs(a):
+              for fn, args, loads in append_pairs(a):
                   nameo = args[0]
                   name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
-                  print('%s (%s) <- %s' % (name, short(fn),
-                                          ' '.join(fmt(x) for x in args[1:6])))
+                  vals = []
+                  for arg, ld in zip(args[1:6], loads[1:6]):
+                      f = fmt(arg)
+                      vals.append(f if f not in ('val', '-') else (ld or f))
+                  print('%s (%s) <- %s' % (name, short(fn), ' | '.join(vals)))
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
