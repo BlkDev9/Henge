@@ -167,6 +167,16 @@ jobs:
                   int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
               text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
               print('%s: %s' % (n, text or '-'))
+          # The instructions touching the low attributes block (+0x60..+0x160), in
+          # the log LAST so nothing can push them out of the readable tail.
+          print('\n===== createDisplayAttributes: instructions touching the low block (+0x60..+0x160) =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for l in page_lines(a, n):
+                  m = re.search(r'#0x([0-9a-f]+)\]', l)
+                  if m and 0x60 <= int(m.group(1), 16) < 0x160:
+                      print(l)
           # The instructions that touch the page, in the artifact only.
           with open('disassembly.txt', 'a') as full:
               for a, n in chosen:
