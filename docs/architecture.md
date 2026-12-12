@@ -93,8 +93,27 @@ native pixels. The physical size replaces the 400 mm assumption on the page, so 
 built-in answer arrives with the density the taller menu bar is laid out from; an
 external display and the old driver read the old 400 mm there. The cut-out itself has
 no place on the page: the 27-era driver reads no such field, and the earlier guess
-overwrote the page's identity colour matrix at +0xa10. Where the driver really takes
-a cut-out from is the remaining decode (Actions › Decode the guest display driver).
+overwrote the page's identity colour matrix at +0xa10.
+
+Where the cut-out really comes from was decoded from the driver's binary directly
+(Actions › Decode the guest display driver, macOS 27.2 kernelcache), and the answer is
+that the kernel side never carries it. `createDisplayAttributes` reads the page (through
+the pointer at ivar +0x1fe8) at +0x00, +0x14/+0x16 (the physical size), +0x60 (the flags),
++0x208/+0x210 (the mode list) and copies the low block +0x2c…+0x58, +0x7c, +0x80 — but
+`setupSharedState` *writes* those low fields itself (16-byte constants to +0x2c and
++0x3c, 0xffff to +0x4c/+0x4e, zero to +0x7c, -1 to +0xe00), so they are driver
+initialisation, not host inputs. Everything it publishes (`BuiltIn`, `MaxNitsPanel`,
+`DisplayID`, the `gcp-` keys, …) is copied from in-memory tables through a cursor
+(`[x28, #4]`) into object ivars at +0x2e80…+0x2f60, not read from the page; there is no
+cut-out/safe-area property name anywhere in the kernelcache. So both built-in signals
+(page flag +0x60, gfx register +0x1234 port type internal) are already set and tested
+(`tests/test_pvg_mapper.c`), the tree already carries the board/model/`compatible`
+rewrite, and the notch is still not drawn — the remaining leads are userspace keying
+off the published `DisplayID`/panel geometry (WindowServer/CoreGraphics, outside the
+driver), or the mode list itself (the native mode is what a real notched panel
+reports). The panel cut-out values in `devices/platform.c` are kept for that next step;
+nothing writes them to the page today, deliberately, since every page offset is now
+accounted for.
 
 ## The trackpad
 
