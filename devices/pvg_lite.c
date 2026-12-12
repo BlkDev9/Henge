@@ -259,25 +259,41 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        points; with the native mode alone, macOS's own options drew one-to-one and only the
        default was HiDPI. The old driver keeps the native mode alone: it read one mode there
        before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
-       the ladder's first entry is. */
+       the ladder's first entry is.
+       The mode the guest is offered is the app's screen size (hv_pvg_lite_set_mode), scaled
+       around it -- except when the machine is a model with its own panel: then the panel's
+       native pixels are the first mode, with the app's size in the ladder below it. A real
+       notched MacBook offers its panel's native resolution; offering the phone's size at the
+       panel's physical size (302 mm wide) reads as a much lower density, which is what
+       WindowServer keys the taller menu-bar / island layout off -- the built-in flags above
+       alone did not get it. The panel mode only joins when the display reports itself
+       built-in, the same condition as the panel's physical size. */
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
         static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
         size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
-        for (size_t k = 0; k < modes; k++) {
+        /* The panel's native mode, when this built-in machine has its own panel. */
+        int panel_first = builtin_display && !legacy_display(p) && model_px_w && model_px_h;
+        for (size_t k = 0; k < modes + (size_t)panel_first; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
-            uint32_t w = display_w, h = display_h;
-            if (scales[k][0] != 1 || scales[k][1] != 1) {
-                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
-                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+            uint32_t w, h;
+            if (panel_first && k == 0) {
+                w = model_px_w, h = model_px_h;
+            } else {
+                size_t s = panel_first ? k - 1 : k;
+                w = display_w, h = display_h;
+                if (scales[s][0] != 1 || scales[s][1] != 1) {
+                    w = (uint32_t)(((uint64_t)display_w * scales[s][0] + scales[s][1] / 2) / scales[s][1]) & ~1u;
+                    h = (uint32_t)(((uint64_t)display_h * scales[s][0] + scales[s][1] / 2) / scales[s][1]) & ~1u;
+                }
             }
             *(uint16_t *)(m + 0) = (uint16_t)w;
             *(uint16_t *)(m + 2) = (uint16_t)h;
             *(uint32_t *)(m + 4) = hz << 16;
             m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
         }
-        PUT32(0x208, (uint32_t)modes); /* the mode count, read as a u16 */
+        PUT32(0x208, (uint32_t)(modes + (size_t)panel_first)); /* the mode count, read as a u16 */
     }
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);

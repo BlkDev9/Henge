@@ -110,6 +110,16 @@ int main(void) {
     { float f; memcpy(&f, &v, 4); check("the matrix's second diagonal word is untouched", f == 1.0f); }
     hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
     { float f; memcpy(&f, &v, 4); check("the panel's physical width is on the page", f == 302.0f); }
+    /* A model with its own panel offers the panel's native mode first (a real notched
+       MacBook does), with the app's screen size in the ladder below it -- offering the
+       phone's size at the panel's 302 mm read as a low density, which is what kept the
+       taller menu bar / island away despite the built-in flags. */
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the panel's native mode joins the ladder", v == 6);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the first mode is the panel's native one", v == (uint32_t)(1964 << 16 | 3024));
+    hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
+    check("the app's screen size follows the panel mode", v == (uint32_t)(1080 << 16 | 1920));
     hv_pvg_lite_set_builtin_display(0);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
