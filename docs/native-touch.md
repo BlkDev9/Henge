@@ -145,13 +145,15 @@ association and the display's multitouch capability before advertising readiness
 is why the setting remains experimental. Henge does not change SIP, boot policy
 or the private external-touch feature flag.
 
-Being associated is not the whole of it: for the screen to become touchable the
-digitizer also has to say it belongs to the machine, the way a built-in
-touchscreen's does. The companion writes `DisplayIntegrated` on the USB device
-beside the UUID, before the event driver matches, so the desktop receives an
-integrated digitizer instead of one with no touch to give ("screen 1: no
-touch"). The CoreHID provider sets the same key when it creates its virtual
-device.
+A `DisplayIntegrated` flag was tried here and left off: the desktop refused to
+touch the screen with it present and with it absent, on a built-in display
+either way, while the registry showed it as Yes on the event service -- an
+integrated flag on a USB transport is not an adoption the desktop accepts. The
+validated configuration carries only `displayUUID`, on a display that reports
+itself external. Whether a built-in display can be made touchable from a USB
+digitizer at all is open; until it is answered, a Mac whose identity has its
+own screen can still take touch by setting `HV_DISPLAY_EXTERNAL=1` (or a
+model without a screen), which puts the display back on the external answer.
 
 ## Guest helpers and transport
 

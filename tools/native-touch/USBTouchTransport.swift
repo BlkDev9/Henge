@@ -59,19 +59,14 @@ private final class USBDisplayMapper {
         while true {
             let device = IOIteratorNext(iterator)
             guard device != 0 else { return }
-            let written = IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString)
-            if written == KERN_SUCCESS {
-                // The display's identity alone associates the digitizer; making the screen
-                // touchable also needs the digitizer to say it belongs to the machine, the
-                // way a built-in touchscreen's does. Without it the event service reaches
-                // the desktop with no touch to give, and the screen reports multiTouch as
-                // absent for ever ("screen 1: no touch"). The CoreHID provider sets this
-                // key when it creates its device; here it is written on the USB device as
-                // it publishes, before the event driver matches, so its event service
-                // inherits it the same way it inherits displayUUID.
-                let integrated = IORegistryEntrySetCFProperty(device, kIOHIDDisplayIntegratedKey as CFString,
-                                                              NSNumber(value: true))
-                if integrated == KERN_SUCCESS { IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID) }
+            /* Only the display's identity. `DisplayIntegrated` was tried here and is left off
+               on purpose: the desktop refused to touch the screen with it present, with it
+               absent, on a built-in display either way, while the registry showed it as Yes on
+               the event service -- an integrated flag on a USB transport is not a combination
+               the desktop's adoption accepts. The configuration upstream's validation passed
+               carries only displayUUID, on a display that reports itself external. */
+            if IORegistryEntrySetCFProperty(device, "displayUUID" as CFString, displayUUID as CFString) == KERN_SUCCESS {
+                IORegistryEntryGetRegistryEntryID(device, &mappedRegistryID)
             }
             IOObjectRelease(device)
         }

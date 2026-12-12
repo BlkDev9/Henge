@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: DisplayIntegrated is gone, and the built-in display is named as the open question
+- The desktop refused to touch the screen with `DisplayIntegrated` present and with it absent,
+  on a built-in display either way: the registry showed it as Yes on the event service, beside
+  `displayUUID`, while the screen reported "no touch", and the transport read as USB2 -- a real
+  integrated touch panel on a Mac arrives over I2C/SPI, and an integrated flag on a USB device
+  is not an adoption the desktop accepts. The write is removed, returning the USB device to the
+  property set upstream's validation passed on: only `displayUUID`, on a display that reports
+  itself external (`tools/native-touch/USBTouchTransport.swift`).
+- A Mac whose identity has its own screen can still take touch by setting `HV_DISPLAY_EXTERNAL=1`
+  (or a model without a screen), which puts the display back on the external answer; whether a
+  built-in display can be made touchable from a USB digitizer at all is open
+  (`docs/native-touch.md`).
+
+### Version 0.3.5, and a commit that copies
+- The app's version is 0.3.5 (`ios/Henge/Info.plist`,
+  `ios/HengeJITHelper/Info.plist`).
+- Tapping the version swaps it for the commit as before; tapping the commit now copies it
+  to the clipboard, and the copy icon beside it is a checkmark while it says so. The
+  version comes back after the same two seconds
+  (`ios/Henge/HomeView.swift`).
+
 ### No native title bar anywhere in the shell, and the last Forms are Desk cards
 - The navigation bar never draws over the app's pages any more. The three tab pages hide it
   entirely — they draw their own titles, and an empty bar was only ever a slab that slid in
@@ -353,10 +374,23 @@ Every change keeps its original author in the git history.
   native pixels to the mode's: the rectangle the menu bar wraps. An external display
   and the old driver read zeroes there, as they did before. Not run against a guest:
   whether the 27-era driver publishes the cut-out from +0xa10 is the next boot's log
-  to say -- `NSScreen.safeAreaInsets` in the guest is the check.
+  to say -- `NSScreen.safeAreaInsets` in the guest is the check. It does not: a
+  Mac17,13 guest still drew the generic bar with the cut-out on the page, because
+  +0xa10 is the colour matrix's first word (the identity matrix's 1.0f that was there
+  before), not a cut-out field the driver reads -- overwriting it with a pixel count
+  only corrupts the matrix for that guest. The page carries no cut-out geometry at
+  all; what the guest keys the notch off is the machine the tree describes, and one
+  field still described the firmware's virtual Mac: `/product/product-soc-name` said
+  "Apple M1 (Virtual)" while model, name and the config region said Mac17,13 /
+  Apple M5 Pro. The device-tree fixup now rewrites it with the chosen chip too
+  (`host/dt_fixup.c`, `want_soc`; the stock-only path replaces only the firmware's
+  string), and the boot log names the chip beside name and model. If the bar is still
+  generic after that, the remaining suspect is the tree's `compatible` (still the
+  virtual platform's, by design -- driver matching) or the driver's own model table.
 - `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
   the cut-out on the page (scaled to the mode, centred, at the top), the panel's
-  physical width, and that the external and old-driver answers stay zero.
+  physical width, and that the external and old-driver answers stay zero;
+  `tests/test_dt_fixup.c` checks the chip follows the chosen model in the tree.
 - Staying on a scaled resolution (Display settings > Larger Text / More Space) put the
   desktop out of the visible range, and taps on the fallback touch-screen pointer
   landed offset once the scale was no longer the default. Two different coordinate
