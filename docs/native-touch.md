@@ -1,16 +1,23 @@
 # Native touch
 
 Native touch sends up to five direct finger contacts to a macOS 27.2 or later
-guest through Henge's emulated USB touchscreen. It works with guest SIP enabled.
-The default USB path needs no virtual-HID entitlement, Apple Developer account
-or guest provisioning profile.
+guest. The touch companion first publishes a CoreHID virtual touchscreen, the
+way the machine's own touchscreen arrives: `DisplayIntegrated` and the
+display's UUID ride the device from creation, and macOS sets it up itself --
+there is no USB device to attach, no display-association negotiation and no
+desktop-adoption wait to fail. That path needs Accessibility for the touch
+helper (macOS asks once). When the virtual device cannot run -- Accessibility
+refused, or the activation turned down -- the companion falls back to Henge's
+emulated USB touchscreen, whose display association is negotiated over
+properties as it is published. The fallback needs no virtual-HID entitlement,
+Apple Developer account or guest provisioning profile.
 
 Trackpad mode remains the default and the fallback when the guest helper is
 unavailable.
 
 ## Setup
 
-1. Install a Henge build containing USB native-touch support.
+1. Install a Henge build containing native-touch support.
 2. Focus Terminal in the guest. In Henge's Details panel, choose **Touch input →
    Type the Helper Update Command** (or **Sharing → Type the Set Up Command** on a
    Mac that was never set up), then press Return. One command installs the sharing
@@ -19,10 +26,14 @@ unavailable.
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
-The setting is saved. The USB path needs neither Accessibility nor Input
-Monitoring permission. Details reports connection failures and falls back to
-trackpad mode. A timeout is retried every two seconds; a failed setup is
-retried three times, and then the state stays put.
+The setting is saved. The virtual touchscreen asks for Accessibility for
+**Henge Touch Agent** (System Settings › Privacy & Security › Accessibility);
+macOS shows the prompt, and until it is allowed the companion serves the USB
+fallback instead -- helper.log says which path is running and why the other is
+not (`CoreHID: Accessibility is not allowed for the touch helper`). Details
+reports connection failures and falls back to trackpad mode. A timeout is
+retried every two seconds; a failed setup is retried three times, and then the
+state stays put.
 
 ## Starting by itself
 
@@ -121,6 +132,9 @@ reveals hidden Henge controls.
 
 ## Display association
 
+The virtual touchscreen needs none of this: its properties carry the display's
+identity from creation. The section below is the USB fallback's negotiation.
+
 Recognizing a standard touchscreen descriptor is insufficient: macOS also needs
 to associate the device with a display. The helper obtains the main display's
 UUID using `CGDisplayCreateUUIDFromDisplayID` and registers an IOKit publication
@@ -204,13 +218,17 @@ touch companion both delivered a terminal zero-active-contact event.
 
 ## Legacy CoreHID compatibility
 
-The previous CoreHID provider remains available when a host does not advertise
-USB support. That provider creates a virtual HID device and still needs
-Accessibility and a legitimately authorized
-`com.apple.developer.hid.virtual.device` entitlement. These requirements do not
-apply to the default USB provider.
+The CoreHID virtual device is the primary path now: the companion publishes
+`Henge touchscreen` through `HIDVirtualDevice` (macOS 15's CoreHID framework,
+transport `virtual`) with the display's UUID and `DisplayIntegrated` beside the
+report descriptor at creation, so the event service inherits both and the
+desktop adopts the device the way it adopts a panel the machine carries. The
+companion's activation logs `CoreHID setup failed: …` before the USB fallback
+begins, so the reason the virtual device was refused (Accessibility, or the
+activation gate) is in helper.log either way.
 
-The packager retains explicit provisioning support for that compatibility path:
+The packager retains explicit provisioning support for a build that signs the
+companion with a real entitlement:
 
 ```sh
 export HENGE_TOUCH_BUNDLE_ID=your.registered.touch-helper.id
@@ -222,5 +240,5 @@ make build/henge-touch-agent.tar.gz
 A distributable CoreHID profile must authorize all devices. A development profile
 requires `HENGE_TOUCH_DEVELOPMENT=1` and must include the guest's Provisioning UDID.
 The packager validates platform, expiry, App ID, team, grant and certificate.
-No signing variables are required for USB builds; their default signatures claim
+No signing variables are required for the USB fallback; its default signatures claim
 no restricted entitlement.

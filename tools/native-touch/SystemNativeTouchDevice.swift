@@ -61,7 +61,7 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
             extraProperties: [kIOHIDDisplayIntegratedKey: NSNumber(value: true), "displayUUID": displayUUID as NSString])) else {
             throw CocoaError(.featureUnsupported)
         }
-        self.device = device
+        self.device = device /* taken before activate: a refused activation is still the caller's to stop */
         await device.activate(delegate: delegate)
         started = true
         // Validate report dispatch before advertising readiness to the host.

@@ -89,27 +89,48 @@ private enum TouchAgent {
                 }
                 state.lastCommand = ProcessInfo.processInfo.systemUptime
                 if command.epoch != state.generation || !command.enabled {
-                    await state.device?.stop(); state.device = nil
+                    await state.device?.stop(); state.device = nil; state.corehid = false
                     state.generation = command.epoch; state.failure = 0; state.reason = nil; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
-                        if command.usb != true && !AXIsProcessTrusted() {
-                            state.failure = 4; state.reason = "Accessibility is not allowed for the touch helper"
+                        state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
+                        // CoreHID first: a virtual digitizer macOS sets up itself, the way the
+                        // machine's own touchscreen arrives -- DisplayIntegrated and the
+                        // display's UUID travel on the device from creation, and the desktop
+                        // is never asked to associate a USB transport. The USB touchscreen the
+                        // host keeps attached takes over when this path cannot run.
+                        var why = ""
+                        if !AXIsProcessTrusted() {
+                            why = "Accessibility is not allowed for the touch helper"
+                            diagnostic("CoreHID: \(why)")
                         }
-                        else {
-                            diagnostic("configuring \(command.usb == true ? "USB" : "CoreHID") touch")
-                            let transport = command.usb == true ? USBTouchTransport(connection: connection, epoch: command.epoch) : nil
-                            let next = SystemNativeTouchDevice(usb: transport)
+                        if why.isEmpty {
+                            let hid = SystemNativeTouchDevice(usb: nil)
+                            hid.onFailure = { reason in
+                                diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
+                            }
+                            do {
+                                try await hid.start(displayID: state.display)
+                                state.device = hid; state.corehid = true; state.reason = nil
+                                diagnostic("touchscreen ready (CoreHID)")
+                            } catch {
+                                diagnostic("CoreHID setup failed: \(error)")
+                                await hid.stop()
+                                why = error.localizedDescription
+                            }
+                        }
+                        if state.device == nil && command.usb == true {
+                            diagnostic("falling back to the USB touchscreen")
+                            let next = SystemNativeTouchDevice(usb: USBTouchTransport(connection: connection, epoch: command.epoch))
                             next.onFailure = { reason in
                                 diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
                             }
                             do {
-                                state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
                                 try await next.start(displayID: state.display)
-                                state.device = next; state.reason = nil
-                                diagnostic("touchscreen ready")
+                                state.device = next; state.corehid = false; state.reason = nil
+                                diagnostic("touchscreen ready (USB)")
                             } catch {
                                 // The phase that ran out (attach, associate, adopt) is in the
                                 // error, and goes on to Henge: the engine cannot see it.
@@ -117,6 +138,8 @@ private enum TouchAgent {
                                 await next.stop(); state.failure = 5
                                 state.reason = error.localizedDescription
                             }
+                        } else if state.device == nil {
+                            state.failure = 5; state.reason = why
                         }
                     } else {
                         // Said once in the helper's own log: on a guest older than 27.2 the
@@ -127,7 +150,7 @@ private enum TouchAgent {
                     }
                 }
                 if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
-                    (command.usb != true && !AXIsProcessTrusted())) {
+                    (state.corehid && !AXIsProcessTrusted())) {
                     state.failure = 5
                 }
                 if state.failure != 0 { await state.device?.stop(); state.device = nil }
@@ -151,7 +174,7 @@ private enum TouchAgent {
                 let failure = error as NSError
                 let message = "\(failure.domain) \(failure.code): \(failure.localizedDescription)"
                 if state.lastError != message { diagnostic(message); state.lastError = message }
-                await state.device?.stop(); state.device = nil; state.generation = 0; state.neutralRequired = true
+                await state.device?.stop(); state.device = nil; state.corehid = false; state.generation = 0; state.neutralRequired = true
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -164,6 +187,7 @@ private enum TouchAgent {
 @MainActor
 private final class AgentState {
     var device: SystemNativeTouchDevice?
+    var corehid = false /* which path the device took: the Accessibility check only guards CoreHID */
     var generation: UInt32 = 0
     var display: CGDirectDisplayID = 0
     var bounds = CGRect.zero
