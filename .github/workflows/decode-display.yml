@@ -564,21 +564,36 @@ jobs:
                   continue
               for po, off, text in stack_pairs(a):
                   print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
+          # The instructions that touch the page, in the artifact only.
+          with open('disassembly.txt', 'a') as full:
+              for a, n in chosen:
+                  lines = page_lines(a, n)
+                  if lines:
+                      print('--- %s (page-touching) ---' % n, file=full)
+                      for l in lines:
+                          print(l, file=full)
           # How is the attribute-table cursor (x28) set up in
           # createDisplayAttributes? Every write to x28/w28, plus the first
           # 60 instructions: a table pointer from a static or from the object
           # decides whether the published values are driver constants or
-          # host-supplied.
+          # host-supplied. Printed LAST so the readable log tail keeps it.
           print('\n===== createDisplayAttributes: writes to x28 and first 60 instructions =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
               lines = dis(a, nxt_text(a))
-              for l in lines:
+              # stop at the first ret: everything after is the next function's
+              # jump table, which only floods the tail
+              body = lines
+              for i, l in enumerate(lines):
+                  if '  ret' in l:
+                      body = lines[:i + 1]
+                      break
+              for l in body:
                   if re.search(r'\b(x28|w28),', l.split(None, 2)[-1] if len(l.split(None, 2)) > 2 else ''):
                       print(l)
               print('--- first 60 ---')
-              for l in lines[:60]:
+              for l in body[:60]:
                   print(l)
 
           # The cursor's origin chain, and the DisplayID value. x28 is the
@@ -586,17 +601,22 @@ jobs:
           # through x28 (the first attribute copy) to where it is set.
           # Then, at the DisplayID appendNum call, print the preceding
           # instructions and decode the value register's chain (immediate,
-          # table load, or page load).
+          # table load, or page load). Also LAST, after everything else.
           print('\n===== createDisplayAttributes: x28 setup and the DisplayID value =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
               lines = dis(a, nxt_text(a))
-              # every write to x28/w28 in order, with the following 3 lines
+              body = lines
               for i, l in enumerate(lines):
+                  if '  ret' in l:
+                      body = lines[:i + 1]
+                      break
+              # every write to x28/w28 in order
+              for i, l in enumerate(body):
                   if re.search(r'\b(x28|w28)\b', l) and ('mov' in l.split()[1] or 'add' in l.split()[1] or 'ldr' in l.split()[1] or 'adrp' in l.split()[1]):
                       print('x28 write: %s' % l)
-              # the DisplayID append: find its bl, print the 12 lines before it
+              # the DisplayID append: value register origins and load texts
               for fn, args, loads in append_pairs(a):
                   nameo = args[0]
                   name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
@@ -606,9 +626,9 @@ jobs:
                       for ld in loads[1:6]:
                           if ld:
                               print('  loaded by: %s' % ld)
-              # raw: the last 40 lines of the function (DisplayID is published last)
-              print('--- last 40 instructions ---')
-              for l in lines[-40:]:
+              # raw: the last 40 real instructions before the ret
+              print('--- last 40 instructions before ret ---')
+              for l in body[-40:]:
                   print(l)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
@@ -627,14 +647,6 @@ jobs:
                   acc, _, _, _ = analyse(a)
                   for iv, off, text in acc:
                       print('@iv+0x%x +0x%x  %s' % (iv, off, text), file=full)
-          # The instructions that touch the page, in the artifact only.
-          with open('disassembly.txt', 'a') as full:
-              for a, n in chosen:
-                  lines = page_lines(a, n)
-                  if lines:
-                      print('--- %s (page-touching) ---' % n, file=full)
-                      for l in lines:
-                          print(l, file=full)
           EOF
           exit 1
 
