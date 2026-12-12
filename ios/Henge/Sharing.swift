@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import Darwin
 
 /// What a running Mac shares with this device: the Shared folder in Files, the clipboard, and this device's status.
 /// Inside the Mac, the sharing helper (tools/henge-agent.m) mounts the folder, follows the clipboard and supervises
@@ -250,5 +251,161 @@ enum Battery {
             return min(100, max(0, Int((current * 100 / maximum).rounded())))
         }
         return nil
+    }
+}
+
+
+/// Bridges mDNS / Bonjour (UDP multicast to 224.0.0.251:5353) between the Mac and this device's
+/// network. The engine's NAT can't send a multicast, so the engine hands the Mac's mDNS packets
+/// here (hv_net_set_mdns_handler) to send on, and every packet the network receives goes back in
+/// as a frame (henge_vm_inject_mdns_ipv4). Announcements the Mac sent stay visible to the network
+/// without libslirp answering them itself, and AirPlay, printers and Mac-to-Mac discovery work
+/// in the guest.
+final class MdnsBridge {
+    static let shared = MdnsBridge()
+    private let queue = DispatchQueue(label: "com.henge.mdns", qos: .utility)
+    private var fd: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var recentHashes: [(hash: UInt64, time: UInt64)] = []
+    private let hashLock = NSLock()
+
+    private init() {}
+
+    private func fnv1a(_ data: Data) -> UInt64 {
+        var h: UInt64 = 14695981039346656037
+        for b in data {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return h
+    }
+
+    /// What we sent in the last 300 ms, by hash: what comes back the same is our own packet
+    /// echoed through another interface, not news for the Mac.
+    private func rememberOutgoing(_ data: Data) {
+        let h = fnv1a(data)
+        let now = DispatchTime.now().uptimeNanoseconds
+        hashLock.lock()
+        recentHashes.append((h, now))
+        if recentHashes.count > 32 { recentHashes.removeFirst(recentHashes.count - 32) }
+        hashLock.unlock()
+    }
+
+    private func isRecentEcho(_ data: Data) -> Bool {
+        let h = fnv1a(data)
+        let now = DispatchTime.now().uptimeNanoseconds
+        hashLock.lock()
+        defer { hashLock.unlock() }
+        recentHashes.removeAll { now &- $0.time > 300_000_000 }
+        return recentHashes.contains { $0.hash == h }
+    }
+
+    func start() {
+        queue.async {
+            if self.fd >= 0 { return }
+            let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard sock >= 0 else { return }
+
+            var yes: Int32 = 1
+            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var loop: UInt8 = 0
+            setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, socklen_t(MemoryLayout<UInt8>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(5353).bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 else {
+                close(sock)
+                return
+            }
+
+            var mreq = ip_mreq(
+                imr_multiaddr: in_addr(s_addr: inet_addr("224.0.0.251")),
+                imr_interface: in_addr(s_addr: INADDR_ANY.bigEndian)
+            )
+            setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, socklen_t(MemoryLayout<ip_mreq>.size))
+
+            let flags = fcntl(sock, F_GETFL, 0)
+            _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+            self.fd = sock
+            let src = DispatchSource.makeReadSource(fileDescriptor: sock, queue: self.queue)
+            src.setEventHandler {
+                MdnsBridge.shared.drainIncoming()
+            }
+            src.setCancelHandler {
+                close(sock)
+            }
+            self.readSource = src
+            src.resume()
+
+            henge_vm_set_mdns_handler { ptr, len in
+                guard let ptr = ptr, len > 0 else { return }
+                let data = Data(bytes: ptr, count: Int(len))
+                MdnsBridge.shared.sendToNetwork(data)
+            }
+        }
+    }
+
+    func stop() {
+        henge_vm_set_mdns_handler(nil)
+        queue.async {
+            self.readSource?.cancel()
+            self.readSource = nil
+            self.fd = -1
+        }
+    }
+
+    func sendToNetwork(_ data: Data) {
+        rememberOutgoing(data)
+        queue.async {
+            guard self.fd >= 0 else { return }
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = UInt16(5353).bigEndian
+            dst.sin_addr = in_addr(s_addr: inet_addr("224.0.0.251"))
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                withUnsafePointer(to: &dst) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = sendto(self.fd, base, data.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+    }
+
+    private func drainIncoming() {
+        guard fd >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 1500)
+        var srcAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        while true {
+            let n = withUnsafeMutablePointer(to: &srcAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(fd, &buf, buf.count, 0, $0, &addrLen)
+                }
+            }
+            if n <= 0 { break }
+            let data = Data(buf[0..<n])
+            if isRecentEcho(data) { continue }
+            let srcIP = srcAddr.sin_addr.s_addr
+            let srcPort = UInt16(bigEndian: srcAddr.sin_port)
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                henge_vm_inject_mdns_ipv4(base, UInt32(data.count), srcIP, srcPort)
+            }
+        }
     }
 }

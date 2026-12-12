@@ -82,11 +82,12 @@ struct RootView: View {
                 }
             }
             .background(Desk.page.ignoresSafeArea())
-            .blur(radius: jit.busy ? 6 : 0)
+            .blur(radius: jit.busy ? 16 : 0)
             .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
             .overlay {
                 // Connecting the JIT helper can hold the app still for seconds while the
-                // debugger attaches: the page blurs under a wheel that keeps turning.
+                // debugger attaches: the page blurs hard under a wheel that keeps turning,
+                // and the lines over it fade with the blur, in and out.
                 if jit.busy {
                     JITConnectingOverlay(status: jit.status ?? "Enabling JIT…")
                         .transition(.opacity)
