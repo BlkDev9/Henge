@@ -6,16 +6,295 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The action buttons take the tab pill's palette, and the tab fade keeps the whole page
+### The action buttons take the tab pill's palette, and the tab switch no longer lifts the page's bottom
 - `DeskButtonStyle` — Start, Resume, Install, Download and Install, Turn On JIT, Back — takes the
   tab pill's palette: a thin-material background, a 24% accent tint, and `Desk.accentLight` for
   the label instead of white on solid blue (`ios/Henge/Theme.swift`).
-- A tab change no longer runs inside one `withAnimation`: the pages and the pills already animate
-  through their own `.animation(value: tab)` modifiers. The bar's material is no longer part of
-  that transaction, where its bottom was cut until the animation ended. Each page also fills its
-  slot before it fades, so its bottom cannot arrive late (`ios/Henge/HengeApp.swift`).
-- `host/dt_fixup.c` declares `adt_node_name` with the helpers at the top, so a call to it can
-  never be read as an implicit declaration, whatever order the functions keep.
+- A tab's page no longer scales to 98% from its top while it fades. That scale pulled the page's
+  bottom edge up for the length of the spring, so the bottom of the interface was cut off for an
+  instant and appeared when the animation ended. The spring fade stays
+  (`ios/Henge/HengeApp.swift`).
+- `host/dt_fixup.c` declares `adt_node_name` with the helpers at the top, so the new
+  `createDisplayAttributes` walk can call it before its definition and the build passes.
+
+### Starting a Mac zooms the hero's preview to the screen
+- Starting a Mac covered the page with a fullscreen opening before anything moved — it
+  killed the page behind it. The opening is the launcher's now
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`): the page blurs out and scales
+  down, and the hero's preview flies from its own place in the card — same picture, same
+  corner radius, matched geometry — to cover the screen, blurring into black on the way.
+  Then the session takes over, black, and "Mac is starting" appears over it — the subtext
+  about CPUs working is gone. Without a preview to fly, or with Reduce Motion, the session
+  opens at once. The page unblurs as the session closes over it.
+- The boot framebuffer picture (which only ever held the progress bar) and the fake Apple
+  logo over it are gone (`ios/Henge/BootDisplay.swift`). When the GPU draws its first
+  frames, the veil and the screen fade over each other into the live Mac, with no cut
+  anywhere. If the guest died before it ever drew, the wheel is replaced by the danger
+  sign (`exclamationmark.triangle.fill`), lifted above the stopped Mac's card.
+- The fullscreen status is shared (`StatusOverlay`, `ios/Henge/Theme.swift`): the JIT
+  connection's overlay and the boot's use the same wash, wheel and lines.
+
+### The JIT connection's wash is darker and the blur deeper
+- The JIT connection's overlay blurs the page to 24 (from 16) and lays a 45 % black wash
+  over it, so the two lines read over anything behind them; the header sits closer to the
+  subtext (9 points) and the wheel 24 above them
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### Closing a session is the same swap it opened with
+- Closing the session was a cut, and the removal transition that replaced that froze
+  halfway for the same reason the Mac swap did: an update landing mid-flight (the glow a
+  closing Mac records, for one) left the session's ghost hanging over the page. The
+  blur-out is state-driven now: the session blurs back into the page over the swap spring,
+  and leaves only once it is gone, whatever closed it
+  (`ios/Henge/HengeApp.swift`).
+
+### The scroll edge fades the whole way down
+- The scroll edge under the tab pill was four stacked material layers, which read as a
+  wide gray slab, and the colour that replaced them held solid halfway and then cut. Both
+  run the full height now (`VariableBlurView`, `ios/Henge/HengeApp.swift`,
+  `ios/Henge/Theme.swift`): one variable-radius backdrop blur — `UIBlurEffect`'s private
+  variable-radius effect — with its mask at the full radius at the very top and falling to
+  zero at the edge's bottom, and the page's own colour gradient over it, 100 % at the top
+  to 0 at the bottom, no plateau. Nothing stacks, nothing lightens, no hard cut. The
+  private selector is guarded: where the OS does not answer, the edge is the colour
+  gradient alone.
+
+### Switching Macs blurs the picture and titles, not the block
+- Picking another Mac in Other Macs was a hard cut of the whole hero, and the swap that
+  replaced it froze halfway: it was a removal/insertion transition, and any update landing
+  during it — the glow the new Mac's preview records into `DeskGlow`, which the app's root
+  observes, re-renders the page mid-animation — interrupted the spring and left the block
+  dark and half-faded on the page. The blur is scoped now
+  (`ios/Henge/HomeView.swift`): only the hero's preview and its titles (name, summary,
+  version line) blur-switch — blur out 0.25 s, the next Mac's in while nothing can be read,
+  unblur into place — while the tiles, the other Macs list and the Start button follow the
+  live choice at once, and the glow under the preview fades out with the old screen's
+  light and in with the next's. State-driven, so an interrupt can only snap to an end
+  state, never freeze. Reduce Motion swaps at once.
+
+### The settings' notes keep off the line above them
+- A note that followed a divider — the second caption in the Mouse and Trackpad and
+  Performance cards, the Keyboard page's — sat right against the line. `SettingsNote`
+  carries a little room above it now, on every page that shares it
+  (`ios/Henge/Theme.swift`).
+
+### The JIT connection's screen: a hard blur, no card, a plain wheel
+- The JIT connection's overlay dropped its card: the two lines sit wide over the blurred
+  page, which now blurs to a bigger radius (16, from 6) so the frozen state reads at a
+  glance, and the whole thing — blur, wheel, lines — fades in and out with the
+  connection instead of cutting. The wheel lost the accent colour: a plain indicator over
+  the blur
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+- The two lines are sized like a setup screen's own: a large, light header (34 pt) and a
+  17 pt line under it, sitting a little closer together than the reference keeps them
+  (`ios/Henge/JIT/JITSetupView.swift`).
+
+### Bonjour / mDNS bridge
+- The Mac's Bonjour traffic reaches the local network and back: user-mode NAT has no
+  multicast, so the engine takes the guest's mDNS packets (UDP to 224.0.0.251:5353,
+  `host/net_slirp.c`) and hands them to the session (`MdnsBridge`, `ios/Henge/Sharing.swift`),
+  which sends them on the device's network and feeds every packet it receives back in as an
+  Ethernet/IP/UDP frame. A 300 ms hash of what we sent keeps our own packets echoed through
+  another interface from coming back to the guest as news. Printers, AirPlay and Mac-to-Mac
+  discovery now work inside macOS.
+- From [JacobSalih/iDream](https://github.com/JacobSalih/iDream) (commit 8466b90, the Bonjour
+  part of it).
+
+### Mac17,5 is the MacBook Neo
+- The laptop the picker calls Mac17,5 is the MacBook Neo, not a MacBook Pro: the
+  identity picker's name (`ios/Henge/Machines.swift`) and the engine profile's product
+  name (`devices/platform.c`) now say so, so About This Mac and System Information
+  describe the machine it actually is. It has no M5 and no notch: the Neo ships with
+  an Apple A18 Pro (6-core CPU, 5-core GPU) behind a 13-inch 2408 x 1506 panel at
+  219 ppi with rounded top corners, so the profile's chip is now "Apple A18 Pro" and
+  its panel is that panel with no cut-out. The identifier and board (`J700ap`) are
+  unchanged.
+
+### Native touch: a virtual touchscreen macOS sets up itself, with the USB device as the fallback
+- The desktop refused to adopt the emulated USB touchscreen on every display
+  association tried, external one included. The companion now takes its CoreHID
+  path first: it publishes `Henge touchscreen` as a `HIDVirtualDevice` whose
+  properties carry the display's UUID and `DisplayIntegrated` from creation --
+  the shape a panel the machine carries arrives in, so macOS associates and
+  adopts it itself, with no USB publication to observe and no association or
+  adoption wait to time out. This is the path for a model whose own screen is
+  the display (MacBook Pro 14-inch, iMac) and for an external one alike.
+- When the virtual device cannot run -- the activation refused, or the desktop
+  would not take it -- the companion falls back to the USB touchscreen
+  automatically, and helper.log names the path it took and why the other was
+  refused. The Accessibility permission is not one of these failures: the
+  companion asks macOS to post input, which raises the prompt and lists
+  **Henge Touch Agent** in System Settings › Privacy & Security ›
+  Accessibility -- the earlier check never asked, so the prompt was never
+  raised and the pane stayed empty. Until it is allowed the session stays in
+  the wait ("allow Henge Touch Agent in Accessibility" in Details), the USB
+  fallback is left out, and touch starts by itself the moment the permission
+  is granted. The USB path, its display-association negotiation and its
+  phases are unchanged (`tools/henge-touch-agent.swift`,
+  `tools/native-touch/SystemNativeTouchDevice.swift`,
+  `docs/native-touch.md`).
+
+### The tab highlight travels, and the pill rides the top bar's line
+- The tab pill's highlight is one capsule now, matched across the three: tapping another
+  tab slides the highlight over to it instead of crossfading, and a drag across the pill
+  carries the selection with the finger — the slot under the finger becomes the tab live,
+  the highlight following (`ios/Henge/HengeApp.swift`). Reduce Motion keeps the change
+  without the slide.
+- The pill sits flush with the safe-area top, on the same line as iPadOS's own top
+  controls (the Stage Manager window buttons) instead of 6 points below them
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### The pill dissolves the content under it, the way iOS 26 does
+- The iPad pill now has a scroll edge of its own: the page's colour at full strength at
+  the top fades out downwards, and the blur's *radius* falls off with it — five material
+  layers stack over the top of the screen, each clearing out one band lower down, so the
+  blur is five deep at the top and one at the bottom edge, in depth rather than opacity.
+  Content sliding under the pill dissolves into the page instead of meeting it. iPhone
+  keeps the pill below the pages, over nothing
+  (`ios/Henge/HengeApp.swift`).
+- What the first cut of that edge got wrong, twice, from the device: first the material
+  read as a grey band and the last layer's fade was clipped (every mask now completes
+  inside the edge), and then the page-colour washes stacked with the colour gradient into
+  a near-solid bar over the content. The washes are gone — the materials alone dim the
+  content they blur, which is what a material is for — and the colour gradient holds solid
+  only through the pill's zone before fading, so the lower half of the edge shows blurred
+  content dissolving into the page
+  (`ios/Henge/HengeApp.swift`).
+- The edge also drew over a pushed page's navigation bar, hiding its back button (machine
+  settings, Keyboard, Engine settings): it stands down while the visible tab's stack sits
+  on a pushed page — each stack reports its push state, and the edge fades out and back
+  with the push and the pop
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`,
+  `ios/Henge/SettingsView.swift`).
+- The Start button kept drawing the old accent until something else re-rendered its page
+  (a hover, a scroll): a button style's body is not re-run when the page above it is, so
+  reading `Desk.accent` there was read once and kept. The button styles observe the
+  screen's light themselves now, the way the rest of the UI does — the Start, Install,
+  Resume and Turn On JIT buttons all redraw the moment the glow is recorded
+  (`ios/Henge/Theme.swift`).
+- Why the Start button stayed behind the accent: the launch measured the last-used Mac's
+  preview *before* the machines were collected, so it always measured nothing and the
+  first frame drew the old value; and a frame a session saved was only measured by the
+  hero's task, which could miss it. The launch measure now runs after the machines are
+  collected, a frame is recorded the moment it is saved (`MacPreview.write`), and the
+  hero's task watches the picture's stamp and the Mac together
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
+### The touch screen's Scan Time element declared a range of 0..-1
+- Port 2's touch-screen face declares a Scan Time element (HID usage 0x56) as a 16-bit
+  field whose logical maximum was written with the two-byte encoding: 0xffff there
+  sign-extends to -1, so the element's logical range was 0..-1, which a HID parser
+  rejects or clamps -- on the one descriptor the event driver reads before it will
+  adopt a screen. Port 4's descriptor has no Scan Time at all, so it never showed the
+  same trouble. The maximum is now declared in the four-byte form, 0..65535, which the
+  field's own 16 bits can carry every value of: the report already truncates the
+  sample to 16 (`devices/xhci.c`).
+- The descriptor is 677 bytes now, still under endpoint 0's 2048-byte reply, which the
+  build-time assert checks; the comments and the test that named 675 follow it
+  (`tests/test_usb_touchscreen.c`).
+
+### Launch died reading the screen's glow, and the scene configuration line was its last
+- The crash at launch whose last line was `scene configuration asked for role
+  UIWindowSceneSessionRoleApplication` was the new accent at work: `DeskGlow`'s own
+  initializer took its fallback from `Desk.glow`, which answers `DeskGlow.shared` — the
+  singleton it is initializing. The first access of the singleton, in the root view the
+  scene's configuration brings up, re-entered its own initialization and died there. The
+  fallback is written out instead
+  (`ios/Henge/Theme.swift`).
+
+### The accent takes the screen's light, and the glow is brighter
+- The Start, Install, Resume and Turn On JIT buttons take the accent through
+  `DeskButtonStyle`, but the recorded light only reached them after the hero had loaded
+  its picture: the first frame drew the old value, and a new frame a session saved was
+  never measured again. The launch now measures the last-used Mac's preview before
+  anything is drawn, and the hero's recording task watches the picture's own stamp
+  instead of the Mac's identity, so a new frame is measured too
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+- The hero's glow is stronger: the last frame's average colour fills wider and brighter
+  behind the picture (0.2, spread further, `ios/Henge/HomeView.swift`).
+- The app's accent is that light now: its hue, at the depth the fixed blue had
+  (`Desk.accent` and `accentLight` are computed from `DeskGlow.shared`, and
+  `Theme.accent` answers them). The hero records the measured colour, the app's root
+  observes it, so a Mac with a new wallpaper recolours every page at once, and the choice
+  comes back when the app opens again. A grey or dark screen names no hue: the theme goes
+  monochrome instead — the accent a neutral as deep as the accent was, so white on it
+  still reads — and a screen too dark to throw light draws no glow at all, for a dark halo
+  over a pale card would read as a shadow
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
+### Native touch: DisplayIntegrated is gone, and the built-in display is named as the open question
+- The desktop refused to touch the screen with `DisplayIntegrated` present and with it absent,
+  on a built-in display either way: the registry showed it as Yes on the event service, beside
+  `displayUUID`, while the screen reported "no touch", and the transport read as USB2 -- a real
+  integrated touch panel on a Mac arrives over I2C/SPI, and an integrated flag on a USB device
+  is not an adoption the desktop accepts. The write is removed, returning the USB device to the
+  property set upstream's validation passed on: only `displayUUID`, on a display that reports
+  itself external (`tools/native-touch/USBTouchTransport.swift`).
+- A Mac whose identity has its own screen can still take touch by setting `HV_DISPLAY_EXTERNAL=1`
+  (or a model without a screen), which puts the display back on the external answer; whether a
+  built-in display can be made touchable from a USB digitizer at all is open
+  (`docs/native-touch.md`).
+
+### Version 0.3.5, and a commit that copies
+- The app's version is 0.3.5 (`ios/Henge/Info.plist`,
+  `ios/HengeJITHelper/Info.plist`).
+- Tapping the version swaps it for the commit as before; tapping the commit now copies it
+  to the clipboard, and the copy icon beside it is a checkmark while it says so. The
+  version comes back after the same two seconds
+  (`ios/Henge/HomeView.swift`).
+
+### No native title bar anywhere in the shell, and the last Forms are Desk cards
+- The navigation bar never draws over the app's pages any more. The three tab pages hide it
+  entirely — they draw their own titles, and an empty bar was only ever a slab that slid in
+  over them as they scrolled. A page pushed over a tab (this Mac's settings, Keyboard,
+  Engine settings) keeps the bar only as far as it has to: it carries no title and draws no
+  background, so the back chevron and the swipe-back gesture work, and scrolling draws
+  nothing over the page. The pushed pages draw their own title as content instead
+  (`DeskSubtitle`, `deskBarless`, `deskClearBar`, `Desk.contentTop`,
+  `ios/Henge/Theme.swift`, `ios/Henge/MacSettingsView.swift`, `ios/Henge/SettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`).
+- The JIT walkthrough's sheets hide the bar too; its only content was the Close button,
+  which now sits over the page in the session's glass
+  (`ios/Henge/JIT/JITSetupView.swift`).
+- The last two Form pages are Desk cards now, the same row style as every other settings
+  page (the shared row views and `settingsRow` moved from SettingsView.swift into
+  Theme.swift so both can use them): the Keyboard page's three toggles and note, and
+  Engine settings — one card per knob section, each row with the variable's name in small
+  type and what it does beneath, a card for the reset button and the file note. In a Form
+  these were the same shapes the CPU stepper was: elements at the system's own sizes,
+  differently padded from everything around them
+  (`ios/Henge/EngineSettingsView.swift`, `ios/Henge/SettingsView.swift`).
+- Pushed pages' titles are the same size as the tab pages' (`DeskSubtitle` at the
+  large title), and the tab titles' blur on a switch reaches a wider radius (12) before it
+  settles (`ios/Henge/Theme.swift`).
+- The settings pages' rows are padded on every side like the machine settings' cards are:
+  17 points, not 11 under and beside (`settingsRow`, `ios/Henge/Theme.swift`).
+
+### Tabs that answer, and a JIT connection the screen can survive
+- The Home page's settle-in spring now plays for every tab change instead of the plain
+  crossfade: the page you leave shrinks a little and fades, the one you arrive at settles
+  into place (`ios/Henge/HengeApp.swift`).
+- Each page's title blurs out as its tab leaves and blurs into place as it arrives
+  (`DeskTitleBlur`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`,
+  `ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
+- Pressing the tab that is already on pops that page back to its top: Home and Settings keep
+  their own NavigationStack paths, and a second press of the pill clears them
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/SettingsView.swift`;
+  the Engine settings link became a value-based push so it pops too).
+- A guest starts with the controls hidden; the first three starts show the four-finger
+  reveal hint, the way hiding them does. Hiding and showing take the same panel spring in
+  both directions now, whatever asked for the change
+  (`ios/Henge/SessionView.swift`).
+- The JIT helper's connection can hold the app still for seconds while the debugger
+  attaches. Where that begins, the display now blurs under a card naming what is
+  happening, with a wheel that is UIKit's (it turns on the render server, so it keeps
+  turning while the app's own threads are stopped) instead of a silent freeze. It covers
+  the app during an enable at launch and the walkthrough while it is on screen
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+- The machine's Processors card is laid out as the Memory card is: the count as the card's
+  figure, the stepper on its own row, the note under it, the card's own padding. The
+  Stepper used to carry the count and the note as its label with 10 points of vertical
+  padding, which cramped both (`ios/Henge/MacSettingsView.swift`).
 
 ### The Sound card is gone, and the build passes again
 - The Sound card and the Sequoia audio view are removed completely: the leftover `soundSection`
@@ -296,6 +575,98 @@ Every change keeps its original author in the git history.
   (`host/vm.c`).
 - `tests/test_pvg_mapper.c` checks both answers on the display page and the register for the
   external and built-in settings; `tests/test_platform.c` checks which models have a screen.
+- The built-in answer alone still drew the generic 24 pt menu bar on a notched model
+  (Mac17,13): it says the panel is the machine's own, but the panel itself was still
+  described as a 400 mm sheet at whatever resolution the machine was given, with no
+  cut-out anywhere, so WindowServer had nothing to raise the bar over and no camera
+  area to reserve for the island. Each model with a screen now carries its own panel
+  (`hv_platform_model_display` in `devices/platform.c`: native pixels, physical
+  millimetres at the panel's density, and the centre top cut-out in native pixels --
+  measured on a panel of this size: 370 x 64 px of 3456 x 2234, a 38 pt safe-area
+  inset at the 2056 pt mode) and vm.c hands it to the display beside the built-in
+  answer. On the state page the physical size replaces the 400 mm assumption, so at
+  the panel's native mode macOS works out the real density and the point size the
+  menu bar is measured in, and the cut-out goes at +0xa10, scaled from the panel's
+  native pixels to the mode's: the rectangle the menu bar wraps. An external display
+  and the old driver read zeroes there, as they did before. Not run against a guest:
+  whether the 27-era driver publishes the cut-out from +0xa10 is the next boot's log
+  to say -- `NSScreen.safeAreaInsets` in the guest is the check. It does not: a
+  Mac17,13 guest still drew the generic bar with the cut-out on the page, because
+  +0xa10 is the colour matrix's first word (the identity matrix's 1.0f that was there
+  before), not a cut-out field the driver reads -- overwriting it with a pixel count
+  only corrupts the matrix for that guest. The page carries no cut-out geometry at
+  all; what the guest keys the notch off is the machine the tree describes, and one
+  field still described the firmware's virtual Mac: `/product/product-soc-name` said
+  "Apple M1 (Virtual)" while model, name and the config region said Mac17,13 /
+  Apple M5 Pro. The device-tree fixup now rewrites it with the chosen chip too
+  (`host/dt_fixup.c`, `want_soc`; the stock-only path replaces only the firmware's
+  string), and the boot log names the chip beside name and model. Still generic on a
+  Mac17,13 guest after that, because the chip was not the field the display stack
+  keys built-in-panel behaviour off -- `target-type` was, and it still named the
+  virtual board ("vma2macosap") while model, name and chip said Mac17,13. It is now
+  rewritten with the model's board identifier (`want_board` in `host/dt_fixup.c`;
+  profiles in `devices/platform.c` carry each board's target-type -- Mac17,13, which
+  has no entry in libirecovery's table yet, carries the 14-inch M5 Pro board's
+  `J714sap`), instead of following the model identifier as it did before. The boot
+  log names the board beside name, model and chip. Still generic after that, because
+  the root node's `compatible` list still named the virtual machine: a real Mac's is
+  `{board-id, model-identifier, family}` ("J414cAP","Mac14,5","AppleARM"), and the
+  firmware's is the same shape with ("vma2macosap","VirtualMac2,1",
+  "AppleVirtualPlatformARM"). IOKit name matching (`compareNames`, XNU
+  `IOService.cpp`) tries each string in order, so the family entry is what drivers
+  matching the virtual platform match on -- that is the benefit of keeping it, and
+  the reason only the first two entries now follow the choice: the board and product
+  entries become this machine's, the family entry stays exactly as the firmware
+  wrote it. The rewrite is guarded like the rest of the identity fixup (this
+  machine's own tree only, the exact stock three-string shape, the rebuilt list
+  must fit the slot -- growing it in an ADT, left alone in an FDT when it does not),
+  so a shape nobody checked is never half-rewritten. If the bar is still generic
+  after that, the remaining suspect is the driver's own model table.
+- The cut-out is not on the display page, and the writes that pretended it was are
+  gone: `test_pvg_mapper` used to check a scaled cut-out rectangle at +0xa10..+0xa1c,
+  but that is the colour matrix's first row (the identity 1.0f it had carried since
+  before the cut-out code), so a built-in guest got a corrupted matrix for no cut-out
+  in return. The matrix is the identity again for every model, built-in or not; the
+  panel's physical size stays on the page (+0x14, +0x24, +0x28), which is the part
+  macOS does read. Where the 27-era `AppleParavirtDisplay` really takes a cut-out
+  from is still open: two independent reimplementations of its published attribute
+  set (SnapAdreno's and the vphone/UniXNU line) show `DisplayAttributes` carrying
+  only product, chromaticity, panel geometry, transport and scaling limits -- no
+  safe area -- so the answer is in the driver's own decode. A CI job does exactly
+  that by hand: Actions › Decode the guest display driver fetches only the
+  kernelcache member of Apple's restore image over range requests
+  (`tools/kcfetch.py`), decompresses it (`tools/kcdec.c`) and disassembles
+  `createDisplayAttributes` and friends with a histogram of the page offsets each
+  one reads, into the job's log.
+- `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
+  the page's colour matrix stays the identity for every model, the panel's
+  physical width, and that the external and old-driver answers stay zero;
+  `tests/test_dt_fixup.c` checks the chip and the board follow the chosen model in
+  the tree (`J714sap` in for `vma2macosap`), that the root `compatible` list becomes
+  `{board, model, family}` with the family kept, and that a scan-found copy of
+  another tree keeps its stock list.
+- Staying on a scaled resolution (Display settings > Larger Text / More Space) put the
+  desktop out of the visible range, and taps on the fallback touch-screen pointer
+  landed offset once the scale was no longer the default. Two different coordinate
+  spaces were being read as one. The state page's mode list is the panel's native mode
+  plus the ladder around it, and the guest draws a scaled surface for a scaled choice;
+  the presenter sized its drawable to the surface it was handed -- but `presentLoop`
+  captured that size before waiting for a drawable, and compared the new surface
+  against it only after, so a swap that landed during the wait drew the new frame into
+  the old drawable's size (clipped) or kept the old frame stretched until something
+  else reshaped the layer. It now records the surface each swap presents
+  (`screen_owner`/`owner_w`/`owner_h` in `devices/pvg_metal.m`) and treats a size
+  change on the same mapping as a mode change: the wait is abandoned and the frame is
+  drawn into a drawable of the new size. And the absolute-pointer face (the touch
+  screen before its helper is ready) normalized a finger over the whole touch view,
+  which in the fullscreen layouts is the whole window while the layer letterboxes the
+  desktop inside it -- so every tap was offset by the border and scaled wrong. It now
+  takes its range over the visible screen's rect inside the view (`imageRect` in
+  `ios/Henge/Trackpad.swift`, handed over from `SessionView` exactly as the native
+  touch surface already gets it), clamped to that rect. The native touch path was
+  already mapped on the image rect and is untouched. Not run against a guest: the
+  scaled-mode check is the next boot's log -- `display scanout format ... (WxH, mode
+  MxN)` against the surface's own size.
 
 ### Native touch: each USB phase gets a window that fits an emulated Mac, and names itself
 - The one four-second window over the guest's whole four-phase setup ended healthy negotiations

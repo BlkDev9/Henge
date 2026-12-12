@@ -822,6 +822,8 @@ void hv_machine_halt(HvMachine *m, enum HvHaltReason reason) {
         if (m->cpus[i]) hv_cpu_wake(m->cpus[i]);
 }
 
+void hv_machine_power_off_asked(HvMachine *m) { atomic_store(&m->power_off_asked, 1); }
+
 /* Device work is for CPU 0, which polls the devices. */
 void hv_machine_wake(HvMachine *m) {
     if (m->stats_interval) m->stats.kick_src[3]++;

@@ -452,17 +452,28 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
     const char *model_id = c->model_id && *c->model_id ? c->model_id : id.model;
+    const char *soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name;
+    const char *board_id = id.board_id[0] ? id.board_id : NULL;
     /* A Mac whose model has its own screen (iMac, MacBook Pro) tells macOS its display is the
        built-in one, which turns on the built-in display's behaviour; a Mac mini or Mac Studio
        keeps an external screen, as a real one has none. HV_DISPLAY_EXTERNAL=1 puts the old
        external answer back. */
     if (board.pvg) {
         int external = getenv("HV_DISPLAY_EXTERNAL") != NULL;
-        hv_pvg_lite_set_builtin_display(!external && hv_platform_model_has_screen(model_id));
+        int builtin = !external && hv_platform_model_has_screen(model_id);
+        /* The model's own panel with it: its native pixels and physical size, and its
+           cut-out (notch / Dynamic Island), so the built-in answer carries the
+           geometry the taller menu bar and the island are laid out from. */
+        uint32_t mpx_w = 0, mpx_h = 0, mmm_w = 0, mmm_h = 0, mcut_w = 0, mcut_h = 0;
+        hv_platform_model_display(model_id, &mpx_w, &mpx_h, &mmm_w, &mmm_h, &mcut_w, &mcut_h);
+        hv_pvg_lite_set_builtin_display(builtin);
+        hv_pvg_lite_set_model_display(builtin ? mpx_w : 0, builtin ? mpx_h : 0,
+                                      builtin ? mmm_w : 0, builtin ? mmm_h : 0,
+                                      builtin ? mcut_w : 0, builtin ? mcut_h : 0);
         fprintf(stderr, "hengevm: display: %s (%s)\n",
-                hv_platform_model_has_screen(model_id) && !external ? "built-in" : "external", model_id);
+                builtin ? "built-in" : "external", model_id);
     }
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id);
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
@@ -989,6 +1000,9 @@ void hv_vm_mouse_move(int dx, int dy) {
    start reporting an unexpected shutdown. The pin is released 150 ms later, as a real short press. */
 int hv_vm_power_button(void) {
     if (!machine_created || !board.gpio || !machine_running) return -1;
+    /* From here a debugger trap is a panic during an asked-for shutdown: the guest trap gives up in
+       repeats instead of dozens (exception.c), so the power-off the user asked for finishes. */
+    hv_machine_power_off_asked(&m);
     hv_dev_lock(&m);
     hv_pl061_set_input(board.gpio, 3, 1);
     hv_dev_unlock(&m);
@@ -1070,6 +1084,11 @@ void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
     hv_qos_input(&m);
+    /* In touch screen mode the cursor is the absolute devices': the vertical notch rides the device
+       that put the cursor there, at that place, so scrolling a mouse scrolls in place instead of
+       teleporting the cursor (xhci.c). Only a horizontal notch -- no absolute face declares one --
+       keeps the virtio mouse below. */
+    if (!dx && hv_xhci_scroll_step(board.usb, dx, dy)) return;
     /* The pointer queue orders wheel steps with clicks. A delayed click can hold
        the queue for 50 ms; discard steps older than one wheel interval. */
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

@@ -12,35 +12,51 @@ struct EngineSettingsView: View {
     @State private var reload = 0
 
     var body: some View {
-        Form {
-            ForEach(EngineTuning.knobSections) { section in
-                Section {
-                    ForEach(section.knobs) { knob in
-                        KnobSwitch(knob: knob).id("\(reload)-\(knob.name)")
+        ScrollView {
+            VStack(spacing: 0) {
+                DeskSubtitle("Engine settings")
+                ForEach(EngineTuning.knobSections) { section in
+                    DeskHeading(section.title)
+                    VStack(spacing: 0) {
+                        ForEach(Array(section.knobs.enumerated()), id: \.element.name) { index, knob in
+                            if index > 0 { SettingsDivider() }
+                            KnobSwitch(knob: knob).id("\(reload)-\(knob.name)")
+                        }
+                        if !section.knobs.isEmpty && !section.choices.isEmpty { SettingsDivider() }
+                        ForEach(Array(section.choices.enumerated()), id: \.element.name) { index, choice in
+                            if index > 0 { SettingsDivider() }
+                            KnobChoice(choice: choice).id("\(reload)-\(choice.name)")
+                        }
                     }
-                    ForEach(section.choices) { choice in
-                        KnobChoice(choice: choice).id("\(reload)-\(choice.name)")
+                    .deskCard()
+                }
+                DeskHeading("Reset")
+                VStack(spacing: 0) {
+                    Button("Back to the engine's defaults", role: .destructive) {
+                        EngineTuning.resetKnobs()
+                        reload += 1
                     }
-                } header: {
-                    Text(section.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Desk.bad)
+                    .settingsRow()
+                    SettingsDivider()
+                    SettingsNote("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS takes a count rather than on or off, and the HV_K1-K3 switches are experiment hooks: those stay in the file.")
                 }
+                .deskCard()
             }
-            Section {
-                Button("Back to the engine's defaults", role: .destructive) {
-                    EngineTuning.resetKnobs()
-                    reload += 1
-                }
-            } footer: {
-                Text("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS takes a count rather than on or off, and the HV_K1-K3 switches are experiment hooks: those stay in the file.")
-            }
+            .padding(.horizontal, 16)
+            .padding(.top, Desk.contentTop(pushed: true))
+            .padding(.bottom, 24)
+            .deskColumn()
         }
-        .navigationTitle("Engine settings")
-        .navigationBarTitleDisplayMode(.inline)
+        .background(Desk.page)
+        .deskClearBar()
     }
 }
 
 /// One knob: its own state so the switch moves the moment it is tapped, written through to
-/// UserDefaults and the environment.
+/// UserDefaults and the environment. The row is the settings pages' own style: title, the
+/// variable's name in small type, and what it does under it.
 private struct KnobSwitch: View {
     let knob: EngineTuning.Knob
     @State private var on: Bool
@@ -53,20 +69,19 @@ private struct KnobSwitch: View {
     var body: some View {
         Toggle(isOn: $on) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(knob.title)
+                Text(knob.title).font(.system(size: 16)).foregroundStyle(Desk.text)
                 Text(knob.name)
-                    .font(.caption2)
-                    .monospaced()
-                    .fontWeight(.medium)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, design: .monospaced).weight(.medium))
+                    .foregroundStyle(Desk.faint)
                 Text(knob.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Desk.dim)
             }
         }
         .onChange(of: on) { value in
             EngineTuning.setKnob(knob, on: value)
         }
+        .settingsRow()
     }
 }
 
@@ -84,17 +99,15 @@ private struct KnobChoice: View {
     var body: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(choice.title)
+                Text(choice.title).font(.system(size: 16)).foregroundStyle(Desk.text)
                 Text(choice.name)
-                    .font(.caption2)
-                    .monospaced()
-                    .fontWeight(.medium)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, design: .monospaced).weight(.medium))
+                    .foregroundStyle(Desk.faint)
                 Text(choice.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Desk.dim)
             }
-            Spacer()
+            Spacer(minLength: 12)
             // Hidden label: the row title already names it, and a menu picker's own label said it a second time.
             Picker("", selection: $value) {
                 ForEach(choice.options) { option in
@@ -107,5 +120,6 @@ private struct KnobChoice: View {
         .onChange(of: value) { newValue in
             EngineTuning.setChoice(choice, value: newValue)
         }
+        .settingsRow()
     }
 }

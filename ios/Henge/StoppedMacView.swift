@@ -12,6 +12,7 @@ struct StoppedMacView: View {
         case Int32(HENGE_VM_OUTCOME_SHUTDOWN.rawValue): return "Mac shut down"
         case Int32(HENGE_VM_OUTCOME_RESTART.rawValue): return "Mac requested a restart"
         case Int32(HENGE_VM_OUTCOME_HOST_STOP.rawValue): return "Mac stopped"
+        case Int32(HENGE_VM_OUTCOME_PANIC.rawValue): return "Mac panicked"
         default: return "Mac stopped unexpectedly"
         }
     }

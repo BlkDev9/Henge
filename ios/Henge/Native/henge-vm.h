@@ -95,6 +95,12 @@ void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
 
+/* Bonjour / mDNS between the Mac and this device's local network (host/net_slirp.c): the guest's
+   packets go out through the handler, one from the network goes in through inject. */
+typedef void (*henge_mdns_tx_cb)(const uint8_t *payload, uint32_t len);
+void henge_vm_set_mdns_handler(henge_mdns_tx_cb cb);
+void henge_vm_inject_mdns_ipv4(const uint8_t *payload, uint32_t len, uint32_t src_ip_be, uint16_t src_port);
+
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
 void henge_vm_display_size(uint32_t *width, uint32_t *height);

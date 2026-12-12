@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 /// Download macOS (or use a copy already on this device) and install it on a new Mac.
 struct InstallView: View {
+    /// Whether this tab is the one on: its title blurs in and out as tabs change.
+    var active: Bool = true
     @ObservedObject private var installer = Installer.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @State private var jitReady = JITBootstrap.ready
@@ -30,6 +32,7 @@ struct InstallView: View {
                     // The title lives in the content, as the home page's does, with the same
                     // empty bar above it, so it starts at the same height on every page.
                     DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
+                        .deskTitleBlur(active: active)
                     switch installer.phase {
                     case .idle: chooser
                     case .checking:
@@ -48,8 +51,7 @@ struct InstallView: View {
             .background(Desk.page)
             // The same empty bar the home page keeps above its title: this is what puts
             // every page's title at the same height below the tab pill.
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("")
+            .deskBarless()
             .onAppear { loadImported() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug

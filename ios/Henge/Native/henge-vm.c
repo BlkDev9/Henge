@@ -467,6 +467,15 @@ long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
 
+/* The mDNS bridge (host/net_slirp.c): the handler costs nothing while no Mac runs, and an
+   injection is dropped unless one does. */
+void henge_vm_set_mdns_handler(henge_mdns_tx_cb cb) { hv_net_set_mdns_handler(cb); }
+void henge_vm_inject_mdns_ipv4(const uint8_t *payload, uint32_t len, uint32_t src_ip_be, uint16_t src_port) {
+    pthread_rwlock_rdlock(&api_lock);
+    if (state == 1) hv_net_inject_mdns_ipv4(payload, len, src_ip_be, src_port);
+    pthread_rwlock_unlock(&api_lock);
+}
+
 /* Efficiency cores (HvQos): the class the Mac's CPUs are in: 0 fast, 1 efficiency cores, 2 the pointer class; -1 when
    the policy is off or no Mac runs. */
 int henge_vm_cpu_class(void) {

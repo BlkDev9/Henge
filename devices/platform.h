@@ -44,6 +44,10 @@ typedef struct HvPlatformId {
     char product_name[24];
     /* The chip, as the guest's config region carries it ("Apple M1", "Apple M1 Max"). */
     char soc_name[16];
+    /* The board identifier (target-type in the tree, e.g. "J714sap" for Mac17,9):
+       the only identity field the display stack keys built-in-panel behaviour off,
+       and the one the tree still carried as the virtual board. Empty when unknown. */
+    char board_id[16];
 } HvPlatformId;
 
 /* The NIC address this Mac reports: one of Apple's OUIs and three bytes from the ECID. The
@@ -57,15 +61,26 @@ void hv_platform_mac_from_ecid(uint64_t ecid, uint8_t out[6]);
    always give the same identities. */
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override);
 
-/* The profile a chosen model identifier names: its model, product name and chip go into `out`;
-   the serial, board serial, UUID and model number do not change. Returns 1 when the model is one
-   this engine knows, 0 and leaves `out` alone otherwise. */
+/* The profile a chosen model identifier names: its model, product name, chip and board
+   identifier go into `out`; the serial, board serial, UUID and model number do not
+   change. Returns 1 when the model is one this engine knows, 0 and leaves `out` alone
+   otherwise. */
 int hv_platform_model(HvPlatformId *out, const char *model);
 
 /* Whether this model identifier is a Mac that has its own display (iMac, MacBook Pro): the
    display reports itself as the built-in one for these, which macOS answers with its built-in
    display behaviour. 0 for the screenless desktops and for anything unknown. */
 int hv_platform_model_has_screen(const char *model);
+
+/* The panel a model identifier ships with, when the machine has its own display: its
+   native pixel size, its physical size in millimetres (what macOS divides by to get
+   the density and the point size), and its centre top cut-out -- the notch (or, on the
+   PROLED XDR models, the Dynamic Island, whose camera area macOS reports the same way)
+   -- in native pixels. All zeroes for screenless desktops and unknown models. Filled
+   only when the out pointer is non-NULL. */
+void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,
+                               uint32_t *mm_w, uint32_t *mm_h,
+                               uint32_t *cutout_w, uint32_t *cutout_h);
 
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);

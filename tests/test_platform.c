@@ -138,10 +138,14 @@ static void test_model_choice(void) {
     CHECK(!strcmp(id.model, "Mac17,13"));
     CHECK(!strcmp(id.product_name, "MacBook Pro 14-inch"));
     CHECK(id.soc_name[0]); /* the profile names the chip; the config region reads it */
+    CHECK(hv_platform_model(&id, "Mac17,5"));
+    CHECK(!strcmp(id.model, "Mac17,5"));
+    CHECK(!strcmp(id.product_name, "MacBook Neo")); /* the Neo is not a Pro: its own name */
+    CHECK(!strcmp(id.soc_name, "Apple A18 Pro")); /* and not an M5: the Neo ships with an A18 Pro */
     CHECK(!strcmp(id.serial, serial)); /* the serial, board serial and UUID do not follow the model */
     CHECK(!strcmp(id.mlb, mlb));
     CHECK(!hv_platform_model(&id, "Mac99,1"));
-    CHECK(!strcmp(id.model, "Mac17,13")); /* an unknown model leaves the choice alone */
+    CHECK(!strcmp(id.model, "Mac17,5")); /* an unknown model leaves the choice alone */
 }
 
 /* The Macs that have their own display (iMac, MacBook Pro) are the ones whose display reports
@@ -157,6 +161,28 @@ static void test_model_has_screen(void) {
     /* The device's own identity (SessionView's device choice) has that device's screen. */
     CHECK(hv_platform_model_has_screen("iPad16,3"));
     CHECK(hv_platform_model_has_screen("iPhone18,2"));
+}
+
+/* The panel each model ships with: native pixels, physical millimetres at that
+   density, and the centre top cut-out in native pixels. The screenless desktops
+   have none of it. */
+static void test_model_display(void) {
+    uint32_t px_w = 1, px_h = 1, mm_w = 1, mm_h = 1, cut_w = 1, cut_h = 1;
+    hv_platform_model_display("Mac17,13", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 3024 && px_h == 1986); /* the PROLED XDR panel: 1964 of active area plus the island strip */
+    CHECK(mm_w == 302 && mm_h == 198);   /* at 254 ppi */
+    CHECK(cut_w == 370 && cut_h == 64);  /* the measured notch of a panel this size, in its pixels */
+    hv_platform_model_display("Mac17,5", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 2408 && px_h == 1506); /* the Neo's 13-inch panel at 219 ppi, no notch */
+    CHECK(mm_w == 279 && mm_h == 175);
+    CHECK(cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac13,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac99,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display(NULL, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac17,13", NULL, NULL, NULL, NULL, NULL, NULL); /* no pointers: safe */
 }
 
 static void test_uuid_text(void) {
@@ -183,6 +209,7 @@ int main(void) {
     test_serial_override();
     test_model_choice();
     test_model_has_screen();
+    test_model_display();
     test_uuid_text();
     if (failures) fprintf(stderr, "test_platform: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_platform: all pass\n");

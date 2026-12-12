@@ -18,6 +18,7 @@ struct MacSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
+                DeskSubtitle(mac.name)
                 nameSection
                 memorySection
                 processorsSection
@@ -28,12 +29,12 @@ struct MacSettingsView: View {
                 manage
             }
             .padding(.horizontal, 16)
+            .padding(.top, Desk.contentTop(pushed: true))
             .padding(.bottom, 24)
             .deskColumn()
         }
         .background(Desk.page)
-        .navigationTitle(mac.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .deskClearBar()
         .onDisappear(perform: save)
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
@@ -97,21 +98,21 @@ struct MacSettingsView: View {
         }
     }
 
-    /// The Processors card.
+    /// The Processors card, laid out as the Memory card is: the count as the card's figure,
+    /// the stepper on its own row, the note under it. The Stepper used to carry the count and
+    /// the note as its label, which put its +/- beside two rows of text and the card's 10-point
+    /// vertical padding made the whole thing cramped beside the other cards.
     private var processorsSection: some View {
         VStack(spacing: 0) {
             DeskHeading("Processors")
-            Stepper(value: $cpus, in: 1...6) {
-                HStack {
-                    Text("CPUs").font(.system(size: 16))
-                    Spacer()
-                    Text("\(cpus)").font(.system(size: 16, weight: .semibold))
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                Text("\(cpus) CPUs").font(.system(size: 26, weight: .bold))
+                Stepper("Processors", value: $cpus, in: 1...6)
+                    .font(.system(size: 16))
                 Text("Extra CPUs help only work that keeps several cores busy. 3 is the quickest on an iPad.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
-            .padding(.horizontal, 17)
-            .padding(.vertical, 10)
+            .padding(17)
             .deskCard()
         }
     }

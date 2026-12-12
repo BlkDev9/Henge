@@ -1,0 +1,671 @@
+# .github/workflows/decode-display.yml
+#
+# Debug tool, not part of the app: decodes the guest's AppleParavirtDisplay out
+# of Apple's macOS restore image's kernelcache on a GitHub macOS runner, to
+# find what carries the built-in panel's cut-out (the taller menu bar / Dynamic
+# Island). The device tree and page fields known so far did not turn it on.
+# (Triggering note: a push that adds this file does not run it -- the next push
+# touching one of the paths below does.)
+#
+# It range-fetches only the kernelcache member of the IPSW (tools/kcfetch.py),
+# decompresses its lzfse payload (tools/kcdec.c), lists the driver's symbols,
+# and disassembles its attribute functions with what each reads off the display
+# state page. The job ends in failure on purpose: its log (Actions > this run >
+# the last job) carries the results. Free on a public repo's macOS runner.
+
+name: Decode the guest display driver
+
+on:
+  # A push of the workflow or its fetcher starts a run (the results land in a
+  # failing job's log by design); the workflow's page can start one too.
+  push:
+    paths:
+      - '.github/workflows/decode-display.yml'
+      - 'tools/kcfetch.py'
+      - 'tools/kcdec.c'
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: 'Apple restore IPSW to take the kernelcache from (empty: macOS 27.2, 26B123)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  decode:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the kernelcache member of the restore image
+        env:
+          IPSW_URL: ${{ github.event.inputs.ipsw_url }}
+        run: python3 tools/kcfetch.py kernelcache.release.vma2
+
+      - name: Decompress the im4p payload
+        run: |
+          clang -O1 -o kcdec tools/kcdec.c -lcompression
+          ./kcdec kernelcache.release.vma2 vma2.bin
+          ls -l vma2.bin
+
+      - name: The driver's symbols
+        run: |
+          nm vma2.bin > vma2.nm || xcrun nm vma2.bin > vma2.nm
+          wc -l vma2.nm
+          grep AppleParavirtDisplay vma2.nm | head -300 || true
+
+      - name: Property-name strings
+        run: |
+          strings vma2.bin | grep -iE 'cutout|cut-out|safe.?area|notch|island|bezel|punch.?hole|rounded' | head -100 || true
+
+      # The failing step on purpose: its log holds the disassembly and the
+      # per-function histogram of the page offsets each function reads.
+      - name: Disassemble the attribute functions
+        run: |
+          python3 -m pip install --quiet --break-system-packages capstone 2>/dev/null || \
+            python3 -m pip install --quiet --user capstone || true
+          python3 - <<'EOF'
+          import collections
+          import re
+          import struct
+          import sys
+
+          from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
+
+          # kdis.py's loader: the kernelcache is one Mach-O; walk LC_SEGMENT_64 to
+          # map vmaddrs onto file offsets.
+          data = open('vma2.bin', 'rb').read()
+          ncmds = struct.unpack_from('<I', data, 16)[0]
+          off = 32
+          segs = []
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', data, off)
+              if cmd == 0x19:
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', data, off + 24)
+                  segs.append((vmaddr, fileoff, filesize))
+              off += size
+
+          def to_off(vmaddr):
+              for a, o, n in segs:
+                  if a <= vmaddr < a + n:
+                      return o + (vmaddr - a)
+
+          syms = []
+          for line in open('vma2.nm'):
+              parts = line.split()
+              if len(parts) >= 3 and re.fullmatch(r'[0-9a-f]+', parts[0]):
+                  syms.append((int(parts[0], 16), parts[1], parts[2]))
+          syms.sort()
+
+          want = re.compile(r'AppleParavirtDisplay.*(createDisplayAttributes|destroyDisplayAttributes|'
+                            r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes|'
+                            r'set_digital_out_mode|set_display_device|markExternalPort|teardownSharedState)')
+          chosen = [(a, n) for a, typ, n in syms if typ in 'Tt' and want.search(n)]
+          print('chosen functions: %d' % len(chosen))
+          for _, n in chosen:
+              print('  %s' % n)
+          print('createDisplayAttributes symbol hits: %d'
+                % sum(1 for _, _, n in syms if 'createDisplayAttributes' in n))
+
+          md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+          sym_by_addr = {a: n for a, t, n in syms}
+
+          def nxt_text(a):
+              return next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
+
+          def dis(a, nxt, to=None):
+              o = to_off(a)
+              if o is None:
+                  return ['(vmaddr not in any segment)']
+              out = []
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  text = '%08x  %-8s %s' % (ins.address, ins.mnemonic, ins.op_str)
+                  if ins.mnemonic in ('bl', 'b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'adrp'):
+                      m = re.search(r'0x([0-9a-f]+)', ins.op_str)
+                      if m:
+                          t = int(m.group(1), 16)
+                          if t in sym_by_addr:
+                              text += '   ; ' + sym_by_addr[t]
+                  out.append(text)
+                  if to is not None:
+                      print(text, file=to)
+              return out
+
+          def page_lines(a, n):
+              # The page pointer is the object's mapped display-page pointer; it
+              # is loaded out of some ivar early and then used as the base of
+              # every page access. Stack slots ([sp, ...]) are not the page, so
+              # exclude them (their offsets collide with the page's).
+              nxt = nxt_text(a)
+              out = []
+              for l in dis(a, nxt):
+                  m = re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l)
+                  if not m or m.group(1) == 'sp':
+                      continue
+                  off = int(m.group(2), 16)
+                  if 0x60 <= off < 0x4000:
+                      out.append(l)
+              return out
+
+          def append_pairs(a):
+              # Walk one function tracking register origins the way analyse()
+              # does, but at each append* call record the pairing the driver
+              # publishes: the property-name string (x1: the dict is x0, the
+              # key x1) and the origins of every value argument register
+              # (x2..x6 / w2..w6). A page load into one of those registers --
+              # or a value spilled to a stack slot and reloaded -- names the
+              # field the property is published from. The load instruction
+              # itself is recorded too, so an untracked value still shows
+              # where it came from.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return []
+              origin = {'x0': ('this', 0)}
+              loaded = {}
+              stack = {}
+              pairs = []
+
+              def mem2(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              def src_reg(op):
+                  parts = op.split(', ')
+                  return norm(parts[0]) if len(parts) == 2 else None
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
+                  if mn == 'bl':
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      callee = sym_by_addr.get(int(m.group(1), 16)) if m else None
+                      if callee and 'append' in callee:
+                          pairs.append((callee.split('(')[0],
+                                        [origin.get('x%d' % i) for i in range(1, 7)],
+                                        [loaded.get('x%d' % i) for i in range(1, 7)]))
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                          loaded.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn == 'mov':
+                      d = src_reg(op)
+                      if d:
+                          origin[d] = origin.get(norm(op.split(', ')[1]))
+                          loaded[d] = loaded.get(norm(op.split(', ')[1]))
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              origin[dst] = ('addr', so[1] + imm)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif so and so[0] == 'page':
+                              origin[dst] = ('page', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                      continue
+                  if mn.startswith('ld'):
+                      base, off = mem2(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      loaded[dest] = text
+                      if base == 'sp' and off in stack:
+                          origin[dest] = stack[off]
+                      elif borig and borig[0] == 'this':
+                          origin[dest] = ('deref', off, 0)
+                      elif borig and borig[0] == 'deref':
+                          origin[dest] = ('page', borig[1], borig[2] + off)
+                      else:
+                          origin[dest] = ('val', 0)
+                      continue
+                  if mn.startswith('st'):
+                      base, off = mem2(op)
+                      if base == 'sp':
+                          src = norm(op.split(',')[0].strip().lstrip('['))
+                          stack[off] = origin.get(src)
+                      continue
+              return pairs
+
+          def stack_pairs(a):
+              # The reverse map: walk setupSharedState tracking the page
+              # pointer through ivar +0x1fe8, and for every value loaded from
+              # the page, record the object ivar it is next stored to. Joined
+              # with the property -> object-ivar map from createDisplayAttributes
+              # (append_pairs), this names the page field behind each property.
+              # setupSharedState keeps `this` in x19 (x0 is overwritten at
+              # entry), so seed x19/x20 as `this` too. Page origins propagate
+              # through plain `mov xN, #imm` reformulations and through
+              # add/sub on the page register itself.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return []
+              origin = {'x0': ('this', 0), 'x19': ('this', 0), 'x20': ('this', 0)}
+              pending = {}   # register -> page offset it was loaded from
+              out = []
+
+              def mem3(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
+                  if mn == 'bl':
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                          pending.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn in ('mov', 'movz', 'movk'):
+                      parts = op.split(', ')
+                      if len(parts) == 2:
+                          d, s = norm(parts[0]), norm(parts[1])
+                          if s.startswith('x') or s.startswith('w'):
+                              origin[d] = origin.get(s)
+                              pending[d] = pending.get(s)
+                          else:
+                              origin.pop(d, None)
+                              pending.pop(d, None)
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              origin[dst] = ('addr', so[1] + imm)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                              pending.pop(dst, None)
+                          if src in pending:
+                              pending[dst] = pending[src]
+                      continue
+                  if mn.startswith('st'):
+                      base, off = mem3(op)
+                      src = norm(op.split(',')[0].strip().lstrip('['))
+                      if base and origin.get(norm(base)) and origin[norm(base)][0] == 'this':
+                          po = pending.get(src)
+                          if po is not None:
+                              out.append((po, off, text))
+                      continue
+                  if mn.startswith('ld'):
+                      base, off = mem3(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      if borig and borig[0] == 'this':
+                          origin[dest] = ('deref', off, 0)
+                      elif borig and borig[0] == 'deref':
+                          origin[dest] = ('page', borig[1], borig[2] + off)
+                          pending[dest] = borig[2] + off
+                      else:
+                          origin[dest] = ('val', 0)
+                          pending.pop(dest, None)
+                      continue
+              return out
+
+          def norm(r):
+              return 'x' + r[1:] if len(r) > 1 and r[0] in 'wx' and r[1:].isdigit() else r
+
+          def analyse(a):
+              # Walk one function tracking register origins: x0 is `this`; a load
+              # through `this` yields a pointer ivar (the display page is one);
+              # accesses through such a pointer are page accesses. x19-x28 are
+              # callee-saved (the page pointer lives there across calls), the
+              # caller-saved x0-x18 die at every bl. Also resolves adrp+add
+              # string references, adrp-based data references and bl callees.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return [], [], [], []
+              origin = {'x0': ('this', 0)}
+              page_acc, strs, callees, datarefs = [], [], [], []
+
+              def mem(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
+                  if mn == 'bl':
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if m and int(m.group(1), 16) in sym_by_addr:
+                          callees.append(sym_by_addr[int(m.group(1), 16)])
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn == 'mov':
+                      parts = op.split(', ')
+                      if len(parts) == 2:
+                          origin[norm(parts[0])] = origin.get(norm(parts[1]))
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              addr = so[1] + imm
+                              origin[dst] = ('addr', addr)
+                              s = cstr_at(addr)
+                              if s:
+                                  strs.append(s)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                      continue
+                  if mn.startswith('ld') or mn.startswith('st'):
+                      base, off = mem(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      if borig and borig[0] == 'deref':
+                          page_acc.append((borig[1], borig[2] + off, text))
+                      if mn.startswith('ld'):
+                          if borig and borig[0] == 'this':
+                              origin[dest] = ('deref', off, 0)
+                          elif borig and borig[0] == 'addr':
+                              datarefs.append(borig[1] + off)
+                              origin[dest] = ('val', 0)
+                          else:
+                              origin[dest] = ('val', 0)
+                      continue
+              return page_acc, strs, callees, datarefs
+
+          def cstr_at(vmaddr):
+              o = to_off(vmaddr)
+              if o is None:
+                  return None
+              end = data.find(b'\x00', o, o + 256)
+              if end < 0:
+                  return None
+              try:
+                  s = data[o:end].decode()
+              except UnicodeDecodeError:
+                  return None
+              if not s or any(ord(c) < 32 or ord(c) > 126 for c in s):
+                  return None
+              return s
+
+          def fn_strings(a):
+              # Every adrp page the function touches, resolved to the address it
+              # computes: data refs (property names live in __cstring) and call
+              # targets (so published-property builders show up).
+              nxt = nxt_text(a)
+              o = to_off(a)
+              seen = {}
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  if ins.mnemonic == 'adrp':
+                      m = re.search(r'0x([0-9a-f]+)', ins.op_str)
+                      if m:
+                          seen[int(m.group(1), 16)] = ins.op_str.split(',')[0].strip()
+              hits = []
+              for base in seen:
+                  for delta in range(0, 0x1000, 8):
+                      s = cstr_at(base + delta)
+                      if s and len(s) >= 3:
+                          hits.append(s)
+                          break
+              return hits
+
+          # The full disassembly goes to the artifact, NOT the log: GitHub keeps
+          # only the tail of a step's log readable, and the compact analysis at
+          # the end below must be that tail.
+          full = open('disassembly.txt', 'w')
+          for a, n in chosen:
+              print('\n===== %s (0x%x) =====' % (n, a), file=full)
+              nxt = nxt_text(a)
+              for l in dis(a, nxt, to=full):
+                  pass
+          full.close()
+
+          # The compact analysis goes LAST: the readable tail of a step's log is
+          # its end, so this is the part the raw log will actually show.
+          # Only the short histograms go to the log; everything else (callee
+          # lists, strings, per-instruction lines) goes to the artifact, because
+          # the readable tail is finite and this histogram matters most.
+          print("===== compact analysis: page pointer ivar -> offsets read (register-tracked) =====")
+          for a, n in chosen:
+              acc, _, _, _ = analyse(a)
+              by_iv = collections.defaultdict(list)
+              for iv, off, _ in acc:
+                  by_iv[iv].append(off)
+              parts = []
+              for iv in sorted(by_iv):
+                  hist = collections.Counter(by_iv[iv])
+                  parts.append('@iv+0x%x: %s' % (iv, ' '.join(
+                      '0x%x*%d' % (x, c) for x, c in sorted(hist.items()))))
+              print('%s: %s' % (n, ' | '.join(parts) or '-'))
+          # What createDisplayAttributes calls (deduped).
+          print('\n===== createDisplayAttributes: callees (deduped) =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              _, strs, callees, refs = analyse(a)
+              for c in dict.fromkeys(callees):
+                  print(c)
+          # The property -> page-field pairing, printed LAST so the readable
+          # tail shows it: which page offset feeds each published property.
+          def fmt(o):
+              if o is None:
+                  return '-'
+              if o[0] == 'page':
+                  return '+0x%x' % o[2]
+              if o[0] == 'addr':
+                  s = cstr_at(o[1])
+                  return '"%s"' % s if s else 'addr'
+              return o[0]
+
+          def short(fn):
+              for tag in ('appendNum64', 'appendArray', 'appendSubDict',
+                          'appendBool', 'appendNum', 'appendStr'):
+                  if tag in fn:
+                      return tag
+              return fn
+
+          print('\n===== createDisplayAttributes: property -> page field =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for fn, args, loads in append_pairs(a):
+                  nameo = args[0]
+                  name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
+                  vals = []
+                  for arg, ld in zip(args[1:6], loads[1:6]):
+                      f = fmt(arg)
+                      vals.append(f if f not in ('val', '-') else (ld or f))
+                  print('%s (%s) <- %s' % (name, short(fn), ' | '.join(vals)))
+          # The joined map: page field (setupSharedState) -> object ivar ->
+          # published property (createDisplayAttributes).
+          obj2prop = {}
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for fn, args, loads in append_pairs(a):
+                  nameo = args[0]
+                  name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
+                  for arg in args[1:6]:
+                      if arg and arg[0] == 'page':
+                          obj2prop[arg[2]] = name
+          # Who populates the attribute ivars (+0x2e80..+0x2f60) that
+          # createDisplayAttributes publishes? Scan every text symbol of the
+          # class for stores to those ivars, with the preceding instructions
+          # (the value's source: a page load, a constant, a call result).
+          print('\n===== stores to the attribute ivars =====')
+          attr_lo, attr_hi = 0x2e80, 0x2f70
+          for a, typ, n in syms:
+              if typ not in 'Tt' or 'AppleParavirtDisplay' not in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              for i, l in enumerate(lines):
+                  m = re.search(r'st\w*\s+\w+, \[x\d+, #0x([0-9a-f]+)\]', l)
+                  if not m:
+                      m = re.search(r'stur\s+\w+, \[x\d+, #0x([0-9a-f]+)\]', l)
+                  if not m:
+                      continue
+                  off = int(m.group(1), 16)
+                  if attr_lo <= off < attr_hi:
+                      print('%s: %s   [prev: %s]' % (n, l, lines[i - 1] if i else '-'))
+          print('\n===== joined map: page field -> object ivar -> property =====')
+          for a, n in chosen:
+              if 'setupSharedState' not in n or '.cold' in n:
+                  continue
+              for po, off, text in stack_pairs(a):
+                  print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
+          # The instructions that touch the page, in the artifact only.
+          with open('disassembly.txt', 'a') as full:
+              for a, n in chosen:
+                  lines = page_lines(a, n)
+                  if lines:
+                      print('--- %s (page-touching) ---' % n, file=full)
+                      for l in lines:
+                          print(l, file=full)
+          # How is the attribute-table cursor (x28) set up in
+          # createDisplayAttributes? Every write to x28/w28, plus the first
+          # 60 instructions: a table pointer from a static or from the object
+          # decides whether the published values are driver constants or
+          # host-supplied. Printed LAST so the readable log tail keeps it.
+          print('\n===== createDisplayAttributes: writes to x28 and first 60 instructions =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              # stop at the first ret: everything after is the next function's
+              # jump table, which only floods the tail
+              body = lines
+              for i, l in enumerate(lines):
+                  if '  ret' in l:
+                      body = lines[:i + 1]
+                      break
+              for l in body:
+                  if re.search(r'\b(x28|w28),', l.split(None, 2)[-1] if len(l.split(None, 2)) > 2 else ''):
+                      print(l)
+              print('--- first 60 ---')
+              for l in body[:60]:
+                  print(l)
+
+          # The cursor's origin chain, and the DisplayID value. x28 is the
+          # attribute-table cursor: follow it back from the first store
+          # through x28 (the first attribute copy) to where it is set.
+          # Then, at the DisplayID appendNum call, print the preceding
+          # instructions and decode the value register's chain (immediate,
+          # table load, or page load). Also LAST, after everything else.
+          print('\n===== createDisplayAttributes: x28 setup and the DisplayID value =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              body = lines
+              for i, l in enumerate(lines):
+                  if '  ret' in l:
+                      body = lines[:i + 1]
+                      break
+              # the first writes to x28/w28 (the cursor's origin; later ones
+              # are just its increments between attribute copies)
+              shown = 0
+              for i, l in enumerate(body):
+                  if shown >= 2:
+                      break
+                  if re.search(r'\b(x28|w28)\b', l) and ('mov' in l.split()[1] or 'add' in l.split()[1] or 'ldr' in l.split()[1] or 'adrp' in l.split()[1]):
+                      print('x28 write: %s' % l)
+                      shown += 1
+              # the DisplayID append: value register origins and load texts
+              for fn, args, loads in append_pairs(a):
+                  nameo = args[0]
+                  name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
+                  if name == 'DisplayID':
+                      print('DisplayID value regs: %s' % ' '.join(
+                          fmt(x) for x in args[1:6]))
+                      for ld in loads[1:6]:
+                          if ld:
+                              print('  loaded by: %s' % ld)
+              # the DisplayID store: the 8 lines ending at its str to ivar
+              # +0x2f60 (the value's source: an immediate, a table load, or
+              # a page load). Short, so it fits the readable tail.
+              for i, l in enumerate(body):
+                  if 'str' in l and '#0x2f60]' in l:
+                      print('DisplayID store context:')
+                      for c in body[max(0, i - 7):i + 1]:
+                          print(c)
+                      break
+              # Everything else (strings, page reads) goes to the artifact: the
+              # readable log tail is finite and the histogram above matters more.
+              with open('disassembly.txt', 'a') as full:
+                  print('\n===== createDisplayAttributes: strings via adrp+add =====', file=full)
+                  for s in strs:
+                      print(s, file=full)
+                  print('\n===== createDisplayAttributes: callees =====', file=full)
+                  for c in callees:
+                      print(c, file=full)
+                  print('\n===== createDisplayAttributes: adrp load targets =====', file=full)
+                  for r in refs:
+                      s = cstr_at(r)
+                      print('0x%x %s' % (r, s or ''), file=full)
+                  print('\n===== createDisplayAttributes: page accesses (register-tracked) =====', file=full)
+                  acc, _, _, _ = analyse(a)
+                  for iv, off, text in acc:
+                      print('@iv+0x%x +0x%x  %s' % (iv, off, text), file=full)
+          EOF
+          exit 1
+
+      - name: Upload the symbol table and disassembly
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: display-driver-decode-${{ github.run_id }}
+          path: |
+            vma2.nm
+            disassembly.txt
+          retention-days: 7

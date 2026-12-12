@@ -92,8 +92,32 @@ int main(void) {
     check("the page still names the mode list", v == 1);
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("the page offers the mode ladder", v == 5);
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("external display's colour matrix is the identity", f == 1.0f); }
+    hv_pvg_lite_set_builtin_display(1);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("the first mode is the native one", v == (uint32_t)(1080 << 16 | 1920));
+    hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
+    check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    hv_pvg_lite_set_model_display(3024, 1964, 302, 196, 370, 64);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    /* The cut-out has no place on the page: the 27-era driver reads no such field, and
+       +0xa10 is the colour matrix's first word -- writing a pixel count there corrupted
+       the matrix. It stays the identity whatever the model. */
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the built-in display's colour matrix is the identity too", f == 1.0f); }
+    hv_phys_read(&machine, DPAGE_PA + 0xa24, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the matrix's second diagonal word is untouched", f == 1.0f); }
+    hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the panel's physical width is on the page", f == 302.0f); }
+    /* The model's panel does not change the mode list: the native panel mode was
+       offered there (first, then second) while chasing the taller menu bar, and
+       changed nothing -- the island's identity is in /product instead
+       (host/dt_fixup.c). The ladder stays the selected size and its scalings. */
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the ladder is the selected size's alone", v == 5);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
     hv_pvg_lite_set_builtin_display(0);
@@ -114,6 +138,9 @@ int main(void) {
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("the old driver's native mode is the one the ladder's first entry was", v == (uint32_t)(1080 << 16 | 1920));
     unsetenv("HV_DISPLAY_LEGACY");
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the old driver reads the identity matrix too", f == 1.0f); }
+    hv_pvg_lite_set_model_display(0, 0, 0, 0, 0, 0); /* the next machine starts with no panel of its own */
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("without the legacy name the ladder is back", v == 5);

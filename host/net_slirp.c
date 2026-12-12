@@ -304,11 +304,114 @@ static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     } else enqueue_to_host(frame, len);
 }
 
+/* ---- mDNS / Bonjour multicast bridge ---- */
+
+static _Atomic(hv_net_mdns_tx_cb) mdns_tx_handler;
+static uint16_t mdns_ip_id = 1;
+
+void hv_net_set_mdns_handler(hv_net_mdns_tx_cb cb) {
+    atomic_store(&mdns_tx_handler, cb);
+}
+
+static uint16_t inet_csum(const void *data, size_t len, uint32_t sum) {
+    const uint8_t *p = data;
+    while (len > 1) {
+        sum += ((uint32_t)p[0] << 8) | p[1];
+        p += 2;
+        len -= 2;
+    }
+    if (len == 1) sum += (uint32_t)p[0] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+/* The guest's Bonjour announcements and lookups go to the handler instead of libslirp,
+   which has no way to send a multicast on the device's network. 1 if the frame was taken. */
+static int mdns_intercept_tx(const uint8_t *frame, uint32_t len) {
+    if (len < 42) return 0;
+    uint16_t ethertype = ((uint16_t)frame[12] << 8) | frame[13];
+    if (ethertype == 0x0800) {
+        if ((frame[14] >> 4) != 4) return 0;
+        uint32_t ihl = (uint32_t)(frame[14] & 0x0F) * 4;
+        if (ihl < 20 || len < 14 + ihl + 8) return 0;
+        if (frame[23] != 17) return 0;
+        if (frame[30] != 224 || frame[31] != 0 || frame[32] != 0 || frame[33] != 251) return 0;
+        const uint8_t *udp = frame + 14 + ihl;
+        uint16_t dport = ((uint16_t)udp[2] << 8) | udp[3];
+        if (dport != 5353) return 0;
+        uint16_t ulen = ((uint16_t)udp[4] << 8) | udp[5];
+        if (ulen < 8 || 14 + ihl + ulen > len) return 0;
+        hv_net_mdns_tx_cb cb = atomic_load(&mdns_tx_handler);
+        if (cb && ulen > 8) cb(udp + 8, (uint32_t)(ulen - 8));
+        return 1;
+    }
+    if (ethertype == 0x86DD && len >= 62) {
+        if (frame[20] != 17) return 0;
+        static const uint8_t v6_mdns[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb};
+        if (memcmp(frame + 38, v6_mdns, 16) != 0) return 0;
+        uint16_t dport = ((uint16_t)frame[56] << 8) | frame[57];
+        if (dport == 5353) return 1;
+    }
+    return 0;
+}
+
+/* A mDNS packet the device's network received, for the guest to see. From MdnsBridge. */
+void hv_net_inject_mdns_ipv4(const uint8_t *payload, uint32_t len, uint32_t src_ip_be, uint16_t src_port) {
+    if (!machine || !net || !payload || len == 0 || len > 1450) return;
+    uint32_t ip_total = 20 + 8 + len;
+    uint32_t frame_len = 14 + ip_total;
+    uint8_t frame[1514];
+    /* Ethernet: the mDNS multicast's MAC, and our own source address. */
+    frame[0] = 0x01; frame[1] = 0x00; frame[2] = 0x5e;
+    frame[3] = 0x00; frame[4] = 0x00; frame[5] = 0xfb;
+    frame[6] = 0x02; frame[7] = 0x48; frame[8] = 0x45;
+    frame[9] = 0x4e; frame[10] = 0x47; frame[11] = 0xfb;
+    frame[12] = 0x08; frame[13] = 0x00;
+    uint8_t *ip = frame + 14;
+    memset(ip, 0, 20);
+    ip[0] = 0x45;
+    ip[2] = (uint8_t)(ip_total >> 8);
+    ip[3] = (uint8_t)(ip_total & 0xFF);
+    uint16_t id = mdns_ip_id++;
+    ip[4] = (uint8_t)(id >> 8);
+    ip[5] = (uint8_t)(id & 0xFF);
+    ip[8] = 255; /* TTL */
+    ip[9] = 17;  /* UDP */
+    memcpy(ip + 12, &src_ip_be, 4);
+    ip[16] = 224; ip[17] = 0; ip[18] = 0; ip[19] = 251;
+    uint16_t ip_csum = inet_csum(ip, 20, 0);
+    ip[10] = (uint8_t)(ip_csum >> 8);
+    ip[11] = (uint8_t)(ip_csum & 0xFF);
+    uint8_t *udp = ip + 20;
+    uint16_t udp_len = (uint16_t)(8 + len);
+    udp[0] = (uint8_t)(src_port >> 8);
+    udp[1] = (uint8_t)(src_port & 0xFF);
+    udp[2] = (uint8_t)(5353 >> 8);
+    udp[3] = (uint8_t)(5353 & 0xFF);
+    udp[4] = (uint8_t)(udp_len >> 8);
+    udp[5] = (uint8_t)(udp_len & 0xFF);
+    udp[6] = 0; udp[7] = 0;
+    memcpy(udp + 8, payload, len);
+    uint32_t pseudo = 0;
+    pseudo += ((uint32_t)ip[12] << 8) | ip[13];
+    pseudo += ((uint32_t)ip[14] << 8) | ip[15];
+    pseudo += ((uint32_t)ip[16] << 8) | ip[17];
+    pseudo += ((uint32_t)ip[18] << 8) | ip[19];
+    pseudo += 17u + udp_len;
+    uint16_t ucsum = inet_csum(udp, udp_len, pseudo);
+    if (ucsum == 0) ucsum = 0xFFFF;
+    udp[6] = (uint8_t)(ucsum >> 8);
+    udp[7] = (uint8_t)(ucsum & 0xFF);
+    log_frame("rx mdns", frame, frame_len);
+    enqueue_to_guest(frame, frame_len);
+}
+
 /* CPU thread: the guest sent a frame. */
 static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
+    if (mdns_intercept_tx(frame, len)) return;
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
     enqueue_to_host(frame, len);
 }

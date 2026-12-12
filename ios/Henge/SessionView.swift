@@ -53,6 +53,11 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
+    /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
+    /// the guest died before it ever drew — gone, together with the screen coming up, when
+    /// the GPU draws its first frames. The opening itself (the preview flying to the
+    /// screen) is the root's to play before this session exists.
+    @State private var screenIn = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
@@ -68,8 +73,11 @@ struct SessionView: View {
             let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
-                // One view in every layout: it holds the layer the engine draws into.
-                BootDisplay(display: display, role: .device)
+                // One view in every layout: it holds the layer the engine draws into. The
+                // boot's veil — "Mac is starting", or the danger sign — draws over it, and
+                // over nothing else.
+                BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
+                            stopped: state == 2 || state == 3)
                     .opacity(display.isExternal ? 0 : 1)
                     .overlay {
                         if display.isExternal && state != 2 {
@@ -93,13 +101,19 @@ struct SessionView: View {
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
+                bootVeil(full)
                 if state != 2 {
                     Group {
                         if nativeTouch.ready && !display.isExternal {
                             NativeTouchSurface(imageRect: layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY),
                                                revealsControls: controlsHidden)
                         } else {
-                            Trackpad()
+                            /* The touch screen's range is the visible screen inside the
+                               full-window touch view (imageRect, as the native touch
+                               surface above gets it), not the view itself: over the view
+                               a tap lands offset by the letterbox border. */
+                            Trackpad(imageRect: layout.fillsPhone
+                                ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil)
                         }
                     }
                     .frame(width: layout.touch.width, height: layout.touch.height)
@@ -137,13 +151,17 @@ struct SessionView: View {
             .ignoresSafeArea()
             .animation(reduceMotion ? nil : DeskMotion.panel, value: chromeMotion)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
-                controlsHidden = false
-                showRevealHint = false
+                withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                    controlsHidden = false
+                    showRevealHint = false
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
                 guard let hidden = note.userInfo?["hidden"] as? Bool, hidden else {
-                    controlsHidden = false
-                    showRevealHint = false
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                        controlsHidden = false
+                        showRevealHint = false
+                    }
                     return
                 }
                 if !controlsHidden { hideControls() }
@@ -239,9 +257,11 @@ struct SessionView: View {
             HardwareKeys.releaseAll()
             HardwareMouse.shared.stop()
             VolumeClicks.shared.stop()
+            MdnsBridge.shared.stop()
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
+        .task(id: bootAttempt) { await watchFrames() }
         .task { await Sharing.bridge() }
         .task {
             defer { nativeTouch.stop() }
@@ -299,6 +319,47 @@ struct SessionView: View {
                 .frame(width: min(layout.touch.width - 32, 360))
                 .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
                 .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+        }
+    }
+
+    // MARK: The boot's veil
+
+    /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
+    /// starting" while the CPUs work, and where the guest died before it ever drew a frame,
+    /// the danger sign in the wheel's place. Gone with the screen coming up, when the GPU's
+    /// frames arrive.
+    @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
+        if !screenIn {
+            if state == 2 || state == 3 || error != nil {
+                // The error text itself stays with the card the session already draws (the
+                // stopped Mac's or the boot's): the veil only says what happened, lifted
+                // above the centre the card takes.
+                StatusOverlay(danger: true,
+                              title: error != nil ? "This Mac could not start" : "The Mac stopped",
+                              lift: full.height * 0.26)
+                    .transition(.opacity)
+            } else {
+                StatusOverlay(title: "Mac is starting")
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    /// Watches for the GPU's first frames: a few land, then the screen and the veil fade
+    /// over each other into the live Mac, with no cut anywhere.
+    private func watchFrames() async {
+        screenIn = false
+        let baseline = henge_vm_gpu_frames()
+        while !Task.isCancelled && henge_vm_gpu_frames() == baseline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard !Task.isCancelled else { return }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        guard !Task.isCancelled else { return }
+        if reduceMotion {
+            screenIn = true
+        } else {
+            withAnimation(.easeInOut(duration: 0.7)) { screenIn = true }
         }
     }
 
@@ -433,14 +494,20 @@ struct SessionView: View {
         .tint(Desk.raised)
     }
 
-    /// Hides the session's controls; four fingers on the screen bring them back. The first few times say so.
+    /// Hides the session's controls; four fingers on the screen bring them back. The first
+    /// few times say so. Both ways take the same panel spring, so leaving looks like arriving
+    /// played backwards.
     private func hideControls() {
-        controlsHidden = true
-        typing = false
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+            controlsHidden = true
+            typing = false
+        }
         guard revealHintsShown < 3 else { return }
         revealHintsShown += 1
-        showRevealHint = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { showRevealHint = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { showRevealHint = false }
+        }
     }
 
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
@@ -681,8 +748,15 @@ struct SessionView: View {
         framesOut = 0
         framesIn = 0
         zoomed = false
-        controlsHidden = false
-        showRevealHint = false
+        // A guest starts with the controls out of the way; the first few starts say how
+        // to bring them back, the way hiding them does.
+        controlsHidden = true
+        typing = false
+        if revealHintsShown < 3 {
+            revealHintsShown += 1
+            showRevealHint = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showRevealHint = false }
+        }
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
@@ -703,6 +777,7 @@ struct SessionView: View {
         var buffer = [CChar](repeating: 0, count: 256)
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
+        MdnsBridge.shared.start()
         MacPointer.apply()
         EngineTuning.apply()
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
@@ -892,9 +967,9 @@ struct SessionView: View {
             if henge_vm_state() != 1 { shuttingDown = false; return }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        shuttingDown = false
-        confirmForce = true
-        HengeLog.log("session", "macOS did not shut down within 90 s")
+        /* The shutdown card offers Force itself, so this only logs: raising the dialog here would
+           present it over a card the user can already act on. */
+        HengeLog.log("session", "macOS did not shut down within 90 s; the card offers Force Shut Down")
     }
 
     private func forceShutDown() {
@@ -972,6 +1047,12 @@ struct SessionView: View {
                 Text("Shutting down \(mac.name)…").font(.headline)
                 Text("macOS is closing its apps and saving its state.")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                /* The card is the only way out: the 90 s timeout's dialog waited behind it (the card
+                   covers the screen), so a guest that never finishes -- panicked on the way out, say --
+                   spun here for ever with nowhere to tap. Force is on the card itself, at once. */
+                Button("Force Shut Down", role: .destructive) { confirmForce = true }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
             }
             .foregroundStyle(.white)
             .padding(24)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// The JIT walkthrough: pick a way in, follow its numbered steps, end with JIT on.
@@ -35,6 +36,19 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
+        .blur(radius: jit.busy ? 24 : 0)
+        .overlay {
+            // The helper's connection can hold the app still for seconds while the debugger
+            // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
+            // turning and the two lines naming what is happening. They fade with the blur,
+            // in and out.
+            if jit.busy {
+                StatusOverlay(title: jit.status ?? "Enabling JIT…",
+                              subtext: "The screen may hold still while the debugger attaches.")
+                    .transition(.opacity)
+            }
+        }
+        .animation(DeskMotion.panel, value: jit.busy)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
             case .success(let url): jit.importPairingFile(url)
@@ -447,11 +461,22 @@ struct JITSetupFlow: View {
                 .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
                 .background(Theme.backdrop)
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Close") { close() }
+        // No navigation bar: it would draw a slab over the page when it scrolls, and its
+        // only content was the Close button, which sits over the page instead.
+        .toolbar(.hidden, for: .navigationBar)
+        .overlay(alignment: .topTrailing) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 34, height: 34)
+                    .background(.thinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Desk.hairline, lineWidth: 0.5))
             }
+            .buttonStyle(DeskToolButtonStyle())
+            .padding(.trailing, 18)
+            .padding(.top, 10)
+            .accessibilityLabel("Close")
         }
     }
 
@@ -483,3 +508,4 @@ struct JITSetupFlow: View {
             .padding(14).hengeCard()
     }
 }
+

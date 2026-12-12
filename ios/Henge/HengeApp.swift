@@ -21,6 +21,12 @@ struct HengeApp: App {
         JITBootstrap.installTrapGuard()
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
         Machines.shared.collectImports()
+        // The screen's light drives the accent: measure the last-used Mac's preview here,
+        // after the machines are known and before anything is drawn, so the first frame is
+        // already in its hue.
+        DeskGlow.measure(Machines.shared.all.max {
+            ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added)
+        })
         // The display question: does this iOS have Apple's paravirtualized graphics at all?
         for path in ["/System/Library/Frameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics",
                      "/System/Library/PrivateFrameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics"] {
@@ -41,9 +47,32 @@ struct RootView: View {
 
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
+    /// The Mac's screen light: what the accent follows, so the app recolours when it changes.
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
+    /// The session blurred out and ready to leave: closing drives the blur-out with state,
+    /// because a removal transition froze halfway whenever another update landed during it.
+    @State private var sessionDown = false
+    /// The start's opening: the Mac whose preview flies from the hero to cover the screen,
+    /// how far it has grown and blurred into black, the picture itself, and the page
+    /// blurred out behind it.
+    @State private var bootZoom: VirtualMac?
+    @State private var zoomOut = false
+    @State private var pageHidden = false
+    @State private var zoomImage: UIImage?
     @State private var tab = Tab.macs
+    /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
+    @State private var popToRoot: [Tab: Int] = [:]
+    /// Which tab's stack sits on a pushed page: the scroll edge hides while the visible
+    /// tab is pushed, so a pushed page's back button is never under it.
+    @State private var pushed: [Tab: Bool] = [:]
+    /// The highlight capsule slides between tabs with matched geometry, and a drag maps
+    /// its position to a tab through the pill row's width.
+    @Namespace private var pillNamespace
+    /// The start's flying preview and the hero's are matched under one namespace.
+    @Namespace private var bootNamespace
+    @State private var pillWidth: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -56,6 +85,7 @@ struct RootView: View {
                 if Device.isPad {
                     ZStack(alignment: .top) {
                         pages
+                        scrollEdge
                         tabBar
                     }
                 } else {
@@ -64,12 +94,33 @@ struct RootView: View {
                 }
             }
             .background(Desk.page.ignoresSafeArea())
+            .blur(radius: jit.busy ? 24 : 0)
+            .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
+            .overlay {
+                // Connecting the JIT helper can hold the app still for seconds while the
+                // debugger attaches: the page blurs hard under a dark wash, a wheel that
+                // keeps turning, and the lines over it fade with the blur, in and out.
+                if jit.busy {
+                    StatusOverlay(title: jit.status ?? "Enabling JIT…",
+                                  subtext: "The screen may hold still while the debugger attaches.")
+                        .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(!jit.busy)
+            bootZoomOverlay
             if let running {
-                SessionView(mac: running) { self.running = nil }
+                SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
-                    .transition(.opacity)
+                    // The session blurs in over the page it starts from (the macSwap
+                    // transition), and blurs back out into it when it closes — state-driven,
+                    // so a mid-flight update can only snap to the end, never freeze halfway.
+                    .transition(reduceMotion ? .opacity : .macSwap)
+                    .blur(radius: sessionDown ? 16 : 0, opaque: true)
+                    .opacity(sessionDown ? 0 : 1)
+                    .scaleEffect(sessionDown ? 0.96 : 1)
             }
         }
+        .animation(reduceMotion ? nil : DeskMotion.swap, value: running == nil)
         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
         .task(id: scenePhase) {
@@ -105,45 +156,163 @@ struct RootView: View {
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.
                 guard running != nil else { running = mac; return }
-                running = nil
+                closeSession()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = mac }
             }
         }
     }
 
     /// The three pages, in one place whether the pill floats over them or sits below them.
+    /// Each stack reports whether it is pushed: the scroll edge yields to pushed pages, so
+    /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(running: $running, tab: $tab), .macs)
-            page(InstallView(), .install)
-            page(SettingsView(), .settings)
+            page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id, bootNS: bootNamespace,
+                          tab: $tab, popToken: popToRoot[.macs] ?? 0,
+                          pushed: pushedBinding(.macs)), .macs)
+            page(InstallView(active: tab == .install), .install)
+            page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
+                              pushed: pushedBinding(.settings)), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // While a start's preview flies to the screen, the page behind it blurs out and
+        // scales down, the way an app opening takes its launcher with it. It unblurs as the
+        // session closes over it.
+        .blur(radius: pageHidden ? 10 : 0, opaque: true)
+        .scaleEffect(pageHidden ? 0.96 : 1)
     }
 
-    /// One tab's page, kept alive so its state survives a switch, and faded in when its tab is
-    /// chosen: TabView swaps pages without an animated transaction, so its selection never fades.
+    /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
+    private func pushedBinding(_ t: Tab) -> Binding<Bool> {
+        Binding(get: { pushed[t] ?? false }, set: { pushed[t] = $0 })
+    }
+
+    /// Closes the session: the blur-out runs first, and the view leaves once it is gone.
+    /// Left to a removal transition, the close froze halfway whenever another update landed
+    /// during it (the glow a closing Mac records, for one) — state and a timer end at the end.
+    /// The page unblurs behind the fading session, back from the start's blur-out.
+    private func closeSession() {
+        guard running != nil, !sessionDown else { return }
+        guard !reduceMotion else { running = nil; return }
+        withAnimation(DeskMotion.swap) { sessionDown = true }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 560_000_000)
+            guard sessionDown else { return }
+            running = nil
+            sessionDown = false
+            withAnimation(DeskMotion.swap) { pageHidden = false }
+        }
+    }
+
+    /// The start's opening: the page blurs out and scales down, the hero's preview flies
+    /// from its place in the card to cover the screen — same picture, growing out of the
+    /// geometry it had — and near the end blurs into black. Then the session takes over,
+    /// black with "Mac is starting". Nothing covers the page but the flying preview itself.
+    /// Without a preview to fly, or with Reduce Motion, the session opens at once.
+    private func startMac(_ mac: VirtualMac) {
+        guard running == nil, bootZoom == nil else { return }
+        zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        guard !reduceMotion, zoomImage != nil else { running = mac; return }
+        withAnimation(.easeInOut(duration: 0.7)) {
+            bootZoom = mac
+            pageHidden = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            withAnimation(.easeIn(duration: 0.6)) { zoomOut = true }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 780_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            running = mac
+            bootZoom = nil
+            zoomOut = false
+        }
+    }
+
+    /// The start's flying preview: matched to the hero's, so on entering it takes that
+    /// place's geometry and grows to the screen, blurring into the black under it.
+    @ViewBuilder private var bootZoomOverlay: some View {
+        if let bootZoom, let zoomImage {
+            ZStack {
+                Color.black.opacity(zoomOut ? 1 : 0)
+                GeometryReader { geo in
+                    Image(uiImage: zoomImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: zoomOut ? 0 : 18, style: .continuous))
+                        .blur(radius: zoomOut ? 22 : 0, opaque: true)
+                        .matchedGeometryEffect(id: "boot preview", in: bootNamespace)
+                }
+                .ignoresSafeArea()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// One tab's page, kept alive so its state survives a switch. It fades in with the same
+    /// spring the Home page arrives with. It used to scale from 98% anchored at the top as
+    /// well, which pulled the page's bottom edge up for the whole spring: the bottom of the
+    /// interface was missing until the animation ended.
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
-            // The page fills its slot before the fade: a page left at its own size while it
-            // is transparent made the bottom of the screen come in late.
+            // The page fills its slot before the fade, so the layer always has the whole
+            // page's bounds.
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(tab == t ? 1 : 0)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
-            .animation(reduceMotion ? nil : DeskMotion.panel, value: tab)
+            .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
             .tint(Desk.accentLight)
     }
 
-    /// The tabs: a pill of the three, on the session's thin material.
+    /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
+    /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
+    /// that page's navigation bar — the back button with it — so it stands down.
+    private var edgeCovered: Bool { pushed[tab] ?? false }
+
+    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour runs
+    /// from full at the very top to nothing at the edge's bottom, and under it one blur
+    /// whose *radius* falls with the mask the whole way down to zero — not a stack of
+    /// materials, which stacked up into a wide gray slab, and not a colour that holds solid
+    /// halfway and then cuts. Content sliding under the pill dissolves into the page.
+    /// iPad only: the iPhone's pill sits below the pages, over nothing.
+    private var scrollEdge: some View {
+        ZStack {
+            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0, gone: 0.92))
+            LinearGradient(stops: [
+                .init(color: Desk.page, location: 0),
+                .init(color: Desk.page.opacity(0), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+        }
+        .frame(height: 96)
+        .frame(maxWidth: .infinity)
+        .ignoresSafeArea(edges: .top)
+        .opacity(edgeCovered ? 0 : 1)
+        .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
+        .allowsHitTesting(false)
+    }
+
+    /// The tabs: a pill of the three, on the session's thin material. The highlight is one
+    /// capsule that slides to the tab that was chosen, the way iOS 26's own pills move; a
+    /// drag across the pill carries the selection with the finger.
     private var tabBar: some View {
         HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
                 Button {
-                    // No withAnimation here: it wrapped the tab bar's material in the same
-                    // transaction as the pages, and the bar's bottom was cut until it ended.
-                    // The pages and the pills already animate on their own, below.
-                    tab = t
+                    // Pressing the tab already on: back to the top of its page. A new tab:
+                    // over to it, with the settle the pages arrive with.
+                    if tab == t {
+                        popToRoot[t, default: 0] += 1
+                    } else {
+                        withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = t }
+                    }
                 } label: {
                     // One weight for every label: a weight that stepped to semibold on the chosen
                     // tab widened it, and the hidden copy that held the width back made each
@@ -160,13 +329,41 @@ struct RootView: View {
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
-                    .background(tab == t ? Desk.accentLight.opacity(0.14) : Color.clear, in: Capsule())
-                    .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
+                    .background {
+                        // One highlight for all three: matched geometry slides it from the
+                        // tab that was chosen to the one that is, instead of crossfading.
+                        if tab == t {
+                            Capsule()
+                                .fill(Desk.accentLight.opacity(0.14))
+                                .matchedGeometryEffect(id: "tab highlight", in: pillNamespace)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
+        // The highlight slides with the tab, with the give a press has.
+        .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: TabPillWidthKey.self, value: geo.size.width)
+            }
+        }
+        .coordinateSpace(name: "tab pill")
+        // A drag across the pill carries the selection with the finger: the slot under it
+        // becomes the tab, live, and the highlight follows.
+        .gesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .named("tab pill"))
+                .onChanged { value in
+                    guard pillWidth > 0 else { return }
+                    let slots: [Tab] = [.macs, .install, .settings]
+                    let index = min(max(Int(value.location.x / (pillWidth / CGFloat(slots.count))), 0), slots.count - 1)
+                    if tab != slots[index] {
+                        withAnimation(reduceMotion ? nil : DeskMotion.press) { tab = slots[index] }
+                    }
+                }
+        )
         // The same 4 points between the pills as at the bar's two ends: no pill gets a
         // different gap from its neighbours.
         .padding(.vertical, 4)
@@ -174,9 +371,16 @@ struct RootView: View {
         // The thin material the session's floating controls take, so the bar reads as the same
         // surface as the rest of Henge: the page behind it blurs as it scrolls past.
         .deskGlass(in: Capsule())
-        .padding(.top, 6)
+        // Flush with the safe-area top, so it sits on the same line as iPadOS's own top
+        // controls (the Stage Manager window buttons).
         .padding(.horizontal, 16)
     }
+}
+
+/// How wide the tab pill's labels row is, for mapping a drag's position to a tab.
+private struct TabPillWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 extension RootView.Tab {

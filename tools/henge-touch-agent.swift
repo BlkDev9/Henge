@@ -89,33 +89,68 @@ private enum TouchAgent {
                 }
                 state.lastCommand = ProcessInfo.processInfo.systemUptime
                 if command.epoch != state.generation || !command.enabled {
-                    await state.device?.stop(); state.device = nil
-                    state.generation = command.epoch; state.failure = 0; state.reason = nil; state.neutralRequired = true
+                    await state.device?.stop(); state.device = nil; state.corehid = false
+                    state.generation = command.epoch; state.failure = 0; state.reason = nil
+                    state.waitingAccessibility = false; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
+                /* A setup that stopped on Accessibility is not a failure to report yet:
+                   the prompt is up, and the moment the permission is granted the same
+                   command loop builds the device -- no Helper Update or toggle needed. */
+                if state.device == nil && state.failure != 0 && state.waitingAccessibility && AXIsProcessTrusted() {
+                    state.failure = 0; state.reason = nil; state.waitingAccessibility = false
+                }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
-                        if command.usb != true && !AXIsProcessTrusted() {
-                            state.failure = 4; state.reason = "Accessibility is not allowed for the touch helper"
+                        state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
+                        // CoreHID first: a virtual digitizer macOS sets up itself, the way the
+                        // machine's own touchscreen arrives -- DisplayIntegrated and the
+                        // display's UUID travel on the device from creation, and the desktop
+                        // is never asked to associate a USB transport. The USB touchscreen the
+                        // host keeps attached takes over when this path cannot run.
+                        let hid = SystemNativeTouchDevice(usb: nil)
+                        hid.onFailure = { reason in
+                            diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
                         }
-                        else {
-                            diagnostic("configuring \(command.usb == true ? "USB" : "CoreHID") touch")
-                            let transport = command.usb == true ? USBTouchTransport(connection: connection, epoch: command.epoch) : nil
-                            let next = SystemNativeTouchDevice(usb: transport)
-                            next.onFailure = { reason in
-                                diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
+                        var why = ""
+                        do {
+                            try await hid.start(displayID: state.display)
+                            state.device = hid; state.corehid = true; state.reason = nil
+                            diagnostic("touchscreen ready (CoreHID)")
+                        } catch {
+                            diagnostic("CoreHID setup failed: \(error)")
+                            await hid.stop()
+                            why = error.localizedDescription
+                            if !AXIsProcessTrusted() {
+                                // The prompt is up (start raised it). This is a wait, not a
+                                // failure: leave the USB device out of it -- it is the path
+                                // that has never been adopted, and its "no touch" would only
+                                // bury the permission the session is asking for.
+                                state.failure = 5
+                                state.reason = "allow Henge Touch Agent in Accessibility"
+                                state.waitingAccessibility = true
                             }
-                            do {
-                                state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
-                                try await next.start(displayID: state.display)
-                                state.device = next; state.reason = nil
-                                diagnostic("touchscreen ready")
-                            } catch {
-                                // The phase that ran out (attach, associate, adopt) is in the
-                                // error, and goes on to Henge: the engine cannot see it.
-                                diagnostic("setup failed: \(error)")
-                                await next.stop(); state.failure = 5
-                                state.reason = error.localizedDescription
+                        }
+                        if state.device == nil && !state.waitingAccessibility {
+                            if command.usb == true {
+                                diagnostic("falling back to the USB touchscreen")
+                                let next = SystemNativeTouchDevice(usb: USBTouchTransport(connection: connection, epoch: command.epoch))
+                                next.onFailure = { reason in
+                                    diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
+                                }
+                                do {
+                                    try await next.start(displayID: state.display)
+                                    state.device = next; state.corehid = false; state.reason = nil
+                                    diagnostic("touchscreen ready (USB)")
+                                } catch {
+                                    // The phase that ran out (attach, associate, adopt) is in the
+                                    // error, and goes on to Henge: the engine cannot see it.
+                                    diagnostic("setup failed: \(error)")
+                                    await next.stop(); state.failure = 5
+                                    state.reason = error.localizedDescription
+                                }
+                            } else {
+                                state.failure = 5; state.reason = why
                             }
                         }
                     } else {
@@ -127,8 +162,12 @@ private enum TouchAgent {
                     }
                 }
                 if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
-                    (command.usb != true && !AXIsProcessTrusted())) {
+                    (state.corehid && !AXIsProcessTrusted())) {
                     state.failure = 5
+                    if state.corehid && !AXIsProcessTrusted() {
+                        state.reason = "allow Henge Touch Agent in Accessibility"
+                        state.waitingAccessibility = true
+                    }
                 }
                 if state.failure != 0 { await state.device?.stop(); state.device = nil }
                 else {
@@ -151,7 +190,8 @@ private enum TouchAgent {
                 let failure = error as NSError
                 let message = "\(failure.domain) \(failure.code): \(failure.localizedDescription)"
                 if state.lastError != message { diagnostic(message); state.lastError = message }
-                await state.device?.stop(); state.device = nil; state.generation = 0; state.neutralRequired = true
+                await state.device?.stop(); state.device = nil; state.corehid = false
+                state.generation = 0; state.waitingAccessibility = false; state.neutralRequired = true
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -164,11 +204,13 @@ private enum TouchAgent {
 @MainActor
 private final class AgentState {
     var device: SystemNativeTouchDevice?
+    var corehid = false /* which path the device took: the Accessibility check only guards CoreHID */
     var generation: UInt32 = 0
     var display: CGDirectDisplayID = 0
     var bounds = CGRect.zero
     var failure = 0
     var reason: String?
+    var waitingAccessibility = false /* the prompt is up; touch starts when the permission is granted */
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?

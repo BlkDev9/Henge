@@ -3,7 +3,7 @@ import UIKit
 
 /// The Desk: a quiet page, cards on it with a hairline edge, and one blue for what you press.
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
-/// a running Mac's session is always dark.
+/// a running Mac's session is always dark. The accent follows the screen's light: see DeskGlow.
 enum Desk {
     /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
@@ -13,24 +13,26 @@ enum Desk {
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
     static let faint = tone(light: (138, 143, 157), dark: (106, 111, 126))
-    static let accent = Color(red: 46 / 255, green: 107 / 255, blue: 1)
-    /// Blue for tints and text: lighter on the dark page, deeper on the light one.
-    static let accentLight = tone(light: (31, 91, 235), dark: (91, 141, 255))
     static let good = tone(light: (20, 145, 90), dark: (57, 217, 138))
     static let warn = tone(light: (184, 119, 0), dark: (255, 188, 46))
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
-    /// The light a powered-on screen throws: only ever behind a Mac's picture or its session.
-    static let glow = Color(red: 122 / 255, green: 158 / 255, blue: 1)
 
-    /// The pill's row on iPad: a 20-point label, 6 points above and below it, 4 inside the bar,
-    /// and 6 above the bar. A page keeps this space clear at the top, then scrolls behind the pill.
+    /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
+    /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
+    /// controls take. A page keeps this space clear at the top, then scrolls behind the pill.
     static let tabPillClearance: CGFloat = 46
 
     /// Where every page's title starts: the tab pill's clearance on iPad, then the gap the
     /// Settings page had from its Form, which was the one at the right distance. Home and
     /// Install used to sit closer to the pill; all three use this now.
     static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 24 : 24
+
+    /// How far a page's content starts from the top. A tab page keeps the pill's clearance
+    /// here; a pushed page already sits below its bar, and clears the pill on iPad.
+    static func contentTop(pushed: Bool) -> CGFloat {
+        pushed ? (Device.isPad ? pageTop : 8) : pageTop
+    }
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
@@ -39,6 +41,106 @@ enum Desk {
         let l = ui(light), d = ui(dark)
         return Color(UIColor { $0.userInterfaceStyle == .dark ? d : l })
     }
+}
+
+/// The light a powered-on screen throws: the average colour of the Mac's last frame, read
+/// off the hero's picture and kept for the next opening, and the accent that follows its
+/// hue. `Desk.accent` and friends answer this; the app's root observes it, so a newly
+/// measured screen recolours every page at once.
+final class DeskGlow: ObservableObject {
+    static let shared = DeskGlow()
+
+    @Published private(set) var color: Color
+
+    private static let defaults = UserDefaults.standard
+    private static let key = "desk.glow"
+
+    private init() {
+        if let parts = Self.defaults.string(forKey: Self.key)?.split(separator: " "),
+           parts.count == 4, let r = Double(parts[0]), let g = Double(parts[1]),
+           let b = Double(parts[2]), let a = Double(parts[3]) {
+            color = Color(.sRGB, red: r, green: g, blue: b, opacity: a)
+        } else {
+            // Written out, not Desk.glow: that answers this singleton, and reading the
+            // singleton inside its own initialization re-enters it and dies at launch.
+            color = Color(red: 122 / 255, green: 158 / 255, blue: 1)
+        }
+    }
+
+    /// Records a measured screen light: it becomes the glow and the accent, and comes back
+    /// when the app opens again. A grey or dark screen is recorded as it is: the theme then
+    /// goes monochrome (`Desk.accent`), and a screen too dark to throw light draws no glow.
+    func set(_ color: Color) {
+        self.color = color
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        Self.defaults.set("\(r) \(g) \(b) \(a)", forKey: Self.key)
+    }
+
+    /// A screen this dark throws no light: the hero draws no glow for it, for a dark halo
+    /// over a pale card would read as a shadow.
+    static func throwsNoLight(_ color: Color) -> Bool {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return brightness < 0.12
+    }
+
+    /// The measured light's hue, saturation and brightness. A grey screen (saturation under
+    /// 0.12) names no hue: `Desk.accent` goes monochrome for it.
+    static func parts(in color: Color) -> (hue: CGFloat, saturation: CGFloat, brightness: CGFloat) {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return (hue, saturation, brightness)
+    }
+
+    /// Measures the Mac's preview picture and records it. Called before anything is drawn
+    /// (at launch), so the first frame is already in the screen's hue instead of switching
+    /// into it after the hero loads.
+    static func measure(_ mac: VirtualMac?) {
+        guard let mac,
+              let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+              let cg = image.cgImage,
+              let measured = MacPreview.average(colorIn: cg) else { return }
+        shared.set(measured)
+    }
+}
+
+extension Desk {
+    /// The light a powered-on screen throws, as `DeskGlow` last measured it: the hero's
+    /// glow and the accent both answer this.
+    static var glow: Color { DeskGlow.shared.color }
+
+    /// The accent: the glow's hue at the depth the blue had (the one colour on the page a
+    /// Mac's screen sits beside). A grey or dark screen names no hue: the theme goes
+    /// monochrome instead, in a neutral as deep as the accent was, so white on it still
+    /// reads. The app's root observes `DeskGlow.shared`, so a newly measured screen
+    /// recolours every page at once.
+    static var accent: Color {
+        let parts = DeskGlow.parts(in: DeskGlow.shared.color)
+        if parts.saturation < 0.12 {
+            return Color(hue: 0, saturation: 0, brightness: min(max(parts.brightness, 0.4), 0.72))
+        }
+        return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
+    }
+    /// The accent for tints and text: lighter on the dark page, deeper on the light one,
+    /// in the glow's hue — a plain grey when the glow names no hue.
+    static var accentLight: Color {
+        let parts = DeskGlow.parts(in: DeskGlow.shared.color)
+        if parts.saturation < 0.12 {
+            return Color(UIColor { style in
+                style.userInterfaceStyle == .dark
+                    ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
+                    : UIColor(hue: 0, saturation: 0, brightness: 0.55, alpha: 1)
+            })
+        }
+        return Color(UIColor { style in
+            style.userInterfaceStyle == .dark
+                ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
+                : UIColor(hue: parts.hue, saturation: 0.87, brightness: 0.92, alpha: 1)
+        })
+    }
+    /// The accent washed, as the cards' tints take it.
+    static var accentSoft: Color { accent.opacity(0.18) }
 }
 
 /// Settings › Appearance.
@@ -113,6 +215,10 @@ struct DeskButtonStyle: ButtonStyle {
     /// card's padding keeps the corners concentric (the hero's 30 under 14 of padding is 16).
     /// nil keeps the capsule a free-standing button has always had.
     var corner: CGFloat? = nil
+    /// The screen's light: what the accent follows. Observed here, so a button redraws the
+    /// moment the glow is recorded, instead of waiting for its page to re-render for
+    /// another reason (a hover, a scroll).
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var shape: AnyShape {
         corner.map { AnyShape(RoundedRectangle(cornerRadius: $0, style: .continuous)) } ?? AnyShape(Capsule())
@@ -136,6 +242,7 @@ struct DeskButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
 
@@ -148,8 +255,32 @@ enum DeskMotion {
     static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
     /// A panel the user asked for or dismissed: the screen's own furniture moving over.
     static var panel: Animation { .spring(duration: 0.4, bounce: 0.16) }
+    /// The Home page's Mac swapping for another: deeper, so the blur has room to read.
+    static var swap: Animation { .spring(duration: 0.55, bounce: 0.12) }
     /// What each of these becomes when the user asked for less motion.
     static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
+}
+
+/// One half of the Home page's Mac swap: what a block looks like while it is not the
+/// shown Mac (blurred away, a touch smaller) and what it looks like as the shown one.
+struct MacSwapBlur: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        content
+            // Transparent blur: an opaque one smeared the cards' colours into a dark plate
+            // over the black page, and the swap read as everything darkening instead.
+            .blur(radius: active ? 16 : 0, opaque: false)
+            .opacity(active ? 0 : 1)
+            .scaleEffect(active ? 0.96 : 1)
+    }
+}
+
+extension AnyTransition {
+    /// The shown Mac swapping for another: the old one blurs away, the new one unblurs
+    /// into place. Deep blur with a long ease, not a cut.
+    static var macSwap: AnyTransition {
+        .modifier(active: MacSwapBlur(active: true), identity: MacSwapBlur(active: false))
+    }
 }
 
 /// A session control floating over the Mac's screen: it gives under the finger.
@@ -160,6 +291,107 @@ struct DeskToolButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.86 : 1)
             .opacity(configuration.isPressed ? 0.75 : 1)
             .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
+    }
+}
+
+/// The wheel that keeps turning while the app itself is held still: UIKit's spinner runs on
+/// the render server, where SwiftUI's is driven by the app — and the debugger attaching for
+/// JIT stops the app's own threads, which would freeze a SwiftUI spinner with everything else.
+struct ActivityWheel: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIActivityIndicatorView {
+        let wheel = UIActivityIndicatorView(style: .large)
+        wheel.color = UIColor.label // the accent stays out of it: a plain indicator over the wash
+        wheel.hidesWhenStopped = false
+        wheel.startAnimating()
+        return wheel
+    }
+
+    func updateUIView(_ wheel: UIActivityIndicatorView, context: Context) {}
+}
+
+/// The full-screen status the JIT walkthrough and a starting Mac share: a dark wash over the
+/// page blurred beneath it, then the wheel — or, where the thing waited on failed, a danger
+/// sign in its place — over a large light line and a smaller one under it, close by. Sized
+/// like the setup screens' own lines: 34 point header, 17 point subtext.
+struct StatusOverlay: View {
+    var danger = false
+    var title: String
+    var subtext: String? = nil
+    /// How far the stack sits above the middle. The session's stopped-Mac card takes the
+    /// centre, so the boot's error line lifts above it; the JIT status stays centred.
+    var lift: CGFloat = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+            VStack(spacing: 24) {
+                if danger {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 42, weight: .semibold))
+                        .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
+                } else {
+                    ActivityWheel()
+                }
+                VStack(spacing: 9) {
+                    Text(title)
+                        .font(.system(size: 34, weight: .medium))
+                        .foregroundStyle(Desk.text)
+                        .multilineTextAlignment(.center)
+                    if let subtext {
+                        Text(subtext)
+                            .font(.system(size: 17))
+                            .foregroundStyle(Desk.dim)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+            }
+            .padding(.horizontal, 40)
+            .offset(y: -lift)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// A backdrop blur whose radius is driven by a grayscale mask: white blurs at the full
+/// radius, black not at all. `UIBlurEffect` keeps the variable-radius effect to itself;
+/// Henge is sideloaded, so it is reached through its selector, and where the OS does not
+/// answer the view is simply nothing (a colour gradient alone still draws over it).
+struct VariableBlurView: UIViewRepresentable {
+    let radius: Double
+    let mask: UIImage
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        UIVisualEffectView(effect: UIBlurEffect.variableBlur(radius: radius, imageMask: mask))
+    }
+
+    func updateUIView(_ view: UIVisualEffectView, context: Context) {}
+}
+
+extension VariableBlurView {
+    /// A vertical mask for the blur: full radius down to `solid`, falling away to nothing
+    /// by `gone`, so the blur's radius itself tapers to zero instead of a band of it.
+    static func verticalMask(solid: CGFloat, gone: CGFloat) -> UIImage {
+        let size = CGSize(width: 16, height: 256)
+        return UIGraphicsImageRenderer(size: size).image { ctx in
+            let colors = [UIColor.white.cgColor, UIColor.white.cgColor, UIColor.black.cgColor]
+            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
+                                      colors: colors as CFArray,
+                                      locations: [0, solid, gone])!
+            ctx.cgContext.drawLinearGradient(gradient, start: .zero,
+                                             end: CGPoint(x: 0, y: size.height), options: [])
+        }
+    }
+}
+
+extension UIBlurEffect {
+    /// `effectWithVariableBlurRadius:imageMask:`, answered through its selector: the mask's
+    /// luminance is the blur's radius, white to `radius` and black to nothing.
+    static func variableBlur(radius: Double, imageMask: UIImage) -> UIBlurEffect? {
+        let type = (@convention(c) (AnyClass, Selector, Double, UIImage) -> UIBlurEffect).self
+        let selector = NSSelectorFromString("effectWithVariableBlurRadius:imageMask:")
+        guard responds(to: selector) else { return nil }
+        let method = unsafeBitCast(UIBlurEffect.method(for: selector), to: type)
+        return method(self, selector, radius, imageMask)
     }
 }
 
@@ -194,6 +426,58 @@ struct DeskTitle: View {
     }
 }
 
+/// A pushed page's title, drawn as content the way the tab pages draw theirs, at the same
+/// size: the bar above it stays empty and clear, so scrolling draws no slab over the page
+/// and no title sits in the way of the floating pill.
+struct DeskSubtitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title)
+            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+            .foregroundStyle(Desk.text)
+            .lineLimit(1)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension View {
+    /// A tab page: it draws its own title, so the bar goes away entirely.
+    func deskBarless() -> some View {
+        navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
+            .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// A page pushed over a tab page: the bar comes back only as far as it has to, so the
+    /// back chevron and the swipe-back gesture keep working, but it carries no title and
+    /// draws no background when content scrolls under it.
+    func deskClearBar() -> some View {
+        navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
+    }
+}
+
+/// A page's title arriving with its tab: it blurs into place instead of only fading with
+/// the page under it, and blurs away as the tab leaves.
+struct DeskTitleBlur: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: active ? 0 : 12)
+            .opacity(active ? 1 : 0)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: active)
+    }
+}
+
+extension View {
+    func deskTitleBlur(active: Bool) -> some View { modifier(DeskTitleBlur(active: active)) }
+}
+
 /// A row of a card.
 struct DeskBar: View {
     let fraction: Double
@@ -211,6 +495,11 @@ struct DeskBar: View {
 
 /// The picture of a Mac as it was last seen, kept beside its disk.
 enum MacPreview {
+    /// How wide a saved picture is. The hero on Home draws it about 650 points wide, so 640 px
+    /// stretched on a Retina screen; 1280 carries the same frame at 2× without asking the GPU for
+    /// a full-panel read every minute.
+    static let previewWidth = 1280
+
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
 
     static func capture(width: Int, height: Int) -> CGImage? {
@@ -225,16 +514,43 @@ enum MacPreview {
 
     /// Off the main thread.
     static func save(for mac: VirtualMac) {
-        let url = file(for: mac), height = Int(640 / mac.aspect)
-        Task.detached(priority: .utility) { write(to: url, height: height) }
+        let url = file(for: mac), width = previewWidth, height = Int(CGFloat(previewWidth) / mac.aspect)
+        Task.detached(priority: .utility) { write(to: url, width: width, height: height) }
     }
 
     /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) { write(to: file(for: mac), height: Int(640 / mac.aspect)) }
+    static func saveNow(for mac: VirtualMac) {
+        write(to: file(for: mac), width: previewWidth, height: Int(CGFloat(previewWidth) / mac.aspect))
+    }
 
-    private static func write(to url: URL, height: Int) {
-        guard let image = capture(width: 640, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.8) else { return }
+    private static func write(to url: URL, width: Int, height: Int) {
+        guard let image = capture(width: width, height: height),
+              let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) else { return }
         try? data.write(to: url, options: .atomic)
+        // A frame saved here is the screen as it is now: whoever saves it records its
+        // light, so the app's accent follows the Mac while it runs.
+        guard let measured = average(colorIn: image) else { return }
+        Task { @MainActor in DeskGlow.shared.set(measured) }
+    }
+
+    /// The average colour of the saved picture, for the light behind the hero: a yellow wallpaper
+    /// casts yellow light, a dark desktop almost none. Read off the downscaled frame on the
+    /// thumbnail's own grid, so every pixel counts once.
+    static func average(colorIn image: CGImage) -> Color? {
+        let step = 16 // a 1280-wide frame averages 80×45 samples: plenty for a blur behind glass
+        let smallW = max(1, image.width / step), smallH = max(1, image.height / step)
+        var rgb = [UInt8](repeating: 0, count: smallW * smallH * 4)
+        guard let context = CGContext(data: &rgb, width: smallW, height: smallH, bitsPerComponent: 8,
+                                      bytesPerRow: smallW * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: smallW, height: smallH))
+        var r = 0, g = 0, b = 0, n = 0
+        for i in stride(from: 0, to: rgb.count, by: 4) {
+            r += Int(rgb[i]); g += Int(rgb[i + 1]); b += Int(rgb[i + 2]); n += 1
+        }
+        guard n > 0 else { return nil }
+        return Color(red: Double(r) / Double(n * 255), green: Double(g) / Double(n * 255), blue: Double(b) / Double(n * 255))
     }
 }
 
@@ -257,13 +573,14 @@ enum ByteText {
     static func floored(_ bytes: Int64) -> String { string(bytes < 0 ? 0 : bytes) }
 }
 
-/// The names the JIT setup screens (from Husk) use, in Henge's colours.
+/// The names the JIT setup screens (from Husk) use, in Henge's colours. The accent follows
+/// the screen's glow, so these answer it rather than keep it.
 enum Theme {
-    static let accent = Desk.accent
-    static let accentSoft = Desk.accent.opacity(0.18)
-    static let backdrop = Desk.page
-    static let text = Desk.text
-    static let textDim = Desk.dim
+    static var accent: Color { Desk.accent }
+    static var accentSoft: Color { Desk.accent.opacity(0.18) }
+    static var backdrop: Color { Desk.page }
+    static var text: Color { Desk.text }
+    static var textDim: Color { Desk.dim }
 }
 
 extension View {
@@ -277,6 +594,8 @@ extension View {
 /// The one action a screen is for (the JIT setup screens use it).
 struct PrimaryButtonStyle: ButtonStyle {
     var enabled = true
+    /// The screen's light, observed: the accent follows it, and this button redraws with it.
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -289,6 +608,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
 
@@ -300,5 +620,88 @@ struct CardButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+    }
+}
+
+// MARK: Settings rows
+// Shared by Settings and the pages pushed from it (Keyboard, Engine settings), so every
+// settings page lays its rows out the same way instead of in a Form's own style.
+
+/// A row that names a value, as a Form's LabeledContent does.
+struct SettingsValueRow: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 16))
+                .foregroundStyle(Desk.dim)
+                .multilineTextAlignment(.trailing)
+        }
+        .settingsRow()
+    }
+}
+
+/// A row that goes somewhere: the same chevron as the Home page's list.
+struct SettingsLinkRow: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Desk.faint)
+        }
+        .settingsRow()
+        .contentShape(Rectangle())
+    }
+}
+
+/// The name above a slider or a segmented picker.
+struct SettingsRowTitle: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 16))
+            .foregroundStyle(Desk.text)
+    }
+}
+
+/// The small print under a row: the same tone and size as the other pages' notes. It sits
+/// a little off the line above it too — a note that follows a divider used to touch it.
+struct SettingsNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(Desk.dim)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+            .padding(.horizontal, 17)
+            .padding(.bottom, 17)
+    }
+}
+
+struct SettingsDivider: View {
+    var body: some View {
+        Rectangle().fill(Desk.hairline).frame(height: 0.5)
+    }
+}
+
+extension View {
+    /// One row of a settings card: the 17 points the machine settings' cards pad their
+    /// content with, on every side, so the settings rows are padded like those containers.
+    func settingsRow() -> some View {
+        padding(17)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

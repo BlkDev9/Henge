@@ -23,6 +23,9 @@ static void put32(uint8_t *p, uint32_t v) {
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
+static uint32_t le32t(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
 
 static void b_reset(void) {
     memset(blob, 0, sizeof blob);
@@ -94,7 +97,7 @@ static void b_vmapple(const char *product_name, uint32_t *name_len_off) {
 static void test_both(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 2);
     CHECK(memcmp(blob + len_off + 8, "iPhone 17 Pro\0", 14) == 0);
     CHECK(get32(blob + len_off) == 24);                    /* the property keeps its length */
@@ -102,13 +105,13 @@ static void test_both(void) {
     CHECK(!memmem(blob, get32(blob + 4), "Apple Virtual Machine 1", 24));
     CHECK(!memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
     CHECK(memmem(blob, get32(blob + 4), "iPhone18,1", 10));
-    CHECK(memmem(blob, get32(blob + 4), "Apple M1 (Virtual)", 17)); /* the chip is the cfg region's business */
+    CHECK(memmem(blob, get32(blob + 4), "Apple M1 (Virtual)", 17)); /* no chip named: the stock chip stays */
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);       /* a second pass changes nothing */
 }
 
 static void test_name_only(void) {
     b_vmapple("Apple Virtual Machine 1", NULL);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1);
     CHECK(memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
 }
@@ -116,20 +119,20 @@ static void test_name_only(void) {
 static void test_too_long(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL) == 0); /* nothing fits: nothing to do */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL, NULL, NULL) == 0); /* nothing fits: nothing to do */
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);
     CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0);
 }
 
 static void test_other_tree(void) {
     b_vmapple("Some Other Machine", NULL);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1); /* the model is stock; the name is not ours to touch */
     CHECK(memmem(blob, get32(blob + 4), "Some Other Machine", 19));
 }
 
 static void test_garbage(void) {
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     b_reset();
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);       /* all zero */
     CHECK(hv_dt_fixup_blob(blob, 10) == 0);                /* truncated header */
@@ -152,12 +155,12 @@ static void test_scan(void) {
     if (!ram) return;
     b_vmapple("Apple Virtual Machine 1", NULL);
     memcpy(ram + 0x10000, blob, get32(blob + 4));
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* the first pass scans at once */
     CHECK(memmem(ram, size, "iPhone 17 Pro", 13));
     CHECK(memmem(ram, size, "iPhone18,1", 10));
     hv_dt_fixup_poll(); /* throttled: a no-op, and safe */
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 0);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 0);
     hv_dt_fixup_poll();
     free(ram);
 }
@@ -172,7 +175,7 @@ static void test_oversized_slot(void) {
     b_end();
     b_end();
     b_finish();
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1);
     CHECK(get32(blob + len_off) == 64); /* the slot keeps its size */
     CHECK(memcmp(blob + len_off + 8, "iPhone 17 Pro\0", 14) == 0);
@@ -187,7 +190,7 @@ static void test_final_tree(void) {
     b_vmapple("Apple Virtual Machine 1", NULL);
     uint32_t total = get32(blob + 4);
     memcpy(ram + 0x8000, blob, total);
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0x8000, total) == 1); /* boot_args named it */
     CHECK(hv_dt_fixup_tree(0, 0) == 1);          /* already held */
     hv_dt_fixup_poll();                          /* patches the final tree at once, no throttle */
@@ -195,7 +198,7 @@ static void test_final_tree(void) {
     CHECK(memmem(ram, size, "iPhone18,1", 10));
     hv_dt_fixup_stop();
     hv_dt_fixup_poll();                          /* inactive: safe */
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0x9000, 100) == 0);   /* no tree at that address */
     free(ram);
 }
@@ -206,7 +209,7 @@ static void test_string_fallback(void) {
     CHECK(ram != NULL);
     if (!ram) return;
     memcpy(ram + 0x50000, "Apple Virtual Machine 1\0", 24); /* the string, but no tree magic anywhere */
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL, NULL, NULL) == 1);
     hv_dt_fixup_poll();
     CHECK(memmem(ram, size, "iPhone 17 Pro", 13));
     CHECK(!memmem(ram, size, "Apple Virtual Machine 1", 24));
@@ -221,7 +224,7 @@ static void test_string_tree(void) {
     b_vmapple("Apple Virtual Machine 1", NULL);
     uint32_t total = get32(blob + 4);
     memcpy(ram + 0x10004, blob, total); /* 4-byte aligned: neither the page nor the 16-byte scan sees it */
-    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* the string anchor walks back to the magic and patches */
     CHECK(memmem(ram, size, "iPhone 17 Pro", 13));
     CHECK(memmem(ram, size, "iPhone18,1", 10));
@@ -253,7 +256,7 @@ static void build_adt(void) {
     a_u32(2); /* root: two properties */
     a_u32(1); /* one child */
     a_prop("model", "VirtualMac2,1\0", 14);
-    a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* must NOT change */
+    a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* scan-found copy: must NOT change */
     a_u32(1); /* product child: one property */
     a_u32(0);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
@@ -261,16 +264,55 @@ static void build_adt(void) {
 
 static void test_adt(void) {
     build_adt();
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", "iPhone19,7") == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", "iPhone19,7", NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1); /* parses as an ADT, patches at once */
     CHECK(memmem(adt, apos, "iPhone19,7", 10));            /* model rewritten */
     CHECK(memmem(adt, apos, "iPhone 18 Pro Max", 17));     /* product-name rewritten */
     CHECK(!memmem(adt, apos, "Apple Virtual Machine 1", 23));
-    CHECK(memmem(adt, apos, "VirtualMac2,1", 13));         /* compatible keeps it: driver matching safe */
+    CHECK(memmem(adt, apos, "VirtualMac2,1", 13));         /* scan-found tree: compatible keeps the stock list */
     CHECK(memmem(adt, apos, "AppleVirtualPlatformARM", 23));
     int again = 0;
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                 /* already held */
     (void)again;
+}
+
+/* A model's own display identity in /product: on a real notched Mac the
+   product node carries island-notch-location (the cut-out height in points),
+   thin-bezel and display-corner-radius as u32/bytes -- the values macOS reads
+   for the taller menu bar / Dynamic Island (UniXNU's D94AP profile carries
+   island-notch-location = 144, thin-bezel = 1, display-corner-radius
+   {55, 1} from a real iPhone tree). The VM firmware's product node carries
+   none of them, so for a notched model they are inserted; a model without a
+   cut-out (the Neo) gains nothing. Mac17,13's cut-out is 370x64 px at 2x,
+   so 32 pt. */
+static void test_adt_display_identity(void) {
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "J714sap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(memmem(adt, apos, "island-notch-location", 21));
+    CHECK(memmem(adt, apos, "thin-bezel", 10));
+    CHECK(memmem(adt, apos, "display-corner-radius", 21));
+    {
+        uint32_t sz = 0;
+        /* island-notch-location lands in /product: find it after product-name. */
+        const uint8_t *hit = NULL;
+        const uint8_t *pn = memmem(adt, apos, "product-name", 12);
+        const uint8_t *in = pn ? memmem(pn, apos - (size_t)(pn - adt), "island-notch-location", 21) : NULL;
+        CHECK(in != NULL);
+        if (in) {
+            sz = le32t(in + 32);
+            CHECK(sz == 4);
+            hit = in + 36;
+            CHECK(le32t(hit) == 32); /* 64 px at 2x */
+        }
+        CHECK(hv_dt_fixup_tree(0, apos) == 1); /* held: a second pass adds nothing */
+    }
+    /* A model with no cut-out gains no display identity. */
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(!memmem(adt, apos, "island-notch-location", 21));
+    CHECK(!memmem(adt, apos, "thin-bezel", 10));
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the
@@ -310,7 +352,7 @@ static void test_identity_props(void) {
     hv_platform_from_ecid(&id, 0x1234, mac, NULL);
     build_identity_adt();
     hv_dt_fixup_set_identity(&id);                                 /* before start: start takes it */
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1); /* the identity alone is a reason to scan */
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1); /* the identity alone is a reason to scan */
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                         /* took the tree */
     CHECK(memmem(adt, apos, id.serial, strlen(id.serial)));
     CHECK(memmem(adt, apos, id.mlb, 17));
@@ -323,7 +365,7 @@ static void test_identity_props(void) {
     CHECK(memmem(adt, apos, id.serial, strlen(id.serial)));
     /* One shot: the next machine does not inherit this one's identity. */
     build_identity_adt();
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", NULL) == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(memmem(adt, apos, "iPhone 18 Pro Max", 17)); /* the name still goes in */
     CHECK(memmem(adt, apos, "C02XXXXXXXXX", 12));     /* the stock serial stays */
@@ -347,7 +389,7 @@ static void test_identity_short_serial(void) {
     a_prop_bytes("serial-number", stub, sizeof stub);
     uint32_t len_off = apos - 64; /* the value's offset: 32 bytes of name, 4 of size, then the value */
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(adt[len_off - 4] == 64);                       /* the slot keeps its size (little-endian ADT) */
     CHECK(memcmp(adt + len_off, id.serial, strlen(id.serial)) == 0); /* the whole serial, not eight characters */
@@ -362,7 +404,7 @@ static void test_identity_short_serial(void) {
     a_u32(0);
     a_prop_bytes("serial-number", stub, 8);
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, sizeof adt) == 1); /* the whole buffer is the room it may use */
     CHECK(adt[40] == 11);                        /* the property's size, now eleven bytes */
     CHECK(memcmp(adt + 44, id.serial, strlen(id.serial) + 1) == 0);
@@ -378,7 +420,7 @@ static void test_identity_short_serial(void) {
     a_prop("mlb-serial-number", "C0212345678901234\0", 18);
     a_prop_bytes("system-id", other, 16);
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, sizeof adt) == 1);
     CHECK(memcmp(adt + 44, id.serial, strlen(id.serial) + 1) == 0);
     CHECK(memmem(adt, sizeof adt, id.mlb, strlen(id.mlb)));
@@ -406,7 +448,7 @@ static void test_identity_by_serial_anchor(void) {
     }
     memcpy(ram + off, adt, apos);
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* no stock name, no boot_args, no FDT magic: serial-number is the anchor */
     CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
     CHECK(!memmem(ram, size, "C02XXXXXXXXX", 12));
@@ -425,7 +467,7 @@ static void test_identity_binary_slot(void) {
     a_u32(0);
     a_prop_bytes("system-id", other, 8); /* not sixteen bytes: not a UUID */
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(memcmp(adt + 44, other, 8) == 0); /* left alone: not a UUID */
 }
@@ -461,22 +503,51 @@ static void b_vmapple_identity(const char *product_name) {
 }
 
 /* The FDT root model and /product/product-name are the profile's real values, not the stock ones:
-   the chosen model must replace them too. */
+   the chosen model must replace them too. The chip follows them: /product/product-soc-name
+   still said "Apple M1 (Virtual)" while model and name said Mac17,13, and the display stack
+   keys built-in-panel behaviour off the machine the tree describes. The board follows too:
+   target-type still named the virtual board ("vma2macosap") while everything else said
+   Mac17,13 -- and target-type is the field the built-in panel behaviour is keyed off, so a
+   notched model with the virtual board still drew the generic menu bar. So does the root's
+   compatible list: a real Mac's is {"J714sAP","Mac14,5","AppleARM"} -- board ID first, then
+   the product identifier, then the platform family -- while the firmware's named the virtual
+   board and product. Both entries follow the choice; the family entry stays, because it is
+   the string drivers matching the virtual platform still match on. */
 static void test_fdt_chosen_over_profile(void) {
     b_reset();
     b_begin("");
     b_prop_slot("model", "Mac13,1", 14);
+    b_prop_slot("target-type", "vma2macosap", 12);
+    b_prop_slot("compatible", "vma2macosap", 52); /* the three-string list is laid out below */
+    {
+        /* The root compatible list as the firmware writes it: three NUL-separated
+           strings in a NUL-padded 52-byte slot ("vma2macosap", "VirtualMac2,1",
+           "AppleVirtualPlatformARM" -- 49 bytes of list in a 52-byte slot, the
+           padding an FDT property's length rounds up for), laid out byte-exact
+           here because b_prop_slot copies with strlen and would stop at the
+           first NUL. */
+        static const char compat[] = "vma2macosap\0VirtualMac2,1\0AppleVirtualPlatformARM";
+        uint8_t *data = blob + last_len_off + 8;
+        memset(data, 0, 52);
+        memcpy(data, compat, sizeof compat);
+    }
     b_begin("product");
     b_prop_slot("product-name", "Mac Studio", 24);
+    b_prop_slot("product-soc-name", "Apple M1 Max", 19);
     b_end();
     b_end();
     b_finish();
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "MacBook Pro 14-inch", "Mac17,13") == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "J714sap") == 1);
     CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 1); /* the tree boot_args would name */
     CHECK(memmem(blob, get32(blob + 4), "Mac17,13", 8));
     CHECK(!memmem(blob, get32(blob + 4), "Mac13,1", 7));
     CHECK(memmem(blob, get32(blob + 4), "MacBook Pro 14-inch", 19));
     CHECK(!memmem(blob, get32(blob + 4), "Mac Studio", 10));
+    CHECK(memmem(blob, get32(blob + 4), "Apple M5 Pro", 12));
+    CHECK(!memmem(blob, get32(blob + 4), "Apple M1 Max", 12));
+    CHECK(memmem(blob, get32(blob + 4), "J714sap", 7));
+    CHECK(!memmem(blob, get32(blob + 4), "vma2macosap", 11));
+    CHECK(memmem(blob, get32(blob + 4), "J714sap\0Mac17,13\0AppleVirtualPlatformARM", 35)); /* compatible: board, model, family kept */
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* a second pass changes nothing */
 }
 
@@ -486,7 +557,7 @@ static void test_identity_fdt(void) {
     hv_platform_from_ecid(&id, 0x777, mac, NULL);
     b_vmapple_identity("Apple Virtual Machine 1");
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 4); /* serial, board serial, model number, system-id */
     CHECK(memmem(blob, get32(blob + 4), id.serial, strlen(id.serial)));
     CHECK(memmem(blob, get32(blob + 4), id.mlb, 17));
@@ -505,7 +576,7 @@ static void test_stop_waits_for_the_scan_thread(void) {
         uint8_t *ram = calloc(1, size);
         CHECK(ram != NULL);
         if (!ram) return;
-        CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
+        CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL, NULL, NULL) == 1);
         hv_dt_fixup_run();
         usleep(5000); /* let it enter a pass over the buffer */
         hv_dt_fixup_stop();
@@ -561,7 +632,7 @@ static void test_adt_chosen_over_profile(void) {
     memcpy(name, "Mac Studio", 10);
     memcpy(ram + off, adt, apos);
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Pro 14-inch", "Mac17,13") == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* no stock name: serial-number anchors the tree */
     CHECK(memmem(ram, size, "Mac17,13", 8));
     CHECK(memmem(ram, size, "MacBook Pro 14-inch", 19));
@@ -584,7 +655,7 @@ static void test_adt_by_string(void) {
     uint64_t len = apos;
     memcpy(ram + off, adt, len);
     hv_dt_fixup_set_identity(&id);
-    CHECK(hv_dt_fixup_start(ram, size, 0, "Mac mini", "Macmini9,1") == 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "Mac mini", "Macmini9,1", NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* no boot_args and no magic: the name anchor has to reach the whole tree */
     CHECK(memmem(ram, size, "Mac mini", 8));
     CHECK(memmem(ram, size, "Macmini9,1", 10));
@@ -617,6 +688,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_adt_display_identity();
     test_adt_by_string();
     test_adt_chosen_over_profile();
     test_stop_waits_for_the_scan_thread();

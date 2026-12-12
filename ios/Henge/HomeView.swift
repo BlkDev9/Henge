@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Your Mac as you left it, and one big button.
@@ -6,16 +7,32 @@ struct HomeView: View {
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
-    @Binding var running: VirtualMac?
+    /// Starts a Mac: the root plays the opening — the page blurring out and scaling down,
+    /// the hero's preview flying from its place to the screen — and opens the session when
+    /// it is done.
+    let start: (VirtualMac) -> Void
+    /// The Mac whose picture is flying to the screen, or the one a session is running:
+    /// its hero slot holds empty for the while.
+    let zoomingID: UUID?
+    /// The namespace the flying picture and the hero's are matched under.
+    let bootNS: Namespace.ID
     @Binding var tab: RootView.Tab
+    /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
+    let popToken: Int
+    /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
+    /// stands down while it is, so the pushed page's back button is never under it.
+    @Binding var pushed: Bool
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
+    @State private var path = NavigationPath()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The page arrives once: cards settle into place with a single spring.
     @State private var arrived = false
-    /// The version swaps for the build's commit for two seconds.
+    /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
+    /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
+    @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
 
     /// The Mac on show: the one picked, or the one used last.
@@ -24,22 +41,42 @@ struct HomeView: View {
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
 
+    /// The swap's states: what the hero's picture and titles show while they are blurred
+    /// (the Mac that was on show, until the swap's quiet moment replaces it), and how
+    /// blurred they are. Only they go through the blur; the tiles and the other Macs list
+    /// follow the live choice at once.
+    @State private var shownMac: VirtualMac?
+    @State private var swapBlur: CGFloat = 0
+
+    /// What the hero renders: the live choice, except mid-swap, when the frozen Mac shows
+    /// under the blur.
+    private var blockMac: VirtualMac? { swapBlur > 0 ? (shownMac ?? mac) : mac }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 14) {
                     header
                     notices
-                    if let mac {
-                        MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
-                                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
-                        HStack(spacing: 10) {
-                            FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
-                            FactTile(title: "Last used", value: mac.lastUsedText)
+                    if let blockMac {
+                        // The hero's picture and titles go through the swap's blur; the
+                        // tiles and the other Macs follow the live choice at once.
+                        let shown = mac ?? blockMac
+                        VStack(spacing: 14) {
+                            MacHero(mac: blockMac, swapBlur: swapBlur, zoomingID: zoomingID, bootNS: bootNS,
+                                    jitReady: jitReady, start: { if let live = mac { start(live) } },
+                                    turnOnJIT: { jit.enable() },
+                                    jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                            HStack(spacing: 10) {
+                                FactTile(title: "Disk", value: ByteText.floored(shown.bytesUsed))
+                                FactTile(title: "Last used", value: shown.lastUsedText)
+                            }
+                            others(besides: shown)
                         }
-                        others(besides: mac)
+                        .transition(.opacity)
                     } else {
                         firstMac
+                            .transition(.opacity)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -48,11 +85,23 @@ struct HomeView: View {
                 .deskColumn()
                 .opacity(arrived ? 1 : 0)
                 .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
+                .animation(reduceMotion ? nil : DeskMotion.appear, value: mac == nil)
             }
             .background(Desk.page)
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("")
+            // The bar would only ever be an empty slab over the title when this scrolls.
+            .deskBarless()
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
+            .onChange(of: popToken) { _ in path = NavigationPath() }
+            .onChange(of: path.count) { pushed = $0 > 0 }
+            .onChange(of: mac?.id) { _ in
+                guard let target = mac else {
+                    shownMac = nil
+                    swapBlur = 0
+                    return
+                }
+                // A swap already under way retargets in place: it unblurs into the newest pick.
+                if swapBlur > 0 { shownMac = target } else { swap(to: target) }
+            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
@@ -73,24 +122,34 @@ struct HomeView: View {
         }
     }
 
-    /// The title, the build's version beside it (tap for the commit), and the JIT state under it.
+    /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
+    /// with a copy icon beside it), and the JIT state under it.
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("Henge")
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .foregroundStyle(Desk.text)
-                Button(action: showCommit) {
+                    .deskTitleBlur(active: tab == .macs)
+                Button {
+                    if commitShown { copyCommit() } else { showCommit() }
+                } label: {
                     ZStack(alignment: .leading) {
                         Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
-                        Text(HengeBuild.commit).opacity(commitShown ? 1 : 0)
+                        HStack(spacing: 4) {
+                            Text(HengeBuild.commit)
+                            Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .opacity(commitShown ? 1 : 0)
                     }
                     .font(.system(size: 15, weight: .medium, design: .monospaced))
                     .foregroundStyle(Desk.dim)
                     .animation(.easeInOut(duration: 0.25), value: commitShown)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Version \(HengeBuild.version)")
+                .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
             }
             JITBadge(ready: jitReady)
         }
@@ -100,10 +159,44 @@ struct HomeView: View {
 
     private func showCommit() {
         commitHide?.cancel()
+        commitCopied = false
         commitShown = true
         commitHide = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
+            commitShown = false
+        }
+    }
+
+    /// The Mac swap, state-driven rather than a transition: the hero's picture and titles
+    /// blur away, the next Mac is swapped in while nothing can be read, and they unblur
+    /// into place. A transition froze halfway whenever another update landed during it —
+    /// the glow the new Mac's preview records, for one, re-renders the page mid-animation —
+    /// where state can only ever snap to an end state.
+    private func swap(to target: VirtualMac) {
+        guard !reduceMotion else { return } // the hero shows the live Mac: already swapped
+        shownMac = blockMac
+        withAnimation(.easeInOut(duration: 0.25)) { swapBlur = 12 }
+        Task {
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { swapBlur = 0; return }
+            shownMac = target
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { swapBlur = 0; return }
+            withAnimation(.spring(duration: 0.5, bounce: 0.12)) { swapBlur = 0 }
+        }
+    }
+
+    /// Copies the commit and keeps it on show, with its icon a checkmark while it says so;
+    /// the version comes back when the last swap's window runs out.
+    private func copyCommit() {
+        UIPasteboard.general.string = HengeBuild.commit
+        commitHide?.cancel()
+        commitCopied = true
+        commitHide = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            commitCopied = false
             commitShown = false
         }
     }
@@ -205,6 +298,13 @@ extension VirtualMac {
 /// The picture of the Mac, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
+    /// How far the machine swap has blurred the picture and its titles. The glow under the
+    /// picture fades with it — the old screen's light out, the next one's in.
+    var swapBlur: CGFloat = 0
+    /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
+    let zoomingID: UUID?
+    /// The namespace the flying picture and this one are matched under.
+    let bootNS: Namespace.ID
     let jitReady: Bool
     let start: () -> Void
     let turnOnJIT: () -> Void
@@ -238,6 +338,9 @@ private struct MacHero: View {
                         .padding(.horizontal, 5)
                         .padding(.top, 3)
                 }
+                // The machine swap blurs the picture and its titles only: a blur out, the
+                // next Mac in while nothing can be read, and a blur in.
+                .blur(radius: swapBlur)
             }
             .buttonStyle(.plain)
             if let pausedAt {
@@ -291,9 +394,22 @@ private struct MacHero: View {
     }
 
     @ViewBuilder private var preview: some View {
-        ZStack {
+        if zoomingID == mac.id {
+            // The picture is flying to the screen: the slot keeps the card's shape.
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Desk.raised.opacity(0.5))
+                .aspectRatio(mac.aspect, contentMode: .fit)
+        } else {
+            previewPicture
+        }
+    }
+
+    private var previewPicture: some View {
+        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        let average = image.flatMap { $0.cgImage }.flatMap { MacPreview.average(colorIn: $0) } ?? Desk.glow
+        return ZStack {
             Desk.raised.opacity(0.5)
-            if let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path) {
+            if let image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
             } else {
                 Image(systemName: "macwindow.on.rectangle")
@@ -304,15 +420,38 @@ private struct MacHero: View {
         .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
-        // The screen's own light, only here: the machine's picture sits on it. Wider spread,
-        // quieter, so it reads as the room lit by the screen rather than a halo round it.
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Desk.glow.opacity(0.10))
-                .blur(radius: 30)
-                .padding(-18)
-        )
+        // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
+        // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
+        // than a halo round it. A screen too dark to throw light draws none: a dark halo over
+        // a pale card would read as a shadow. It fades with the swap's blur, out with the old
+        // screen's light and in with the next one's.
+        .background {
+            if !DeskGlow.throwsNoLight(average) {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(average.opacity(0.2))
+                    .blur(radius: 34)
+                    .padding(-24)
+                    .opacity(1 - min(swapBlur / 12, 1))
+            }
+        }
+        // A start's flying picture is matched to this one: the copy at the root takes this
+        // place's geometry and grows to the screen from it.
+        .matchedGeometryEffect(id: "boot preview", in: bootNS)
         .accessibilityHidden(true)
+        .task(id: "\(mac.id)-\(previewStamp)") {
+            // The same light drives the app's accent: record it, so every page and the next
+            // opening take this screen's hue. Keyed on the picture's own stamp, so a new
+            // frame a session saved is measured too.
+            guard let cg = image?.cgImage, let measured = MacPreview.average(colorIn: cg) else { return }
+            DeskGlow.shared.set(measured)
+        }
+    }
+
+    /// When the preview picture was last written: a session saving a new frame changes it,
+    /// and that is what the glow's task watches.
+    private var previewStamp: TimeInterval {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: MacPreview.file(for: mac).path)
+        return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     }
 }
 

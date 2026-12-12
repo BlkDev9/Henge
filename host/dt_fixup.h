@@ -22,8 +22,15 @@
 
 /* Copies the strings (NULL or empty: leave that one alone). Returns 1 if there
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
-   reading boot_args pointers), which the scan reads and writes. */
-int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id);
+   reading boot_args pointers), which the scan reads and writes. The board
+   identifier rewrites the root node's `compatible` list's first entry (and the
+   tree's target-type); its family entry is left as the firmware wrote it. A model
+   with its own notched panel also gets the product node's display identity
+   (island-notch-location, thin-bezel, display-corner-radius) written there --
+   the values macOS reads for the taller menu bar / Dynamic Island (see
+   display_identity_prop in dt_fixup.c). */
+int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
+                      const char *soc_name, const char *board_id);
 
 /* The rest of the machine's identity (devices/platform.c), written into the tree's own properties
    when the firmware's tree has them: serial-number, mlb-serial-number and model-number as strings

@@ -18,13 +18,21 @@
 
 #define STOCK_NAME "Apple Virtual Machine 1"
 #define STOCK_MODEL "VirtualMac2,1"
+#define STOCK_SOC "Apple M1 (Virtual)"
+#define STOCK_BOARD "vma2macosap"
+#define STOCK_COMPAT_FAMILY "AppleVirtualPlatformARM"
 #define SCAN_WINDOW (256ull << 20)
 #define SCAN_EVERY 0.05
 #define GIVE_UP 120.0
 
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
-static char want_name[32], want_model[32];
+static char want_name[32], want_model[32], want_soc[32], want_board[16];
+/* The model's own panel display identity for /product (set in start from the
+   chosen model, via hv_platform_model_display): the cut-out height in points
+   (island-notch-location) and whether the panel has one at all. Zero height:
+   no island properties are written. */
+static uint32_t want_island_pt;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -172,6 +180,95 @@ static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const
     return 1;
 }
 
+/* The root node's `compatible` list, rewritten to a real Mac's shape:
+   {board-id, model-identifier, family}. A real Mac's root carries exactly that
+   ("J714sAP","Mac14,5","AppleARM" on a 14-inch Pro) -- the board hardware ID first,
+   the product identifier second, then the platform family. The VM firmware's list
+   is the same shape with its own values ("vma2macosap","VirtualMac2,1",
+   "AppleVirtualPlatformARM").
+   Only the two identity entries follow the choice; the family entry is the platform
+   the guest's drivers match on, so it stays. That is the benefit of keeping it
+   virtual: matching by name (IOKit's compareNames, XNU IOService.cpp) tries each
+   string in order, so a driver whose IONameMatch names the family still matches,
+   while one naming the board or product now matches the real machine instead of
+   the virtual placeholder.
+
+   Guards, all checked before anything is written: this machine's own tree only
+   (patch_real -- a scan-found copy of another tree keeps its list), both board and
+   model chosen, the list is exactly three NUL-separated strings (NUL padding to
+   the slot's end allowed -- a property's length field rounds up for the next
+   one's alignment), the first is the
+   stock board and the second the stock model, and the rebuilt list fits the slot
+   (growing it the way replace_identity grows a short slot when it does not, in an
+   ADT -- an FDT has no room to grow, so a too-long list is left alone there).
+   Anything else is left exactly as the firmware wrote it. */
+static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown, int may_grow) {
+    if (!patch_real || !want_board[0] || !want_model[0] || len < 2) return 0;
+    const char *s1 = (const char *)data;
+    uint32_t n1 = (uint32_t)strlen(s1);
+    if (n1 + 1 >= len || strcmp(s1, STOCK_BOARD)) return 0;
+    const char *s2 = s1 + n1 + 1;
+    uint32_t n2 = (uint32_t)strlen(s2);
+    if (n2 + 1 + n1 + 1 >= len || strcmp(s2, STOCK_MODEL)) return 0;
+    const char *s3 = s2 + n2 + 1;
+    uint32_t n3 = (uint32_t)strnlen(s3, len - (n1 + 1 + n2 + 1));
+    uint32_t used = n1 + 1 + n2 + 1 + n3;
+    if (used + 1 > len) return 0; /* the third string runs to the end without its NUL */
+    for (uint32_t i = used + 1; i < len; i++) /* NUL padding to the slot's end, or not three strings */
+        if (data[i]) return 0;
+    char rebuilt[64];
+    int rn = snprintf(rebuilt, sizeof rebuilt, "%s%c%s%c%s", want_board, '\0', want_model, '\0', s3);
+    uint32_t need = (uint32_t)rn + 1;
+    if (need == len && !memcmp(data, rebuilt, len)) return 0; /* already this machine's */
+    if (need <= len) {
+        memcpy(data, rebuilt, need);
+        memset(data + need, 0, len - need);
+        return 1;
+    }
+    if (!may_grow) return 0;
+    /* Rebuild through the grow path replace_identity uses for a short slot: point it
+       at a scratch copy of the rebuilt list. The slot grows, the tail moves along,
+       and the property's size field follows (ADT only -- `taken` carries the new
+       size to the walk, which this wrapper reports through *grown). */
+    return replace_identity(data, len, "compatible", rebuilt, grown, 0);
+}
+
+/* The chosen model's display identity, written into /product's own properties
+   when the firmware's tree carries them (and inserted when it does not, in an
+   ADT -- an FDT has no room to insert, so there only existing slots are
+   rewritten). On a real notched Mac these live in the product node as u32s:
+   island-notch-location (the cut-out height in points), thin-bezel (1: the
+   thin bezels of such a panel), and display-corner-radius (eight bytes:
+   u32 55, u32 1 -- the 55 pt top-corner radius UniXNU's D94AP profile carries
+   from a real iPhone tree, and the value a real Mac's ioreg shows). macOS reads
+   them for the taller menu bar / Dynamic Island; the display page carries no
+   such field (see docs/architecture.md). Only a model with a cut-out gets
+   them; a panel without one (the Neo) keeps the tree as written. */
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
+}
+
+static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) {
+    if (!want_island_pt) return 0;
+    if (!strcmp(name, "island-notch-location") && len >= 4) {
+        if (le32(data) == want_island_pt) return 0;
+        put_le32(data, want_island_pt);
+        return 1;
+    }
+    if (!strcmp(name, "thin-bezel") && len >= 4) {
+        if (le32(data) == 1) return 0;
+        put_le32(data, 1);
+        return 1;
+    }
+    if (!strcmp(name, "display-corner-radius") && len >= 8) {
+        static const uint8_t want[8] = {55, 0, 0, 0, 1, 0, 0, 0};
+        if (!memcmp(data, want, 8)) return 0;
+        memcpy(data, want, 8);
+        return 1;
+    }
+    return 0;
+}
+
 /* The identity properties, by name, in one place: the ADT walk and the FDT walk both use it. */
 static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t *grown) {
     if (!id_active) return 0;
@@ -193,10 +290,11 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
    u32 child_count, prop_count properties, child_count child nodes}; a property is
    {char name[32], u32 size, u8 value[size & 0x7fffffff]}, each property 4-aligned.
    Patch identity properties by name and stock value — "model" by name leaves the
-   "compatible" array (driver matching) alone. Returns bytes consumed, 0 on error.
+   "compatible" array's family entry (driver matching) alone, rewriting only its
+   board and product entries. Returns bytes consumed, 0 on error.
    apply=0 only measures the node: the same walk checks a candidate root before
    anything is written to it. */
-static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, int apply) {
+static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, int apply, int parent_is_product) {
     if (depth > 64 || avail < 8) return 0;
     uint32_t nprop = le32(p), nchild = le32(p + 4);
     if (nprop > 4096 || nchild > 4096) return 0;
@@ -212,24 +310,94 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             /* The model identifier lives in the root's model (what hw.model reads) and,
                on a real Mac's tree, in /device-tree's sub-product-type and fdr-product-type
                beside it (a Mac mini's tree: all three "Mac16,11"). target-type is the board's
-               own name there ("J773s"), not the identifier, but it is patched too: iBoot's
-               placeholder is the one macOS 27's System Information was seen showing. All of
-               them are this machine's model, so all follow the choice. */
-            if (want_model[0] && (!strcmp(name, "model") || !strcmp(name, "target-type") ||
+               own name there ("J773sap"), not the identifier -- but it is the field the
+               display stack keys built-in-panel behaviour off, and iBoot's placeholder
+               ("vma2macosap", the virtual board) is what macOS 27's System Information was
+               seen showing. So target-type follows the board, not the model: a notched
+               Mac17,13 whose target-type still named the virtual board drew the generic
+               menu bar however the page flags were set. */
+            if (want_model[0] && (!strcmp(name, "model") ||
                                   !strcmp(name, "sub-product-type") || !strcmp(name, "fdr-product-type")))
                 *changed += patch_real ? replace_identity(p + off, size, name, want_model, &taken, 0)
                                        : replace(p + off, size, STOCK_MODEL, want_model);
+            else if (want_board[0] && !strcmp(name, "target-type"))
+                *changed += patch_real ? replace_identity(p + off, size, name, want_board, &taken, 0)
+                                       : replace(p + off, size, STOCK_BOARD, want_board);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += patch_real ? replace_identity(p + off, size, name, want_name, &taken, 0)
                                        : replace(p + off, size, STOCK_NAME, want_name);
+            /* The chip: /product/product-soc-name is XNU's brand string, and the one
+               identity string the tree still carried as the firmware's virtual chip
+               ("Apple M1 (Virtual)") while model and name said Mac17,13. The display
+               stack keys built-in-panel behaviour (notch menu bar, Dynamic Island) off
+               the machine the tree describes, so the chip follows the model too. */
+            else if (want_soc[0] && !strcmp(name, "product-soc-name"))
+                *changed += patch_real ? replace_identity(p + off, size, name, want_soc, &taken, 0)
+                                       : replace(p + off, size, STOCK_SOC, want_soc);
+            /* The root node's compatible list (depth 0 only): {board, model, family}
+               -> {chosen board, chosen model, same family}. See
+               replace_compatible_root for the guards; a child node's compatible
+               (e.g. arm-io's) is a device match and never follows the machine. */
+            else if (depth == 0 && !strcmp(name, "compatible"))
+                *changed += replace_compatible_root(p + off, size, &taken, 1);
+            else if (want_island_pt && depth == 1 && parent_is_product)
+                *changed += display_identity_prop(name, p + off, size);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
         }
         off += (taken + 3) & ~3u;
     }
+    /* A /product node of a notched model that carries none of the display
+       identity yet (the VM firmware's tree may not): append the missing ones
+       after its last property, moving its children along in the grow slack
+       the same way a grown value does. The node's prop_count rises to match,
+       and the walk's returned size grows with it, so the published length
+       follows (patch_final republishes it). */
+    if (apply && parent_is_product && want_island_pt && grow_root) {
+        static const char *const names[] = {"island-notch-location", "thin-bezel", "display-corner-radius"};
+        uint64_t at = (uint64_t)(p - grow_root);
+        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            const char *nm = names[k];
+            uint8_t *q = p + 8;
+            int have = 0;
+            for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
+                uint32_t sz = le32(q + 32) & 0x7fffffff;
+                if (!memcmp(q, nm, strlen(nm) + 1)) have = 1;
+                q += 36 + ((sz + 3) & ~3u);
+            }
+            if (have) continue;
+            uint32_t vsz = strcmp(nm, "display-corner-radius") ? 4 : 8;
+            uint64_t need = 36 + ((vsz + 3) & ~3u);
+            if (at + off + need > grow_span || grow_span + need > grow_room) continue;
+            memmove(p + off + need, p + off, grow_span - (at + off));
+            uint8_t *slot = p + off;
+            memset(slot, 0, 32);
+            memcpy(slot, nm, strlen(nm));
+            put_le32(slot + 32, vsz);
+            if (!strcmp(nm, "island-notch-location")) put_le32(slot + 36, want_island_pt);
+            else if (!strcmp(nm, "thin-bezel")) put_le32(slot + 36, 1);
+            else { put_le32(slot + 36, 55); put_le32(slot + 40, 1); }
+            put_le32(p, nprop + 1);
+            nprop++;
+            off += need;
+            grow_span += need;
+            (*changed)++;
+            if (!diag) {
+                diag = 1;
+                fprintf(stderr, "hengevm: device tree: /product gains %s (island at %u pt)\n", nm, want_island_pt);
+            }
+        }
+    }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
-        uint64_t used = adt_walk(p + off, avail - off, depth + 1, changed, apply);
+        /* /product is the root's child named "product": only there do the
+           display-identity properties belong, so the walk marks its node. */
+        int is_product = 0;
+        if (apply && want_island_pt && depth == 0) {
+            const char *cn = adt_node_name(p + off, avail - off);
+            is_product = cn && !strcmp(cn, "product");
+        }
+        uint64_t used = adt_walk(p + off, avail - off, depth + 1, changed, apply, is_product);
         if (!used) return 0;
         off += used;
     }
@@ -289,7 +457,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         off += 36;
         if (size > avail - off) return;
         static const char *wanted[] = {"model", "target-type", "sub-product-type", "fdr-product-type",
-                                       "product-name", "serial-number",
+                                       "product-name", "product-soc-name", "serial-number",
                                        "mlb-serial-number", "model-number", "system-id"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
@@ -311,7 +479,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         uint64_t before = off;
         log_identity_node(p + off, avail - off, depth + 1, left);
         int dummy = 0;
-        uint64_t used = adt_walk(p + off, avail - off, 0, &dummy, 0);
+        uint64_t used = adt_walk(p + off, avail - off, 0, &dummy, 0, 0);
         if (!used) return;
         off += used;
         if (off <= before) return;
@@ -349,7 +517,7 @@ static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, u
             const char *cname = adt_node_name(child, avail - (cur_off + off));
             if (cname && !strcmp(cname, name)) { cur = child; cur_off += off; found = 1; break; }
             int dummy = 0;
-            uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy, 0);
+            uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy, 0, 0);
             if (!child_size) return NULL;
             off += child_size;
         }
@@ -397,15 +565,31 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         p += (len + 3) & ~3u;
         if (p > stop) break;
         const char *pname = (const char *)(strings + nameoff);
-        if (want_model[0] && (!strcmp(pname, "target-type") || !strcmp(pname, "sub-product-type") ||
+        if (want_model[0] && (!strcmp(pname, "sub-product-type") ||
                               !strcmp(pname, "fdr-product-type") || (depth == 1 && !strcmp(pname, "model")))) {
             int r = patch_real ? replace_identity(data, len, pname, want_model, NULL, 0)
                                : replace(data, len, STOCK_MODEL, want_model);
+            if (r) changed += r;
+        } else if (want_board[0] && !strcmp(pname, "target-type")) {
+            int r = patch_real ? replace_identity(data, len, pname, want_board, NULL, 0)
+                               : replace(data, len, STOCK_BOARD, want_board);
             if (r) changed += r;
         } else if (depth == 2 && in_product && want_name[0] && !strcmp(pname, "product-name")) {
             int r = patch_real ? replace_identity(data, len, pname, want_name, NULL, 0)
                                : replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
+        } else if (depth == 2 && in_product && want_soc[0] && !strcmp(pname, "product-soc-name")) {
+            int r = patch_real ? replace_identity(data, len, pname, want_soc, NULL, 0)
+                               : replace(data, len, STOCK_SOC, want_soc);
+            if (r) changed += r;
+        } else if (depth == 2 && in_product && want_island_pt) {
+            /* /product's display identity, rewritten in place where the blob
+               carries the slots (an FDT property cannot grow or be inserted). */
+            if (display_identity_prop(pname, data, len)) changed++;
+        } else if (depth == 1 && !strcmp(pname, "compatible")) {
+            /* An FDT cannot grow a property in place (no size field to move the tail
+               with), so the root list is rewritten only when the new one fits. */
+            if (replace_compatible_root(data, len, NULL, 0)) changed++;
         } else {
             changed += identity_prop(pname, data, len, NULL);
         }
@@ -422,12 +606,14 @@ void hv_dt_fixup_set_identity(const HvPlatformId *id) {
 
 static void wait_thread_done(void);
 
-int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id,
+                      const char *soc_name, const char *board_id) {
     wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
-    want_name[0] = want_model[0] = 0;
+    want_name[0] = want_model[0] = want_soc[0] = want_board[0] = 0;
+    want_island_pt = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
@@ -461,11 +647,33 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
-    active = want_name[0] || want_model[0] || have_identity;
+    if (soc_name && *soc_name) {
+        if (strlen(soc_name) > strlen(STOCK_SOC))
+            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the chip slot; leaving it\n", soc_name);
+        else snprintf(want_soc, sizeof want_soc, "%s", soc_name);
+    }
+    if (board_id && *board_id) {
+        if (strlen(board_id) > strlen(STOCK_BOARD))
+            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the board slot; leaving it\n", board_id);
+        else snprintf(want_board, sizeof want_board, "%s", board_id);
+    }
+    /* The model's panel cut-out, in points, for /product's island-notch-location:
+       the cut-out height in native pixels at the panel's 2x (64 px = 32 pt on the
+       14-inch; the measured safe-area top is 38 pt by the same accounting -- the
+       island property the D94AP profile carries is 144 on a 2868-tall phone
+       panel, i.e. its notch height in points). Only a notched model gets it. */
+    if (want_model[0]) {
+        uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
+        hv_platform_model_display(want_model, NULL, NULL, NULL, NULL, &cut_w, &cut_h);
+        (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
+        if (cut_h && cut_w) want_island_pt = (cut_h + 1) / 2;
+    }
+    active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt || have_identity;
     if (active) {
         started = now();
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
-                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\", chip \"%s\", board \"%s\")\n",
+                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", want_soc[0] ? want_soc : "-",
+                want_board[0] ? want_board : "-");
     }
     return active;
 }
@@ -474,14 +682,14 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
    tree's own span, so nothing outside it can move). Returns strings changed, or -1 for no tree. */
 static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out) {
     int dummy = 0;
-    uint64_t span = adt_walk(root, avail, 0, &dummy, 0);
+    uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
     if (!span) return -1;
     if (!room) room = span;
     grow_root = root;
     grow_span = span;
     grow_room = room;
     int changed = 0;
-    adt_walk(root, room, 0, &changed, 1); /* room >= span: a value grown past the tree's old span still walks */
+    adt_walk(root, room, 0, &changed, 1, 0); /* room >= span: a value grown past the tree's old span still walks */
     if (span_out) *span_out = grow_span;
     grow_root = NULL;
     return changed;
@@ -692,7 +900,7 @@ static int patch_adt_containing(uint64_t hoff) {
         uint32_t nprop = le32(ram + r), nchild = le32(ram + r + 4);
         if (!nprop || nprop > 256 || !nchild || nchild > 256) continue;
         int dummy = 0;
-        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0);
+        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0, 0);
         if (!span || span > ram_size - r || r + span <= hoff) continue;
         uint8_t *product = adt_find_path(ram + r, span, "/product", NULL);
         uint32_t psz = 0;
@@ -727,7 +935,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
         uint32_t nprop = le32(ram + r), nchild = le32(ram + r + 4);
         if (!nprop || nprop > 256 || !nchild || nchild > 256) continue;
         int dummy = 0;
-        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0);
+        uint64_t span = adt_walk(ram + r, ram_size - r, 0, &dummy, 0, 0);
         if (!span || hoff < r || hoff >= r + span) continue;
         if (!adt_find_path(ram + r, span, "/product", NULL) ||
             !adt_find_path(ram + r, span, "/arm-io", NULL)) continue;

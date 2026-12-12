@@ -179,6 +179,22 @@ static uint32_t display_mm_w, display_mm_h;
    scaling options of a built-in panel, no larger menu bar, no Dynamic Island. */
 static int builtin_display;
 
+/* The model's own panel (hv_platform_model_display): native pixels, physical
+   millimetres and the centre top cut-out in native pixels. Zero until vm.c sets it
+   from the chosen model, before the machine starts. */
+static uint32_t model_px_w, model_px_h, model_mm_w, model_mm_h, model_cut_w, model_cut_h;
+
+void hv_pvg_lite_set_model_display(uint32_t px_w, uint32_t px_h,
+                                   uint32_t mm_w, uint32_t mm_h,
+                                   uint32_t cutout_w, uint32_t cutout_h) {
+    model_px_w = px_w;
+    model_px_h = px_h;
+    model_mm_w = mm_w;
+    model_mm_h = mm_h;
+    model_cut_w = cutout_w;
+    model_cut_h = cutout_h;
+}
+
 void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
 /* The built-in display's signals and the mode ladder are what the 27-era driver reads (they were
@@ -217,6 +233,13 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUT32(0x00, 1);
     uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
     if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
+    /* The model's own panel, when the machine has one (hv_pvg_lite_set_model_display):
+       its physical size replaces the 400 mm assumption, so macOS works the density
+       out of the mode it is given -- the taller menu bar's density. (The panel's
+       native pixels are not offered as a mode: that changed nothing, and the
+       island's identity is in /product instead.) */
+    if (!display_mm_w && !display_mm_h && model_mm_w && model_mm_h)
+        width_mm = model_mm_w, height_mm = model_mm_h;
     PUT32(0x14, height_mm << 16 | width_mm);
     PUT32(0x18, 0x01000100);
     PUT32(0x1c, 0x400);
@@ -227,8 +250,9 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
     PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
-    /* The mode list: the panel's native mode first (the first is macOS's default), then the
-       HiDPI backings of the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
+    /* The mode list: the user's selected size first (the first entry is macOS's
+       default, and it is the size the app asked for), then the HiDPI backings of
+       the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
        width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
        guest's createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4, the
        dimensions as u16s at +0/+2, the rate at +4, flags at +8 with both bits clear for a plain
@@ -237,7 +261,12 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        points; with the native mode alone, macOS's own options drew one-to-one and only the
        default was HiDPI. The old driver keeps the native mode alone: it read one mode there
        before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
-       the ladder's first entry is. */
+       the ladder's first entry is.
+       (The model's panel-native pixels were also offered here, first and then
+       second, while chasing the taller menu bar / Dynamic Island: the menu bar
+       did not change either way, and the island's identity is in /product
+       instead -- see display_identity_prop in host/dt_fixup.c -- so offering
+       them only disturbed the user's selected resolution.) */
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
@@ -260,6 +289,12 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
+    /* The built-in panel's cut-out (notch / Dynamic Island) is NOT on this page: the 27-era
+       driver reads no such field -- the earlier guess put it at +0xa10, but that is the
+       colour matrix's first word, and overwriting it with a pixel count corrupted the
+       matrix. Where the cut-out really comes from is the next boot's question (the
+       driver's own decode); the panel's size above is still what macOS works its
+       density and point size out from. */
     d[0xa73] = 1;
     PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */
