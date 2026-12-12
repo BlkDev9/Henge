@@ -94,9 +94,12 @@ struct RootView: View {
                     tabBar.padding(.bottom, 4)
                 }
             }
-            .background(Desk.page.ignoresSafeArea())
-            .blur(radius: jit.busy ? 24 : 0)
+            // The page colour fills the window outside the blur: with the background under
+            // the filter, the blurred page stopped at the safe area and the strips above and
+            // below it stayed black. The blur bleeds into them now.
+            .blur(radius: jit.busy ? 40 : 0)
             .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
+            .background(Desk.page.ignoresSafeArea())
             .overlay {
                 // Connecting the JIT helper can hold the app still for seconds while the
                 // debugger attaches: the page blurs hard under a dark wash, a wheel that

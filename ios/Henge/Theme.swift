@@ -351,6 +351,9 @@ struct StatusOverlay: View {
             .offset(y: -lift)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The wash covers the status bar and home-indicator strips too: kept in the safe
+        // area, it left those strips at the page's own black while the rest was dimmed.
+        .ignoresSafeArea()
     }
 }
 

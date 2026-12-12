@@ -36,7 +36,7 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
-        .blur(radius: jit.busy ? 24 : 0)
+        .blur(radius: jit.busy ? 40 : 0)
         .overlay {
             // The helper's connection can hold the app still for seconds while the debugger
             // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
