@@ -110,16 +110,16 @@ int main(void) {
     { float f; memcpy(&f, &v, 4); check("the matrix's second diagonal word is untouched", f == 1.0f); }
     hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
     { float f; memcpy(&f, &v, 4); check("the panel's physical width is on the page", f == 302.0f); }
-    /* A model with its own panel also advertises the panel's native mode (a real notched
-       MacBook does) -- second, after the user's selected size, which stays the default:
-       offering only the phone's size at the panel's 302 mm read as a low density, which
-       kept the taller menu bar away despite the built-in flags. */
+    /* The model's panel does not change the mode list: the native panel mode was
+       offered there (first, then second) while chasing the taller menu bar, and
+       changed nothing -- the island's identity is in /product instead
+       (host/dt_fixup.c). The ladder stays the selected size and its scalings. */
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
-    check("the panel's native mode joins the ladder", v == 6);
+    check("the ladder is the selected size's alone", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
-    check("the selected size stays the first mode", v == (uint32_t)(1080 << 16 | 1920));
+    check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
-    check("the panel's native mode follows it", v == (uint32_t)(1964 << 16 | 3024));
+    check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
     hv_pvg_lite_set_builtin_display(0);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);

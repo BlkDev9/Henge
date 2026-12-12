@@ -235,8 +235,9 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
     /* The model's own panel, when the machine has one (hv_pvg_lite_set_model_display):
        its physical size replaces the 400 mm assumption, so macOS works the density
-       out of the mode it is given -- at the panel's native pixels that is the real
-       density, which is what makes the menu bar take the taller built-in height. */
+       out of the mode it is given -- the taller menu bar's density. (The panel's
+       native pixels are not offered as a mode: that changed nothing, and the
+       island's identity is in /product instead.) */
     if (!display_mm_w && !display_mm_h && model_mm_w && model_mm_h)
         width_mm = model_mm_w, height_mm = model_mm_h;
     PUT32(0x14, height_mm << 16 | width_mm);
@@ -249,8 +250,9 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
     PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
-    /* The mode list: the panel's native mode first (the first is macOS's default), then the
-       HiDPI backings of the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
+    /* The mode list: the user's selected size first (the first entry is macOS's
+       default, and it is the size the app asked for), then the HiDPI backings of
+       the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
        width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
        guest's createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4, the
        dimensions as u16s at +0/+2, the rate at +4, flags at +8 with both bits clear for a plain
@@ -260,46 +262,29 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        default was HiDPI. The old driver keeps the native mode alone: it read one mode there
        before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
        the ladder's first entry is.
-       The mode the guest is offered is the size the user selected in the app
-       (hv_pvg_lite_set_mode), scaled around it -- so the selected resolution stays the
-       default, first entry. A model with its own panel additionally advertises the
-       panel's native pixels as the second entry: a real notched MacBook offers its
-       panel's native resolution, and offering the phone's size at the panel's physical
-       size (302 mm wide) reads as a much lower density, which is what WindowServer keys
-       the taller menu-bar / island layout off -- the built-in flags above alone did not
-       get it (the menu bar changed once the native mode was offered, at the cost of the
-       selected resolution following the panel instead). The panel mode only joins when
-       the display reports itself built-in, the same condition as the panel's physical
-       size, and never duplicates an entry the ladder already has. */
+       (The model's panel-native pixels were also offered here, first and then
+       second, while chasing the taller menu bar / Dynamic Island: the menu bar
+       did not change either way, and the island's identity is in /product
+       instead -- see display_identity_prop in host/dt_fixup.c -- so offering
+       them only disturbed the user's selected resolution.) */
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
         static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
         size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
-        /* The panel's native mode, when this built-in machine has its own panel: offered
-           second, after the user's selected size, so the selection stays the default. */
-        int panel_extra = builtin_display && !legacy_display(p) && model_px_w && model_px_h
-                          && (model_px_w != display_w || model_px_h != display_h);
-        for (size_t k = 0; k < modes + (size_t)panel_extra; k++) {
+        for (size_t k = 0; k < modes; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
-            uint32_t w, h;
-            if (panel_extra && k == 1) {
-                w = model_px_w, h = model_px_h;
-            } else {
-                size_t s = (panel_extra && k > 1) ? k - 1 : k;
-                if (s >= modes) s = modes - 1;
-                w = display_w, h = display_h;
-                if (scales[s][0] != 1 || scales[s][1] != 1) {
-                    w = (uint32_t)(((uint64_t)display_w * scales[s][0] + scales[s][1] / 2) / scales[s][1]) & ~1u;
-                    h = (uint32_t)(((uint64_t)display_h * scales[s][0] + scales[s][1] / 2) / scales[s][1]) & ~1u;
-                }
+            uint32_t w = display_w, h = display_h;
+            if (scales[k][0] != 1 || scales[k][1] != 1) {
+                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
             }
             *(uint16_t *)(m + 0) = (uint16_t)w;
             *(uint16_t *)(m + 2) = (uint16_t)h;
             *(uint32_t *)(m + 4) = hz << 16;
             m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
         }
-        PUT32(0x208, (uint32_t)(modes + (size_t)panel_extra)); /* the mode count, read as a u16 */
+        PUT32(0x208, (uint32_t)modes); /* the mode count, read as a u16 */
     }
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
