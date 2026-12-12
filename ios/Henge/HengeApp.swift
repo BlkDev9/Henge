@@ -403,8 +403,12 @@ struct RootView: View {
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
         // The thin material the session's floating controls take, so the bar reads as the same
-        // surface as the rest of Henge: the page behind it blurs as it scrolls past.
-        .deskGlass(in: Capsule())
+        // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
+        // shade goes over it in light mode, or the pill vanished into the white page.
+        .background {
+            Capsule().fill(.thinMaterial)
+            Capsule().fill(Desk.pillShade)
+        }
         // Flush with the safe-area top, so it sits on the same line as iPadOS's own top
         // controls (the Stage Manager window buttons).
         .padding(.horizontal, 16)

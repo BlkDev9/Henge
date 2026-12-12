@@ -17,6 +17,10 @@ enum Desk {
     static let warn = tone(light: (184, 119, 0), dark: (255, 188, 46))
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
+    /// The tab pill's shade over its thin material: a grey in the light appearance, so the
+    /// pill stands off the white page. Dark needs none: the material is already lighter
+    /// than the black page.
+    static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.45, alpha: 0.22) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -347,7 +351,9 @@ struct StatusOverlay: View {
                     if let subtext {
                         Text(subtext)
                             .font(.system(size: 17))
-                            .foregroundStyle(Desk.dim)
+                            // A white overlay at 70%, not the page's grey: over the wash the
+                            // line should read as a dimmed copy of the title.
+                            .foregroundStyle(.white.opacity(0.7))
                             .multilineTextAlignment(.center)
                     }
                 }
