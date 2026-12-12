@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Sound card is gone, and the build passes again
+- The Sound card and the Sequoia audio view are removed completely: the leftover `soundSection`
+  call, the copy-audio-tool code, the audio command strings, and the unused
+  `SequoiaAudioSection.swift`. The card's definition was already gone, so the call stopped the
+  build (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Sharing.swift`).
+- The session's shutdown path called `HardwareKeys.shared`, which does not exist; it now calls
+  `HardwareKeys.releaseAll()`, as the other paths do (`ios/Henge/SessionView.swift`).
+
 ### One page layout for Home, Install and Settings, and a thin-material tab bar
 - Settings was a Form capped at the same 680-point column as the other pages, so on iPad its
   scroll bar sat at the column's edge while the Home and Install bars sat at the screen's. All

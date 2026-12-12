@@ -11,7 +11,6 @@ struct MacSettingsView: View {
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
     // 3 was markedly quicker in use.  The host keeps a core for translating and drawing.
     @AppStorage("henge.cpus") private var cpus = 3
-    @State private var audioToolMessage: String?
     @State private var growTo: Int?
     @State private var grew = false
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -22,7 +21,6 @@ struct MacSettingsView: View {
                 nameSection
                 memorySection
                 processorsSection
-                soundSection
                 aboutSection
                 screenSection
                 storageSection
@@ -211,25 +209,6 @@ struct MacSettingsView: View {
         }
     }
 
-    private func copyAudioTool(_ tool: URL) {
-        let fm = FileManager.default
-        let destination = Sharing.folder.appendingPathComponent(tool.lastPathComponent)
-        do {
-            try fm.createDirectory(at: Sharing.folder, withIntermediateDirectories: true)
-            do {
-                try fm.copyItem(at: tool, to: destination)
-            } catch CocoaError.fileWriteFileExists {
-                guard fm.contentsEqual(atPath: tool.path, andPath: destination.path) else {
-                    audioToolMessage = "A different file named guest-audio-routing.sh is in Shared. Rename it in Files, then copy the tool again."
-                    return
-                }
-            }
-            audioToolMessage = "Audio tool is ready in Shared."
-        } catch {
-            audioToolMessage = "Couldn’t copy the audio tool. \(error.localizedDescription)"
-        }
-    }
-
     private var manage: some View {
         VStack(spacing: 0) {
             if let error = machines.lastError {
@@ -291,14 +270,8 @@ struct MacSettingsView: View {
         Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
     }
 
-    /// The two toggles in this view, each with its side effects. Inline, a get/set pair on a Toggle is another
+    /// The model-identifier toggle, with its side effect. Inline, a get/set pair on a Toggle is another
     /// expression whose type the compiler has to work out around the label closure.
-    private var soundOn: Binding<Bool> {
-        Binding(get: { mac.soundEnabled ?? true }, set: {
-            mac.soundEnabled = $0
-            save()
-        })
-    }
     private var reportsHostModelID: Binding<Bool> {
         Binding(get: { mac.reportHostModelID ?? true }, set: { mac.reportHostModelID = $0; save() })
     }

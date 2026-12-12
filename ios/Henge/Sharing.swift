@@ -19,12 +19,6 @@ enum Sharing {
     static let lightenCommand = "curl -s http://10.0.2.4/.henge/lighten | sh"
     static let unlightenCommand = "curl -s http://10.0.2.4/.henge/unlighten | sh"
 
-    // The audio tool reopens its script under lockf. Download a private copy before asking for sudo.
-    private static let runAudioTool = #"sh -c 'f=$(mktemp) || exit 1; cleanup() { rm -f "$f"; }; trap cleanup 0; "# +
-        #"curl --noproxy "*" -fsS http://10.0.2.4/.henge/audio-routing -o "$f" && sudo /bin/sh "$f" "$1"' sh "#
-    static let applyAudioCommand = runAudioTool + "apply"
-    static let restoreAudioCommand = runAudioTool + "restore"
-
     /// Before a Mac starts.
     static func prepare() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
