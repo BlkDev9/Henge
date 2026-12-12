@@ -453,6 +453,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
     const char *model_id = c->model_id && *c->model_id ? c->model_id : id.model;
     const char *soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name;
+    const char *board_id = id.board_id[0] ? id.board_id : NULL;
     /* A Mac whose model has its own screen (iMac, MacBook Pro) tells macOS its display is the
        built-in one, which turns on the built-in display's behaviour; a Mac mini or Mac Studio
        keeps an external screen, as a real one has none. HV_DISPLAY_EXTERNAL=1 puts the old
@@ -472,7 +473,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         fprintf(stderr, "hengevm: display: %s (%s)\n",
                 builtin ? "built-in" : "external", model_id);
     }
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name);
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");

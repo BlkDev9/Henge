@@ -76,7 +76,7 @@ enum MachineIdentity {
         Model(identifier: "iMac21,1", name: "iMac 24-inch"),
         Model(identifier: "Mac17,3", name: "MacBook Air 13-inch (M5)"),
         Model(identifier: "Mac17,4", name: "MacBook Air 15-inch (M5)"),
-        Model(identifier: "Mac17,5", name: "MacBook Pro 14-inch (M5)"),
+        Model(identifier: "Mac17,5", name: "MacBook Neo"),
         Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch"),
     ]
 

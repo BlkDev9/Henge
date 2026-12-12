@@ -6,6 +6,38 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The JIT connection's screen: a hard blur, no card, a plain wheel
+- The JIT connection's overlay dropped its card: the two lines sit wide over the blurred
+  page, which now blurs to a bigger radius (16, from 6) so the frozen state reads at a
+  glance, and the whole thing — blur, wheel, lines — fades in and out with the
+  connection instead of cutting. The wheel lost the accent colour: a plain indicator over
+  the blur
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+- The two lines are sized like a setup screen's own: a large, light header (34 pt) and a
+  17 pt line under it, sitting a little closer together than the reference keeps them
+  (`ios/Henge/JIT/JITSetupView.swift`).
+
+### Bonjour / mDNS bridge
+- The Mac's Bonjour traffic reaches the local network and back: user-mode NAT has no
+  multicast, so the engine takes the guest's mDNS packets (UDP to 224.0.0.251:5353,
+  `host/net_slirp.c`) and hands them to the session (`MdnsBridge`, `ios/Henge/Sharing.swift`),
+  which sends them on the device's network and feeds every packet it receives back in as an
+  Ethernet/IP/UDP frame. A 300 ms hash of what we sent keeps our own packets echoed through
+  another interface from coming back to the guest as news. Printers, AirPlay and Mac-to-Mac
+  discovery now work inside macOS.
+- From [JacobSalih/iDream](https://github.com/JacobSalih/iDream) (commit 8466b90, the Bonjour
+  part of it).
+
+### Mac17,5 is the MacBook Neo
+- The laptop the picker calls Mac17,5 is the MacBook Neo, not a MacBook Pro: the
+  identity picker's name (`ios/Henge/Machines.swift`) and the engine profile's product
+  name (`devices/platform.c`) now say so, so About This Mac and System Information
+  describe the machine it actually is. It has no M5 and no notch: the Neo ships with
+  an Apple A18 Pro (6-core CPU, 5-core GPU) behind a 13-inch 2408 x 1506 panel at
+  219 ppi with rounded top corners, so the profile's chip is now "Apple A18 Pro" and
+  its panel is that panel with no cut-out. The identifier and board (`J700ap`) are
+  unchanged.
+
 ### Native touch: a virtual touchscreen macOS sets up itself, with the USB device as the fallback
 - The desktop refused to adopt the emulated USB touchscreen on every display
   association tried, external one included. The companion now takes its CoreHID
@@ -15,10 +47,17 @@ Every change keeps its original author in the git history.
   adopts it itself, with no USB publication to observe and no association or
   adoption wait to time out. This is the path for a model whose own screen is
   the display (MacBook Pro 14-inch, iMac) and for an external one alike.
-- When the virtual device cannot run -- Accessibility not allowed for the touch
-  helper, or the activation refused -- the companion falls back to the USB
-  touchscreen automatically, and helper.log names the path it took and why the
-  other was refused. The USB path, its display-association negotiation and its
+- When the virtual device cannot run -- the activation refused, or the desktop
+  would not take it -- the companion falls back to the USB touchscreen
+  automatically, and helper.log names the path it took and why the other was
+  refused. The Accessibility permission is not one of these failures: the
+  companion asks macOS to post input, which raises the prompt and lists
+  **Henge Touch Agent** in System Settings › Privacy & Security ›
+  Accessibility -- the earlier check never asked, so the prompt was never
+  raised and the pane stayed empty. Until it is allowed the session stays in
+  the wait ("allow Henge Touch Agent in Accessibility" in Details), the USB
+  fallback is left out, and touch starts by itself the moment the permission
+  is granted. The USB path, its display-association negotiation and its
   phases are unchanged (`tools/henge-touch-agent.swift`,
   `tools/native-touch/SystemNativeTouchDevice.swift`,
   `docs/native-touch.md`).
@@ -489,13 +528,35 @@ Every change keeps its original author in the git history.
   "Apple M1 (Virtual)" while model, name and the config region said Mac17,13 /
   Apple M5 Pro. The device-tree fixup now rewrites it with the chosen chip too
   (`host/dt_fixup.c`, `want_soc`; the stock-only path replaces only the firmware's
-  string), and the boot log names the chip beside name and model. If the bar is still
-  generic after that, the remaining suspect is the tree's `compatible` (still the
-  virtual platform's, by design -- driver matching) or the driver's own model table.
+  string), and the boot log names the chip beside name and model. Still generic on a
+  Mac17,13 guest after that, because the chip was not the field the display stack
+  keys built-in-panel behaviour off -- `target-type` was, and it still named the
+  virtual board ("vma2macosap") while model, name and chip said Mac17,13. It is now
+  rewritten with the model's board identifier (`want_board` in `host/dt_fixup.c`;
+  profiles in `devices/platform.c` carry each board's target-type -- Mac17,13, which
+  has no entry in libirecovery's table yet, carries the 14-inch M5 Pro board's
+  `J714sap`), instead of following the model identifier as it did before. The boot
+  log names the board beside name, model and chip. Still generic after that, because
+  the root node's `compatible` list still named the virtual machine: a real Mac's is
+  `{board-id, model-identifier, family}` ("J414cAP","Mac14,5","AppleARM"), and the
+  firmware's is the same shape with ("vma2macosap","VirtualMac2,1",
+  "AppleVirtualPlatformARM"). IOKit name matching (`compareNames`, XNU
+  `IOService.cpp`) tries each string in order, so the family entry is what drivers
+  matching the virtual platform match on -- that is the benefit of keeping it, and
+  the reason only the first two entries now follow the choice: the board and product
+  entries become this machine's, the family entry stays exactly as the firmware
+  wrote it. The rewrite is guarded like the rest of the identity fixup (this
+  machine's own tree only, the exact stock three-string shape, the rebuilt list
+  must fit the slot -- growing it in an ADT, left alone in an FDT when it does not),
+  so a shape nobody checked is never half-rewritten. If the bar is still generic
+  after that, the remaining suspect is the driver's own model table.
 - `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
   the cut-out on the page (scaled to the mode, centred, at the top), the panel's
   physical width, and that the external and old-driver answers stay zero;
-  `tests/test_dt_fixup.c` checks the chip follows the chosen model in the tree.
+  `tests/test_dt_fixup.c` checks the chip and the board follow the chosen model in
+  the tree (`J714sap` in for `vma2macosap`), that the root `compatible` list becomes
+  `{board, model, family}` with the family kept, and that a scan-found copy of
+  another tree keeps its stock list.
 - Staying on a scaled resolution (Display settings > Larger Text / More Space) put the
   desktop out of the visible range, and taps on the fallback touch-screen pointer
   landed offset once the scale was no longer the default. Two different coordinate

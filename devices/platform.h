@@ -44,6 +44,10 @@ typedef struct HvPlatformId {
     char product_name[24];
     /* The chip, as the guest's config region carries it ("Apple M1", "Apple M1 Max"). */
     char soc_name[16];
+    /* The board identifier (target-type in the tree, e.g. "J714sap" for Mac17,9):
+       the only identity field the display stack keys built-in-panel behaviour off,
+       and the one the tree still carried as the virtual board. Empty when unknown. */
+    char board_id[16];
 } HvPlatformId;
 
 /* The NIC address this Mac reports: one of Apple's OUIs and three bytes from the ECID. The
@@ -57,9 +61,10 @@ void hv_platform_mac_from_ecid(uint64_t ecid, uint8_t out[6]);
    always give the same identities. */
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override);
 
-/* The profile a chosen model identifier names: its model, product name and chip go into `out`;
-   the serial, board serial, UUID and model number do not change. Returns 1 when the model is one
-   this engine knows, 0 and leaves `out` alone otherwise. */
+/* The profile a chosen model identifier names: its model, product name, chip and board
+   identifier go into `out`; the serial, board serial, UUID and model number do not
+   change. Returns 1 when the model is one this engine knows, 0 and leaves `out` alone
+   otherwise. */
 int hv_platform_model(HvPlatformId *out, const char *model);
 
 /* Whether this model identifier is a Mac that has its own display (iMac, MacBook Pro): the

@@ -41,7 +41,7 @@ static size_t serial_value(char c) {
    from the ECID, so a machine keeps the same Mac across boots; the identifiers fit the firmware's
    model slot (`host/dt_fixup.c` refuses longer ones). */
 typedef struct {
-    const char *model, *product_name, *soc_name;
+    const char *model, *product_name, *soc_name, *board_id;
     int has_screen; /* the machine has its own display: iMac, MacBook Pro; not Mac mini, Mac Studio */
     /* The panel that machine ships with: native pixels, physical millimetres and the
        centre top cut-out (notch / Dynamic Island) in native pixels. All zero on the
@@ -50,23 +50,27 @@ typedef struct {
 } MacProfile;
 
 static const MacProfile profiles[] = {
-    {"iMac21,1", "iMac", "Apple M1", 1, 4480, 2520, 644, 362, 0, 0},
-    {"Mac13,1", "Mac Studio", "Apple M1 Max", 0, 0, 0, 0, 0, 0, 0},
-    {"Macmini9,1", "Mac mini", "Apple M1", 0, 0, 0, 0, 0, 0, 0},
+    {"iMac21,1", "iMac", "Apple M1", "J456ap", 1, 4480, 2520, 644, 362, 0, 0},
+    {"Mac13,1", "Mac Studio", "Apple M1 Max", "J375cap", 0, 0, 0, 0, 0, 0, 0},
+    {"Macmini9,1", "Mac mini", "Apple M1", "J274ap", 0, 0, 0, 0, 0, 0, 0},
 };
 
 /* A model the user can choose in About This Mac, beyond the three the ECID picks from. These are
-   the 2025 M5 laptops and the PROLED XDR one: a laptop claims to have its own display, and its chip
-   is the one the model ships with. They are only chosen, never picked from the ECID. The native
-   pixel sizes are Apple's (the 14-inch panels are 3024 wide; the PROLED XDR one adds the strip
-   above the active area, 1986 tall against 1964) and the millimetres follow at 254 ppi; the
-   cut-outs are the measured notches of the panels of that size (185 x 32 pt at the panel's 2x,
-   on the 16-inch measured Mac16,7). */
+   the 2025 M5 laptops, the A18 Pro MacBook Neo and the PROLED XDR one: a laptop claims to have its
+   own display, and its chip is the one the model ships with. They are only chosen, never picked
+   from the ECID. The native pixel sizes are Apple's (the 14-inch panels are 3024 wide; the PROLED
+   XDR one adds the strip above the active area, 1986 tall against 1964; the Neo's 13-inch panel
+   is 2408 x 1506 at 219 ppi, with rounded top corners and no notch) and the millimetres follow at
+   each panel's density; the cut-outs are the measured notches of the panels of that size
+   (185 x 32 pt at the panel's 2x, on the 16-inch measured Mac16,7). The board identifiers are
+   the target-types those models ship with (libirecovery's table: Mac17,2 is J704ap, the M5 Pro
+   14-inch Mac17,9 is J714sap); Mac17,13 has no entry there yet -- the PROLED XDR M5 Pro board --
+   so it carries the 14-inch M5 Pro board's identifier, the closest known notched panel. */
 static const MacProfile chosen_profiles[] = {
-    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", 1, 2560, 1664, 256, 166, 190, 60},
-    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", 1, 2880, 1864, 288, 186, 210, 60},
-    {"Mac17,5", "MacBook Pro 14-inch (M5)", "Apple M5", 1, 3024, 1964, 302, 196, 370, 64},
-    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", 1, 3024, 1986, 302, 198, 370, 64},
+    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
+    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
+    {"Mac17,5", "MacBook Neo", "Apple A18 Pro", "J700ap", 1, 2408, 1506, 279, 175, 0, 0},
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "J714sap", 1, 3024, 1986, 302, 198, 370, 64},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -99,6 +103,7 @@ void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6
     copy_slot(out->model, sizeof out->model, p->model);
     copy_slot(out->product_name, sizeof out->product_name, p->product_name);
     copy_slot(out->soc_name, sizeof out->soc_name, p->soc_name);
+    copy_slot(out->board_id, sizeof out->board_id, p->board_id);
     if (serial_override && *serial_override) {
         copy_slot(out->serial, sizeof out->serial, serial_override);
     } else {
@@ -160,6 +165,7 @@ int hv_platform_model(HvPlatformId *out, const char *model) {
             copy_slot(out->model, sizeof out->model, all[set][i].model);
             copy_slot(out->product_name, sizeof out->product_name, all[set][i].product_name);
             copy_slot(out->soc_name, sizeof out->soc_name, all[set][i].soc_name);
+            copy_slot(out->board_id, sizeof out->board_id, all[set][i].board_id);
             return 1;
         }
     }
