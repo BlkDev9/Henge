@@ -157,6 +157,9 @@ jobs:
 
           # The compact analysis goes LAST: the readable tail of a step's log is
           # its end, so this is the part the raw log will actually show.
+          # Only the short histogram goes to the log; the per-instruction lines
+          # are in the artifact (a several-hundred-line function would push the
+          # histogram out of the readable tail).
           print("===== compact analysis: the display-page fields each function reads =====")
           for a, n in chosen:
               lines = page_lines(a, n)
@@ -164,15 +167,14 @@ jobs:
                   int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
               text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
               print('%s: %s' % (n, text or '-'))
-          print('\n===== compact analysis: the instructions that touch the page (<=80 a function) =====')
-          for a, n in chosen:
-              lines = page_lines(a, n)
-              if lines:
-                  print('--- %s ---' % n)
-                  for l in lines[:80]:
-                      print(l)
-                  if len(lines) > 80:
-                      print('... %d more, in the artifact' % (len(lines) - 80))
+          # The instructions that touch the page, in the artifact only.
+          with open('disassembly.txt', 'a') as full:
+              for a, n in chosen:
+                  lines = page_lines(a, n)
+                  if lines:
+                      print('--- %s (page-touching) ---' % n, file=full)
+                      for l in lines:
+                          print(l, file=full)
           EOF
           exit 1
 
