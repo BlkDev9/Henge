@@ -300,27 +300,31 @@ jobs:
                   parts.append('@iv+0x%x: %s' % (iv, ' '.join(
                       '0x%x*%d' % (x, c) for x, c in sorted(hist.items()))))
               print('%s: %s' % (n, ' | '.join(parts) or '-'))
-          # What createDisplayAttributes calls, and the strings it references.
+          # What createDisplayAttributes calls.
           print('\n===== createDisplayAttributes: callees =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
-              _, strs, callees, _ = analyse(a)
+              _, strs, callees, refs = analyse(a)
               for c in callees:
                   print(c)
-              print('\n===== createDisplayAttributes: strings via adrp+add =====')
-              for s in strs:
-                  print(s)
-          # The instructions touching the low attributes block (+0x60..+0x160), in
-          # the log LAST so nothing can push them out of the readable tail.
-          print('\n===== createDisplayAttributes: instructions touching the low block (+0x60..+0x160, stack excluded) =====')
-          for a, n in chosen:
-              if 'createDisplayAttributes' not in n or 'destroy' in n:
-                  continue
-              for l in page_lines(a, n):
-                  m = re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l)
-                  if m and 0x60 <= int(m.group(2), 16) < 0x160:
-                      print(l)
+              # Everything else (strings, page reads) goes to the artifact: the
+              # readable log tail is finite and the histogram above matters more.
+              with open('disassembly.txt', 'a') as full:
+                  print('\n===== createDisplayAttributes: strings via adrp+add =====', file=full)
+                  for s in strs:
+                      print(s, file=full)
+                  print('\n===== createDisplayAttributes: callees =====', file=full)
+                  for c in callees:
+                      print(c, file=full)
+                  print('\n===== createDisplayAttributes: adrp load targets =====', file=full)
+                  for r in refs:
+                      s = cstr_at(r)
+                      print('0x%x %s' % (r, s or ''), file=full)
+                  print('\n===== createDisplayAttributes: page accesses (register-tracked) =====', file=full)
+                  acc, _, _, _ = analyse(a)
+                  for iv, off, text in acc:
+                      print('@iv+0x%x +0x%x  %s' % (iv, off, text), file=full)
           # The instructions that touch the page, in the artifact only.
           with open('disassembly.txt', 'a') as full:
               for a, n in chosen:
