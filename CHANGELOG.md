@@ -6,18 +6,48 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The boot is the preview growing over the screen, then "Mac is starting"
+- The boot framebuffer picture (which only ever held the progress bar) and the fake Apple
+  logo over it are gone. A session now opens with the Mac's last preview starting the size
+  the Home page's hero keeps and scaling up to cover the screen, blurring away into the
+  black display; then the JIT connection's fullscreen status takes over — a dark wash, the
+  plain wheel and "Mac is starting" (34 pt header, 17 pt line under it) — while the Mac's
+  CPUs work. When the GPU draws its first frames, the veil and the screen fade over each
+  other into the live Mac, with no cut anywhere. Reduce Motion skips the opening and keeps
+  a plain fade. If the guest died before it ever drew, the wheel is replaced by the danger
+  sign (`exclamationmark.triangle.fill`), lifted above the stopped Mac's card
+  (`ios/Henge/SessionView.swift`, `ios/Henge/BootDisplay.swift`,
+  `ios/Henge/Theme.swift`).
+- The fullscreen status is shared now (`StatusOverlay`, `ios/Henge/Theme.swift`): the JIT
+  connection's overlay and the boot's use the same wash, wheel and lines.
+
+### The JIT connection's wash is darker and the blur deeper
+- The JIT connection's overlay blurs the page to 24 (from 16) and lays a 45 % black wash
+  over it, so the two lines read over anything behind them; the header sits closer to the
+  subtext (9 points) and the wheel 24 above them
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### Closing a session is the same swap it opened with
+- Closing the session was a cut: the state change that takes it down ran outside any
+  animation. Every close now runs inside the Mac-swap spring, so the session blurs back
+  out into the page it started from, whatever closed it
+  (`ios/Henge/HengeApp.swift`).
+
+### The scroll edge is one blur whose radius tapers to zero
+- The scroll edge under the tab pill was four stacked material layers, which read as a
+  wide gray slab. It is one variable-radius backdrop blur now (`VariableBlurView`,
+  `ios/Henge/Theme.swift`): `UIBlurEffect`'s private variable-radius effect, driven by a
+  vertical mask that holds the full radius through the pill's zone and falls to nothing by
+  the edge's bottom, with the page's own colour gradient over it. Nothing stacks, nothing
+  lightens, no hard cut. The private selector is guarded: where the OS does not answer,
+  the edge is the colour gradient alone.
+
 ### The session blurs in over the page, and the Mac's first frame fades in
 - Starting a Mac used to cut the session in over the Home page. The session now opens
   with the Mac-swap transition — the page blurs away as the session unblurs over it,
   filling the screen — and blurs back out into the page when the session closes, whatever
   closed it. Reduce Motion keeps a plain crossfade
   (`ios/Henge/HengeApp.swift`).
-- The Mac's first drawn frame also cut in, dropping the boot logo and progress bar at
-  once. The GPU screen now fades in over the boot picture (0.7 s ease): a few frames land
-  while the boot picture is still there, the live screen comes up over it, and the boot
-  picture only leaves once the fade is done — no black beat between boot and desktop.
-  Reduce Motion goes straight to the frame
-  (`ios/Henge/BootDisplay.swift`).
 
 ### Switching Macs blurs one away and unblurs the next
 - Picking another Mac in Other Macs was a hard cut of the whole hero. The shown Mac's
@@ -571,8 +601,24 @@ Every change keeps its original author in the git history.
   must fit the slot -- growing it in an ADT, left alone in an FDT when it does not),
   so a shape nobody checked is never half-rewritten. If the bar is still generic
   after that, the remaining suspect is the driver's own model table.
+- The cut-out is not on the display page, and the writes that pretended it was are
+  gone: `test_pvg_mapper` used to check a scaled cut-out rectangle at +0xa10..+0xa1c,
+  but that is the colour matrix's first row (the identity 1.0f it had carried since
+  before the cut-out code), so a built-in guest got a corrupted matrix for no cut-out
+  in return. The matrix is the identity again for every model, built-in or not; the
+  panel's physical size stays on the page (+0x14, +0x24, +0x28), which is the part
+  macOS does read. Where the 27-era `AppleParavirtDisplay` really takes a cut-out
+  from is still open: two independent reimplementations of its published attribute
+  set (SnapAdreno's and the vphone/UniXNU line) show `DisplayAttributes` carrying
+  only product, chromaticity, panel geometry, transport and scaling limits -- no
+  safe area -- so the answer is in the driver's own decode. A CI job does exactly
+  that by hand: Actions › Decode the guest display driver fetches only the
+  kernelcache member of Apple's restore image over range requests
+  (`tools/kcfetch.py`), decompresses it (`tools/kcdec.c`) and disassembles
+  `createDisplayAttributes` and friends with a histogram of the page offsets each
+  one reads, into the job's log.
 - `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
-  the cut-out on the page (scaled to the mode, centred, at the top), the panel's
+  the page's colour matrix stays the identity for every model, the panel's
   physical width, and that the external and old-driver answers stay zero;
   `tests/test_dt_fixup.c` checks the chip and the board follow the chosen model in
   the tree (`J714sap` in for `vma2macosap`), that the root `compatible` list becomes
