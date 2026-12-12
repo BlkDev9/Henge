@@ -250,6 +250,87 @@ jobs:
                       continue
               return pairs
 
+          def stack_pairs(a):
+              # The reverse map: walk setupSharedState tracking the page
+              # pointer through ivar +0x1fe8, and for every value loaded from
+              # the page, record the object ivar it is next stored to. Joined
+              # with the property -> object-ivar map from createDisplayAttributes
+              # (append_pairs), this names the page field behind each property.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return []
+              origin = {'x0': ('this', 0)}
+              pending = {}   # register -> page offset it was loaded from
+              out = []
+
+              def mem3(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
+                  if mn == 'bl':
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                          pending.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn == 'mov':
+                      parts = op.split(', ')
+                      if len(parts) == 2:
+                          d, s = norm(parts[0]), norm(parts[1])
+                          origin[d] = origin.get(s)
+                          pending[d] = pending.get(s)
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              origin[dst] = ('addr', so[1] + imm)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                      continue
+                  if mn.startswith('st'):
+                      base, off = mem3(op)
+                      src = norm(op.split(',')[0].strip().lstrip('['))
+                      if base and origin.get(norm(base)) and origin[norm(base)][0] == 'this':
+                          po = pending.get(src)
+                          if po is not None:
+                              out.append((po, off, text))
+                      continue
+                  if mn.startswith('ld'):
+                      base, off = mem3(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      if borig and borig[0] == 'this':
+                          origin[dest] = ('deref', off, 0)
+                      elif borig and borig[0] == 'deref':
+                          origin[dest] = ('page', borig[1], borig[2] + off)
+                          pending[dest] = borig[2] + off
+                      else:
+                          origin[dest] = ('val', 0)
+                          pending.pop(dest, None)
+                      continue
+              return out
+
           def norm(r):
               return 'x' + r[1:] if len(r) > 1 and r[0] in 'wx' and r[1:].isdigit() else r
 
@@ -435,6 +516,24 @@ jobs:
                       f = fmt(arg)
                       vals.append(f if f not in ('val', '-') else (ld or f))
                   print('%s (%s) <- %s' % (name, short(fn), ' | '.join(vals)))
+          # The joined map: page field (setupSharedState) -> object ivar ->
+          # published property (createDisplayAttributes).
+          obj2prop = {}
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for fn, args, loads in append_pairs(a):
+                  nameo = args[0]
+                  name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
+                  for arg in args[1:6]:
+                      if arg and arg[0] == 'page':
+                          obj2prop[arg[2]] = name
+          print('\n===== joined map: page field -> object ivar -> property =====')
+          for a, n in chosen:
+              if 'setupSharedState' not in n or '.cold' in n:
+                  continue
+              for po, off, text in stack_pairs(a):
+                  print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
