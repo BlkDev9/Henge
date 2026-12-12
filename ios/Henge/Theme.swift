@@ -60,7 +60,9 @@ final class DeskGlow: ObservableObject {
            let b = Double(parts[2]), let a = Double(parts[3]) {
             color = Color(.sRGB, red: r, green: g, blue: b, opacity: a)
         } else {
-            color = Desk.glow
+            // Written out, not Desk.glow: that answers this singleton, and reading the
+            // singleton inside its own initialization re-enters it and dies at launch.
+            color = Color(red: 122 / 255, green: 158 / 255, blue: 1)
         }
     }
 

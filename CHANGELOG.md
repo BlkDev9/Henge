@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Launch died reading the screen's glow, and the scene configuration line was its last
+- The crash at launch whose last line was `scene configuration asked for role
+  UIWindowSceneSessionRoleApplication` was the new accent at work: `DeskGlow`'s own
+  initializer took its fallback from `Desk.glow`, which answers `DeskGlow.shared` — the
+  singleton it is initializing. The first access of the singleton, in the root view the
+  scene's configuration brings up, re-entered its own initialization and died there. The
+  fallback is written out instead
+  (`ios/Henge/Theme.swift`).
+
 ### The accent takes the screen's light, and the glow is brighter
 - The hero's glow is stronger: the last frame's average colour fills wider and brighter
   behind the picture (0.2, spread further, `ios/Henge/HomeView.swift`).
