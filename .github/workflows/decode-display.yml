@@ -4,6 +4,8 @@
 # of Apple's macOS restore image's kernelcache on a GitHub macOS runner, to
 # find what carries the built-in panel's cut-out (the taller menu bar / Dynamic
 # Island). The device tree and page fields known so far did not turn it on.
+# (Triggering note: a push that adds this file does not run it -- the next push
+# touching one of the paths below does.)
 #
 # It range-fetches only the kernelcache member of the IPSW (tools/kcfetch.py),
 # decompresses its lzfse payload (tools/kcdec.c), lists the driver's symbols,
@@ -24,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       ipsw_url:
-        description: Apple restore IPSW to take the kernelcache from (empty: macOS 27.2, 26B123)
+        description: 'Apple restore IPSW to take the kernelcache from (empty: macOS 27.2, 26B123)'
         required: false
         default: ''
 
