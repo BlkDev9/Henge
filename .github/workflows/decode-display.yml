@@ -285,9 +285,9 @@ jobs:
 
           # The compact analysis goes LAST: the readable tail of a step's log is
           # its end, so this is the part the raw log will actually show.
-          # Only the short histograms go to the log; the per-instruction lines
-          # are in the artifact (a several-hundred-line function would push the
-          # histogram out of the readable tail).
+          # Only the short histograms go to the log; everything else (callee
+          # lists, strings, per-instruction lines) goes to the artifact, because
+          # the readable tail is finite and this histogram matters most.
           print("===== compact analysis: page pointer ivar -> offsets read (register-tracked) =====")
           for a, n in chosen:
               acc, _, _, _ = analyse(a)
@@ -300,13 +300,13 @@ jobs:
                   parts.append('@iv+0x%x: %s' % (iv, ' '.join(
                       '0x%x*%d' % (x, c) for x, c in sorted(hist.items()))))
               print('%s: %s' % (n, ' | '.join(parts) or '-'))
-          # What createDisplayAttributes calls.
-          print('\n===== createDisplayAttributes: callees =====')
+          # What createDisplayAttributes calls (deduped).
+          print('\n===== createDisplayAttributes: callees (deduped) =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
               _, strs, callees, refs = analyse(a)
-              for c in callees:
+              for c in dict.fromkeys(callees):
                   print(c)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
