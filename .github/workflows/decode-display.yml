@@ -564,6 +564,22 @@ jobs:
                   continue
               for po, off, text in stack_pairs(a):
                   print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
+          # How is the attribute-table cursor (x28) set up in
+          # createDisplayAttributes? Every write to x28/w28, plus the first
+          # 60 instructions: a table pointer from a static or from the object
+          # decides whether the published values are driver constants or
+          # host-supplied.
+          print('\n===== createDisplayAttributes: writes to x28 and first 60 instructions =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              for l in lines:
+                  if re.search(r'\b(x28|w28),', l.split(None, 2)[-1] if len(l.split(None, 2)) > 2 else ''):
+                      print(l)
+              print('--- first 60 ---')
+              for l in lines[:60]:
+                  print(l)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
