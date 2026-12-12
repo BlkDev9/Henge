@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The pill dissolves the content under it, the way iOS 26 does
+- The iPad pill now has a scroll edge of its own: the page's colour at full strength at
+  the top fades out downwards, and the blur's *radius* falls off with it — five material
+  layers stack over the top of the screen, each clearing out one band lower down, so the
+  blur is five deep at the top and one at the bottom edge, in depth rather than opacity.
+  Content sliding under the pill dissolves into the page instead of meeting it. iPhone
+  keeps the pill below the pages, over nothing
+  (`ios/Henge/HengeApp.swift`).
+- Why the Start button stayed behind the accent: the launch measured the last-used Mac's
+  preview *before* the machines were collected, so it always measured nothing and the
+  first frame drew the old value; and a frame a session saved was only measured by the
+  hero's task, which could miss it. The launch measure now runs after the machines are
+  collected, a frame is recorded the moment it is saved (`MacPreview.write`), and the
+  hero's task watches the picture's stamp and the Mac together
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
 ### The touch screen's Scan Time element declared a range of 0..-1
 - Port 2's touch-screen face declares a Scan Time element (HID usage 0x56) as a 16-bit
   field whose logical maximum was written with the two-byte encoding: 0xffff there

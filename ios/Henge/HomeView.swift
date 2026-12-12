@@ -351,7 +351,7 @@ private struct MacHero: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: previewStamp) {
+        .task(id: "\(mac.id)-\(previewStamp)") {
             // The same light drives the app's accent: record it, so every page and the next
             // opening take this screen's hue. Keyed on the picture's own stamp, so a new
             // frame a session saved is measured too.

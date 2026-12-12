@@ -384,8 +384,13 @@ enum MacPreview {
     }
 
     private static func write(to url: URL, width: Int, height: Int) {
-        guard let image = capture(width: width, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) else { return }
+        guard let image = capture(width: width, height: height),
+              let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) else { return }
         try? data.write(to: url, options: .atomic)
+        // A frame saved here is the screen as it is now: whoever saves it records its
+        // light, so the app's accent follows the Mac while it runs.
+        guard let measured = average(colorIn: image) else { return }
+        Task { @MainActor in DeskGlow.shared.set(measured) }
     }
 
     /// The average colour of the saved picture, for the light behind the hero: a yellow wallpaper

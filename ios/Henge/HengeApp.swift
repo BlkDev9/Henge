@@ -16,16 +16,17 @@ struct HengeApp: App {
         HardwareShortcutMapper.migrateSettings()
         HengeLog.logFootprint("app-launch")
         JITBootstrap.noteLaunchState()
-        // The screen's light drives the accent: measure the last-used Mac's preview here,
-        // before anything is drawn, so the first frame is already in its hue.
-        DeskGlow.measure(Machines.shared.all.max {
-            ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added)
-        })
         HengeLog.log("app", "increased memory limit: \(Entitlements.increasedMemory ? "yes" : "no"); extended addressing: \(Entitlements.extendedAddressing ? "yes" : "no"); limit \(Entitlements.memoryLimitAtLaunch >> 20) MB")
         // Without the guard, a brk no debugger answers kills the app instead of failing.
         JITBootstrap.installTrapGuard()
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
         Machines.shared.collectImports()
+        // The screen's light drives the accent: measure the last-used Mac's preview here,
+        // after the machines are known and before anything is drawn, so the first frame is
+        // already in its hue.
+        DeskGlow.measure(Machines.shared.all.max {
+            ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added)
+        })
         // The display question: does this iOS have Apple's paravirtualized graphics at all?
         for path in ["/System/Library/Frameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics",
                      "/System/Library/PrivateFrameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics"] {
@@ -65,6 +66,7 @@ struct RootView: View {
                 if Device.isPad {
                     ZStack(alignment: .top) {
                         pages
+                        scrollEdge
                         tabBar
                     }
                 } else {
@@ -152,6 +154,34 @@ struct RootView: View {
             .accessibilityHidden(tab != t)
             .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
             .tint(Desk.accentLight)
+    }
+
+    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour at
+    /// full strength at the top fades out downwards, and the blur's *radius* falls off
+    /// with it — material layers stack over the top, each clearing out one band lower
+    /// down, so the blur is deepest at the top and one layer at the bottom edge, in depth
+    /// rather than opacity. Content sliding under the pill dissolves into the page. iPad
+    /// only: the iPhone's pill sits below the pages, over nothing.
+    private var scrollEdge: some View {
+        ZStack {
+            ForEach(0..<5, id: \.self) { layer in
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .black, location: Double(layer) / 5),
+                            .init(color: .black, location: Double(layer + 1) / 5),
+                            .init(color: .clear, location: Double(layer + 1) / 5 + 0.12),
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+            }
+            LinearGradient(colors: [Desk.page, Desk.page.opacity(0.9), Desk.page.opacity(0)],
+                           startPoint: .top, endPoint: .bottom)
+        }
+        .frame(height: 96)
+        .frame(maxWidth: .infinity)
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
     }
 
     /// The tabs: a pill of the three, on the session's thin material.
