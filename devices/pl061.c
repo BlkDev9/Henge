@@ -21,10 +21,25 @@ static void update(HvPl061 *g) {
     hv_gicv3_set_irq(g->gic, g->intid, (g->istate & g->im) != 0);
 }
 
+/* Ends a press the host was holding: called once the guest has read the lines. */
+static void release_held(HvPl061 *g) {
+    if (!g->held) return;
+    g->input &= (uint8_t)~g->held;
+    g->held = 0;
+    update(g);
+}
+
 static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvPl061 *g = opaque;
-    if (off < 0x400) return g->data & (off >> 2); /* address bits 9..2 mask the data */
+    if (off < 0x400) {
+        /* Address bits 9..2 mask the data. The guest has now looked at the lines: a
+           press held for it is over. A driver that reads after its interrupt — an
+           emulated Mac can take far longer than a fixed pulse — sees the press. */
+        uint64_t v = g->data & (off >> 2);
+        release_held(g);
+        return v;
+    }
     switch (off) {
     case 0x400: return g->dir;
     case 0x404: return g->isense;
@@ -63,8 +78,13 @@ static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 }
 
 void hv_pl061_set_input(HvPl061 *g, int pin, int level) {
-    if (level) g->input |= (uint8_t)(1u << pin);
-    else g->input &= (uint8_t)~(1u << pin);
+    if (level) {
+        g->input |= (uint8_t)(1u << pin);
+        g->held |= (uint8_t)(1u << pin);
+    } else {
+        g->input &= (uint8_t)~(1u << pin);
+        g->held &= (uint8_t)~(1u << pin);
+    }
     update(g);
 }
 

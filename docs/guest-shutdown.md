@@ -39,8 +39,13 @@ the previous boot's frame and watches for the new GPU output.
 
 ## A shutdown the host asks for
 
-The session's Shut Down presses the Mac's virtual power button (PL061 pin 3) instead of ending the
-machine: macOS logs out, closes its apps and flushes its disks, then calls PSCI `SYSTEM_OFF`. The
+The session's Shut Down presses the Mac's virtual power button instead of ending the machine:
+macOS logs out, closes its apps and flushes its disks, then calls PSCI `SYSTEM_OFF`. It presses
+PL061 pins 3 and 6, the lines QEMU's vmapple and Virtualization.framework's own device tree name;
+only a line the guest enabled an interrupt for can raise one. A press is held until the guest reads
+the data register, as Firecracker's power button is: a fixed short pulse was over before an emulated
+Mac had run its handler, so macOS never saw a press. A 3-second fallback releases the line, which
+also lets a second press raise a new edge. The
 result is still `HV_HALT_SHUTDOWN`. The shutting-down card itself carries a Force Shut Down button, so
 a guest that never finishes can be cut off at once, without waiting for a timeout dialog behind it. Only
 that answer uses the old immediate stop.

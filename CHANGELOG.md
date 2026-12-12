@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The power button reaches macOS again
+- Shut Down's press was a 150 ms pulse on PL061 pin 3. An emulated Mac can take longer
+  than that to run its interrupt handler, so it read the line after the press had ended
+  and macOS never saw one — the guest never began a clean shutdown. The line now stays
+  high until the guest reads the data register, as Firecracker's power button does, with
+  a 3-second fallback (`devices/pl061.c`, `host/vm.c`).
+- The host also presses pin 6: Virtualization.framework's own device tree names that line
+  as the key, while QEMU's vmapple names pin 3. Only a line the guest enabled an
+  interrupt for can raise one, so pressing both costs nothing (`host/vm.c`).
+- `tests/test_devices.c` covers a held press ending with the guest's read, and the press
+  on pin 6.
+
 ### The boot veil arrives and leaves on its own, and Shut Down during a start just stops the Mac
 - The boot's status line now rises and fades in like the Home page (98 % to full, the
   shared appear spring), and fades out before the Mac's first frame fades in, so the two
