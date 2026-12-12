@@ -117,7 +117,10 @@ jobs:
           md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
           sym_by_addr = {a: n for a, t, n in syms}
 
-          def dis(a, nxt):
+          def nxt_text(a):
+              return next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
+
+          def dis(a, nxt, to=None):
               o = to_off(a)
               if o is None:
                   return ['(vmaddr not in any segment)']
@@ -131,33 +134,42 @@ jobs:
                           if t in sym_by_addr:
                               text += '   ; ' + sym_by_addr[t]
                   out.append(text)
+                  if to is not None:
+                      print(text, file=to)
               return out
 
-          page_accesses = {}
-          for a, n in chosen:
-              nxt = next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
-              lines = dis(a, nxt)
-              print('\n===== %s (0x%x) =====' % (n, a))
-              print('\n'.join(lines))
-              hits = collections.Counter(
-                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', '\n'.join(lines)))
-              page_accesses[n] = {o: c for o, c in hits.items() if 0x60 <= o < 0x4000}
+          def page_lines(a, n):
+              nxt = nxt_text(a)
+              return [l for l in dis(a, nxt)
+                      if re.search(r'#0x([0-9a-f]+)\]', l)
+                      and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
 
-          print('\n===== compact analysis: display-page fields each function reads =====')
-          for _, n in chosen:
-              pa = page_accesses[n]
-              hist = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(pa.items()))
-              print('%s: %s' % (n, hist or '-'))
-          print('\n===== compact analysis: the instructions that touch the page =====')
+          # The compact analysis first: GitHub truncates a step's log by size, so the
+          # full disassembly (written to the artifact below) must not push it out.
+          print("===== compact analysis: the display-page fields each function reads =====")
           for a, n in chosen:
-              nxt = next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
-              lines = [l for l in dis(a, nxt)
-                       if re.search(r'#0x([0-9a-f]+)\]', l)
-                       and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
+              lines = page_lines(a, n)
+              hist = collections.Counter(
+                  int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
+              text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
+              print('%s: %s' % (n, text or '-'))
+          print('\n===== compact analysis: the instructions that touch the page (<=140 a function) =====')
+          for a, n in chosen:
+              lines = page_lines(a, n)
               if lines:
                   print('--- %s ---' % n)
-                  for l in lines:
+                  for l in lines[:140]:
                       print(l)
+                  if len(lines) > 140:
+                      print('... %d more, in the artifact' % (len(lines) - 140))
+
+          full = open('disassembly.txt', 'w')
+          for a, n in chosen:
+              print('\n===== %s (0x%x) =====' % (n, a), file=full)
+              nxt = nxt_text(a)
+              for l in dis(a, nxt, to=full):
+                  pass
+          full.close()
           EOF
           exit 1
 
@@ -168,5 +180,5 @@ jobs:
           name: display-driver-decode-${{ github.run_id }}
           path: |
             vma2.nm
-            vma2.bin
+            disassembly.txt
           retention-days: 7
