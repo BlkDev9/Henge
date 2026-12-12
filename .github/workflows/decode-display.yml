@@ -51,7 +51,7 @@ jobs:
 
       - name: Decompress the im4p payload
         run: |
-          clang -O1 -o kcdec tools/kcdec.c
+          clang -O1 -o kcdec tools/kcdec.c -lcompression
           ./kcdec kernelcache.release.vma2 vma2.bin
           ls -l vma2.bin
 
