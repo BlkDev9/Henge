@@ -545,6 +545,17 @@ jobs:
                   continue
               for po, off, text in stack_pairs(a):
                   print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
+              # Raw dump: how the page pointer is loaded in this function, and
+              # where each page load's value goes (the tracker above misses
+              # the route -- the raw text shows it directly).
+              print('\n===== setupSharedState: page-pointer loads and page reads =====')
+              for l in dis(a, nxt_text(a)):
+                  if re.search(r'#0x1fe8\]', l) or (re.search(r'\[x\d+, #0x([0-9a-f]+)\]', l)
+                      and 0 <= int(re.search(r'\[x\d+, #0x([0-9a-f]+)\]', l).group(1), 16) < 0x400):
+                      print(l)
+              print('\n===== setupSharedState: first 120 instructions =====')
+              for l in dis(a, nxt_text(a))[:120]:
+                  print(l)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
