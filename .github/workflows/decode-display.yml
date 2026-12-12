@@ -144,25 +144,9 @@ jobs:
                       if re.search(r'#0x([0-9a-f]+)\]', l)
                       and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
 
-          # The compact analysis first: GitHub truncates a step's log by size, so the
-          # full disassembly (written to the artifact below) must not push it out.
-          print("===== compact analysis: the display-page fields each function reads =====")
-          for a, n in chosen:
-              lines = page_lines(a, n)
-              hist = collections.Counter(
-                  int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
-              text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
-              print('%s: %s' % (n, text or '-'))
-          print('\n===== compact analysis: the instructions that touch the page (<=140 a function) =====')
-          for a, n in chosen:
-              lines = page_lines(a, n)
-              if lines:
-                  print('--- %s ---' % n)
-                  for l in lines[:140]:
-                      print(l)
-                  if len(lines) > 140:
-                      print('... %d more, in the artifact' % (len(lines) - 140))
-
+          # The full disassembly goes to the artifact, NOT the log: GitHub keeps
+          # only the tail of a step's log readable, and the compact analysis at
+          # the end below must be that tail.
           full = open('disassembly.txt', 'w')
           for a, n in chosen:
               print('\n===== %s (0x%x) =====' % (n, a), file=full)
@@ -170,6 +154,25 @@ jobs:
               for l in dis(a, nxt, to=full):
                   pass
           full.close()
+
+          # The compact analysis goes LAST: the readable tail of a step's log is
+          # its end, so this is the part the raw log will actually show.
+          print("===== compact analysis: the display-page fields each function reads =====")
+          for a, n in chosen:
+              lines = page_lines(a, n)
+              hist = collections.Counter(
+                  int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
+              text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
+              print('%s: %s' % (n, text or '-'))
+          print('\n===== compact analysis: the instructions that touch the page (<=80 a function) =====')
+          for a, n in chosen:
+              lines = page_lines(a, n)
+              if lines:
+                  print('--- %s ---' % n)
+                  for l in lines[:80]:
+                      print(l)
+                  if len(lines) > 80:
+                      print('... %d more, in the artifact' % (len(lines) - 80))
           EOF
           exit 1
 
