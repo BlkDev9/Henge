@@ -77,6 +77,10 @@ static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* adt_find_node reads a child's name. Declared here so that call never sees an
+   implicit declaration, whatever order the two functions keep below. */
+static const char *adt_node_name(const uint8_t *p, uint64_t avail);
+
 /* A flattened device tree (v17 header), whole within avail. */
 static int is_dtb(const uint8_t *b, uint64_t avail) {
     if (avail < 40 || be32(b) != 0xd00dfeed) return 0;

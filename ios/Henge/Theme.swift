@@ -120,10 +120,19 @@ struct DeskButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 19, weight: .bold))
-            .foregroundStyle(enabled ? Color.white : Desk.dim)
+            // The tab pill's palette: the material of the floating bar, a tint of the accent
+            // behind it, and the light accent for the label instead of white.
+            .foregroundStyle(enabled ? Desk.accentLight : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
-            .background(enabled ? Desk.accent : Desk.raised, in: shape)
+            .background {
+                if enabled {
+                    shape.fill(Desk.accent.opacity(0.24))
+                        .background(.thinMaterial, in: shape)
+                } else {
+                    shape.fill(Desk.raised)
+                }
+            }
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)

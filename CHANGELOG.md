@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The action buttons take the tab pill's palette, and the tab fade keeps the whole page
+- `DeskButtonStyle` — Start, Resume, Install, Download and Install, Turn On JIT, Back — takes the
+  tab pill's palette: a thin-material background, a 24% accent tint, and `Desk.accentLight` for
+  the label instead of white on solid blue (`ios/Henge/Theme.swift`).
+- A tab change no longer runs inside one `withAnimation`: the pages and the pills already animate
+  through their own `.animation(value: tab)` modifiers. The bar's material is no longer part of
+  that transaction, where its bottom was cut until the animation ended. Each page also fills its
+  slot before it fades, so its bottom cannot arrive late (`ios/Henge/HengeApp.swift`).
+- `host/dt_fixup.c` declares `adt_node_name` with the helpers at the top, so a call to it can
+  never be read as an implicit declaration, whatever order the functions keep.
+
 ### The Sound card is gone, and the build passes again
 - The Sound card and the Sequoia audio view are removed completely: the leftover `soundSection`
   call, the copy-audio-tool code, the audio command strings, and the unused

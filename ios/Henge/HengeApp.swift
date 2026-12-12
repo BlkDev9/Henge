@@ -125,6 +125,9 @@ struct RootView: View {
     /// chosen: TabView swaps pages without an animated transaction, so its selection never fades.
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
+            // The page fills its slot before the fade: a page left at its own size while it
+            // is transparent made the bottom of the screen come in late.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(tab == t ? 1 : 0)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
@@ -137,7 +140,10 @@ struct RootView: View {
         HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
                 Button {
-                    withAnimation(reduceMotion ? nil : DeskMotion.panel) { tab = t }
+                    // No withAnimation here: it wrapped the tab bar's material in the same
+                    // transaction as the pages, and the bar's bottom was cut until it ended.
+                    // The pages and the pills already animate on their own, below.
+                    tab = t
                 } label: {
                     // One weight for every label: a weight that stepped to semibold on the chosen
                     // tab widened it, and the hidden copy that held the width back made each
