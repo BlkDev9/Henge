@@ -3,7 +3,7 @@ import UIKit
 
 /// The Desk: a quiet page, cards on it with a hairline edge, and one blue for what you press.
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
-/// a running Mac's session is always dark.
+/// a running Mac's session is always dark. The accent follows the screen's light: see DeskGlow.
 enum Desk {
     /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
@@ -13,15 +13,10 @@ enum Desk {
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
     static let faint = tone(light: (138, 143, 157), dark: (106, 111, 126))
-    static let accent = Color(red: 46 / 255, green: 107 / 255, blue: 1)
-    /// Blue for tints and text: lighter on the dark page, deeper on the light one.
-    static let accentLight = tone(light: (31, 91, 235), dark: (91, 141, 255))
     static let good = tone(light: (20, 145, 90), dark: (57, 217, 138))
     static let warn = tone(light: (184, 119, 0), dark: (255, 188, 46))
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
-    /// The light a powered-on screen throws: only ever behind a Mac's picture or its session.
-    static let glow = Color(red: 122 / 255, green: 158 / 255, blue: 1)
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, 4 inside the bar,
     /// and 6 above the bar. A page keeps this space clear at the top, then scrolls behind the pill.
@@ -45,6 +40,93 @@ enum Desk {
         let l = ui(light), d = ui(dark)
         return Color(UIColor { $0.userInterfaceStyle == .dark ? d : l })
     }
+}
+
+/// The light a powered-on screen throws: the average colour of the Mac's last frame, read
+/// off the hero's picture and kept for the next opening, and the accent that follows its
+/// hue. `Desk.accent` and friends answer this; the app's root observes it, so a newly
+/// measured screen recolours every page at once.
+final class DeskGlow: ObservableObject {
+    static let shared = DeskGlow()
+
+    @Published private(set) var color: Color
+
+    private static let defaults = UserDefaults.standard
+    private static let key = "desk.glow"
+
+    private init() {
+        if let parts = Self.defaults.string(forKey: Self.key)?.split(separator: " "),
+           parts.count == 4, let r = Double(parts[0]), let g = Double(parts[1]),
+           let b = Double(parts[2]), let a = Double(parts[3]) {
+            color = Color(.sRGB, red: r, green: g, blue: b, opacity: a)
+        } else {
+            color = Desk.glow
+        }
+    }
+
+    /// Records a measured screen light: it becomes the glow and the accent, and comes back
+    /// when the app opens again. A grey or dark screen is recorded as it is: the theme then
+    /// goes monochrome (`Desk.accent`), and a screen too dark to throw light draws no glow.
+    func set(_ color: Color) {
+        self.color = color
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        Self.defaults.set("\(r) \(g) \(b) \(a)", forKey: Self.key)
+    }
+
+    /// A screen this dark throws no light: the hero draws no glow for it, for a dark halo
+    /// over a pale card would read as a shadow.
+    static func throwsNoLight(_ color: Color) -> Bool {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return brightness < 0.12
+    }
+
+    /// The measured light's hue, saturation and brightness. A grey screen (saturation under
+    /// 0.12) names no hue: `Desk.accent` goes monochrome for it.
+    static func parts(in color: Color) -> (hue: CGFloat, saturation: CGFloat, brightness: CGFloat) {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return (hue, saturation, brightness)
+    }
+}
+
+extension Desk {
+    /// The light a powered-on screen throws, as `DeskGlow` last measured it: the hero's
+    /// glow and the accent both answer this.
+    static var glow: Color { DeskGlow.shared.color }
+
+    /// The accent: the glow's hue at the depth the blue had (the one colour on the page a
+    /// Mac's screen sits beside). A grey or dark screen names no hue: the theme goes
+    /// monochrome instead, in a neutral as deep as the accent was, so white on it still
+    /// reads. The app's root observes `DeskGlow.shared`, so a newly measured screen
+    /// recolours every page at once.
+    static var accent: Color {
+        let parts = DeskGlow.parts(in: DeskGlow.shared.color)
+        if parts.saturation < 0.12 {
+            return Color(hue: 0, saturation: 0, brightness: min(max(parts.brightness, 0.4), 0.72))
+        }
+        return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
+    }
+    /// The accent for tints and text: lighter on the dark page, deeper on the light one,
+    /// in the glow's hue — a plain grey when the glow names no hue.
+    static var accentLight: Color {
+        let parts = DeskGlow.parts(in: DeskGlow.shared.color)
+        if parts.saturation < 0.12 {
+            return Color(UIColor { style in
+                style.userInterfaceStyle == .dark
+                    ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
+                    : UIColor(hue: 0, saturation: 0, brightness: 0.55, alpha: 1)
+            })
+        }
+        return Color(UIColor { style in
+            style.userInterfaceStyle == .dark
+                ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
+                : UIColor(hue: parts.hue, saturation: 0.87, brightness: 0.92, alpha: 1)
+        })
+    }
+    /// The accent washed, as the cards' tints take it.
+    static var accentSoft: Color { accent.opacity(0.18) }
 }
 
 /// Settings › Appearance.
@@ -333,13 +415,14 @@ enum ByteText {
     static func floored(_ bytes: Int64) -> String { string(bytes < 0 ? 0 : bytes) }
 }
 
-/// The names the JIT setup screens (from Husk) use, in Henge's colours.
+/// The names the JIT setup screens (from Husk) use, in Henge's colours. The accent follows
+/// the screen's glow, so these answer it rather than keep it.
 enum Theme {
-    static let accent = Desk.accent
-    static let accentSoft = Desk.accent.opacity(0.18)
-    static let backdrop = Desk.page
-    static let text = Desk.text
-    static let textDim = Desk.dim
+    static var accent: Color { Desk.accent }
+    static var accentSoft: Color { Desk.accent.opacity(0.18) }
+    static var backdrop: Color { Desk.page }
+    static var text: Color { Desk.text }
+    static var textDim: Color { Desk.dim }
 }
 
 extension View {

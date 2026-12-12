@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The accent takes the screen's light, and the glow is brighter
+- The hero's glow is stronger: the last frame's average colour fills wider and brighter
+  behind the picture (0.2, spread further, `ios/Henge/HomeView.swift`).
+- The app's accent is that light now: its hue, at the depth the fixed blue had
+  (`Desk.accent` and `accentLight` are computed from `DeskGlow.shared`, and
+  `Theme.accent` answers them). The hero records the measured colour, the app's root
+  observes it, so a Mac with a new wallpaper recolours every page at once, and the choice
+  comes back when the app opens again. A grey or dark screen names no hue: the theme goes
+  monochrome instead — the accent a neutral as deep as the accent was, so white on it
+  still reads — and a screen too dark to throw light draws no glow at all, for a dark halo
+  over a pale card would read as a shadow
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
 ### Native touch: DisplayIntegrated is gone, and the built-in display is named as the open question
 - The desktop refused to touch the screen with `DisplayIntegrated` present and with it absent,
   on a built-in display either way: the registry showed it as Yes on the event service, beside

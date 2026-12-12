@@ -41,6 +41,8 @@ struct RootView: View {
 
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
+    /// The Mac's screen light: what the accent follows, so the app recolours when it changes.
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
     @State private var tab = Tab.macs

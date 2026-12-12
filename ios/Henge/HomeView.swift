@@ -340,14 +340,23 @@ private struct MacHero: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
         // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
-        // than a halo round it.
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(average.opacity(0.10))
-                .blur(radius: 30)
-                .padding(-18)
-        )
+        // than a halo round it. A screen too dark to throw light draws none: a dark halo over
+        // a pale card would read as a shadow.
+        .background {
+            if !DeskGlow.throwsNoLight(average) {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(average.opacity(0.2))
+                    .blur(radius: 34)
+                    .padding(-24)
+            }
+        }
         .accessibilityHidden(true)
+        .task(id: mac.id) {
+            // The same light drives the app's accent: record it, so every page and the next
+            // opening take this screen's hue.
+            guard let cg = image?.cgImage, let measured = MacPreview.average(colorIn: cg) else { return }
+            DeskGlow.shared.set(measured)
+        }
     }
 }
 
