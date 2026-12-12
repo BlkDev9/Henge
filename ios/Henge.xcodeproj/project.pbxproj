@@ -16,7 +16,6 @@
 		17CBD3E5562F89E2A8A6BB1A /* InstallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 008C2380D50D9C5C29D2A4A5 /* InstallView.swift */; };
 		1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0573A97D3E9B88296B09324 /* Sharing.swift */; };
 		22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0824C7894FFD7D70B69158B /* ScrollWheel.swift */; };
-		2599DAF31771D043FF9CB15F /* SequoiaAudioSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */; };
 		29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */; };
 		2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */; };
 		3501B6BD765E0A90F59CEB5D /* Entitlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9458546F575805B8B3BB8280 /* Entitlements.swift */; };
@@ -107,7 +106,6 @@
 		15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareShortcutMapper.swift; sourceTree = "<group>"; };
 		1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-ios-jit.c"; sourceTree = "<group>"; };
 		2084559B6E3465D79674C3FA /* EngineSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineSettingsView.swift; sourceTree = "<group>"; };
-		20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SequoiaAudioSection.swift; sourceTree = "<group>"; };
 		21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyExternalDisplay.swift; sourceTree = "<group>"; };
 		2C267D27F802A9A83E5D624A /* henge-vm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-vm.c"; sourceTree = "<group>"; };
 		2E431CB130CFE32DDD88978F /* HengeLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeLog.swift; sourceTree = "<group>"; };
@@ -271,7 +269,6 @@
 				E8CD434100531EF349A2BE04 /* RangedDownload.swift */,
 				C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */,
 				E0824C7894FFD7D70B69158B /* ScrollWheel.swift */,
-				20DC944999E340BF1DD18D75 /* SequoiaAudioSection.swift */,
 				59FABB10F5A85F8A36A49CDD /* SessionView.swift */,
 				FD58820C6C3DD406745C7C01 /* SettingsView.swift */,
 				B0573A97D3E9B88296B09324 /* Sharing.swift */,
@@ -553,7 +550,6 @@
 				B26CDE7687F34B82593806CB /* RangedDownload.swift in Sources */,
 				2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */,
 				22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */,
-				2599DAF31771D043FF9CB15F /* SequoiaAudioSection.swift in Sources */,
 				4F4CCC66A48E4AEF4245BE79 /* SessionView.swift in Sources */,
 				FEC983E5FAC2BC03A0F4A798 /* SettingsView.swift in Sources */,
 				1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */,

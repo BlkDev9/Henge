@@ -874,7 +874,7 @@ struct SessionView: View {
         confirmStop = false
         zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
-        HardwareKeys.shared.releaseAll()
+        HardwareKeys.releaseAll()
         HardwareMouse.shared.releaseButtons()
         MacPreview.saveNow(for: mac)
         if henge_vm_power_button() != 0 {
