@@ -357,17 +357,23 @@ private struct MacHero: View {
     private var previewPicture: some View {
         let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
         let average = image.flatMap { $0.cgImage }.flatMap { MacPreview.average(colorIn: $0) } ?? Desk.glow
-        return ZStack {
-            Desk.raised.opacity(0.5)
-            if let image {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
-            } else {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(Desk.faint)
+        // The slot's shape, not the picture's: a frame saved before the Screen card changed
+        // the Mac's shape fills this slot, and left to size the hero it pushed the card past
+        // the section when the old shape overflowed the new one.
+        return Color.clear
+            .aspectRatio(mac.aspect, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    Desk.raised.opacity(0.5)
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .font(.system(size: 46, weight: .light))
+                            .foregroundStyle(Desk.faint)
+                    }
+                }
             }
-        }
-        .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
@@ -378,7 +384,7 @@ private struct MacHero: View {
             if !DeskGlow.throwsNoLight(average) {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .fill(average.opacity(0.2))
-                    .blur(radius: 34)
+                    .blur(radius: 52)
                     .padding(-24)
             }
         }

@@ -302,7 +302,9 @@ struct DeskToolButtonStyle: ButtonStyle {
 struct ActivityWheel: UIViewRepresentable {
     func makeUIView(context: Context) -> UIActivityIndicatorView {
         let wheel = UIActivityIndicatorView(style: .large)
-        wheel.color = UIColor.label // the accent stays out of it: a plain indicator over the wash
+        // The overlay is always dark now (StatusOverlay sets the dark appearance), and a
+        // plain indicator over the wash stays white in either app appearance.
+        wheel.color = .white
         wheel.hidesWhenStopped = false
         wheel.startAnimating()
         return wheel
@@ -322,10 +324,13 @@ struct StatusOverlay: View {
     /// How far the stack sits above the middle. The session's stopped-Mac card takes the
     /// centre, so the boot's error line lifts above it; the JIT status stays centred.
     var lift: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            // A light page under the wash leaves grey behind black text: light mode takes a
+            // deeper wash, and the overlay always draws with the dark appearance's colours.
+            Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
             VStack(spacing: 24) {
                 if danger {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -350,6 +355,7 @@ struct StatusOverlay: View {
             .padding(.horizontal, 40)
             .offset(y: -lift)
         }
+        .environment(\.colorScheme, .dark)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The wash covers the status bar and home-indicator strips too: kept in the safe
         // area, it left those strips at the page's own black while the rest was dimmed.
