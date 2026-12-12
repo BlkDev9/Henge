@@ -580,6 +580,36 @@ jobs:
               print('--- first 60 ---')
               for l in lines[:60]:
                   print(l)
+
+          # The cursor's origin chain, and the DisplayID value. x28 is the
+          # attribute-table cursor: follow it back from the first store
+          # through x28 (the first attribute copy) to where it is set.
+          # Then, at the DisplayID appendNum call, print the preceding
+          # instructions and decode the value register's chain (immediate,
+          # table load, or page load).
+          print('\n===== createDisplayAttributes: x28 setup and the DisplayID value =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              # every write to x28/w28 in order, with the following 3 lines
+              for i, l in enumerate(lines):
+                  if re.search(r'\b(x28|w28)\b', l) and ('mov' in l.split()[1] or 'add' in l.split()[1] or 'ldr' in l.split()[1] or 'adrp' in l.split()[1]):
+                      print('x28 write: %s' % l)
+              # the DisplayID append: find its bl, print the 12 lines before it
+              for fn, args, loads in append_pairs(a):
+                  nameo = args[0]
+                  name = cstr_at(nameo[1]) if nameo and nameo[0] == 'addr' else '?'
+                  if name == 'DisplayID':
+                      print('DisplayID value regs: %s' % ' '.join(
+                          fmt(x) for x in args[1:6]))
+                      for ld in loads[1:6]:
+                          if ld:
+                              print('  loaded by: %s' % ld)
+              # raw: the last 40 lines of the function (DisplayID is published last)
+              print('--- last 40 instructions ---')
+              for l in lines[-40:]:
+                  print(l)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
