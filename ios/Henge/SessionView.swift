@@ -58,6 +58,11 @@ struct SessionView: View {
     /// the GPU draws its first frames. The opening itself (the preview flying to the
     /// screen) is the root's to play before this session exists.
     @State private var screenIn = false
+    /// The veil's own entrance and exit: it rises and fades in the way the Home page
+    /// arrives, and leaves just before the Mac's first frame fades in, so the two lines
+    /// are never crossfaded over each other.
+    @State private var veilIn = false
+    @State private var veilOut = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
@@ -132,7 +137,11 @@ struct SessionView: View {
                     }
                     hints(insets: insets, width: full.width)
                 }
+                // The stopped card brings its own spring: the session's shared one used to
+                // animate every element the stop changed with it, and the screen's frame
+                // and the veil moved with them.
                 stoppedCard(layout)
+                    .animation(reduceMotion ? nil : DeskMotion.panel, value: state == 2)
                 if let error {
                     errorCard(error, layout)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
@@ -329,7 +338,7 @@ struct SessionView: View {
     /// the danger sign in the wheel's place. Gone with the screen coming up, when the GPU's
     /// frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
-        if !screenIn {
+        if !screenIn && !veilOut {
             if state == 2 || state == 3 || error != nil {
                 // The error text itself stays with the card the session already draws (the
                 // stopped Mac's or the boot's): the veil only says what happened, lifted
@@ -339,17 +348,33 @@ struct SessionView: View {
                               lift: full.height * 0.26)
                     .transition(.opacity)
             } else {
-                StatusOverlay(title: "Mac is starting")
+                // Smaller and heavier than the other status lines: the title is the whole
+                // of the veil, and it should read as a statement, not a heading.
+                StatusOverlay(title: "Mac is starting",
+                              titleFont: .system(size: 32, weight: .semibold))
+                    .scaleEffect(reduceMotion || veilIn ? 1 : 0.98)
+                    .opacity(reduceMotion || veilIn ? 1 : 0)
                     .transition(.opacity)
             }
         }
     }
 
-    /// Watches for the GPU's first frames: a few land, then the screen and the veil fade
-    /// over each other into the live Mac, with no cut anywhere.
+    /// Watches for the GPU's first frames: a few land, then the veil fades out first and
+    /// the screen fades in behind it, so the two never blur through each other.
     private func watchFrames() async {
         screenIn = false
+        veilOut = false
+        veilIn = false
         let baseline = henge_vm_gpu_frames()
+        // The veil arrives after the first frame of the session is on screen, the way the
+        // Home page arrives: in the same transaction the 0 to 1 would simply be there.
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        guard !Task.isCancelled else { return }
+        if reduceMotion {
+            veilIn = true
+        } else {
+            withAnimation(DeskMotion.appear) { veilIn = true }
+        }
         while !Task.isCancelled && henge_vm_gpu_frames() == baseline {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -357,10 +382,16 @@ struct SessionView: View {
         try? await Task.sleep(nanoseconds: 150_000_000)
         guard !Task.isCancelled else { return }
         if reduceMotion {
+            veilOut = true
             screenIn = true
-        } else {
-            withAnimation(.easeInOut(duration: 0.7)) { screenIn = true }
+            return
         }
+        // Out first, then in: the Mac's screen fades from black under a veil that is
+        // already gone, with no moment where both are half there.
+        withAnimation(.easeInOut(duration: 0.22)) { veilOut = true }
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeInOut(duration: 0.5)) { screenIn = true }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
@@ -377,10 +408,11 @@ struct SessionView: View {
         if showWallpaperTip { tag |= 1 << 4 }
         if resumeNote != nil { tag |= 1 << 5 }
         if pausing { tag |= 1 << 6 }
-        if state == 2 { tag |= 1 << 7 }
         if error != nil { tag |= 1 << 8 }
         if shuttingDown { tag |= 1 << 9 }
         if confirmForce { tag |= 1 << 10 }
+        // A stopped Mac is not part of this: the card's spring is its own (`stoppedCard`),
+        // so the stop does not move the screen's frame or the veil with it.
         return tag
     }
 
@@ -939,6 +971,9 @@ struct SessionView: View {
     }
 
     private func stopTapped() {
+        // Still starting: macOS has no apps to close and does not answer its power button
+        // yet, so the press ends the Mac at once, with no question to answer.
+        if !screenIn { finish(); return }
         if state == 1 { confirmStop = true } else { close() }
     }
 
@@ -946,7 +981,9 @@ struct SessionView: View {
     /// its disks itself, so the next start has no unexpected-shutdown note to recover from.
     /// `waitForShutdown` offers the force only if it does not finish.
     private func shutDown() {
-        guard state == 1 else { finish(); return }
+        // The power button is a guest's to answer: while it is still starting there is no
+        // one to answer it, and the Mac would spin on the card until Force.
+        guard state == 1, screenIn else { finish(); return }
         typing = false
         showDetails = false
         confirmStop = false
@@ -968,6 +1005,17 @@ struct SessionView: View {
         for _ in 0..<360 { /* 90 s: macOS 27 can take a while to close its apps */
             if Task.isCancelled { return }
             if henge_vm_state() != 1 { shuttingDown = false; return }
+            /* macOS's own last screen is "macOS is shutting down": the guest has halted
+               every CPU there, and the engine's state follows a moment later. Watching the
+               CPUs too keeps that moment from reading as a shutdown that never comes. */
+            if henge_vm_cpus_on() == 0 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { return }
+                if henge_vm_state() != 1 { shuttingDown = false; return }
+                HengeLog.log("session", "every CPU is off but the engine still says it runs: cutting the power")
+                finish()
+                return
+            }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         /* The shutdown card offers Force itself, so this only logs: raising the dialog here would
@@ -1071,10 +1119,10 @@ struct SessionView: View {
         shuttingDown = false
         confirmForce = false
         nativeTouch.stop()
-        if state == 1 || state == 4 {
-            MacPreview.saveNow(for: mac)
-            henge_vm_stop()
-        }
+        if state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
+        // The engine decides whether a Mac was running: a start may still be under way
+        // while the view has not polled its state yet.
+        henge_vm_stop()
         InstantResume.discard(for: mac) /* turned off: nothing to pick up */
         close()
     }

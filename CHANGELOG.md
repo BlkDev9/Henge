@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The boot veil arrives and leaves on its own, and Shut Down during a start just stops the Mac
+- The boot's status line now rises and fades in like the Home page (98 % to full, the
+  shared appear spring), and fades out before the Mac's first frame fades in, so the two
+  never crossfade over each other. Its title is 32 point semibold instead of 34 medium
+  (`ios/Henge/SessionView.swift`, `ios/Henge/Theme.swift`).
+- Shut Down while the Mac is still starting ends it at once, with no question: the guest
+  has no apps to close and does not answer its power button yet. The engine, not the
+  view's polled state, decides whether a Mac was running (`ios/Henge/SessionView.swift`).
+- When every CPU is off but the engine still reports it running, the shutdown card ends
+  after two seconds and cuts the power, instead of waiting out the 90 seconds
+  (`ios/Henge/SessionView.swift`).
+- A stopped Mac no longer springs the whole session: the stopped card carries its own
+  animation, so the screen's frame and the veil do not move with it
+  (`ios/Henge/SessionView.swift`).
+- The JIT overlay's blur fades with an ease instead of the shared spring, whose overshoot
+  banded the page's gradients as the radius settled (`ios/Henge/HengeApp.swift`,
+  `ios/Henge/JIT/JITSetupView.swift`).
+- The start's flying preview grows faster (0.4 s) and eases in and out; the black rises
+  with it sooner, and the session takes over at 640 ms (`ios/Henge/HengeApp.swift`).
+
 ### A notched Mac's product node carries what macOS draws the island from
 - The display identity Henge wrote into `/product` was the iPhone's
   (`island-notch-location`, `thin-bezel`, `display-corner-radius`, from UniXNU's D94AP

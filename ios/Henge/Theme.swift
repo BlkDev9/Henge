@@ -324,6 +324,9 @@ struct ActivityWheel: UIViewRepresentable {
 struct StatusOverlay: View {
     var danger = false
     var title: String
+    /// The title's own type: the boot's veil takes a smaller, heavier one than the setup
+    /// screens' 34 point heading.
+    var titleFont: Font = .system(size: 34, weight: .medium)
     var subtext: String? = nil
     /// How far the stack sits above the middle. The session's stopped-Mac card takes the
     /// centre, so the boot's error line lifts above it; the JIT status stays centred.
@@ -345,7 +348,7 @@ struct StatusOverlay: View {
                 }
                 VStack(spacing: 9) {
                     Text(title)
-                        .font(.system(size: 34, weight: .medium))
+                        .font(titleFont)
                         .foregroundStyle(Desk.text)
                         .multilineTextAlignment(.center)
                     if let subtext {

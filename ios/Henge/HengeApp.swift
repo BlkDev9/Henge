@@ -98,7 +98,9 @@ struct RootView: View {
             // the filter, the blurred page stopped at the safe area and the strips above and
             // below it stayed black. The blur bleeds into them now.
             .blur(radius: jit.busy ? 40 : 0)
-            .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
+            // An ease, not the shared spring: a spring overshoots a blur's radius at the
+            // end of the fade, and the page's gradients band as it settles back.
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: jit.busy)
             .background(Desk.page.ignoresSafeArea())
             .overlay {
                 // Connecting the JIT helper can hold the app still for seconds while the
@@ -238,7 +240,7 @@ struct RootView: View {
             zoomOut = true
         }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 780_000_000)
+            try? await Task.sleep(nanoseconds: 640_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The black the picture blurred into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
@@ -279,10 +281,10 @@ struct RootView: View {
                         // One motion, from the picture's place to the screen. The picture's
                         // frame is fixed at its own size, so nothing re-lays itself out
                         // inside the zoom.
-                        .animation(.easeInOut(duration: 0.55), value: zoomOut)
+                        .animation(.easeInOut(duration: 0.4), value: zoomOut)
                     Color.black
                         .opacity(zoomOut ? 1 : 0)
-                        .animation(.easeIn(duration: 0.3).delay(0.2), value: zoomOut)
+                        .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
                 }
             }
             .ignoresSafeArea()
