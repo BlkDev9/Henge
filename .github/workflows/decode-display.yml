@@ -97,8 +97,10 @@ jobs:
           # --start-address/--stop-address). The full disassembly prints first;
           # the compact analysis at the end is what the failure log shows.
           def dis(name):
+              # nm prints Mach-O C symbols with an extra leading underscore; the
+              # symbol table's own name has one less.
               out = subprocess.run(['xcrun', 'llvm-objdump', '-d',
-                                    '--disassemble-symbols=' + name, 'vma2.bin'],
+                                    '--disassemble-symbols=' + name[1:], 'vma2.bin'],
                                    capture_output=True, text=True)
               return out.stdout
 
