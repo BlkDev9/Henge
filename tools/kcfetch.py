@@ -41,7 +41,7 @@ size = ipsw_size()
 print("ipsw size", size)
 
 # Zip64: the EOCD64 record sits before the central directory, at the file's end.
-tail_at = max(0, size - 4 << 20) if False else max(0, size - (4 << 20))
+tail_at = max(0, size - (4 << 20))
 tail = fetch(tail_at, size - tail_at)
 i = tail.rfind(b"PK\x06\x06")
 if i < 0:
@@ -62,19 +62,40 @@ while True:
     csize, usize = struct.unpack_from("<II", cd, j + 20)
     fnlen, eflen, clen = struct.unpack_from("<HHH", cd, j + 28)
     lho = struct.unpack_from("<I", cd, j + 42)[0]
+    extra = cd[j + 46 + fnlen:j + 46 + fnlen + eflen]
+    # Zip64 (a 25 GB IPSW needs it): a fixed field of 0xFFFFFFFF means the real
+    # u64 sits in the 0x0001 extra, uncompressed size, compressed size, offset,
+    # in that order and only for the fields that overflowed.
+    p = 0
+    while 0xFFFFFFFF in (usize, csize, lho) and p + 4 <= len(extra):
+        eid, esz = struct.unpack_from("<HH", extra, p)
+        body = extra[p + 4:p + 4 + esz]
+        if eid == 1:
+            at = 0
+            if usize == 0xFFFFFFFF:
+                usize = struct.unpack_from("<Q", body, at)[0]; at += 8
+            if csize == 0xFFFFFFFF:
+                csize = struct.unpack_from("<Q", body, at)[0]; at += 8
+            if lho == 0xFFFFFFFF:
+                lho = struct.unpack_from("<Q", body, at)[0]
+        p += 4 + esz
     name = cd[j + 46:j + 46 + fnlen].decode()
     pos = j + 46 + fnlen + eflen + clen
     if WANT in name:
         found.append((name, method, csize, usize, lho))
 for name, method, csize, usize, lho in found:
-    print("member %s method %d csize %d usize %d" % (name, method, csize, usize))
+    print("member %s method %d csize %d usize %d lho %d" % (name, method, csize, usize, lho))
 if not found:
     raise SystemExit("no member matching %r" % WANT)
 
 name, method, csize, usize, lho = found[0]
 hdr = fetch(lho, 512)
-fnlen, eflen = struct.unpack_from("<HH", hdr, 26)
-data_at = lho + 30 + fnlen + eflen
+if hdr[:4] != b"PK\x03\x04":
+    raise SystemExit("no local header at %d" % lho)
+lfn, lef = struct.unpack_from("<HH", hdr, 26)
+if hdr[30:30 + lfn].decode() != name:
+    raise SystemExit("local header at %d is %r, wanted %r" % (lho, hdr[30:30 + lfn].decode(), name))
+data_at = lho + 30 + lfn + lef
 cdata = fetch(data_at, csize)
 print("fetched %d compressed bytes" % len(cdata))
 if method == 0:
