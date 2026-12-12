@@ -23,6 +23,9 @@ static void put32(uint8_t *p, uint32_t v) {
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
+static uint32_t le32t(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
 
 static void b_reset(void) {
     memset(blob, 0, sizeof blob);
@@ -271,6 +274,45 @@ static void test_adt(void) {
     int again = 0;
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                 /* already held */
     (void)again;
+}
+
+/* A model's own display identity in /product: on a real notched Mac the
+   product node carries island-notch-location (the cut-out height in points),
+   thin-bezel and display-corner-radius as u32/bytes -- the values macOS reads
+   for the taller menu bar / Dynamic Island (UniXNU's D94AP profile carries
+   island-notch-location = 144, thin-bezel = 1, display-corner-radius
+   {55, 1} from a real iPhone tree). The VM firmware's product node carries
+   none of them, so for a notched model they are inserted; a model without a
+   cut-out (the Neo) gains nothing. Mac17,13's cut-out is 370x64 px at 2x,
+   so 32 pt. */
+static void test_adt_display_identity(void) {
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "J714sap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(memmem(adt, apos, "island-notch-location", 21));
+    CHECK(memmem(adt, apos, "thin-bezel", 10));
+    CHECK(memmem(adt, apos, "display-corner-radius", 21));
+    {
+        uint32_t sz = 0;
+        /* island-notch-location lands in /product: find it after product-name. */
+        const uint8_t *hit = NULL;
+        const uint8_t *pn = memmem(adt, apos, "product-name", 12);
+        const uint8_t *in = pn ? memmem(pn, apos - (size_t)(pn - adt), "island-notch-location", 21) : NULL;
+        CHECK(in != NULL);
+        if (in) {
+            sz = le32t(in + 32);
+            CHECK(sz == 4);
+            hit = in + 36;
+            CHECK(le32t(hit) == 32); /* 64 px at 2x */
+        }
+        CHECK(hv_dt_fixup_tree(0, apos) == 1); /* held: a second pass adds nothing */
+    }
+    /* A model with no cut-out gains no display identity. */
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(!memmem(adt, apos, "island-notch-location", 21));
+    CHECK(!memmem(adt, apos, "thin-bezel", 10));
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the
@@ -646,6 +688,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_adt_display_identity();
     test_adt_by_string();
     test_adt_chosen_over_profile();
     test_stop_waits_for_the_scan_thread();
