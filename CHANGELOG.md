@@ -41,12 +41,20 @@ Every change keeps its original author in the git history.
   Content sliding under the pill dissolves into the page instead of meeting it. iPhone
   keeps the pill below the pages, over nothing
   (`ios/Henge/HengeApp.swift`).
-- What the first cut of that edge got wrong, from the device: the material read as a grey
-  band once the colour gradient thinned, and the last layer's fade ran past the edge and
-  was clipped, leaving a hard line. Every material layer now carries a wash of the page's
-  own colour, so it never reads lighter than the page it sits on, and every mask completes
-  inside the edge
+- What the first cut of that edge got wrong, twice, from the device: first the material
+  read as a grey band and the last layer's fade was clipped (every mask now completes
+  inside the edge), and then the page-colour washes stacked with the colour gradient into
+  a near-solid bar over the content. The washes are gone — the materials alone dim the
+  content they blur, which is what a material is for — and the colour gradient holds solid
+  only through the pill's zone before fading, so the lower half of the edge shows blurred
+  content dissolving into the page
   (`ios/Henge/HengeApp.swift`).
+- The edge also drew over a pushed page's navigation bar, hiding its back button (machine
+  settings, Keyboard, Engine settings): it stands down while the visible tab's stack sits
+  on a pushed page — each stack reports its push state, and the edge fades out and back
+  with the push and the pop
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`,
+  `ios/Henge/SettingsView.swift`).
 - The Start button kept drawing the old accent until something else re-rendered its page
   (a hover, a scroll): a button style's body is not re-run when the page above it is, so
   reading `Desk.accent` there was read once and kept. The button styles observe the

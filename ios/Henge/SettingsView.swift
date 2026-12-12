@@ -19,6 +19,9 @@ struct SettingsView: View {
     var active: Bool = true
     /// Bumped when the Settings pill is pressed while this tab is on: the stack pops to its top.
     var popToken: Int = 0
+    /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
+    /// stands down while it is, so the pushed page's back button is never under it.
+    @Binding var pushed: Bool
     @State private var path = NavigationPath()
     @ObservedObject private var jit = JITCoordinator.shared
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
@@ -120,6 +123,7 @@ struct SettingsView: View {
                 }
             }
             .onChange(of: popToken) { _ in path = NavigationPath() }
+            .onChange(of: path.count) { pushed = $0 > 0 }
         }
     }
 

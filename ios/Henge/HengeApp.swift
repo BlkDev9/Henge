@@ -54,6 +54,9 @@ struct RootView: View {
     @State private var tab = Tab.macs
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
     @State private var popToRoot: [Tab: Int] = [:]
+    /// Which tab's stack sits on a pushed page: the scroll edge hides while the visible
+    /// tab is pushed, so a pushed page's back button is never under it.
+    @State private var pushed: [Tab: Bool] = [:]
     /// The highlight capsule slides between tabs with matched geometry, and a drag maps
     /// its position to a tab through the pill row's width.
     @Namespace private var pillNamespace
@@ -138,13 +141,22 @@ struct RootView: View {
     }
 
     /// The three pages, in one place whether the pill floats over them or sits below them.
+    /// Each stack reports whether it is pushed: the scroll edge yields to pushed pages, so
+    /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(running: $running, tab: $tab, popToken: popToRoot[.macs] ?? 0), .macs)
+            page(HomeView(running: $running, tab: $tab, popToken: popToRoot[.macs] ?? 0,
+                          pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install), .install)
-            page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0), .settings)
+            page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
+                              pushed: pushedBinding(.settings)), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
+    private func pushedBinding(_ t: Tab) -> Binding<Bool> {
+        Binding(get: { pushed[t] ?? false }, set: { pushed[t] = $0 })
     }
 
     /// One tab's page, kept alive so its state survives a switch. It settles in with the
@@ -160,37 +172,43 @@ struct RootView: View {
             .tint(Desk.accentLight)
     }
 
-    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour at
-    /// full strength at the top fades out downwards, and the blur's *radius* falls off
-    /// with it — material layers stack over the top, each clearing out one band lower
-    /// down, so the blur is deepest at the top and one layer at the bottom edge. Each
-    /// layer carries a wash of the page's own colour, so a material never reads lighter
-    /// than the page it sits on, and every mask completes inside the edge so nothing cuts
-    /// off hard. Content sliding under the pill dissolves into the page. iPad only: the
-    /// iPhone's pill sits below the pages, over nothing.
+    /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
+    /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
+    /// that page's navigation bar — the back button with it — so it stands down.
+    private var edgeCovered: Bool { pushed[tab] ?? false }
+
+    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour holds
+    /// solid through the pill's zone, then fades out downwards, and the blur's *radius*
+    /// falls off with it — material layers stack over the top, each clearing out one band
+    /// lower down, so the blur is deepest at the top and one layer at the bottom edge,
+    /// letting the blurred content show through where the colour has faded. Every mask
+    /// completes inside the edge, so nothing cuts off hard. Content sliding under the pill
+    /// dissolves into the page. iPad only: the iPhone's pill sits below the pages, over
+    /// nothing.
     private var scrollEdge: some View {
         ZStack {
-            ForEach(0..<5, id: \.self) { layer in
-                ZStack {
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                    Rectangle()
-                        .fill(Desk.page.opacity(0.65))
-                }
-                .mask {
-                    LinearGradient(stops: [
-                        .init(color: .black, location: Double(layer) / 5),
-                        .init(color: .black, location: min(Double(layer + 1) / 5, 0.94)),
-                        .init(color: .clear, location: Double(layer + 1) / 5 + (layer == 4 ? 0 : 0.12)),
-                    ], startPoint: .top, endPoint: .bottom)
-                }
+            ForEach(0..<4, id: \.self) { layer in
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .black, location: Double(layer) / 4),
+                            .init(color: .black, location: min(Double(layer + 1) / 4, 0.9)),
+                            .init(color: .clear, location: Double(layer + 1) / 4 + (layer == 3 ? 0 : 0.1)),
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
             }
-            LinearGradient(colors: [Desk.page, Desk.page.opacity(0.95), Desk.page.opacity(0)],
-                           startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: [
+                .init(color: Desk.page, location: 0),
+                .init(color: Desk.page, location: 0.4),
+                .init(color: Desk.page.opacity(0), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
         }
         .frame(height: 96)
         .frame(maxWidth: .infinity)
         .ignoresSafeArea(edges: .top)
+        .opacity(edgeCovered ? 0 : 1)
+        .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
         .allowsHitTesting(false)
     }
 

@@ -11,6 +11,9 @@ struct HomeView: View {
     @Binding var tab: RootView.Tab
     /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
     let popToken: Int
+    /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
+    /// stands down while it is, so the pushed page's back button is never under it.
+    @Binding var pushed: Bool
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
@@ -60,6 +63,7 @@ struct HomeView: View {
             .deskBarless()
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .onChange(of: popToken) { _ in path = NavigationPath() }
+            .onChange(of: path.count) { pushed = $0 > 0 }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
