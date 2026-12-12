@@ -539,23 +539,31 @@ jobs:
                   for arg in args[1:6]:
                       if arg and arg[0] == 'page':
                           obj2prop[arg[2]] = name
+          # Who populates the attribute ivars (+0x2e80..+0x2f60) that
+          # createDisplayAttributes publishes? Scan every text symbol of the
+          # class for stores to those ivars, with the preceding instructions
+          # (the value's source: a page load, a constant, a call result).
+          print('\n===== stores to the attribute ivars =====')
+          attr_lo, attr_hi = 0x2e80, 0x2f70
+          for a, typ, n in syms:
+              if typ not in 'Tt' or 'AppleParavirtDisplay' not in n:
+                  continue
+              lines = dis(a, nxt_text(a))
+              for i, l in enumerate(lines):
+                  m = re.search(r'st\w*\s+\w+, \[x\d+, #0x([0-9a-f]+)\]', l)
+                  if not m:
+                      m = re.search(r'stur\s+\w+, \[x\d+, #0x([0-9a-f]+)\]', l)
+                  if not m:
+                      continue
+                  off = int(m.group(1), 16)
+                  if attr_lo <= off < attr_hi:
+                      print('%s: %s   [prev: %s]' % (n, l, lines[i - 1] if i else '-'))
           print('\n===== joined map: page field -> object ivar -> property =====')
           for a, n in chosen:
               if 'setupSharedState' not in n or '.cold' in n:
                   continue
               for po, off, text in stack_pairs(a):
                   print('page +0x%x -> ivar +0x%x -> %s   [%s]' % (po, off, obj2prop.get(off, '?'), text))
-              # Raw dump: how the page pointer is loaded in this function, and
-              # where each page load's value goes (the tracker above misses
-              # the route -- the raw text shows it directly).
-              print('\n===== setupSharedState: page-pointer loads and page reads =====')
-              for l in dis(a, nxt_text(a)):
-                  if re.search(r'#0x1fe8\]', l) or (re.search(r'\[x\d+, #0x([0-9a-f]+)\]', l)
-                      and 0 <= int(re.search(r'\[x\d+, #0x([0-9a-f]+)\]', l).group(1), 16) < 0x400):
-                      print(l)
-              print('\n===== setupSharedState: first 120 instructions =====')
-              for l in dis(a, nxt_text(a))[:120]:
-                  print(l)
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
