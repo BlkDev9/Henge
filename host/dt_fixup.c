@@ -18,13 +18,14 @@
 
 #define STOCK_NAME "Apple Virtual Machine 1"
 #define STOCK_MODEL "VirtualMac2,1"
+#define STOCK_SOC "Apple M1 (Virtual)"
 #define SCAN_WINDOW (256ull << 20)
 #define SCAN_EVERY 0.05
 #define GIVE_UP 120.0
 
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
-static char want_name[32], want_model[32];
+static char want_name[32], want_model[32], want_soc[32];
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -218,6 +219,14 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += patch_real ? replace_identity(p + off, size, name, want_name, &taken, 0)
                                        : replace(p + off, size, STOCK_NAME, want_name);
+            /* The chip: /product/product-soc-name is XNU's brand string, and the one
+               identity string the tree still carried as the firmware's virtual chip
+               ("Apple M1 (Virtual)") while model and name said Mac17,13. The display
+               stack keys built-in-panel behaviour (notch menu bar, Dynamic Island) off
+               the machine the tree describes, so the chip follows the model too. */
+            else if (want_soc[0] && !strcmp(name, "product-soc-name"))
+                *changed += patch_real ? replace_identity(p + off, size, name, want_soc, &taken, 0)
+                                       : replace(p + off, size, STOCK_SOC, want_soc);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
         }
@@ -285,7 +294,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         off += 36;
         if (size > avail - off) return;
         static const char *wanted[] = {"model", "target-type", "sub-product-type", "fdr-product-type",
-                                       "product-name", "serial-number",
+                                       "product-name", "product-soc-name", "serial-number",
                                        "mlb-serial-number", "model-number", "system-id"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
@@ -402,6 +411,10 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = patch_real ? replace_identity(data, len, pname, want_name, NULL, 0)
                                : replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
+        } else if (depth == 2 && in_product && want_soc[0] && !strcmp(pname, "product-soc-name")) {
+            int r = patch_real ? replace_identity(data, len, pname, want_soc, NULL, 0)
+                               : replace(data, len, STOCK_SOC, want_soc);
+            if (r) changed += r;
         } else {
             changed += identity_prop(pname, data, len, NULL);
         }
@@ -418,12 +431,13 @@ void hv_dt_fixup_set_identity(const HvPlatformId *id) {
 
 static void wait_thread_done(void);
 
-int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id,
+                      const char *soc_name) {
     wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
-    want_name[0] = want_model[0] = 0;
+    want_name[0] = want_model[0] = want_soc[0] = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
@@ -457,11 +471,16 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
-    active = want_name[0] || want_model[0] || have_identity;
+    if (soc_name && *soc_name) {
+        if (strlen(soc_name) > strlen(STOCK_SOC))
+            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the chip slot; leaving it\n", soc_name);
+        else snprintf(want_soc, sizeof want_soc, "%s", soc_name);
+    }
+    active = want_name[0] || want_model[0] || want_soc[0] || have_identity;
     if (active) {
         started = now();
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
-                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\", chip \"%s\")\n",
+                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", want_soc[0] ? want_soc : "-");
     }
     return active;
 }

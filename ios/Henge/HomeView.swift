@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Your Mac as you left it, and one big button.
@@ -17,8 +18,10 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The page arrives once: cards settle into place with a single spring.
     @State private var arrived = false
-    /// The version swaps for the build's commit for two seconds.
+    /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
+    /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
+    @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
 
     /// The Mac on show: the one picked, or the one used last.
@@ -77,7 +80,8 @@ struct HomeView: View {
         }
     }
 
-    /// The title, the build's version beside it (tap for the commit), and the JIT state under it.
+    /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
+    /// with a copy icon beside it), and the JIT state under it.
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -85,17 +89,25 @@ struct HomeView: View {
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .foregroundStyle(Desk.text)
                     .deskTitleBlur(active: tab == .macs)
-                Button(action: showCommit) {
+                Button {
+                    if commitShown { copyCommit() } else { showCommit() }
+                } label: {
                     ZStack(alignment: .leading) {
                         Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
-                        Text(HengeBuild.commit).opacity(commitShown ? 1 : 0)
+                        HStack(spacing: 4) {
+                            Text(HengeBuild.commit)
+                            Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .opacity(commitShown ? 1 : 0)
                     }
                     .font(.system(size: 15, weight: .medium, design: .monospaced))
                     .foregroundStyle(Desk.dim)
                     .animation(.easeInOut(duration: 0.25), value: commitShown)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Version \(HengeBuild.version)")
+                .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
             }
             JITBadge(ready: jitReady)
         }
@@ -105,10 +117,25 @@ struct HomeView: View {
 
     private func showCommit() {
         commitHide?.cancel()
+        commitCopied = false
         commitShown = true
         commitHide = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
+            commitShown = false
+        }
+    }
+
+    /// Copies the commit and keeps it on show, with its icon a checkmark while it says so;
+    /// the version comes back when the last swap's window runs out.
+    private func copyCommit() {
+        UIPasteboard.general.string = HengeBuild.commit
+        commitHide?.cancel()
+        commitCopied = true
+        commitHide = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            commitCopied = false
             commitShown = false
         }
     }
