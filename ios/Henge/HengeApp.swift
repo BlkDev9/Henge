@@ -54,6 +54,13 @@ struct RootView: View {
     /// The session blurred out and ready to leave: closing drives the blur-out with state,
     /// because a removal transition froze halfway whenever another update landed during it.
     @State private var sessionDown = false
+    /// The start's opening: the Mac whose preview flies from the hero to cover the screen,
+    /// how far it has grown and blurred into black, the picture itself, and the page
+    /// blurred out behind it.
+    @State private var bootZoom: VirtualMac?
+    @State private var zoomOut = false
+    @State private var pageHidden = false
+    @State private var zoomImage: UIImage?
     @State private var tab = Tab.macs
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -63,6 +70,8 @@ struct RootView: View {
     /// The highlight capsule slides between tabs with matched geometry, and a drag maps
     /// its position to a tab through the pill row's width.
     @Namespace private var pillNamespace
+    /// The start's flying preview and the hero's are matched under one namespace.
+    @Namespace private var bootNamespace
     @State private var pillWidth: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -98,6 +107,7 @@ struct RootView: View {
                 }
             }
             .allowsHitTesting(!jit.busy)
+            bootZoomOverlay
             if let running {
                 SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
@@ -157,13 +167,19 @@ struct RootView: View {
     /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(running: $running, tab: $tab, popToken: popToRoot[.macs] ?? 0,
+            page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id, bootNS: bootNamespace,
+                          tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install), .install)
             page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
                               pushed: pushedBinding(.settings)), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // While a start's preview flies to the screen, the page behind it blurs out and
+        // scales down, the way an app opening takes its launcher with it. It unblurs as the
+        // session closes over it.
+        .blur(radius: pageHidden ? 10 : 0, opaque: true)
+        .scaleEffect(pageHidden ? 0.96 : 1)
     }
 
     /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
@@ -174,6 +190,7 @@ struct RootView: View {
     /// Closes the session: the blur-out runs first, and the view leaves once it is gone.
     /// Left to a removal transition, the close froze halfway whenever another update landed
     /// during it (the glow a closing Mac records, for one) — state and a timer end at the end.
+    /// The page unblurs behind the fading session, back from the start's blur-out.
     private func closeSession() {
         guard running != nil, !sessionDown else { return }
         guard !reduceMotion else { running = nil; return }
@@ -183,6 +200,59 @@ struct RootView: View {
             guard sessionDown else { return }
             running = nil
             sessionDown = false
+            withAnimation(DeskMotion.swap) { pageHidden = false }
+        }
+    }
+
+    /// The start's opening: the page blurs out and scales down, the hero's preview flies
+    /// from its place in the card to cover the screen — same picture, growing out of the
+    /// geometry it had — and near the end blurs into black. Then the session takes over,
+    /// black with "Mac is starting". Nothing covers the page but the flying preview itself.
+    /// Without a preview to fly, or with Reduce Motion, the session opens at once.
+    private func startMac(_ mac: VirtualMac) {
+        guard running == nil, bootZoom == nil else { return }
+        zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        guard !reduceMotion, zoomImage != nil else { running = mac; return }
+        withAnimation(.easeInOut(duration: 0.7)) {
+            bootZoom = mac
+            pageHidden = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            withAnimation(.easeIn(duration: 0.6)) { zoomOut = true }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 780_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            running = mac
+            bootZoom = nil
+            zoomOut = false
+        }
+    }
+
+    /// The start's flying preview: matched to the hero's, so on entering it takes that
+    /// place's geometry and grows to the screen, blurring into the black under it.
+    @ViewBuilder private var bootZoomOverlay: some View {
+        if let bootZoom, let zoomImage {
+            ZStack {
+                Color.black.opacity(zoomOut ? 1 : 0)
+                GeometryReader { geo in
+                    Image(uiImage: zoomImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: zoomOut ? 0 : 18, style: .continuous))
+                        .blur(radius: zoomOut ? 22 : 0, opaque: true)
+                        .matchedGeometryEffect(id: "boot preview", in: bootNamespace)
+                }
+                .ignoresSafeArea()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 
@@ -204,17 +274,17 @@ struct RootView: View {
     /// that page's navigation bar — the back button with it — so it stands down.
     private var edgeCovered: Bool { pushed[tab] ?? false }
 
-    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour holds
-    /// solid through the pill's zone, then fades out downwards, and under it one blur whose
-    /// *radius* falls with the mask to zero at the edge's bottom — not a stack of materials,
-    /// which stacked up into a wide gray slab. Content sliding under the pill dissolves into
-    /// the page. iPad only: the iPhone's pill sits below the pages, over nothing.
+    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour runs
+    /// from full at the very top to nothing at the edge's bottom, and under it one blur
+    /// whose *radius* falls with the mask the whole way down to zero — not a stack of
+    /// materials, which stacked up into a wide gray slab, and not a colour that holds solid
+    /// halfway and then cuts. Content sliding under the pill dissolves into the page.
+    /// iPad only: the iPhone's pill sits below the pages, over nothing.
     private var scrollEdge: some View {
         ZStack {
-            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0.4, gone: 0.95))
+            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0, gone: 0.92))
             LinearGradient(stops: [
                 .init(color: Desk.page, location: 0),
-                .init(color: Desk.page, location: 0.4),
                 .init(color: Desk.page.opacity(0), location: 1),
             ], startPoint: .top, endPoint: .bottom)
         }

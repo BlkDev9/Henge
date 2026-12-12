@@ -53,12 +53,10 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
-    /// The boot's states: the last preview scaling up over everything and blurring into the
-    /// black display, then "Mac is starting" while the CPUs work, and gone — together with
-    /// the screen coming up — when the GPU draws its first frames.
-    @State private var bootOpening = true
-    @State private var bootExpanded = false
-    @State private var bootPreview: UIImage?
+    /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
+    /// the guest died before it ever drew — gone, together with the screen coming up, when
+    /// the GPU draws its first frames. The opening itself (the preview flying to the
+    /// screen) is the root's to play before this session exists.
     @State private var screenIn = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
@@ -76,8 +74,8 @@ struct SessionView: View {
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
                 // One view in every layout: it holds the layer the engine draws into. The
-                // boot's veil — preview scaling up, "Mac is starting", or the danger sign —
-                // draws over it, and over nothing else.
+                // boot's veil — "Mac is starting", or the danger sign — draws over it, and
+                // over nothing else.
                 BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
                             stopped: state == 2 || state == 3)
                     .opacity(display.isExternal ? 0 : 1)
@@ -264,7 +262,6 @@ struct SessionView: View {
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
         .task(id: bootAttempt) { await watchFrames() }
-        .task(id: bootAttempt) { await playOpening() }
         .task { await Sharing.bridge() }
         .task {
             defer { nativeTouch.stop() }
@@ -327,10 +324,10 @@ struct SessionView: View {
 
     // MARK: The boot's veil
 
-    /// What covers everything while the Mac is not drawing yet: the last preview scaling up
-    /// and blurring into the black display, then the wheel and "Mac is starting" while the
-    /// CPUs work, and where the guest died before it ever drew a frame, the danger sign in
-    /// the wheel's place. Gone with the screen coming up, when the GPU's frames arrive.
+    /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
+    /// starting" while the CPUs work, and where the guest died before it ever drew a frame,
+    /// the danger sign in the wheel's place. Gone with the screen coming up, when the GPU's
+    /// frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
         if !screenIn {
             if state == 2 || state == 3 || error != nil {
@@ -341,56 +338,11 @@ struct SessionView: View {
                               title: error != nil ? "This Mac could not start" : "The Mac stopped",
                               lift: full.height * 0.26)
                     .transition(.opacity)
-            } else if bootOpening {
-                openingVeil(full)
             } else {
-                StatusOverlay(title: "Mac is starting",
-                              subtext: "The Mac's CPUs are working while macOS boots.")
+                StatusOverlay(title: "Mac is starting")
                     .transition(.opacity)
             }
         }
-    }
-
-    /// The Mac as it was last seen, starting the size the Home page's hero keeps and scaling
-    /// up to cover the screen, blurring away into the black display on the way.
-    private func openingVeil(_ full: CGSize) -> some View {
-        ZStack {
-            Color.black
-            if let bootPreview {
-                Image(uiImage: bootPreview)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: full.width, height: full.height)
-                    .clipped()
-                    .scaleEffect(bootExpanded ? 1.06 : 0.62)
-                    .blur(radius: bootExpanded ? 26 : 0, opaque: true)
-                    .opacity(bootExpanded ? 0 : 1)
-            }
-        }
-        .frame(width: full.width, height: full.height)
-        .allowsHitTesting(false)
-        .transition(.opacity)
-    }
-
-    /// The opening: the swap-in settles, then the preview grows over the screen and blurs
-    /// into black, and "Mac is starting" takes over. No preview to show, or Reduce Motion
-    /// on: straight to the wheel.
-    private func playOpening() async {
-        bootOpening = true
-        bootExpanded = false
-        bootPreview = nil
-        guard !reduceMotion, !Task.isCancelled,
-              let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path) else {
-            withAnimation(reduceMotion ? nil : DeskMotion.panel) { bootOpening = false }
-            return
-        }
-        bootPreview = image
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        guard !Task.isCancelled else { return }
-        withAnimation(.easeIn(duration: 0.9)) { bootExpanded = true }
-        try? await Task.sleep(nanoseconds: 950_000_000)
-        guard !Task.isCancelled else { return }
-        withAnimation(.easeInOut(duration: 0.3)) { bootOpening = false }
     }
 
     /// Watches for the GPU's first frames: a few land, then the screen and the veil fade

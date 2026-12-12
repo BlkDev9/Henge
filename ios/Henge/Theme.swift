@@ -665,7 +665,8 @@ struct SettingsRowTitle: View {
     }
 }
 
-/// The small print under a row: the same tone and size as the other pages' notes.
+/// The small print under a row: the same tone and size as the other pages' notes. It sits
+/// a little off the line above it too — a note that follows a divider used to touch it.
 struct SettingsNote: View {
     let text: String
     init(_ text: String) { self.text = text }
@@ -675,6 +676,7 @@ struct SettingsNote: View {
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
             .padding(.horizontal, 17)
             .padding(.bottom, 17)
     }

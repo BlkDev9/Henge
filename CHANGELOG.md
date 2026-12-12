@@ -6,19 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The boot is the preview growing over the screen, then "Mac is starting"
+### Starting a Mac zooms the hero's preview to the screen
+- Starting a Mac covered the page with a fullscreen opening before anything moved — it
+  killed the page behind it. The opening is the launcher's now
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`): the page blurs out and scales
+  down, and the hero's preview flies from its own place in the card — same picture, same
+  corner radius, matched geometry — to cover the screen, blurring into black on the way.
+  Then the session takes over, black, and "Mac is starting" appears over it — the subtext
+  about CPUs working is gone. Without a preview to fly, or with Reduce Motion, the session
+  opens at once. The page unblurs as the session closes over it.
 - The boot framebuffer picture (which only ever held the progress bar) and the fake Apple
-  logo over it are gone. A session now opens with the Mac's last preview starting the size
-  the Home page's hero keeps and scaling up to cover the screen, blurring away into the
-  black display; then the JIT connection's fullscreen status takes over — a dark wash, the
-  plain wheel and "Mac is starting" (34 pt header, 17 pt line under it) — while the Mac's
-  CPUs work. When the GPU draws its first frames, the veil and the screen fade over each
-  other into the live Mac, with no cut anywhere. Reduce Motion skips the opening and keeps
-  a plain fade. If the guest died before it ever drew, the wheel is replaced by the danger
-  sign (`exclamationmark.triangle.fill`), lifted above the stopped Mac's card
-  (`ios/Henge/SessionView.swift`, `ios/Henge/BootDisplay.swift`,
-  `ios/Henge/Theme.swift`).
-- The fullscreen status is shared now (`StatusOverlay`, `ios/Henge/Theme.swift`): the JIT
+  logo over it are gone (`ios/Henge/BootDisplay.swift`). When the GPU draws its first
+  frames, the veil and the screen fade over each other into the live Mac, with no cut
+  anywhere. If the guest died before it ever drew, the wheel is replaced by the danger
+  sign (`exclamationmark.triangle.fill`), lifted above the stopped Mac's card.
+- The fullscreen status is shared (`StatusOverlay`, `ios/Henge/Theme.swift`): the JIT
   connection's overlay and the boot's use the same wash, wheel and lines.
 
 ### The JIT connection's wash is darker and the blur deeper
@@ -35,33 +37,35 @@ Every change keeps its original author in the git history.
   and leaves only once it is gone, whatever closed it
   (`ios/Henge/HengeApp.swift`).
 
-### The scroll edge is one blur whose radius tapers to zero
+### The scroll edge fades the whole way down
 - The scroll edge under the tab pill was four stacked material layers, which read as a
-  wide gray slab. It is one variable-radius backdrop blur now (`VariableBlurView`,
-  `ios/Henge/Theme.swift`): `UIBlurEffect`'s private variable-radius effect, driven by a
-  vertical mask that holds the full radius through the pill's zone and falls to nothing by
-  the edge's bottom, with the page's own colour gradient over it. Nothing stacks, nothing
-  lightens, no hard cut. The private selector is guarded: where the OS does not answer,
-  the edge is the colour gradient alone.
+  wide gray slab, and the colour that replaced them held solid halfway and then cut. Both
+  run the full height now (`VariableBlurView`, `ios/Henge/HengeApp.swift`,
+  `ios/Henge/Theme.swift`): one variable-radius backdrop blur — `UIBlurEffect`'s private
+  variable-radius effect — with its mask at the full radius at the very top and falling to
+  zero at the edge's bottom, and the page's own colour gradient over it, 100 % at the top
+  to 0 at the bottom, no plateau. Nothing stacks, nothing lightens, no hard cut. The
+  private selector is guarded: where the OS does not answer, the edge is the colour
+  gradient alone.
 
-### The session blurs in over the page, and the Mac's first frame fades in
-- Starting a Mac used to cut the session in over the Home page. The session now opens
-  with the Mac-swap transition — the page blurs away as the session unblurs over it,
-  filling the screen — and blurs back out into the page when the session closes, whatever
-  closed it. Reduce Motion keeps a plain crossfade
-  (`ios/Henge/HengeApp.swift`).
-
-### Switching Macs blurs one away and unblurs the next
+### Switching Macs blurs the picture and titles, not the block
 - Picking another Mac in Other Macs was a hard cut of the whole hero, and the swap that
   replaced it froze halfway: it was a removal/insertion transition, and any update landing
   during it — the glow the new Mac's preview records into `DeskGlow`, which the app's root
   observes, re-renders the page mid-animation — interrupted the spring and left the block
-  dark and half-faded on the page. The swap is state-driven now
-  (`ios/Henge/HomeView.swift`): the block blurs away (0.25 s), the next Mac is swapped in
-  while nothing can be read, and it unblurs into place over a longer spring. An interrupt
-  can only snap to an end state, never freeze. Reduce Motion swaps at once. The swap's
-  blur is transparent now, so it no longer smears the cards into a dark plate over the
-  black page (`MacSwapBlur`, `ios/Henge/Theme.swift`).
+  dark and half-faded on the page. The blur is scoped now
+  (`ios/Henge/HomeView.swift`): only the hero's preview and its titles (name, summary,
+  version line) blur-switch — blur out 0.25 s, the next Mac's in while nothing can be read,
+  unblur into place — while the tiles, the other Macs list and the Start button follow the
+  live choice at once, and the glow under the preview fades out with the old screen's
+  light and in with the next's. State-driven, so an interrupt can only snap to an end
+  state, never freeze. Reduce Motion swaps at once.
+
+### The settings' notes keep off the line above them
+- A note that followed a divider — the second caption in the Mouse and Trackpad and
+  Performance cards, the Keyboard page's — sat right against the line. `SettingsNote`
+  carries a little room above it now, on every page that shares it
+  (`ios/Henge/Theme.swift`).
 
 ### The JIT connection's screen: a hard blur, no card, a plain wheel
 - The JIT connection's overlay dropped its card: the two lines sit wide over the blurred
