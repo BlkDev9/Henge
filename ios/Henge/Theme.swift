@@ -191,15 +191,15 @@ struct DeskTitle: View {
     }
 }
 
-/// A pushed page's title, drawn as content the way the tab pages draw theirs: the bar
-/// above it stays empty and clear, so scrolling draws no slab over the page and no title
-/// sits in the way of the floating pill.
+/// A pushed page's title, drawn as content the way the tab pages draw theirs, at the same
+/// size: the bar above it stays empty and clear, so scrolling draws no slab over the page
+/// and no title sits in the way of the floating pill.
 struct DeskSubtitle: View {
     let title: String
     init(_ title: String) { self.title = title }
     var body: some View {
         Text(title)
-            .font(.system(.title2, design: .rounded, weight: .bold))
+            .font(.system(.largeTitle, design: .rounded, weight: .bold))
             .foregroundStyle(Desk.text)
             .lineLimit(1)
             .padding(.leading, 8)
@@ -233,7 +233,7 @@ struct DeskTitleBlur: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func body(content: Content) -> some View {
         content
-            .blur(radius: active ? 0 : 8)
+            .blur(radius: active ? 0 : 12)
             .opacity(active ? 1 : 0)
             .animation(reduceMotion ? nil : DeskMotion.press, value: active)
     }
@@ -441,7 +441,7 @@ struct SettingsNote: View {
             .foregroundStyle(Desk.dim)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 17)
-            .padding(.bottom, 11)
+            .padding(.bottom, 17)
     }
 }
 
@@ -452,10 +452,10 @@ struct SettingsDivider: View {
 }
 
 extension View {
-    /// One row of a settings card: the 17-point sides and height the Home and Install rows use.
+    /// One row of a settings card: the 17 points the machine settings' cards pad their
+    /// content with, on every side, so the settings rows are padded like those containers.
     func settingsRow() -> some View {
-        padding(.horizontal, 17)
-            .padding(.vertical, 11)
+        padding(17)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

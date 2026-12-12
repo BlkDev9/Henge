@@ -99,7 +99,12 @@ struct SessionView: View {
                             NativeTouchSurface(imageRect: layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY),
                                                revealsControls: controlsHidden)
                         } else {
-                            Trackpad()
+                            /* The touch screen's range is the visible screen inside the
+                               full-window touch view (imageRect, as the native touch
+                               surface above gets it), not the view itself: over the view
+                               a tap lands offset by the letterbox border. */
+                            Trackpad(imageRect: layout.fillsPhone
+                                ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil)
                         }
                     }
                     .frame(width: layout.touch.width, height: layout.touch.height)

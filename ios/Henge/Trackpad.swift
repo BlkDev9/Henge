@@ -17,10 +17,20 @@ struct Trackpad: UIViewRepresentable {
     /// Four fingers tapped together: the session shows its hidden controls.
     static let revealTap = Notification.Name("henge.trackpad.revealTap")
 
+    /// Where the Mac's screen sits inside this view, in the view's own points: nil means
+    /// the view is the screen (portrait, where layout.touch == layout.screen). In the
+    /// fullscreen layouts the touch view still spans the whole window while the layer
+    /// letterboxes or the zoom pans it, so the touch screen's 0..32767 range has to be
+    /// taken over this rect, not over the view: over the view, a tap lands offset by the
+    /// letterbox border (and scaled wrong in zoom).
+    var imageRect: CGRect? = nil
+
     func makeUIView(context: Context) -> Surface { Surface() }
-    func updateUIView(_ view: Surface, context: Context) {}
+    func updateUIView(_ view: Surface, context: Context) { view.imageRect = imageRect }
 
     final class Surface: UIView, UIPointerInteractionDelegate {
+        /// Set from the representable on every update; see Trackpad.imageRect.
+        var imageRect: CGRect?
         /// The emulated pad's sensor, in the Magic Trackpad 2's own units.
         private static let sensorW: Int32 = 8134
         private static let sensorH: Int32 = 5206
@@ -64,13 +74,18 @@ struct Trackpad: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError("made in code") }
 
         /// Where the finger is on the pointer device, in its units: on the pad's sensor for a
-        /// trackpad, or at the screen position it is over for a touch screen.
+        /// trackpad, or at the screen position it is over for a touch screen. The touch
+        /// screen's range is the visible screen's rect inside the view (imageRect, when the
+        /// layout letterboxes or zooms it inside a full-window touch view), clamped to it:
+        /// a finger off the screen reports the nearest edge, not a place past it.
         private func sensor(_ t: UITouch) -> (Int32, Int32) {
             let p = t.location(in: self)
             let w = max(Double(bounds.width), 1), h = max(Double(bounds.height), 1)
             if MacPointer.current == .touchscreen {
-                return (Int32(min(max(Double(p.x) / w, 0), 1) * 32767),
-                        Int32(min(max(Double(p.y) / h, 0), 1) * 32767))
+                let r = imageRect ?? CGRect(x: 0, y: 0, width: w, height: h)
+                let rw = max(Double(r.width), 1), rh = max(Double(r.height), 1)
+                return (Int32(min(max((Double(p.x) - Double(r.minX)) / rw, 0), 1) * 32767),
+                        Int32(min(max((Double(p.y) - Double(r.minY)) / rh, 0), 1) * 32767))
             }
             // One scale for both axes. The view and the pad's sensor are different
             // shapes, so stretching the view to fill the sensor would make a finger

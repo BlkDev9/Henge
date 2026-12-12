@@ -27,6 +27,11 @@ Every change keeps its original author in the git history.
   these were the same shapes the CPU stepper was: elements at the system's own sizes,
   differently padded from everything around them
   (`ios/Henge/EngineSettingsView.swift`, `ios/Henge/SettingsView.swift`).
+- Pushed pages' titles are the same size as the tab pages' (`DeskSubtitle` at the
+  large title), and the tab titles' blur on a switch reaches a wider radius (12) before it
+  settles (`ios/Henge/Theme.swift`).
+- The settings pages' rows are padded on every side like the machine settings' cards are:
+  17 points, not 11 under and beside (`settingsRow`, `ios/Henge/Theme.swift`).
 
 ### Tabs that answer, and a JIT connection the screen can survive
 - The Home page's settle-in spring now plays for every tab change instead of the plain
@@ -352,6 +357,28 @@ Every change keeps its original author in the git history.
 - `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
   the cut-out on the page (scaled to the mode, centred, at the top), the panel's
   physical width, and that the external and old-driver answers stay zero.
+- Staying on a scaled resolution (Display settings > Larger Text / More Space) put the
+  desktop out of the visible range, and taps on the fallback touch-screen pointer
+  landed offset once the scale was no longer the default. Two different coordinate
+  spaces were being read as one. The state page's mode list is the panel's native mode
+  plus the ladder around it, and the guest draws a scaled surface for a scaled choice;
+  the presenter sized its drawable to the surface it was handed -- but `presentLoop`
+  captured that size before waiting for a drawable, and compared the new surface
+  against it only after, so a swap that landed during the wait drew the new frame into
+  the old drawable's size (clipped) or kept the old frame stretched until something
+  else reshaped the layer. It now records the surface each swap presents
+  (`screen_owner`/`owner_w`/`owner_h` in `devices/pvg_metal.m`) and treats a size
+  change on the same mapping as a mode change: the wait is abandoned and the frame is
+  drawn into a drawable of the new size. And the absolute-pointer face (the touch
+  screen before its helper is ready) normalized a finger over the whole touch view,
+  which in the fullscreen layouts is the whole window while the layer letterboxes the
+  desktop inside it -- so every tap was offset by the border and scaled wrong. It now
+  takes its range over the visible screen's rect inside the view (`imageRect` in
+  `ios/Henge/Trackpad.swift`, handed over from `SessionView` exactly as the native
+  touch surface already gets it), clamped to that rect. The native touch path was
+  already mapped on the image rect and is untouched. Not run against a guest: the
+  scaled-mode check is the next boot's log -- `display scanout format ... (WxH, mode
+  MxN)` against the surface's own size.
 
 ### Native touch: each USB phase gets a window that fits an emulated Mac, and names itself
 - The one four-second window over the guest's whole four-phase setup ended healthy negotiations

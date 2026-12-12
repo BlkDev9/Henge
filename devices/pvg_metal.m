@@ -240,6 +240,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t screen_requests; /* fresh frames/cursor changes, not automatic retries */
     double drawable_retry_deadline; /* at most two seconds of retrying an unavailable target */
     uint32_t screen_w, screen_h;
+    /* The last scanout surface presented, and its size: presentLoop's size check has to
+       spot a scaled mode's different-sized surface even when the same mapping is reused,
+       which screen_w alone cannot do once the surface is resized in place. */
+    uint64_t screen_owner;
+    uint32_t owner_w, owner_h;
     id<MTLBuffer> test_readback; /* HV_PVG_GPU_TEST: the drawable's pixels for screenshots */
     id<MTLBuffer> readback;
     const char *shot;
@@ -3345,6 +3350,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     os_unfair_lock_lock(&screen_lock);
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+    screen_owner = mapping, owner_w = surface->surface_w, owner_h = surface->surface_h;
     screen_dirty = YES;
     [self queueCursorLocked:resized];
     [self kickPresenter:YES];
@@ -3432,6 +3438,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
+        /* A scaled resolution is another surface, or the same mapping resized: either way
+           its size is the one the drawable has to become, not the one nextDrawable was
+           waited on with -- else the new frame draws into the old size and is clipped
+           (or the old frame stays, stretched) until something else reshapes the layer. */
+        if (same_target && screen_owner == on_screen && (owner_w != W || owner_h != H)) same_size = NO;
         if (same_target && same_size) {
             screen_dirty = NO;
             drawable_retry_deadline = 0;
