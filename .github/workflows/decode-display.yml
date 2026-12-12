@@ -78,30 +78,56 @@ jobs:
           for line in open('vma2.nm'):
               parts = line.split()
               if len(parts) >= 3 and re.fullmatch(r'[0-9a-f]+', parts[0]):
-                  syms.append((int(parts[0], 16), parts[2]))
+                  syms.append((int(parts[0], 16), parts[1], parts[2]))
           syms.sort()
 
           want = re.compile(r'AppleParavirtDisplay.*(createDisplayAttributes|destroyDisplayAttributes|'
-                            r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes)')
-          chosen = [(a, n) for a, n in syms if want.search(n)]
+                            r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes|'
+                            r'set_digital_out_mode|set_display_device|markExternalPort|teardownSharedState)')
+          # Text only: the _os_log_fmt statics share the function's mangled name and
+          # are data, which objdump refuses to disassemble.
+          chosen = [(a, n) for a, typ, n in syms if typ in 'Tt' and want.search(n)]
           print('chosen functions: %d' % len(chosen))
+          for _, n in chosen:
+              print('  %s' % n)
+          print('createDisplayAttributes symbol hits: %d'
+                % sum(1 for _, _, n in syms if 'createDisplayAttributes' in n))
+
           # Apple's llvm-objdump takes --disassemble-symbols (it dropped
-          # --start-address/--stop-address); one symbol per call, cold fragments
-          # included, so the whole function's reads come out.
-          for a, n in chosen:
-              print('\n===== %s (0x%x) =====' % (n, a))
+          # --start-address/--stop-address). The full disassembly prints first;
+          # the compact analysis at the end is what the failure log shows.
+          def dis(name):
               out = subprocess.run(['xcrun', 'llvm-objdump', '-d',
-                                    '--disassemble-symbols=' + n, 'vma2.bin'],
+                                    '--disassemble-symbols=' + name, 'vma2.bin'],
                                    capture_output=True, text=True)
-              print(out.stdout)
-              if out.stderr.strip():
-                  print('objdump stderr:', out.stderr.strip()[:200])
-              # The page offsets the function reads or writes: every #0xNNN] displacement.
-              offs = collections.Counter(
-                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', out.stdout))
-              histogram = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(offs.items()) if c >= 2)
-              if histogram:
-                  print('displacements: %s' % histogram)
+              return out.stdout
+
+          page_accesses = {}
+          for _, n in chosen:
+              out = dis(n)
+              print('\n===== %s =====' % n)
+              print(out)
+              # Every displacement off a register is a page or struct offset; the
+              # display state page's fields live in 0x0..0x4000.
+              hits = collections.Counter(
+                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', out))
+              page_accesses[n] = {o: c for o, c in hits.items() if 0x60 <= o < 0x4000}
+
+          print('\n===== compact analysis: display-page fields each function reads =====')
+          for _, n in chosen:
+              pa = page_accesses[n]
+              hist = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(pa.items()))
+              print('%s: %s' % (n, hist or '-'))
+          print('\n===== compact analysis: the instructions that touch the page =====')
+          for _, n in chosen:
+              out = dis(n)
+              lines = [l for l in out.splitlines()
+                       if re.search(r'#0x([0-9a-f]+)\]', l)
+                       and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
+              if lines:
+                  print('--- %s ---' % n)
+                  for l in lines:
+                      print(l)
           EOF
           exit 1
 
