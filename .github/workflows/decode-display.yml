@@ -154,6 +154,88 @@ jobs:
                       out.append(l)
               return out
 
+          def norm(r):
+              return 'x' + r[1:] if len(r) > 1 and r[0] in 'wx' and r[1:].isdigit() else r
+
+          def analyse(a):
+              # Walk one function tracking register origins: x0 is `this`; a load
+              # through `this` yields a pointer ivar (the display page is one);
+              # accesses through such a pointer are page accesses. x19-x28 are
+              # callee-saved (the page pointer lives there across calls), the
+              # caller-saved x0-x18 die at every bl. Also resolves adrp+add
+              # string references, adrp-based data references and bl callees.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return [], [], [], []
+              origin = {'x0': ('this', 0)}
+              page_acc, strs, callees, datarefs = [], [], [], []
+
+              def mem(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  text = '%08x  %-8s %s' % (ins.address, mn, op)
+                  if mn == 'bl':
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if m and int(m.group(1), 16) in sym_by_addr:
+                          callees.append(sym_by_addr[int(m.group(1), 16)])
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn == 'mov':
+                      parts = op.split(', ')
+                      if len(parts) == 2:
+                          origin[norm(parts[0])] = origin.get(norm(parts[1]))
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              addr = so[1] + imm
+                              origin[dst] = ('addr', addr)
+                              s = cstr_at(addr)
+                              if s:
+                                  strs.append(s)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                      continue
+                  if mn.startswith('ld') or mn.startswith('st'):
+                      base, off = mem(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      if borig and borig[0] == 'deref':
+                          page_acc.append((borig[1], borig[2] + off, text))
+                      if mn.startswith('ld'):
+                          if borig and borig[0] == 'this':
+                              origin[dest] = ('deref', off, 0)
+                          elif borig and borig[0] == 'addr':
+                              datarefs.append(borig[1] + off)
+                              origin[dest] = ('val', 0)
+                          else:
+                              origin[dest] = ('val', 0)
+                      continue
+              return page_acc, strs, callees, datarefs
+
           def cstr_at(vmaddr):
               o = to_off(vmaddr)
               if o is None:
@@ -203,24 +285,31 @@ jobs:
 
           # The compact analysis goes LAST: the readable tail of a step's log is
           # its end, so this is the part the raw log will actually show.
-          # Only the short histogram goes to the log; the per-instruction lines
+          # Only the short histograms go to the log; the per-instruction lines
           # are in the artifact (a several-hundred-line function would push the
           # histogram out of the readable tail).
-          print("===== compact analysis: the display-page fields each function reads (stack excluded) =====")
+          print("===== compact analysis: page pointer ivar -> offsets read (register-tracked) =====")
           for a, n in chosen:
-              lines = page_lines(a, n)
-              hist = collections.Counter(
-                  int(re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l).group(2), 16) for l in lines)
-              text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
-              print('%s: %s' % (n, text or '-'))
-          # The property-name strings createDisplayAttributes references (it
-          # publishes the IOMFB attributes: if a cut-out property exists, its
-          # name is here).
-          print('\n===== createDisplayAttributes: strings it references =====')
+              acc, _, _, _ = analyse(a)
+              by_iv = collections.defaultdict(list)
+              for iv, off, _ in acc:
+                  by_iv[iv].append(off)
+              parts = []
+              for iv in sorted(by_iv):
+                  hist = collections.Counter(by_iv[iv])
+                  parts.append('@iv+0x%x: %s' % (iv, ' '.join(
+                      '0x%x*%d' % (x, c) for x, c in sorted(hist.items()))))
+              print('%s: %s' % (n, ' | '.join(parts) or '-'))
+          # What createDisplayAttributes calls, and the strings it references.
+          print('\n===== createDisplayAttributes: callees =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
-              for s in fn_strings(a):
+              _, strs, callees, _ = analyse(a)
+              for c in callees:
+                  print(c)
+              print('\n===== createDisplayAttributes: strings via adrp+add =====')
+              for s in strs:
                   print(s)
           # The instructions touching the low attributes block (+0x60..+0x160), in
           # the log LAST so nothing can push them out of the readable tail.
