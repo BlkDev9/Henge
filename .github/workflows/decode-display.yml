@@ -139,10 +139,56 @@ jobs:
               return out
 
           def page_lines(a, n):
+              # The page pointer is the object's mapped display-page pointer; it
+              # is loaded out of some ivar early and then used as the base of
+              # every page access. Stack slots ([sp, ...]) are not the page, so
+              # exclude them (their offsets collide with the page's).
               nxt = nxt_text(a)
-              return [l for l in dis(a, nxt)
-                      if re.search(r'#0x([0-9a-f]+)\]', l)
-                      and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
+              out = []
+              for l in dis(a, nxt):
+                  m = re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l)
+                  if not m or m.group(1) == 'sp':
+                      continue
+                  off = int(m.group(2), 16)
+                  if 0x60 <= off < 0x4000:
+                      out.append(l)
+              return out
+
+          def cstr_at(vmaddr):
+              o = to_off(vmaddr)
+              if o is None:
+                  return None
+              end = data.find(b'\x00', o, o + 256)
+              if end < 0:
+                  return None
+              try:
+                  s = data[o:end].decode()
+              except UnicodeDecodeError:
+                  return None
+              if not s or any(ord(c) < 32 or ord(c) > 126 for c in s):
+                  return None
+              return s
+
+          def fn_strings(a):
+              # Every adrp page the function touches, resolved to the address it
+              # computes: data refs (property names live in __cstring) and call
+              # targets (so published-property builders show up).
+              nxt = nxt_text(a)
+              o = to_off(a)
+              seen = {}
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  if ins.mnemonic == 'adrp':
+                      m = re.search(r'0x([0-9a-f]+)', ins.op_str)
+                      if m:
+                          seen[int(m.group(1), 16)] = ins.op_str.split(',')[0].strip()
+              hits = []
+              for base in seen:
+                  for delta in range(0, 0x1000, 8):
+                      s = cstr_at(base + delta)
+                      if s and len(s) >= 3:
+                          hits.append(s)
+                          break
+              return hits
 
           # The full disassembly goes to the artifact, NOT the log: GitHub keeps
           # only the tail of a step's log readable, and the compact analysis at
@@ -160,22 +206,31 @@ jobs:
           # Only the short histogram goes to the log; the per-instruction lines
           # are in the artifact (a several-hundred-line function would push the
           # histogram out of the readable tail).
-          print("===== compact analysis: the display-page fields each function reads =====")
+          print("===== compact analysis: the display-page fields each function reads (stack excluded) =====")
           for a, n in chosen:
               lines = page_lines(a, n)
               hist = collections.Counter(
-                  int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) for l in lines)
+                  int(re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l).group(2), 16) for l in lines)
               text = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(hist.items()))
               print('%s: %s' % (n, text or '-'))
+          # The property-name strings createDisplayAttributes references (it
+          # publishes the IOMFB attributes: if a cut-out property exists, its
+          # name is here).
+          print('\n===== createDisplayAttributes: strings it references =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for s in fn_strings(a):
+                  print(s)
           # The instructions touching the low attributes block (+0x60..+0x160), in
           # the log LAST so nothing can push them out of the readable tail.
-          print('\n===== createDisplayAttributes: instructions touching the low block (+0x60..+0x160) =====')
+          print('\n===== createDisplayAttributes: instructions touching the low block (+0x60..+0x160, stack excluded) =====')
           for a, n in chosen:
               if 'createDisplayAttributes' not in n or 'destroy' in n:
                   continue
               for l in page_lines(a, n):
-                  m = re.search(r'#0x([0-9a-f]+)\]', l)
-                  if m and 0x60 <= int(m.group(1), 16) < 0x160:
+                  m = re.search(r'\[(\w+), #0x([0-9a-f]+)\]', l)
+                  if m and 0x60 <= int(m.group(2), 16) < 0x160:
                       print(l)
           # The instructions that touch the page, in the artifact only.
           with open('disassembly.txt', 'a') as full:
