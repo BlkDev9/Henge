@@ -11,8 +11,8 @@ import zlib
 
 # The IPSW this fetches is the one the guest installs from; set IPSW_URL to
 # decode a different macOS version's kernelcache.
-URL = os.environ.get("IPSW_URL",
-    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw")
+URL = os.environ.get("IPSW_URL") or \
+    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"
 WANT = sys.argv[1] if len(sys.argv) > 1 else "kernelcache.release.vma2"
 
 
