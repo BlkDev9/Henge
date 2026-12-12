@@ -14,8 +14,6 @@ struct HomeView: View {
     /// The Mac whose picture is flying to the screen, or the one a session is running:
     /// its hero slot holds empty for the while.
     let zoomingID: UUID?
-    /// The namespace the flying picture and the hero's are matched under.
-    let bootNS: Namespace.ID
     @Binding var tab: RootView.Tab
     /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
     let popToken: Int
@@ -41,37 +39,25 @@ struct HomeView: View {
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
 
-    /// The swap's states: what the hero's picture and titles show while they are blurred
-    /// (the Mac that was on show, until the swap's quiet moment replaces it), and how
-    /// blurred they are. Only they go through the blur; the tiles and the other Macs list
-    /// follow the live choice at once.
-    @State private var shownMac: VirtualMac?
-    @State private var swapBlur: CGFloat = 0
-
-    /// What the hero renders: the live choice, except mid-swap, when the frozen Mac shows
-    /// under the blur.
-    private var blockMac: VirtualMac? { swapBlur > 0 ? (shownMac ?? mac) : mac }
-
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 14) {
                     header
                     notices
-                    if let blockMac {
-                        // The hero's picture and titles go through the swap's blur; the
-                        // tiles and the other Macs follow the live choice at once.
-                        let shown = mac ?? blockMac
+                    if let mac {
+                        // Choosing another Mac swaps the hero at once: no blur runs after
+                        // the choice with the new data already behind it.
                         VStack(spacing: 14) {
-                            MacHero(mac: blockMac, swapBlur: swapBlur, zoomingID: zoomingID, bootNS: bootNS,
-                                    jitReady: jitReady, start: { if let live = mac { start(live) } },
+                            MacHero(mac: mac, zoomingID: zoomingID,
+                                    jitReady: jitReady, start: { start(mac) },
                                     turnOnJIT: { jit.enable() },
                                     jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
                             HStack(spacing: 10) {
-                                FactTile(title: "Disk", value: ByteText.floored(shown.bytesUsed))
-                                FactTile(title: "Last used", value: shown.lastUsedText)
+                                FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
+                                FactTile(title: "Last used", value: mac.lastUsedText)
                             }
-                            others(besides: shown)
+                            others(besides: mac)
                         }
                         .transition(.opacity)
                     } else {
@@ -93,15 +79,6 @@ struct HomeView: View {
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .onChange(of: popToken) { _ in path = NavigationPath() }
             .onChange(of: path.count) { pushed = $0 > 0 }
-            .onChange(of: mac?.id) { _ in
-                guard let target = mac else {
-                    shownMac = nil
-                    swapBlur = 0
-                    return
-                }
-                // A swap already under way retargets in place: it unblurs into the newest pick.
-                if swapBlur > 0 { shownMac = target } else { swap(to: target) }
-            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
@@ -165,25 +142,6 @@ struct HomeView: View {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             commitShown = false
-        }
-    }
-
-    /// The Mac swap, state-driven rather than a transition: the hero's picture and titles
-    /// blur away, the next Mac is swapped in while nothing can be read, and they unblur
-    /// into place. A transition froze halfway whenever another update landed during it —
-    /// the glow the new Mac's preview records, for one, re-renders the page mid-animation —
-    /// where state can only ever snap to an end state.
-    private func swap(to target: VirtualMac) {
-        guard !reduceMotion else { return } // the hero shows the live Mac: already swapped
-        shownMac = blockMac
-        withAnimation(.easeInOut(duration: 0.25)) { swapBlur = 12 }
-        Task {
-            try? await Task.sleep(nanoseconds: 260_000_000)
-            guard !Task.isCancelled else { swapBlur = 0; return }
-            shownMac = target
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            guard !Task.isCancelled else { swapBlur = 0; return }
-            withAnimation(.spring(duration: 0.5, bounce: 0.12)) { swapBlur = 0 }
         }
     }
 
@@ -298,13 +256,8 @@ extension VirtualMac {
 /// The picture of the Mac, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
-    /// How far the machine swap has blurred the picture and its titles. The glow under the
-    /// picture fades with it — the old screen's light out, the next one's in.
-    var swapBlur: CGFloat = 0
     /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
     let zoomingID: UUID?
-    /// The namespace the flying picture and this one are matched under.
-    let bootNS: Namespace.ID
     let jitReady: Bool
     let start: () -> Void
     let turnOnJIT: () -> Void
@@ -338,9 +291,6 @@ private struct MacHero: View {
                         .padding(.horizontal, 5)
                         .padding(.top, 3)
                 }
-                // The machine swap blurs the picture and its titles only: a blur out, the
-                // next Mac in while nothing can be read, and a blur in.
-                .blur(radius: swapBlur)
             }
             .buttonStyle(.plain)
             if let pausedAt {
@@ -423,20 +373,23 @@ private struct MacHero: View {
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
         // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
         // than a halo round it. A screen too dark to throw light draws none: a dark halo over
-        // a pale card would read as a shadow. It fades with the swap's blur, out with the old
-        // screen's light and in with the next one's.
+        // a pale card would read as a shadow.
         .background {
             if !DeskGlow.throwsNoLight(average) {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .fill(average.opacity(0.2))
                     .blur(radius: 34)
                     .padding(-24)
-                    .opacity(1 - min(swapBlur / 12, 1))
             }
         }
-        // A start's flying picture is matched to this one: the copy at the root takes this
-        // place's geometry and grows to the screen from it.
-        .matchedGeometryEffect(id: "boot preview", in: bootNS)
+        // The start's flying copy leaves from exactly this rectangle (RootView reads the
+        // preference): the same picture at the same corner radius, nothing re-laid out.
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: PreviewFrameKey.self,
+                                       value: [mac.id: proxy.frame(in: .global)])
+            }
+        }
         .accessibilityHidden(true)
         .task(id: "\(mac.id)-\(previewStamp)") {
             // The same light drives the app's accent: record it, so every page and the next

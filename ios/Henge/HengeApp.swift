@@ -61,6 +61,9 @@ struct RootView: View {
     @State private var zoomOut = false
     @State private var pageHidden = false
     @State private var zoomImage: UIImage?
+    /// Where each hero picture sits in the window, in global points: the start's flying
+    /// copy leaves from exactly that rectangle, corner radius and all.
+    @State private var previewFrames: [UUID: CGRect] = [:]
     @State private var tab = Tab.macs
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -70,8 +73,6 @@ struct RootView: View {
     /// The highlight capsule slides between tabs with matched geometry, and a drag maps
     /// its position to a tab through the pill row's width.
     @Namespace private var pillNamespace
-    /// The start's flying preview and the hero's are matched under one namespace.
-    @Namespace private var bootNamespace
     @State private var pillWidth: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -111,17 +112,25 @@ struct RootView: View {
             if let running {
                 SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
-                    // The session blurs in over the page it starts from (the macSwap
-                    // transition), and blurs back out into it when it closes — state-driven,
-                    // so a mid-flight update can only snap to the end, never freeze halfway.
+                    // With no preview to fly, the session blurs in over the page (the
+                    // macSwap transition); a start with one hands over on the preview's
+                    // black. Closing blurs it back out into the page — state-driven, so a
+                    // mid-flight update can only snap to the end, never freeze halfway.
                     .transition(reduceMotion ? .opacity : .macSwap)
                     .blur(radius: sessionDown ? 16 : 0, opaque: true)
                     .opacity(sessionDown ? 0 : 1)
                     .scaleEffect(sessionDown ? 0.96 : 1)
             }
         }
-        .animation(reduceMotion ? nil : DeskMotion.swap, value: running == nil)
+        // No animation here on `running`: the session's opening and closing are driven by
+        // state (startMac, closeSession), and an animation on the whole stack would also
+        // crossfade the black the start's preview ends on.
         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
+        .onPreferenceChange(PreviewFrameKey.self) { frames in
+            // Where the hero's pictures sit: the start's flying copy leaves from exactly
+            // these rectangles. Frames are kept for Macs that are off screen.
+            for (id, frame) in frames where frame.width > 0 { previewFrames[id] = frame }
+        }
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -167,7 +176,7 @@ struct RootView: View {
     /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id, bootNS: bootNamespace,
+            page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install), .install)
@@ -208,11 +217,14 @@ struct RootView: View {
     /// from its place in the card to cover the screen — same picture, growing out of the
     /// geometry it had — and near the end blurs into black. Then the session takes over,
     /// black with "Mac is starting". Nothing covers the page but the flying preview itself.
-    /// Without a preview to fly, or with Reduce Motion, the session opens at once.
+    /// Without a preview to fly, or with Reduce Motion, the session opens with its blur-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil, bootZoom == nil else { return }
         zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-        guard !reduceMotion, zoomImage != nil else { running = mac; return }
+        guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else {
+            withAnimation(reduceMotion ? nil : DeskMotion.swap) { running = mac }
+            return
+        }
         withAnimation(.easeInOut(duration: 0.7)) {
             bootZoom = mac
             pageHidden = true
@@ -220,52 +232,76 @@ struct RootView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
-            withAnimation(.easeIn(duration: 0.6)) { zoomOut = true }
+            zoomOut = true
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 780_000_000)
             guard bootZoom?.id == mac.id else { return }
+            // The black the picture blurred into is on screen: the session opens under it,
+            // and the copy leaves only once the session has drawn its own black, so no
+            // crossfade can show the page between the two.
             running = mac
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
         }
     }
 
-    /// The start's flying preview: matched to the hero's, so on entering it takes that
-    /// place's geometry and grows to the screen, blurring into the black under it.
+    /// The start's flying preview: it leaves from the hero picture's own rectangle in the
+    /// window — the same picture at the same size and corner radius — and grows, without
+    /// ever changing its aspect, until it covers the screen. Its blur and the black over it
+    /// rise as it lands, so the session opens on black.
     @ViewBuilder private var bootZoomOverlay: some View {
-        if let bootZoom, let zoomImage {
-            ZStack {
-                Color.black.opacity(zoomOut ? 1 : 0)
-                GeometryReader { geo in
+        if let bootZoom, let zoomImage, let source = previewFrames[bootZoom.id] {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                // The hero picture's rectangle in this overlay's own space, wherever the
+                // window's safe areas put the overlay's edges.
+                let start = source.offsetBy(dx: -origin.x, dy: -origin.y)
+                let screen = CGRect(origin: .zero, size: geo.size)
+                // However far the picture must grow for both the screen's width and its
+                // height to be covered.
+                let grow = max(screen.width / start.width, screen.height / start.height)
+                ZStack {
                     Image(uiImage: zoomImage)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: zoomOut ? 0 : 18, style: .continuous))
-                        .blur(radius: zoomOut ? 22 : 0, opaque: true)
-                        .matchedGeometryEffect(id: "boot preview", in: bootNamespace)
+                        .frame(width: start.width, height: start.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .blur(radius: zoomOut ? 20 : 0, opaque: true)
+                        .scaleEffect(zoomOut ? grow : 1)
+                        .position(x: zoomOut ? screen.midX : start.midX,
+                                  y: zoomOut ? screen.midY : start.midY)
+                        // One motion, from the picture's place to the screen. The picture's
+                        // frame is fixed at its own size, so nothing re-lays itself out
+                        // inside the zoom.
+                        .animation(.easeInOut(duration: 0.55), value: zoomOut)
+                    Color.black
+                        .opacity(zoomOut ? 1 : 0)
+                        .animation(.easeIn(duration: 0.3).delay(0.2), value: zoomOut)
                 }
-                .ignoresSafeArea()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+            // It takes the hero's place in the same frame, at the same picture: no fade,
+            // which would let the page show through the zoom.
+            .transition(.identity)
         }
     }
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
-    /// spring the Home page arrives with. It used to scale from 98% anchored at the top as
-    /// well, which pulled the page's bottom edge up for the whole spring: the bottom of the
-    /// interface was missing until the animation ended.
+    /// spring the Home page arrives with, and comes up from 98% while it does. The scale is
+    /// anchored at the bottom: anchored at the top, it pulled the page's bottom edge up for
+    /// the whole spring, and the bottom of the interface was missing until it ended.
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
             // The page fills its slot before the fade, so the layer always has the whole
             // page's bounds.
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(tab == t ? 1 : 0)
+            .scaleEffect(tab == t ? 1 : 0.98, anchor: .bottom)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
             .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
@@ -277,20 +313,15 @@ struct RootView: View {
     /// that page's navigation bar — the back button with it — so it stands down.
     private var edgeCovered: Bool { pushed[tab] ?? false }
 
-    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour runs
-    /// from full at the very top to nothing at the edge's bottom, and under it one blur
-    /// whose *radius* falls with the mask the whole way down to zero — not a stack of
-    /// materials, which stacked up into a wide gray slab, and not a colour that holds solid
-    /// halfway and then cuts. Content sliding under the pill dissolves into the page.
-    /// iPad only: the iPhone's pill sits below the pages, over nothing.
+    /// The scroll edge under the pill: the page's own colour runs from full at the very top
+    /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
+    /// the page. The gradient alone shades it; there is no blur. iPad only: the iPhone's
+    /// pill sits below the pages, over nothing.
     private var scrollEdge: some View {
-        ZStack {
-            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0, gone: 0.92))
-            LinearGradient(stops: [
-                .init(color: Desk.page, location: 0),
-                .init(color: Desk.page.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-        }
+        LinearGradient(stops: [
+            .init(color: Desk.page, location: 0),
+            .init(color: Desk.page.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
         .frame(height: 96)
         .frame(maxWidth: .infinity)
         .ignoresSafeArea(edges: .top)
@@ -374,6 +405,14 @@ struct RootView: View {
         // Flush with the safe-area top, so it sits on the same line as iPadOS's own top
         // controls (the Stage Manager window buttons).
         .padding(.horizontal, 16)
+    }
+}
+
+/// Where a Mac's hero picture sits in the window, for the start's flying copy.
+struct PreviewFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 

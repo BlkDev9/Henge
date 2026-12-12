@@ -6,14 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The action buttons take the tab pill's palette, and the tab switch no longer lifts the page's bottom
+### The action buttons take the tab pill's palette, and the tab pages come up whole
 - `DeskButtonStyle` — Start, Resume, Install, Download and Install, Turn On JIT, Back — takes the
   tab pill's palette: a thin-material background, a 24% accent tint, and `Desk.accentLight` for
   the label instead of white on solid blue (`ios/Henge/Theme.swift`).
-- A tab's page no longer scales to 98% from its top while it fades. That scale pulled the page's
-  bottom edge up for the length of the spring, so the bottom of the interface was cut off for an
-  instant and appeared when the animation ended. The spring fade stays
+- A tab's page comes up from 98 % again as it fades in, anchored at its bottom instead of its
+  top: anchored at the top, the scale pulled the page's bottom edge up for the whole spring,
+  and the bottom of the interface was missing until the animation ended
   (`ios/Henge/HengeApp.swift`).
+- The scroll edge under the tab pill is the page's gradient alone. Its variable blur is gone,
+  and with it the helper that drew it (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- `Desk.accentLight` keeps its light value on the dark page and goes deep on the light one,
+  so accent text, the chosen tab's label and the buttons' labels read on the pale page
+  instead of nearly matching it (`ios/Henge/Theme.swift`).
 - `host/dt_fixup.c` declares `adt_node_name` with the helpers at the top, so the new
   `createDisplayAttributes` walk can call it before its definition and the build passes.
 
@@ -22,10 +27,17 @@ Every change keeps its original author in the git history.
   killed the page behind it. The opening is the launcher's now
   (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`): the page blurs out and scales
   down, and the hero's preview flies from its own place in the card — same picture, same
-  corner radius, matched geometry — to cover the screen, blurring into black on the way.
+  corner radius — to cover the screen, blurring into black on the way.
   Then the session takes over, black, and "Mac is starting" appears over it — the subtext
   about CPUs working is gone. Without a preview to fly, or with Reduce Motion, the session
-  opens at once. The page unblurs as the session closes over it.
+  opens with its own blur-in. The page unblurs as the session closes over it.
+- The flying copy is the hero picture's measured rectangle in the window, and it keeps its
+  own aspect as it grows until it covers the screen; its blur and a black over it rise as
+  it lands, and the session appears under the black with no crossfade of its own. The old
+  copy re-laid itself out inside a full-screen frame, and a second movement came in from
+  the screen's left (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
+- Choosing another Mac swaps the hero at once. The blur-out started after the choice, so
+  the new data had already changed behind it (`ios/Henge/HomeView.swift`).
 - The boot framebuffer picture (which only ever held the progress bar) and the fake Apple
   logo over it are gone (`ios/Henge/BootDisplay.swift`). When the GPU draws its first
   frames, the veil and the screen fade over each other into the live Mac, with no cut

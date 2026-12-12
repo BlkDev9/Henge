@@ -122,21 +122,23 @@ extension Desk {
         }
         return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
     }
-    /// The accent for tints and text: lighter on the dark page, deeper on the light one,
-    /// in the glow's hue — a plain grey when the glow names no hue.
+    /// The accent for tints and text: light on the dark page, deep on the light one, in the
+    /// glow's hue — a plain grey when the glow names no hue. The light value used to keep
+    /// almost the dark one's brightness, so accent text, the chosen tab's label and the
+    /// buttons' labels sat pale on the pale page and could not be read.
     static var accentLight: Color {
         let parts = DeskGlow.parts(in: DeskGlow.shared.color)
         if parts.saturation < 0.12 {
             return Color(UIColor { style in
                 style.userInterfaceStyle == .dark
                     ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
-                    : UIColor(hue: 0, saturation: 0, brightness: 0.55, alpha: 1)
+                    : UIColor(hue: 0, saturation: 0, brightness: 0.45, alpha: 1)
             })
         }
         return Color(UIColor { style in
             style.userInterfaceStyle == .dark
                 ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
-                : UIColor(hue: parts.hue, saturation: 0.87, brightness: 0.92, alpha: 1)
+                : UIColor(hue: parts.hue, saturation: 0.9, brightness: 0.52, alpha: 1)
         })
     }
     /// The accent washed, as the cards' tints take it.
@@ -349,49 +351,6 @@ struct StatusOverlay: View {
             .offset(y: -lift)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// A backdrop blur whose radius is driven by a grayscale mask: white blurs at the full
-/// radius, black not at all. `UIBlurEffect` keeps the variable-radius effect to itself;
-/// Henge is sideloaded, so it is reached through its selector, and where the OS does not
-/// answer the view is simply nothing (a colour gradient alone still draws over it).
-struct VariableBlurView: UIViewRepresentable {
-    let radius: Double
-    let mask: UIImage
-
-    func makeUIView(context: Context) -> UIVisualEffectView {
-        UIVisualEffectView(effect: UIBlurEffect.variableBlur(radius: radius, imageMask: mask))
-    }
-
-    func updateUIView(_ view: UIVisualEffectView, context: Context) {}
-}
-
-extension VariableBlurView {
-    /// A vertical mask for the blur: full radius down to `solid`, falling away to nothing
-    /// by `gone`, so the blur's radius itself tapers to zero instead of a band of it.
-    static func verticalMask(solid: CGFloat, gone: CGFloat) -> UIImage {
-        let size = CGSize(width: 16, height: 256)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
-            let colors = [UIColor.white.cgColor, UIColor.white.cgColor, UIColor.black.cgColor]
-            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
-                                      colors: colors as CFArray,
-                                      locations: [0, solid, gone])!
-            ctx.cgContext.drawLinearGradient(gradient, start: .zero,
-                                             end: CGPoint(x: 0, y: size.height), options: [])
-        }
-    }
-}
-
-extension UIBlurEffect {
-    /// `effectWithVariableBlurRadius:imageMask:`, answered through its selector: the mask's
-    /// luminance is the blur's radius, white to `radius` and black to nothing.
-    static func variableBlur(radius: Double, imageMask: UIImage) -> UIBlurEffect? {
-        let type = (@convention(c) (AnyClass, Selector, Double, UIImage) -> UIBlurEffect).self
-        let selector = NSSelectorFromString("effectWithVariableBlurRadius:imageMask:")
-        guard responds(to: selector) else { return nil }
-        let method = unsafeBitCast(UIBlurEffect.method(for: selector), to: type)
-        return method(self, selector, radius, imageMask)
     }
 }
 
