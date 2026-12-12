@@ -442,7 +442,11 @@ struct SessionView: View {
             } else {
                 let width = full.width - 16
                 let height = width / aspect
-                screen = CGRect(x: 8, y: insets.top + 6, width: width, height: height)
+                // Upright, the screen sits in the middle of the window; while the keyboard
+                // is up it stays near the top, where the keyboard cannot cover it. The
+                // controls and the room below follow the screen either way.
+                let y = typing ? insets.top + 6 : (full.height - height) / 2
+                screen = CGRect(x: 8, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
                 toolsY = screen.maxY + 10
@@ -472,8 +476,7 @@ struct SessionView: View {
             }
             .padding(.horizontal, 22)
             .frame(width: layout.pad.width, height: 54)
-            .background(Desk.card, in: Capsule())
-            .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
+            // No capsule behind the row: upright, the tools sit on the page itself.
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
