@@ -351,12 +351,20 @@ private struct MacHero: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: mac.id) {
+        .task(id: previewStamp) {
             // The same light drives the app's accent: record it, so every page and the next
-            // opening take this screen's hue.
+            // opening take this screen's hue. Keyed on the picture's own stamp, so a new
+            // frame a session saved is measured too.
             guard let cg = image?.cgImage, let measured = MacPreview.average(colorIn: cg) else { return }
             DeskGlow.shared.set(measured)
         }
+    }
+
+    /// When the preview picture was last written: a session saving a new frame changes it,
+    /// and that is what the glow's task watches.
+    private var previewStamp: TimeInterval {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: MacPreview.file(for: mac).path)
+        return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     }
 }
 

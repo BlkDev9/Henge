@@ -91,6 +91,17 @@ final class DeskGlow: ObservableObject {
         UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
         return (hue, saturation, brightness)
     }
+
+    /// Measures the Mac's preview picture and records it. Called before anything is drawn
+    /// (at launch), so the first frame is already in the screen's hue instead of switching
+    /// into it after the hero loads.
+    static func measure(_ mac: VirtualMac?) {
+        guard let mac,
+              let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+              let cg = image.cgImage,
+              let measured = MacPreview.average(colorIn: cg) else { return }
+        shared.set(measured)
+    }
 }
 
 extension Desk {

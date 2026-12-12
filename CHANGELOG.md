@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The touch screen's Scan Time element declared a range of 0..-1
+- Port 2's touch-screen face declares a Scan Time element (HID usage 0x56) as a 16-bit
+  field whose logical maximum was written with the two-byte encoding: 0xffff there
+  sign-extends to -1, so the element's logical range was 0..-1, which a HID parser
+  rejects or clamps -- on the one descriptor the event driver reads before it will
+  adopt a screen. Port 4's descriptor has no Scan Time at all, so it never showed the
+  same trouble. The maximum is now declared in the four-byte form, 0..65535, which the
+  field's own 16 bits can carry every value of: the report already truncates the
+  sample to 16 (`devices/xhci.c`).
+- The descriptor is 677 bytes now, still under endpoint 0's 2048-byte reply, which the
+  build-time assert checks; the comments and the test that named 675 follow it
+  (`tests/test_usb_touchscreen.c`).
+
 ### Launch died reading the screen's glow, and the scene configuration line was its last
 - The crash at launch whose last line was `scene configuration asked for role
   UIWindowSceneSessionRoleApplication` was the new accent at work: `DeskGlow`'s own
@@ -16,6 +29,13 @@ Every change keeps its original author in the git history.
   (`ios/Henge/Theme.swift`).
 
 ### The accent takes the screen's light, and the glow is brighter
+- The Start, Install, Resume and Turn On JIT buttons take the accent through
+  `DeskButtonStyle`, but the recorded light only reached them after the hero had loaded
+  its picture: the first frame drew the old value, and a new frame a session saved was
+  never measured again. The launch now measures the last-used Mac's preview before
+  anything is drawn, and the hero's recording task watches the picture's own stamp
+  instead of the Mac's identity, so a new frame is measured too
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
 - The hero's glow is stronger: the last frame's average colour fills wider and brighter
   behind the picture (0.2, spread further, `ios/Henge/HomeView.swift`).
 - The app's accent is that light now: its hue, at the depth the fixed blue had

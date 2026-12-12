@@ -16,6 +16,11 @@ struct HengeApp: App {
         HardwareShortcutMapper.migrateSettings()
         HengeLog.logFootprint("app-launch")
         JITBootstrap.noteLaunchState()
+        // The screen's light drives the accent: measure the last-used Mac's preview here,
+        // before anything is drawn, so the first frame is already in its hue.
+        DeskGlow.measure(Machines.shared.all.max {
+            ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added)
+        })
         HengeLog.log("app", "increased memory limit: \(Entitlements.increasedMemory ? "yes" : "no"); extended addressing: \(Entitlements.extendedAddressing ? "yes" : "no"); limit \(Entitlements.memoryLimitAtLaunch >> 20) MB")
         // Without the guard, a brk no debugger answers kills the app instead of failing.
         JITBootstrap.installTrapGuard()
