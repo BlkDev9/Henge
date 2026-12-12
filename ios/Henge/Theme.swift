@@ -343,49 +343,6 @@ struct StatusOverlay: View {
     }
 }
 
-/// A backdrop blur whose radius is driven by a grayscale mask: white blurs at the full
-/// radius, black not at all. `UIBlurEffect` keeps the variable-radius effect to itself;
-/// Henge is sideloaded, so it is reached through its selector, and where the OS does not
-/// answer the view is simply nothing (a colour gradient alone still draws over it).
-struct VariableBlurView: UIViewRepresentable {
-    let radius: Double
-    let mask: UIImage
-
-    func makeUIView(context: Context) -> UIVisualEffectView {
-        UIVisualEffectView(effect: UIBlurEffect.variableBlur(radius: radius, imageMask: mask))
-    }
-
-    func updateUIView(_ view: UIVisualEffectView, context: Context) {}
-}
-
-extension VariableBlurView {
-    /// A vertical mask for the blur: full radius down to `solid`, falling away to nothing
-    /// by `gone`, so the blur's radius itself tapers to zero instead of a band of it.
-    static func verticalMask(solid: CGFloat, gone: CGFloat) -> UIImage {
-        let size = CGSize(width: 16, height: 256)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
-            let colors = [UIColor.white.cgColor, UIColor.white.cgColor, UIColor.black.cgColor]
-            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
-                                      colors: colors as CFArray,
-                                      locations: [0, solid, gone])!
-            ctx.cgContext.drawLinearGradient(gradient, start: .zero,
-                                             end: CGPoint(x: 0, y: size.height), options: [])
-        }
-    }
-}
-
-extension UIBlurEffect {
-    /// `effectWithVariableBlurRadius:imageMask:`, answered through its selector: the mask's
-    /// luminance is the blur's radius, white to `radius` and black to nothing.
-    static func variableBlur(radius: Double, imageMask: UIImage) -> UIBlurEffect? {
-        let type = (@convention(c) (AnyClass, Selector, Double, UIImage) -> UIBlurEffect).self
-        let selector = NSSelectorFromString("effectWithVariableBlurRadius:imageMask:")
-        guard responds(to: selector) else { return nil }
-        let method = unsafeBitCast(UIBlurEffect.method(for: selector), to: type)
-        return method(self, selector, radius, imageMask)
-    }
-}
-
 /// Labelled the way the page's other headings are.
 struct DeskHeading: View {
     let title: String

@@ -37,29 +37,19 @@ Every change keeps its original author in the git history.
   and leaves only once it is gone, whatever closed it
   (`ios/Henge/HengeApp.swift`).
 
-### The scroll edge fades the whole way down
-- The scroll edge under the tab pill was four stacked material layers, which read as a
-  wide gray slab, and the colour that replaced them held solid halfway and then cut. Both
-  run the full height now (`VariableBlurView`, `ios/Henge/HengeApp.swift`,
-  `ios/Henge/Theme.swift`): one variable-radius backdrop blur — `UIBlurEffect`'s private
-  variable-radius effect — with its mask at the full radius at the very top and falling to
-  zero at the edge's bottom, and the page's own colour gradient over it, 100 % at the top
-  to 0 at the bottom, no plateau. Nothing stacks, nothing lightens, no hard cut. The
-  private selector is guarded: where the OS does not answer, the edge is the colour
-  gradient alone.
+### The scroll edge is the page's colour alone
+- The scroll edge under the tab pill tried materials, then one variable-radius backdrop
+  blur under a colour gradient — every blur read as a wide gray slab over the black page.
+  It is the gradient alone now (`ios/Henge/HengeApp.swift`): the page's own colour, 100 %
+  at the very top to 0 at the edge's bottom, so content sliding under the pill dissolves
+  into the page. Nothing lightens, no hard cut.
 
-### Switching Macs blurs the picture and titles, not the block
-- Picking another Mac in Other Macs was a hard cut of the whole hero, and the swap that
-  replaced it froze halfway: it was a removal/insertion transition, and any update landing
-  during it — the glow the new Mac's preview records into `DeskGlow`, which the app's root
-  observes, re-renders the page mid-animation — interrupted the spring and left the block
-  dark and half-faded on the page. The blur is scoped now
-  (`ios/Henge/HomeView.swift`): only the hero's preview and its titles (name, summary,
-  version line) blur-switch — blur out 0.25 s, the next Mac's in while nothing can be read,
-  unblur into place — while the tiles, the other Macs list and the Start button follow the
-  live choice at once, and the glow under the preview fades out with the old screen's
-  light and in with the next's. State-driven, so an interrupt can only snap to an end
-  state, never freeze. Reduce Motion swaps at once.
+### Switching Macs swaps without an animation
+- Picking another Mac in Other Macs was a hard cut of the whole hero, and the blur swap
+  that replaced it — whole block, then picture and titles only — read as everything
+  darkening mid-swap, and fought the glow the new Mac's preview records into `DeskGlow`.
+  The blur is gone (`ios/Henge/HomeView.swift`): the hero, its titles and the rest of the
+  block change at once, and the app's recolour follows the screen as before.
 
 ### The settings' notes keep off the line above them
 - A note that followed a divider — the second caption in the Mouse and Trackpad and

@@ -290,6 +290,7 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
    board and product entries. Returns bytes consumed, 0 on error.
    apply=0 only measures the node: the same walk checks a candidate root before
    anything is written to it. */
+static const char *adt_node_name(const uint8_t *p, uint64_t avail);
 static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, int apply, int parent_is_product) {
     if (depth > 64 || avail < 8) return 0;
     uint32_t nprop = le32(p), nchild = le32(p + 4);

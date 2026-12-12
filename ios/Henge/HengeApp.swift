@@ -274,20 +274,16 @@ struct RootView: View {
     /// that page's navigation bar — the back button with it — so it stands down.
     private var edgeCovered: Bool { pushed[tab] ?? false }
 
-    /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour runs
-    /// from full at the very top to nothing at the edge's bottom, and under it one blur
-    /// whose *radius* falls with the mask the whole way down to zero — not a stack of
-    /// materials, which stacked up into a wide gray slab, and not a colour that holds solid
-    /// halfway and then cuts. Content sliding under the pill dissolves into the page.
-    /// iPad only: the iPhone's pill sits below the pages, over nothing.
+    /// The scroll edge under the pill: the page's own colour, running from full at the very
+    /// top to nothing at the edge's bottom, so content sliding under the pill dissolves
+    /// into the page. No blur with it — a blur stacked up as a wide gray slab over the
+    /// black page, and the gradient alone reads clean. iPad only: the iPhone's pill sits
+    /// below the pages, over nothing.
     private var scrollEdge: some View {
-        ZStack {
-            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0, gone: 0.92))
-            LinearGradient(stops: [
-                .init(color: Desk.page, location: 0),
-                .init(color: Desk.page.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-        }
+        LinearGradient(stops: [
+            .init(color: Desk.page, location: 0),
+            .init(color: Desk.page.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
         .frame(height: 96)
         .frame(maxWidth: .infinity)
         .ignoresSafeArea(edges: .top)
