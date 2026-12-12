@@ -85,11 +85,13 @@ jobs:
                             r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes)')
           chosen = [(a, n) for a, n in syms if want.search(n)]
           print('chosen functions: %d' % len(chosen))
+          # Apple's llvm-objdump takes --disassemble-symbols (it dropped
+          # --start-address/--stop-address); one symbol per call, cold fragments
+          # included, so the whole function's reads come out.
           for a, n in chosen:
-              nxt = next((a2 for a2, _ in syms if a2 > a), a + 0x1000)
-              print('\n===== %s (0x%x .. 0x%x) =====' % (n, a, nxt))
+              print('\n===== %s (0x%x) =====' % (n, a))
               out = subprocess.run(['xcrun', 'llvm-objdump', '-d',
-                                    '--start-address', hex(a), '--stop-address', hex(nxt), 'vma2.bin'],
+                                    '--disassemble-symbols=' + n, 'vma2.bin'],
                                    capture_output=True, text=True)
               print(out.stdout)
               if out.stderr.strip():
