@@ -36,14 +36,15 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
-        .blur(radius: jit.busy ? 16 : 0)
+        .blur(radius: jit.busy ? 24 : 0)
         .overlay {
             // The helper's connection can hold the app still for seconds while the debugger
-            // attaches: the walkthrough blurs hard under a wheel that keeps turning, instead
-            // of freezing with no word of what is happening. The lines fade with the blur,
+            // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
+            // turning and the two lines naming what is happening. They fade with the blur,
             // in and out.
             if jit.busy {
-                JITConnectingOverlay(status: jit.status ?? "Enabling JIT…")
+                StatusOverlay(title: jit.status ?? "Enabling JIT…",
+                              subtext: "The screen may hold still while the debugger attaches.")
                     .transition(.opacity)
             }
         }
@@ -508,41 +509,3 @@ struct JITSetupFlow: View {
     }
 }
 
-/// Full screen while the JIT helper connects: the page beneath is blurred hard (the caller
-/// does that) and the two lines name what is happening, laid over the blur with no
-/// container of their own. The wheel is UIKit's, which turns on the render server --
-/// SwiftUI's spinner is driven by the app, and the attaching debugger stops the app's own
-/// threads, so it would freeze with everything else.
-struct JITConnectingOverlay: View {
-    let status: String
-
-    var body: some View {
-        VStack(spacing: 22) {
-            ActivityWheel()
-            // Sized like a setup screen's own lines: a large, light header and a smaller
-            // line under it, a little closer together than the reference keeps them.
-            Text(status)
-                .font(.system(size: 34, weight: .medium))
-                .foregroundStyle(Desk.text)
-                .multilineTextAlignment(.center)
-            Text("The screen may hold still while the debugger attaches.")
-                .font(.system(size: 17))
-                .foregroundStyle(Desk.dim)
-                .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct ActivityWheel: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIActivityIndicatorView {
-        let wheel = UIActivityIndicatorView(style: .large)
-        wheel.color = UIColor.label // the accent stays out of it: a plain indicator over the blur
-        wheel.hidesWhenStopped = false
-        wheel.startAnimating()
-        return wheel
-    }
-
-    func updateUIView(_ wheel: UIActivityIndicatorView, context: Context) {}
-}

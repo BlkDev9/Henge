@@ -51,6 +51,9 @@ struct RootView: View {
     @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
+    /// The session blurred out and ready to leave: closing drives the blur-out with state,
+    /// because a removal transition froze halfway whenever another update landed during it.
+    @State private var sessionDown = false
     @State private var tab = Tab.macs
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -82,24 +85,29 @@ struct RootView: View {
                 }
             }
             .background(Desk.page.ignoresSafeArea())
-            .blur(radius: jit.busy ? 16 : 0)
+            .blur(radius: jit.busy ? 24 : 0)
             .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
             .overlay {
                 // Connecting the JIT helper can hold the app still for seconds while the
-                // debugger attaches: the page blurs hard under a wheel that keeps turning,
-                // and the lines over it fade with the blur, in and out.
+                // debugger attaches: the page blurs hard under a dark wash, a wheel that
+                // keeps turning, and the lines over it fade with the blur, in and out.
                 if jit.busy {
-                    JITConnectingOverlay(status: jit.status ?? "Enabling JIT…")
+                    StatusOverlay(title: jit.status ?? "Enabling JIT…",
+                                  subtext: "The screen may hold still while the debugger attaches.")
                         .transition(.opacity)
                 }
             }
             .allowsHitTesting(!jit.busy)
             if let running {
-                SessionView(mac: running) { self.running = nil }
+                SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
-                    // The session blurs in over the page it starts from, and blurs back
-                    // out into it when it closes — the same swap the Home page's Macs use.
+                    // The session blurs in over the page it starts from (the macSwap
+                    // transition), and blurs back out into it when it closes — state-driven,
+                    // so a mid-flight update can only snap to the end, never freeze halfway.
                     .transition(reduceMotion ? .opacity : .macSwap)
+                    .blur(radius: sessionDown ? 16 : 0, opaque: true)
+                    .opacity(sessionDown ? 0 : 1)
+                    .scaleEffect(sessionDown ? 0.96 : 1)
             }
         }
         .animation(reduceMotion ? nil : DeskMotion.swap, value: running == nil)
@@ -138,7 +146,7 @@ struct RootView: View {
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.
                 guard running != nil else { running = mac; return }
-                running = nil
+                closeSession()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = mac }
             }
         }
@@ -163,6 +171,21 @@ struct RootView: View {
         Binding(get: { pushed[t] ?? false }, set: { pushed[t] = $0 })
     }
 
+    /// Closes the session: the blur-out runs first, and the view leaves once it is gone.
+    /// Left to a removal transition, the close froze halfway whenever another update landed
+    /// during it (the glow a closing Mac records, for one) — state and a timer end at the end.
+    private func closeSession() {
+        guard running != nil, !sessionDown else { return }
+        guard !reduceMotion else { running = nil; return }
+        withAnimation(DeskMotion.swap) { sessionDown = true }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 560_000_000)
+            guard sessionDown else { return }
+            running = nil
+            sessionDown = false
+        }
+    }
+
     /// One tab's page, kept alive so its state survives a switch. It settles in with the
     /// same spring the Home page arrives with, instead of a plain crossfade: the cards
     /// come the last of the way to their place as the tab is chosen, and leave the same way.
@@ -182,26 +205,13 @@ struct RootView: View {
     private var edgeCovered: Bool { pushed[tab] ?? false }
 
     /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour holds
-    /// solid through the pill's zone, then fades out downwards, and the blur's *radius*
-    /// falls off with it — material layers stack over the top, each clearing out one band
-    /// lower down, so the blur is deepest at the top and one layer at the bottom edge,
-    /// letting the blurred content show through where the colour has faded. Every mask
-    /// completes inside the edge, so nothing cuts off hard. Content sliding under the pill
-    /// dissolves into the page. iPad only: the iPhone's pill sits below the pages, over
-    /// nothing.
+    /// solid through the pill's zone, then fades out downwards, and under it one blur whose
+    /// *radius* falls with the mask to zero at the edge's bottom — not a stack of materials,
+    /// which stacked up into a wide gray slab. Content sliding under the pill dissolves into
+    /// the page. iPad only: the iPhone's pill sits below the pages, over nothing.
     private var scrollEdge: some View {
         ZStack {
-            ForEach(0..<4, id: \.self) { layer in
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .mask {
-                        LinearGradient(stops: [
-                            .init(color: .black, location: Double(layer) / 4),
-                            .init(color: .black, location: min(Double(layer + 1) / 4, 0.9)),
-                            .init(color: .clear, location: Double(layer + 1) / 4 + (layer == 3 ? 0 : 0.1)),
-                        ], startPoint: .top, endPoint: .bottom)
-                    }
-            }
+            VariableBlurView(radius: 14, mask: VariableBlurView.verticalMask(solid: 0.4, gone: 0.95))
             LinearGradient(stops: [
                 .init(color: Desk.page, location: 0),
                 .init(color: Desk.page, location: 0.4),

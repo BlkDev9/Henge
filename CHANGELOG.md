@@ -28,9 +28,11 @@ Every change keeps its original author in the git history.
   (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
 
 ### Closing a session is the same swap it opened with
-- Closing the session was a cut: the state change that takes it down ran outside any
-  animation. Every close now runs inside the Mac-swap spring, so the session blurs back
-  out into the page it started from, whatever closed it
+- Closing the session was a cut, and the removal transition that replaced that froze
+  halfway for the same reason the Mac swap did: an update landing mid-flight (the glow a
+  closing Mac records, for one) left the session's ghost hanging over the page. The
+  blur-out is state-driven now: the session blurs back into the page over the swap spring,
+  and leaves only once it is gone, whatever closed it
   (`ios/Henge/HengeApp.swift`).
 
 ### The scroll edge is one blur whose radius tapers to zero
@@ -50,12 +52,16 @@ Every change keeps its original author in the git history.
   (`ios/Henge/HengeApp.swift`).
 
 ### Switching Macs blurs one away and unblurs the next
-- Picking another Mac in Other Macs was a hard cut of the whole hero. The shown Mac's
-  block (hero, its fact tiles, the other-Macs list) is keyed on which Mac it is now, and
-  a change runs a swap transition: the old Mac blurs away at a deep radius while the new
-  one unblurs into place, over a long spring — Reduce Motion keeps a plain crossfade.
-  The swap is a reusable transition (`AnyTransition.macSwap`,
-  `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+- Picking another Mac in Other Macs was a hard cut of the whole hero, and the swap that
+  replaced it froze halfway: it was a removal/insertion transition, and any update landing
+  during it — the glow the new Mac's preview records into `DeskGlow`, which the app's root
+  observes, re-renders the page mid-animation — interrupted the spring and left the block
+  dark and half-faded on the page. The swap is state-driven now
+  (`ios/Henge/HomeView.swift`): the block blurs away (0.25 s), the next Mac is swapped in
+  while nothing can be read, and it unblurs into place over a longer spring. An interrupt
+  can only snap to an end state, never freeze. Reduce Motion swaps at once. The swap's
+  blur is transparent now, so it no longer smears the cards into a dark plate over the
+  black page (`MacSwapBlur`, `ios/Henge/Theme.swift`).
 
 ### The JIT connection's screen: a hard blur, no card, a plain wheel
 - The JIT connection's overlay dropped its card: the two lines sit wide over the blurred

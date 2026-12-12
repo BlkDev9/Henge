@@ -33,30 +33,40 @@ struct HomeView: View {
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
 
+    /// The swap's states: what the block shows while it is blurred (the Mac that was on
+    /// show, until the swap's quiet moment replaces it), and how blurred it is.
+    @State private var shownMac: VirtualMac?
+    @State private var swapBlur: CGFloat = 0
+    @State private var swapScale: CGFloat = 1
+
+    /// What the block renders: the live choice, except mid-swap, when the frozen Mac shows
+    /// under the blur.
+    private var blockMac: VirtualMac? { swapBlur > 0 ? (shownMac ?? mac) : mac }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 14) {
                     header
                     notices
-                    if let mac {
-                        // The shown Mac's whole block: keyed on which Mac it is, so picking
-                        // another one in Other Macs blurs this one away and unblurs the
-                        // next into place, instead of swapping instantly.
+                    if let blockMac {
+                        // The shown Mac's whole block. A swap blurs this away, swaps the
+                        // next Mac in while nothing can be read, and unblurs it into place.
                         VStack(spacing: 14) {
-                            MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                            MacHero(mac: blockMac, jitReady: jitReady, start: { running = blockMac }, turnOnJIT: { jit.enable() },
                                     jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
                             HStack(spacing: 10) {
-                                FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
-                                FactTile(title: "Last used", value: mac.lastUsedText)
+                                FactTile(title: "Disk", value: ByteText.floored(blockMac.bytesUsed))
+                                FactTile(title: "Last used", value: blockMac.lastUsedText)
                             }
-                            others(besides: mac)
+                            others(besides: blockMac)
                         }
-                        .id(mac.id)
-                        .transition(reduceMotion ? .opacity : .macSwap)
+                        .blur(radius: swapBlur)
+                        .scaleEffect(swapScale)
+                        .transition(.opacity)
                     } else {
                         firstMac
-                            .transition(reduceMotion ? .opacity : .macSwap)
+                            .transition(.opacity)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -65,7 +75,7 @@ struct HomeView: View {
                 .deskColumn()
                 .opacity(arrived ? 1 : 0)
                 .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
-                .animation(reduceMotion ? nil : DeskMotion.appear, value: mac?.id)
+                .animation(reduceMotion ? nil : DeskMotion.appear, value: mac == nil)
             }
             .background(Desk.page)
             // The bar would only ever be an empty slab over the title when this scrolls.
@@ -73,6 +83,16 @@ struct HomeView: View {
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .onChange(of: popToken) { _ in path = NavigationPath() }
             .onChange(of: path.count) { pushed = $0 > 0 }
+            .onChange(of: mac?.id) { _ in
+                guard let target = mac else {
+                    shownMac = nil
+                    swapBlur = 0
+                    swapScale = 1
+                    return
+                }
+                // A swap already under way retargets in place: it unblurs into the newest pick.
+                if swapBlur > 0 { shownMac = target } else { swap(to: target) }
+            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
@@ -136,6 +156,31 @@ struct HomeView: View {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
             commitShown = false
+        }
+    }
+
+    /// The Mac swap, state-driven rather than a transition: the block blurs away, the next
+    /// Mac is swapped in while nothing can be read, and it unblurs into place. A transition
+    /// froze halfway whenever another update landed during it — the glow the new Mac's
+    /// preview records, for one, re-renders the page mid-animation — and the half-frozen
+    /// block stayed dark on the page. State can only ever snap to an end state instead.
+    private func swap(to target: VirtualMac) {
+        guard !reduceMotion else { return } // the block shows the live Mac: already swapped
+        shownMac = blockMac
+        withAnimation(.easeInOut(duration: 0.25)) {
+            swapBlur = 12
+            swapScale = 0.97
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { swapBlur = 0; swapScale = 1; return }
+            shownMac = target
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { swapBlur = 0; swapScale = 1; return }
+            withAnimation(.spring(duration: 0.5, bounce: 0.12)) {
+                swapBlur = 0
+                swapScale = 1
+            }
         }
     }
 

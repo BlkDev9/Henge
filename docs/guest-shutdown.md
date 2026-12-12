@@ -27,9 +27,11 @@ without repeating the debugger handoff. Failed normal boots also release
 their partial machine and allow retry.
 
 The session view removes guest input controls, releases captured input, restores
-normal device sleep and shows a terminal message. `BootDisplay` keeps watching
-the VM state after GPU rendering begins, then removes the last rendered frame
-on both the device and an external display. The stopped card offers **Start
+normal device sleep and shows a terminal message. The session itself watches the VM
+state: `BootDisplay` fades the screen in when the GPU's first frames land (the
+installer's and the external display's screens watch on their own), and when the
+guest stops the last rendered frame is dropped on both the device and an external
+display, leaving black under the terminal card. The stopped card offers **Start
 Mac** and **Close**. A guest restart request automatically starts the next boot;
 closing the session and opening a Mac again also works in the same app process.
 Each successful boot increments a generation counter so the display discards
