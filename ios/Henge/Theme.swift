@@ -246,8 +246,30 @@ enum DeskMotion {
     static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
     /// A panel the user asked for or dismissed: the screen's own furniture moving over.
     static var panel: Animation { .spring(duration: 0.4, bounce: 0.16) }
+    /// The Home page's Mac swapping for another: deeper, so the blur has room to read.
+    static var swap: Animation { .spring(duration: 0.55, bounce: 0.12) }
     /// What each of these becomes when the user asked for less motion.
     static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
+}
+
+/// One half of the Home page's Mac swap: what a block looks like while it is not the
+/// shown Mac (blurred away, a touch smaller) and what it looks like as the shown one.
+struct MacSwapBlur: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: active ? 16 : 0, opaque: true)
+            .opacity(active ? 0 : 1)
+            .scaleEffect(active ? 0.96 : 1)
+    }
+}
+
+extension AnyTransition {
+    /// The shown Mac swapping for another: the old one blurs away, the new one unblurs
+    /// into place. Deep blur with a long ease, not a cut.
+    static var macSwap: AnyTransition {
+        .modifier(active: MacSwapBlur(active: true), identity: MacSwapBlur(active: false))
+    }
 }
 
 /// A session control floating over the Mac's screen: it gives under the finger.

@@ -15,6 +15,9 @@ struct BootDisplay: View {
     @State private var image: CGImage?
     @State private var gpuLive = false
     @State private var stopped = false
+    /// The GPU's first frame fades in over the boot picture instead of cutting to it.
+    @State private var firstFrameIn = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("henge.matchScreenColors") private var matchScreenColors = true
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
 
@@ -22,7 +25,9 @@ struct BootDisplay: View {
         ZStack {
             Color.black
             if !stopped {
-                if !gpuLive {
+                // The boot picture stays under the GPU screen until its first frame has
+                // faded all the way in; hiding it before that would show a black beat.
+                if !gpuLive || !firstFrameIn {
                     if let image {
                         Image(decorative: image, scale: 1).resizable().interpolation(.medium).aspectRatio(contentMode: .fit)
                         if image.height > image.width {
@@ -38,6 +43,7 @@ struct BootDisplay: View {
                 }
                 GPUScreen(display: display, role: role, surface: surface,
                           matchScreenColors: matchScreenColors, brightness: screenBrightness)
+                    .opacity(firstFrameIn ? 1 : 0)
                     .allowsHitTesting(false)
             }
         }
@@ -50,6 +56,7 @@ struct BootDisplay: View {
                 if next != generation {
                     generation = next
                     gpuLive = false
+                    firstFrameIn = false
                     image = nil
                 }
                 if state == 2 || state == 3 {
@@ -61,6 +68,17 @@ struct BootDisplay: View {
                     if !gpuLive && henge_vm_gpu_frames() > 0 {
                         gpuLive = true
                         image = nil
+                        // The first frame would otherwise arrive as a cut: let a few
+                        // frames land, then fade the screen in over the boot picture.
+                        if reduceMotion {
+                            firstFrameIn = true
+                        } else {
+                            Task {
+                                try? await Task.sleep(nanoseconds: 150_000_000)
+                                guard !Task.isCancelled else { return }
+                                withAnimation(.easeInOut(duration: 0.7)) { firstFrameIn = true }
+                            }
+                        }
                     }
                     if !gpuLive { image = Self.snapshot() ?? image }
                 }

@@ -40,15 +40,23 @@ struct HomeView: View {
                     header
                     notices
                     if let mac {
-                        MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
-                                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
-                        HStack(spacing: 10) {
-                            FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
-                            FactTile(title: "Last used", value: mac.lastUsedText)
+                        // The shown Mac's whole block: keyed on which Mac it is, so picking
+                        // another one in Other Macs blurs this one away and unblurs the
+                        // next into place, instead of swapping instantly.
+                        VStack(spacing: 14) {
+                            MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                                    jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                            HStack(spacing: 10) {
+                                FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
+                                FactTile(title: "Last used", value: mac.lastUsedText)
+                            }
+                            others(besides: mac)
                         }
-                        others(besides: mac)
+                        .id(mac.id)
+                        .transition(reduceMotion ? .opacity : .macSwap)
                     } else {
                         firstMac
+                            .transition(reduceMotion ? .opacity : .macSwap)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -57,6 +65,7 @@ struct HomeView: View {
                 .deskColumn()
                 .opacity(arrived ? 1 : 0)
                 .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
+                .animation(reduceMotion ? nil : DeskMotion.appear, value: mac?.id)
             }
             .background(Desk.page)
             // The bar would only ever be an empty slab over the title when this scrolls.

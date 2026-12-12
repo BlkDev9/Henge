@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The session blurs in over the page, and the Mac's first frame fades in
+- Starting a Mac used to cut the session in over the Home page. The session now opens
+  with the Mac-swap transition — the page blurs away as the session unblurs over it,
+  filling the screen — and blurs back out into the page when the session closes, whatever
+  closed it. Reduce Motion keeps a plain crossfade
+  (`ios/Henge/HengeApp.swift`).
+- The Mac's first drawn frame also cut in, dropping the boot logo and progress bar at
+  once. The GPU screen now fades in over the boot picture (0.7 s ease): a few frames land
+  while the boot picture is still there, the live screen comes up over it, and the boot
+  picture only leaves once the fade is done — no black beat between boot and desktop.
+  Reduce Motion goes straight to the frame
+  (`ios/Henge/BootDisplay.swift`).
+
+### Switching Macs blurs one away and unblurs the next
+- Picking another Mac in Other Macs was a hard cut of the whole hero. The shown Mac's
+  block (hero, its fact tiles, the other-Macs list) is keyed on which Mac it is now, and
+  a change runs a swap transition: the old Mac blurs away at a deep radius while the new
+  one unblurs into place, over a long spring — Reduce Motion keeps a plain crossfade.
+  The swap is a reusable transition (`AnyTransition.macSwap`,
+  `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
 ### The JIT connection's screen: a hard blur, no card, a plain wheel
 - The JIT connection's overlay dropped its card: the two lines sit wide over the blurred
   page, which now blurs to a bigger radius (16, from 6) so the frozen state reads at a

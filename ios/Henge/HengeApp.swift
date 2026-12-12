@@ -97,9 +97,12 @@ struct RootView: View {
             if let running {
                 SessionView(mac: running) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
-                    .transition(.opacity)
+                    // The session blurs in over the page it starts from, and blurs back
+                    // out into it when it closes — the same swap the Home page's Macs use.
+                    .transition(reduceMotion ? .opacity : .macSwap)
             }
         }
+        .animation(reduceMotion ? nil : DeskMotion.swap, value: running == nil)
         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
         .task(id: scenePhase) {
