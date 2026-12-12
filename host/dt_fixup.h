@@ -26,8 +26,9 @@
    identifier rewrites the root node's `compatible` list's first entry (and the
    tree's target-type); its family entry is left as the firmware wrote it. A model
    with its own notched panel also gets the product node's display identity
-   (island-notch-location, thin-bezel, display-corner-radius) written there --
-   the values macOS reads for the taller menu bar / Dynamic Island (see
+   (partially-occluded-display, has-round-cornered-mac-display, oled-display,
+   supports-burnin-mitigation) written there -- the values a real notched Mac's
+   tree carries, which macOS reads for the taller menu bar / Dynamic Island (see
    display_identity_prop in dt_fixup.c). */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
                       const char *soc_name, const char *board_id);

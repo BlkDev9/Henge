@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A notched Mac's product node carries what macOS draws the island from
+- The display identity Henge wrote into `/product` was the iPhone's
+  (`island-notch-location`, `thin-bezel`, `display-corner-radius`, from UniXNU's D94AP
+  profile). macOS does not read those for the island. A real Mac17,13's product node
+  (`DeviceTree.k114sap`, macOS 27.2.1) carries `partially-occluded-display = 1` — the
+  camera housing the menu bar wraps and the Dynamic Island sits in — with
+  `has-round-cornered-mac-display`, `oled-display` and `supports-burnin-mitigation` at 1
+  (`host/dt_fixup.c`). A model with a cut-out now gets those four, the occlusion key first;
+  the iPhone keys are rewritten only where a tree already has them.
+- Only one property could ever land: the final ADT's published slack is 64 bytes, which
+  fits one 4-byte property, and the insert also refused a `/product` that is the tree's
+  last node. `room_after` takes up to 160 bytes — the four properties — from the zero
+  padding after the published length, and stops at the first nonzero byte
+  (`host/dt_fixup.c`).
+- Mac17,13 is the 2026 14-inch PROLED XDR M5 Pro, and its own tree names the board
+  `K114sAP` — not the notched 2025 14-inch `J714sap` it claimed (`devices/platform.c`).
+- The tests cover the four keys, their order, and a model with no cut-out; the panel and
+  board tests cover `K114sAP` (`tests/test_dt_fixup.c`, `tests/test_platform.c`). Not run
+  against a guest: a boot's log should say `/product gains partially-occluded-display`,
+  and the taller bar with the island is the check.
+
 ### The action buttons take the tab pill's palette, and the tab pages come up whole
 - `DeskButtonStyle` — Start, Resume, Install, Download and Install, Turn On JIT, Back — takes the
   tab pill's palette: a thin-material background, a 24% accent tint, and `Desk.accentLight` for

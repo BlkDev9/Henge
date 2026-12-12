@@ -257,8 +257,9 @@ static void build_adt(void) {
     a_u32(1); /* one child */
     a_prop("model", "VirtualMac2,1\0", 14);
     a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* scan-found copy: must NOT change */
-    a_u32(1); /* product child: one property */
+    a_u32(2); /* product child: its name and the product name */
     a_u32(0);
+    a_prop("name", "product\0", 8);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
 }
 
@@ -276,43 +277,42 @@ static void test_adt(void) {
     (void)again;
 }
 
-/* A model's own display identity in /product: on a real notched Mac the
-   product node carries island-notch-location (the cut-out height in points),
-   thin-bezel and display-corner-radius as u32/bytes -- the values macOS reads
-   for the taller menu bar / Dynamic Island (UniXNU's D94AP profile carries
-   island-notch-location = 144, thin-bezel = 1, display-corner-radius
-   {55, 1} from a real iPhone tree). The VM firmware's product node carries
-   none of them, so for a notched model they are inserted; a model without a
-   cut-out (the Neo) gains nothing. Mac17,13's cut-out is 370x64 px at 2x,
-   so 32 pt. */
+/* A model's own display identity in /product: a real Mac17,13's product node
+   (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
+   -- the camera housing the menu bar wraps and the island sits in --
+   has-round-cornered-mac-display = 1, oled-display = 1 and
+   supports-burnin-mitigation = 1. The VM firmware's product node carries none
+   of them, so a notched model gains all four. The iPhone's own island keys
+   (island-notch-location and the rest of the D94AP profile) are not inserted:
+   macOS does not read them for the island. A model with no cut-out (the Neo)
+   gains nothing. Mac17,13's cut-out is 370x64 px at 2x, so 32 pt. */
 static void test_adt_display_identity(void) {
     build_adt();
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "J714sap") == 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    CHECK(memmem(adt, apos, "island-notch-location", 21));
-    CHECK(memmem(adt, apos, "thin-bezel", 10));
-    CHECK(memmem(adt, apos, "display-corner-radius", 21));
-    {
-        uint32_t sz = 0;
-        /* island-notch-location lands in /product: find it after product-name. */
-        const uint8_t *hit = NULL;
-        const uint8_t *pn = memmem(adt, apos, "product-name", 12);
-        const uint8_t *in = pn ? memmem(pn, apos - (size_t)(pn - adt), "island-notch-location", 21) : NULL;
+    static const char *const keys[] = {"partially-occluded-display", "has-round-cornered-mac-display",
+                                       "oled-display", "supports-burnin-mitigation"};
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+        /* The four go at the end of the tree, after product-name: the tree grew. */
+        const uint8_t *in = memmem(adt, sizeof adt, keys[k], strlen(keys[k]));
         CHECK(in != NULL);
         if (in) {
-            sz = le32t(in + 32);
-            CHECK(sz == 4);
-            hit = in + 36;
-            CHECK(le32t(hit) == 32); /* 64 px at 2x */
+            CHECK(le32t(in + 32) == 4); /* a u32 */
+            CHECK(le32t(in + 36) == 1); /* all four are 1 */
         }
-        CHECK(hv_dt_fixup_tree(0, apos) == 1); /* held: a second pass adds nothing */
     }
+    CHECK(!memmem(adt, sizeof adt, "island-notch-location", 21)); /* the iPhone's key is not inserted */
+    /* The occlusion key goes first: it is the one that turns the island on. */
+    const uint8_t *occl = memmem(adt, sizeof adt, "partially-occluded-display", 26);
+    const uint8_t *other = memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30);
+    CHECK(occl && other && occl < other);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1); /* held: a second pass adds nothing */
     /* A model with no cut-out gains no display identity. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    CHECK(!memmem(adt, apos, "island-notch-location", 21));
-    CHECK(!memmem(adt, apos, "thin-bezel", 10));
+    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
+    CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the

@@ -64,13 +64,14 @@ static const MacProfile profiles[] = {
    each panel's density; the cut-outs are the measured notches of the panels of that size
    (185 x 32 pt at the panel's 2x, on the 16-inch measured Mac16,7). The board identifiers are
    the target-types those models ship with (libirecovery's table: Mac17,2 is J704ap, the M5 Pro
-   14-inch Mac17,9 is J714sap); Mac17,13 has no entry there yet -- the PROLED XDR M5 Pro board --
-   so it carries the 14-inch M5 Pro board's identifier, the closest known notched panel. */
+   14-inch Mac17,9 is J714sap). Mac17,13 is the 2026 14-inch PROLED XDR M5 Pro, and its own tree
+   (`DeviceTree.k114sap` in macOS 27.2.1) names the board K114sAP -- not the notched 2025
+   J714sap it carried before, which is a different machine. */
 static const MacProfile chosen_profiles[] = {
     {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
     {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
     {"Mac17,5", "MacBook Neo", "Apple A18 Pro", "J700ap", 1, 2408, 1506, 279, 175, 0, 0},
-    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "J714sap", 1, 3024, 1986, 302, 198, 370, 64},
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "K114sAP", 1, 3024, 1986, 302, 198, 370, 64},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
