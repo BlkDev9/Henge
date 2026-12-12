@@ -154,6 +154,87 @@ jobs:
                       out.append(l)
               return out
 
+          def append_pairs(a):
+              # Walk one function tracking register origins the way analyse()
+              # does, but at each append* call record the pairing the driver
+              # publishes: the property-name string (x2, from adrp+add into
+              # __cstring) and which page field fed the value argument(s).
+              # appendNum takes the value in w3, appendBool in w3, appendStr in
+              # x3 (the string), appendSubDict in x3. A page load into that
+              # register -- or an add/sub on it -- names the field.
+              nxt = nxt_text(a)
+              o = to_off(a)
+              if o is None:
+                  return []
+              origin = {'x0': ('this', 0)}
+              pairs = []
+
+              def mem2(op):
+                  m = re.search(r'\[(\w+)(?:, #0x([0-9a-f]+))?\]', op)
+                  if not m:
+                      return None, 0
+                  return m.group(1), int(m.group(2), 16) if m.group(2) else 0
+
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  mn, op = ins.mnemonic, ins.op_str
+                  if mn == 'bl':
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      callee = sym_by_addr.get(int(m.group(1), 16)) if m else None
+                      if callee and 'append' in callee:
+                          nameo = origin.get('x2')
+                          name = None
+                          if nameo and nameo[0] == 'addr':
+                              name = cstr_at(nameo[1])
+                          if name:
+                              pairs.append((name, callee.split('(')[0],
+                                            origin.get('x3'), origin.get('x4')))
+                      for i in range(19):
+                          origin.pop('x%d' % i, None)
+                      continue
+                  if mn == 'adrp':
+                      parts = op.split(', ')
+                      m = re.search(r'0x([0-9a-f]+)', op)
+                      if len(parts) == 2 and m:
+                          origin[norm(parts[0])] = ('addr', int(m.group(1), 16))
+                      continue
+                  if mn == 'mov':
+                      parts = op.split(', ')
+                      if len(parts) == 2:
+                          origin[norm(parts[0])] = origin.get(norm(parts[1]))
+                      continue
+                  if mn in ('add', 'sub') and ', #' in op:
+                      parts = op.split(', ')
+                      if len(parts) == 3:
+                          dst, src = norm(parts[0]), norm(parts[1])
+                          imm = int(parts[2].lstrip('#'), 0)
+                          if mn == 'sub':
+                              imm = -imm
+                          so = origin.get(src)
+                          if so and so[0] == 'addr':
+                              origin[dst] = ('addr', so[1] + imm)
+                          elif so and so[0] == 'deref':
+                              origin[dst] = ('deref', so[1], so[2] + imm)
+                          elif dst == src:
+                              origin.pop(dst, None)
+                      continue
+                  if mn.startswith('ld') or mn.startswith('st'):
+                      base, off = mem2(op)
+                      if base is None:
+                          continue
+                      borig = origin.get(norm(base))
+                      dest = norm(op.split(',')[0].strip().lstrip('['))
+                      if mn.startswith('ld'):
+                          if borig and borig[0] == 'this':
+                              origin[dest] = ('deref', off, 0)
+                          elif borig and borig[0] == 'deref':
+                              origin[dest] = ('page', borig[1], borig[2] + off)
+                          elif borig and borig[0] == 'addr':
+                              origin[dest] = ('val', 0)
+                          else:
+                              origin[dest] = ('val', 0)
+                      continue
+              return pairs
+
           def norm(r):
               return 'x' + r[1:] if len(r) > 1 and r[0] in 'wx' and r[1:].isdigit() else r
 
@@ -308,6 +389,24 @@ jobs:
               _, strs, callees, refs = analyse(a)
               for c in dict.fromkeys(callees):
                   print(c)
+          # The property -> page-field pairing, printed LAST so the readable
+          # tail shows it: which page offset feeds each published property.
+          def fmt(o):
+              if o is None:
+                  return '-'
+              if o[0] == 'page':
+                  return '+0x%x' % o[2]
+              if o[0] == 'addr':
+                  s = cstr_at(o[1])
+                  return '"%s"' % s if s else 'addr'
+              return o[0]
+
+          print('\n===== createDisplayAttributes: property -> page field =====')
+          for a, n in chosen:
+              if 'createDisplayAttributes' not in n or 'destroy' in n:
+                  continue
+              for name, fn, v3, v4 in append_pairs(a):
+                  print('%s (%s) <- %s %s' % (name, fn, fmt(v3), fmt(v4)))
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
