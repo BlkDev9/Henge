@@ -69,10 +69,33 @@ jobs:
       # per-function histogram of the page offsets each function reads.
       - name: Disassemble the attribute functions
         run: |
+          python3 -m pip install --quiet --break-system-packages capstone 2>/dev/null || \
+            python3 -m pip install --quiet --user capstone || true
           python3 - <<'EOF'
-          import re
-          import subprocess
           import collections
+          import re
+          import struct
+          import sys
+
+          from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
+
+          # kdis.py's loader: the kernelcache is one Mach-O; walk LC_SEGMENT_64 to
+          # map vmaddrs onto file offsets.
+          data = open('vma2.bin', 'rb').read()
+          ncmds = struct.unpack_from('<I', data, 16)[0]
+          off = 32
+          segs = []
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', data, off)
+              if cmd == 0x19:
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', data, off + 24)
+                  segs.append((vmaddr, fileoff, filesize))
+              off += size
+
+          def to_off(vmaddr):
+              for a, o, n in segs:
+                  if a <= vmaddr < a + n:
+                      return o + (vmaddr - a)
 
           syms = []
           for line in open('vma2.nm'):
@@ -84,8 +107,6 @@ jobs:
           want = re.compile(r'AppleParavirtDisplay.*(createDisplayAttributes|destroyDisplayAttributes|'
                             r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes|'
                             r'set_digital_out_mode|set_display_device|markExternalPort|teardownSharedState)')
-          # Text only: the _os_log_fmt statics share the function's mangled name and
-          # are data, which objdump refuses to disassemble.
           chosen = [(a, n) for a, typ, n in syms if typ in 'Tt' and want.search(n)]
           print('chosen functions: %d' % len(chosen))
           for _, n in chosen:
@@ -93,26 +114,33 @@ jobs:
           print('createDisplayAttributes symbol hits: %d'
                 % sum(1 for _, _, n in syms if 'createDisplayAttributes' in n))
 
-          # Apple's llvm-objdump takes --disassemble-symbols (it dropped
-          # --start-address/--stop-address). The full disassembly prints first;
-          # the compact analysis at the end is what the failure log shows.
-          def dis(name):
-              # nm prints Mach-O C symbols with an extra leading underscore; the
-              # symbol table's own name has one less.
-              out = subprocess.run(['xcrun', 'llvm-objdump', '-d',
-                                    '--disassemble-symbols=' + name[1:], 'vma2.bin'],
-                                   capture_output=True, text=True)
-              return out.stdout
+          md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+          sym_by_addr = {a: n for a, t, n in syms}
+
+          def dis(a, nxt):
+              o = to_off(a)
+              if o is None:
+                  return ['(vmaddr not in any segment)']
+              out = []
+              for ins in md.disasm(data[o:o + (nxt - a)], a):
+                  text = '%08x  %-8s %s' % (ins.address, ins.mnemonic, ins.op_str)
+                  if ins.mnemonic in ('bl', 'b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'adrp'):
+                      m = re.search(r'0x([0-9a-f]+)', ins.op_str)
+                      if m:
+                          t = int(m.group(1), 16)
+                          if t in sym_by_addr:
+                              text += '   ; ' + sym_by_addr[t]
+                  out.append(text)
+              return out
 
           page_accesses = {}
-          for _, n in chosen:
-              out = dis(n)
-              print('\n===== %s =====' % n)
-              print(out)
-              # Every displacement off a register is a page or struct offset; the
-              # display state page's fields live in 0x0..0x4000.
+          for a, n in chosen:
+              nxt = next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
+              lines = dis(a, nxt)
+              print('\n===== %s (0x%x) =====' % (n, a))
+              print('\n'.join(lines))
               hits = collections.Counter(
-                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', out))
+                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', '\n'.join(lines)))
               page_accesses[n] = {o: c for o, c in hits.items() if 0x60 <= o < 0x4000}
 
           print('\n===== compact analysis: display-page fields each function reads =====')
@@ -121,9 +149,9 @@ jobs:
               hist = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(pa.items()))
               print('%s: %s' % (n, hist or '-'))
           print('\n===== compact analysis: the instructions that touch the page =====')
-          for _, n in chosen:
-              out = dis(n)
-              lines = [l for l in out.splitlines()
+          for a, n in chosen:
+              nxt = next((a2 for a2, t, _ in syms if a2 > a and t in 'Tt'), a + 0x2000)
+              lines = [l for l in dis(a, nxt)
                        if re.search(r'#0x([0-9a-f]+)\]', l)
                        and 0x60 <= int(re.search(r'#0x([0-9a-f]+)\]', l).group(1), 16) < 0x4000]
               if lines:
