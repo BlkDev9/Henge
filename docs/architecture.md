@@ -87,6 +87,12 @@ and gfx register +0x1234 carries two bits per display port naming the
 connection's type, which the driver reads when the negotiated protocol version's
 feature list allows it (byte +0x31 of `getAPVFeaturesForVersion`, set from 0xc8
 up; Henge answers 0xfc). `HV_DISPLAY_EXTERNAL=1` puts the external answer back.
+A model with a screen also carries its own panel (`hv_platform_model_display`): native
+pixels, physical millimetres and the centre top cut-out (notch / Dynamic Island) in
+native pixels. The physical size replaces the 400 mm assumption on the page, and the
+cut-out goes at +0xa10 scaled to the mode, so the built-in answer arrives with the
+geometry the taller menu bar and the island are laid out from; an external display
+and the old driver read zeroes there.
 
 ## The trackpad
 

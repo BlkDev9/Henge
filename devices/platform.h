@@ -67,6 +67,16 @@ int hv_platform_model(HvPlatformId *out, const char *model);
    display behaviour. 0 for the screenless desktops and for anything unknown. */
 int hv_platform_model_has_screen(const char *model);
 
+/* The panel a model identifier ships with, when the machine has its own display: its
+   native pixel size, its physical size in millimetres (what macOS divides by to get
+   the density and the point size), and its centre top cut-out -- the notch (or, on the
+   PROLED XDR models, the Dynamic Island, whose camera area macOS reports the same way)
+   -- in native pixels. All zeroes for screenless desktops and unknown models. Filled
+   only when the out pointer is non-NULL. */
+void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,
+                               uint32_t *mm_w, uint32_t *mm_h,
+                               uint32_t *cutout_w, uint32_t *cutout_h);
+
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);
 

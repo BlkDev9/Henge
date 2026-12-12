@@ -43,22 +43,30 @@ static size_t serial_value(char c) {
 typedef struct {
     const char *model, *product_name, *soc_name;
     int has_screen; /* the machine has its own display: iMac, MacBook Pro; not Mac mini, Mac Studio */
+    /* The panel that machine ships with: native pixels, physical millimetres and the
+       centre top cut-out (notch / Dynamic Island) in native pixels. All zero on the
+       screenless desktops. */
+    uint32_t px_w, px_h, mm_w, mm_h, cutout_w, cutout_h;
 } MacProfile;
 
 static const MacProfile profiles[] = {
-    {"iMac21,1", "iMac", "Apple M1", 1},
-    {"Mac13,1", "Mac Studio", "Apple M1 Max", 0},
-    {"Macmini9,1", "Mac mini", "Apple M1", 0},
+    {"iMac21,1", "iMac", "Apple M1", 1, 4480, 2520, 644, 362, 0, 0},
+    {"Mac13,1", "Mac Studio", "Apple M1 Max", 0, 0, 0, 0, 0, 0, 0},
+    {"Macmini9,1", "Mac mini", "Apple M1", 0, 0, 0, 0, 0, 0, 0},
 };
 
 /* A model the user can choose in About This Mac, beyond the three the ECID picks from. These are
-   the 2025 M5 laptops: a laptop claims to have its own display, and its chip is the one the model
-   ships with. They are only chosen, never picked from the ECID. */
+   the 2025 M5 laptops and the PROLED XDR one: a laptop claims to have its own display, and its chip
+   is the one the model ships with. They are only chosen, never picked from the ECID. The native
+   pixel sizes are Apple's (the 14-inch panels are 3024 wide; the PROLED XDR one adds the strip
+   above the active area, 1986 tall against 1964) and the millimetres follow at 254 ppi; the
+   cut-outs are the measured notches of the panels of that size (185 x 32 pt at the panel's 2x,
+   on the 16-inch measured Mac16,7). */
 static const MacProfile chosen_profiles[] = {
-    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", 1},
-    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", 1},
-    {"Mac17,5", "MacBook Pro 14-inch (M5)", "Apple M5", 1},
-    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", 1},
+    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", 1, 2560, 1664, 256, 166, 190, 60},
+    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", 1, 2880, 1864, 288, 186, 210, 60},
+    {"Mac17,5", "MacBook Pro 14-inch (M5)", "Apple M5", 1, 3024, 1964, 302, 196, 370, 64},
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", 1, 3024, 1986, 302, 198, 370, 64},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -172,6 +180,31 @@ int hv_platform_model_has_screen(const char *model) {
         for (size_t i = 0; i < counts[set]; i++)
             if (!strcmp(all[set][i].model, model)) return all[set][i].has_screen;
     return 0;
+}
+
+void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,
+                               uint32_t *mm_w, uint32_t *mm_h,
+                               uint32_t *cutout_w, uint32_t *cutout_h) {
+    if (px_w) *px_w = 0;
+    if (px_h) *px_h = 0;
+    if (mm_w) *mm_w = 0;
+    if (mm_h) *mm_h = 0;
+    if (cutout_w) *cutout_w = 0;
+    if (cutout_h) *cutout_h = 0;
+    if (!model || !*model) return;
+    const MacProfile *all[2] = {profiles, chosen_profiles};
+    const size_t counts[2] = {sizeof profiles / sizeof profiles[0], sizeof chosen_profiles / sizeof chosen_profiles[0]};
+    for (int set = 0; set < 2; set++)
+        for (size_t i = 0; i < counts[set]; i++) {
+            if (strcmp(all[set][i].model, model)) continue;
+            if (px_w) *px_w = all[set][i].px_w;
+            if (px_h) *px_h = all[set][i].px_h;
+            if (mm_w) *mm_w = all[set][i].mm_w;
+            if (mm_h) *mm_h = all[set][i].mm_h;
+            if (cutout_w) *cutout_w = all[set][i].cutout_w;
+            if (cutout_h) *cutout_h = all[set][i].cutout_h;
+            return;
+        }
 }
 
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]) {

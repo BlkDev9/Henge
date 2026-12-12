@@ -458,9 +458,18 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
        external answer back. */
     if (board.pvg) {
         int external = getenv("HV_DISPLAY_EXTERNAL") != NULL;
-        hv_pvg_lite_set_builtin_display(!external && hv_platform_model_has_screen(model_id));
+        int builtin = !external && hv_platform_model_has_screen(model_id);
+        /* The model's own panel with it: its native pixels and physical size, and its
+           cut-out (notch / Dynamic Island), so the built-in answer carries the
+           geometry the taller menu bar and the island are laid out from. */
+        uint32_t mpx_w = 0, mpx_h = 0, mmm_w = 0, mmm_h = 0, mcut_w = 0, mcut_h = 0;
+        hv_platform_model_display(model_id, &mpx_w, &mpx_h, &mmm_w, &mmm_h, &mcut_w, &mcut_h);
+        hv_pvg_lite_set_builtin_display(builtin);
+        hv_pvg_lite_set_model_display(builtin ? mpx_w : 0, builtin ? mpx_h : 0,
+                                      builtin ? mmm_w : 0, builtin ? mmm_h : 0,
+                                      builtin ? mcut_w : 0, builtin ? mcut_h : 0);
         fprintf(stderr, "hengevm: display: %s (%s)\n",
-                hv_platform_model_has_screen(model_id) && !external ? "built-in" : "external", model_id);
+                builtin ? "built-in" : "external", model_id);
     }
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id);
     if (dt_fixup_on) hv_dt_fixup_run();

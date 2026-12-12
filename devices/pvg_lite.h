@@ -74,6 +74,12 @@ void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
    pvg_lite.c): for an iMac or MacBook Pro identity, whose machine has its own screen. Set before
    the machine starts. */
 void hv_pvg_lite_set_builtin_display(int builtin);
+/* The model's own panel (devices/platform.h): its native pixel size and physical size,
+   and its centre top cut-out (notch / Dynamic Island) in native pixels. Set before the
+   machine starts, beside the built-in answer above. All zeroes: no panel of its own. */
+void hv_pvg_lite_set_model_display(uint32_t px_w, uint32_t px_h,
+                                   uint32_t mm_w, uint32_t mm_h,
+                                   uint32_t cutout_w, uint32_t cutout_h);
 
 /* Instant resume (host/snapshot.c). State blobs: called with out NULL they return the size needed. */
 size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap);

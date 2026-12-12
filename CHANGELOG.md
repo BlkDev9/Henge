@@ -6,6 +6,54 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### No native title bar anywhere in the shell, and the last Forms are Desk cards
+- The navigation bar never draws over the app's pages any more. The three tab pages hide it
+  entirely — they draw their own titles, and an empty bar was only ever a slab that slid in
+  over them as they scrolled. A page pushed over a tab (this Mac's settings, Keyboard,
+  Engine settings) keeps the bar only as far as it has to: it carries no title and draws no
+  background, so the back chevron and the swipe-back gesture work, and scrolling draws
+  nothing over the page. The pushed pages draw their own title as content instead
+  (`DeskSubtitle`, `deskBarless`, `deskClearBar`, `Desk.contentTop`,
+  `ios/Henge/Theme.swift`, `ios/Henge/MacSettingsView.swift`, `ios/Henge/SettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`).
+- The JIT walkthrough's sheets hide the bar too; its only content was the Close button,
+  which now sits over the page in the session's glass
+  (`ios/Henge/JIT/JITSetupView.swift`).
+- The last two Form pages are Desk cards now, the same row style as every other settings
+  page (the shared row views and `settingsRow` moved from SettingsView.swift into
+  Theme.swift so both can use them): the Keyboard page's three toggles and note, and
+  Engine settings — one card per knob section, each row with the variable's name in small
+  type and what it does beneath, a card for the reset button and the file note. In a Form
+  these were the same shapes the CPU stepper was: elements at the system's own sizes,
+  differently padded from everything around them
+  (`ios/Henge/EngineSettingsView.swift`, `ios/Henge/SettingsView.swift`).
+
+### Tabs that answer, and a JIT connection the screen can survive
+- The Home page's settle-in spring now plays for every tab change instead of the plain
+  crossfade: the page you leave shrinks a little and fades, the one you arrive at settles
+  into place (`ios/Henge/HengeApp.swift`).
+- Each page's title blurs out as its tab leaves and blurs into place as it arrives
+  (`DeskTitleBlur`, `ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`,
+  `ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`).
+- Pressing the tab that is already on pops that page back to its top: Home and Settings keep
+  their own NavigationStack paths, and a second press of the pill clears them
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/SettingsView.swift`;
+  the Engine settings link became a value-based push so it pops too).
+- A guest starts with the controls hidden; the first three starts show the four-finger
+  reveal hint, the way hiding them does. Hiding and showing take the same panel spring in
+  both directions now, whatever asked for the change
+  (`ios/Henge/SessionView.swift`).
+- The JIT helper's connection can hold the app still for seconds while the debugger
+  attaches. Where that begins, the display now blurs under a card naming what is
+  happening, with a wheel that is UIKit's (it turns on the render server, so it keeps
+  turning while the app's own threads are stopped) instead of a silent freeze. It covers
+  the app during an enable at launch and the walkthrough while it is on screen
+  (`ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+- The machine's Processors card is laid out as the Memory card is: the count as the card's
+  figure, the stepper on its own row, the note under it, the card's own padding. The
+  Stepper used to carry the count and the note as its label with 10 points of vertical
+  padding, which cramped both (`ios/Henge/MacSettingsView.swift`).
+
 ### The Sound card is gone, and the build passes again
 - The Sound card and the Sequoia audio view are removed completely: the leftover `soundSection`
   call, the copy-audio-tool code, the audio command strings, and the unused
@@ -285,6 +333,25 @@ Every change keeps its original author in the git history.
   (`host/vm.c`).
 - `tests/test_pvg_mapper.c` checks both answers on the display page and the register for the
   external and built-in settings; `tests/test_platform.c` checks which models have a screen.
+- The built-in answer alone still drew the generic 24 pt menu bar on a notched model
+  (Mac17,13): it says the panel is the machine's own, but the panel itself was still
+  described as a 400 mm sheet at whatever resolution the machine was given, with no
+  cut-out anywhere, so WindowServer had nothing to raise the bar over and no camera
+  area to reserve for the island. Each model with a screen now carries its own panel
+  (`hv_platform_model_display` in `devices/platform.c`: native pixels, physical
+  millimetres at the panel's density, and the centre top cut-out in native pixels --
+  measured on a panel of this size: 370 x 64 px of 3456 x 2234, a 38 pt safe-area
+  inset at the 2056 pt mode) and vm.c hands it to the display beside the built-in
+  answer. On the state page the physical size replaces the 400 mm assumption, so at
+  the panel's native mode macOS works out the real density and the point size the
+  menu bar is measured in, and the cut-out goes at +0xa10, scaled from the panel's
+  native pixels to the mode's: the rectangle the menu bar wraps. An external display
+  and the old driver read zeroes there, as they did before. Not run against a guest:
+  whether the 27-era driver publishes the cut-out from +0xa10 is the next boot's log
+  to say -- `NSScreen.safeAreaInsets` in the guest is the check.
+- `tests/test_platform.c` checks each model's panel; `tests/test_pvg_mapper.c` checks
+  the cut-out on the page (scaled to the mode, centred, at the top), the panel's
+  physical width, and that the external and old-driver answers stay zero.
 
 ### Native touch: each USB phase gets a window that fits an emulated Mac, and names itself
 - The one four-second window over the guest's whole four-phase setup ended healthy negotiations

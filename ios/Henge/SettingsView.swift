@@ -13,8 +13,13 @@ struct HardwareScrollPicker: View {
 }
 
 struct SettingsView: View {
-    private enum Page: Hashable { case keyboard }
+    private enum Page: Hashable { case keyboard, engine }
 
+    /// Whether this tab is the one on: its title blurs in and out as tabs change.
+    var active: Bool = true
+    /// Bumped when the Settings pill is pressed while this tab is on: the stack pops to its top.
+    var popToken: Int = 0
+    @State private var path = NavigationPath()
     @ObservedObject private var jit = JITCoordinator.shared
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
@@ -83,12 +88,13 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 0) {
                     // The title is the page's first row, as on the Home and Install pages, so it
                     // scrolls away with the options and DeskTitle puts it at the same height.
                     DeskTitle("Settings")
+                        .deskTitleBlur(active: active)
                     jitSection
                     memorySection
                     keyboardCard
@@ -106,13 +112,14 @@ struct SettingsView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("")
+            .deskBarless()
             .navigationDestination(for: Page.self) { page in
                 switch page {
                 case .keyboard: KeyboardSettingsView()
+                case .engine: EngineSettingsView()
                 }
             }
+            .onChange(of: popToken) { _ in path = NavigationPath() }
         }
     }
 
@@ -301,9 +308,7 @@ struct SettingsView: View {
             SettingsDivider()
             SettingsNote(performanceNote)
             SettingsDivider()
-            NavigationLink {
-                EngineSettingsView()
-            } label: {
+            NavigationLink(value: Page.engine) {
                 SettingsLinkRow(title: "Engine settings")
             }
             .buttonStyle(.plain)
@@ -358,83 +363,8 @@ struct SettingsView: View {
 }
 
 // MARK: The rows
-
-/// A row that names a value, as a Form's LabeledContent does.
-private struct SettingsValueRow: View {
-    let title: String
-    let value: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.system(size: 16))
-                .foregroundStyle(Desk.dim)
-                .multilineTextAlignment(.trailing)
-        }
-        .settingsRow()
-    }
-}
-
-/// A row that goes somewhere: the same chevron as the Home page's list.
-private struct SettingsLinkRow: View {
-    let title: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Desk.faint)
-        }
-        .settingsRow()
-        .contentShape(Rectangle())
-    }
-}
-
-/// The name above a slider or a segmented picker.
-private struct SettingsRowTitle: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 16))
-            .foregroundStyle(Desk.text)
-    }
-}
-
-/// The small print under a row: the same tone and size as the other pages' notes.
-private struct SettingsNote: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 13))
-            .foregroundStyle(Desk.dim)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 17)
-            .padding(.bottom, 11)
-    }
-}
-
-private struct SettingsDivider: View {
-    var body: some View {
-        Rectangle().fill(Desk.hairline).frame(height: 0.5)
-    }
-}
-
-private extension View {
-    /// One row of a settings card: the 17-point sides and height the Home and Install rows use.
-    func settingsRow() -> some View {
-        padding(.horizontal, 17)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
+// They live in Theme.swift now, so the Engine settings and Keyboard pages (pushed from
+// here) lay their rows out the same way instead of in a Form's own style.
 
 private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.appSwitcher.defaultsKey) private var appSwitcher = false
@@ -442,21 +372,32 @@ private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.spotlight.defaultsKey) private var spotlight = false
 
     var body: some View {
-        Form {
-            Section {
-                Toggle("Control-Tab to switch apps", isOn: $appSwitcher)
-                Toggle("Control-Q to quit the current app", isOn: $quit)
-                Toggle("Control-Space for Spotlight", isOn: $spotlight)
-            } header: {
-                Text("Mac Shortcuts")
-            } footer: {
-                Text("Use Control in place of Command on a physical keyboard. Hold Control and press Tab again to cycle through apps. Add Shift to cycle backwards. iOS may use Control-Space to switch keyboards.")
+        ScrollView {
+            VStack(spacing: 0) {
+                DeskSubtitle("Keyboard")
+                VStack(spacing: 0) {
+                    Toggle("Control-Tab to switch apps", isOn: $appSwitcher)
+                        .font(.system(size: 16))
+                        .settingsRow()
+                    SettingsDivider()
+                    Toggle("Control-Q to quit the current app", isOn: $quit)
+                        .font(.system(size: 16))
+                        .settingsRow()
+                    SettingsDivider()
+                    Toggle("Control-Space for Spotlight", isOn: $spotlight)
+                        .font(.system(size: 16))
+                        .settingsRow()
+                    SettingsDivider()
+                    SettingsNote("Use Control in place of Command on a physical keyboard. Hold Control and press Tab again to cycle through apps. Add Shift to cycle backwards. iOS may use Control-Space to switch keyboards.")
+                }
+                .deskCard()
             }
-            .listRowBackground(Desk.card)
+            .padding(.horizontal, 16)
+            .padding(.top, Desk.contentTop(pushed: true))
+            .padding(.bottom, 24)
+            .deskColumn()
         }
-        .scrollContentBackground(.hidden)
         .background(Desk.page)
-        .navigationTitle("Keyboard")
-        .toolbar(.visible, for: .navigationBar) /* the page it was pushed from hides it */
+        .deskClearBar()
     }
 }

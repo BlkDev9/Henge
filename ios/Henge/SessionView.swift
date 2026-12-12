@@ -137,13 +137,17 @@ struct SessionView: View {
             .ignoresSafeArea()
             .animation(reduceMotion ? nil : DeskMotion.panel, value: chromeMotion)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
-                controlsHidden = false
-                showRevealHint = false
+                withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                    controlsHidden = false
+                    showRevealHint = false
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
                 guard let hidden = note.userInfo?["hidden"] as? Bool, hidden else {
-                    controlsHidden = false
-                    showRevealHint = false
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                        controlsHidden = false
+                        showRevealHint = false
+                    }
                     return
                 }
                 if !controlsHidden { hideControls() }
@@ -433,14 +437,20 @@ struct SessionView: View {
         .tint(Desk.raised)
     }
 
-    /// Hides the session's controls; four fingers on the screen bring them back. The first few times say so.
+    /// Hides the session's controls; four fingers on the screen bring them back. The first
+    /// few times say so. Both ways take the same panel spring, so leaving looks like arriving
+    /// played backwards.
     private func hideControls() {
-        controlsHidden = true
-        typing = false
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+            controlsHidden = true
+            typing = false
+        }
         guard revealHintsShown < 3 else { return }
         revealHintsShown += 1
-        showRevealHint = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { showRevealHint = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { showRevealHint = false }
+        }
     }
 
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
@@ -681,8 +691,15 @@ struct SessionView: View {
         framesOut = 0
         framesIn = 0
         zoomed = false
-        controlsHidden = false
-        showRevealHint = false
+        // A guest starts with the controls out of the way; the first few starts say how
+        // to bring them back, the way hiding them does.
+        controlsHidden = true
+        typing = false
+        if revealHintsShown < 3 {
+            revealHintsShown += 1
+            showRevealHint = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showRevealHint = false }
+        }
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false

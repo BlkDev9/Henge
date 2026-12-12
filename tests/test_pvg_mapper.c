@@ -92,10 +92,25 @@ int main(void) {
     check("the page still names the mode list", v == 1);
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("the page offers the mode ladder", v == 5);
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    check("external display carries no cut-out", v == 0);
+    hv_pvg_lite_set_builtin_display(1);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("the first mode is the native one", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    hv_pvg_lite_set_model_display(3024, 1964, 302, 196, 370, 64);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    check("built-in display carries the cut-out width, scaled to the mode", v == 235); /* 370 of 3024 in 1920 */
+    hv_phys_read(&machine, DPAGE_PA + 0xa14, &v, 4);
+    check("built-in display carries the cut-out height, scaled to the mode", v == 35); /* 64 of 1964 in 1080 */
+    hv_phys_read(&machine, DPAGE_PA + 0xa18, &v, 4);
+    check("the cut-out is centred", v == (1920 - 235) / 2);
+    hv_phys_read(&machine, DPAGE_PA + 0xa1c, &v, 4);
+    check("the cut-out touches the top", v == 0);
+    hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the panel's physical width is on the page", f == 302.0f); }
     hv_pvg_lite_set_builtin_display(0);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);
@@ -114,6 +129,9 @@ int main(void) {
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("the old driver's native mode is the one the ladder's first entry was", v == (uint32_t)(1080 << 16 | 1920));
     unsetenv("HV_DISPLAY_LEGACY");
+    hv_phys_read(&machine, DPAGE_PA + 0xa10, &v, 4);
+    check("the old driver reads no cut-out either", v == 0);
+    hv_pvg_lite_set_model_display(0, 0, 0, 0, 0, 0); /* the next machine starts with no panel of its own */
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("without the legacy name the ladder is back", v == 5);

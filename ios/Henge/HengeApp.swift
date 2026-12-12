@@ -44,6 +44,8 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
     @State private var tab = Tab.macs
+    /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
+    @State private var popToRoot: [Tab: Int] = [:]
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -64,6 +66,17 @@ struct RootView: View {
                 }
             }
             .background(Desk.page.ignoresSafeArea())
+            .blur(radius: jit.busy ? 6 : 0)
+            .animation(reduceMotion ? nil : DeskMotion.panel, value: jit.busy)
+            .overlay {
+                // Connecting the JIT helper can hold the app still for seconds while the
+                // debugger attaches: the page blurs under a wheel that keeps turning.
+                if jit.busy {
+                    JITConnectingOverlay(status: jit.status ?? "Enabling JIT…")
+                        .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(!jit.busy)
             if let running {
                 SessionView(mac: running) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
@@ -114,21 +127,23 @@ struct RootView: View {
     /// The three pages, in one place whether the pill floats over them or sits below them.
     private var pages: some View {
         ZStack {
-            page(HomeView(running: $running, tab: $tab), .macs)
-            page(InstallView(), .install)
-            page(SettingsView(), .settings)
+            page(HomeView(running: $running, tab: $tab, popToken: popToRoot[.macs] ?? 0), .macs)
+            page(InstallView(active: tab == .install), .install)
+            page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// One tab's page, kept alive so its state survives a switch, and faded in when its tab is
-    /// chosen: TabView swaps pages without an animated transaction, so its selection never fades.
+    /// One tab's page, kept alive so its state survives a switch. It settles in with the
+    /// same spring the Home page arrives with, instead of a plain crossfade: the cards
+    /// come the last of the way to their place as the tab is chosen, and leave the same way.
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
             .opacity(tab == t ? 1 : 0)
+            .scaleEffect(tab == t ? 1 : 0.98, anchor: .top)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
-            .animation(reduceMotion ? nil : DeskMotion.panel, value: tab)
+            .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
             .tint(Desk.accentLight)
     }
 
@@ -137,7 +152,13 @@ struct RootView: View {
         HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
                 Button {
-                    withAnimation(reduceMotion ? nil : DeskMotion.panel) { tab = t }
+                    // Pressing the tab already on: back to the top of its page. A new tab:
+                    // over to it, with the settle the pages arrive with.
+                    if tab == t {
+                        popToRoot[t, default: 0] += 1
+                    } else {
+                        withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = t }
+                    }
                 } label: {
                     // One weight for every label: a weight that stepped to semibold on the chosen
                     // tab widened it, and the hidden copy that held the width back made each

@@ -159,6 +159,27 @@ static void test_model_has_screen(void) {
     CHECK(hv_platform_model_has_screen("iPhone18,2"));
 }
 
+/* The panel each model ships with: native pixels, physical millimetres at that
+   density, and the centre top cut-out in native pixels. The screenless desktops
+   have none of it. */
+static void test_model_display(void) {
+    uint32_t px_w = 1, px_h = 1, mm_w = 1, mm_h = 1, cut_w = 1, cut_h = 1;
+    hv_platform_model_display("Mac17,13", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 3024 && px_h == 1986); /* the PROLED XDR panel: 1964 of active area plus the island strip */
+    CHECK(mm_w == 302 && mm_h == 198);   /* at 254 ppi */
+    CHECK(cut_w == 370 && cut_h == 64);  /* the measured notch of a panel this size, in its pixels */
+    hv_platform_model_display("Mac17,5", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 3024 && px_h == 1964);
+    CHECK(cut_w == 370 && cut_h == 64);
+    hv_platform_model_display("Mac13,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac99,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display(NULL, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac17,13", NULL, NULL, NULL, NULL, NULL, NULL); /* no pointers: safe */
+}
+
 static void test_uuid_text(void) {
     HvPlatformId id;
     char text[37];
@@ -183,6 +204,7 @@ int main(void) {
     test_serial_override();
     test_model_choice();
     test_model_has_screen();
+    test_model_display();
     test_uuid_text();
     if (failures) fprintf(stderr, "test_platform: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_platform: all pass\n");

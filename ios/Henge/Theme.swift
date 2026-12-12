@@ -32,6 +32,12 @@ enum Desk {
     /// Install used to sit closer to the pill; all three use this now.
     static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 24 : 24
 
+    /// How far a page's content starts from the top. A tab page keeps the pill's clearance
+    /// here; a pushed page already sits below its bar, and clears the pill on iPad.
+    static func contentTop(pushed: Bool) -> CGFloat {
+        pushed ? (Device.isPad ? pageTop : 8) : pageTop
+    }
+
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
             UIColor(red: CGFloat(c.0) / 255, green: CGFloat(c.1) / 255, blue: CGFloat(c.2) / 255, alpha: 1)
@@ -185,6 +191,58 @@ struct DeskTitle: View {
     }
 }
 
+/// A pushed page's title, drawn as content the way the tab pages draw theirs: the bar
+/// above it stays empty and clear, so scrolling draws no slab over the page and no title
+/// sits in the way of the floating pill.
+struct DeskSubtitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title)
+            .font(.system(.title2, design: .rounded, weight: .bold))
+            .foregroundStyle(Desk.text)
+            .lineLimit(1)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension View {
+    /// A tab page: it draws its own title, so the bar goes away entirely.
+    func deskBarless() -> some View {
+        navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
+            .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// A page pushed over a tab page: the bar comes back only as far as it has to, so the
+    /// back chevron and the swipe-back gesture keep working, but it carries no title and
+    /// draws no background when content scrolls under it.
+    func deskClearBar() -> some View {
+        navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
+    }
+}
+
+/// A page's title arriving with its tab: it blurs into place instead of only fading with
+/// the page under it, and blurs away as the tab leaves.
+struct DeskTitleBlur: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: active ? 0 : 8)
+            .opacity(active ? 1 : 0)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: active)
+    }
+}
+
+extension View {
+    func deskTitleBlur(active: Bool) -> some View { modifier(DeskTitleBlur(active: active)) }
+}
+
 /// A row of a card.
 struct DeskBar: View {
     let fraction: Double
@@ -318,5 +376,86 @@ struct CardButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+    }
+}
+
+// MARK: Settings rows
+// Shared by Settings and the pages pushed from it (Keyboard, Engine settings), so every
+// settings page lays its rows out the same way instead of in a Form's own style.
+
+/// A row that names a value, as a Form's LabeledContent does.
+struct SettingsValueRow: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 16))
+                .foregroundStyle(Desk.dim)
+                .multilineTextAlignment(.trailing)
+        }
+        .settingsRow()
+    }
+}
+
+/// A row that goes somewhere: the same chevron as the Home page's list.
+struct SettingsLinkRow: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Desk.faint)
+        }
+        .settingsRow()
+        .contentShape(Rectangle())
+    }
+}
+
+/// The name above a slider or a segmented picker.
+struct SettingsRowTitle: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 16))
+            .foregroundStyle(Desk.text)
+    }
+}
+
+/// The small print under a row: the same tone and size as the other pages' notes.
+struct SettingsNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(Desk.dim)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 17)
+            .padding(.bottom, 11)
+    }
+}
+
+struct SettingsDivider: View {
+    var body: some View {
+        Rectangle().fill(Desk.hairline).frame(height: 0.5)
+    }
+}
+
+extension View {
+    /// One row of a settings card: the 17-point sides and height the Home and Install rows use.
+    func settingsRow() -> some View {
+        padding(.horizontal, 17)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// The JIT walkthrough: pick a way in, follow its numbered steps, end with JIT on.
@@ -35,6 +36,17 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
+        .blur(radius: jit.busy ? 6 : 0)
+        .overlay {
+            // The helper's connection can hold the app still for seconds while the debugger
+            // attaches: the walkthrough blurs under a wheel that keeps turning, instead of
+            // freezing with no word of what is happening.
+            if jit.busy {
+                JITConnectingOverlay(status: jit.status ?? "Enabling JIT…")
+                    .transition(.opacity)
+            }
+        }
+        .animation(DeskMotion.panel, value: jit.busy)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
             case .success(let url): jit.importPairingFile(url)
@@ -447,11 +459,22 @@ struct JITSetupFlow: View {
                 .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
                 .background(Theme.backdrop)
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Close") { close() }
+        // No navigation bar: it would draw a slab over the page when it scrolls, and its
+        // only content was the Close button, which sits over the page instead.
+        .toolbar(.hidden, for: .navigationBar)
+        .overlay(alignment: .topTrailing) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 34, height: 34)
+                    .background(.thinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Desk.hairline, lineWidth: 0.5))
             }
+            .buttonStyle(DeskToolButtonStyle())
+            .padding(.trailing, 18)
+            .padding(.top, 10)
+            .accessibilityLabel("Close")
         }
     }
 
@@ -482,4 +505,43 @@ struct JITSetupFlow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14).hengeCard()
     }
+}
+
+/// Full screen while the JIT helper connects: the page beneath is blurred (the caller does
+/// that) and a card names what is happening. The wheel is UIKit's, which turns on the
+/// render server -- SwiftUI's spinner is driven by the app, and the attaching debugger
+/// stops the app's own threads, so it would freeze with everything else.
+struct JITConnectingOverlay: View {
+    let status: String
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ActivityWheel()
+            Text(status)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Desk.text)
+                .multilineTextAlignment(.center)
+            Text("The screen may hold still while the debugger attaches.")
+                .font(.system(size: 13))
+                .foregroundStyle(Desk.dim)
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: 330)
+        .hengeCard(high: true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Desk.page.opacity(0.3).ignoresSafeArea())
+    }
+}
+
+private struct ActivityWheel: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIActivityIndicatorView {
+        let wheel = UIActivityIndicatorView(style: .large)
+        wheel.color = UIColor(Desk.accentLight)
+        wheel.hidesWhenStopped = false
+        wheel.startAnimating()
+        return wheel
+    }
+
+    func updateUIView(_ wheel: UIActivityIndicatorView, context: Context) {}
 }

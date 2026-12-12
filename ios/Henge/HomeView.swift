@@ -8,9 +8,12 @@ struct HomeView: View {
     @ObservedObject private var installer = Installer.shared
     @Binding var running: VirtualMac?
     @Binding var tab: RootView.Tab
+    /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
+    let popToken: Int
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
+    @State private var path = NavigationPath()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The page arrives once: cards settle into place with a single spring.
     @State private var arrived = false
@@ -25,7 +28,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 14) {
                     header
@@ -50,9 +53,10 @@ struct HomeView: View {
                 .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
             }
             .background(Desk.page)
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("")
+            // The bar would only ever be an empty slab over the title when this scrolls.
+            .deskBarless()
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
+            .onChange(of: popToken) { _ in path = NavigationPath() }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
@@ -80,6 +84,7 @@ struct HomeView: View {
                 Text("Henge")
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .foregroundStyle(Desk.text)
+                    .deskTitleBlur(active: tab == .macs)
                 Button(action: showCommit) {
                     ZStack(alignment: .leading) {
                         Text(HengeBuild.version).opacity(commitShown ? 0 : 1)

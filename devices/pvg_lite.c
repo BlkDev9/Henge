@@ -179,6 +179,22 @@ static uint32_t display_mm_w, display_mm_h;
    scaling options of a built-in panel, no larger menu bar, no Dynamic Island. */
 static int builtin_display;
 
+/* The model's own panel (hv_platform_model_display): native pixels, physical
+   millimetres and the centre top cut-out in native pixels. Zero until vm.c sets it
+   from the chosen model, before the machine starts. */
+static uint32_t model_px_w, model_px_h, model_mm_w, model_mm_h, model_cut_w, model_cut_h;
+
+void hv_pvg_lite_set_model_display(uint32_t px_w, uint32_t px_h,
+                                   uint32_t mm_w, uint32_t mm_h,
+                                   uint32_t cutout_w, uint32_t cutout_h) {
+    model_px_w = px_w;
+    model_px_h = px_h;
+    model_mm_w = mm_w;
+    model_mm_h = mm_h;
+    model_cut_w = cutout_w;
+    model_cut_h = cutout_h;
+}
+
 void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
 /* The built-in display's signals and the mode ladder are what the 27-era driver reads (they were
@@ -217,6 +233,12 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUT32(0x00, 1);
     uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
     if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
+    /* The model's own panel, when the machine has one (hv_pvg_lite_set_model_display):
+       its physical size replaces the 400 mm assumption, so macOS works the density
+       out of the mode it is given -- at the panel's native pixels that is the real
+       density, which is what makes the menu bar take the taller built-in height. */
+    if (!display_mm_w && !display_mm_h && model_mm_w && model_mm_h)
+        width_mm = model_mm_w, height_mm = model_mm_h;
     PUT32(0x14, height_mm << 16 | width_mm);
     PUT32(0x18, 0x01000100);
     PUT32(0x1c, 0x400);
@@ -260,6 +282,23 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
+    /* The built-in panel's centre top cut-out (notch / Dynamic Island), scaled from the
+       model's native pixels to this mode's pixels: the rectangle the menu bar wraps
+       and the island is drawn in. Only a built-in display has one; the old driver
+       never reads it. measured on the panel of this size: 370 x 64 px of 3456 x 2234. */
+    if (builtin_display && !legacy_display(p) && model_cut_w && model_px_w && model_px_h) {
+        uint32_t cw = (uint32_t)(((uint64_t)model_cut_w * display_w + model_px_w / 2) / model_px_w);
+        uint32_t ch = (uint32_t)(((uint64_t)model_cut_h * display_h + model_px_h / 2) / model_px_h);
+        PUT32(0xa10, cw);
+        PUT32(0xa14, ch);
+        PUT32(0xa18, (display_w - cw) / 2);
+        PUT32(0xa1c, 0);
+    } else {
+        PUT32(0xa10, 0);
+        PUT32(0xa14, 0);
+        PUT32(0xa18, 0);
+        PUT32(0xa1c, 0);
+    }
     d[0xa73] = 1;
     PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */
