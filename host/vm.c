@@ -1073,6 +1073,11 @@ void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
     hv_qos_input(&m);
+    /* In touch screen mode the cursor is the absolute devices': the vertical notch rides the device
+       that put the cursor there, at that place, so scrolling a mouse scrolls in place instead of
+       teleporting the cursor (xhci.c). Only a horizontal notch -- no absolute face declares one --
+       keeps the virtio mouse below. */
+    if (!dx && hv_xhci_scroll_step(board.usb, dx, dy)) return;
     /* The pointer queue orders wheel steps with clicks. A delayed click can hold
        the queue for 50 ms; discard steps older than one wheel interval. */
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

@@ -168,9 +168,12 @@ static const uint8_t pt_config_desc[34] = {
 };
 static const char *const pt_strings[] = {NULL, "Apple Inc.", "HengeVM Touch Screen", "HengeVM"};
 
-/* Port 3: an absolute pointer, QEMU's usb-tablet report without the wheels: three
-   buttons, then X and Y, 0..32767 across the screen. macOS takes any HID pointer with
-   absolute X/Y as one, with no driver. */
+/* Port 3: an absolute pointer, QEMU's usb-tablet report: three buttons, X and Y,
+   0..32767 across the screen, and a wheel. macOS takes any HID pointer with absolute
+   X/Y as one, with no driver. The wheel is there so a hardware wheel can scroll under
+   the pointer this device put there: with the cursor owned by an absolute device, a
+   wheel sent to the virtio mouse instead is scrolling under a pointer another device
+   owns, and the next absolute report teleports it back. */
 
 static const uint8_t ptr_report_desc[] = {
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,       /* usage page (generic desktop), usage (mouse), collection (application) */
@@ -181,6 +184,8 @@ static const uint8_t ptr_report_desc[] = {
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31,       /* X, Y */
     0x15, 0x00, 0x26, 0xff, 0x7f, 0x35, 0x00, 0x46, 0xff, 0x7f, /* 0..32767 */
     0x75, 0x10, 0x95, 0x02, 0x81, 0x02,       /* data, variable, absolute */
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f,       /* wheel, -127..127 */
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xc0, 0xc0,
 };
 
@@ -1353,8 +1358,14 @@ static int pt_build_mouse(HvXhci *x, uint8_t *out) {
     out[3] = (uint8_t)((x->pt_last_x >> 8) & 0x7f);
     out[4] = (uint8_t)(x->pt_last_y & 0xff);
     out[5] = (uint8_t)((x->pt_last_y >> 8) & 0x7f);
+    /* The wheel rides this face while the guest takes the contacts itself: this is the device that
+       owns the cursor then, and its descriptor has declared the wheel byte all along without
+       anything ever writing it. One notch per report, taken as the report is built. */
+    out[6] = (uint8_t)x->pt_wheel;
+    x->pt_wheel = 0;
     return 7;
 }
+
 /* The report timestamp is milliseconds, as the real pad sends it: the guest divides
    position deltas by timestamp deltas to get finger speed. It must be the touch sample's
    own clock, not the moment we process it -- if several samples are handled in one burst,
@@ -1489,9 +1500,53 @@ void hv_xhci_pointer(HvXhci *x, int px, int py) {
     x->ptr_report[0] = 0;
     x->ptr_report[1] = (uint8_t)px, x->ptr_report[2] = (uint8_t)(px >> 8);
     x->ptr_report[3] = (uint8_t)py, x->ptr_report[4] = (uint8_t)(py >> 8);
+    /* A wheel notch waiting for this device (px/py unchanged since the notch was queued, since
+       only a scroll can be in flight here) rides the report that carries it out. */
+    x->ptr_report[5] = (uint8_t)x->ptr_wheel;
+    x->ptr_wheel = 0;
     x->ptr_pending = 1;
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
+}
+
+/* One hardware wheel notch under the cursor the absolute devices put there, in touch screen mode:
+   the vertical notch rides the device that owns the cursor (the absolute pointer's wheel byte, or
+   the touch screen face's when the guest delivers the contacts itself) at that cursor's place, so
+   the Mac scrolls under a pointer that stays where it is. Sent to the virtio mouse instead -- the
+   trackpad mode's path -- the wheel arrives with no motion on a device that doesn't own the
+   cursor, and the next absolute report puts the cursor back where the hardware pointer sits:
+   scrolling a mouse with a touch screen selected teleported the cursor instead of scrolling in
+   place. A horizontal notch has no absolute face to ride (neither descriptor declares one), so it
+   keeps the virtio mouse's. */
+int hv_xhci_scroll_step(HvXhci *x, int dx, int dy) {
+    if (!x || x->pointer_mode != HV_XHCI_POINTER_TOUCHSCREEN || !dy || dx) return 0;
+    pthread_mutex_lock(&x->mu);
+    if (x->native_touch) {
+        /* The touch screen face owns the cursor. Its contacts are a separate guest poll, so this
+           is a mouse-face report of its own: the last finger place (where the cursor is) with the
+           wheel byte set, taken as pt_build_mouse builds it. pt_build_mouse puts the wheel in the
+           report whenever one is waiting, which is exactly this queue. */
+        x->pt_wheel = dy > 0 ? 1 : -1;
+        uint8_t r[7];
+        int len = pt_build_mouse(x, r);
+        unsigned queued = x->tp_rtail - x->tp_rhead;
+        if (queued < HV_TP_REPORTS) {
+            unsigned at = x->tp_rtail++ % HV_TP_REPORTS;
+            memcpy(x->tp_reports[at], r, (size_t)len);
+            x->tp_rlen[at] = (uint8_t)len;
+        }
+    } else {
+        /* The absolute pointer owns the cursor. Its report is a single latest-place slot, so the
+           notch joins the place already there as the wheel byte; if that place was already sent,
+           it is simply sent again with the wheel -- the cursor stays exactly where it is. */
+        x->ptr_wheel = dy > 0 ? 1 : -1;
+        x->ptr_report[5] = (uint8_t)x->ptr_wheel;
+        x->ptr_wheel = 0;
+        x->ptr_pending = 1;
+    }
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return 1;
 }
 
 void hv_xhci_poll(HvXhci *x) {

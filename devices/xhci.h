@@ -120,8 +120,12 @@ typedef struct HvXhci {
     uint64_t ts_delivered;
     /* The absolute pointer: where it is (0..HV_PTR_MAX on each axis) and whether
        the guest has yet to be told. Only the latest place matters, so there is no queue. */
-    uint8_t ptr_report[5]; /* buttons (none: clicks go by the virtio mouse), X, Y (little-endian) */
+    uint8_t ptr_report[6]; /* buttons (none: clicks go by the virtio mouse), X, Y (little-endian), wheel */
     int ptr_pending;
+    /* A hardware wheel notch waiting for the cursor's own device (hv_vm_scroll_step in touch
+       screen mode): dy for the absolute pointer's wheel byte, dx for the touch screen face's
+       -- neither face declares a horizontal wheel, so dx rides the virtio mouse as before. */
+    int8_t ptr_wheel, pt_wheel;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
@@ -164,6 +168,12 @@ int hv_xhci_touchscreen_mapped(HvXhci *x);
 /* Any thread: put the guest's pointer at x, y, each 0..HV_PTR_MAX across the screen. */
 #define HV_PTR_MAX 32767
 void hv_xhci_pointer(HvXhci *x, int px, int py);
+/* Any thread: one hardware wheel notch (dy, +-1 per call from the app's ScrollWheel) under the
+   cursor the absolute devices put there. Returns 1 when the notch rides the cursor's own device
+   (touch screen mode: the absolute pointer's wheel byte, or the touch screen face's when the
+   guest delivers contacts itself), 0 when the caller should send it to the virtio mouse as
+   before (trackpad mode, or a horizontal notch no absolute face declares). */
+int hv_xhci_scroll_step(HvXhci *x, int dx, int dy);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
 
