@@ -1,0 +1,112 @@
+# .github/workflows/decode-display.yml
+#
+# Debug tool, not part of the app: decodes the guest's AppleParavirtDisplay out
+# of Apple's macOS restore image's kernelcache on a GitHub macOS runner, to
+# find what carries the built-in panel's cut-out (the taller menu bar / Dynamic
+# Island). The device tree and page fields known so far did not turn it on.
+#
+# It range-fetches only the kernelcache member of the IPSW (tools/kcfetch.py),
+# decompresses its lzfse payload (tools/kcdec.c), lists the driver's symbols,
+# and disassembles its attribute functions with what each reads off the display
+# state page. The job ends in failure on purpose: its log (Actions > this run >
+# the last job) carries the results. Free on a public repo's macOS runner.
+
+name: Decode the guest display driver
+
+on:
+  # A push of the workflow or its fetcher starts a run (the results land in a
+  # failing job's log by design); the workflow's page can start one too.
+  push:
+    paths:
+      - '.github/workflows/decode-display.yml'
+      - 'tools/kcfetch.py'
+      - 'tools/kcdec.c'
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: Apple restore IPSW to take the kernelcache from (empty: macOS 27.2, 26B123)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  decode:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the kernelcache member of the restore image
+        env:
+          IPSW_URL: ${{ github.event.inputs.ipsw_url }}
+        run: python3 tools/kcfetch.py kernelcache.release.vma2
+
+      - name: Decompress the im4p payload
+        run: |
+          clang -O1 -o kcdec tools/kcdec.c
+          ./kcdec kernelcache.release.vma2 vma2.bin
+          ls -l vma2.bin
+
+      - name: The driver's symbols
+        run: |
+          nm vma2.bin > vma2.nm || xcrun nm vma2.bin > vma2.nm
+          wc -l vma2.nm
+          grep AppleParavirtDisplay vma2.nm | head -300 || true
+
+      - name: Property-name strings
+        run: |
+          strings vma2.bin | grep -iE 'cutout|cut-out|safe.?area|notch|island|bezel|punch.?hole|rounded' | head -100 || true
+
+      # The failing step on purpose: its log holds the disassembly and the
+      # per-function histogram of the page offsets each function reads.
+      - name: Disassemble the attribute functions
+        run: |
+          python3 - <<'EOF'
+          import re
+          import subprocess
+          import collections
+
+          syms = []
+          for line in open('vma2.nm'):
+              parts = line.split()
+              if len(parts) >= 3 and re.fullmatch(r'[0-9a-f]+', parts[0]):
+                  syms.append((int(parts[0], 16), parts[2]))
+          syms.sort()
+
+          want = re.compile(r'AppleParavirtDisplay.*(createDisplayAttributes|destroyDisplayAttributes|'
+                            r'setupSharedState|start_hardware|handleHostInterrupt|getDeviceAttributes)')
+          chosen = [(a, n) for a, n in syms if want.search(n)]
+          print('chosen functions: %d' % len(chosen))
+          for a, n in chosen:
+              nxt = next((a2 for a2, _ in syms if a2 > a), a + 0x1000)
+              print('\n===== %s (0x%x .. 0x%x) =====' % (n, a, nxt))
+              out = subprocess.run(['xcrun', 'llvm-objdump', '-d',
+                                    '--start-address', hex(a), '--stop-address', hex(nxt), 'vma2.bin'],
+                                   capture_output=True, text=True)
+              print(out.stdout)
+              if out.stderr.strip():
+                  print('objdump stderr:', out.stderr.strip()[:200])
+              # The page offsets the function reads or writes: every #0xNNN] displacement.
+              offs = collections.Counter(
+                  int(m.group(1), 16) for m in re.finditer(r'#0x([0-9a-f]+)\]', out.stdout))
+              histogram = ' '.join('0x%x*%d' % (o, c) for o, c in sorted(offs.items()) if c >= 2)
+              if histogram:
+                  print('displacements: %s' % histogram)
+          EOF
+          exit 1
+
+      - name: Upload the symbol table and disassembly
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: display-driver-decode-${{ github.run_id }}
+          path: |
+            vma2.nm
+            vma2.bin
+          retention-days: 7
