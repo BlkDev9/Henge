@@ -612,10 +612,15 @@ jobs:
                   if '  ret' in l:
                       body = lines[:i + 1]
                       break
-              # every write to x28/w28 in order
+              # the first writes to x28/w28 (the cursor's origin; later ones
+              # are just its increments between attribute copies)
+              shown = 0
               for i, l in enumerate(body):
+                  if shown >= 2:
+                      break
                   if re.search(r'\b(x28|w28)\b', l) and ('mov' in l.split()[1] or 'add' in l.split()[1] or 'ldr' in l.split()[1] or 'adrp' in l.split()[1]):
                       print('x28 write: %s' % l)
+                      shown += 1
               # the DisplayID append: value register origins and load texts
               for fn, args, loads in append_pairs(a):
                   nameo = args[0]
@@ -626,10 +631,15 @@ jobs:
                       for ld in loads[1:6]:
                           if ld:
                               print('  loaded by: %s' % ld)
-              # raw: the last 40 real instructions before the ret
-              print('--- last 40 instructions before ret ---')
-              for l in body[-40:]:
-                  print(l)
+              # the DisplayID store: the 8 lines ending at its str to ivar
+              # +0x2f60 (the value's source: an immediate, a table load, or
+              # a page load). Short, so it fits the readable tail.
+              for i, l in enumerate(body):
+                  if 'str' in l and '#0x2f60]' in l:
+                      print('DisplayID store context:')
+                      for c in body[max(0, i - 7):i + 1]:
+                          print(c)
+                      break
               # Everything else (strings, page reads) goes to the artifact: the
               # readable log tail is finite and the histogram above matters more.
               with open('disassembly.txt', 'a') as full:
