@@ -291,9 +291,11 @@ private struct MacHero: View {
     }
 
     @ViewBuilder private var preview: some View {
+        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        let average = image.flatMap { $0.cgImage }.flatMap { MacPreview.average(colorIn: $0) } ?? Desk.glow
         ZStack {
             Desk.raised.opacity(0.5)
-            if let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path) {
+            if let image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
             } else {
                 Image(systemName: "macwindow.on.rectangle")
@@ -304,11 +306,12 @@ private struct MacHero: View {
         .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
-        // The screen's own light, only here: the machine's picture sits on it. Wider spread,
-        // quieter, so it reads as the room lit by the screen rather than a halo round it.
+        // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
+        // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
+        // than a halo round it.
         .background(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Desk.glow.opacity(0.10))
+                .fill(average.opacity(0.10))
                 .blur(radius: 30)
                 .padding(-18)
         )

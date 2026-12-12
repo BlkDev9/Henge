@@ -202,6 +202,11 @@ struct DeskBar: View {
 
 /// The picture of a Mac as it was last seen, kept beside its disk.
 enum MacPreview {
+    /// How wide a saved picture is. The hero on Home draws it about 650 points wide, so 640 px
+    /// stretched on a Retina screen; 1280 carries the same frame at 2× without asking the GPU for
+    /// a full-panel read every minute.
+    static let previewWidth = 1280
+
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
 
     static func capture(width: Int, height: Int) -> CGImage? {
@@ -216,16 +221,38 @@ enum MacPreview {
 
     /// Off the main thread.
     static func save(for mac: VirtualMac) {
-        let url = file(for: mac), height = Int(640 / mac.aspect)
-        Task.detached(priority: .utility) { write(to: url, height: height) }
+        let url = file(for: mac), width = previewWidth, height = Int(CGFloat(previewWidth) / mac.aspect)
+        Task.detached(priority: .utility) { write(to: url, width: width, height: height) }
     }
 
     /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) { write(to: file(for: mac), height: Int(640 / mac.aspect)) }
+    static func saveNow(for mac: VirtualMac) {
+        write(to: file(for: mac), width: previewWidth, height: Int(CGFloat(previewWidth) / mac.aspect))
+    }
 
-    private static func write(to url: URL, height: Int) {
-        guard let image = capture(width: 640, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.8) else { return }
+    private static func write(to url: URL, width: Int, height: Int) {
+        guard let image = capture(width: width, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    /// The average colour of the saved picture, for the light behind the hero: a yellow wallpaper
+    /// casts yellow light, a dark desktop almost none. Read off the downscaled frame on the
+    /// thumbnail's own grid, so every pixel counts once.
+    static func average(colorIn image: CGImage) -> Color? {
+        let step = 16 // a 1280-wide frame averages 80×45 samples: plenty for a blur behind glass
+        let smallW = max(1, image.width / step), smallH = max(1, image.height / step)
+        var rgb = [UInt8](repeating: 0, count: smallW * smallH * 4)
+        guard let context = CGContext(data: &rgb, width: smallW, height: smallH, bitsPerComponent: 8,
+                                      bytesPerRow: smallW * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: smallW, height: smallH))
+        var r = 0, g = 0, b = 0, n = 0
+        for i in stride(from: 0, to: rgb.count, by: 4) {
+            r += Int(rgb[i]); g += Int(rgb[i + 1]); b += Int(rgb[i + 2]); n += 1
+        }
+        guard n > 0 else { return nil }
+        return Color(red: Double(r) / Double(n * 255), green: Double(g) / Double(n * 255), blue: Double(b) / Double(n * 255))
     }
 }
 
