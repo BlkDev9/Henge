@@ -54,6 +54,10 @@ struct RootView: View {
     @State private var tab = Tab.macs
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
     @State private var popToRoot: [Tab: Int] = [:]
+    /// The highlight capsule slides between tabs with matched geometry, and a drag maps
+    /// its position to a tab through the pill row's width.
+    @Namespace private var pillNamespace
+    @State private var pillWidth: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -159,23 +163,29 @@ struct RootView: View {
     /// The scroll edge under the pill, the way iOS 26 does it: the page's own colour at
     /// full strength at the top fades out downwards, and the blur's *radius* falls off
     /// with it — material layers stack over the top, each clearing out one band lower
-    /// down, so the blur is deepest at the top and one layer at the bottom edge, in depth
-    /// rather than opacity. Content sliding under the pill dissolves into the page. iPad
-    /// only: the iPhone's pill sits below the pages, over nothing.
+    /// down, so the blur is deepest at the top and one layer at the bottom edge. Each
+    /// layer carries a wash of the page's own colour, so a material never reads lighter
+    /// than the page it sits on, and every mask completes inside the edge so nothing cuts
+    /// off hard. Content sliding under the pill dissolves into the page. iPad only: the
+    /// iPhone's pill sits below the pages, over nothing.
     private var scrollEdge: some View {
         ZStack {
             ForEach(0..<5, id: \.self) { layer in
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .mask {
-                        LinearGradient(stops: [
-                            .init(color: .black, location: Double(layer) / 5),
-                            .init(color: .black, location: Double(layer + 1) / 5),
-                            .init(color: .clear, location: Double(layer + 1) / 5 + 0.12),
-                        ], startPoint: .top, endPoint: .bottom)
-                    }
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                    Rectangle()
+                        .fill(Desk.page.opacity(0.65))
+                }
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: Double(layer) / 5),
+                        .init(color: .black, location: min(Double(layer + 1) / 5, 0.94)),
+                        .init(color: .clear, location: Double(layer + 1) / 5 + (layer == 4 ? 0 : 0.12)),
+                    ], startPoint: .top, endPoint: .bottom)
+                }
             }
-            LinearGradient(colors: [Desk.page, Desk.page.opacity(0.9), Desk.page.opacity(0)],
+            LinearGradient(colors: [Desk.page, Desk.page.opacity(0.95), Desk.page.opacity(0)],
                            startPoint: .top, endPoint: .bottom)
         }
         .frame(height: 96)
@@ -184,7 +194,9 @@ struct RootView: View {
         .allowsHitTesting(false)
     }
 
-    /// The tabs: a pill of the three, on the session's thin material.
+    /// The tabs: a pill of the three, on the session's thin material. The highlight is one
+    /// capsule that slides to the tab that was chosen, the way iOS 26's own pills move; a
+    /// drag across the pill carries the selection with the finger.
     private var tabBar: some View {
         HStack(spacing: 4) {
             ForEach([Tab.macs, .install, .settings], id: \.self) { t in
@@ -212,13 +224,41 @@ struct RootView: View {
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
-                    .background(tab == t ? Desk.accentLight.opacity(0.14) : Color.clear, in: Capsule())
-                    .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
+                    .background {
+                        // One highlight for all three: matched geometry slides it from the
+                        // tab that was chosen to the one that is, instead of crossfading.
+                        if tab == t {
+                            Capsule()
+                                .fill(Desk.accentLight.opacity(0.14))
+                                .matchedGeometryEffect(id: "tab highlight", in: pillNamespace)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
+        // The highlight slides with the tab, with the give a press has.
+        .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: TabPillWidthKey.self, value: geo.size.width)
+            }
+        }
+        .coordinateSpace(name: "tab pill")
+        // A drag across the pill carries the selection with the finger: the slot under it
+        // becomes the tab, live, and the highlight follows.
+        .gesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .named("tab pill"))
+                .onChanged { value in
+                    guard pillWidth > 0 else { return }
+                    let slots: [Tab] = [.macs, .install, .settings]
+                    let index = min(max(Int(value.location.x / (pillWidth / CGFloat(slots.count))), 0), slots.count - 1)
+                    if tab != slots[index] {
+                        withAnimation(reduceMotion ? nil : DeskMotion.press) { tab = slots[index] }
+                    }
+                }
+        )
         // The same 4 points between the pills as at the bar's two ends: no pill gets a
         // different gap from its neighbours.
         .padding(.vertical, 4)
@@ -226,9 +266,16 @@ struct RootView: View {
         // The thin material the session's floating controls take, so the bar reads as the same
         // surface as the rest of Henge: the page behind it blurs as it scrolls past.
         .deskGlass(in: Capsule())
-        .padding(.top, 6)
+        // Flush with the safe-area top, so it sits on the same line as iPadOS's own top
+        // controls (the Stage Manager window buttons).
         .padding(.horizontal, 16)
     }
+}
+
+/// How wide the tab pill's labels row is, for mapping a drag's position to a tab.
+private struct TabPillWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 extension RootView.Tab {

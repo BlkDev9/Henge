@@ -6,6 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch: a virtual touchscreen macOS sets up itself, with the USB device as the fallback
+- The desktop refused to adopt the emulated USB touchscreen on every display
+  association tried, external one included. The companion now takes its CoreHID
+  path first: it publishes `Henge touchscreen` as a `HIDVirtualDevice` whose
+  properties carry the display's UUID and `DisplayIntegrated` from creation --
+  the shape a panel the machine carries arrives in, so macOS associates and
+  adopts it itself, with no USB publication to observe and no association or
+  adoption wait to time out. This is the path for a model whose own screen is
+  the display (MacBook Pro 14-inch, iMac) and for an external one alike.
+- When the virtual device cannot run -- Accessibility not allowed for the touch
+  helper, or the activation refused -- the companion falls back to the USB
+  touchscreen automatically, and helper.log names the path it took and why the
+  other was refused. The USB path, its display-association negotiation and its
+  phases are unchanged (`tools/henge-touch-agent.swift`,
+  `tools/native-touch/SystemNativeTouchDevice.swift`,
+  `docs/native-touch.md`).
+
+### The tab highlight travels, and the pill rides the top bar's line
+- The tab pill's highlight is one capsule now, matched across the three: tapping another
+  tab slides the highlight over to it instead of crossfading, and a drag across the pill
+  carries the selection with the finger — the slot under the finger becomes the tab live,
+  the highlight following (`ios/Henge/HengeApp.swift`). Reduce Motion keeps the change
+  without the slide.
+- The pill sits flush with the safe-area top, on the same line as iPadOS's own top
+  controls (the Stage Manager window buttons) instead of 6 points below them
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
 ### The pill dissolves the content under it, the way iOS 26 does
 - The iPad pill now has a scroll edge of its own: the page's colour at full strength at
   the top fades out downwards, and the blur's *radius* falls off with it — five material
@@ -14,6 +41,18 @@ Every change keeps its original author in the git history.
   Content sliding under the pill dissolves into the page instead of meeting it. iPhone
   keeps the pill below the pages, over nothing
   (`ios/Henge/HengeApp.swift`).
+- What the first cut of that edge got wrong, from the device: the material read as a grey
+  band once the colour gradient thinned, and the last layer's fade ran past the edge and
+  was clipped, leaving a hard line. Every material layer now carries a wash of the page's
+  own colour, so it never reads lighter than the page it sits on, and every mask completes
+  inside the edge
+  (`ios/Henge/HengeApp.swift`).
+- The Start button kept drawing the old accent until something else re-rendered its page
+  (a hover, a scroll): a button style's body is not re-run when the page above it is, so
+  reading `Desk.accent` there was read once and kept. The button styles observe the
+  screen's light themselves now, the way the rest of the UI does — the Start, Install,
+  Resume and Turn On JIT buttons all redraw the moment the glow is recorded
+  (`ios/Henge/Theme.swift`).
 - Why the Start button stayed behind the accent: the launch measured the last-used Mac's
   preview *before* the machines were collected, so it always measured nothing and the
   first frame drew the old value; and a frame a session saved was only measured by the

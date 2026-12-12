@@ -18,8 +18,9 @@ enum Desk {
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
 
-    /// The pill's row on iPad: a 20-point label, 6 points above and below it, 4 inside the bar,
-    /// and 6 above the bar. A page keeps this space clear at the top, then scrolls behind the pill.
+    /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
+    /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
+    /// controls take. A page keeps this space clear at the top, then scrolls behind the pill.
     static let tabPillClearance: CGFloat = 46
 
     /// Where every page's title starts: the tab pill's clearance on iPad, then the gap the
@@ -214,6 +215,10 @@ struct DeskButtonStyle: ButtonStyle {
     /// card's padding keeps the corners concentric (the hero's 30 under 14 of padding is 16).
     /// nil keeps the capsule a free-standing button has always had.
     var corner: CGFloat? = nil
+    /// The screen's light: what the accent follows. Observed here, so a button redraws the
+    /// moment the glow is recorded, instead of waiting for its page to re-render for
+    /// another reason (a hover, a scroll).
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var shape: AnyShape {
         corner.map { AnyShape(RoundedRectangle(cornerRadius: $0, style: .continuous)) } ?? AnyShape(Capsule())
@@ -228,6 +233,7 @@ struct DeskButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
 
@@ -454,6 +460,8 @@ extension View {
 /// The one action a screen is for (the JIT setup screens use it).
 struct PrimaryButtonStyle: ButtonStyle {
     var enabled = true
+    /// The screen's light, observed: the accent follows it, and this button redraws with it.
+    @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -466,6 +474,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
 
