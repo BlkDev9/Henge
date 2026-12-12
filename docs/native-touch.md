@@ -26,14 +26,17 @@ unavailable.
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
-The setting is saved. The virtual touchscreen asks for Accessibility for
-**Henge Touch Agent** (System Settings › Privacy & Security › Accessibility);
-macOS shows the prompt, and until it is allowed the companion serves the USB
-fallback instead -- helper.log says which path is running and why the other is
-not (`CoreHID: Accessibility is not allowed for the touch helper`). Details
-reports connection failures and falls back to trackpad mode. A timeout is
-retried every two seconds; a failed setup is retried three times, and then the
-state stays put.
+The setting is saved. The virtual touchscreen needs Accessibility for
+**Henge Touch Agent**: the companion asks macOS to post input, which raises
+the prompt and lists the helper in System Settings › Privacy & Security ›
+Accessibility. Until it is allowed the session stays in the wait -- Details
+shows "allow Henge Touch Agent in Accessibility", and touch starts by itself
+the moment the permission is granted; no Helper Update or toggle is needed.
+The USB fallback is not taken while the permission is pending: it is the path
+the desktop has never adopted, and its "no touch" would only bury the
+permission the session is asking for. Details reports connection failures and
+falls back to trackpad mode. A timeout is retried every two seconds; a failed
+setup is retried three times, and then the state stays put.
 
 ## Starting by itself
 

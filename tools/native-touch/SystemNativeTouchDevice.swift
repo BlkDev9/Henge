@@ -53,7 +53,19 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
         }
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else { throw CocoaError(.featureUnsupported) }
         let displayUUID = CFUUIDCreateString(nil, uuid) as String
-        guard IOHIDCheckAccess(kIOHIDRequestTypePostEvent).rawValue == 0 else { throw CocoaError(.userCancelled) }
+        if IOHIDCheckAccess(kIOHIDRequestTypePostEvent).rawValue != 0 {
+            /* The Accessibility prompt is only raised when the helper asks to post input:
+               checking AXIsProcessTrusted() without asking left the pane empty and the
+               requirement invisible. Ask now, and say so -- the session picks the device
+               up once the permission is granted. */
+            // The key is kAXTrustedCheckOptionPrompt; its value is a compile-time
+            // string, taken directly to keep the CFString global out of strict
+            // concurrency's shared-mutable-state check.
+            let options = ["AXTrustedCheckOptionPrompt": true] as [String: Any]
+            AXIsProcessTrustedWithOptions(options as CFDictionary)
+            throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.userCancelled.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: "Accessibility is required to post touch input"])
+        }
         guard let device = HIDVirtualDevice(properties: .init(descriptor: NativeTouchDescriptor.descriptor(),
             vendorID: 0x1209, productID: 0xD006, transport: .virtual,
             product: "Henge touchscreen", manufacturer: "Henge",
