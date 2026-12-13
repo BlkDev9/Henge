@@ -110,26 +110,26 @@ zeroes it once at start and then reads it: `ldr x8, [x26, #0x1fe8]` (the page),
 entries' byte offset), `add x28, x8, x9`. Each entry is `{u16 tag, u16 words, u32
 values[words]}` (`ldrh w8, [x28]; ldrh w8, [x28, #2]; ldr w8, [x28, #4]`), tags 1…56
 dispatch through a jump table, and tag 55 stores its single word into ivar +0x2f60 — the
-published `DisplayID`. So the panel's identity is a page input: `devices/pvg_lite.c`
-writes that one entry (`hv_pvg_lite_set_display_id`, with the panel ID from
-`hv_platform_model_display_id` in `devices/platform.c`) and puts the count back when the
-driver's start has cleared it. The values of the other tags are the driver's own
-(`BuiltIn`, `MaxNitsPanel`, the `gcp-` keys, …). There is still no cut-out/safe-area
-property name in the kernelcache: userspace finds the cut-out in the panel description
-that the DisplayID names. The mode list at +0x208/+0x210 is a separate table, so the
-resolution and the selected mode do not change.
+published `DisplayID`. So the panel's identity is a page input: `devices/pvg_lite.c` writes two entries
+(`hv_pvg_lite_set_display_id`, with the panel ID from
+`hv_platform_model_display_id` in `devices/platform.c`) and puts the count back when
+the driver's start has cleared it. Tag 16 is `BuiltIn` (one word, 1): the driver
+publishes it as the IOMobileFramebuffer property of that name (presence +0xe53, value
++0xecd), the sign that the panel is the machine's own display. Tag 55 is `DisplayID`
+(one word): the name userspace matches the built-in panel's description, and the
+cut-out inside it, by. The other tags are the driver's own (`MaxNitsPanel`, the `gcp-`
+keys, …). There is still no cut-out/safe-area property name in the kernelcache:
+userspace finds the cut-out in the panel description that the DisplayID names. The
+mode list at +0x208/+0x210 is a separate table, so the resolution and the selected
+mode do not change.
 
-So both built-in signals (page flag +0x60, gfx register +0x1234 port type internal) are
-already set and tested (`tests/test_pvg_mapper.c`), the tree already carries the
-board/model/`compatible` rewrite, and the mode list now offers the model's panel-native
-resolution second (after the user's selected size, which stays the default) — the
-taller menu bar appeared once the native mode was offered. The Dynamic Island still
-does not: with the native mode default *or* merely offered, it was absent both times,
-which rules out mode selection as its trigger. The remaining explanation is userspace:
-WindowServer/CoreGraphics looks the published `DisplayID` (and panel geometry) up in
-its known-panels table, and a virtual panel published no ID to find. That gap is now
-filled: the page's attribute list carries the DisplayID of a real panel of the same
-size, so the description — cut-out included — has something to match.
+The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
+type internal, and the page's `BuiltIn` attribute. The tree also carries the
+board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is a
+real panel of the same size (0xa04e, the 14-inch PROLED XDR panel of a Mac14,5), not
+the 2026 panel's own; a real Mac17,13's DisplayID is not published in its device tree.
+If the guest still draws no island, that ID — and the description it names — is the
+remaining difference.
 
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera

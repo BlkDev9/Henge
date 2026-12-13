@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The built-in panel says it is built in
+- The display page's tagged attribute list now carries two entries: tag 16 `BuiltIn` = 1
+  and tag 55 `DisplayID`. `createDisplayAttributes` publishes tag 16 as the
+  IOMobileFramebuffer property `BuiltIn` (presence ivar +0xe53, value +0xecd); tag 55
+  was already written. Without `BuiltIn` the panel carries no sign that it is the
+  machine's own display, so userspace does not use the cut-out in the panel description
+  that `DisplayID` names.
+- The list sits at the same offset, +0x80 -> +0xc00, and the mode list at +0x208/+0x210
+  is untouched: the resolution and the selected mode stay.
+- `tests/test_pvg_mapper.c` checks both entries, their order, the count, and that the
+  driver's start clearing the count brings both back.
 ### A Mac stopped as it started leaves no failure behind it
 - Shutting down a Mac that was still on "Mac is starting" closed the session, but the session
   spent its closing fade in the engine's terminal state: `henge_vm_stop` puts the Mac in state 2

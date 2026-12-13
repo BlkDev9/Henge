@@ -199,7 +199,7 @@ void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
 static int legacy_display(HvPvgLite *p);
 
-/* The panel's DisplayID (hv_pvg_lite_set_display_id): the one attribute Henge writes to
+/* The panel's DisplayID (hv_pvg_lite_set_display_id): the identity Henge writes to
    the display page's tagged list. 0 = no list at all. */
 static uint32_t display_id;
 
@@ -209,22 +209,29 @@ void hv_pvg_lite_set_display_id(uint32_t id) { display_id = id; }
    entries), the byte offset of the entries from the page's start at +0x80, and entries
    of {u16 tag, u16 words, u32 values[words]}. createDisplayAttributes in macOS 27.2
    walks that list (the page pointer is ivar +0x1fe8) and keeps each value in its own
-   ivar: tag 55 is DisplayID -- one word into +0x2f60, published as the
-   IOMobileFramebuffer property "DisplayID", the name macOS matches the built-in panel's
-   description, and the cut-out inside it, by. The mode list at +0x208/+0x210 is a
-   different table, so this leaves the resolution and the mode macOS chose alone.
-   setupSharedState (`str wzr, [x8, #0x7c]`) zeroes the count once, when the driver
-   starts, so the list is put back whenever it is missing. */
+   ivar:
+     tag 16 is BuiltIn -- one word into byte +0xecd, presence +0xe53, published as the
+       IOMobileFramebuffer property "BuiltIn". Without it the panel carries no sign
+       that it is the machine's own display, and userspace does not use the cut-out
+       in the panel description.
+     tag 55 is DisplayID -- one word into +0x2f60, published as "DisplayID", the name
+       macOS matches the built-in panel's description, and the cut-out inside it, by.
+   The mode list at +0x208/+0x210 is a different table, so this leaves the resolution
+   and the mode macOS chose alone. setupSharedState (`str wzr, [x8, #0x7c]`) zeroes the
+   count once, when the driver starts, so the list is put back whenever it is missing. */
 static void display_attributes(HvPvgLite *p) {
     if (!display_id || legacy_display(p)) return;
     uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
-    if (!d || __atomic_load_n((uint32_t *)(d + 0x7c), __ATOMIC_ACQUIRE) == 1) return;
+    if (!d || __atomic_load_n((uint32_t *)(d + 0x7c), __ATOMIC_ACQUIRE) >= 2) return;
     uint8_t *e = d + 0xc00;
-    *(uint16_t *)(e + 0) = 55; /* DisplayID */
+    *(uint16_t *)(e + 0) = 16; /* BuiltIn: this is the machine's own panel */
     *(uint16_t *)(e + 2) = 1;  /* one word */
-    *(uint32_t *)(e + 4) = display_id;
+    *(uint32_t *)(e + 4) = 1;
+    *(uint16_t *)(e + 8) = 55; /* DisplayID */
+    *(uint16_t *)(e + 10) = 1; /* one word */
+    *(uint32_t *)(e + 12) = display_id;
     *(uint32_t *)(d + 0x80) = 0xc00;
-    __atomic_store_n((uint32_t *)(d + 0x7c), 1, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t *)(d + 0x7c), 2, __ATOMIC_RELEASE);
 }
 
 /* The built-in display's signals and the mode ladder are what the 27-era driver reads (they were
