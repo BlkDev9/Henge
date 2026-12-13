@@ -172,7 +172,7 @@ static void test_model_display(void) {
     hv_platform_model_display("Mac17,13", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
     CHECK(px_w == 3024 && px_h == 1986); /* the PROLED XDR panel: 1964 of active area plus the island strip */
     CHECK(mm_w == 302 && mm_h == 198);   /* at 254 ppi */
-    CHECK(cut_w == 370 && cut_h == 64);  /* the measured notch of a panel this size, in its pixels */
+    CHECK(cut_w == 118 && cut_h == 80);  /* the measured 59 x 40 pt island pill, in panel pixels */
     hv_platform_model_display("Mac17,5", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
     CHECK(px_w == 2408 && px_h == 1506); /* the Neo's 13-inch panel at 219 ppi, no notch */
     CHECK(mm_w == 279 && mm_h == 175);
@@ -186,7 +186,7 @@ static void test_model_display(void) {
     hv_platform_model_display("Mac17,13", NULL, NULL, NULL, NULL, NULL, NULL); /* no pointers: safe */
     /* The panel's DisplayID: a real panel of the same size supplies it; a screenless
        Mac, the Neo (no notch) and anything unknown have none. */
-    CHECK(hv_platform_model_display_id("Mac17,13") == 0xa04e);
+    CHECK(hv_platform_model_display_id("Mac17,13") == 0xa06e);
     CHECK(hv_platform_model_display_id("Mac17,3") == 0xa052);
     CHECK(hv_platform_model_display_id("Mac17,5") == 0);
     CHECK(hv_platform_model_display_id("Mac13,1") == 0);

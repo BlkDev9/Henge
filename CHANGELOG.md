@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The built-in panel carries the 2026 panel's DisplayID
+- The guest's own display overrides name the panel: `DisplayVendorID-610` in macOS 27.2.1
+  holds `DisplayProductID-a06e` past `a069`, and the 14-inch panel of a pair takes the
+  higher ID there (`a04d`/`a04e`, `a051`/`a052`), so `0xa06e` is the 2026 14-inch PROLED
+  XDR panel.
+- `Mac17,13` publishes `0xa06e` now, not the 2021 panel's `0xa04e`
+  (`hv_platform_model_display_id` in `devices/platform.c`). The page's mode list and the
+  selected mode are untouched.
+- The panel's cut-out is that model's measured 59 x 40 pt camera pill (118 x 80 px), not
+  the 185 x 32 pt notch of the 2021 14-inch panel.
+- `tests/test_platform.c` and `tests/test_pvg_mapper.c` follow. Not checked against a
+  guest yet: the boot's `hengevm: display: built-in ..., DisplayID 0xa06e` line and the
+  island are the check.
+
 ### The built-in panel says it is built in
 - The display page's tagged attribute list now carries two entries: tag 16 `BuiltIn` = 1
   and tag 55 `DisplayID`. `createDisplayAttributes` publishes tag 16 as the

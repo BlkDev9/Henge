@@ -125,7 +125,7 @@ int main(void) {
        different table -- the resolution and the selected mode stay. BuiltIn is the sign
        that the panel is the machine's own display, so userspace uses the description
        DisplayID names. */
-    hv_pvg_lite_set_display_id(0xa04e);
+    hv_pvg_lite_set_display_id(0xa06e);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x7c, &v, 4);
     check("the panel's identity is the attribute list's two entries", v == 2);
@@ -138,7 +138,7 @@ int main(void) {
     hv_phys_read(&machine, DPAGE_PA + 0xc08, &v, 4);
     check("the second entry is DisplayID with one word", v == (1u << 16 | 55));
     hv_phys_read(&machine, DPAGE_PA + 0xc0c, &v, 4);
-    check("the DisplayID entry carries the panel's ID", v == 0xa04e);
+    check("the DisplayID entry carries the panel's ID", v == 0xa06e);
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("the panel identity leaves the mode ladder alone", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);

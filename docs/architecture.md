@@ -125,11 +125,14 @@ mode do not change.
 
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the
-board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is a
-real panel of the same size (0xa04e, the 14-inch PROLED XDR panel of a Mac14,5), not
-the 2026 panel's own; a real Mac17,13's DisplayID is not published in its device tree.
-If the guest still draws no island, that ID — and the description it names — is the
-remaining difference.
+board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is
+the 2026 14-inch panel's own, `0xa06e`: the guest's override folder
+(`DisplayVendorID-610`) holds it past `a069`, and the 14-inch panel of a pair takes the
+higher ID there (`a04d`/`a04e`, `a051`/`a052`). A real Mac17,13's DisplayID is not
+published in its device tree, so the guest's own override list is where it came from.
+The panel's cut-out is the measured 59 x 40 pt camera pill (118 x 80 px), not the
+185 x 32 pt notch of the 2021 14-inch panel. The boot is still the check: the island
+is drawn only if the description `0xa06e` names carries that pill.
 
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera
