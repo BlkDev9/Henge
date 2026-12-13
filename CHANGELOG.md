@@ -31,6 +31,13 @@ Every change keeps its original author in the git history.
   has carried the finger into a different pill (`dragStartSlot`), and the release
   commits nothing — the button's own click does, so a tap switches exactly once
   (`ios/Henge/HengeApp.swift`, `TabPill`).
+- The click now belongs to the gesture as well as the buttons: the drag's release, over
+  the pill the finger landed on, pops the highlighted pill's page to the top (its
+  reselect — which only the buttons carried before, and a finger that moved on its way
+  cancels a button's tap, so pressing the highlighted pill and moving did nothing) or
+  takes another pill's page. Whoever answers first takes the click (`clickTaken`), the
+  other stands down, and a lift anywhere else is no click — the crossings the hand made
+  on the way stand (`ios/Henge/HengeApp.swift`, `TabPill`).
 
 ### The tab pill's accent travels with the swap instead of snapping
 - The pill — chosen label and highlight — read the accent blend the Home page publishes
@@ -66,21 +73,41 @@ Every change keeps its original author in the git history.
   read from `henge_vm_can_start()` at the failure.
 
 ### The failed boot's buttons take touches, and the paste disc reads
-- The failed-boot veil's **Close** now ends the machine, not just the view: a wedged
-  boot's engine still runs the guest, and the plain close left it running with no UI
-  over it, holding its memory until the app quit. The veil's Close takes `finish` —
-  engine stopped, resume save discarded, session closed
-  (`ios/Henge/SessionView.swift`). The two capsules share one shape now — a 40-point
-  capsule with the content centred in it — instead of a fixed label frame over
-  vertical padding that left the Share log's icon and text off centre.
+- The boot veil draws just above the display again, below the session's own controls:
+  while the starting or the failure veil was up, its wash sat **over** the floating
+  pill and the portrait row revealed beneath it, and the controls read grey through
+  the layer above them. The wash is under the chrome once more, and while the danger
+  veil is up the input layer stands down for touches instead — so the veil's buttons
+  take the taps that would otherwise land on the trackpad over it, and the revealed
+  controls keep their own colours (`ios/Henge/SessionView.swift`).
+- The portrait tool row's hide plays its own curve again: the session's shared chrome
+  spring fires on the same flag (it drives the floating pill too), and between the two
+  the row's hide arrived with no animation. The row's transaction is its own now — the
+  late-biased toolsRise, on a wrapper that survives the removal
+  (`ios/Henge/SessionView.swift`).
+- The failed-boot veil's two buttons each carry their own chrome now — a 40-point
+  capsule with the content centred in it (`veilAction`, `ios/Henge/SessionView.swift`).
+  The chrome had sat on the pair's HStack, which made the two buttons render as one
+  capsule with their contents adrift inside it, the Share log's icon and text off
+  centre.
+- The paste tool's highlight is the app's own disc at its 15 %, nothing over it and
+  nothing under it (`pasteTool`, `ios/Henge/SessionView.swift`): the system
+  `PasteButton` paints its own fill whatever its `tint` says, so every styling of it
+  read as a flat light grey. The disc and the glyph are drawn by the session now, with
+  the system button sitting over them invisible — it still carries the tap, and with it
+  the permission-free paste. The floating pill only shows the tool while the clipboard
+  has something in it, matching the portrait row (the system button, which used to hide
+  itself, is invisible under the disc).
+- The failed-boot veil's **Close** ends the machine, not just the view: a wedged boot's
+  engine still runs the guest, and the plain close left it running with no UI over it,
+  holding its memory until the app quit. The veil's Close takes `finish` — engine
+  stopped, resume save discarded, session closed (`ios/Henge/SessionView.swift`).
 - The failed-boot veil's Share log and Close did nothing with a pointer attached, even
   after the layering was fixed: the pointer stayed **locked to the Mac**, which the
   engine insists is still running in a wedged boot, so every click went into the guest.
   A failed boot now asks iPadOS for the pointer back (`pointerNeeded` includes
   `bootFailed` and the shutdown's finishing state), like the other states that need it —
-  and with it, native touch stands down for the veil. The two capsules also match now:
-  the Share log's icon used to raise it above the text-only Close
-  (`ios/Henge/SessionView.swift`).
+  and with it, native touch stands down for the veil.
 - The failed-boot veil's Share log and Close sat under the session's input layer, so
   they never answered a tap. The veil now draws above everything in the session
   (`ios/Henge/SessionView.swift`) and its buttons take touches; the starting veil stands
@@ -92,11 +119,6 @@ Every change keeps its original author in the git history.
   inside the screen the layer below occludes, and it slides down out from behind the
   screen's bottom edge — the display does the hiding, not a fade — with the scale-up
   still held to the second half. Hiding sinks it back up behind the display.
-- The paste button's highlight disc is composited over the system's own paint
-  (`pasteTool`, `ios/Henge/SessionView.swift`): the 15 % tint alone read as the same
-  flat grey it replaced, its alpha lost against the dark surfaces under it. Composited
-  on top it lightens the dark fill and deepens the light one, so the highlight reads in
-  either appearance.
 
 ### A walk-cache drop no longer trusts the current table base
 - `hv_tlb_flush_user` (ASIDE1) and a process switch now drop the whole user half of the walk
@@ -143,7 +165,7 @@ Every change keeps its original author in the git history.
   down the page where nothing is being read.
 
 ### The failed-boot veil offers Share log and Close
-- Under "This mac couldn't start" (`bootVeil` in `ios/Henge/SessionView.swift`) there
+- Under "This Mac couldn't start" (`bootVeil` in `ios/Henge/SessionView.swift`) there
   are now two buttons in the veil's own stack, centred with its lines: **Share log**,
   a `ShareLink` to `HengeLog.logFileURL` — the same share Settings' log card
   offers — and **Close** beside it, which closes the session. `StatusOverlay`
@@ -154,7 +176,7 @@ Every change keeps its original author in the git history.
 - The boot failure veil (`bootVeil` in `ios/Henge/SessionView.swift`) sat lifted
   26% of the screen height above centre to clear the stopped-Mac card, reading as
   off-centre. It is centred now, like the starting veil, and its title reads
-  "This mac couldn't start" with the subtext on two lines ("The guest couldn't
+  "This Mac couldn't start" with the subtext on two lines ("The guest couldn't
   boot. / The reason is reported in the log.") instead of one long line.
 
 ### Rotating while JIT is starting no longer breaks its screen

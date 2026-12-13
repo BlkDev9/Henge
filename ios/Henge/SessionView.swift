@@ -107,16 +107,21 @@ struct SessionView: View {
                               height: geo.size.height + insets.top + insets.bottom)
             let landscape = full.width > full.height
             let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
+            // The danger veil's show: while it is up, the input layer stands down for
+            // touches, so the veil's own buttons take the taps that would otherwise land
+            // on the trackpad drawn over it.
+            let veilDanger = bootFailure != nil || bootFailed || state == 2 || state == 3
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
                 // One view in every layout: it holds the layer the engine draws into. In
                 // portrait the tool row is drawn *before* it, at a lower level: the row
                 // emerges from behind the display in depth, sliding out from behind the
                 // screen's bottom edge, and hides back behind it (see `uprightControls`
-                // under `toolsY`). The boot's veil draws *above* the input layer instead
-                // (it is the last thing in this stack): its own buttons must take
-                // touches, and a guest the engine still calls running would otherwise
-                // sit under the trackpad for good.
+                // under `toolsY`). The boot's veil draws just above the display and
+                // *below* the input layer and the cards — its wash must not sit over the
+                // session's own controls, which read grey under it — and while the danger
+                // veil is up the input layer stands down instead, so the veil's buttons
+                // take the touches that would otherwise land on the trackpad over it.
                 if !layout.fillsPhone { uprightControls(layout) }
                 BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
                             stopped: state == 2 || state == 3)
@@ -143,34 +148,38 @@ struct SessionView: View {
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
-                if state != 2 {
-                    Group {
-                        if nativeTouch.ready && !display.isExternal {
-                            NativeTouchSurface(imageRect: layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY),
-                                               revealsControls: controlsHidden)
-                        } else {
-                            /* The touch screen's range is the visible screen inside the
-                               full-window touch view (imageRect, as the native touch
-                               surface above gets it), not the view itself: over the view
-                               a tap lands offset by the letterbox border. */
-                            Trackpad(imageRect: layout.fillsPhone
-                                ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil)
+                bootVeil(full)
+                Group {
+                    if state != 2 {
+                        Group {
+                            if nativeTouch.ready && !display.isExternal {
+                                NativeTouchSurface(imageRect: layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY),
+                                                   revealsControls: controlsHidden)
+                            } else {
+                                /* The touch screen's range is the visible screen inside the
+                                   full-window touch view (imageRect, as the native touch
+                                   surface above gets it), not the view itself: over the view
+                                   a tap lands offset by the letterbox border. */
+                                Trackpad(imageRect: layout.fillsPhone
+                                    ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil)
+                            }
                         }
+                        .frame(width: layout.touch.width, height: layout.touch.height)
+                        .position(x: layout.touch.midX, y: layout.touch.midY)
+                        if inputMode == .volumeButtons && volumeMode == .intercept {
+                            // The capture interaction must live in the SwiftUI hierarchy to receive
+                            // the volume-button events; it passes touches through to the trackpad.
+                            CaptureInteractionView()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .allowsHitTesting(false)
+                        }
+                        if layout.fillsPhone {
+                            floatingControls(layout)
+                        }
+                        hints(insets: insets, width: full.width)
                     }
-                    .frame(width: layout.touch.width, height: layout.touch.height)
-                    .position(x: layout.touch.midX, y: layout.touch.midY)
-                    if inputMode == .volumeButtons && volumeMode == .intercept {
-                        // The capture interaction must live in the SwiftUI hierarchy to receive
-                        // the volume-button events; it passes touches through to the trackpad.
-                        CaptureInteractionView()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .allowsHitTesting(false)
-                    }
-                    if layout.fillsPhone {
-                        floatingControls(layout)
-                    }
-                    hints(insets: insets, width: full.width)
                 }
+                .allowsHitTesting(!veilDanger)
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
                 // and the veil moved with them.
@@ -193,10 +202,6 @@ struct SessionView: View {
                     shuttingDownCard(full)
                         .transition(.opacity)
                 }
-                // The veil draws above everything — the input layer included — so its
-                // buttons take touches. The starting veil stands down for them: the Mac
-                // beneath is listening even while it boots; the danger one keeps its own.
-                bootVeil(full)
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -381,6 +386,20 @@ struct SessionView: View {
 
     // MARK: The boot's veil
 
+    /// The veil's action buttons: one shape for both — a 40-point capsule with its
+    /// content centred in it — so the pair matches and the icon and the text both sit
+    /// dead centre. (Earlier tries had a fixed label frame over vertical padding, and
+    /// then the whole chrome on the pair's HStack, which made the two buttons one
+    /// capsule with their contents adrift inside it.)
+    private func veilAction<V: View>(_ content: V) -> some View {
+        content
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18)
+            .frame(height: 40)
+            .background(.white.opacity(0.16), in: Capsule())
+    }
+
     /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
     /// starting" while the CPUs work; where the guest died before it ever drew a frame,
     /// or never got under way at all, the danger sign in the wheel's place over "This mac
@@ -399,30 +418,23 @@ struct SessionView: View {
                 // carries it, with the description naming what to do — the room the
                 // memory needs, or the restart that starts another Mac.
                 StatusOverlay(danger: true,
-                              title: "This mac couldn't start",
+                              title: "This Mac couldn't start",
                               subtext: failure.veilSubtext,
                               buttons: { AnyView(
                                 HStack(spacing: 12) {
-                                    ShareLink(item: HengeLog.logFileURL) {
+                                    // The chrome is per button — it sat on the pair's
+                                    // HStack once, and the two buttons came out as one
+                                    // capsule with their contents adrift inside it.
+                                    veilAction(ShareLink(item: HengeLog.logFileURL) {
                                         Label("Share log", systemImage: "square.and.arrow.up")
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
+                                    })
                                     // Ends the machine, not just the view: in a wedged
                                     // boot the engine still runs the guest — the plain
                                     // close left it running with no UI over it, holding
                                     // its memory until the app quit. `finish` stops the
                                     // engine, throws the resume save away and closes.
-                                    Button("Close") { finish() }
-                                        .font(.system(size: 15, weight: .semibold))
+                                    veilAction(Button("Close") { finish() })
                                 }
-                                // One shape for both: a 40-point capsule with the content
-                                // centred in it. The old pair — a 22-point frame plus
-                                // vertical padding — left the Label's icon and text off
-                                // centre inside the taller capsule.
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .frame(height: 40)
-                                .background(.white.opacity(0.16), in: Capsule())
                               ) })
                     .transition(.opacity)
             } else if (state == 2 || state == 3 || bootFailed) && !cardShows {
@@ -431,26 +443,23 @@ struct SessionView: View {
                 // happened. No lift — lifted to clear the stopped card it sat visibly
                 // off-centre.
                 StatusOverlay(danger: true,
-                              title: "This mac couldn't start",
+                              title: "This Mac couldn't start",
                               subtext: "The guest couldn't boot.\nThe reason is reported in the log.",
                               buttons: { AnyView(
                                 HStack(spacing: 12) {
-                                    ShareLink(item: HengeLog.logFileURL) {
+                                    // The chrome is per button — it sat on the pair's
+                                    // HStack once, and the two buttons came out as one
+                                    // capsule with their contents adrift inside it.
+                                    veilAction(ShareLink(item: HengeLog.logFileURL) {
                                         Label("Share log", systemImage: "square.and.arrow.up")
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
+                                    })
                                     // Ends the machine, not just the view: in a wedged
                                     // boot the engine still runs the guest — the plain
                                     // close left it running with no UI over it, holding
                                     // its memory until the app quit. `finish` stops the
                                     // engine, throws the resume save away and closes.
-                                    Button("Close") { finish() }
-                                        .font(.system(size: 15, weight: .semibold))
+                                    veilAction(Button("Close") { finish() })
                                 }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .frame(height: 40)
-                                .background(.white.opacity(0.16), in: Capsule())
                               ) })
                     .transition(.opacity)
             } else if !closing && !cardShows {
@@ -622,7 +631,12 @@ struct SessionView: View {
     // MARK: Upright
 
     @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
-        if !typing && !controlsHidden {
+        // The wrapper is what the row's transaction hangs on: it survives the row's
+        // removal, so the hide keeps its own curve instead of the one the session's
+        // shared spring hands down — the two fire on the same flag, and between them
+        // the hide arrived with no animation at all.
+        Group {
+            if !typing && !controlsHidden {
             // Paste is the system's PasteButton, which hides itself when there is
             // nothing pasteable to offer — and a hidden item between Spacers is a
             // hole, not a gap: the tools either side of it stand one slot apart from
@@ -673,7 +687,13 @@ struct SessionView: View {
             // the row in from over the guest picture, and hiding it dropped it back
             // over the screen instead of away under it. Reduce Motion just fades.
             .transition(reduceMotion ? .opacity : .toolsRise)
-            .animation(reduceMotion ? nil : DeskMotion.toolsRise, value: controlsHidden)
+        }
+        }
+        .transaction { transaction in
+            // The row's own curve, for its own coming and going: the session's shared
+            // spring fires on the same flag (it drives the floating pill too), and
+            // between the two the hide arrived with no animation at all.
+            transaction.animation = reduceMotion ? nil : DeskMotion.toolsRise
         }
     }
 
@@ -682,24 +702,32 @@ struct SessionView: View {
             .font(.system(size: 15))
     }
 
-    /// The system's paste button: iOS asks no permission for it, as it would if the app read the clipboard itself.
+    /// The paste tool: the disc and the glyph are the app's own — the highlight is
+    /// `Desk.pasteHighlight` at its 15 %, nothing over it and nothing under it — and the
+    /// system `PasteButton` sits over them invisible, carrying only the tap. It has to be
+    /// the system's button that acts: iOS asks no permission for its own paste button, as
+    /// it would if the app read the clipboard itself. Every styling of the system button
+    /// (`tint`, an overlay over its chrome) lost: it paints its own fill whatever the tint
+    /// says, and anything layered on that read as a light grey, not the 15 % the design
+    /// keeps. Fully transparent views still take touches, so the hidden button answers.
     private var pasteTool: some View {
-        PasteButton(payloadType: String.self) { texts in
-            if let text = texts.first { Sharing.paste(text) }
-        }
-        .labelStyle(.iconOnly)
-        .buttonBorderShape(.circle)
-        .tint(Desk.pasteHighlight)
-        // The disc is ours, drawn over whatever the system paints: the tint alone read
-        // as the same flat grey it replaced, its 15 % lost against the dark surfaces
-        // under it. Composited on top it lightens the dark fill and deepens the light
-        // one, so the highlight reads in either appearance.
-        .overlay {
+        ZStack {
             Circle()
                 .fill(Desk.pasteHighlight)
-                .allowsHitTesting(false)
+            Image(systemName: "doc.on.clipboard")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+            PasteButton(payloadType: String.self) { texts in
+                if let text = texts.first { Sharing.paste(text) }
+            }
+            .labelStyle(.iconOnly)
+            .buttonBorderShape(.circle)
+            .opacity(0)
         }
-        .foregroundStyle(.white)
+        // The size the other tools stand at: a 30-point disc centred in the 44-point slot.
+        .frame(width: 30, height: 30)
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
     }
 
     /// Hides the session's controls; four fingers on the screen bring them back. The first
@@ -738,7 +766,12 @@ struct SessionView: View {
         let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
-            pasteTool
+            // Only while there is something to paste: the disc is the app's own now, and
+            // without the gate a clipboard with nothing in it left a dead disc behind
+            // (the system button, which used to hide itself, is invisible under it).
+            if UIPasteboard.general.hasStrings {
+                pasteTool
+            }
             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
