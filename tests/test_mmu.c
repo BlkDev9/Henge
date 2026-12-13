@@ -587,8 +587,19 @@ int main(void) {
         /* EL0 and EL1 may both read page A, so which EL asks and whether PAN is set are what the
            same cached walk answers differently by. */
         uint64_t *leaf = map(r, 14, 48, va, 3, 0x50000000 | PAGE | AF | AP(1), 0);
+        /* The counters HV_STATS prints: off, nothing counts; on, a first walk is a miss and the
+           next is a hit. hv_cpu_reset does not clear the per-CPU copy, so snapshot it. */
+        m.stats_interval = 1000000;
+        HvStats before, after;
+        hv_stats_total(&m, &before);
         expect("walk cache: first walk", &cpu, va + 0x20, HV_ACC_READ, 1, 0x50000020, 0);
         expect("walk cache: hit", &cpu, va + 0x20, HV_ACC_READ, 1, 0x50000020, 0);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        checks++;
+        if (after.wc_misses - before.wc_misses != 1 || after.wc_hits - before.wc_hits != 1)
+            printf("  FAIL walk cache counters: %llu misses, %llu hits, expected 1 and 1\n",
+                   (unsigned long long)(after.wc_misses - before.wc_misses), (unsigned long long)(after.wc_hits - before.wc_hits)), failures++;
         expect("walk cache: hit, EL0 reads it", &cpu, va + 0x20, HV_ACC_READ, 0, 0x50000020, 0);
         cpu.pstate_extra |= HV_PSTATE_PAN;
         expect("walk cache: hit, PAN denies EL1", &cpu, va + 0x20, HV_ACC_READ, 1, 0, HV_FSC_PERMISSION(3));
@@ -629,6 +640,26 @@ int main(void) {
         expect("walk cache: another address space", &cpu, va + 0x20, HV_ACC_READ, 1, 0x80000020, 0);
         cpu.ttbr0_el1 = ttbr0;
         expect("walk cache: the first one again", &cpu, va + 0x20, HV_ACC_READ, 1, 0x70000020, 0);
+        /* TBID0 with TBI0: a fetch ignores the tag byte, a data access does not. The cache is keyed
+           on the address the walk translates (wc_va), so a data entry must not answer a fetch of
+           the same tagged VA, which the walk faults as an address-size error (top byte above the
+           input size with TBI off). The reverse order too: the fault caches nothing. */
+        cpu.tcr_el1 |= 1ull << 51; /* TBID0 */
+        hv_tlb_flush(&cpu);
+        *leaf = 0x70000000 | PAGE | AF | AP(0); /* EL1-only RW: an EL1 fetch of AP(1) would fault on permissions */
+        hv_tlb_flush_va_page(&cpu, va, -1);
+        const uint64_t tagged = va | 0x5aull << 56;
+        expect("walk cache TBID: tagged fetch faults", &cpu, tagged + 0x20, HV_ACC_EXEC, 1, 0, HV_FSC_TRANSLATION(0));
+        expect("walk cache TBID: tagged read walks", &cpu, tagged + 0x20, HV_ACC_READ, 1, 0x70000020, 0);
+        expect("walk cache TBID: tagged read hits", &cpu, tagged + 0x20, HV_ACC_READ, 1, 0x70000020, 0);
+        expect("walk cache TBID: fetch still faults", &cpu, tagged + 0x20, HV_ACC_EXEC, 1, 0, HV_FSC_TRANSLATION(0));
+        expect("walk cache TBID: untagged fetch walks", &cpu, va + 0x20, HV_ACC_EXEC, 1, 0x70000020, 0);
+        /* A page TLBI names a VA, not an access type: it drops both taggings' entries. */
+        *leaf = 0x90000000 | PAGE | AF | AP(0);
+        hv_tlb_flush_va_page(&cpu, va, -1);
+        expect("walk cache TBID: read after TLBI", &cpu, tagged + 0x20, HV_ACC_READ, 1, 0x90000020, 0);
+        expect("walk cache TBID: fetch after TLBI", &cpu, va + 0x20, HV_ACC_EXEC, 1, 0x90000020, 0);
+        cpu.tcr_el1 &= ~(1ull << 51);
     }
 
     /* The same for another CPU's TLBI: its walk of the page goes with its TLB entry, and one that

@@ -159,6 +159,7 @@ typedef struct HvStats {
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[13];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
+    uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
 
@@ -219,8 +220,13 @@ typedef struct HvPerCpu {
     uint32_t nelchg;
     uint64_t nrecent;
     /* Direct-mapped cache in front of the hash, with the VA beside the block so
-       a slot holding another block is passed over without reading it. */
-    struct { uint64_t va; struct HvBlock *b; } jc[1 << HV_JC_BITS];
+       a slot holding another block is passed over without reading it. `key` is
+       the exec tag the CPU's TLB held for the block's page when it was entered:
+       while the TLB still holds that tag the page is the one the block was made
+       from, so the dispatcher enters it without fetching the page to prove it
+       (front_hit, dispatch.c). HV_TLB_INVALID when the TLB had no entry for
+       it (a 4 KB mapping, which the TLB does not take). */
+    struct { uint64_t va; struct HvBlock *b; uint64_t key; } jc[1 << HV_JC_BITS];
     /* WFI sleeps on this; device threads, the GIC and other CPUs signal it. */
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;

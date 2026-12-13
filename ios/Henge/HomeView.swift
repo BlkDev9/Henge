@@ -58,6 +58,20 @@ struct HomeView: View {
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
 
+    /// The accent on show: at rest, the shown Mac's own tagged glow; mid-swap, a blend
+    /// between the leaving Mac's glow and the incoming one's, driven by how far the words
+    /// have crossfaded (`swapProgress` in `MacHero`). Both colours are the two Macs' tagged
+    /// glows, known before the flight starts, so the change happens during the swap —
+    /// never measured at its end. Outside a swap this is simply `Desk.accent`.
+    private var deskAccentNow: (accent: Color, accentLight: Color) {
+        guard let flight = flying, flight.flying else {
+            return (Desk.accent, Desk.accentLight)
+        }
+        let t = flight.swapProgress
+        return (Desk.blend(DeskGlow.shared.color(for: flight.from), DeskGlow.shared.color(for: flight.to), t: t, kind: .accent),
+                Desk.blend(DeskGlow.shared.color(for: flight.from), DeskGlow.shared.color(for: flight.to), t: t, kind: .accentLight))
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
@@ -76,11 +90,11 @@ struct HomeView: View {
                         if let mac {
                             // Another Mac takes the hero in one move rather than popping:
                             // the incoming Mac's picture flies out of its row up into the
-                            // hero slot while the outgoing one shrinks back into its row
-                            // (see switchTo). The settled page only takes over once the
-                            // flying pictures land.
+                            // hero slot while the outgoing one shrinks back into its row,
+                            // and its name and summary crossfade with them (see switchTo).
+                            // The settled page only takes over once the flying pictures land.
                             VStack(spacing: 0) {
-                                hero(mac)
+                                hero(mac, leaving: flying?.from.id == mac.id ? nil : flying?.from)
                                     .padding(.bottom, 14)
                                 HStack(spacing: 10) {
                                     FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
@@ -89,11 +103,17 @@ struct HomeView: View {
                                 .padding(.bottom, 14)
                                 others(besides: mac)
                             }
-                            // While the pictures fly, the page changes hands underneath
-                            // them: the names, the tiles and the list settle with the
-                            // choice at once, never animated, so only the pictures move.
+                            // While the pictures fly, the page is the settled one underneath
+                            // them, and a cancelled animation there must not freeze a frame:
+                            // the pictures and the hero's words carry the swap on state
+                            // (`flying`, `swapProgress`), so an update landing mid-flight
+                            // only snaps to the settled page. The one exception is the
+                            // palette: the accent itself is an animated value, so it blends
+                            // between the two Macs' tagged glows over the flight — measured
+                            // before the tap, changed *during* the swap, not at its end.
                             .transaction { $0.animation = nil }
                             .transition(.opacity)
+                            .environment(\.deskAccent, deskAccentNow)
                         } else {
                             firstMac
                                 .transition(.opacity)
@@ -310,9 +330,10 @@ struct HomeView: View {
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .fill(Desk.raised.opacity(0.5))
                                     .frame(width: 44, height: 44 / other.aspect)
-                                if flying?.to.id == other.id || flying?.from.id == other.id {
-                                    switchThumb(other)
-                                }
+                                // The row's own picture, as it is at rest: the grey slot
+                                // behind it only shows while this Mac's picture is away
+                                // flying (see `rowPicture`).
+                                rowPicture(other)
                             }
                             .background {
                                 GeometryReader { proxy in
@@ -340,24 +361,32 @@ struct HomeView: View {
         }
     }
 
-    /// A row's own picture, while its Mac is moving: the outgoing one arrives at the end
-    /// of its flight — before that the flying copy is still over it, and the incoming one
-    /// left rising out of here at the flight's start.
-    @ViewBuilder private func switchThumb(_ mac: VirtualMac) -> some View {
-        if let flight = flying, flight.from.id == mac.id, landed {
-            switchPicture(mac, image: flight.outgoingImage, width: 44, height: 44 / mac.aspect)
-        } else if let flight = flying, flight.to.id == mac.id, !flight.flying {
-            switchPicture(mac, image: flight.incomingImage, width: 44, height: 44 / mac.aspect)
+    /// A row's own picture at rest, and while its Mac is moving: the outgoing Mac's picture
+    /// arrives as its flight lands — before that the flying copy is still over it — and the
+    /// incoming one's left rising out of here at the flight's start, so the slot stands
+    /// empty for the while. At rest it is simply the Mac's saved picture, as it always was.
+    @ViewBuilder private func rowPicture(_ mac: VirtualMac) -> some View {
+        if let flight = flying, flight.from.id == mac.id {
+            if landed { switchPicture(mac, image: flight.outgoingImage, width: 44, height: 44 / mac.aspect) }
+        } else if let flight = flying, flight.to.id == mac.id {
+            if !flight.flying { switchPicture(mac, image: flight.incomingImage, width: 44, height: 44 / mac.aspect) }
+        } else {
+            switchPicture(mac, image: UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+                          width: 44, height: 44 / mac.aspect)
         }
     }
 
     /// One Mac handing the hero to another: the incoming Mac's picture flies out of its
     /// row up into the hero slot, covering the outgoing one as it lands; the outgoing
-    /// picture shrinks down the page into the row it now owns. The page changes hands
-    /// underneath the flight — the names, the tiles and the list settle with the choice
-    /// at once, never animated — and only the two already-loaded pictures move, which is
-    /// what keeps the swap at the display's speed. Everything is state, so an update
-    /// landing mid-flight can only snap to the settled page, never freeze halfway.
+    /// picture shrinks down the page into the row it now owns. The names, the version,
+    /// the tiles and the list change hands *with* the pictures, not before or after:
+    /// the hero draws both Macs' words and crossfades them on the flight's progress
+    /// (`MacHero.leaving`), and the palette blends between the two Macs' tagged glows on
+    /// the same progress (`deskAccentNow`) — both known before the flight starts, so
+    /// nothing is measured at its end. Only the two already-loaded pictures move in the
+    /// overlay, which is what keeps the swap at the display's speed. Everything is state,
+    /// so an update landing mid-flight can only snap to the settled page, never freeze
+    /// halfway.
     private func switchTo(_ other: VirtualMac) {
         guard let shown = mac, shown.id != other.id else { return }
         guard !reduceMotion, let hero = switchFrames[shown.id],
@@ -367,6 +396,12 @@ struct HomeView: View {
             chosen = other.id
             return
         }
+        // Tag the incoming Mac's glow at the tap: measured now, from its own saved picture,
+        // so the accent blend below can start with the flight instead of waiting for the
+        // hero's task to measure the new Mac once it has landed. It is *not* recorded as
+        // the app's accent here — that is what the blend is for, and recording it now
+        // would jump the palette to the new Mac before the flight had moved.
+        _ = DeskGlow.shared.color(for: other)
         let flight = SwitchFlight(
             from: shown, to: other,
             heroFrom: hero, heroTo: hero,
@@ -379,7 +414,10 @@ struct HomeView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
             guard flying?.to.id == other.id else { return }
-            withAnimation(DeskMotion.switchFly) { flying?.flying = true }
+            withAnimation(DeskMotion.switchFly) {
+                flying?.flying = true
+                flying?.swapProgress = 1
+            }
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
@@ -416,16 +454,20 @@ struct HomeView: View {
         }
     }
 
-    /// The hero on show, as it is mid-swap: while the pictures fly its own picture slot
-    /// stands empty behind them, and its name and Start are already the new Mac's.
-    @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
-        MacHero(mac: mac, zoomingID: zoomingID,
+    /// What the hero reads while a swap is in flight: the Mac leaving, and the one taking
+    /// over. Both names (and summaries) are on show at once, crossfading with the pictures
+    /// flying between them (`hero(_:leaving:)`), so the title and version change *with*
+    /// the image swap — never snapped at the tap, never only once it has landed. The
+    /// outgoing words are measured under the incoming ones, which keep the card's size.
+    @ViewBuilder private func hero(_ mac: VirtualMac, leaving: VirtualMac?) -> some View {
+        MacHero(mac: mac, leaving: leaving, swapProgress: flying?.swapProgress ?? 0, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil)
-            // A card per Mac: the one taking the hero is drawn already as the hero, so the
-            // names and Start are there the moment the flying picture covers the slot.
+            // A card per Mac: these two are separate cards (the one on show, and the
+            // leaving one's ghost) with identity transitions, so nothing plays backwards
+            // and nothing cross-fades under the leaving card.
             .id(mac.id)
             .transition(.identity)
     }
@@ -474,6 +516,14 @@ extension VirtualMac {
 /// The picture of the Mac, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
+    /// The Mac this card is handing the hero to, while a swap flies: its name and summary
+    /// are drawn over this card's own, crossfading with the pictures, so the words change
+    /// with the image instead of snapping at the tap or only once the flight lands.
+    var leaving: VirtualMac?
+    /// How far the crossfade has travelled, 0 at the tap to 1 landed: driven by the
+    /// flight's progress (`SwitchFlight.swapProgress` on the Home page), so the old words
+    /// are gone exactly as the new picture lands.
+    var swapProgress = 0.0
     /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
     let zoomingID: UUID?
     let jitReady: Bool
@@ -488,6 +538,10 @@ private struct MacHero: View {
     var ghost = false
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The palette on show while a swap blends: the incoming Mac's accent rides this
+    /// environment in over the flight, so the Start button recolours with the words —
+    /// never only once the flight has landed and the task measures it.
+    @Environment(\.deskAccent) private var deskAccentValue
 
         @State private var confirmFresh = false
 
@@ -499,21 +553,37 @@ private struct MacHero: View {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
                     preview
-                    HStack {
-                        Text(mac.name)
-                            .font(.system(.title2, design: .rounded, weight: .bold))
-                            .foregroundStyle(Desk.text).lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
+                    ZStack(alignment: .topLeading) {
+                        nameRow(mac)
+                            .opacity(leaving == nil ? 1 : swapProgress)
+                            .allowsHitTesting(leaving != nil)
+                            .accessibilityHidden(leaving != nil)
+                        if let leaving {
+                            nameRow(leaving)
+                                .opacity(1 - swapProgress)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
                     .padding(.top, 15)
                     .padding(.horizontal, 5)
-                    Text("\(mac.summary) · \(cpus) CPUs")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Desk.dim)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 5)
-                        .padding(.top, 3)
+                    .animation(reduceMotion ? nil : DeskMotion.switchFly, value: swapProgress)
+                    ZStack(alignment: .topLeading) {
+                        summaryLine(mac)
+                            .opacity(leaving == nil ? 1 : swapProgress)
+                            .allowsHitTesting(leaving != nil)
+                            .accessibilityHidden(leaving != nil)
+                        if let leaving {
+                            summaryLine(leaving)
+                                .opacity(1 - swapProgress)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 5)
+                    .padding(.top, 3)
+                    .animation(reduceMotion ? nil : DeskMotion.switchFly, value: swapProgress)
                 }
             }
             .buttonStyle(.plain)
@@ -536,12 +606,13 @@ private struct MacHero: View {
                             Label("Start", systemImage: "play.fill")
                         }
                     }
-                    .buttonStyle(DeskButtonStyle(corner: 16))
+                    .buttonStyle(DeskButtonStyle(corner: 16, accent: deskAccentValue.accent,
+                                                 accentLight: deskAccentValue.accentLight))
                     .padding(.top, 15)
                     if pausedAt != nil {
                         Button("Start Up Fresh Instead") { confirmFresh = true }
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Desk.accentLight)
+                            .foregroundStyle(deskAccentValue.accentLight)
                             .padding(.top, 12)
                             .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
                                 Button("Start Up Fresh", role: .destructive) {
@@ -560,13 +631,34 @@ private struct MacHero: View {
                             .padding(.top, 10)
                     }
                     Button("Turn On JIT", action: turnOnJIT)
-                        .buttonStyle(DeskButtonStyle(corner: 16))
+                        .buttonStyle(DeskButtonStyle(corner: 16, accent: deskAccentValue.accent,
+                                                     accentLight: deskAccentValue.accentLight))
                         .padding(.top, 15)
                 }
             }
         }
         .padding(14)
         .deskCard(radius: 30)
+    }
+
+    /// One Mac's title row, as the hero draws it: name and the chevron into its settings.
+    private func nameRow(_ mac: VirtualMac) -> some View {
+        HStack {
+            Text(mac.name)
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                .foregroundStyle(Desk.text).lineLimit(1)
+            Spacer()
+            Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
+        }
+    }
+
+    /// One Mac's summary line under the title: its macOS version and RAM, and the CPU count
+    /// the hero is started with.
+    private func summaryLine(_ mac: VirtualMac) -> some View {
+        Text("\(mac.summary) · \(cpus) CPUs")
+            .font(.system(size: 15))
+            .foregroundStyle(Desk.dim)
+            .lineLimit(1)
     }
 
     @ViewBuilder private var preview: some View {
@@ -582,7 +674,9 @@ private struct MacHero: View {
 
     private var previewPicture: some View {
         let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-        let average = image.flatMap { $0.cgImage }.flatMap { MacPreview.average(colorIn: $0) } ?? Desk.glow
+        // This Mac's own light, tagged to it: the hero's glow is its screen's, known before
+        // anything is drawn (and before a swap's flight), not the app's last recorded glow.
+        let average = DeskGlow.shared.color(for: mac)
         // The slot's shape, not the picture's: a frame saved before the Screen card changed
         // the Mac's shape fills this slot, and left to size the hero it pushed the card past
         // the section when the old shape overflowed the new one.
@@ -632,22 +726,20 @@ private struct MacHero: View {
         }
         .accessibilityHidden(true)
         .task(id: "\(mac.id)-\(previewStamp)") {
-            // The same light drives the app's accent: record it, so every page and the next
-            // opening take this screen's hue. Keyed on the picture's own stamp, so a new
-            // frame a session saved is measured too. The card that is leaving measures
-            // nothing: its Mac's light is already the accent, and it would be recorded twice.
-            guard !ghost else { return }
-            guard let cg = image?.cgImage, let measured = MacPreview.average(colorIn: cg) else { return }
-            DeskGlow.shared.set(measured)
+            // Record this Mac's light, so every page and the next opening take its hue —
+            // keyed on the picture's own stamp, so a new frame a session saved is measured
+            // too. While a swap is in flight the picture is hidden and this card does not
+            // run (the slot stands empty behind the flying copy): a swap records the
+            // incoming Mac's glow at the tap instead (`switchTo`), and the recording here
+            // catches the flight's end, when the picture is drawn again.
+            guard !ghost, !pictureHidden else { return }
+            DeskGlow.shared.set(DeskGlow.shared.color(for: mac))
         }
     }
 
     /// When the preview picture was last written: a session saving a new frame changes it,
     /// and that is what the glow's task watches.
-    private var previewStamp: TimeInterval {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: MacPreview.file(for: mac).path)
-        return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-    }
+    private var previewStamp: TimeInterval { MacPreview.stamp(for: mac) }
 }
 
 /// Another Mac in the list under the finger: the whole row gives way for as long as it is
@@ -732,6 +824,10 @@ private struct SwitchFlight {
     /// Set when the flight is actually running: a frame after it is drawn, so the flying
     /// pictures start exactly on the rectangles they replace.
     var flying = false
+    /// How far the words and the accent have travelled from the leaving Mac to the
+    /// incoming one, 0 at the tap, 1 at the landing: set with `flying`, on the flight's
+    /// own animation, so the title, the version and the palette change with the pictures.
+    var swapProgress = 0.0
 }
 
 struct NoticeRow: View {

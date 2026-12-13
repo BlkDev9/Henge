@@ -22,6 +22,10 @@ enum Desk {
     /// than the black page. The light grey is a middle ground — a shade between the page's
     /// own near-white and the darker one the pill wore first, which read as a hole in the page.
     static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
+    /// The session overlay's paste button highlight: mid-grey at 30% in either appearance,
+    /// so the circle reads against a pale page and against a dark screen alike. `Desk.raised`
+    /// was flat dark grey — 35,38,47 in dark mode, nearly the session's black — and vanished.
+    static let pasteHighlight = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.55, alpha: 0.3) : UIColor(white: 0.45, alpha: 0.3) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -80,6 +84,22 @@ final class DeskGlow: ObservableObject {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
         Self.defaults.set("\(r) \(g) \(b) \(a)", forKey: Self.key)
+    }
+
+    /// Each Mac's own measured light, tagged to the Mac and keyed on its preview picture's
+    /// stamp: a swap knows the incoming Mac's glow (and the accent derived from it) before
+    /// the flight even starts, so the accent can change *during* the swap instead of being
+    /// measured when it lands. A new frame a session saved changes the stamp, and the Mac
+    /// is measured again on next ask.
+    private var tagged: [UUID: (stamp: TimeInterval, color: Color)] = [:]
+
+    func color(for mac: VirtualMac) -> Color {
+        let stamp = MacPreview.stamp(for: mac)
+        if let hit = tagged[mac.id], hit.stamp == stamp { return hit.color }
+        guard let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+              let cg = image.cgImage, let measured = MacPreview.average(colorIn: cg) else { return self.color }
+        tagged[mac.id] = (stamp, measured)
+        return measured
     }
 
     /// A screen this dark throws no light: the hero draws no glow for it, for a dark halo
@@ -148,6 +168,74 @@ extension Desk {
     }
     /// The accent washed, as the cards' tints take it.
     static var accentSoft: Color { accent.opacity(0.18) }
+
+    /// An accent derived from a glow, as `accent`/`accentLight` derive theirs from the
+    /// recorded one — the same monochrome stand-down for a grey screen.
+    static func accent(from glow: Color, light: Bool = false) -> Color {
+        let parts = DeskGlow.parts(in: glow)
+        if parts.saturation < 0.12 {
+            if light {
+                return Color(UIColor { style in
+                    style.userInterfaceStyle == .dark
+                        ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
+                        : UIColor(hue: 0, saturation: 0, brightness: 0.45, alpha: 1)
+                })
+            }
+            return Color(hue: 0, saturation: 0, brightness: min(max(parts.brightness, 0.4), 0.72))
+        }
+        if light {
+            return Color(UIColor { style in
+                style.userInterfaceStyle == .dark
+                    ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
+                    : UIColor(hue: parts.hue, saturation: 0.9, brightness: 0.52, alpha: 1)
+            })
+        }
+        return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
+    }
+
+    /// Which accent a swap blends between, in the two forms the Desk draws it.
+    enum AccentKind { case accent, accentLight }
+
+    /// The blend itself: the hue travels the short way round the wheel from one Mac's
+    /// glow to the other's, so the accent changes *during* a swap instead of snapping at
+    /// its end. Saturation and brightness plainly lerp; a monochrome end (a grey screen)
+    /// desaturates partway, like the theme does at rest.
+    static func blend(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
+        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            return (h, s, b, a)
+        }
+        let a = components(accent(from: from, light: kind == .accentLight))
+        let b = components(accent(from: to, light: kind == .accentLight))
+        var dh = b.hue - a.hue
+        if dh > 0.5 { dh -= 1 }
+        if dh < -0.5 { dh += 1 }
+        let hue = a.hue + dh * CGFloat(t)
+        let sat = a.sat + (b.sat - a.sat) * CGFloat(t)
+        let bright = a.bright + (b.bright - a.bright) * CGFloat(t)
+        if kind == .accentLight {
+            // Keep the light/dark split of `accentLight`: the two ends themselves are
+            // already appearance-aware colours, so their HSB blend is too.
+            return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+        }
+        return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+    }
+}
+
+/// The accent pair a page currently draws, overridable mid-swap: the swapped-in Mac's
+/// accent blends in over the flight (`HomeView.deskAccentNow`), so the change is during
+/// the swap rather than measured at its end. At rest both answer the recorded glow, as
+/// `Desk.accent`/`Desk.accentLight` do.
+private struct DeskAccentKey: EnvironmentKey {
+    static var defaultValue: (accent: Color, accentLight: Color) = (Desk.accent, Desk.accentLight)
+}
+
+extension EnvironmentValues {
+    var deskAccent: (accent: Color, accentLight: Color) {
+        get { self[DeskAccentKey.self] }
+        set { self[DeskAccentKey.self] = newValue }
+    }
 }
 
 /// Settings › Appearance.
@@ -222,6 +310,11 @@ struct DeskButtonStyle: ButtonStyle {
     /// card's padding keeps the corners concentric (the hero's 30 under 14 of padding is 16).
     /// nil keeps the capsule a free-standing button has always had.
     var corner: CGFloat? = nil
+    /// A palette to draw in, when the caller is mid-swap: the incoming Mac's accent, blended
+    /// in over the flight, so the button recolours with the words instead of only once the
+    /// flight has landed. Nil: the recorded glow's accent, as always.
+    var accent: Color? = nil
+    var accentLight: Color? = nil
     /// The screen's light: what the accent follows. Observed here, so a button redraws the
     /// moment the glow is recorded, instead of waiting for its page to re-render for
     /// another reason (a hover, a scroll).
@@ -235,12 +328,12 @@ struct DeskButtonStyle: ButtonStyle {
             .font(.system(size: 19, weight: .bold))
             // The tab pill's palette: the material of the floating bar, a tint of the accent
             // behind it, and the light accent for the label instead of white.
-            .foregroundStyle(enabled ? Desk.accentLight : Desk.dim)
+            .foregroundStyle(enabled ? (accentLight ?? Desk.accentLight) : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
             .background {
                 if enabled {
-                    shape.fill(Desk.accent.opacity(0.24))
+                    shape.fill((accent ?? Desk.accent).opacity(0.24))
                         .background(.thinMaterial, in: shape)
                 } else {
                     shape.fill(Desk.raised)
@@ -488,6 +581,13 @@ enum MacPreview {
     static let previewWidth = 1280
 
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
+
+    /// When the preview picture was last written: a session saving a new frame stamps the
+    /// file, which is what per-Mac glow tags are keyed on.
+    static func stamp(for mac: VirtualMac) -> TimeInterval {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file(for: mac).path)
+        return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    }
 
     static func capture(width: Int, height: Int) -> CGImage? {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
