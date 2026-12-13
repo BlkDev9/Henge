@@ -51,7 +51,7 @@ Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is 32 KB of the address space, so a working set larger than 32 MB of pages (32768 slots,
 one per 16 KB page) keeps taking entries back, and each one taken back was a walk thrown away.
-`core/mmu.c`'s walk cache remembers the *walk* (off by default since macOS 27 panics in iBootStage1 since it landed; `HV_WC=1` re-enables): 1024 sets of four ways per CPU, a set a
+`core/mmu.c`'s walk cache remembers the *walk* (off by default, and a switch in the app's Engine settings; `HV_WC=1` re-enables; macOS 27 panics in iBootStage1 since it landed): 1024 sets of four ways per CPU, a set a
 128-byte cache line, holding the physical base, size, MAIR attribute and permission bits a page
 came out with. A hit is that line instead of three dependent descriptor reads, each of them
 looking its physical address up in `m->ram`.
@@ -175,7 +175,11 @@ already carries the slot; the iPhone keys it used to insert are not read by macO
 island. Nothing is inserted: commit `887aba6` raised the growth room to 320 bytes so
 the seven keys fit, moving the tree tail by about 296 bytes while iBootStage1 walked
 it, and macOS 27 panicked in iBootStage1 on every boot since. The room stays at the
-old 64 bytes, for a longer serial alone.
+old 64 bytes, for a longer serial alone. The three extra keys are not written at all;
+the remaining keys go in only with the Mac's display identity switch on (in the app's
+machine settings, on by default; `HvVmConfig.omit_display_identity` /
+`hv_dt_fixup_set_display_identity()`). Resolution, the selected mode and the display
+page are untouched.
 
 ## The trackpad
 

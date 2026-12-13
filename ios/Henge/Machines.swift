@@ -30,6 +30,12 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// With reportHostIdentity: also report the device's model identifier (hw.model).
     /// Experimental — it may bring the device's icon, and may confuse macOS.
     var reportHostModelID: Bool?
+    /// Write /product's display identity (the tall menu bar / Dynamic Island flags) for this
+    /// Mac, where its tree carries the slots. nil: on, as before this switch. The resolution,
+    /// the selected mode and the display page are untouched either way. Applied at the next boot.
+    var displayIdentity: Bool?
+    /// Whether the display identity is written: on unless this Mac turned it off.
+    var writesDisplayIdentity: Bool { displayIdentity ?? true }
     /// The serial this Mac reports, chosen in its settings. nil: the one its machine identifier
     /// (ECID) derives. Set before the first start: macOS keeps its own copy of what it was
     /// installed with.
@@ -110,6 +116,7 @@ enum MachineIdentity {
         let serial = mac.serial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
         let usable = problem(serial) == nil && !serial.isEmpty
         henge_vm_set_machine_identity(usable ? serial : nil, mac.model, productName(for: mac.model))
+        henge_vm_set_display_identity(mac.writesDisplayIdentity ? 1 : 0)
     }
 }
 

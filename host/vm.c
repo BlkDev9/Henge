@@ -448,6 +448,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_vmapple_reset_cpu(&board);
     hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
+    hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
     /* The tree's model identifier and product name become the same Mac the config region names;
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;

@@ -362,6 +362,29 @@ static void test_adt_display_identity(void) {
             CHECK(!memcmp(in + 36, zero, 20));
         }
     }
+    /* The display switch off: none of the flags is written, even where the
+       tree carries the slots. The name and model still go in. */
+    build_adt_with_identity();
+    hv_dt_fixup_set_display_identity(0);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
+        const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
+        CHECK(in != NULL);
+        if (in) CHECK(le32t(in + 36) == 0); /* builder value kept */
+    }
+    CHECK(memmem(adt, apos, "Mac17,13", 8));
+    /* The switch is one shot: the next start with no call writes them again. */
+    build_adt_with_identity();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
+        const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
+        CHECK(in != NULL);
+        if (in) CHECK(le32t(in + 36) == 1);
+    }
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the

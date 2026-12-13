@@ -32,7 +32,10 @@
    display_identity_prop in dt_fixup.c). Slots the tree already carries are
    set in place anywhere; missing keys are never inserted. The three keys
    887aba6 added (artwork-*, front-cam-*) are not written at all since that
-   commit and 76ed1f5 still left macOS 27 panicking in iBootStage1. */
+   commit and 76ed1f5 still left macOS 27 panicking in iBootStage1. All of
+   /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
+   (the Mac's own switch; on when it is not called). Resolution, the selected
+   mode and the display page are untouched either way. */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
                       const char *soc_name, const char *board_id);
 
@@ -43,6 +46,10 @@ int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const 
    stock identity. Call before hv_dt_fixup_start; it applies to that start only, so a later machine
    does not inherit it. */
 void hv_dt_fixup_set_identity(const HvPlatformId *id);
+/* Whether /product's display identity is written at all for the next start (the
+   per-Mac switch in the app's machine settings). One shot, like the identity
+   above: start() takes it, and a start with no call writes it, as before. */
+void hv_dt_fixup_set_display_identity(int enabled);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
 /* One synchronous pass (tests; the thread calls this too). */

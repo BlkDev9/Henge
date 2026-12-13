@@ -64,6 +64,11 @@ void henge_vm_set_machine_identity(const char *serial, const char *model, const 
     snprintf(identity_machine_name, sizeof identity_machine_name, "%s", product_name ? product_name : "");
 }
 
+/* The display identity switch (MachineIdentity.apply, Machines.swift): on writes /product's
+   display keys where the tree carries the slots. On by default, as before this switch. */
+static int display_identity_on = 1;
+void henge_vm_set_display_identity(int enabled) { display_identity_on = enabled != 0; }
+
 static void on_exit(int reason) {
     pthread_rwlock_wrlock(&api_lock);
     state = 3;
@@ -218,7 +223,8 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
-                    .omit_sound_device = omit_sound_device, .soc_name = identity_soc[0] ? identity_soc : NULL,
+                    .omit_sound_device = omit_sound_device, .omit_display_identity = !display_identity_on,
+                    .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .serial = identity_serial[0] ? identity_serial : NULL,
                     .model = identity_machine_model[0] ? identity_machine_model : NULL,
                     .product_name = identity_machine_name[0] ? identity_machine_name

@@ -164,6 +164,11 @@ struct MacSettingsView: View {
                     Text("Performance").tag("performance")
                 }
                 .pickerStyle(.segmented)
+                Toggle(isOn: displayIdentityOn) {
+                    Text("Display identity (tall menu bar)").font(.system(size: 16))
+                }
+                Text(displayIdentityReport)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 Text(screenSummary)
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
@@ -275,6 +280,18 @@ struct MacSettingsView: View {
     /// expression whose type the compiler has to work out around the label closure.
     private var reportsHostModelID: Binding<Bool> {
         Binding(get: { mac.reportHostModelID ?? true }, set: { mac.reportHostModelID = $0; save() })
+    }
+
+    /// The display identity switch, with its side effect, like reportsHostModelID: on for a Mac
+    /// that never chose (nil), off only when this Mac turned it off. Save on every change.
+    private var displayIdentityOn: Binding<Bool> {
+        Binding(get: { mac.displayIdentity ?? true }, set: { mac.displayIdentity = $0; save() })
+    }
+
+    /// The line under the display identity switch. Hoisted for the same
+    /// type-checker reason as modelReport.
+    private var displayIdentityReport: String {
+        "Writes the notched panel's /product flags (partially-occluded-display and the rest) where this Mac's tree already carries them, for the taller menu bar and Dynamic Island. Off writes none of them. The resolution and selected mode are unchanged either way. Applies the next time this Mac starts."
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for

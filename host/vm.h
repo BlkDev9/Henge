@@ -27,6 +27,11 @@ typedef struct HvVmConfig {
        model_id changes hw.model: experimental. Not applied to installer boots. */
     const char *serial, *model, *soc_name;
     const char *product_name, *model_id;
+    /* Omit the /product display identity (host/dt_fixup.c: the tall menu bar /
+       island keys) written for a model with its own notched panel. Off by
+       default, so a caller that does not set it keeps the display identity;
+       the iOS app sets it from the Mac's own switch (Machines.swift). */
+    int omit_display_identity;
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */

@@ -120,6 +120,10 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
    Mac's title is the product name, so a chosen model has to bring it as well as the identifier.
    macOS keeps the identity it was installed with, so these are chosen before the first start. */
 void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name);
+/* The display identity switch for the next boot or resume (the Mac's own setting): on writes
+   /product's display keys (the tall menu bar / island flags) where the tree carries the slots;
+   off writes none of them. Resolution, the selected mode and the display page are untouched. */
+void henge_vm_set_display_identity(int enabled);
 /* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
 void henge_vm_key(uint16_t code, int down);

@@ -6,20 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The walk cache is off by default, and the three 887aba6 keys are not written
-- macOS 27 still panics in iBootStage1 (`1e87eca99c7dc29:8117`) on the build with the
-  /product insert removed (76ed1f5). That log shows the scan had patched nothing
-  before the panic -- no held tree, no `/product gains` line -- two passes in, so growing
-  a live tree cannot be what those boots died of. Two changes from the same day as
-  887aba6 remain: the remaining in-place `/product` writes it added
-  (artwork-device-subtype, artwork-scale-factor, front-cam-offset-from-center) and the
-  page-table walk cache (b721c1e). This build takes both out of the boot path: the three
-  keys are not written at all, in place or inserted, and the walk cache is off by
-  default (`HV_WC=1` turns it back on). If 27 boots here, re-enabling one at a time
-  names the cause; if it still panics, the cause is elsewhere and the next step is a
-  device bisect from `887aba6^` (`bisect-27`). The four display flags and the
-  resolution / selected mode are untouched.
-
+### Both the display identity and the walk cache are switches now
+- The `/product` display identity is one switch per Mac, in that Mac's settings
+  (Screen card: `Display identity (tall menu bar)`, on by default). On, the four
+  flags a notched panel's tree carries are set in place where the tree has the
+  slots, as before; off, none of them is written. The three keys 887aba6 added
+  (artwork-*, front-cam-*) stay out either way: removing the insert in 76ed1f5
+  did not stop the macOS 27 iBootStage1 panic, whose log shows nothing patched
+  before it. Resolution, the selected mode and the display page (`DisplayID`
+  included) are untouched by the switch. Turn it off and boot 27 again to tell
+  the remaining in-place writes from the walk cache.
+- The walk cache is the `HV_WC` switch in Settings > Performance > Engine
+  settings (`Memory and TLB`), off by default (`HV_WC=1` re-enables). A boot
+  with it off that stops panicking names it; a boot with it on repeats the
+  test with the display switch off.
 
 ### Pressing the pill no longer switches; only a crossing or a click does
 - The pill bar's drag gesture ran with zero minimum distance, so its first update — the

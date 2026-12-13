@@ -38,6 +38,11 @@ static char want_name[32], want_model[32], want_soc[32], want_board[16];
    had patched nothing before the panic, so the remaining in-place writes from
    that commit go too. They stay out until a 27 boot is clean without them. */
 static uint32_t want_island_pt;
+/* The display identity switch for this start (hv_dt_fixup_set_display_identity
+   below): 1 writes /product's display keys where the tree carries the slots,
+   0 writes none of them. Set before start, taken there; a start with no call
+   writes them, so the command-line tool and the tests keep the old behaviour. */
+static int display_pending = 1, display_ready, display_on = 1;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -264,7 +269,7 @@ static void put_le32(uint8_t *p, uint32_t v) {
 }
 
 static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) {
-    if (!want_island_pt) return 0;
+    if (!display_on || !want_island_pt) return 0;
     if ((!strcmp(name, "partially-occluded-display") ||
          !strcmp(name, "has-round-cornered-mac-display") ||
          !strcmp(name, "oled-display") ||
@@ -363,7 +368,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                (e.g. arm-io's) is a device match and never follows the machine. */
             else if (depth == 0 && !strcmp(name, "compatible"))
                 *changed += replace_compatible_root(p + off, size, &taken, 1);
-            else if (want_island_pt && depth == 1 && parent_is_product)
+            else if (display_on && want_island_pt && depth == 1 && parent_is_product)
                 *changed += display_identity_prop(name, p + off, size);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
@@ -375,7 +380,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         /* /product is the root's child named "product": only there do the
            display-identity properties belong, so the walk marks its node. */
         int is_product = 0;
-        if (apply && want_island_pt && depth == 0) {
+        if (apply && display_on && want_island_pt && depth == 0) {
             const char *cn = adt_node_name(p + off, avail - off);
             is_product = cn && !strcmp(cn, "product");
         }
@@ -703,7 +708,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = patch_real ? replace_identity(data, len, pname, want_soc, NULL, 0)
                                : replace(data, len, STOCK_SOC, want_soc);
             if (r) changed += r;
-        } else if (depth == 2 && in_product && want_island_pt) {
+        } else if (depth == 2 && in_product && display_on && want_island_pt) {
             /* /product's display identity, rewritten in place where the blob
                carries the slots (an FDT property cannot grow or be inserted). */
             if (display_identity_prop(pname, data, len)) changed++;
@@ -716,6 +721,11 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         }
     }
     return changed;
+}
+
+void hv_dt_fixup_set_display_identity(int enabled) {
+    display_pending = enabled != 0;
+    display_ready = 1;
 }
 
 void hv_dt_fixup_set_identity(const HvPlatformId *id) {
@@ -735,6 +745,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = want_soc[0] = want_board[0] = 0;
     want_island_pt = 0;
+    display_on = display_ready ? display_pending : 1; /* the switch, or on: as before */
+    display_ready = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     cpus_logged = 0;
@@ -783,7 +795,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
        identity (the Mac's partially-occluded-display and the rest), and the
        cut-out height in points stays the island-notch-location value an
        iPhone-shaped tree expects. Only a model with a cut-out gets them. */
-    if (want_model[0]) {
+    if (want_model[0] && display_on) {
         uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
         hv_platform_model_display(want_model, &cpx_w, &cpx_h, &cmm_w, &cmm_h, &cut_w, &cut_h);
         (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
