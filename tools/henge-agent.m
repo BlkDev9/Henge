@@ -359,7 +359,7 @@ int main(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
         reportKeyboardLayout();
         CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, keyboardSourceChanged,
-                                        (__bridge CFStringRef)kTISNotifySelectedKeyboardInputSourcesChanged, NULL,
+                                        kTISNotifySelectedKeyboardInputSourceChanged, NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
         keepMounted();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
