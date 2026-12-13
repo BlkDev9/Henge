@@ -466,6 +466,7 @@ void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboa
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
+char *henge_share_take_keyboard_layout(void) { return hv_share_take_keyboard_layout(); }
 
 /* The mDNS bridge (host/net_slirp.c): the handler costs nothing while no Mac runs, and an
    injection is dropped unless one does. */

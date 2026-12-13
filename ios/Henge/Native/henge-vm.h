@@ -91,6 +91,9 @@ long henge_share_agent_seen(void);
    (HV_SHARE_PAUSE = 1). */
 void henge_share_set_status(const char *json);
 unsigned henge_share_take_requests(void);
+/* The keyboard layout the guest helper reports (host/share.h): the Mac's current input
+   source id, matched by the host to a layout for Automatic (Settings › Keyboard). */
+char *henge_share_take_keyboard_layout(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */

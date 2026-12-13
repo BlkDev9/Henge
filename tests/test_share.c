@@ -128,6 +128,15 @@ int main(void) {
     check("controls requests taken", hv_share_take_requests() == (HV_SHARE_SHOW_CONTROLS | HV_SHARE_AUTOHIDE_ON));
     check("unknown controls request refused", http("POST", "/.henge/controls?do=dance", NULL, NULL, 0, NULL, 0, NULL, NULL) == 400);
 
+    /* The keyboard layout the helper reports: stored, taken once, latest wins. */
+    check("no keyboard layout yet", hv_share_take_keyboard_layout() == NULL);
+    check("keyboard posted", http("PUT", "/.henge/keyboard", "X-Henge-Helper: 1.test\r\n", "com.apple.keylayout.German", 26, NULL, 0, NULL, NULL) == 204);
+    char *layout = hv_share_take_keyboard_layout();
+    check("layout taken as sent", layout && !strcmp(layout, "com.apple.keylayout.German"));
+    free(layout);
+    check("layout taken once", hv_share_take_keyboard_layout() == NULL);
+    check("overlong layout refused", http("PUT", "/.henge/keyboard", NULL, "com.apple.keylayout.US\0x", 24, NULL, 0, NULL, NULL) == 400);
+
     /* The install script: the sharing helper, started at login, and no menu bar app. The login
        item runs the helper itself (macOS lists an item under the program it runs, so a shell
        there is an item called "sh"), and the old shell wrapper is removed. */

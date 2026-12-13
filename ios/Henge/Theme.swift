@@ -25,10 +25,10 @@ enum Desk {
     /// than the black page. The light grey is a middle ground — a shade between the page's
     /// own near-white and the darker one the pill wore first, which read as a hole in the page.
     static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
-    /// The session overlay's paste button highlight: mid-grey at 30% in either appearance,
+    /// The session overlay's paste button highlight: mid-grey at 15% in either appearance,
     /// so the circle reads against a pale page and against a dark screen alike. `Desk.raised`
     /// grey — 42,42,42 in dark mode, nearly the session's black — and vanished.
-    static let pasteHighlight = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.55, alpha: 0.3) : UIColor(white: 0.45, alpha: 0.3) })
+    static let pasteHighlight = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.55, alpha: 0.15) : UIColor(white: 0.45, alpha: 0.15) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -479,6 +479,18 @@ enum DeskMotion {
     /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
     /// it is landing in.
     static var switchFly: Animation { .timingCurve(0.32, 0.72, 0.24, 1, duration: 0.55) }
+    /// The portrait tools coming out from behind the guest display (and hiding back
+    /// behind it): a slide first, a scale-up second. One animation for the pair of
+    /// them — the slide and the scale are both functions of the same progress in
+    /// `SessionToolsRise`, so they cannot be given different curves directly — but
+    /// the curve itself is biased late: its middle sits well below a linear
+    /// midpoint, so at halfway the row is still down near its starting size and
+    /// has largely finished its travel, and only then grows to full size as it
+    /// lands. The movement keeps the same general speed throughout; what changes
+    /// is when the scale happens — late, instead of in step with the slide. A
+    /// custom curve via `timingCurve` (fast start, long tail) rather than a plain
+    /// ease-in-out, which at its midpoint is still at 50%.
+    static var toolsRise: Animation { .timingCurve(0.16, 0.84, 0.30, 1, duration: 0.4) }
     /// What each of these becomes when the user asked for less motion.
     static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
 }
@@ -502,6 +514,36 @@ extension AnyTransition {
     /// into place. Deep blur with a long ease, not a cut.
     static var macSwap: AnyTransition {
         .modifier(active: MacSwapBlur(active: true), identity: MacSwapBlur(active: false))
+    }
+
+    /// The portrait tools rising out from behind the guest display (and hiding back
+    /// behind it): one progress drives both the slide and the scale, so they cannot
+    /// drift apart, but each is shaped differently from that progress — the slide
+    /// eases in-out (its speed is the same throughout, decelerating only as it
+    /// lands), while the scale is held back (progress squared, so at the midpoint
+    /// it has travelled only a quarter of its growth) and then grows late, in the
+    /// second half, up to full size. A slide first, a scale-up second, from a
+    /// single animation.
+    static var toolsRise: AnyTransition {
+        .modifier(active: SessionToolsRise(active: true), identity: SessionToolsRise(active: false))
+    }
+}
+
+/// One half of the portrait tools' rise from behind the guest display: `active` is
+/// the hidden state (slid down behind the screen's bottom edge and smaller),
+/// identity the shown one. The offset eases in-out from the progress; the scale
+/// rides its square, so it stays small through the first half of the travel and
+/// grows late (`toolsRise`'s curve biases the progress itself the same way).
+struct SessionToolsRise: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        let t = active ? 0.0 : 1.0
+        let slide = 22.0 * (1 - t)
+        let grow = t * t
+        return content
+            .offset(y: slide)
+            .scaleEffect(0.88 + 0.12 * grow, anchor: .bottom)
+            .opacity(grow)
     }
 }
 
@@ -544,44 +586,59 @@ struct StatusOverlay: View {
     /// screens' 34 point heading.
     var titleFont: Font = .system(size: 34, weight: .medium)
     var subtext: String? = nil
-    /// How far the stack sits above the middle. The session's stopped-Mac card takes the
-    /// centre, so the boot's error line lifts above it; the JIT status stays centred.
+    /// How far the stack sits above the middle. Every caller at rest leaves this at 0,
+    /// centred; it exists for a caller that must clear something in the centre.
     var lift: CGFloat = 0
+    /// Buttons under the status lines, in the overlay's own stack: a caller that has
+    /// something to do about what happened (share the log, close) passes them here, so
+    /// they centre with the lines they belong to instead of being positioned apart.
+    var buttons: () -> AnyView = { AnyView(EmptyView()) }
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            // A light page under the wash leaves grey behind black text: light mode takes a
-            // deeper wash, and the overlay always draws with the dark appearance's colours.
-            Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
-            VStack(spacing: 24) {
-                if danger {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 42, weight: .semibold))
-                        .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
-                } else {
-                    ActivityWheel()
-                }
-                VStack(spacing: 9) {
-                    Text(title)
-                        .font(titleFont)
-                        .foregroundStyle(Desk.text)
-                        .multilineTextAlignment(.center)
-                    if let subtext {
-                        Text(subtext)
-                            .font(.system(size: 17))
-                            // A white overlay at 70%, not the page's grey: over the wash the
-                            // line should read as a dimmed copy of the title.
-                            .foregroundStyle(.white.opacity(0.7))
-                            .multilineTextAlignment(.center)
+        GeometryReader { geo in
+            // Sized to the window *now*, not to whatever the proposed size was when
+            // this view was laid out: a rotation mid-load hands the overlay a new
+            // window, and a wash sized by the old proposal is stranded covering half
+            // the new one — the JIT starting screen breaking on rotate. Sizing to
+            // `geo.size` (and centring the stack in it) re-measures with the rotation,
+            // wherever the overlay sits in the tree.
+            ZStack {
+                // A light page under the wash leaves grey behind black text: light mode takes a
+                // deeper wash, and the overlay always draws with the dark appearance's colours.
+                Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                VStack(spacing: 24) {
+                    if danger {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 42, weight: .semibold))
+                            .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
+                    } else {
+                        ActivityWheel()
                     }
+                    VStack(spacing: 9) {
+                        Text(title)
+                            .font(titleFont)
+                            .foregroundStyle(Desk.text)
+                            .multilineTextAlignment(.center)
+                        if let subtext {
+                            Text(subtext)
+                                .font(.system(size: 17))
+                                // A white overlay at 70%, not the page's grey: over the wash the
+                                // line should read as a dimmed copy of the title.
+                                .foregroundStyle(.white.opacity(0.7))
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    buttons()
                 }
+                .padding(.horizontal, 40)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .offset(y: -lift)
             }
-            .padding(.horizontal, 40)
-            .offset(y: -lift)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .environment(\.colorScheme, .dark)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The wash covers the status bar and home-indicator strips too: kept in the safe
         // area, it left those strips at the page's own black while the rest was dimmed.
         .ignoresSafeArea()

@@ -36,4 +36,12 @@ void hv_share_set_status(const char *json);
 #define HV_SHARE_AUTOHIDE_OFF 16u
 unsigned hv_share_take_requests(void);
 
+/* The keyboard layout the guest helper reports (host/share.c): the Mac's current input
+   source id ("com.apple.keylayout.US", "com.apple.keylayout.German", …), reported at
+   startup and whenever the source changes. The host matches it to a layout (Automatic in
+   Settings › Keyboard), and translates what it types through that layout so the guest —
+   reading the HID codes through the same source — produces the character meant. */
+void hv_share_set_keyboard_layout(const char *source_id); /* stored; latest wins */
+char *hv_share_take_keyboard_layout(void); /* malloc'd, or NULL if none is new: the source id, once */
+
 #endif

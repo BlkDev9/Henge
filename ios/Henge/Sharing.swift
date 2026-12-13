@@ -57,6 +57,29 @@ enum Sharing {
     static let controlsRequest = Notification.Name("henge.sharing.controlsRequest") /* userInfo["hidden"]: Bool */
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
 
+    /// The layout the guest's own input source belongs to, as the helper reports it
+    /// (`/.henge/keyboard`): what Automatic translates through. Nil until the helper has
+    /// reported — and while this Mac runs no helper, so `Keys.layout` keeps its US
+    /// fallback. Kept across sessions of the same launch: the Mac's source is the app's
+    /// setting, not the session's, and a fresh session reads it before the helper next
+    /// reports. The host's stored report (`henge_share_take_keyboard_layout`) is drained
+    /// in `bridge()`; this is only its translated form. Read from the typing path, which
+    /// is not main-actor isolated, so it is guarded by its own lock: `bridge()` is
+    /// main-actor and writes it, `Keys.layout` reads it on any thread.
+    private static let guestLayoutLock = NSLock()
+    private static var guestLayoutStored: KeyboardLayout?
+    @MainActor static var guestKeyboardLayout: KeyboardLayout? {
+        get { guestLayoutLock.lock(); defer { guestLayoutLock.unlock() }; return guestLayoutStored }
+        set { guestLayoutLock.lock(); guestLayoutStored = newValue; guestLayoutLock.unlock() }
+    }
+
+    /// The reported layout, for readers off the main actor (`Keys.layout`, read at every
+    /// keypress on whatever thread types).
+    static var reportedKeyboardLayout: KeyboardLayout? {
+        guestLayoutLock.lock(); defer { guestLayoutLock.unlock() }
+        return guestLayoutStored
+    }
+
     @MainActor private static func requestControls(hidden: Bool) {
         NotificationCenter.default.post(name: controlsRequest, object: nil, userInfo: ["hidden": hidden])
     }
@@ -88,6 +111,19 @@ enum Sharing {
             if asked & 1 != 0 {
                 HengeLog.log("sharing", "the Mac's helper asked to pause")
                 NotificationCenter.default.post(name: QuickActions.pauseRequested, object: nil)
+            }
+            if let source = henge_share_take_keyboard_layout() {
+                let reported = String(cString: source)
+                free(source)
+                if let layout = KeyboardLayout.layout(forSourceID: reported) {
+                    if layout != guestKeyboardLayout {
+                        HengeLog.log("sharing", "the Mac's input source is \(reported): Automatic follows \(layout.title)")
+                        guestKeyboardLayout = layout
+                    }
+                } else if guestKeyboardLayout != nil {
+                    HengeLog.log("sharing", "the Mac's input source is \(reported): no offered layout matches, Automatic stands down to US")
+                    guestKeyboardLayout = nil
+                }
             }
             if asked & 2 != 0 { requestControls(hidden: false) }
             if asked & 4 != 0 { requestControls(hidden: true) }

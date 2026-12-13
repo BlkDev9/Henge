@@ -59,6 +59,7 @@ static time_t helper_seen;
 static char *status_json; /* the device's status for the helper's menu */
 static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
+static char *keyboard_source; /* the Mac's input source id, as the helper reports it */
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -168,6 +169,21 @@ unsigned hv_share_take_requests(void) {
     requests = 0;
     pthread_mutex_unlock(&clip_mu);
     return r;
+}
+
+void hv_share_set_keyboard_layout(const char *source_id) {
+    pthread_mutex_lock(&clip_mu);
+    free(keyboard_source);
+    keyboard_source = source_id && *source_id ? strdup(source_id) : NULL;
+    pthread_mutex_unlock(&clip_mu);
+}
+
+char *hv_share_take_keyboard_layout(void) {
+    pthread_mutex_lock(&clip_mu);
+    char *source = keyboard_source;
+    keyboard_source = NULL;
+    pthread_mutex_unlock(&clip_mu);
+    return source;
 }
 
 /* ---- connections ---- */
@@ -1048,6 +1064,18 @@ static int serve_henge(Conn *c, Request *r) {
         unsigned bit = !strncmp(d, "show", 4) ? HV_SHARE_SHOW_CONTROLS : !strncmp(d, "hide", 4) ? HV_SHARE_HIDE_CONTROLS
                      : !strncmp(d, "autohide-on", 11) ? HV_SHARE_AUTOHIDE_ON : !strncmp(d, "autohide-off", 12) ? HV_SHARE_AUTOHIDE_OFF : 0;
         return request_post(c, r, bit);
+    }
+    if (!strcmp(what, "keyboard") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* the Mac's input source id, as plain text */
+        size_t n = 0;
+        char *body = body_small(c, r, &n);
+        if (!body) return respond_empty(c, r, 400, "Bad Request");
+        if (n == 0 || n > 127 || memchr(body, 0, n)) { free(body); return respond_empty(c, r, 400, "Bad Request"); }
+        hv_share_set_keyboard_layout(body);
+        free(body);
+        pthread_mutex_lock(&clip_mu);
+        heard_from(r);
+        pthread_mutex_unlock(&clip_mu);
+        return respond_empty(c, r, 204, "No Content");
     }
     if (!strcmp(what, "audio-routing") && !strcmp(r->method, "GET")) return serve_resource(c, r, audio_tool_path);
     if (!strcmp(what, "native-touch-usb") && !strcmp(r->method, "GET")) {

@@ -21,23 +21,28 @@ struct JITSetupFlow: View {
     private var device: String { OnDevicePairing.deviceKind }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            choose
-                .hengeDestination(for: Step.self) { step in
-                    switch step {
-                    case .pairOnDevice: pairOnDevice
-                    case .importFile: importFile
-                    case .connect: connect
-                    case .enable: enable
-                    case .stikDebug: stikDebug
-                    case .trollStore: trollStore
-                    case .jailbreak: jailbreak
+        // The walkthrough and its busy status are siblings: the blurred walkthrough
+        // below, the status beside it outside the blur (see `RootView`). Inside the
+        // blurred subtree the status is rasterized with that subtree, and rotating
+        // mid-load rebuilds the blurred layer in the old geometry, stranding the
+        // wash and wheel half-covering the new window.
+        ZStack {
+            NavigationStack(path: $path) {
+                choose
+                    .hengeDestination(for: Step.self) { step in
+                        switch step {
+                        case .pairOnDevice: pairOnDevice
+                        case .importFile: importFile
+                        case .connect: connect
+                        case .enable: enable
+                        case .stikDebug: stikDebug
+                        case .trollStore: trollStore
+                        case .jailbreak: jailbreak
+                        }
                     }
-                }
-        }
-        .tint(Theme.accent)
-        .blur(radius: jit.busy ? 40 : 0)
-        .overlay {
+            }
+            .tint(Theme.accent)
+            .blur(radius: jit.busy ? 40 : 0)
             // The helper's connection can hold the app still for seconds while the debugger
             // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
             // turning and the two lines naming what is happening. They fade with the blur,
@@ -46,6 +51,7 @@ struct JITSetupFlow: View {
                 StatusOverlay(title: jit.status ?? "Enabling JIT…",
                               subtext: "The screen may hold still while the debugger attaches.")
                     .transition(.opacity)
+                    .animation(.easeInOut(duration: 0.35), value: jit.busy)
             }
         }
         // An ease, not the shared spring: a spring overshoots a blur's radius at the end

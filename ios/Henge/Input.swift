@@ -126,6 +126,23 @@ enum Keys {
     static let left: UInt16 = 105
     static let right: UInt16 = 106
     static let down: UInt16 = 108
+
+    /// The layout every keystroke is translated through before it reaches the guest: the
+    /// one chosen in Settings › Keyboard, read at the moment of the keypress so a change
+    /// there takes effect in a running session at once. The guest's own input source then
+    /// reads the HID codes this produces, so the two have to agree — that agreement is
+    /// what the setting is for. Automatic (the default) follows the layout the guest
+    /// helper reports for the Mac's own input source (`Sharing.guestKeyboardLayout`),
+    /// falling back to US until it has reported.
+    static var layout: KeyboardLayout {
+        let raw = UserDefaults.standard.string(forKey: KeyboardLayout.key) ?? KeyboardLayout.automatic.rawValue
+        let chosen = KeyboardLayout(rawValue: raw) ?? .automatic
+        if chosen == .automatic {
+            return Sharing.reportedKeyboardLayout ?? .us
+        }
+        return chosen
+    }
+
     private static let letters: [Character: UInt16] = [
         "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
         "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
@@ -140,6 +157,79 @@ enum Keys {
         "!": 2, "@": 3, "#": 4, "$": 5, "%": 6, "^": 7, "&": 8, "*": 9, "(": 10, ")": 11,
         "_": 12, "+": 13, "{": 26, "}": 27, ":": 39, "\"": 40, "~": 41, "|": 43,
         "<": 51, ">": 52, "?": 53,
+    ]
+
+    /// One character in one layout: the physical key to press, and whether Shift goes
+    /// with it, so the guest — reading it through its own input source — produces the
+    /// character that was meant. Lowercase letters come through as their physical key
+    /// (the letter rows agree across the layouts offered; what differs is the symbols
+    /// and the digit row), so they need no table.
+    static func stroke(for c: Character, in layout: KeyboardLayout) -> (code: UInt16, shifted: Bool)? {
+        if let code = letters[c] { return (code, false) }
+        if let lower = c.lowercased().first, let code = letters[lower] { return (code, true) }
+        switch layout {
+        case .automatic, .us:
+            if let code = plain[c] { return (code, false) }
+            if let code = shifted[c] { return (code, true) }
+        case .uk:
+            if let code = ukPlain[c] { return (code, false) }
+            if let code = ukShifted[c] { return (code, true) }
+        case .de:
+            if let code = dePlain[c] { return (code, false) }
+            if let code = deShifted[c] { return (code, true) }
+        case .fr:
+            if let code = frPlain[c] { return (code, false) }
+            if let code = frShifted[c] { return (code, true) }
+        }
+        return nil
+    }
+
+    /// UK: `@` and `"` swap places with `~` and `#`, `£` sits on Shift-3, and the key
+    /// beside the left Shift is \ with ~ above it.
+    private static let ukPlain: [Character: UInt16] = [
+        "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+        "-": 12, "=": 13, "\t": 15, "[": 26, "]": 27, "\n": 28, ";": 39, "'": 40, "`": 43, "\\": 100,
+        ",": 51, ".": 52, "/": 53, " ": 57, "#": 50,
+    ]
+    private static let ukShifted: [Character: UInt16] = [
+        "!": 2, "\"": 3, "£": 4, "$": 5, "%": 6, "^": 7, "&": 8, "*": 9, "(": 10, ")": 11,
+        "_": 12, "+": 13, "{": 26, "}": 27, ":": 39, "@": 40, "¦": 41, "~": 43, "|": 100,
+        "<": 51, ">": 52, "?": 53,
+    ]
+
+    /// German (QWERTZ): Y and Z trade places, the digit row picks up § ! " $ % & / ( ) =,
+    /// and `- _ ; : ' " ( ) =` sit where a US board has `[ ] ; ' ` \` and `, . /` —
+    /// the letter rows move with them, so they are tabled here rather than shared.
+    private static let deLetters: [Character: UInt16] = [
+        "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 28, "u": 22, "i": 23, "o": 24, "p": 25,
+        "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+        "z": 21, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    ]
+    private static let dePlain: [Character: UInt16] = [
+        "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+        "ß": 12, "\t": 15, "ü": 26, "+": 27, "\n": 28, "ö": 39, "ä": 40, "^": 41, ",": 51, ".": 52, "-": 53, " ": 57,
+    ]
+    private static let deShifted: [Character: UInt16] = [
+        "!": 2, "\"": 3, "§": 4, "$": 5, "%": 6, "&": 7, "/": 8, "(": 9, ")": 10, "=": 11,
+        "?": 12, "*": 27, "Ö": 39, "Ä": 40, "°": 41, ";": 51, ":": 52, "_": 53,
+        "@": 16, "€": 18,
+    ]
+
+    /// French (AZERTY): the letter rows themselves move — A and Q, Z and W, M sits where
+    /// `;` was — and the digit row types letters unshifted, so digits take Shift.
+    private static let frLetters: [Character: UInt16] = [
+        "a": 16, "z": 25, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 26,
+        "q": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38, "m": 39,
+        "w": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "ô": 40,
+    ]
+    private static let frPlain: [Character: UInt16] = [
+        "\t": 15, "²": 41, "\n": 28, ",": 51, ";": 52, ":": 53, " ": 57,
+        "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    ]
+    private static let frShifted: [Character: UInt16] = [
+        "&": 2, "é": 3, "\"": 4, "'": 5, "(": 6, "-": 7, "è": 8, "_": 9, "ç": 10, "à": 11,
+        ")": 12, "~": 26, "¨": 39, "^": 40, "@": 27, "?": 51, ".": 52, "/": 53,
+        "É": 3, "È": 8, "Ç": 10, "À": 11, "Î": 23, "Ï": 24, "Ô": 40,
     ]
 
     static func press(_ code: UInt16, shifted: Bool = false) {
@@ -165,10 +255,58 @@ enum Keys {
     }
 
     static func type(_ c: Character) {
-        if let code = letters[c] { press(code) }
-        else if let lower = c.lowercased().first, let code = letters[lower] { press(code, shifted: true) }
-        else if let code = plain[c] { press(code) }
-        else if let code = shifted[c] { press(code, shifted: true) }
+        let layout = Self.layout
+        // German and French move the letter rows themselves, so their letters come from
+        // their own tables; the US and UK letter rows agree with the shared one.
+        switch layout {
+        case .de:
+            if let code = deLetters[c] { press(code); return }
+            if let lower = c.lowercased().first, let code = deLetters[lower] { press(code, shifted: true); return }
+        case .fr:
+            if let code = frLetters[c] { press(code); return }
+            if let lower = c.lowercased().first, let code = frLetters[lower] { press(code, shifted: true); return }
+        default:
+            break
+        }
+        if let stroke = stroke(for: c, in: layout) { press(stroke.code, shifted: stroke.shifted) }
+    }
+}
+
+/// The keyboard layout Henge translates keystrokes through (Settings › Keyboard): the
+/// physical key and Shift state that make the guest produce the character meant, when
+/// the guest's own input source is the same layout. Read at every keypress
+/// (`Keys.layout`), so changing it mid-session applies at once.
+///
+/// Automatic is not a layout: it follows the input source the guest helper reports
+/// (`Sharing.guestKeyboardLayout`), itself matched to a layout here, and falls back to
+/// US until the helper has reported — one that reports an unsupported source reports
+/// nothing, and US stands.
+enum KeyboardLayout: String, CaseIterable, Identifiable {
+    case automatic, us, uk, de, fr
+
+    static let key = "henge.keyboardLayout"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .us: return "US"
+        case .uk: return "British"
+        case .de: return "German"
+        case .fr: return "French"
+        }
+    }
+
+    /// The layout a guest input source id (as the helper reports it: `com.apple.keylayout.US`,
+    /// `com.apple.keylayout.German`, …) belongs to, or nil where Henge translates none —
+    /// an unsupported source reports nothing, and `Keys.layout` keeps its US fallback.
+    static func layout(forSourceID sourceID: String) -> KeyboardLayout? {
+        let name = sourceID.lowercased()
+        if name.contains("german") || name.contains("deutsch") { return .de }
+        if name.contains("french") || name.contains("fran") || name.contains("azerty") { return .fr }
+        if name.contains("british") || name.contains("uk") { return .uk }
+        if name.contains("us") || name.contains("american") || name.contains("ansi") { return .us }
+        return nil
     }
 }
 

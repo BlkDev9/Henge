@@ -110,17 +110,20 @@ struct RootView: View {
             // end of the fade, and the page's gradients band as it settles back.
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: jit.busy)
             .background(Desk.page.ignoresSafeArea())
-            .overlay {
-                // Connecting the JIT helper can hold the app still for seconds while the
-                // debugger attaches: the page blurs hard under a dark wash, a wheel that
-                // keeps turning, and the lines over it fade with the blur, in and out.
-                if jit.busy {
-                    StatusOverlay(title: jit.status ?? "Enabling JIT…",
-                                  subtext: "The screen may hold still while the debugger attaches.")
-                        .transition(.opacity)
-                }
-            }
             .allowsHitTesting(!jit.busy)
+            // The JIT status at the root's level, beside the blurred page — never
+            // *inside* it: an overlay inside a blurred subtree is rasterized with
+            // that subtree, and rotating mid-load (the debugger hold can run for
+            // seconds) rebuilt the blurred layer in the old geometry, stranding the
+            // wash and wheel half-covering the new window. At the root it
+            // re-measures with the rotation like everything else. The lines fade
+            // with the blur's own ease, in and out.
+            if jit.busy {
+                StatusOverlay(title: jit.status ?? "Enabling JIT…",
+                              subtext: "The screen may hold still while the debugger attaches.")
+                    .transition(.opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: jit.busy)
+            }
             bootZoomOverlay
             if let running {
                 SessionView(mac: running) { closeSession() }
@@ -332,24 +335,25 @@ struct RootView: View {
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
     /// spring the Home page arrives with, and comes up from 98% while it does. The scale is
-    /// anchored at the bottom: anchored at the top, it pulled the page's bottom edge up for
-    /// the whole spring, and the bottom of the interface was missing until it ended.
+    /// anchored at the top: the page's top edge is where the eye lands on a switch, and a
+    /// scrolled page scaled from its bottom shears there — the anchor furthest from the
+    /// top moves the top edge most, tearing the content at the top of the screen as the
+    /// view appears. Anchored at the top, the top edge stays put and the shrink runs
+    /// down the page instead, where nothing is being read.
     ///
     /// One motion per switch, and the top of the page is part of it from the first frame:
     /// the page's opacity and scale share the spring, and the content's own title blur
     /// (`DeskTitleBlur(active:)` inside each page) runs on *that same spring* rather than
     /// its own snappy one — two springs on the same entrance is what made the incoming
     /// view jiggle between positions before standing still, the title resolving at one
-    /// speed while the page settled at another. (The scale's own anchor stays at the
-    /// bottom; the top-content lag was that second spring and Home's replayed entrance,
-    /// not the anchor.)
+    /// speed while the page settled at another.
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
             // The page fills its slot before the fade, so the layer always has the whole
             // page's bounds.
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(tab == t ? 1 : 0)
-            .scaleEffect(tab == t ? 1 : 0.98, anchor: .bottom)
+            .scaleEffect(tab == t ? 1 : 0.98, anchor: .top)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
             .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
@@ -477,19 +481,26 @@ private struct TabPill: View {
     }
 
     /// The highlight's rectangle: the slab you see, offset by exactly how far the finger
-    /// has travelled and no further. It is the anchor pill's own rectangle shifted by the
-    /// drag's translation — so the slab moves one-to-one with the hand at every point of
-    /// the drag, and can never outrun it. The anchor is the pill the slab stood on when
-    /// the drag began, fixed for the whole gesture: reading it off the live tab instead
-    /// re-based the slab onto each new pill the moment a switch committed, which is the
-    /// teleport seen when holding still after crossing. At rest it is the chosen tab's pill.
+    /// has travelled and no further, and sized for the pill the finger is over. It starts
+    /// from the anchor pill's own rectangle shifted by the drag's translation — position
+    /// one-to-one with the hand at every point of the drag, so it can never outrun it —
+    /// and its width and height blend toward the pill under the finger as the hand crosses
+    /// into it, so the slab is the selected pill's size the moment the finger reaches it
+    /// rather than only once the touch leaves and the anchor re-bases. The anchor is the
+    /// pill the slab stood on when the drag began, fixed for the whole gesture: reading it
+    /// off the live tab instead re-based the slab onto each new pill the moment a switch
+    /// committed, which is the teleport seen when holding still after crossing. At rest it
+    /// is the chosen tab's pill.
     ///
     /// The old placement interpolated between neighbouring pills by the finger's absolute
     /// position, which is a different mapping: between unequally spaced centres (Macs →
     /// Install is a shorter hop than Install → Settings, since the labels differ) it
     /// stretches and compresses the travel, so a finger moving from Macs toward Install
     /// was already at Settings while the hand was still over Install. Offset, not
-    /// interpolation: the slab is as far along as the finger is, wherever it started.
+    /// interpolation, for position: the slab is as far along as the finger is, wherever it
+    /// started. Size is the one thing blended, from whichever pill the finger is leaving
+    /// to whichever it is entering, by the squared fraction of the hop travelled — so it
+    /// morphs during the crossing and is exactly the entered pill's size on arrival.
     ///
     /// The offset is clamped to the row the pills themselves span, so a finger that runs
     /// on past the last pill (or back past the first) parks the slab on that pill instead
@@ -500,7 +511,21 @@ private struct TabPill: View {
         let travel = dragTranslation ?? 0
         guard travel != 0,
               let first = frames[tabs.first!], let last = frames[tabs.last!] else { return base }
-        let shifted = base.offsetBy(dx: travel, dy: 0)
+        // Size: blend from the pill the finger is leaving toward the one it is entering,
+        // by how far across the hop between their centres the hand has got. Before the
+        // first crossing (and past the last pill) the hop clamps to its ends — so the
+        // slab is its own size until the hand actually crosses, then exactly the new
+        // pill's size on arrival, with no jump at either boundary.
+        var size = base.size
+        if let anchor = dragAnchor, let fraction = slotFraction(at: anchor.midX + travel) {
+            let lower = min(max(Int(fraction.rounded(.down)), 0), tabs.count - 2)
+            let hop = fraction - CGFloat(lower)
+            let t = hop * hop * (3 - 2 * hop) // smoothstep: slow at both ends of the hop
+            let a = frames[tabs[lower]]!, b = frames[tabs[lower + 1]]!
+            size = CGSize(width: a.width + (b.width - a.width) * t,
+                          height: a.height + (b.height - a.height) * t)
+        }
+        let shifted = CGRect(x: base.minX + travel, y: base.minY, width: size.width, height: size.height)
         let clampedX = min(max(shifted.minX, first.minX), last.maxX - shifted.width)
         return CGRect(x: clampedX, y: shifted.minY, width: shifted.width, height: shifted.height)
     }

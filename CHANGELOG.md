@@ -6,6 +6,64 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The portrait controls rise from behind the display, and space evenly without Paste
+- The session's portrait tool row (`uprightControls` in
+  `ios/Henge/SessionView.swift`) appeared from *above* the guest display: drawn
+  over it, offset down from over the screen and scaled from the top edge. It now
+  emerges from below in depth: the row is drawn before `BootDisplay` in the stack,
+  at a lower level than the guest screen, so its transition — slid down behind the
+  screen's bottom edge, growing from that edge — is occluded by the screen itself
+  until it clears it, and hiding plays the same transition backwards (removing a
+  view runs its insertion transition in reverse), sinking back behind the display
+  instead of dropping over it. The rise is a slide first and a scale-up second:
+  one late-biased curve (`DeskMotion.toolsRise`, `AnyTransition.toolsRise` /
+  `SessionToolsRise` in `ios/Henge/Theme.swift`) drives both, but the scale rides
+  the progress squared, so at the midpoint the row is still near its starting
+  size — smaller than a linear 50% — and only grows to full size in the second
+  half, while the slide keeps its speed throughout.
+- When there is nothing to paste, the row's Paste button — the system's
+  `PasteButton`, which hides itself in that case — left a hole between its
+  Spacers, so the tools keynote either side stood a slot further apart than every
+  other pair. It is only in the row while `UIPasteboard.general.hasStrings`
+  (the same question `PasteButton` answers for a String payload); without it the
+  row rebuilds without it and its Spacers, and the remaining tools space evenly
+  across the width again.
+### A scrolled page no longer tears at the top on a view switch
+- Switching views with a page scrolled down tore the top of the screen as the next
+  view appeared: `RootView.page(_:_:)` scaled the page from its bottom anchor, and
+  a scale moves the edge furthest from its anchor the most — so the top edge
+  travelled the whole 2% while the content there was being read, shearing against
+  the pill and the scroll edge as it settled. The switch scale is anchored at the
+  top now (`ios/Henge/HengeApp.swift`): the top edge stays put, and the shrink runs
+  down the page where nothing is being read.
+
+### The failed-boot veil offers Share log and Close
+- Under "This mac couldn't start" (`bootVeil` in `ios/Henge/SessionView.swift`) there
+  are now two buttons in the veil's own stack, centred with its lines: **Share log**,
+  a `ShareLink` to `HengeLog.logFileURL` — the same share Settings' log card
+  offers — and **Close** beside it, which closes the session. `StatusOverlay`
+  (`ios/Henge/Theme.swift`) gained the slot (`buttons:`) both live in, so any status
+  screen can put its actions under its lines rather than positioning them apart.
+
+### The failed-boot veil is centred, two lines, and says so plainly
+- The boot failure veil (`bootVeil` in `ios/Henge/SessionView.swift`) sat lifted
+  26% of the screen height above centre to clear the stopped-Mac card, reading as
+  off-centre. It is centred now, like the starting veil, and its title reads
+  "This mac couldn't start" with the subtext on two lines ("The guest couldn't
+  boot. / The reason is reported in the log.") instead of one long line.
+
+### Rotating while JIT is starting no longer breaks its screen
+- The JIT starting screen (`StatusOverlay` in `ios/Henge/Theme.swift`, shown by
+  `RootView` and the walkthrough while `jit.busy`) broke when the device was
+  rotated mid-load: the overlay sat *inside* the blurred page subtree, so it was
+  rasterized with that subtree, and the rotation rebuilt the blurred layer in the
+  old geometry — the wash and wheel stranded half-covering the new window. The
+  overlay is now a sibling of the blurred content at the root level (in
+  `RootView` and in `JITSetupFlow` alike), outside the blur entirely, and it sizes
+  itself to the window it is actually in (`GeometryReader`): it re-measures with
+  the rotation like everything else. The session's boot veil shares the same
+  overlay, so it benefits too.
+
 ### A boot that never draws a frame gets its presenter back
 - A Mac could boot with the kernel running on every CPU at full block rate and
   the screen still never come up: `GPU frames/10s 0` for as long as it ran,
@@ -194,6 +252,27 @@ Every change keeps its original author in the git history.
   and the start's fade-out lost its bottom early the same way. Both layers are anchored at
   the bottom now (`pages` and the session in `ios/Henge/HengeApp.swift`), on the one line
   they settle on together.
+- The Keyboard settings page's title sat glued to its card: it was the one pushed page with no
+  section heading, so no heading padding stood between `DeskSubtitle` and the first option.
+  The page is headed sections now — `DeskHeading` above each card, the same 18 above and 12
+  below every other heading in the app (`ios/Henge/SettingsView.swift`).
+- Settings › Keyboard gained a keyboard language choice — Automatic (the default), US,
+  British, German, French — and every keystroke Henge sends is translated through it: the
+  on-screen typer and `typeSlowly` press the physical key and Shift state that make the guest
+  — reading them through its own matching input source — produce the character meant, letter
+  rows included where they move (QWERTZ, AZERTY). The choice is read at each keypress, so it
+  applies in a running session at once, and the note under it says as much
+  (`ios/Henge/Input.swift`, `ios/Henge/SettingsView.swift`).
+- Automatic follows the Mac itself: the guest helper reports its current input source
+  (`/.henge/keyboard`, at startup and whenever it changes; `tools/henge-agent.m`), the host
+  stores and hands it over (`host/share.c`, drained in `Sharing.bridge()`), and Henge matches
+  it to a layout — German, French/AZERTY, British, US — and translates through that. Until
+  the helper has reported, or for a source none of the offered layouts match, US stands in;
+  a manual choice always overrides (`ios/Henge/Sharing.swift`, `ios/Henge/Input.swift`).
+- The Details page no longer tells you the Mac's keyboard layout must be U.S. — for the
+  guest helper setup or for fixing Apple Sign In. With the layout choice above, what Henge
+  types lands as typed in any of the offered layouts, so the requirement is gone
+  (`ios/Henge/SessionView.swift`).
 
 ### The tab pill fades with the page on boot and shutdown
 - The page and the iPad scroll edge faded out for a start's flying preview and back in
@@ -383,7 +462,7 @@ Every change keeps its original author in the git history.
   heading stands exactly as it does everywhere else (`ios/Henge/HomeView.swift`).
 - The session overlay's paste button wore `Desk.raised` — flat dark grey, 35/38/47 in dark
   appearance, nearly the session's own black — for its bordered circle, and vanished against
-  the screen. It is mid-grey at 30% in either appearance now (`Desk.pasteHighlight`,
+  the screen. It is mid-grey at 15% in either appearance now (`Desk.pasteHighlight`,
   `ios/Henge/Theme.swift`), so the circle reads clearer on a pale page and on the dark screen
   alike.
 - The tab bar's rise scaled only the buttons: the scale sat inside the bar's paddings and its
@@ -417,6 +496,18 @@ Every change keeps its original author in the git history.
   the close animation and every Home redraw behind it stalled on that wait. Before the screen
   is up there is no frame worth saving, so the capture is skipped there; a later shutdown
   still saves its last frame as it always has (`ios/Henge/SessionView.swift`).
+- The same capture lagged Home after *every* closed guest, not only early boots: a later
+  shutdown still ran `saveNow` synchronously on the main thread, so the framebuffer snapshot,
+  the JPEG encode and the colour average all sat directly in the close animation's path — the
+  session's fade-out and Home's return waited on them. `finish` now saves through `save(for:)`,
+  the detached utility task the periodic save already uses, so the last frame is still saved
+  and the close no longer waits on it (`ios/Henge/SessionView.swift`).
+- Closing from the failed-boot veil flashed "Mac is starting" back for a beat: the danger
+  branch was gated on `!closing` to keep a closing session from turning *into* the error, so
+  the moment `finish` set `closing` the failure condition went false and the veil fell through
+  to its starting branch for the rest of the fade. The error branch now also holds while
+  closing — the veil keeps showing the error it was already showing, and a session closed
+  while still starting keeps its starting line (`ios/Henge/SessionView.swift`).
 - Dragging across the tab pill outran the finger: the highlight was interpolated between
   neighbouring pills by the finger's absolute position, and the pills are unequally spaced
   (Macs → Install is a shorter hop than Install → Settings), so the slab stretched and
@@ -429,6 +520,11 @@ Every change keeps its original author in the git history.
   replaced it is gone, and with it the teleport that came from re-basing the slab onto each
   newly chosen pill while the finger was still down — the anchor is fixed when the drag begins
   and nothing mid-drag moves it (`ios/Henge/HengeApp.swift`).
+- The moving slab kept the starting pill's size for the whole drag, so it only took on the
+  selected pill's size when the touch left and the anchor re-based at rest. Its width and
+  height now blend from the pill being left to the one being entered, by how far across the
+  hop between their centres the hand has got — morphing during the crossing and exactly the
+  entered pill's size on arrival, with no jump at the lift (`ios/Henge/HengeApp.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte

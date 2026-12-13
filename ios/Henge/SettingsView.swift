@@ -390,11 +390,28 @@ private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.appSwitcher.defaultsKey) private var appSwitcher = false
     @AppStorage(HardwareShortcutMapper.Shortcut.quit.defaultsKey) private var quit = false
     @AppStorage(HardwareShortcutMapper.Shortcut.spotlight.defaultsKey) private var spotlight = false
+    @AppStorage(KeyboardLayout.key) private var layoutRaw = KeyboardLayout.automatic.rawValue
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
                 DeskSubtitle("Keyboard")
+                // The gap every other page keeps between its title and its first card:
+                // the heading's own 18 above and 12 below, standing in this zero-spacing
+                // stack — the same as every section heading in the app. Without it the
+                // title sat glued to the card under it.
+                DeskHeading("Layout")
+                VStack(spacing: 0) {
+                    Picker("Keyboard layout", selection: $layoutRaw) {
+                        ForEach(KeyboardLayout.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.menu)
+                    .font(.system(size: 16))
+                    .settingsRow()
+                    SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout — the on-screen keyboard, a physical keyboard, and anything Henge types for you alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
+                }
+                .deskCard()
+                DeskHeading("Shortcuts")
                 VStack(spacing: 0) {
                     Toggle("Control-Tab to switch apps", isOn: $appSwitcher)
                         .font(.system(size: 16))

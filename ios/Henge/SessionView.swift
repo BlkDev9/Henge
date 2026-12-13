@@ -91,7 +91,11 @@ struct SessionView: View {
                 (landscape || zoomed ? Color.black : Desk.page)
                 // One view in every layout: it holds the layer the engine draws into. The
                 // boot's veil — "Mac is starting", or the danger sign — draws over it, and
-                // over nothing else.
+                // over nothing else. In portrait the tool row is drawn *before* it, at
+                // a lower level: the row emerges from below the display in depth,
+                // sliding out from behind the screen's bottom edge, and hides back
+                // behind it (see `uprightControls` under `toolsY`).
+                if !layout.fillsPhone { uprightControls(layout) }
                 BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
                             stopped: state == 2 || state == 3)
                     .opacity(display.isExternal ? 0 : 1)
@@ -141,9 +145,7 @@ struct SessionView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .allowsHitTesting(false)
                     }
-                    if !layout.fillsPhone {
-                        uprightControls(layout)
-                    } else {
+                    if layout.fillsPhone {
                         floatingControls(layout)
                     }
                     hints(insets: insets, width: full.width)
@@ -351,21 +353,40 @@ struct SessionView: View {
 
     /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
     /// starting" while the CPUs work; where the guest died before it ever drew a frame,
-    /// or never got under way at all, the danger sign in the wheel's place over "This Mac
-    /// isn't starting". Gone with the screen coming up, when the GPU's frames arrive.
+    /// or never got under way at all, the danger sign in the wheel's place over "This mac
+    /// couldn't start". Gone with the screen coming up, when the GPU's frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
         if !screenIn && !veilOut {
             // A session closing on its own controls is not a Mac that failed: the veil keeps
-            // the line it was showing — "Mac is starting", or the screen's last frame — while
-            // the session fades, instead of turning into the danger sign over it.
-            if ((state == 2 || state == 3 || error != nil || bootFailed) && !closing) {
-                // The error text itself stays with the card the session already draws (the
-                // stopped Mac's or the boot's): the veil only says what happened, lifted
-                // above the centre the card takes.
+            // showing the error while it fades, instead of turning back into "Mac is
+            // starting" over it — which is what `!closing` on this branch alone did, the
+            // moment `finish` set `closing` and the failure condition went false.
+            if ((state == 2 || state == 3 || error != nil || bootFailed) || closing) {
+                // Centred on the screen, like the starting veil: the error text itself
+                // stays with the card the session already draws (the stopped Mac's or
+                // the boot's), and the veil only says what happened. No lift — lifted
+                // to clear that card it sat visibly off-centre.
                 StatusOverlay(danger: true,
-                              title: "This Mac isn't starting",
-                              subtext: "The guest couldn't boot, the reason is reported in the log",
-                              lift: full.height * 0.26)
+                              title: "This mac couldn't start",
+                              subtext: "The guest couldn't boot.\nThe reason is reported in the log.",
+                              buttons: { AnyView(
+                                HStack(spacing: 12) {
+                                    ShareLink(item: HengeLog.logFileURL) {
+                                        Label("Share log", systemImage: "square.and.arrow.up")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 18)
+                                            .padding(.vertical, 10)
+                                            .background(.white.opacity(0.16), in: Capsule())
+                                    }
+                                    Button("Close") { close() }
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 10)
+                                        .background(.white.opacity(0.16), in: Capsule())
+                                }
+                              ) })
                     .transition(.opacity)
             } else {
                 // Smaller and heavier than the other status lines: the title is the whole
@@ -532,12 +553,24 @@ struct SessionView: View {
 
     @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
         if !typing && !controlsHidden {
+            // Paste is the system's PasteButton, which hides itself when there is
+            // nothing pasteable to offer — and a hidden item between Spacers is a
+            // hole, not a gap: the tools either side of it stand one slot apart from
+            // each other while every other pair is evenly spaced. So it is only in
+            // the row while it can be used: with nothing to paste, the row rebuilds
+            // without it (and without its two Spacers), and the remaining five tools
+            // space evenly across the width again. Checked here, on the main actor:
+            // `UIPasteboard.general.hasStrings` is the same question PasteButton
+            // answers about a String payload.
+            let pasteAvailable = UIPasteboard.general.hasStrings
             HStack {
                 tool("eye.slash", "Hide controls") { hideControls() }
                 Spacer()
                 tool("keyboard", "Keyboard") { typing = true }
-                Spacer()
-                pasteTool
+                if pasteAvailable {
+                    Spacer()
+                    pasteTool
+                }
                 Spacer()
                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
                 Spacer()
@@ -551,12 +584,25 @@ struct SessionView: View {
             .frame(width: layout.pad.width - 26, height: 54)
             // No capsule behind the row: upright, the tools sit on the page itself.
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
-            // Out of the display's own edge, not out of the bottom of the app: the row rises
-            // from just under the Mac's screen and scales up as it lands. The window's bottom
-            // edge is the trackpad's, and a row arriving from there crossed the whole pad on
-            // its way in — it read as the app's controls, not the Mac's.
-            .transition(reduceMotion ? .opacity
-                        : .offset(y: 22).combined(with: .scale(scale: 0.88, anchor: .top)).combined(with: .opacity))
+            // Out from *behind* the display, in both directions — below in depth, not
+            // just below on screen: this row is drawn before `BootDisplay` in the
+            // stack (see the layout above), at a lower level than the guest screen,
+            // so the transition's travel is occluded by the screen itself. The
+            // `.toolsRise` transition (Theme) slides it up from behind the screen's
+            // bottom edge (toolsY is screen.maxY + 10) on a late-biased curve: the
+            // slide keeps its speed throughout, but the scale-up is held back to
+            // the second half, so at the midpoint the row is still near its starting
+            // size and only grows to full size as it lands — a slide first, a
+            // scale-up second, instead of both in lockstep. Until it clears the
+            // edge it is hidden *by the display*, not merely faded. Hiding is the
+            // same transition played backwards (removing a view runs its insertion
+            // transition in reverse): it sinks back behind the screen and shrinks
+            // into the edge it came from. The old form — drawn over the screen,
+            // offset down from above, anchored at the top — dropped the row in from
+            // over the guest picture, and hiding it dropped it back over the screen
+            // instead of away under it. Reduce Motion just fades.
+            .transition(reduceMotion ? .opacity : .toolsRise)
+            .animation(reduceMotion ? nil : DeskMotion.toolsRise, value: controlsHidden)
         }
     }
 
@@ -771,7 +817,7 @@ struct SessionView: View {
                     }
                     Text(helperRunning
                          ? "Put files in Files, Henge, Shared to see them in the Henge folder in this Mac's home folder. What you copy on the Mac is copied here too, and the paste button pastes from here into the Mac."
-                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
+                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand).")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
                     Text("What you copy on this iPad goes to the Mac's clipboard too. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
@@ -784,7 +830,7 @@ struct SessionView: View {
                     Button("Fix Apple Sign In") {
                         typeDetailsCommand(Sharing.fixSignInCommand)
                     }
-                    Text("Sign-in failing with a verification error: open Terminal on the Mac, tap this, then press Return and type the account password. It clears the account's cached identity and restarts the account processes, then sign in again. Needs the Mac's keyboard layout to be U.S.")
+                    Text("Sign-in failing with a verification error: open Terminal on the Mac, tap this, then press Return and type the account password. It clears the account's cached identity and restarts the account processes, then sign in again.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Log") {
@@ -1215,8 +1261,18 @@ struct SessionView: View {
         // framebuffer synchronously on the main thread, and an early boot's framebuffer is
         // mid-write — the snapshot call waits on the very CPUs being torn down, which is
         // the seconds-long hang that followed a shutdown tapped early in boot. A later
-        // shutdown still saves its last frame, as it always has.
-        if screenIn, state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
+        // shutdown still saves its last frame (below, off the main thread).
+        //
+        // The capture itself is off the main thread, and must be: `saveNow` snapshots the
+        // guest framebuffer synchronously, and run on the main thread — as it was here,
+        // for every shutdown the screen was up for — that snapshot (and the JPEG encode
+        // and the colour average after it) sat directly in the close animation's path:
+        // the session's fade-out and Home's return both waited on it, which is the lag
+        // seen on Home after a guest closed. `save(for:)` does the identical work on a
+        // detached utility task; the machine is still running while it reads, and the
+        // close no longer waits on it. The periodic `save` in `run` already proves the
+        // detached read is safe against a running guest.
+        if screenIn, state == 1 || state == 4 { MacPreview.save(for: mac) }
         // The engine decides whether a Mac was running: a start may still be under way
         // while the view has not polled its state yet.
         henge_vm_stop()

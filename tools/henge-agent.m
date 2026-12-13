@@ -1,6 +1,8 @@
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
+// keeps the shared folder mounted, and reports the Mac's keyboard layout to the device. It talks to
+// host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -166,6 +168,34 @@ static void checkClipboard(void) {
     });
 }
 
+// The device translates what it types through a layout, and the guest reads the HID codes
+// through its own input source: the two have to agree, or every symbol lands wrong. So the
+// helper reports the source it finds — at startup, and whenever it changes — and the device
+// matches its Automatic layout to it. The current source is the selected keyboard input
+// source's id (com.apple.keylayout.US, .German, .AZERTY, …); TISCopyCurrentKeyboardLayoutInputSource
+// is the keyboard-only view of the same selection.
+static NSString *lastKeyboardSource;
+
+static void reportKeyboardLayout(void) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return;
+    NSString *id = (__bridge_transfer NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+    CFRelease(source);
+    if (!id.length || [id isEqualToString:lastKeyboardSource]) return;
+    lastKeyboardSource = [id copy];
+    hengeLog(@"input source is %@", id);
+    NSData *data = [id dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int status = 0;
+        request(@"PUT", @"/.henge/keyboard", data, &status, NULL);
+    });
+}
+
+static void keyboardSourceChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    reportKeyboardLayout();
+}
+
 static NSString *mountPoint(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Henge"]; }
 
 // The shared folder, at ~/Henge. mount_webdav needs an empty folder it owns, and is a no-op failure if it is mounted.
@@ -327,6 +357,10 @@ int main(void) {
         // the menu bar app the fork added was taken out, so nothing else writes back what it just set.
         lastChange = NSPasteboard.generalPasteboard.changeCount;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
+        reportKeyboardLayout();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, keyboardSourceChanged,
+                                        (__bridge CFStringRef)kTISNotifySelectedKeyboardInputSourcesChanged, NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
         keepMounted();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
