@@ -36,13 +36,18 @@ Every change keeps its original author in the git history.
   it lands: the incoming glow is tagged at the tap, and the accent blends between the
   two Macs' tagged glows over the flight on its own progress (`Desk.blend`,
   `HomeView.deskAccentNow`), riding the `deskAccent` environment into the hero's Start
-  button (`DeskButtonStyle` takes the palette a swap is blending to).
-- The hero's title and version (its summary line) now change with the image swap, not
-  before it and not after it: the card for the Mac taking the hero also draws the leaving
-  Mac's name and summary over its own, crossfading both on the flight's progress
-  (`MacHero.leaving`/`swapProgress`, `SwitchFlight.swapProgress`), so the words are gone
-  exactly as the new picture lands. Both lines use the Mac's `summary` (macOS version
-  and RAM) alike.
+  button (`DeskButtonStyle` takes the palette a swap is blending to). The landing hands
+  over in one frame — the incoming glow is recorded first, then the flight is cleared
+  with no animation — so the colour change runs once, not again from the hero's task
+  re-recording its glow afterwards (`DeskGlow.set` also stands down when the colour
+  recorded is the one already on show).
+- The hero's title and version (its summary line) change with the image swap at the
+  perfect frame, with no fade: the card for the Mac taking the hero is drawn as that
+  Mac from the settled page's first frame, so its words cut in at full strength timed
+  with the pictures flying, never faded in and never lingering underneath. The
+  minimized row's title, which used to snap when the settled page changed hands at the
+  tap, now blurs in like a page title (`DeskTitleBlur` at the flight's progress,
+  `rowTitleProgress` in `ios/Henge/HomeView.swift`), clear as the flight lands.
 
 ### The tab pill fades with the page on boot and shutdown
 - The page and the iPad scroll edge faded out for a start's flying preview and back in
@@ -96,6 +101,11 @@ Every change keeps its original author in the git history.
   cleared where the walk ignores them, so two taggings of one address are one walk. A page TLBI
   drops both taggings' entries, since it names a VA, not an access type. `tests/test_mmu.c`
   covers the TBID case both ways round.
+- The state word is a hash of what a walk reads, not `TCR ^ MAIR ^ WXN`: fields of the two
+  registers can cancel under XOR (a TCR bit and the same MAIR bit), sharing an entry across two
+  different walks. The fields are mixed in one at a time now, and the granule is in the tag as
+  well as the set index, so an entry made at one granule cannot answer a walk at another. Both
+  are covered in `tests/test_mmu.c`.
 - `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
   `level`), which is what lets a hit work the permissions out again.
 - `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
@@ -237,6 +247,15 @@ Every change keeps its original author in the git history.
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there
   is no "Mac shut down" card to dismiss or restart from. A restart, a panic and every other
   end keep the card: those are news (`ios/Henge/SessionView.swift`, `ios/Henge/StoppedMacView.swift`).
+- Dragging across the tab pill outran the finger: the highlight was interpolated between
+  neighbouring pills by the finger's absolute position, and the pills are unequally spaced
+  (Macs → Install is a shorter hop than Install → Settings), so the slab stretched and
+  compressed the travel — moving from Macs toward Install already put it on Settings while the
+  hand was still over Install. It is the chosen pill's own rectangle shifted by the drag's
+  translation now, one-to-one at every point: the slab is exactly as far along as the finger
+  is, wherever the drag started. The page still only follows once the finger settles on a pill
+  (or lifts there), and that commit — like a tap's — takes the pages' own appear spring, so a
+  drag and a tap arrive alike (`ios/Henge/HengeApp.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte

@@ -660,6 +660,48 @@ int main(void) {
         expect("walk cache TBID: read after TLBI", &cpu, tagged + 0x20, HV_ACC_READ, 1, 0x90000020, 0);
         expect("walk cache TBID: fetch after TLBI", &cpu, va + 0x20, HV_ACC_EXEC, 1, 0x90000020, 0);
         cpu.tcr_el1 &= ~(1ull << 51);
+        /* The state word is a hash, not an XOR: TCR and MAIR fields that cancel under XOR must
+           not share an entry. T0SZ bit 0 (input size) in TCR and the same bit in MAIR byte 0:
+           the XOR is unchanged, the walk is not, so the cache must miss by itself. Page A's leaf
+           has attr index 0, and MAIR byte 0 is 0xff here, so flipping its bit 0 changes the
+           attribute the walk reports (0xff -> 0xfe): the cached answer would still say 0xff. */
+        {
+            uint64_t tcr0 = cpu.tcr_el1, mair0 = cpu.mair_el1;
+            expect("walk cache state: baseline", &cpu, va + 0x20, HV_ACC_READ, 1, 0x90000020, 0);
+            cpu.tcr_el1 ^= 1ull; /* T0SZ bit 0 */
+            cpu.mair_el1 ^= 1ull; /* same bit in MAIR byte 0: cancels the XOR */
+            HvWalk w1, w2;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w1);
+            hv_wc_on = 0;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w2);
+            hv_wc_on = 1;
+            checks++;
+            if (w1.pa != w2.pa || w1.fsc != w2.fsc || w1.attr != w2.attr)
+                printf("  FAIL walk cache state alias: cached pa %llx attr %02x fsc %x, walk pa %llx attr %02x fsc %x\n",
+                       (unsigned long long)w1.pa, w1.attr, w1.fsc, (unsigned long long)w2.pa, w2.attr, w2.fsc), failures++;
+            cpu.tcr_el1 = tcr0;
+            cpu.mair_el1 = mair0;
+        }
+        /* The granule is in the tag: an entry made at 16K must not answer a walk at 4K (or the
+           reverse), whose block size and level differ. Switch TG0 to 4K under the same table
+           built for 16K stride: the walk faults translation at the level it reaches, which is the
+           walk's answer either way, so compare cached against uncached directly. */
+        {
+            uint64_t tcr0 = cpu.tcr_el1;
+            cpu.tcr_el1 = (cpu.tcr_el1 & ~(3ull << 14)) | 0ull << 14; /* TG0 4K */
+            HvWalk w1, w2;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w1);
+            hv_wc_on = 0;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w2);
+            hv_wc_on = 1;
+            checks++;
+            if (w1.pa != w2.pa || w1.fsc != w2.fsc || w1.block_size != w2.block_size)
+                printf("  FAIL walk cache granule: cached pa %llx fsc %x size %llu, walk pa %llx fsc %x size %llu\n",
+                       (unsigned long long)w1.pa, w1.fsc, (unsigned long long)w1.block_size,
+                       (unsigned long long)w2.pa, w2.fsc, (unsigned long long)w2.block_size), failures++;
+            cpu.tcr_el1 = tcr0;
+            hv_tlb_flush(&cpu);
+        }
     }
 
     /* The same for another CPU's TLBI: its walk of the page goes with its TLB entry, and one that

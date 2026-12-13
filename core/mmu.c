@@ -162,10 +162,16 @@ static int wc_granule(const HvCpu *cpu, uint64_t va) {
     return granule_bits((uint32_t)(hi ? (tcr >> 30) & 3 : (tcr >> 14) & 3), hi);
 }
 
-/* What a walk of va reads besides the page tables. SCTLR's WXN alone: xnu flips the PAC enables
-   on every process switch, and a state word holding those would miss for every page each time. */
+/* What a walk of va reads besides the page tables, hashed so two different register states cannot
+   share a word: a plain XOR aliases (TCR and MAIR fields can cancel), and the walk reads TCR's
+   TG/TBI/TBID/EPD/HPD/TSZ and MAIR's attribute bytes. The fields are mixed in one at a time rather
+   than XORed together. SCTLR's WXN alone: xnu flips the PAC enables on every process switch, and a
+   state word holding those would miss for every page each time. */
 static uint64_t wc_state(const HvCpu *cpu) {
-    return cpu->tcr_el1 ^ cpu->mair_el1 ^ ((cpu->sctlr_el1 >> 19) & 1);
+    uint64_t h = cpu->tcr_el1 * 0x9e3779b97f4a7c15ull;
+    h ^= cpu->mair_el1 + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h ^= ((cpu->sctlr_el1 >> 19) & 1) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
 }
 
 /* The address space a walk of va starts from: the regime's table base without its ASID. */
@@ -194,10 +200,14 @@ static HvWalkCacheEntry *wc_set(HvCpu *cpu, uint64_t va, HvAccess acc) {
 /* A page and the table it was walked in, in one word: the set says which page, and two address
    spaces' pages can collide there, so the base is in the tag. Never 0 (the prime is odd), which
    is what leaves a way empty. `va` is the effective address (wc_va), so a fetch and a data access
-   to the same page under TBID tag differently, as they translate differently. */
+   to the same page under TBID tag differently, as they translate differently. The granule is in
+   the tag too, not only in the set index: a TCR change moves a page to another set, but two
+   granules' sets overlap, and an entry made at one granule must not answer a walk at another,
+   whose `shift` would reconstruct the wrong block size. */
 static uint64_t wc_tag(const HvCpu *cpu, uint64_t va) {
-    uint64_t page = va & ~((1ull << wc_granule(cpu, va)) - 1);
-    return (page ^ wc_base(cpu, va) * 0x9e3779b97f4a7c15ull) | 1;
+    int g = wc_granule(cpu, va);
+    uint64_t page = va & ~((1ull << g) - 1);
+    return (page ^ wc_base(cpu, va) * 0x9e3779b97f4a7c15ull ^ (uint64_t)(g - 12) * 0x2545f4914f6cdd1dull) | 1;
 }
 
 static const HvWalkCacheEntry *wc_find(HvCpu *cpu, uint64_t va, HvAccess acc) {

@@ -80,9 +80,16 @@ final class DeskGlow: ObservableObject {
     /// when the app opens again. A grey or dark screen is recorded as it is: the theme then
     /// goes monochrome (`Desk.accent`), and a screen too dark to throw light draws no glow.
     func set(_ color: Color) {
+        // Recording the colour already on show changes nothing: the values match, so
+        // there is no accent to animate. Without this, a re-record of the same glow (the
+        // hero's task after a swap, say) still publishes, and every accent observer
+        // re-runs its palette animation to a colour it is already wearing.
+        let current = UIColor(self.color)
+        let recorded = UIColor(color)
+        guard !current.isEqual(recorded) else { return }
         self.color = color
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        recorded.getRed(&r, green: &g, blue: &b, alpha: &a)
         Self.defaults.set("\(r) \(g) \(b) \(a)", forKey: Self.key)
     }
 
@@ -542,20 +549,29 @@ extension View {
 }
 
 /// A page's title arriving with its tab: it blurs into place instead of only fading with
-/// the page under it, and blurs away as the tab leaves.
+/// the page under it, and blurs away as the tab leaves. Driven by progress (0 hidden and
+/// blurred, 1 clear) so a swap's words can take the same entrance partway through a
+/// flight, not only at its start.
 struct DeskTitleBlur: ViewModifier {
-    let active: Bool
+    let progress: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(active: Bool) { progress = active ? 1 : 0 }
+    init(progress: Double) { self.progress = progress }
+
     func body(content: Content) -> some View {
         content
-            .blur(radius: active ? 0 : 12)
-            .opacity(active ? 1 : 0)
-            .animation(reduceMotion ? nil : DeskMotion.press, value: active)
+            .blur(radius: reduceMotion ? 0 : 12 * (1 - progress))
+            .opacity(progress)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: progress)
     }
 }
 
 extension View {
     func deskTitleBlur(active: Bool) -> some View { modifier(DeskTitleBlur(active: active)) }
+
+    /// The same entrance at a flight's progress: blurred away at 0, clear at 1.
+    func deskTitleBlur(progress: Double) -> some View { modifier(DeskTitleBlur(progress: progress)) }
 }
 
 /// A row of a card.

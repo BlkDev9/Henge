@@ -380,10 +380,11 @@ private struct TabPill: View {
     let reselect: (RootView.Tab) -> Void
     /// Where each pill sits, in the bar's own space, and how far across it a finger is.
     @State private var frames: [RootView.Tab: CGRect] = [:]
-    /// How far the finger has travelled since it landed, in the bar's own space: the
-    /// highlight rides this from where it stood when the finger came down, so landing on
-    /// a pill away from the chosen one does not teleport the slab onto the finger — it
-    /// stays where it was until the hand actually moves, like iOS's segmented controls.
+    /// How far the finger has travelled since it landed, in the bar's own space — and the
+    /// only thing that moves the highlight: it rides this from where it stood when the
+    /// finger came down, so landing on a pill away from the chosen one does not teleport
+    /// the slab onto the finger, and the slab moves exactly as far as the hand does, never
+    /// further. Nil at rest.
     @State private var dragTranslation: CGFloat?
     /// A finger is on the bar, before it has moved far enough to be a drag: the bar
     /// comes up as soon as it is touched, not only once the drag is recognised.
@@ -392,6 +393,23 @@ private struct TabPill: View {
 
     /// Whether the hand is driving the highlight right now.
     private var dragging: Bool { dragTranslation != nil }
+
+    /// The tab the finger is over, by the finger's own travel — held apart from `tab`, so a
+    /// drag can sweep across the bar without every pill it crosses becoming the page. The
+    /// page follows the finger only once it has settled on a pill, never mid-flight between
+    /// two: that is what kept a sweep from jumping Macs → Settings in one gesture, skipping
+    /// the page in between.
+    @State private var dragSlot: RootView.Tab?
+
+    /// The tab the finger last came to rest on, and when: a switch commits only once the
+    /// finger has stayed on the new pill for a beat, so crossing a pill on the way to the
+    /// next one never flips the page to it and back.
+    @State private var dragCandidate: RootView.Tab?
+    @State private var dragCandidateSince = Date.distantPast
+    @State private var dragCommit: Task<Void, Never>?
+
+    /// How long the finger must rest on a pill before the page follows it there.
+    private static let dragCommitDelay: TimeInterval = 0.16
 
     /// The three tabs in the pill's order: the highlight is placed between them in this order.
     private var tabs: [RootView.Tab] { [.macs, .install, .settings] }
@@ -416,24 +434,20 @@ private struct TabPill: View {
         return tabs[min(max(Int(fraction.rounded()), 0), tabs.count - 1)]
     }
 
-    /// The highlight's rectangle: the pill under the finger, blended into its neighbour by
-    /// how far between the two the finger is, so it rides the hand instead of jumping from
-    /// slot to slot. While the finger travels it is driven by the finger's translation from
-    /// where it landed — its own centre plus how far the hand has moved — so it stays put
-    /// until the hand moves and then follows the hand, never the landing point. At rest it
-    /// is the chosen tab's pill.
+    /// The highlight's rectangle: the slab you see, offset by exactly how far the finger
+    /// has travelled and no further. It is the chosen pill's own rectangle shifted by the
+    /// drag's translation — so the slab moves one-to-one with the hand at every point of
+    /// the drag, and can never outrun it. At rest it is the chosen tab's pill.
+    ///
+    /// The old placement interpolated between neighbouring pills by the finger's absolute
+    /// position, which is a different mapping: between unequally spaced centres (Macs →
+    /// Install is a shorter hop than Install → Settings, since the labels differ) it
+    /// stretches and compresses the travel, so a finger moving from Macs toward Install
+    /// was already at Settings while the hand was still over Install. Offset, not
+    /// interpolation: the slab is as far along as the finger is, wherever it started.
     private var highlightRect: CGRect? {
-        let placed = tabs.compactMap { frames[$0] }
-        guard placed.count == tabs.count,
-              let anchor = frames[tab],
-              let fraction = slotFraction(at: dragTranslation.map { anchor.midX + $0 } ?? anchor.midX) else { return nil }
-        let i = min(Int(fraction), placed.count - 2)
-        let t = fraction - CGFloat(i)
-        let a = placed[i], b = placed[i + 1]
-        return CGRect(x: a.minX + (b.minX - a.minX) * t,
-                      y: a.minY + (b.minY - a.minY) * t,
-                      width: a.width + (b.width - a.width) * t,
-                      height: a.height + (b.height - a.height) * t)
+        guard let anchor = frames[tab] else { return nil }
+        return anchor.offsetBy(dx: dragTranslation ?? 0, dy: 0)
     }
 
     var body: some View {
@@ -483,6 +497,8 @@ private struct TabPill: View {
         // and an implicit animation on the tab would leave it trailing behind the hand.
         // It is drawn for a frame it has not landed on yet too: `tab` changes mid-drag
         // before the highlight's own state catches up, and it must not wait for that.
+        // The slab carries no transaction of its own: the only thing that may move it is
+        // the hand, at the hand's own speed.
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 if let slab = highlightRect {
@@ -497,30 +513,28 @@ private struct TabPill: View {
         }
         .animation(reduceMotion || dragging ? nil : DeskMotion.press, value: tab)
         .coordinateSpace(name: "tab pill")
-        // A drag across the pill carries the selection with the finger: the slot under it
-        // becomes the tab, live, and the highlight follows. Both are plain assignments, so
-        // the bar answers the hand at once; the pages still arrive with their own spring.
-        //
-        // The bar itself is doing the picking up, below — the gesture sits on the padded
-        // bar, not on the row: a gesture on the row alone ended at the row's edge and the
-        // finger outran it, and a gesture on the buttons inside it lost against their own
-        // presses, so the highlight only ever settled once the touch let go.
+        // A drag across the pill carries the highlight with the hand, and the page follows
+        // once the finger settles. The gestures sit on the padded bar, as simultaneous
+        // gestures, so the buttons inside still take their own taps while the bar hears the
+        // hand: a gesture on the row alone ended at the row's edge and the finger outran it,
+        // and a plain gesture over the buttons lost against their own presses, so the
+        // highlight only ever settled once the touch let go. Setting the tab is a plain
+        // assignment here and in the buttons — the page's own settle is an animation on the
+        // page side, never on this bar, so nothing here can strip it.
         .simultaneousGesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("tab pill"))
                 .onChanged { value in
                     touching = true
                     dragTranslation = value.translation.width
-                    if let centre = frames[tab]?.midX {
-                        if let chosen = slot(at: centre + value.translation.width) { tab = chosen }
-                    }
+                    dragSlot = slot(at: value.location.x)
+                    commitDragSlotIfSettled()
                 }
                 .onEnded { value in
                     // Where the finger left the bar is the tab it chose, even if it stopped
                     // in the gap between two pills. Lifting it settles the highlight into
-                    // that pill and brings the bar back down.
-                    if let centre = frames[tab]?.midX {
-                        if let chosen = slot(at: centre + value.translation.width) { tab = chosen }
-                    }
+                    // that pill, commits the page switch there, and brings the bar back down.
+                    dragSlot = slot(at: value.location.x)
+                    commitDrag()
                     dragTranslation = nil
                     touching = false
                 }
@@ -532,6 +546,10 @@ private struct TabPill: View {
                     // touch end, so a held bar comes back down however it was let go.
                     touching = false
                     dragTranslation = nil
+                    dragSlot = nil
+                    dragCommit?.cancel()
+                    dragCommit = nil
+                    dragCandidate = nil
                 }
         )
         // A hand on it: the bar comes up a little, the way a control under a finger does.
@@ -558,6 +576,40 @@ private struct TabPill: View {
         .onPreferenceChange(TabPillFramesKey.self) { places in
             if !places.isEmpty { frames = places }
         }
+    }
+
+    /// The drag's candidate tab, followed: while the finger is still moving it only ever
+    /// arms a commit, and the commit itself waits out the settle — so a sweep that crosses
+    /// Install on its way to Settings lands on Settings, having never flipped to Install.
+    private func commitDragSlotIfSettled() {
+        guard let dragSlot, dragSlot != tab else {
+            dragCandidate = nil
+            dragCandidateSince = .distantPast
+            dragCommit?.cancel()
+            dragCommit = nil
+            return
+        }
+        if dragCandidate != dragSlot {
+            dragCandidate = dragSlot
+            dragCandidateSince = Date()
+        }
+        dragCommit?.cancel()
+        dragCommit = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(Self.dragCommitDelay * 1_000_000_000))
+            guard !Task.isCancelled, dragCandidate == dragSlot, dragSlot != tab else { return }
+            commitDrag()
+        }
+    }
+
+    /// Commits the drag's settled tab: the page becomes it, with the settle the pages
+    /// arrive with — the same one a tap takes, so a drag and a tap arrive alike. A plain
+    /// assignment with no animation of its own: the page-side spring is what the user sees.
+    private func commitDrag() {
+        guard let dragSlot, dragSlot != tab else { return }
+        dragCommit?.cancel()
+        dragCommit = nil
+        dragCandidate = nil
+        withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = dragSlot }
     }
 }
 
