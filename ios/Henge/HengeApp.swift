@@ -86,18 +86,15 @@ struct RootView: View {
             // the pill in a row at the bottom.
             VStack(spacing: 0) {
                 if Device.isPad {
+                    // The scroll edge and the pill are root chrome, at the root's level:
+                    // siblings of the pages, never inside them, so no page scale (the
+                    // per-page settle, the stack's start-flight shrink) and no page
+                    // transaction can move, freeze or shrink them. The edge itself
+                    // fades only with the page's own fade (`pageHidden`) and stands
+                    // down over a pushed page (`edgeCovered`); the pill likewise.
                     ZStack(alignment: .top) {
                         pages
-                        // The scroll edge fades with the page while a start flies, but it
-                        // never scales with it: a scaled gradient pulls its top edge off
-                        // the window's top and shows the bare strip above it. It carries
-                        // no transaction of its own and sits outside the page's, so a
-                        // hero swap — which runs under the page's cancelled transaction
-                        // (`HomeView`) — cannot freeze it mid-flight: it simply stays,
-                        // exactly as it is, while the pictures fly underneath.
                         scrollEdge
-                            .opacity(pageHidden ? 0 : 1)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
                         tabBar
                     }
                 } else {
@@ -135,9 +132,13 @@ struct RootView: View {
                     // freeze halfway — with no blur: a blur that hides the Mac's own picture
                     // turns every line of text on the session into blocks, the stopped card's
                     // and the boot veil's alike, and the fade carries the close on its own.
+                    // The scale is anchored at the bottom, on the same line the page below
+                    // settles on (`pages`): at the default centre anchor both layers moved
+                    // their bottom edges up for the whole spring, so the bottom of the
+                    // interface appeared late — the old tab-switch defect, on the close.
                     .transition(reduceMotion ? .opacity : .macSwap)
                     .opacity(sessionDown ? 0 : 1)
-                    .scaleEffect(sessionDown ? 0.96 : 1)
+                    .scaleEffect(sessionDown ? 0.96 : 1, anchor: .bottom)
             }
         }
         // No animation here on `running`: the session's opening and closing are driven by
@@ -208,9 +209,13 @@ struct RootView: View {
         // While a start's preview flies to the screen the page behind it fades out and
         // settles a little smaller, the way an app opening takes its launcher with it. The
         // blur is what is gone: it moved the picture the copy has just left. The page comes
-        // back as the session closes over it.
+        // back as the session closes over it. Anchored at the bottom, on the line the
+        // closing session settles on: at the default centre anchor the page's bottom edge
+        // rode up for the whole fade on both journeys, so the bottom of the interface
+        // appeared late coming back and vanished early going out — the old tab-switch
+        // defect, on the start and the close alike.
         .opacity(pageHidden ? 0 : 1)
-        .scaleEffect(pageHidden ? 0.96 : 1)
+        .scaleEffect(pageHidden ? 0.96 : 1, anchor: .bottom)
     }
 
     /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
@@ -329,6 +334,15 @@ struct RootView: View {
     /// spring the Home page arrives with, and comes up from 98% while it does. The scale is
     /// anchored at the bottom: anchored at the top, it pulled the page's bottom edge up for
     /// the whole spring, and the bottom of the interface was missing until it ended.
+    ///
+    /// One motion per switch, and the top of the page is part of it from the first frame:
+    /// the page's opacity and scale share the spring, and the content's own title blur
+    /// (`DeskTitleBlur(active:)` inside each page) runs on *that same spring* rather than
+    /// its own snappy one — two springs on the same entrance is what made the incoming
+    /// view jiggle between positions before standing still, the title resolving at one
+    /// speed while the page settled at another. (The scale's own anchor stays at the
+    /// bottom; the top-content lag was that second spring and Home's replayed entrance,
+    /// not the anchor.)
     private func page(_ content: some View, _ t: Tab) -> some View {
         content
             // The page fills its slot before the fade, so the layer always has the whole
@@ -351,6 +365,11 @@ struct RootView: View {
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
     /// the page. The gradient alone shades it; there is no blur. iPad only: the iPhone's
     /// pill sits below the pages, over nothing.
+    ///
+    /// Root chrome, independent of the pages: it sits in the root's own stack beside
+    /// the pill, outside `pages` entirely, so no page scale and no page transaction
+    /// can move it. Its only motions are its own — fading with the page while a start
+    /// flies (`pageHidden`), and standing down over a pushed page (`edgeCovered`).
     private var scrollEdge: some View {
         LinearGradient(stops: [
             .init(color: Desk.page.opacity(0.8), location: 0),
@@ -359,8 +378,9 @@ struct RootView: View {
         .frame(height: 96)
         .frame(maxWidth: .infinity, alignment: .leading)
         .ignoresSafeArea(edges: .top)
-        .opacity(edgeCovered ? 0 : 1)
+        .opacity((edgeCovered || pageHidden) ? 0 : 1)
         .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
         .allowsHitTesting(false)
     }
 

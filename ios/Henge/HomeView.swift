@@ -44,8 +44,6 @@ struct HomeView: View {
     @State private var contentTop: CGFloat?
     /// A start waiting on the page's own scroll: its picture flies once the page has landed.
     @State private var pendingStart: VirtualMac?
-    /// The page arrives once: cards settle into place with a single spring.
-    @State private var arrived = false
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
     /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
@@ -72,6 +70,16 @@ struct HomeView: View {
     /// progress (`swapProgress`). Both colours are the two Macs' tagged glows, known
     /// before the flight starts, so the change happens during the swap — never measured
     /// at its end. Outside a swap this is simply `Desk.accent`.
+    ///
+    /// The progress is animated on the flight's own curve, set with `flying` in
+    /// `switchTo`; and where a surrounding transaction cancelled that animation — the
+    /// settled page's `.transaction { $0.animation = nil }`, which wraps this read — the
+    /// restore in `deskAccentNow`'s caller puts the flight's own animation back, for the
+    /// same reason `DeskTitleBlur` restores its own: the colours are computed inside that
+    /// cancelled transaction, so without the restore the flight's animation is stripped
+    /// exactly where the blend is read, and the palette jumps between its end colours
+    /// instead of travelling. Mid-flight only: at rest nothing is restored, and a
+    /// cancelled transaction still snaps, exactly as the settled page intends.
     private var deskAccentNow: (accent: Color, accentLight: Color) {
         guard let flight = flying, flight.flying else {
             return (Desk.accent, Desk.accentLight)
@@ -133,11 +141,23 @@ struct HomeView: View {
                             // each carries its own, set in the same transaction as the
                             // flight (`switchTo`): the modifier restores it only if a
                             // surrounding transaction cancelled it, and only mid-flight.
-                            // The one other exception is the
-                            // palette: the accent itself is an animated value, so it blends
-                            // between the two Macs' tagged glows over the flight — measured
-                            // before the tap, changed *during* the swap, not at its end.
+                            // The accent is the third exception, and the one that was
+                            // missing: it is read from `swapProgress` *inside* this
+                            // cancelled transaction (the `deskAccent` environment and the
+                            // preferred blend below), so with no restore of its own the
+                            // flight's animation was stripped exactly where the colours
+                            // are computed — the blend jumped between its end colours
+                            // instead of travelling. `deskAccentNow` carries the restore:
+                            // mid-flight only, the flight's own animation, so the palette
+                            // changes *during* the swap, not at its end. At rest nothing
+                            // is restored, and a cancelled transaction still snaps.
                             .transaction { $0.animation = nil }
+                            .transaction { swap in
+                                if swap.animation == nil, let flight = flying, flight.flying,
+                                   flight.swapProgress > 0, flight.swapProgress < 1 {
+                                    swap.animation = reduceMotion ? nil : DeskMotion.switchFly
+                                }
+                            }
                             .transition(.opacity)
                             .environment(\.deskAccent, deskAccentNow)
                             // The same blend, published to the root: the tab pill (outside
@@ -156,9 +176,11 @@ struct HomeView: View {
                     .padding(.top, Desk.pageTop) // the same title height as Install and Settings
                     .padding(.bottom, 24)
                     .deskColumn()
-                    .opacity(arrived ? 1 : 0)
-                    .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
-                    .animation(reduceMotion ? nil : DeskMotion.appear, value: mac == nil)
+                    // No entrance of its own: the page's switch carries this content
+                    // (the root's one spring in `page(_:_:)`), from its first frame.
+                    // A second, here-local arrive used to replay whenever this content
+                    // flipped between empty and a Mac, scaling the top of the page in
+                    // late and again, a frame behind the switch that carried it.
                     // The page's own top, padding and all: scrolled to it, the title is back
                     // under the pill at the height every page starts at.
                     .id(Self.top)
@@ -215,14 +237,6 @@ struct HomeView: View {
                         jitReady = JITBootstrap.ready
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                     }
-                }
-                .task {
-                    // Arrive after the first frame is on screen: in the same transaction as the
-                    // appearance, the 0→1 coalesces and the page would simply be there.
-                    guard !arrived else { return }
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(reduceMotion ? nil : DeskMotion.appear) { arrived = true }
                 }
             }
         }

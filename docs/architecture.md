@@ -68,7 +68,10 @@ TLB entries are: a TLBI of a page clears that page's set, a range clears its pag
 half's generation when the range is wider than the cache), and a flush of everything bumps that
 half's generation, which is one store rather than 128 KB of memset. Another CPU's TLBI drops it
 in the same window `walk_seq` guards for the TLB, so a fill that raced it is retried or left to
-that CPU. `HV_WC=0` turns it off.
+that CPU. Each walk sits in one such window and no more: the TLB-miss paths' (`walk_fill` in
+`core/mmu.c`) spans the lookup and the fill it ends in, since the race check is about the fill's
+install; a caller that only asks for the answer takes `hv_mmu_walk`'s own. `HV_WC=0` turns it
+off.
 
 ### Apple's matrix instructions
 

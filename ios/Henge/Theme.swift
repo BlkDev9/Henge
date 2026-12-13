@@ -7,9 +7,12 @@ import UIKit
 enum Desk {
     /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
-    static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
-    static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
-    static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
+    /// The page, card and raised tones are neutral greys at the lightnesses they always
+    /// had — the sections and cards read grey, whatever the accent does; the text tones
+    /// below keep their slight blue cast, because they are type, not surfaces.
+    static let page = tone(light: (243, 243, 243), dark: (0, 0, 0))
+    static let card = tone(light: (255, 255, 255), dark: (27, 27, 27))
+    static let raised = tone(light: (231, 231, 231), dark: (42, 42, 42))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
     static let faint = tone(light: (138, 143, 157), dark: (106, 111, 126))
@@ -24,7 +27,7 @@ enum Desk {
     static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
     /// The session overlay's paste button highlight: mid-grey at 30% in either appearance,
     /// so the circle reads against a pale page and against a dark screen alike. `Desk.raised`
-    /// was flat dark grey — 35,38,47 in dark mode, nearly the session's black — and vanished.
+    /// grey — 42,42,42 in dark mode, nearly the session's black — and vanished.
     static let pasteHighlight = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.55, alpha: 0.3) : UIColor(white: 0.45, alpha: 0.3) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
@@ -655,23 +658,52 @@ extension View {
 /// the page under it, and blurs away as the tab leaves. Driven by progress (0 hidden and
 /// blurred, 1 clear) so a swap's words can take the same entrance partway through a
 /// flight, not only at its start.
+///
+/// The `active:` form runs on the page's own spring (`DeskMotion.appear`), the one the
+/// page itself is scaled and faded with in `RootView.page(_:_:)` — never on a second,
+/// snappier spring of its own. Two springs on one entrance is what made a switching view
+/// jiggle between positions before standing still: the title resolving at one speed
+/// while the page settled at another, each overshooting on its own bounce. One entrance,
+/// one spring. (Titles in *content* — the tab pages' own `DeskTitle` — keep using this
+/// same form through `deskTitleBlur(active:)`.)
 struct DeskTitleBlur: ViewModifier {
     let progress: Double
+    private let form: Form
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(active: Bool) { progress = active ? 1 : 0 }
-    init(progress: Double) { self.progress = progress }
+    private enum Form { case active, progress }
+
+    init(active: Bool) {
+        progress = active ? 1 : 0
+        form = .active
+    }
+    init(progress: Double) {
+        self.progress = progress
+        form = .progress
+    }
 
     func body(content: Content) -> some View {
         content
             .blur(radius: reduceMotion ? 0 : 12 * (1 - progress))
             .opacity(progress)
-            .animation(reduceMotion ? nil : DeskMotion.press, value: progress)
+            // The page-entrance form (`active:`) rides the page's own appear spring, so
+            // title and page settle together; the progress form (a swap's words) is
+            // carried by the flight that sets it, and must not be re-sprung here.
+            .animation(reduceMotion ? nil : entrance, value: progress)
             // Carried by the flight's own progress, not by this modifier's spring: a
             // page that cancels its transaction (the settled page under a swap) must
             // not be able to strip the animation the progress itself is already on —
             // the swap *is* the animation, set with the flights in `switchTo`.
             .transaction { if $0.animation == nil, progress > 0, progress < 1 { $0.animation = DeskMotion.switchFly } }
+    }
+
+    /// The animation for this entrance: the page's spring for a tab-title arrival, and
+    /// none for a flight-driven progress (the flight's transaction already carries it).
+    private var entrance: Animation? {
+        switch form {
+        case .active: return DeskMotion.appear
+        case .progress: return nil
+        }
     }
 }
 

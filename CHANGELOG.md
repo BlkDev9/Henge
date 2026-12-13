@@ -252,14 +252,24 @@ Every change keeps its original author in the git history.
   different walks. The fields are mixed in one at a time now, and the granule is in the tag as
   well as the set index, so an entry made at one granule cannot answer a walk at another. Both
   are covered in `tests/test_mmu.c`.
-- The drops are now the ones the TLB entries get, in full: `hv_tlb_flush_user` bumps both halves'
-  generations (a user TLBI must not leave a kernel-half walk standing), a process switch drops
-  the user half on the stash path too (the same TTBR0 value reused for different tables would
-  otherwise serve the old walks), and `hv_mmu_walk` brackets its own walk in `walk_seq`, so an
+- The drops are now the ones the TLB entries get, in full, and no wider: a process switch bumps
+  only the old space's generation slot (`wc_bgen`, hashed by table base), so other spaces' walks
+  survive it — bumping the whole half on every switch (5–27K/s in a busy window) had collapsed the
+  hit rate from 85% idle to 20–40% busy, which is most of why the cache showed no gain. An ASIDE1
+  (`hv_tlb_flush_user`) bumps only the named ASID's base, and the kernel half under TTBR1 is a
+  different base again, untouched. `hv_mmu_walk` brackets its own walk in `walk_seq`, so an
   insert from a caller that does not bracket (the translator's cross-page lookup, a stats walk,
   an AT or IC IVAU scan) lands inside the window a remote TLBI checks instead of overwriting a
   drop that raced it. `walk_begin`/`walk_end` count depth now, so the nested brackets keep one
   window. All three are covered in `tests/test_mmu.c`.
+- The bracket around a walk is one, not two: the TLB-miss paths (`hv_mmu_access`, `hv_mmu_fetch`,
+  `hv_tlb_refill` and the light refill in `hv_ijc_resolve`) used to open their own `walk_begin` /
+  `walk_end` around a walk that `hv_mmu_walk` brackets itself, so every miss paid the window's
+  bookkeeping twice over. They take one window now (`walk_fill` in `core/mmu.c`), which spans the
+  lookup *and* the fill it ends in — it has to: a remote TLBI's race check (`walk_seq`) is about
+  the fill's install, so a window that closed between the walk and the fill would let a stale
+  install survive the drop. Callers that only ask for the answer keep `hv_mmu_walk`'s own window.
+  The depth counter stays, so a bracket inside another still keeps one window.
 - `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
   `level`), which is what lets a hit work the permissions out again.
 - `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
