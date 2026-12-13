@@ -3398,13 +3398,23 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
            text) must be aspect-fitted into it by resizeAspect -- sizing the
            drawable to the scanout instead drew it 1:1 past the frame, larger
            than the device. The fragment quad is full-frame either way; the
-           texture sampling scales it. */
-        CGSize want = CGSizeMake(W, H);
+           texture sampling scales it. If the bounds are not laid out yet,
+           wait for the next frame rather than falling back to the scanout
+           size, which is the overflow this sizing exists to avoid. */
         CGRect lb = target.bounds;
-        if (!CGRectIsEmpty(lb) && lb.size.width > 0 && lb.size.height > 0) {
-            CGFloat sc = target.contentsScale > 0 ? target.contentsScale : 1;
-            want = CGSizeMake((CGFloat)llround(lb.size.width * sc), (CGFloat)llround(lb.size.height * sc));
+        if (CGRectIsEmpty(lb) || lb.size.width <= 0 || lb.size.height <= 0) {
+            os_unfair_lock_lock(&screen_lock);
+            screen_dirty = YES;
+            os_unfair_lock_unlock(&screen_lock);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), presenter, ^{
+                os_unfair_lock_lock(&self->screen_lock);
+                if (self->screen_tex) [self kickPresenter:NO];
+                os_unfair_lock_unlock(&self->screen_lock);
+            });
+            return;
         }
+        CGFloat sc = target.contentsScale > 0 ? target.contentsScale : 1;
+        CGSize want = CGSizeMake((CGFloat)llround(lb.size.width * sc), (CGFloat)llround(lb.size.height * sc));
         if (!CGSizeEqualToSize(target.drawableSize, want)) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
