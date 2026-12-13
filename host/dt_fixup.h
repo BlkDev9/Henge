@@ -26,7 +26,8 @@
    identifier rewrites the root node's `compatible` list's first entry (and the
    tree's target-type); its family entry is left as the firmware wrote it. A model
    with its own notched panel also gets the product node's display identity
-   (partially-occluded-display, has-round-cornered-mac-display, oled-display,
+   (partially-occluded-display, artwork-device-subtype, artwork-scale-factor,
+   front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
    supports-burnin-mitigation) written there -- the values a real notched Mac's
    tree carries, which macOS reads for the taller menu bar / Dynamic Island (see
    display_identity_prop in dt_fixup.c). */

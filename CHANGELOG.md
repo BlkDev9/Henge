@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### `/product` carries the whole 2026 display identity
+- With only the four flag keys the guest still drew the generic menu bar. UniXNU's macOS
+  profile (Jakjjeong's UniXNU-gts8wifi, which builds its whole device tree) boots the
+  desktop with the full real-Mac `/product` identity. The three keys Henge did not
+  write are now in beside the four: `artwork-device-subtype` — the panel's native
+  height in pixels, 1986 on the 14-inch trees and 2266 on the 16-inch,
+  `artwork-scale-factor` = 2, and `front-cam-offset-from-center`, the same 20-byte
+  blob on all four 2026 trees (`host/dt_fixup.c`).
+- `room_after` takes up to 320 bytes from the zero padding past the tree now, so all
+  seven fit (about 296 bytes).
+- Not checked against a guest: the boot's `/product gains artwork-device-subtype`
+  line and the tall bar with the island are the check.
+
 ### The built-in panel carries the 2026 panel's DisplayID
 - The guest's own display overrides name the panel: `DisplayVendorID-610` in macOS 27.2.1
   holds `DisplayProductID-a06e` past `a069`, and the 14-inch panel of a pair takes the

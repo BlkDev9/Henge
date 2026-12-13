@@ -281,24 +281,31 @@ static void test_adt(void) {
    (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
    -- the camera housing the menu bar wraps and the island sits in --
    has-round-cornered-mac-display = 1, oled-display = 1 and
-   supports-burnin-mitigation = 1. The VM firmware's product node carries none
-   of them, so a notched model gains all four. The iPhone's own island keys
-   (island-notch-location and the rest of the D94AP profile) are not inserted:
-   macOS does not read them for the island. A model with no cut-out (the Neo)
-   gains nothing. Mac17,13's cut-out is 370x64 px at 2x, so 32 pt. */
+   supports-burnin-mitigation = 1, plus artwork-device-subtype = the panel's
+   native height in pixels (1986 on the 14-inch trees), artwork-scale-factor = 2
+   and front-cam-offset-from-center (the same 20-byte blob on all four 2026
+   trees). Those three are the rest of the /product identity UniXNU's macOS
+   profile boots with. The iPhone's own island keys (island-notch-location and
+   the rest of the D94AP profile) are not inserted: macOS does not read them
+   for the island. A model with no cut-out (the Neo) gains nothing. Mac17,13's
+   cut-out is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    static const char *const keys[] = {"partially-occluded-display", "has-round-cornered-mac-display",
-                                       "oled-display", "supports-burnin-mitigation"};
+    static const char *const keys[] = {"partially-occluded-display", "artwork-device-subtype",
+                                       "artwork-scale-factor", "front-cam-offset-from-center",
+                                       "has-round-cornered-mac-display", "oled-display",
+                                       "supports-burnin-mitigation"};
+    static const uint32_t sizes[] = {4, 4, 4, 20, 4, 4, 4};
+    static const uint32_t values[] = {1, 1986, 2, 0, 1, 1, 1}; /* the blob is checked below */
     for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
         /* The four go at the end of the tree, after product-name: the tree grew. */
         const uint8_t *in = memmem(adt, sizeof adt, keys[k], strlen(keys[k]));
         CHECK(in != NULL);
         if (in) {
-            CHECK(le32t(in + 32) == 4); /* a u32 */
-            CHECK(le32t(in + 36) == 1); /* all four are 1 */
+            CHECK(le32t(in + 32) == sizes[k]); /* the property's size */
+            CHECK(le32t(in + 36) == values[k]); /* its value (0 for the blob) */
         }
     }
     CHECK(!memmem(adt, sizeof adt, "island-notch-location", 21)); /* the iPhone's key is not inserted */
@@ -307,12 +314,22 @@ static void test_adt_display_identity(void) {
     const uint8_t *other = memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30);
     CHECK(occl && other && occl < other);
     CHECK(hv_dt_fixup_tree(0, apos) == 1); /* held: a second pass adds nothing */
+    CHECK(memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
+    { /* the front-camera blob, byte for byte as the 2026 trees carry it */
+        static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00};
+        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
+        CHECK(in && !memcmp(in + 36, blob, 20));
+    }
     /* A model with no cut-out gains no display identity. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
     CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
+    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
+    CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the

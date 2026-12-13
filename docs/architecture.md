@@ -164,10 +164,15 @@ is drawn only if the description `0xa06e` names carries that pill.
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera
 housing the menu bar wraps and the island sits in — with `has-round-cornered-mac-display`,
-`oled-display` and `supports-burnin-mitigation` at 1 beside it. `/product` is the host's to
-write, and `host/dt_fixup.c` sets those four for a model with a cut-out; the iPhone keys it
+`oled-display` and `supports-burnin-mitigation` at 1 beside it. Three more keys of the
+same `/product` identity are the ones that turned the island on in UniXNU's macOS
+profile (Jakjjeong's UniXNU-gts8wifi, which builds its whole tree):
+`artwork-device-subtype` — the panel's native height in pixels, 1986 on the 14-inch
+trees and 2266 on the 16-inch — `artwork-scale-factor` = 2, and
+`front-cam-offset-from-center`, the same 20-byte blob on all four 2026 trees. `/product` is the host's to
+write, and `host/dt_fixup.c` sets those seven for a model with a cut-out; the iPhone keys it
 used to insert are not read by macOS for the island. The final ADT's published slack is 64
-bytes, which fits one 4-byte property, so `room_after` takes up to 160 bytes from the zero
+bytes, which fits one 4-byte property, so `room_after` takes up to 320 bytes from the zero
 padding past the tree (stopping at the first nonzero byte), and
 `partially-occluded-display` is inserted first.
 

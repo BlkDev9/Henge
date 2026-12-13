@@ -30,9 +30,11 @@ static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32], want_soc[32], want_board[16];
 /* The model's own panel display identity for /product (set in start from the
    chosen model, via hv_platform_model_display): the cut-out height in points
-   (island-notch-location) and whether the panel has one at all. Zero height:
-   no display identity is written -- the panel has no camera housing. */
-static uint32_t want_island_pt;
+   (island-notch-location), the panel's native height in pixels
+   (artwork-device-subtype: 1986 on the 14-inch trees, 2266 on the 16-inch),
+   and whether the panel has a cut-out at all. Zero height: no display
+   identity is written -- the panel has no camera housing. */
+static uint32_t want_island_pt, want_subtype;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -240,7 +242,12 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
    rewritten). The values are a real Mac17,13's, read from `DeviceTree.k114sap`
    in macOS 27.2.1: partially-occluded-display = 1 (the camera housing the menu
    bar wraps and the Dynamic Island sits in), has-round-cornered-mac-display = 1,
-   oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel.
+   oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel,
+   artwork-device-subtype = the panel's native height in pixels (1986 here),
+   artwork-scale-factor = 2, and front-cam-offset-from-center, the 20-byte blob
+   every 2026 Mac tree carries. Those three are the rest of the /product
+   identity UniXNU's macOS profile boots with (Jakjjeong's UniXNU-gts8wifi);
+   with only the first four the guest drew the generic menu bar.
    macOS reads these for the taller menu bar and the island; the display page
    carries no such field (see docs/architecture.md). The iPhone's own island
    keys (island-notch-location, thin-bezel, display-corner-radius, from
@@ -260,6 +267,24 @@ static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) 
          !strcmp(name, "supports-burnin-mitigation")) && len >= 4) {
         if (le32(data) == 1) return 0;
         put_le32(data, 1);
+        return 1;
+    }
+    if (!strcmp(name, "artwork-device-subtype") && want_subtype && len >= 4) {
+        if (le32(data) == want_subtype) return 0;
+        put_le32(data, want_subtype);
+        return 1;
+    }
+    if (!strcmp(name, "artwork-scale-factor") && len >= 4) {
+        if (le32(data) == 2) return 0;
+        put_le32(data, 2);
+        return 1;
+    }
+    if (!strcmp(name, "front-cam-offset-from-center") && len >= 20) {
+        static const uint8_t want[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00};
+        if (!memcmp(data, want, 20)) return 0;
+        memcpy(data, want, 20);
         return 1;
     }
     if (!strcmp(name, "island-notch-location") && len >= 4) {
@@ -367,8 +392,10 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        follows (patch_final republishes it). The Mac's occlusion key goes
        first: it is the one that turns the tall menu bar and the island on. */
     if (apply && parent_is_product && want_island_pt && grow_root) {
-        static const char *const names[] = {"partially-occluded-display", "has-round-cornered-mac-display",
-                                            "oled-display", "supports-burnin-mitigation"};
+        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
+                                            "artwork-scale-factor", "front-cam-offset-from-center",
+                                            "has-round-cornered-mac-display", "oled-display",
+                                            "supports-burnin-mitigation"};
         uint64_t at = (uint64_t)(p - grow_root);
         for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
             const char *nm = names[k];
@@ -380,7 +407,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                 q += 36 + ((sz + 3) & ~3u);
             }
             if (have) continue;
-            uint32_t vsz = strcmp(nm, "display-corner-radius") ? 4 : 8;
+            uint32_t vsz = !strcmp(nm, "front-cam-offset-from-center") ? 20 : 4;
             uint64_t need = 36 + ((vsz + 3) & ~3u);
             if (at + off > grow_span || grow_span + need > grow_room) continue;
             memmove(p + off + need, p + off, grow_span - (at + off));
@@ -388,7 +415,18 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             memset(slot, 0, 32);
             memcpy(slot, nm, strlen(nm));
             put_le32(slot + 32, vsz);
-            put_le32(slot + 36, 1); /* all four display identity values are 1 */
+            memset(slot + 36, 0, (vsz + 3) & ~3u);
+            if (!strcmp(nm, "artwork-device-subtype"))
+                put_le32(slot + 36, want_subtype); /* the panel's native height in pixels */
+            else if (!strcmp(nm, "artwork-scale-factor"))
+                put_le32(slot + 36, 2);
+            else if (!strcmp(nm, "front-cam-offset-from-center")) {
+                static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                                 0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                                 0x00, 0x00, 0x00, 0x00};
+                memcpy(slot + 36, blob, 20);
+            } else
+                put_le32(slot + 36, 1); /* the flag keys are 1 */
             put_le32(p, nprop + 1);
             nprop++;
             off += need;
@@ -765,6 +803,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = want_soc[0] = want_board[0] = 0;
     want_island_pt = 0;
+    want_subtype = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     cpus_logged = 0;
@@ -814,10 +853,13 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
        cut-out height in points stays the island-notch-location value an
        iPhone-shaped tree expects. Only a model with a cut-out gets them. */
     if (want_model[0]) {
-        uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
-        hv_platform_model_display(want_model, NULL, NULL, NULL, NULL, &cut_w, &cut_h);
-        (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
-        if (cut_h && cut_w) want_island_pt = (cut_h + 1) / 2;
+        uint32_t px_w = 0, px_h = 0, mm_w = 0, mm_h = 0, cut_w = 0, cut_h = 0;
+        hv_platform_model_display(want_model, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+        (void)px_w; (void)mm_w; (void)mm_h;
+        if (cut_h && cut_w) {
+            want_island_pt = (cut_h + 1) / 2;
+            want_subtype = px_h; /* artwork-device-subtype: the panel height in pixels */
+        }
     }
     active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt || have_identity;
     if (active) {
@@ -866,12 +908,12 @@ static int in_tracked_adt(uint64_t hoff) {
 }
 
 /* The slack a tree may grow into: the 64 bytes a longer serial needs, and up to
-   160 more only where the firmware left zeros after the published length (its
+   320 more only where the firmware left zeros after the published length (its
    tree buffer is page-padded). A nonzero byte past the tree may be another
-   structure, so the growth stops there. 160 fits the four display identity
-   properties /product gains. */
+   structure, so the growth stops there. 320 fits the seven display identity
+   properties /product gains (about 296 bytes). */
 static uint64_t room_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 160;
+    uint64_t room = 64, cap = 320;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
