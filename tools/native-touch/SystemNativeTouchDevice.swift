@@ -53,7 +53,8 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
         }
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else { throw CocoaError(.featureUnsupported) }
         let displayUUID = CFUUIDCreateString(nil, uuid) as String
-        if IOHIDCheckAccess(kIOHIDRequestTypePostEvent).rawValue != 0 {
+        let access = IOHIDCheckAccess(kIOHIDRequestTypePostEvent)
+        if access.rawValue != 0 {
             /* The Accessibility prompt is only raised when the helper asks to post input:
                checking AXIsProcessTrusted() without asking left the pane empty and the
                requirement invisible. Ask now, and say so -- the session picks the device
@@ -64,7 +65,8 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
             let options = ["AXTrustedCheckOptionPrompt": true] as [String: Any]
             AXIsProcessTrustedWithOptions(options as CFDictionary)
             throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.userCancelled.rawValue,
-                userInfo: [NSLocalizedDescriptionKey: "Accessibility is required to post touch input"])
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Accessibility is required to post touch input (IOHIDCheckAccess returned \(access.rawValue))"])
         }
         guard let device = HIDVirtualDevice(properties: .init(descriptor: NativeTouchDescriptor.descriptor(),
             vendorID: 0x1209, productID: 0xD006, transport: .virtual,

@@ -91,7 +91,7 @@ private enum TouchAgent {
                 if command.epoch != state.generation || !command.enabled {
                     await state.device?.stop(); state.device = nil; state.corehid = false
                     state.generation = command.epoch; state.failure = 0; state.reason = nil
-                    state.waitingAccessibility = false; state.neutralRequired = true
+                    state.waitingAccessibility = false; state.paneOpened = false; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
                 /* A setup that stopped on Accessibility is not a failure to report yet:
@@ -126,9 +126,7 @@ private enum TouchAgent {
                                 // failure: leave the USB device out of it -- it is the path
                                 // that has never been adopted, and its "no touch" would only
                                 // bury the permission the session is asking for.
-                                state.failure = 5
-                                state.reason = "allow Henge Touch Agent in Accessibility"
-                                state.waitingAccessibility = true
+                                askForAccessibility(state)
                             }
                         }
                         if state.device == nil && !state.waitingAccessibility {
@@ -165,8 +163,8 @@ private enum TouchAgent {
                     (state.corehid && !AXIsProcessTrusted())) {
                     state.failure = 5
                     if state.corehid && !AXIsProcessTrusted() {
-                        state.reason = "allow Henge Touch Agent in Accessibility"
-                        state.waitingAccessibility = true
+                        state.paneOpened = false /* the permission is gone; show the way back */
+                        askForAccessibility(state)
                     }
                 }
                 if state.failure != 0 { await state.device?.stop(); state.device = nil }
@@ -191,7 +189,7 @@ private enum TouchAgent {
                 let message = "\(failure.domain) \(failure.code): \(failure.localizedDescription)"
                 if state.lastError != message { diagnostic(message); state.lastError = message }
                 await state.device?.stop(); state.device = nil; state.corehid = false
-                state.generation = 0; state.waitingAccessibility = false; state.neutralRequired = true
+                state.generation = 0; state.waitingAccessibility = false; state.paneOpened = false; state.neutralRequired = true
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -199,6 +197,24 @@ private enum TouchAgent {
         await state.device?.stop()
         await connection.close()
     }
+}
+
+@MainActor
+private func askForAccessibility(_ state: AgentState) {
+    state.failure = 5
+    state.reason = "allow Henge Touch Agent in Accessibility"
+    state.waitingAccessibility = true
+    guard !state.paneOpened else { return }
+    state.paneOpened = true
+    /* macOS raises its own Accessibility prompt only when TCC can attribute the asking
+       process; a companion without such a record gets no prompt and an empty pane, and
+       the session would wait for a permission nothing offers. Open the pane directly,
+       where the helper can be added by hand either way. */
+    if let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        NSWorkspace.shared.open(pane)
+    }
+    diagnostic("Accessibility is required for the touch helper: System Settings > Privacy & Security "
+        + "> Accessibility > + > add Henge Touch Agent. The pane is open; touch starts as soon as it is allowed")
 }
 
 @MainActor
@@ -211,6 +227,7 @@ private final class AgentState {
     var failure = 0
     var reason: String?
     var waitingAccessibility = false /* the prompt is up; touch starts when the permission is granted */
+    var paneOpened = false
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?
