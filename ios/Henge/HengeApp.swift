@@ -458,6 +458,13 @@ private struct TabPill: View {
     /// one, so a still press never switches. Nil at rest.
     @State private var dragStartSlot: RootView.Tab?
 
+    /// The current touch's click is already answered — by a pill button's own action or
+    /// by the drag's release below, whichever ran first. The drag answers the click as
+    /// well because a finger that moved on its way cancels a button's tap, and the
+    /// zero-distance drag has always run beside the buttons. Set at the first answer,
+    /// cleared when the next touch lands.
+    @State private var clickTaken = false
+
     /// The pill the highlight stood on when the current drag began, and its rectangle:
     /// the slab's anchor for the whole gesture. Fixed at the drag's start, however `tab`
     /// changes under it, so holding still after a switch never re-bases the slab onto the
@@ -542,7 +549,11 @@ private struct TabPill: View {
             ForEach(tabs, id: \.self) { t in
                 Button {
                     // Pressing the tab already on: its page pops back to the top and scrolls
-                    // up. A new tab: over to it, with the settle the pages arrive with.
+                    // up. A new tab: over to it, with the settle the pages arrive with. The
+                    // drag's release answers the same click (`clickTaken`), so whoever runs
+                    // first takes it and the other stands down.
+                    guard !clickTaken else { return }
+                    clickTaken = true
                     if tab == t {
                         reselect(t)
                     } else {
@@ -632,6 +643,7 @@ private struct TabPill: View {
                     if dragAnchor == nil {
                         dragAnchor = frames[tab]
                         dragStartSlot = slot(at: value.location.x)
+                        clickTaken = false
                     }
                     dragTranslation = value.translation.width
                     // A press is not a choice. The bar only rises under a still finger —
@@ -649,12 +661,26 @@ private struct TabPill: View {
                     HengeLog.log("pill", "drag x=\(String(format: "%.1f", value.location.x)) tr=\(String(format: "%.1f", value.translation.width)) slab=\(String(describing: highlightRect)) frames=\(dictDescription(frames)) tab=\(tab)")
                 }
                 .onEnded { value in
-                    // No commit here: a release over a pill is the button's own click, and
-                    // its action commits — committing here as well made the button see the
-                    // tab already its own and reselect, popping the page under a plain
-                    // tap, and made the landing itself the switch. This only sees the
-                    // touch end, so the slab's states reset and the bar comes back down
-                    // however the touch was let go.
+                    // The click: a lift over the pill the hand landed on. The highlighted
+                    // pill pops its page to the top; another pill takes the page, with the
+                    // settle a tap takes. The buttons inside answer a plain tap too, and
+                    // whoever runs first takes the click (`clickTaken`) — the gesture
+                    // carries it for the finger that moved on its way, which cancels a
+                    // button's tap, and for the press-and-hold that never was a button
+                    // press at all. A lift anywhere else is no click: the crossings the
+                    // hand made on the way stand.
+                    if !clickTaken,
+                       let start = dragStartSlot,
+                       let rect = frames[start],
+                       rect.insetBy(dx: -6, dy: -8).contains(value.location),
+                       slot(at: value.location.x) == start {
+                        clickTaken = true
+                        if start == tab {
+                            reselect(start)
+                        } else {
+                            withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = start }
+                        }
+                    }
                     dragTranslation = nil
                     dragAnchor = nil
                     dragSlot = nil
@@ -665,13 +691,14 @@ private struct TabPill: View {
         .simultaneousGesture(
             SpatialTapGesture()
                 .onEnded { value in
-                    // A tap on the pill is the button's own business; this only sees the
-                    // touch end, so a held bar comes back down however it was let go.
+                    // A tap's click is answered by the button or the drag's release; this
+                    // only sees the touch end, so a held bar comes back down however it
+                    // was let go. `dragStartSlot` is left for the drag's own release,
+                    // which may run after this one.
                     touching = false
                     dragTranslation = nil
                     dragAnchor = nil
                     dragSlot = nil
-                    dragStartSlot = nil
                 }
         )
         // A hand on it: the bar comes up a little, the way a control under a finger does.
