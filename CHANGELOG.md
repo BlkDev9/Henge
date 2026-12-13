@@ -47,6 +47,9 @@ Every change keeps its original author in the git history.
   one carried by matched geometry: a drag across the bar rides the highlight between the two
   pills the finger is between, the tab under it becomes the tab, and the whole bar comes up to
   1.1 while the finger is on it (`ios/Henge/HengeApp.swift`).
+- In the light appearance the bar's grey is a middle ground between the page's near-white and the
+  darker shade it wore first, so the pill stands off the page without reading as a hole in it
+  (`Desk.pillShade`, `ios/Henge/Theme.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte
@@ -176,7 +179,7 @@ Every change keeps its original author in the git history.
 ### The scroll edge is the page's colour alone
 - The scroll edge under the tab pill tried materials, then one variable-radius backdrop
   blur under a colour gradient — every blur read as a wide gray slab over the black page.
-  It is the gradient alone now (`ios/Henge/HengeApp.swift`): the page's own colour, 100 %
+  It is the gradient alone now (`ios/Henge/HengeApp.swift`): the page's own colour, 80 %
   at the very top to 0 at the edge's bottom, so content sliding under the pill dissolves
   into the page. Nothing lightens, no hard cut.
 

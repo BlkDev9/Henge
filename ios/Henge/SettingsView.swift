@@ -23,6 +23,7 @@ struct SettingsView: View {
     /// stands down while it is, so the pushed page's back button is never under it.
     @Binding var pushed: Bool
     @State private var path = NavigationPath()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var jit = JITCoordinator.shared
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
@@ -92,40 +93,55 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(spacing: 0) {
-                    // The title is the page's first row, as on the Home and Install pages, so it
-                    // scrolls away with the options and DeskTitle puts it at the same height.
-                    DeskTitle("Settings")
-                        .deskTitleBlur(active: active)
-                    jitSection
-                    memorySection
-                    keyboardCard
-                    pointerSection
-                    if Device.isPad { mouseSection }
-                    if !Device.isPad { trackpadSection }
-                    performanceSection
-                    resumeSection
-                    appearanceSection
-                    logCard
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        // The title is the page's first row, as on the Home and Install pages, so it
+                        // scrolls away with the options and DeskTitle puts it at the same height.
+                        DeskTitle("Settings")
+                            .deskTitleBlur(active: active)
+                        jitSection
+                        memorySection
+                        keyboardCard
+                        pointerSection
+                        if Device.isPad { mouseSection }
+                        if !Device.isPad { trackpadSection }
+                        performanceSection
+                        resumeSection
+                        appearanceSection
+                        logCard
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, Desk.pageTop)
+                    .padding(.bottom, 24)
+                    .deskColumn()
+                    // The page's own top, padding and all: scrolled to it, the title is back
+                    // under the pill at the height every page starts at.
+                    .id(Self.top)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, Desk.pageTop)
-                .padding(.bottom, 24)
-                .deskColumn()
-            }
-            .background(Desk.page)
-            .deskBarless()
-            .navigationDestination(for: Page.self) { page in
-                switch page {
-                case .keyboard: KeyboardSettingsView()
-                case .engine: EngineSettingsView()
+                .background(Desk.page)
+                .deskBarless()
+                .navigationDestination(for: Page.self) { page in
+                    switch page {
+                    case .keyboard: KeyboardSettingsView()
+                    case .engine: EngineSettingsView()
+                    }
                 }
+                .onChange(of: popToken) { _ in
+                    // The pill of the page already on: back to the top of the stack, and up to
+                    // the page's title, as pressing a tab does in iOS.
+                    path = NavigationPath()
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                        proxy.scrollTo(Self.top, anchor: .top)
+                    }
+                }
+                .onChange(of: path.count) { pushed = $0 > 0 }
             }
-            .onChange(of: popToken) { _ in path = NavigationPath() }
-            .onChange(of: path.count) { pushed = $0 > 0 }
         }
     }
+
+    /// The page's own top, for the scroll the Settings pill asks for.
+    private static let top = "settings top"
 
     // MARK: The cards
 

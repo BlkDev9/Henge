@@ -5,6 +5,10 @@ import UniformTypeIdentifiers
 struct InstallView: View {
     /// Whether this tab is the one on: its title blurs in and out as tabs change.
     var active: Bool = true
+    /// Bumped when the Install pill is pressed while this tab is on: the page scrolls up to
+    /// its title, as pressing a tab does in iOS.
+    var popToken: Int = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var installer = Installer.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @State private var jitReady = JITBootstrap.ready
@@ -27,63 +31,77 @@ struct InstallView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 0) {
-                    // The title lives in the content, as the home page's does, with the same
-                    // empty bar above it, so it starts at the same height on every page.
-                    DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
-                        .deskTitleBlur(active: active)
-                    switch installer.phase {
-                    case .idle: chooser
-                    case .checking:
-                        ProgressView("Preparing to install macOS…")
-                            .padding(20)
-                    case .downloading, .preparing, .installing: progress
-                    case .done(let text): finished(text)
-                    case .failed(let text): failed(text)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        // The title lives in the content, as the home page's does, with the same
+                        // empty bar above it, so it starts at the same height on every page.
+                        DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
+                            .deskTitleBlur(active: active)
+                        switch installer.phase {
+                        case .idle: chooser
+                        case .checking:
+                            ProgressView("Preparing to install macOS…")
+                                .padding(20)
+                        case .downloading, .preparing, .installing: progress
+                        case .done(let text): finished(text)
+                        case .failed(let text): failed(text)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, Desk.pageTop) // the same title height as Home and Settings
+                    .padding(.bottom, 24)
+                    .deskColumn()
+                    // The page's own top, padding and all: scrolled to it, the title is back
+                    // under the pill at the height every page starts at.
+                    .id(Self.top)
+                }
+                .background(Desk.page)
+                // The same empty bar the home page keeps above its title: this is what puts
+                // every page's title at the same height below the tab pill.
+                .deskBarless()
+                .onChange(of: popToken) { _ in
+                    // The pill of the page already on: up to the page's title.
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                        proxy.scrollTo(Self.top, anchor: .top)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, Desk.pageTop) // the same title height as Home and Settings
-                .padding(.bottom, 24)
-                .deskColumn()
-            }
-            .background(Desk.page)
-            // The same empty bar the home page keeps above its title: this is what puts
-            // every page's title at the same height below the tab pill.
-            .deskBarless()
-            .onAppear { loadImported() }
-            .task {
-                while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
-                    jitReady = JITBootstrap.ready
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                }
-            }
-            .fileImporter(isPresented: $importingIPSW, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
-                guard case let .success(url) = result else { return }
-                // The copy is made and checked off the main actor: an image is 12-25 GB, and a
-                // Files provider may still have to fetch it. A file that fails the check is
-                // never offered for install, rather than failing the restore minutes later.
-                Task {
-                    do {
-                        let imported = try await MacOSRelease.imported(url: url)
-                        importedRelease = imported
-                        importedName = imported.name
-                        release = imported
-                        refresh += 1
-                    } catch {
-                        importError = error.localizedDescription
-                        HengeLog.log("install", "import failed: \(error.localizedDescription)")
+                .onAppear { loadImported() }
+                .task {
+                    while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
+                        jitReady = JITBootstrap.ready
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
                     }
                 }
-            }
-            .alert("That file could not be used", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(importError ?? "")
+                .fileImporter(isPresented: $importingIPSW, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
+                    guard case let .success(url) = result else { return }
+                    // The copy is made and checked off the main actor: an image is 12-25 GB, and a
+                    // Files provider may still have to fetch it. A file that fails the check is
+                    // never offered for install, rather than failing the restore minutes later.
+                    Task {
+                        do {
+                            let imported = try await MacOSRelease.imported(url: url)
+                            importedRelease = imported
+                            importedName = imported.name
+                            release = imported
+                            refresh += 1
+                        } catch {
+                            importError = error.localizedDescription
+                            HengeLog.log("install", "import failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                .alert("That file could not be used", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(importError ?? "")
+                }
             }
         }
     }
+
+    /// The page's own top, for the scroll the Install pill asks for.
+    private static let top = "install top"
 
     private func loadImported() {
         guard !importedName.isEmpty else { return }
