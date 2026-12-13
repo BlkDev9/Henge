@@ -530,20 +530,23 @@ extension AnyTransition {
 }
 
 /// One half of the portrait tools' rise from behind the guest display: `active` is
-/// the hidden state (slid down behind the screen's bottom edge and smaller),
-/// identity the shown one. The offset eases in-out from the progress; the scale
-/// rides its square, so it stays small through the first half of the travel and
-/// grows late (`toolsRise`'s curve biases the progress itself the same way).
+/// the hidden state — slid up wholly *behind* the screen (the row sits 64 points
+/// below the display's bottom edge in its rest, so 84 points of offset put all of
+/// it, plus margin, inside the screen the layer below occludes) — and identity the
+/// shown one. The travel is downward, out from under the screen's bottom edge: the
+/// display does the hiding, not a fade. The scale rides the progress's square, so
+/// it stays small through the first half of the travel and grows late
+/// (`toolsRise`'s curve biases the progress itself the same way), anchored at the
+/// top so the emerging edge stays on the screen's bottom line.
 struct SessionToolsRise: ViewModifier {
     let active: Bool
     func body(content: Content) -> some View {
         let t = active ? 0.0 : 1.0
-        let slide = 22.0 * (1 - t)
+        let slide = -84.0 * (1 - t)
         let grow = t * t
         return content
             .offset(y: slide)
-            .scaleEffect(0.88 + 0.12 * grow, anchor: .bottom)
-            .opacity(grow)
+            .scaleEffect(0.9 + 0.1 * grow, anchor: .top)
     }
 }
 
@@ -750,8 +753,12 @@ struct DeskTitleBlur: ViewModifier {
             // Carried by the flight's own progress, not by this modifier's spring: a
             // page that cancels its transaction (the settled page under a swap) must
             // not be able to strip the animation the progress itself is already on —
-            // the swap *is* the animation, set with the flights in `switchTo`.
-            .transaction { if $0.animation == nil, progress > 0, progress < 1 { $0.animation = DeskMotion.switchFly } }
+            // the swap *is* the animation, set with the flights in `switchTo`. The
+            // progress form only: endpoints included — a run that starts at 0 and
+            // lands at 1 has to start blurred and land clear, and a restore that
+            // only fires strictly between 0 and 1 misses both ends of it, snapping
+            // the title between the two instead of blurring it in.
+            .transaction { if $0.animation == nil, form == .progress { $0.animation = DeskMotion.switchFly } }
     }
 
     /// The animation for this entrance: the page's spring for a tab-title arrival, and

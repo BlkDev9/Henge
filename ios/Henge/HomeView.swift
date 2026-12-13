@@ -153,8 +153,7 @@ struct HomeView: View {
                             // is restored, and a cancelled transaction still snaps.
                             .transaction { $0.animation = nil }
                             .transaction { swap in
-                                if swap.animation == nil, let flight = flying, flight.flying,
-                                   flight.swapProgress > 0, flight.swapProgress < 1 {
+                                if swap.animation == nil, let flight = flying, flight.flying {
                                     swap.animation = reduceMotion ? nil : DeskMotion.switchFly
                                 }
                             }
@@ -417,6 +416,15 @@ struct HomeView: View {
             .font(.system(size: 16, weight: .medium))
             .foregroundStyle(Desk.text)
             .deskTitleBlur(progress: progress)
+            // Its own restore of the flight's animation, mid-flight: this text is read
+            // inside the settled page's cancelled transaction (see `rowTitleProgress`),
+            // which would otherwise snap it. Endpoints included — the run has to
+            // start blurred (progress 0) and land clear (progress 1).
+            .transaction { swap in
+                if swap.animation == nil, rowTitleFlying(mac) {
+                    swap.animation = reduceMotion ? nil : DeskMotion.switchFly
+                }
+            }
     }
 
     /// A row's summary line, with the same entrance as its title.
@@ -425,18 +433,38 @@ struct HomeView: View {
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .deskTitleBlur(progress: progress)
+            .transaction { swap in
+                if swap.animation == nil, rowTitleFlying(mac) {
+                    swap.animation = reduceMotion ? nil : DeskMotion.switchFly
+                }
+            }
     }
 
     /// How far a row's title has resolved: 1 at rest; while a swap flies, the flight's
     /// progress for the Mac taking the hero (its row's words are the incoming ones) and
     /// for the Mac leaving it (its row now holds the outgoing picture, arriving as the
     /// flight lands); 1 for every other row, whose words never changed.
+    ///
+    /// Mid-flight this is `swapProgress` itself, and it must be *seen to move*: the
+    /// settled page runs under `.transaction { $0.animation = nil }`, which strips the
+    /// flight's animation (`fly`/`swapProgress` in `switchTo`, set outside this page)
+    /// exactly where this progress is read — so without its own restore the row's title
+    /// snapped between blurred-out and clear instead of blurring in, the same defect
+    /// the accent blend had. The restore below is the row's own (mid-flight only,
+    /// endpoints included: the 0→1 run has to start blurred and land clear, and a
+    /// restore that only fires strictly between 0 and 1 misses both ends of it).
     private func rowTitleProgress(for mac: VirtualMac) -> Double {
         guard let flight = flying else { return 1 }
         if flight.to.id == mac.id || flight.from.id == mac.id {
             return flight.swapProgress
         }
         return 1
+    }
+
+    /// Whether this row's title is mid-flight, for its animation restore above.
+    private func rowTitleFlying(_ mac: VirtualMac) -> Bool {
+        guard let flight = flying, flight.flying else { return false }
+        return flight.to.id == mac.id || flight.from.id == mac.id
     }
 
     /// A row's own picture at rest, and while its Mac is moving: the outgoing Mac's picture
@@ -556,7 +584,6 @@ struct HomeView: View {
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
-                leaving: (flying?.flying == false) ? flying?.from : nil,
                 swapFlight: flying)
             // A card per Mac, with an identity transition: the one taking the hero is
             // drawn already as the hero, so its title is there the moment the flying
@@ -618,11 +645,17 @@ private struct MacHero: View {
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
     /// the slot holds its shape, empty.
     var pictureHidden = false
-    /// The Mac this card is handing the hero to, while a swap flies: held until the
-    /// flight is actually running, so the title below keeps reading this card's Mac
-    /// until the frame the flying picture starts covering the slot — the cut the
-    /// earlier version had, restored. Nil at rest, and once the flight is running.
-    var leaving: VirtualMac?
+    /// The Mac this card is handing the hero to, while a swap flies, in the form the
+    /// title below reads it, so the read is one place: held until the flight is
+    /// actually running (and until the incoming picture has covered most of the
+    /// slot, `swapProgress` past 0.6 — until then the words still read the leaving
+    /// Mac, so the new title is never there before the picture is, and never
+    /// faded in), then the new Mac's words cut in instantly at full strength.
+    /// Nil at rest, and once the flight is running and covered.
+    var leaving: VirtualMac? {
+        guard let flight = swapFlight, flight.flying, flight.swapProgress < 0.6 else { return nil }
+        return flight.from
+    }
     /// The swap in flight, when this card is the one taking (or keeping) the hero: its
     /// progress drives the glow behind the empty slot (`previewGlow`), so the light
     /// changes during the swap rather than going out with the picture.

@@ -6,6 +6,45 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Both swap titles travel with the flight again, instead of snapping
+- Switching Macs snapped both titles (`HomeView`'s `switchTo` / `MacHero` /
+  `rowTitleProgress`): the settled page runs under a cancelled transaction, which
+  stripped the flight's animation exactly where `swapProgress` is read — and the
+  restore that put it back only fired strictly between 0 and 1, missing the two
+  endpoint frames the blur has to start and land on. The restore now fires for the
+  whole run (`DeskTitleBlur`'s progress form, and the page's own mid-flight
+  restore), the minimized row's name and summary carry their own restore, and the
+  hero holds the leaving Mac's title until the incoming picture has covered most
+  of the slot (`swapProgress` past 0.6, in `MacHero.leaving`) — so the new title
+  cuts in covered, and the minimized one blurs in, instead of both swapping at
+  the tap.
+
+### The failed boot's buttons take touches, and the paste disc reads
+- The failed-boot veil's Share log and Close did nothing with a pointer attached, even
+  after the layering was fixed: the pointer stayed **locked to the Mac**, which the
+  engine insists is still running in a wedged boot, so every click went into the guest.
+  A failed boot now asks iPadOS for the pointer back (`pointerNeeded` includes
+  `bootFailed` and the shutdown's finishing state), like the other states that need it —
+  and with it, native touch stands down for the veil. The two capsules also match now:
+  the Share log's icon used to raise it above the text-only Close
+  (`ios/Henge/SessionView.swift`).
+- The failed-boot veil's Share log and Close sat under the session's input layer, so
+  they never answered a tap. The veil now draws above everything in the session
+  (`ios/Henge/SessionView.swift`) and its buttons take touches; the starting veil stands
+  down for them, so the Mac beneath still listens while it boots. When the engine itself
+  reports the stop, the stopped Mac's card carries the interface (Start, Close) and the
+  veil stands down for that card too — it no longer sits over the card's own buttons.
+- The portrait tools' rise starts wholly *behind* the display
+  (`SessionToolsRise`, `ios/Henge/Theme.swift`): 84 points of offset put the row entirely
+  inside the screen the layer below occludes, and it slides down out from behind the
+  screen's bottom edge — the display does the hiding, not a fade — with the scale-up
+  still held to the second half. Hiding sinks it back up behind the display.
+- The paste button's highlight disc is composited over the system's own paint
+  (`pasteTool`, `ios/Henge/SessionView.swift`): the 15 % tint alone read as the same
+  flat grey it replaced, its alpha lost against the dark surfaces under it. Composited
+  on top it lightens the dark fill and deepens the light one, so the highlight reads in
+  either appearance.
+
 ### A walk-cache drop no longer trusts the current table base
 - `hv_tlb_flush_user` (ASIDE1) and a process switch now drop the whole user half of the walk
   cache again. The per-base generation from `d1d76ac` bumped only the current (or old) TTBR0's

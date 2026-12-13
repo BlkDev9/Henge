@@ -89,12 +89,14 @@ struct SessionView: View {
             let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
-                // One view in every layout: it holds the layer the engine draws into. The
-                // boot's veil — "Mac is starting", or the danger sign — draws over it, and
-                // over nothing else. In portrait the tool row is drawn *before* it, at
-                // a lower level: the row emerges from below the display in depth,
-                // sliding out from behind the screen's bottom edge, and hides back
-                // behind it (see `uprightControls` under `toolsY`).
+                // One view in every layout: it holds the layer the engine draws into. In
+                // portrait the tool row is drawn *before* it, at a lower level: the row
+                // emerges from behind the display in depth, sliding out from behind the
+                // screen's bottom edge, and hides back behind it (see `uprightControls`
+                // under `toolsY`). The boot's veil draws *above* the input layer instead
+                // (it is the last thing in this stack): its own buttons must take
+                // touches, and a guest the engine still calls running would otherwise
+                // sit under the trackpad for good.
                 if !layout.fillsPhone { uprightControls(layout) }
                 BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
                             stopped: state == 2 || state == 3)
@@ -121,7 +123,6 @@ struct SessionView: View {
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
-                bootVeil(full)
                 if state != 2 {
                     Group {
                         if nativeTouch.ready && !display.isExternal {
@@ -167,6 +168,10 @@ struct SessionView: View {
                     shuttingDownCard(full)
                         .transition(.opacity)
                 }
+                // The veil draws above everything — the input layer included — so its
+                // buttons take touches. The starting veil stands down for them: the Mac
+                // beneath is listening even while it boots; the danger one keeps its own.
+                bootVeil(full)
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -357,15 +362,18 @@ struct SessionView: View {
     /// couldn't start". Gone with the screen coming up, when the GPU's frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
         if !screenIn && !veilOut {
-            // A session closing on its own controls is not a Mac that failed: the veil keeps
-            // showing the error while it fades, instead of turning back into "Mac is
-            // starting" over it — which is what `!closing` on this branch alone did, the
-            // moment `finish` set `closing` and the failure condition went false.
-            if ((state == 2 || state == 3 || error != nil || bootFailed) || closing) {
+            // A stop the engine itself reported is the stopped Mac's card to carry — Start
+            // and Close live there — so the veil stands down while that card shows, the
+            // way it keeps showing the error while the session closes on its own controls
+            // instead of turning back into "Mac is starting" over it. A guest wedged
+            // before it ever drew has no card: the veil is the interface, and its buttons
+            // are the only way out.
+            let cardShows = state == 2 && !pausing && !closing
+            if (state == 2 || state == 3 || error != nil || bootFailed) && !cardShows {
                 // Centred on the screen, like the starting veil: the error text itself
-                // stays with the card the session already draws (the stopped Mac's or
-                // the boot's), and the veil only says what happened. No lift — lifted
-                // to clear that card it sat visibly off-centre.
+                // stays with the card the session already draws (the boot's), and the
+                // veil only says what happened. No lift — lifted to clear that card it
+                // sat visibly off-centre.
                 StatusOverlay(danger: true,
                               title: "This mac couldn't start",
                               subtext: "The guest couldn't boot.\nThe reason is reported in the log.",
@@ -375,6 +383,10 @@ struct SessionView: View {
                                         Label("Share log", systemImage: "square.and.arrow.up")
                                             .font(.system(size: 15, weight: .semibold))
                                             .foregroundStyle(.white)
+                                            // One height for both capsules: the Label's icon
+                                            // raised this one above the text-only Close, so
+                                            // the pair sat unevenly side by side.
+                                            .frame(height: 22)
                                             .padding(.horizontal, 18)
                                             .padding(.vertical, 10)
                                             .background(.white.opacity(0.16), in: Capsule())
@@ -382,20 +394,23 @@ struct SessionView: View {
                                     Button("Close") { close() }
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundStyle(.white)
+                                        .frame(height: 22)
                                         .padding(.horizontal, 18)
                                         .padding(.vertical, 10)
                                         .background(.white.opacity(0.16), in: Capsule())
                                 }
                               ) })
                     .transition(.opacity)
-            } else {
+            } else if !closing && !cardShows {
                 // Smaller and heavier than the other status lines: the title is the whole
-                // of the veil, and it should read as a statement, not a heading.
+                // of the veil, and it should read as a statement, not a heading. It takes
+                // no touches — the Mac beneath is listening even while it boots.
                 StatusOverlay(title: "Mac is starting",
                               titleFont: .system(size: 32, weight: .semibold))
                     .scaleEffect(reduceMotion || veilIn ? 1 : 0.98)
                     .opacity(reduceMotion || veilIn ? 1 : 0)
                     .transition(.opacity)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -455,7 +470,10 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
+    /// A wedged boot counts: with the pointer still locked to the Mac — which the engine
+    /// insists is running — every click on the veil's buttons went into the guest and the
+    /// buttons did nothing. Finishing a shutdown counts too, the transient before the stop.
+    private var pointerNeeded: Bool { state == 2 || state == 3 || bootFailed || showDetails || confirmStop || error != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
@@ -588,19 +606,20 @@ struct SessionView: View {
             // just below on screen: this row is drawn before `BootDisplay` in the
             // stack (see the layout above), at a lower level than the guest screen,
             // so the transition's travel is occluded by the screen itself. The
-            // `.toolsRise` transition (Theme) slides it up from behind the screen's
-            // bottom edge (toolsY is screen.maxY + 10) on a late-biased curve: the
-            // slide keeps its speed throughout, but the scale-up is held back to
-            // the second half, so at the midpoint the row is still near its starting
-            // size and only grows to full size as it lands — a slide first, a
-            // scale-up second, instead of both in lockstep. Until it clears the
-            // edge it is hidden *by the display*, not merely faded. Hiding is the
-            // same transition played backwards (removing a view runs its insertion
-            // transition in reverse): it sinks back behind the screen and shrinks
-            // into the edge it came from. The old form — drawn over the screen,
-            // offset down from above, anchored at the top — dropped the row in from
-            // over the guest picture, and hiding it dropped it back over the screen
-            // instead of away under it. Reduce Motion just fades.
+            // `.toolsRise` transition (Theme) starts the row wholly behind the
+            // screen — 84 points above its rest puts all of it inside the display —
+            // and slides it down out from behind the screen's bottom edge on a
+            // late-biased curve: the slide keeps its speed throughout, but the
+            // scale-up is held back to the second half, so at the midpoint the row is
+            // still near its starting size and only grows to full size as it lands —
+            // a slide first, a scale-up second, instead of both in lockstep. Until
+            // it clears the edge it is hidden *by the display*, not merely faded.
+            // Hiding is the same transition played backwards (removing a view runs
+            // its insertion transition in reverse): it sinks back up behind the
+            // screen and shrinks into the edge it came from. The old form — drawn
+            // over the screen, offset down from above, anchored at the top — dropped
+            // the row in from over the guest picture, and hiding it dropped it back
+            // over the screen instead of away under it. Reduce Motion just fades.
             .transition(reduceMotion ? .opacity : .toolsRise)
             .animation(reduceMotion ? nil : DeskMotion.toolsRise, value: controlsHidden)
         }
@@ -619,6 +638,15 @@ struct SessionView: View {
         .labelStyle(.iconOnly)
         .buttonBorderShape(.circle)
         .tint(Desk.pasteHighlight)
+        // The disc is ours, drawn over whatever the system paints: the tint alone read
+        // as the same flat grey it replaced, its 15 % lost against the dark surfaces
+        // under it. Composited on top it lightens the dark fill and deepens the light
+        // one, so the highlight reads in either appearance.
+        .overlay {
+            Circle()
+                .fill(Desk.pasteHighlight)
+                .allowsHitTesting(false)
+        }
         .foregroundStyle(.white)
     }
 
