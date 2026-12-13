@@ -19,8 +19,9 @@ enum Desk {
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
     /// The tab pill's shade over its thin material: a grey in the light appearance, so the
     /// pill stands off the white page. Dark needs none: the material is already lighter
-    /// than the black page.
-    static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.45, alpha: 0.22) })
+    /// than the black page. The light grey is a middle ground — a shade between the page's
+    /// own near-white and the darker one the pill wore first, which read as a hole in the page.
+    static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -263,6 +264,15 @@ enum DeskMotion {
     static var panel: Animation { .spring(duration: 0.4, bounce: 0.16) }
     /// The Home page's Mac swapping for another: deeper, so the blur has room to read.
     static var swap: Animation { .spring(duration: 0.55, bounce: 0.12) }
+    /// A card taking the finger: it gives under it and holds for as long as it is held.
+    static var pressDown: Animation { .spring(duration: 0.3, bounce: 0.08) }
+    /// Letting it go: the same give, shorter.
+    static var pressUp: Animation { .spring(duration: 0.2, bounce: 0.14) }
+    /// One Mac handing the hero to another: the incoming Mac's picture flies from its row
+    /// up into the hero slot while the outgoing one sinks back into the row it now owns.
+    /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
+    /// it is landing in.
+    static var switchFly: Animation { .timingCurve(0.32, 0.72, 0.24, 1, duration: 0.55) }
     /// What each of these becomes when the user asked for less motion.
     static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
 }

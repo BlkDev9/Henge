@@ -7,15 +7,15 @@ struct HomeView: View {
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
-    /// Starts a Mac: the root plays the opening — the page blurring out and scaling down,
-    /// the hero's preview flying from its place to the screen — and opens the session when
-    /// it is done.
+    /// Starts a Mac: the root plays the opening — the hero's preview flying from its place
+    /// to the screen, the page fading out under it — and opens the session when it is done.
     let start: (VirtualMac) -> Void
     /// The Mac whose picture is flying to the screen, or the one a session is running:
     /// its hero slot holds empty for the while.
     let zoomingID: UUID?
     @Binding var tab: RootView.Tab
-    /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
+    /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top
+    /// and the page scrolls up to its title.
     let popToken: Int
     /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
     /// stands down while it is, so the pushed page's back button is never under it.
@@ -24,7 +24,26 @@ struct HomeView: View {
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
     @State private var path = NavigationPath()
+    /// The Macs' pictures sit in the hero slot and the list rows: the switch flies the
+    /// incoming Mac's picture out of its row into the hero slot while the outgoing one
+    /// shrinks back down into the row it now owns. State, not a transition, so an update
+    /// landing mid-flight only snaps to the settled page. Nil at rest.
+    @State private var flying: SwitchFlight?
+    /// The running flight, done: it landed as the flying pictures, and the settled page
+    /// takes over only when nothing is left flying. Nil at rest.
+    @State private var landed = false
+    /// Where each minimised row and the hero picture sit in the window, read off the rows
+    /// themselves for the swap: the flight is drawn between those rectangles.
+    @State private var switchFrames: [UUID: CGRect] = [:]
+    /// The hero picture's height for the Mac on show, as last drawn: the heights on either
+    /// side of a swap are measured against it, never guessed.
+    @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Where the page's content sits in the window, so a start can see whether its scroll
+    /// moved the page at all — and so tell "it is coming up" from "it was already at its top".
+    @State private var contentTop: CGFloat?
+    /// A start waiting on the page's own scroll: its picture flies once the page has landed.
+    @State private var pendingStart: VirtualMac?
     /// The page arrives once: cards settle into place with a single spring.
     @State private var arrived = false
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
@@ -41,62 +60,128 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(spacing: 14) {
-                    header
-                    notices
-                    if let mac {
-                        // Choosing another Mac swaps the hero at once: no blur runs after
-                        // the choice with the new data already behind it.
-                        VStack(spacing: 14) {
-                            MacHero(mac: mac, zoomingID: zoomingID,
-                                    jitReady: jitReady, start: { start(mac) },
-                                    turnOnJIT: { jit.enable() },
-                                    jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
-                            HStack(spacing: 10) {
-                                FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
-                                FactTile(title: "Last used", value: mac.lastUsedText)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 14) {
+                        // Where the page's content sits, for the start's own scroll: read on the
+                        // header, so nothing is added to the page to measure it.
+                        header
+                            .background {
+                                GeometryReader { geo in
+                                    Color.clear.preference(key: HomeTopKey.self,
+                                                           value: geo.frame(in: .global).minY)
+                                }
                             }
-                            others(besides: mac)
-                        }
-                        .transition(.opacity)
-                    } else {
-                        firstMac
+                        notices
+                        if let mac {
+                            // Another Mac takes the hero in one move rather than popping:
+                            // the incoming Mac's picture flies out of its row up into the
+                            // hero slot while the outgoing one shrinks back into its row
+                            // (see switchTo). The settled page only takes over once the
+                            // flying pictures land.
+                            VStack(spacing: 14) {
+                                hero(mac)
+                                HStack(spacing: 10) {
+                                    FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
+                                    FactTile(title: "Last used", value: mac.lastUsedText)
+                                }
+                                others(besides: mac)
+                            }
+                            // While the pictures fly, the page changes hands underneath
+                            // them: the names, the tiles and the list settle with the
+                            // choice at once, never animated, so only the pictures move.
+                            .transaction { $0.animation = nil }
                             .transition(.opacity)
+                        } else {
+                            firstMac
+                                .transition(.opacity)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, Desk.pageTop) // the same title height as Install and Settings
+                    .padding(.bottom, 24)
+                    .deskColumn()
+                    .opacity(arrived ? 1 : 0)
+                    .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
+                    .animation(reduceMotion ? nil : DeskMotion.appear, value: mac == nil)
+                    // The page's own top, padding and all: scrolled to it, the title is back
+                    // under the pill at the height every page starts at.
+                    .id(Self.top)
+                }
+                .background(Desk.page)
+                // A swap plays out over this page, in window space: the flying pictures
+                // sit above everything else on it, moving on their own rectangles.
+                .overlay(alignment: .topLeading) { switchOverlay }
+                .allowsHitTesting(flying == nil)
+                // The bar would only ever be an empty slab over the title when this scrolls.
+                .deskBarless()
+                .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
+                .onPreferenceChange(HomeTopKey.self) { y in
+                    if y.isFinite { contentTop = y }
+                }
+                .onPreferenceChange(SwitchFrameKey.self) { frames in
+                    for (id, frame) in frames where frame.width > 0 { switchFrames[id] = frame }
+                }
+                .onChange(of: popToken) { _ in
+                    // The pill of the page already on: back to the top of the stack, and up to
+                    // the page's title, as pressing a tab does in iOS.
+                    path = NavigationPath()
+                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                        proxy.scrollTo(Self.top, anchor: .top)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, Desk.pageTop) // the same title height as Install and Settings
-                .padding(.bottom, 24)
-                .deskColumn()
-                .opacity(arrived ? 1 : 0)
-                .scaleEffect(arrived ? 1 : 0.98, anchor: .top)
-                .animation(reduceMotion ? nil : DeskMotion.appear, value: mac == nil)
-            }
-            .background(Desk.page)
-            // The bar would only ever be an empty slab over the title when this scrolls.
-            .deskBarless()
-            .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
-            .onChange(of: popToken) { _ in path = NavigationPath() }
-            .onChange(of: path.count) { pushed = $0 > 0 }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-                if case let .success(url) = result { machines.importFolder(url) }
-            }
-            .task {
-                while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
-                    jitReady = JITBootstrap.ready
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                .onChange(of: pendingStart?.id) { _ in
+                    // A start: the page comes up to its top through its own animation, and the
+                    // picture flies once it has landed. Whether it moved at all is read off the
+                    // page a frame later, so a page already at its top starts at once instead of
+                    // waiting out a scroll that never happened.
+                    guard let waiting = pendingStart else { return }
+                    pendingStart = nil
+                    let before = contentTop
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                        proxy.scrollTo(Self.top, anchor: .top)
+                    }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 60_000_000) // a frame: did it move?
+                        let after = contentTop
+                        if !reduceMotion, let before, let after, abs(before - after) > 1 {
+                            // It is on its way up: the picture leaves when it lands.
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        }
+                        start(waiting)
+                    }
+                }
+                .onChange(of: path.count) { pushed = $0 > 0 }
+                .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+                    if case let .success(url) = result { machines.importFolder(url) }
+                }
+                .task {
+                    while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
+                        jitReady = JITBootstrap.ready
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                }
+                .task {
+                    // Arrive after the first frame is on screen: in the same transaction as the
+                    // appearance, the 0→1 coalesces and the page would simply be there.
+                    guard !arrived else { return }
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : DeskMotion.appear) { arrived = true }
                 }
             }
-            .task {
-                // Arrive after the first frame is on screen: in the same transaction as the
-                // appearance, the 0→1 coalesces and the page would simply be there.
-                guard !arrived else { return }
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? nil : DeskMotion.appear) { arrived = true }
-            }
         }
+    }
+
+    /// The page's own top, for the scrolls the pills and a start ask for.
+    private static let top = "home top"
+
+    /// The start's way in: the page comes up to its top first, through its own animation, and
+    /// the picture flies once it has landed. The copy leaves from the hero picture's own
+    /// rectangle in the window, and that rectangle is only there while the page is not
+    /// scrolled past it — scrolled down, the picture flew in from below the fold.
+    private func beginStart(_ mac: VirtualMac) {
+        pendingStart = mac
     }
 
     /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
@@ -210,8 +295,25 @@ struct HomeView: View {
             DeskHeading("Other Macs")
             VStack(spacing: 0) {
                 ForEach(rest) { other in
-                    Button { chosen = other.id } label: {
+                    Button { switchTo(other) } label: {
                         HStack {
+                            // The outgoing Mac's landing slot: while it flies back up from
+                            // the hero it shrinks toward this row's picture corner, and the
+                            // row itself waits black for it — nothing moves inside the row.
+                            ZStack(alignment: .topLeading) {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Desk.raised.opacity(0.5))
+                                    .frame(width: 44, height: 44 / other.aspect)
+                                if flying?.to.id == other.id || flying?.from.id == other.id {
+                                    switchThumb(other)
+                                }
+                            }
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: SwitchFrameKey.self,
+                                                           value: [other.id: proxy.frame(in: .global)])
+                                }
+                            }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(other.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
                                 Text(InstantResume.hasSave(for: other) ? "\(other.summary) · Paused" : other.summary)
@@ -224,12 +326,122 @@ struct HomeView: View {
                         .padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(CardButtonStyle())
+                    .buttonStyle(MinimizedMacStyle())
                     if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
                 }
             }
             .deskCard()
         }
+    }
+
+    /// A row's own picture, while its Mac is moving: the outgoing one arrives at the end
+    /// of its flight — before that the flying copy is still over it, and the incoming one
+    /// left rising out of here at the flight's start.
+    @ViewBuilder private func switchThumb(_ mac: VirtualMac) -> some View {
+        if let flight = flying, flight.from.id == mac.id, landed {
+            switchPicture(mac, image: flight.outgoingImage, width: 44, height: 44 / mac.aspect)
+        } else if let flight = flying, flight.to.id == mac.id, !flight.flying {
+            switchPicture(mac, image: flight.incomingImage, width: 44, height: 44 / mac.aspect)
+        }
+    }
+
+    /// One Mac handing the hero to another: the incoming Mac's picture flies out of its
+    /// row up into the hero slot, covering the outgoing one as it lands; the outgoing
+    /// picture shrinks down the page into the row it now owns. The page changes hands
+    /// underneath the flight — the names, the tiles and the list settle with the choice
+    /// at once, never animated — and only the two already-loaded pictures move, which is
+    /// what keeps the swap at the display's speed. Everything is state, so an update
+    /// landing mid-flight can only snap to the settled page, never freeze halfway.
+    private func switchTo(_ other: VirtualMac) {
+        guard let shown = mac, shown.id != other.id else { return }
+        guard !reduceMotion, let hero = switchFrames[shown.id],
+              let row = switchFrames[other.id], hero.width > 0, row.width > 0 else {
+            flying = nil
+            landed = false
+            chosen = other.id
+            return
+        }
+        let flight = SwitchFlight(
+            from: shown, to: other,
+            heroFrom: hero, heroTo: hero,
+            rowFrom: row, rowTo: row,
+            incomingImage: UIImage(contentsOfFile: MacPreview.file(for: other).path),
+            outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
+        flying = flight
+        landed = false
+        chosen = other.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
+            guard flying?.to.id == other.id else { return }
+            withAnimation(DeskMotion.switchFly) { flying?.flying = true }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard flying?.to.id == other.id else { return }
+            landed = true
+            flying = nil
+        }
+    }
+
+    /// The flying pictures, over the settled page: the incoming one rises out of its row
+    /// to cover the hero slot, the outgoing one shrinks down into its row before it.
+    @ViewBuilder private var switchOverlay: some View {
+        if let flight = flying {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let hero = flight.heroTo.offsetBy(dx: -origin.x, dy: -origin.y)
+                let row = flight.rowTo.offsetBy(dx: -origin.x, dy: -origin.y)
+                let incoming = flight.flying ? hero : row
+                let outgoing = flight.flying ? row : hero
+                ZStack(alignment: .topLeading) {
+                    if !landed {
+                        switchPicture(flight.from, image: flight.outgoingImage,
+                                      width: flight.flying ? row.width : hero.width,
+                                      height: flight.flying ? row.height : hero.height)
+                            .offset(x: outgoing.minX, y: outgoing.minY)
+                    }
+                    switchPicture(flight.to, image: flight.incomingImage,
+                                  width: flight.flying ? hero.width : row.width,
+                                  height: flight.flying ? hero.height : row.height)
+                        .offset(x: incoming.minX, y: incoming.minY)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// The hero on show, as it is mid-swap: while the pictures fly its own picture slot
+    /// stands empty behind them, and its name and Start are already the new Mac's.
+    @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
+        MacHero(mac: mac, zoomingID: zoomingID,
+                jitReady: jitReady, start: { beginStart(mac) },
+                turnOnJIT: { jit.enable() },
+                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
+                pictureHidden: flying != nil)
+            // A card per Mac: the one taking the hero is drawn already as the hero, so the
+            // names and Start are there the moment the flying picture covers the slot.
+            .id(mac.id)
+            .transition(.identity)
+    }
+
+    /// A Mac's picture at a size, with the row's own corners or the hero's, as it flies.
+    private func switchPicture(_ mac: VirtualMac, image: UIImage?, width: CGFloat, height: CGFloat) -> some View {
+        let heroSize = width > 100
+        return ZStack {
+            Desk.raised.opacity(0.5)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: heroSize ? 46 : 15, weight: .light))
+                    .foregroundStyle(Desk.faint)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous)
+            .stroke(Desk.hairline, lineWidth: 0.5))
+        .accessibilityHidden(true)
     }
 }
 
@@ -262,6 +474,12 @@ private struct MacHero: View {
     let start: () -> Void
     let turnOnJIT: () -> Void
     let jitNote: String?
+    /// The card's picture is being carried by a flying copy (a hero swap, or a start):
+    /// the slot holds its shape, empty.
+    var pictureHidden = false
+    /// The card on its way out, drawn as a drawing only: it measures nothing and reports
+    /// no geometry.
+    var ghost = false
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -293,50 +511,52 @@ private struct MacHero: View {
                 }
             }
             .buttonStyle(.plain)
-            if let pausedAt {
-                TimelineView(.periodic(from: .now, by: 30)) { _ in
-                    Label("Paused \(pausedAt.formatted(.relative(presentation: .named)))", systemImage: "pause.circle.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Desk.accentLight)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 5)
-                        .padding(.top, 8)
-                }
-            }
-            if jitReady {
-                Button(action: start) {
-                    if pausedAt != nil {
-                        Label("Resume", systemImage: "play.fill")
-                    } else {
-                        Label("Start", systemImage: "play.fill")
+            VStack(spacing: 0) {
+                if let pausedAt {
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        Label("Paused \(pausedAt.formatted(.relative(presentation: .named)))", systemImage: "pause.circle.fill")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Desk.accentLight)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 5)
+                            .padding(.top, 8)
                     }
                 }
-                .buttonStyle(DeskButtonStyle(corner: 16))
-                .padding(.top, 15)
-                if pausedAt != nil {
-                    Button("Start Up Fresh Instead") { confirmFresh = true }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Desk.accentLight)
-                        .padding(.top, 12)
-                        .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
-                            Button("Start Up Fresh", role: .destructive) {
-                                InstantResume.discard(for: mac)
-                                start()
-                            }
-                        } message: {
-                            Text("The paused Mac is thrown away and it starts up as after a power cut. Anything not saved on it is lost.")
+                if jitReady {
+                    Button(action: start) {
+                        if pausedAt != nil {
+                            Label("Resume", systemImage: "play.fill")
+                        } else {
+                            Label("Start", systemImage: "play.fill")
                         }
-                }
-            } else {
-                if let jitNote {
-                    Text(jitNote).font(.system(size: 13)).foregroundStyle(Desk.dim)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 5)
-                        .padding(.top, 10)
-                }
-                Button("Turn On JIT", action: turnOnJIT)
+                    }
                     .buttonStyle(DeskButtonStyle(corner: 16))
                     .padding(.top, 15)
+                    if pausedAt != nil {
+                        Button("Start Up Fresh Instead") { confirmFresh = true }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Desk.accentLight)
+                            .padding(.top, 12)
+                            .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
+                                Button("Start Up Fresh", role: .destructive) {
+                                    InstantResume.discard(for: mac)
+                                    start()
+                                }
+                            } message: {
+                                Text("The paused Mac is thrown away and it starts up as after a power cut. Anything not saved on it is lost.")
+                            }
+                    }
+                } else {
+                    if let jitNote {
+                        Text(jitNote).font(.system(size: 13)).foregroundStyle(Desk.dim)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 5)
+                            .padding(.top, 10)
+                    }
+                    Button("Turn On JIT", action: turnOnJIT)
+                        .buttonStyle(DeskButtonStyle(corner: 16))
+                        .padding(.top, 15)
+                }
             }
         }
         .padding(14)
@@ -344,8 +564,8 @@ private struct MacHero: View {
     }
 
     @ViewBuilder private var preview: some View {
-        if zoomingID == mac.id {
-            // The picture is flying to the screen: the slot keeps the card's shape.
+        if pictureHidden || zoomingID == mac.id {
+            // A flying copy has the picture: this slot holds the card's shape, empty.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Desk.raised.opacity(0.5))
                 .aspectRatio(mac.aspect, contentMode: .fit)
@@ -396,11 +616,21 @@ private struct MacHero: View {
                                        value: [mac.id: proxy.frame(in: .global)])
             }
         }
+        .background {
+            // Where the hero picture sits, for a swap: the outgoing picture shrinks back
+            // from exactly this rectangle.
+            GeometryReader { proxy in
+                Color.clear.preference(key: SwitchFrameKey.self,
+                                       value: [mac.id: proxy.frame(in: .global)])
+            }
+        }
         .accessibilityHidden(true)
         .task(id: "\(mac.id)-\(previewStamp)") {
             // The same light drives the app's accent: record it, so every page and the next
             // opening take this screen's hue. Keyed on the picture's own stamp, so a new
-            // frame a session saved is measured too.
+            // frame a session saved is measured too. The card that is leaving measures
+            // nothing: its Mac's light is already the accent, and it would be recorded twice.
+            guard !ghost else { return }
             guard let cg = image?.cgImage, let measured = MacPreview.average(colorIn: cg) else { return }
             DeskGlow.shared.set(measured)
         }
@@ -411,6 +641,19 @@ private struct MacHero: View {
     private var previewStamp: TimeInterval {
         let attributes = try? FileManager.default.attributesOfItem(atPath: MacPreview.file(for: mac).path)
         return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    }
+}
+
+/// Another Mac in the list under the finger: the whole row gives way for as long as it is
+/// held, and lets go with the same move, shorter, as its card rises into the hero.
+private struct MinimizedMacStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(reduceMotion ? nil : (configuration.isPressed ? DeskMotion.pressDown : DeskMotion.pressUp),
+                       value: configuration.isPressed)
     }
 }
 
@@ -450,6 +693,39 @@ private struct FactTile: View {
         .padding(15)
         .deskCard()
     }
+}
+
+/// Where the page's content sits in the window: a start reads it to see whether the scroll it
+/// asked for moved anything, or whether the page was already at its top.
+private struct HomeTopKey: PreferenceKey {
+    static var defaultValue: CGFloat = .nan
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Where the hero picture and each list row's picture sit in the window, for the swap
+/// flight between them. Keyed per Mac, as the start's frames are.
+private struct SwitchFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// One hero swap in flight: the incoming Mac's picture rising out of its row, the
+/// outgoing one's sinking back into its row. Its rectangles are the hero picture's and
+/// the row picture's as they stood at the tap.
+private struct SwitchFlight {
+    let from: VirtualMac
+    let to: VirtualMac
+    let heroFrom: CGRect
+    let heroTo: CGRect
+    let rowFrom: CGRect
+    let rowTo: CGRect
+    let incomingImage: UIImage?
+    let outgoingImage: UIImage?
+    /// Set when the flight is actually running: a frame after it is drawn, so the flying
+    /// pictures start exactly on the rectangles they replace.
+    var flying = false
 }
 
 struct NoticeRow: View {

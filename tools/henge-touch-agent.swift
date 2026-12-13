@@ -91,15 +91,9 @@ private enum TouchAgent {
                 if command.epoch != state.generation || !command.enabled {
                     await state.device?.stop(); state.device = nil; state.corehid = false
                     state.generation = command.epoch; state.failure = 0; state.reason = nil
-                    state.waitingAccessibility = false; state.neutralRequired = true
+                    state.notedAccessibility = false; state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
-                /* A setup that stopped on Accessibility is not a failure to report yet:
-                   the prompt is up, and the moment the permission is granted the same
-                   command loop builds the device -- no Helper Update or toggle needed. */
-                if state.device == nil && state.failure != 0 && state.waitingAccessibility && AXIsProcessTrusted() {
-                    state.failure = 0; state.reason = nil; state.waitingAccessibility = false
-                }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
                         state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
@@ -122,16 +116,13 @@ private enum TouchAgent {
                             await hid.stop()
                             why = error.localizedDescription
                             if !AXIsProcessTrusted() {
-                                // The prompt is up (start raised it). This is a wait, not a
-                                // failure: leave the USB device out of it -- it is the path
-                                // that has never been adopted, and its "no touch" would only
-                                // bury the permission the session is asking for.
-                                state.failure = 5
-                                state.reason = "allow Henge Touch Agent in Accessibility"
-                                state.waitingAccessibility = true
+                                /* The virtual device needs a permission macOS may never offer
+                                   this helper; the USB touchscreen needs none, so the session
+                                   goes on with it rather than waiting here. */
+                                noteAccessibilityGap(state)
                             }
                         }
-                        if state.device == nil && !state.waitingAccessibility {
+                        if state.device == nil {
                             if command.usb == true {
                                 diagnostic("falling back to the USB touchscreen")
                                 let next = SystemNativeTouchDevice(usb: USBTouchTransport(connection: connection, epoch: command.epoch))
@@ -141,10 +132,11 @@ private enum TouchAgent {
                                 do {
                                     try await next.start(displayID: state.display)
                                     state.device = next; state.corehid = false; state.reason = nil
-                                    diagnostic("touchscreen ready (USB)")
+                                    diagnostic("touchscreen ready (USB); \(next.note)")
                                 } catch {
-                                    // The phase that ran out (attach, associate, adopt) is in the
-                                    // error, and goes on to Henge: the engine cannot see it.
+                                    // The phase that ran out (the old device detaching, the new one
+                                    // attaching, the display associating it) is in the error, and
+                                    // goes on to Henge: the engine cannot see it.
                                     diagnostic("setup failed: \(error)")
                                     await next.stop(); state.failure = 5
                                     state.reason = error.localizedDescription
@@ -165,8 +157,8 @@ private enum TouchAgent {
                     (state.corehid && !AXIsProcessTrusted())) {
                     state.failure = 5
                     if state.corehid && !AXIsProcessTrusted() {
-                        state.reason = "allow Henge Touch Agent in Accessibility"
-                        state.waitingAccessibility = true
+                        state.reason = "Accessibility was turned off for the touch helper"
+                        noteAccessibilityGap(state)
                     }
                 }
                 if state.failure != 0 { await state.device?.stop(); state.device = nil }
@@ -191,7 +183,7 @@ private enum TouchAgent {
                 let message = "\(failure.domain) \(failure.code): \(failure.localizedDescription)"
                 if state.lastError != message { diagnostic(message); state.lastError = message }
                 await state.device?.stop(); state.device = nil; state.corehid = false
-                state.generation = 0; state.waitingAccessibility = false; state.neutralRequired = true
+                state.generation = 0; state.notedAccessibility = false; state.neutralRequired = true
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -199,6 +191,19 @@ private enum TouchAgent {
         await state.device?.stop()
         await connection.close()
     }
+}
+
+/* The virtual touchscreen posts input, which macOS lets only a process holding Accessibility
+   do, and it raises that prompt only when TCC can attribute the asking process: a companion it
+   has no record of gets no prompt and an empty pane. Said once per session, then the USB
+   touchscreen -- which needs no permission at all -- carries the session. */
+@MainActor
+private func noteAccessibilityGap(_ state: AgentState) {
+    guard !state.notedAccessibility else { return }
+    state.notedAccessibility = true
+    diagnostic("Accessibility is not granted to the touch helper, so the virtual touchscreen cannot post "
+        + "input; the USB touchscreen needs no permission and is used instead. To try the virtual one, add "
+        + "Henge Touch Agent under System Settings > Privacy & Security > Accessibility")
 }
 
 @MainActor
@@ -210,7 +215,7 @@ private final class AgentState {
     var bounds = CGRect.zero
     var failure = 0
     var reason: String?
-    var waitingAccessibility = false /* the prompt is up; touch starts when the permission is granted */
+    var notedAccessibility = false /* the permission sentence is in the log once */
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?

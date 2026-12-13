@@ -27,37 +27,41 @@ unavailable.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
 The setting is saved. The virtual touchscreen needs Accessibility for
-**Henge Touch Agent**: the companion asks macOS to post input, which raises
-the prompt and lists the helper in System Settings › Privacy & Security ›
-Accessibility. Until it is allowed the session stays in the wait -- Details
-shows "allow Henge Touch Agent in Accessibility", and touch starts by itself
-the moment the permission is granted; no Helper Update or toggle is needed.
-The USB fallback is not taken while the permission is pending: it is the path
-the desktop has never adopted, and its "no touch" would only bury the
-permission the session is asking for. Details reports connection failures and
-falls back to trackpad mode. A timeout is retried every two seconds; a failed
-setup is retried three times, and then the state stays put.
+**Henge Touch Agent**: posting input is the thing macOS gates, and it raises
+that prompt only when TCC can attribute the asking process -- a helper it has
+no record of gets no prompt at all and an empty pane in System Settings. The
+companion attempts the virtual device anyway, because that attempt is what
+raises the prompt where macOS will; when the permission is still not granted
+it says so once in helper.log and goes on with the USB touchscreen, which needs
+no permission of its own. Details reports connection failures and falls back to
+trackpad mode. A timeout is retried every two seconds; a failed setup is
+retried three times, and then the state stays put.
 
 ## Starting by itself
 
-The set up command is needed once per Mac. It writes
-`~/Library/Application Support/Henge/start-helper.sh` and points the LaunchAgent
-`com.henge.agent` at that script rather than at the helper binary. launchd runs the
-script at every login; it waits up to ten seconds for the session — Dock, Finder or
-loginwindow, because AppKit, the pasteboard and the shared folder's mount are not usable
-before it — resolves the helper on each start (the app bundle's copy when it verifies),
-runs it, and starts it again two seconds after it exits, so a helper started a moment too
-early simply starts again — launchd's KeepAlive throttles a job that keeps exiting. The
-set up command also starts the helper itself when launchd did not, as a child of the
-Terminal it runs in: a background item macOS has not been allowed to run, or a job launchd
-is throttling, then still leaves touch and the clipboard working in that session, and the
-next login is launchd's again. The helper takes a lock in its own directory and a second
-copy exits, so those two cannot both run. A helper
-update replaces the bundle without changing what the login item runs, so it cannot
-leave the item pointing at a path that is gone. The command also removes Henge Helper,
-the menu bar app an earlier build installed, and its login item: the sharing agent is
-the only helper that pumps the clipboard now, and that app's job would keep a second
-one alive.
+The set up command is needed once per Mac. It points the LaunchAgent `com.henge.agent` at
+the helper itself — `Henge Sharing Agent.app/Contents/MacOS/henge-agent` when that bundle
+verifies, `~/Library/Application Support/Henge/henge-agent` otherwise — with `RunAtLoad`,
+and `KeepAlive` set to restart it when it exits non-zero. launchd runs it at every login,
+and macOS lists it in System Settings › General › Login Items under its own name.
+
+It used to run a shell (`start-helper.sh`) that waited for the desktop and started the
+helper in a loop, and that put an item called **sh** in that list instead: macOS names a
+background item after the program it runs, and "Not running in background" was then the
+truth whenever the helper in front of the person had been started by the set up command
+rather than by launchd. The wait is the helper's now (`waitForSession`: AppKit, the
+pasteboard and the shared folder's mount are not usable before there is a window server
+session, and it takes up to twenty seconds of one), so the item can be the helper. The old
+script is removed by the set up command, which also says whether launchd is the helper's
+parent — that is what "starts with the Mac" means — and only starts one itself, as a child
+of the Terminal, when launchd started none: a background item macOS has not been allowed
+to run then still leaves touch and the clipboard working in that session. The helper takes
+a lock in its own directory and a second copy exits, so those two cannot both run.
+
+A helper update replaces the bundle's contents without changing its path, so the login item
+keeps pointing at a file that exists. The command also removes Henge Helper, the menu bar
+app an earlier build installed, and its login item: the sharing agent is the only helper
+that pumps the clipboard now, and that app's job would keep a second one alive.
 
 ## When it does not connect
 
@@ -75,16 +79,23 @@ reports) beside the `hengevm: xhci:` lines that show the guest enumerating the d
 A failure carries the companion's sentence about the phase that gave up: the engine logs
 it as `hengevm: native touch: the Mac says: …`, and the session's own `native touch:`
 line ends with the same words.
-The setup is one negotiation over four phases -- the previous touchscreen
-detaching, the new one attaching, the display associating it, and the desktop
-adopting it -- each with its own twenty-second window, and the phase's name is
-in the timeout error the companion logs (`setup failed: timed out waiting for
-…`). The last two are macOS's decision about the device, which no setting
-inside Henge changes. The host waits five seconds for a companion to take the
-command at all, and then up to ninety seconds for its first status report,
-because the companion reports once, at the end; a shorter window moved the
-epoch under a still-configuring helper and made the app replug the touchscreen
-for ever. A ready session stays alive on the helper's and the sender's
+The setup is one negotiation over three phases -- the previous touchscreen
+detaching, the new one attaching, and the display associating it -- each with its
+own twenty-second window, and the phase's name is in the timeout error the companion
+logs (`setup failed: timed out waiting for …`). The third is the guest's own HID
+stack accepting the device; what the desktop does with an accepted digitizer
+afterwards is not observable from inside the guest, and the setup does not wait for
+it. `NSScreen.touchCapabilities` was tried as that wait and is not a per-screen
+answer: Apple's TN3212 says it "returns true for all displays when a touch-capable
+Sidecar display is connected" and advises apps to handle events whatever the input
+source, so a guest with an adopted digitizer and no Sidecar screen reads "no touch"
+-- which is what the setting reported as its last phase timing out. The value is
+recorded once in helper.log beside the event service the driver made, and whether
+touch works is then the only answer that matters. The host waits five seconds for a
+companion to take the command at all, and then up to ninety seconds for its first
+status report, because the companion reports once, at the end; a shorter window
+moved the epoch under a still-configuring helper and made the app replug the
+touchscreen for ever. A ready session stays alive on the helper's and the sender's
 0.7-second heartbeats.
 The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
@@ -155,8 +166,13 @@ The observer writes a `displayUUID` string on Henge's USB HID device as it is
 published. Its child event service inherits that property. This happens before
 the desktop caches the service identity: the USB controller holds the standard
 Digitizer Report Rate feature reply until the helper verifies the current device's
-UUID and acknowledges the mapping. The helper then checks the event-service
-association and the display's multitouch capability before advertising readiness.
+UUID and acknowledges the mapping. The helper then waits for that associated event
+service to exist and advertises readiness: an event service of its own, carrying the
+display's identity, is the last thing the guest can see for itself. It records what
+the desktop made of the device in helper.log -- the service's name and its
+`Transport`, `BuiltIn` and `DisplayIntegrated` -- and the screen's own
+`touchCapabilities` answer beside them, which TN3212 says is a whole-system answer
+and not this display's.
 
 `displayUUID` routing is undocumented and can change with macOS updates. This
 is why the setting remains experimental. Henge does not change SIP, boot policy

@@ -65,15 +65,12 @@ struct RootView: View {
     /// copy leaves from exactly that rectangle, corner radius and all.
     @State private var previewFrames: [UUID: CGRect] = [:]
     @State private var tab = Tab.macs
-    /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top.
+    /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top
+    /// and scrolls up to its title.
     @State private var popToRoot: [Tab: Int] = [:]
     /// Which tab's stack sits on a pushed page: the scroll edge hides while the visible
     /// tab is pushed, so a pushed page's back button is never under it.
     @State private var pushed: [Tab: Bool] = [:]
-    /// The highlight capsule slides between tabs with matched geometry, and a drag maps
-    /// its position to a tab through the pill row's width.
-    @Namespace private var pillNamespace
-    @State private var pillWidth: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -119,10 +116,12 @@ struct RootView: View {
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
                     // With no preview to fly, the session blurs in over the page (the
                     // macSwap transition); a start with one hands over on the preview's
-                    // black. Closing blurs it back out into the page — state-driven, so a
-                    // mid-flight update can only snap to the end, never freeze halfway.
+                    // black. Closing fades it back out and settles it a little smaller —
+                    // state-driven, so a mid-flight update can only snap to the end, never
+                    // freeze halfway — with no blur: a blur that hides the Mac's own picture
+                    // turns every line of text on the session into blocks, the stopped card's
+                    // and the boot veil's alike, and the fade carries the close on its own.
                     .transition(reduceMotion ? .opacity : .macSwap)
-                    .blur(radius: sessionDown ? 16 : 0, opaque: true)
                     .opacity(sessionDown ? 0 : 1)
                     .scaleEffect(sessionDown ? 0.96 : 1)
             }
@@ -184,15 +183,16 @@ struct RootView: View {
             page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
-            page(InstallView(active: tab == .install), .install)
+            page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
             page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
                               pushed: pushedBinding(.settings)), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // While a start's preview flies to the screen, the page behind it blurs out and
-        // scales down, the way an app opening takes its launcher with it. It unblurs as the
-        // session closes over it.
-        .blur(radius: pageHidden ? 10 : 0, opaque: true)
+        // While a start's preview flies to the screen the page behind it fades out and
+        // settles a little smaller, the way an app opening takes its launcher with it. The
+        // blur is what is gone: it moved the picture the copy has just left. The page comes
+        // back as the session closes over it.
+        .opacity(pageHidden ? 0 : 1)
         .scaleEffect(pageHidden ? 0.96 : 1)
     }
 
@@ -204,7 +204,7 @@ struct RootView: View {
     /// Closes the session: the blur-out runs first, and the view leaves once it is gone.
     /// Left to a removal transition, the close froze halfway whenever another update landed
     /// during it (the glow a closing Mac records, for one) — state and a timer end at the end.
-    /// The page unblurs behind the fading session, back from the start's blur-out.
+    /// The page fades back in behind the fading session, from the start's fade-out.
     private func closeSession() {
         guard running != nil, !sessionDown else { return }
         guard !reduceMotion else { running = nil; return }
@@ -218,11 +218,13 @@ struct RootView: View {
         }
     }
 
-    /// The start's opening: the page blurs out and scales down, the hero's preview flies
-    /// from its place in the card to cover the screen — same picture, growing out of the
-    /// geometry it had — and near the end blurs into black. Then the session takes over,
-    /// black with "Mac is starting". Nothing covers the page but the flying preview itself.
-    /// Without a preview to fly, or with Reduce Motion, the session opens with its blur-in.
+    /// The start's opening: the hero's preview flies from its place in the card to cover the
+    /// screen — the same picture, growing out of the geometry it had — while the page behind
+    /// it fades out and settles a little smaller. Near the end the copy blurs into black, and
+    /// the session takes over, black with "Mac is starting". Nothing covers the page but the
+    /// flying preview and the black it carries with it. Home has already brought the page to
+    /// its top (HomeView's beginStart), so the picture leaves from where it is drawn. Without
+    /// a preview to fly, or with Reduce Motion, the session opens with its own blur-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil, bootZoom == nil else { return }
         zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
@@ -230,17 +232,15 @@ struct RootView: View {
             withAnimation(reduceMotion ? nil : DeskMotion.swap) { running = mac }
             return
         }
-        withAnimation(.easeInOut(duration: 0.7)) {
-            bootZoom = mac
-            pageHidden = true
-        }
+        // The copy takes the hero's place in the same frame it is asked for; the page fades
+        // under it over the flight's own run, so the two are one movement.
+        bootZoom = mac
+        withAnimation(.easeInOut(duration: 0.4).delay(0.12)) { pageHidden = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
             zoomOut = true
-        }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 640_000_000)
+            try? await Task.sleep(nanoseconds: 520_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The black the picture blurred into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
@@ -273,8 +273,11 @@ struct RootView: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: start.width, height: start.height)
+                        // The blur comes first, inside the clip: an opaque blur under it
+                        // squared the hero's rounded corners off the moment the flight
+                        // began, and the copy read as a plain rectangle leaving the card.
+                        .blur(radius: zoomOut ? 20 : 0)
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .blur(radius: zoomOut ? 20 : 0, opaque: true)
                         .scaleEffect(zoomOut ? grow : 1)
                         .position(x: zoomOut ? screen.midX : start.midX,
                                   y: zoomOut ? screen.midY : start.midY)
@@ -318,13 +321,13 @@ struct RootView: View {
     /// that page's navigation bar — the back button with it — so it stands down.
     private var edgeCovered: Bool { pushed[tab] ?? false }
 
-    /// The scroll edge under the pill: the page's own colour runs from full at the very top
+    /// The scroll edge under the pill: the page's own colour runs from 80% at the very top
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
     /// the page. The gradient alone shades it; there is no blur. iPad only: the iPhone's
     /// pill sits below the pages, over nothing.
     private var scrollEdge: some View {
         LinearGradient(stops: [
-            .init(color: Desk.page, location: 0),
+            .init(color: Desk.page.opacity(0.8), location: 0),
             .init(color: Desk.page.opacity(0), location: 1),
         ], startPoint: .top, endPoint: .bottom)
         .frame(height: 96)
@@ -335,17 +338,79 @@ struct RootView: View {
         .allowsHitTesting(false)
     }
 
-    /// The tabs: a pill of the three, on the session's thin material. The highlight is one
-    /// capsule that slides to the tab that was chosen, the way iOS 26's own pills move; a
-    /// drag across the pill carries the selection with the finger.
+    /// The tabs: a pill of the three, on the session's thin material. It is its own view, so
+    /// a finger dragged across it redraws the bar alone, not the pages behind it.
     private var tabBar: some View {
+        TabPill(tab: $tab, reselect: { popToRoot[$0, default: 0] += 1 })
+            .padding(.horizontal, 16)
+    }
+}
+
+/// The tab bar: three pills on the session's thin material, and one highlight under the
+/// chosen tab. A drag across the bar scrolls the selection with the finger — the highlight
+/// rides between the two pills it is over, and the tab under it becomes the tab — and the
+/// whole bar comes up a little while the finger is on it. Its own view: the finger's
+/// position is its state, and the pages behind the bar have no reason to redraw for it.
+private struct TabPill: View {
+    @Binding var tab: RootView.Tab
+    /// Pressing the pill of the tab already on: its page pops to the top and scrolls up.
+    let reselect: (RootView.Tab) -> Void
+    /// Where each pill sits, in the bar's own space, and how far across it a finger is.
+    @State private var frames: [RootView.Tab: CGRect] = [:]
+    @State private var dragX: CGFloat?
+    /// A finger is on the bar, before it has moved far enough to be a drag: the bar
+    /// comes up as soon as it is touched, not only once the drag is recognised.
+    @State private var touching = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// The three tabs in the pill's order: the highlight is placed between them in this order.
+    private var tabs: [RootView.Tab] { [.macs, .install, .settings] }
+
+    /// The finger's x as a fractional slot: 0 at the first pill's centre, 2 at the last's,
+    /// so the highlight can sit between two of them while the finger is there.
+    private func slotFraction(at x: CGFloat) -> CGFloat? {
+        let centres = tabs.compactMap { frames[$0]?.midX }
+        guard centres.count == tabs.count, let first = centres.first, let last = centres.last,
+              last > first else { return nil }
+        if x <= first { return 0 }
+        if x >= last { return CGFloat(centres.count - 1) }
+        for i in 0..<(centres.count - 1) where x < centres[i + 1] {
+            return CGFloat(i) + (x - centres[i]) / (centres[i + 1] - centres[i])
+        }
+        return CGFloat(centres.count - 1)
+    }
+
+    /// Which tab sits under the finger.
+    private func slot(at x: CGFloat) -> RootView.Tab? {
+        guard let fraction = slotFraction(at: x) else { return nil }
+        return tabs[min(max(Int(fraction.rounded()), 0), tabs.count - 1)]
+    }
+
+    /// The highlight's rectangle: the pill under the finger, blended into its neighbour by
+    /// how far between the two the finger is, so it rides the hand instead of jumping from
+    /// slot to slot. With nothing dragging it is the chosen tab's pill.
+    private var highlightRect: CGRect? {
+        let placed = tabs.compactMap { frames[$0] }
+        guard placed.count == tabs.count,
+              let x = dragX ?? frames[tab]?.midX,
+              let fraction = slotFraction(at: x) else { return nil }
+        let i = min(Int(fraction), placed.count - 2)
+        let t = fraction - CGFloat(i)
+        let a = placed[i], b = placed[i + 1]
+        return CGRect(x: a.minX + (b.minX - a.minX) * t,
+                      y: a.minY + (b.minY - a.minY) * t,
+                      width: a.width + (b.width - a.width) * t,
+                      height: a.height + (b.height - a.height) * t)
+    }
+
+    var body: some View {
         HStack(spacing: 4) {
-            ForEach([Tab.macs, .install, .settings], id: \.self) { t in
+            ForEach(tabs, id: \.self) { t in
                 Button {
-                    // Pressing the tab already on: back to the top of its page. A new tab:
-                    // over to it, with the settle the pages arrive with.
+                    // Pressing the tab already on: its page pops back to the top and scrolls
+                    // up. A new tab: over to it, with the settle the pages arrive with.
                     if tab == t {
-                        popToRoot[t, default: 0] += 1
+                        reselect(t)
                     } else {
                         withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = t }
                     }
@@ -365,13 +430,13 @@ struct RootView: View {
                     .foregroundStyle(tab == t ? Desk.accentLight : Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
+                    // Where this pill sits, for the one highlight that is drawn for all
+                    // three: pills are as wide as their labels, so their places are measured
+                    // rather than worked out from the row's width.
                     .background {
-                        // One highlight for all three: matched geometry slides it from the
-                        // tab that was chosen to the one that is, instead of crossfading.
-                        if tab == t {
-                            Capsule()
-                                .fill(Desk.accentLight.opacity(0.14))
-                                .matchedGeometryEffect(id: "tab highlight", in: pillNamespace)
+                        GeometryReader { geo in
+                            Color.clear.preference(key: TabPillFramesKey.self,
+                                                   value: [t: geo.frame(in: .named("tab pill"))])
                         }
                     }
                 }
@@ -379,41 +444,83 @@ struct RootView: View {
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
-        // The highlight slides with the tab, with the give a press has.
-        .animation(reduceMotion ? nil : DeskMotion.press, value: tab)
-        .background {
-            GeometryReader { geo in
-                Color.clear.preference(key: TabPillWidthKey.self, value: geo.size.width)
+        // One highlight for all three, behind the labels, sliding to the tab that was
+        // chosen and riding the finger between two while the bar is dragged. Never
+        // animated while a finger is on the bar: it is the finger's own position there,
+        // and an implicit animation on the tab would leave it trailing behind the hand.
+        // It is drawn for a frame it has not landed on yet too: `tab` changes mid-drag
+        // before the highlight's own state catches up, and it must not wait for that.
+        .background(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                if let slab = highlightRect {
+                    Capsule()
+                        .fill(Desk.accentLight.opacity(0.14))
+                        .frame(width: slab.width, height: slab.height)
+                        .offset(x: slab.minX, y: slab.minY)
+                }
             }
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
         }
+        .animation(reduceMotion || touching ? nil : DeskMotion.press, value: tab)
         .coordinateSpace(name: "tab pill")
         // A drag across the pill carries the selection with the finger: the slot under it
-        // becomes the tab, live, and the highlight follows.
-        .gesture(
-            DragGesture(minimumDistance: 8, coordinateSpace: .named("tab pill"))
+        // becomes the tab, live, and the highlight follows. Both are plain assignments, so
+        // the bar answers the hand at once; the pages still arrive with their own spring.
+        //
+        // The bar itself is doing the picking up, below — the gesture sits on the padded
+        // bar, not on the row: a gesture on the row alone ended at the row's edge and the
+        // finger outran it, and a gesture on the buttons inside it lost against their own
+        // presses, so the highlight only ever settled once the touch let go.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("tab pill"))
                 .onChanged { value in
-                    guard pillWidth > 0 else { return }
-                    let slots: [Tab] = [.macs, .install, .settings]
-                    let index = min(max(Int(value.location.x / (pillWidth / CGFloat(slots.count))), 0), slots.count - 1)
-                    if tab != slots[index] {
-                        withAnimation(reduceMotion ? nil : DeskMotion.press) { tab = slots[index] }
-                    }
+                    touching = true
+                    dragX = value.location.x
+                    if let chosen = slot(at: value.location.x) { tab = chosen }
+                }
+                .onEnded { value in
+                    // Where the finger left the bar is the tab it chose, even if it stopped
+                    // in the gap between two pills. Lifting it settles the highlight into
+                    // that pill and brings the bar back down.
+                    if let chosen = slot(at: value.location.x) { tab = chosen }
+                    dragX = nil
+                    touching = false
                 }
         )
+        .simultaneousGesture(
+            SpatialTapGesture()
+                .onEnded { value in
+                    // A tap on the pill is the button's own business; this only sees the
+                    // touch end, so a held bar comes back down however it was let go.
+                    touching = false
+                    dragX = nil
+                }
+        )
+        // A hand on it: the bar comes up a little, the way a control under a finger does.
+        // From `touching`, set by the drag above the moment the finger lands — before
+        // any travel, and from a hold too: waiting for the drag's own recognition is
+        // why a held bar never rose.
+        .scaleEffect(touching ? 1.1 : 1)
+        .animation(reduceMotion ? nil : DeskMotion.press, value: touching)
         // The same 4 points between the pills as at the bar's two ends: no pill gets a
         // different gap from its neighbours.
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
         // The thin material the session's floating controls take, so the bar reads as the same
         // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
-        // shade goes over it in light mode, or the pill vanished into the white page.
+        // shade goes over it in light mode, or the pill vanished into the white page. Hit
+        // testing is on, here on the whole bar: the touches this bar answers are the ones that
+        // land on it, and a bar the gestures cannot see is a bar that never answers.
         .background {
             Capsule().fill(.thinMaterial)
             Capsule().fill(Desk.pillShade)
         }
-        // Flush with the safe-area top, so it sits on the same line as iPadOS's own top
-        // controls (the Stage Manager window buttons).
-        .padding(.horizontal, 16)
+        .contentShape(Capsule())
+        // The pills' own places, for the one highlight that is drawn for all three.
+        .onPreferenceChange(TabPillFramesKey.self) { places in
+            if !places.isEmpty { frames = places }
+        }
     }
 }
 
@@ -425,10 +532,13 @@ struct PreviewFrameKey: PreferenceKey {
     }
 }
 
-/// How wide the tab pill's labels row is, for mapping a drag's position to a tab.
-private struct TabPillWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+/// Where each pill of the tab bar sits, in the bar's own space: the one highlight is placed
+/// from these, so it can ride the finger between two pills.
+private struct TabPillFramesKey: PreferenceKey {
+    static var defaultValue: [RootView.Tab: CGRect] = [:]
+    static func reduce(value: inout [RootView.Tab: CGRect], nextValue: () -> [RootView.Tab: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
 }
 
 extension RootView.Tab {

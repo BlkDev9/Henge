@@ -1,6 +1,7 @@
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
 // and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -21,6 +22,28 @@
 // when it passes 256 KB), and the set up command prints its tail when the touch companion is
 // missing. Why a companion never started exists nowhere else.
 static NSString *helperDirectory;
+
+// launchd starts this at login, before the desktop is up, and AppKit, the pasteboard and
+// mount_webdav all need the session's window server. This used to be a shell's job: the login
+// item ran start-helper.sh, which slept until the Dock was there and then started the helper in
+// a loop -- and that left the login item listed as "sh" in General > Login Items instead of
+// Henge. The helper waits for itself now, so the item can be the helper. The session dictionary
+// exists once there is a window server session for this user; login-done says the desktop is up.
+#define HENGE_SESSION_WAIT 20
+static void hengeLog(NSString *format, ...);
+static void waitForSession(void) {
+    for (int second = 0; second < HENGE_SESSION_WAIT; second++) {
+        CFDictionaryRef copied = CGSessionCopyCurrentDictionary();
+        if (copied) {
+            NSDictionary *session = CFBridgingRelease(copied);
+            BOOL ready = [session[@"kCGSSessionOnConsoleKey"] boolValue] ||
+                         [session[@"kCGSessionLoginDoneKey"] boolValue];
+            if (ready) return;
+        }
+        sleep(1);
+    }
+    hengeLog(@"no desktop session after %d s; going on anyway", HENGE_SESSION_WAIT);
+}
 
 static void hengeLog(NSString *format, ...) {
     va_list args;
@@ -265,6 +288,8 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
 int main(void) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
+        // Before anything that needs a session, and before the log line below says it started.
+        waitForSession();
         NSApplication *application = NSApplication.sharedApplication;
         [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [application finishLaunching];

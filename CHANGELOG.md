@@ -17,7 +17,91 @@ Every change keeps its original author in the git history.
   is untouched: the resolution and the selected mode stay.
 - `tests/test_pvg_mapper.c` checks both entries, their order, the count, and that the
   driver's start clearing the count brings both back.
+### A Mac stopped as it started leaves no failure behind it
+- Shutting down a Mac that was still on "Mac is starting" closed the session, but the session
+  spent its closing fade in the engine's terminal state: `henge_vm_stop` puts the Mac in state 2
+  with the danger sign's branch of the veil, so the wheel and its line turned into the warning
+  ("The Mac stopped") and the stopped Mac's card came up under them — a failure screen over a
+  Mac the user had simply turned off. A close the session asked for itself now says so
+  (`closing`): the veil keeps the line it was showing and the stopped card stands down, and a
+  start still under way when the tap lands is dropped instead of booting a Mac with no session
+  to show it (`ios/Henge/SessionView.swift`).
+- The session's close blurred it out into the page, and that blur was opaque: with the alpha
+  ignored, every line of text on the session — the stopped card's, the boot veil's, the
+  controls' — smeared into solid blocks as it scaled down. The close fades the session out and
+  settles it a little smaller with no blur, and the fade carries the close on its own
+  (`ios/Henge/HengeApp.swift`).
 
+### The helper is its own login item, and says whether launchd is running it
+- General › Login Items listed the helper's background activity as **sh**, with "Not running
+  in background": the LaunchAgent ran `start-helper.sh`, and macOS names a background item after
+  the program it runs. The item is now the helper itself — `Henge Sharing Agent.app/Contents/
+  MacOS/henge-agent` when the bundle verifies, the loose `henge-agent` otherwise — so it is
+  listed as Henge Sharing Agent, and `KeepAlive` restarts it when it exits non-zero instead of a
+  shell looping every two seconds. The wait for the session (AppKit, the pasteboard and the
+  shared folder's mount need a window server session) moved into the helper
+  (`waitForSession`, up to twenty seconds), so the login item needs no shell in front of it.
+- The set up command now says whether the helper it just started has launchd as its parent,
+  which is what "starts with the Mac" means, and names the login item to allow when it does not;
+  it starts a helper itself only when launchd started none. A Mac that updates re-runs the
+  command once, which also deletes the old `start-helper.sh`
+  (`host/share.c`, `tools/henge-agent.m`, `docs/native-touch.md`).
+- `test_share` now makes its temporary directory under the current directory: a Unix socket's
+  address is bounded and a build machine's build directory is deeper than that, so the test
+  could not start its server there (`tests/test_share.c`, `tools/check_install_script.py`).
+
+### Native touch stops waiting for a screen answer that is not about the screen
+- The USB touchscreen's setup ended by waiting for `NSScreen.touchCapabilities` to
+  report the display as multi-touch, and reported `timed out waiting for the desktop to
+  adopt the touchscreen (screen 1: no touch)` when it did not. That is not a per-display
+  answer: Apple's TN3212 says it "returns true for all displays when a touch-capable
+  Sidecar display is connected" and tells apps to handle events whatever the input
+  source rather than check it. In a guest with no Sidecar screen it reads false on a
+  display whose digitizer the guest's own HID stack had already accepted -- which is the
+  state this setting had been stuck in, with the association phase passing and the last
+  one always timing out.
+- The setup now ends at the third phase -- the previous device detached, the new one
+  attached, its event service created carrying the display's UUID -- because that is the
+  last thing the guest can see for itself, and the digitizer's own reports are the test.
+  helper.log records, once: the screen's own touch answer, the event service's name, and
+  the `Transport`, `BuiltIn` and `DisplayIntegrated` macOS set on it, so a run that
+  touches nothing still says what the desktop made of the device
+  (`tools/native-touch/USBTouchTransport.swift`,
+  `tools/native-touch/SystemNativeTouchDevice.swift`, `tools/henge-touch-agent.swift`,
+  `docs/native-touch.md`).
+
+### The start leaves from the hero's own place, with its corners, and the tab bar answers a finger
+- The start's flying preview read as a plain rectangle: its clip ran before an opaque blur, and
+  the blur filled the hero's rounded corners back in the moment the flight began. The blur is
+  inside the clip now, so the copy leaves with the picture's own 18-point corners and keeps
+  them all the way out (`ios/Henge/HengeApp.swift`).
+- A start brings Home to its top first, through the page's own scroll animation: the copy
+  leaves from the hero picture's rectangle in the window, and that rectangle is only there
+  while the page is not scrolled past it — scrolled down, the picture flew in from below the
+  fold. Whether the page moved at all is read off the page a frame later, so a page already at
+  its top starts its picture at once rather than waiting out a scroll that never happened
+  (`ios/Henge/HomeView.swift`).
+- The page behind the flying picture fades and settles a little smaller over the flight's own
+  run, with no blur: the blur moved the picture the copy had just left, which read as a cut
+  rather than one movement. The scale-down stays (`ios/Henge/HengeApp.swift`).
+- Pressing the pill of the page already on scrolls that page up to its title as well as popping
+  its stack, as pressing a tab does in iOS. Install takes the same token, and had none before
+  (`ios/Henge/HomeView.swift`, `ios/Henge/SettingsView.swift`, `ios/Henge/InstallView.swift`).
+- The tab bar's highlight is one capsule placed from the three pills' measured frames instead of
+  one carried by matched geometry: a drag across the bar rides the highlight between the two
+  pills the finger is between, the tab under it becomes the tab, and the whole bar comes up to
+  1.1 while the finger is on it (`ios/Henge/HengeApp.swift`).
+- The drag now actually wins the touch, which it never did before: the drag was a plain
+  gesture over the tab buttons, so the buttons took the touch — the view changed on the
+  press, the highlight stayed put until the lift, and a held bar never rose, because both rode
+  on the drag's own state. The bar carries a simultaneous zero-distance drag and tap on the
+  padded bar itself, hit-testing over the whole capsule: the touch sets the finger's position
+  and the bar's rise the moment it lands (a hold included), and the highlight slab is stripped
+  of any transaction, so it rides the hand exactly instead of trailing a frame behind it
+  (`ios/Henge/HengeApp.swift`).
+- In the light appearance the bar's grey is a middle ground between the page's near-white and the
+  darker shade it wore first, so the pill stands off the page without reading as a hole in it
+  (`Desk.pillShade`, `ios/Henge/Theme.swift`).
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte
   offset at +0x80, and entries of {u16 tag, u16 words, u32 values[words]}. macOS 27.2's
@@ -143,29 +227,31 @@ Every change keeps its original author in the git history.
   and leaves only once it is gone, whatever closed it
   (`ios/Henge/HengeApp.swift`).
 
-### The scroll edge fades the whole way down
-- The scroll edge under the tab pill was four stacked material layers, which read as a
-  wide gray slab, and the colour that replaced them held solid halfway and then cut. Both
-  run the full height now (`VariableBlurView`, `ios/Henge/HengeApp.swift`,
-  `ios/Henge/Theme.swift`): one variable-radius backdrop blur — `UIBlurEffect`'s private
-  variable-radius effect — with its mask at the full radius at the very top and falling to
-  zero at the edge's bottom, and the page's own colour gradient over it, 100 % at the top
-  to 0 at the bottom, no plateau. Nothing stacks, nothing lightens, no hard cut. The
-  private selector is guarded: where the OS does not answer, the edge is the colour
-  gradient alone.
+### The scroll edge is the page's colour alone
+- The scroll edge under the tab pill tried materials, then one variable-radius backdrop
+  blur under a colour gradient — every blur read as a wide gray slab over the black page.
+  It is the gradient alone now (`ios/Henge/HengeApp.swift`): the page's own colour, 80 %
+  at the very top to 0 at the edge's bottom, so content sliding under the pill dissolves
+  into the page. Nothing lightens, no hard cut.
 
-### Switching Macs blurs the picture and titles, not the block
-- Picking another Mac in Other Macs was a hard cut of the whole hero, and the swap that
-  replaced it froze halfway: it was a removal/insertion transition, and any update landing
-  during it — the glow the new Mac's preview records into `DeskGlow`, which the app's root
-  observes, re-renders the page mid-animation — interrupted the spring and left the block
-  dark and half-faded on the page. The blur is scoped now
-  (`ios/Henge/HomeView.swift`): only the hero's preview and its titles (name, summary,
-  version line) blur-switch — blur out 0.25 s, the next Mac's in while nothing can be read,
-  unblur into place — while the tiles, the other Macs list and the Start button follow the
-  live choice at once, and the glow under the preview fades out with the old screen's
-  light and in with the next's. State-driven, so an interrupt can only snap to an end
-  state, never freeze. Reduce Motion swaps at once.
+### Switching Macs swaps without an animation
+- Picking another Mac in Other Macs was a hard cut of the whole hero, and the blur swap
+  that replaced it — whole block, then picture and titles only — read as everything
+  darkening mid-swap, and fought the glow the new Mac's preview records into `DeskGlow`.
+  The blur is gone (`ios/Henge/HomeView.swift`): the hero, its titles and the rest of the
+  block change at once, and the app's recolour follows the screen as before.
+- The later whole-card unfold ran the swap at about 10 fps: the outgoing card was a full
+  second copy of the hero — its preview re-decoded and re-averaged on every frame under
+  the glow's live blur — drawn over the incoming card scaling and fading with it. The
+  swap is the pictures now (`ios/Henge/HomeView.swift`): the incoming Mac's already-loaded
+  preview rises out of its row to cover the hero slot while the outgoing picture shrinks
+  down into the row it now owns, both corners adapting as they cross. The page changes
+  hands underneath the flight — the names, the tiles and the list settle with the choice
+  at once, never animated — so only the two pictures move, on the GPU, in one state
+  flight: an update landing mid-flight can only snap to the settled page, never freeze
+  halfway. The row pictures are the Macs' own previews at last, and the flight's
+  endpoints are the measured rectangles, so the picture leaves from exactly where the
+  tapped row's picture stood.
 
 ### The settings' notes keep off the line above them
 - A note that followed a divider — the second caption in the Mouse and Trackpad and
@@ -217,17 +303,15 @@ Every change keeps its original author in the git history.
 - When the virtual device cannot run -- the activation refused, or the desktop
   would not take it -- the companion falls back to the USB touchscreen
   automatically, and helper.log names the path it took and why the other was
-  refused. The Accessibility permission is not one of these failures: the
-  companion asks macOS to post input, which raises the prompt and lists
-  **Henge Touch Agent** in System Settings › Privacy & Security ›
-  Accessibility -- the earlier check never asked, so the prompt was never
-  raised and the pane stayed empty. Until it is allowed the session stays in
-  the wait ("allow Henge Touch Agent in Accessibility" in Details), the USB
-  fallback is left out, and touch starts by itself the moment the permission
-  is granted. The USB path, its display-association negotiation and its
-  phases are unchanged (`tools/henge-touch-agent.swift`,
-  `tools/native-touch/SystemNativeTouchDevice.swift`,
-  `docs/native-touch.md`).
+  refused. The Accessibility permission the virtual device needs is no longer
+  one of these waits: posting input is what macOS gates, and it raises that
+  prompt only for a process TCC can attribute, so a Mac that does not offer the
+  prompt lists nothing in System Settings however long the session waits (a
+  build waiting there was reported as "no accessibility" for ever). The
+  companion attempts the virtual device once, says the permission is missing in
+  one helper.log line, and goes on with the USB touchscreen, which needs no
+  permission at all; Details reports what that path does
+  (`tools/henge-touch-agent.swift`, `docs/native-touch.md`).
 
 ### The tab highlight travels, and the pill rides the top bar's line
 - The tab pill's highlight is one capsule now, matched across the three: tapping another
