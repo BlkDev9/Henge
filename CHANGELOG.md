@@ -6,6 +6,56 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A boot that never draws a frame gets its presenter back
+- A Mac could boot with the kernel running on every CPU at full block rate and
+  the screen still never come up: `GPU frames/10s 0` for as long as it ran,
+  and the second start stalled even earlier. The presenter (`presentLoop` in
+  `devices/pvg_metal.m`) sizes its drawable to the layer's bounds, and the
+  bounds-wait added for that returned without presenting when the layer was
+  not laid out yet — the usual case at first attach, first frame included —
+  re-dirtying the screen and scheduling a retry. But that exit was the one
+  path that returned without clearing `presenter_running`, and `kickPresenter`
+  does nothing while that flag is still set: the retry's kick was a no-op and
+  every later frame/cursor kick with it, so no frame was ever presented again
+  and the boot veil waited on a first frame that could not come. The exit now
+  clears the flag, as the loop's other unscheduled exits do; the
+  `prepareScreenForLayer` failure exit, which had the same shape when the
+  layer changed mid-prepare, re-dirties and loops instead of stranding the
+  flag set.
+
+### A view switch settles in one motion, top included from the first frame
+- Switching tabs sometimes made the incoming view jiggle between positions before
+  standing still, and the content at the top of the screen sometimes appeared later
+  than the rest. Three entrances were stacked on one switch, each on its own spring:
+  the page's scale/fade (`RootView.page(_:_:)`), the title's blur (`DeskTitleBlur`,
+  on a snappier spring of its own), and — on Home only — its own one-shot `arrived`
+  scale/opacity, which also replayed whenever its content flipped between empty
+  and a Mac. They now agree: the title blur's `active:` form runs on the page's own
+  appear spring (the progress form a swap's words use is untouched, still carried
+  by the flight), and Home's `arrived` entrance is gone — it replayed whenever
+  its content flipped between empty and a Mac, scaling the top of the page in
+  late and again, a frame behind the switch that carried it; its content is now
+  carried by the page switch alone, from the first frame.
+
+### The gradient under the pills sits with the pills, not with the page
+- The scroll edge under the tab pill (`scrollEdge` in `ios/Henge/HengeApp.swift`)
+  scaled down with the previous view on a swap, because it was still tied to the
+  pages' own scale (the counter-scale fix before this one chased that scale rather
+  than removing the tie). It is now plain root chrome, declared beside the pill in
+  the root's own stack with no scale or transaction of its own: independent of the
+  pages entirely, so a view switch or a start flight cannot move, freeze or shrink
+  it. Its only motions are its own — fading with the page while a start flies, and
+  standing down over a pushed page.
+
+### The page's surfaces are grey, not blue-tinted
+- The page, card and raised tones (`Desk.page`, `Desk.card`, `Desk.raised` in
+  `ios/Henge/Theme.swift`) carried a blue cast — the sections in Settings, the cards
+  on Home and Install, the raised rows and tiles all read faintly blue. They are
+  neutral greys now at the same lightnesses (243 light / black page, 27 dark cards,
+  42 dark raised), so every section and card reads grey. The accent is untouched
+  and still follows the screen's hue (Start, the pill, links), and so are the text
+  tones, the hero's glow, and good/warn/bad: only the surfaces changed.
+
 ### The sharing helper starts at login again, and the virtual touchscreen is gone
 - The login item was correctly named and allowed, yet the helper never started at
   login. The trap was its own exit code: the plist asks launchd to restart the
@@ -130,6 +180,20 @@ Every change keeps its original author in the git history.
   the glow directly. `Desk.blend` now resolves both ends in the trait in force and
   lerps the numbers, so light mode darkens throughout and lands exactly on
   `accentLight`'s own value.
+- The accent still cut instead of travelling during a swap, despite all of the above: the
+  blend is read from `swapProgress` *inside* the settled page's cancelled transaction
+  (`.transaction { $0.animation = nil }`), and nothing restored the flight's animation there —
+  the titles carry their own restore (`DeskTitleBlur`), the palette had none — so the flight's
+  animation was stripped exactly where the colours are computed, and the accent jumped between
+  its end colours. The settled page now restores the flight's own animation mid-flight only,
+  the same restore the titles carry, so the palette changes *during* the swap, not at its end
+  (`ios/Henge/HomeView.swift`).
+- The shutdown close had the old tab-switch defect at its bottom edge: both the closing
+  session and the page returning under it scaled at the default centre anchor, so their
+  bottom edges rode up for the whole spring and the bottom of the interface appeared late —
+  and the start's fade-out lost its bottom early the same way. Both layers are anchored at
+  the bottom now (`pages` and the session in `ios/Henge/HengeApp.swift`), on the one line
+  they settle on together.
 
 ### The tab pill fades with the page on boot and shutdown
 - The page and the iPad scroll edge faded out for a start's flying preview and back in

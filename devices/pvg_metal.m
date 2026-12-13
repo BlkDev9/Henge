@@ -3387,7 +3387,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (![self prepareScreenForLayer:target]) {
             os_unfair_lock_lock(&screen_lock);
             BOOL changed = layer_generation != generation;
+            /* Same rule as the empty-bounds exit: returning without scheduling
+               anything must clear the flag, or kickPresenter believes a
+               presenter is already running and never starts one again. */
             if (!changed) presenter_running = NO;
+            else screen_dirty = YES;
             os_unfair_lock_unlock(&screen_lock);
             if (changed) continue;
             return;
@@ -3405,6 +3409,13 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (CGRectIsEmpty(lb) || lb.size.width <= 0 || lb.size.height <= 0) {
             os_unfair_lock_lock(&screen_lock);
             screen_dirty = YES;
+            /* presenter_running must be cleared here, as at the other exits that
+               return unscheduled: the retry below re-kicks the presenter, and
+               kickPresenter does nothing while the flag is still set -- so with
+               it left set, an unlaid-out layer at first attach (the usual case:
+               the layer is handed over before its first layout pass) stranded
+               every frame behind a presenter that was never running again. */
+            presenter_running = NO;
             os_unfair_lock_unlock(&screen_lock);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), presenter, ^{
                 os_unfair_lock_lock(&self->screen_lock);
