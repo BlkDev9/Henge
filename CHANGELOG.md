@@ -6,6 +6,39 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A walk of the page tables is remembered
+- A TLB miss walked four levels of descriptor before it could fill a slot, and the TLB's 32768
+  slots are 512 MB of 16 KB pages, so on a working set larger than that the slots are taken back
+  continuously and every one taken back was a walk thrown away. `core/mmu.c` now keeps what a
+  walk found, in 1024 sets of four ways per CPU (a set one 128-byte cache line): the physical
+  base, the mapping's size, its MAIR attribute and the permission bits. A hit is that line
+  instead of three dependent descriptor reads, each of which looks its physical address up in
+  `m->ram` (`read_desc`); misses, faults and the MMU being off are unchanged.
+- It is keyed on what a walk reads, so a change to any of it misses by itself: the regime's table
+  base (two address spaces sharing a VA never see each other's walks, and a process switch costs
+  nothing), the page at the granule in force, and `TCR ^ MAIR ^ SCTLR.WXN`. `xnu` flips the PAC
+  enables on every process switch, which is why `SCTLR` is in the key by its WXN bit alone: a key
+  holding the whole register would miss for every page each time. Permissions are worked out
+  again from the cached AP bits by `walk_perms`, which the walk itself now uses too, so PAN and
+  the EL asked about stay the caller's.
+- It is dropped exactly where the TLB entries it stands for are: a TLBI of one page clears that
+  page's set, a range clears its pages (and, wider than the cache, bumps the half's generation),
+  `hv_tlb_flush` bumps both halves, and `hv_tlb_flush_user` the user half. Another CPU's drop
+  clears it inside the same `walk_seq` window the TLB entries are cleared in, so a fill that
+  raced the drop is retried or left to that CPU. `hv_tlb_check_all` (`HV_SWITCH_FLUSH=2`) walks
+  the page tables itself, since a cache is what it exists to catch out. `HV_WC=0` turns the cache
+  off, for telling its answer from a walk's.
+- `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
+  `level`), which is what lets a hit work the permissions out again.
+- `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
+  is refused (`host/snapshot.c` mixes it into the format's fingerprint) and the Mac starts
+  afresh once.
+- `tests/test_mmu.c` covers it: a hit answering as the walk did at each EL and PAN state, the
+  block size and level coming back with a hit, MAIR and WXN changes missing without a flush, a
+  page TLBI and a whole flush dropping it, two address spaces at one VA, another CPU's drop
+  landing and the walk race around it, and `HV_WC=0`. The test's page-table arena grew from 1 MB
+  to 4 MB for the roots those add.
+
 ### The built-in panel says it is built in
 - The display page's tagged attribute list now carries two entries: tag 16 `BuiltIn` = 1
   and tag 55 `DisplayID`. `createDisplayAttributes` publishes tag 16 as the

@@ -9,7 +9,7 @@
 #include "sysreg.h"
 
 #define PT_PA 0x80000000ull
-#define PT_SIZE (1u << 20)
+#define PT_SIZE (4u << 20) /* the tables these checks build: the walk cache's need a few roots of their own */
 
 static uint8_t *pt;
 static uint64_t pt_next;
@@ -570,6 +570,98 @@ int main(void) {
                 }
             }
         }
+    }
+
+    /* The walk cache: a page walked twice answers from it, and answers what the walk did -- the
+       same address, permissions worked out again for the EL and PAN of this caller, the same
+       fault, and the same mapping size. A TLBI of the page drops it, one of everything drops the
+       half, and a change to what the walk reads of TCR/MAIR/SCTLR misses by itself, no flush. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x1bull << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t va = 0x400000000ull; /* page A, with a 32 MB block above it */
+        /* EL0 and EL1 may both read page A, so which EL asks and whether PAN is set are what the
+           same cached walk answers differently by. */
+        uint64_t *leaf = map(r, 14, 48, va, 3, 0x50000000 | PAGE | AF | AP(1), 0);
+        expect("walk cache: first walk", &cpu, va + 0x20, HV_ACC_READ, 1, 0x50000020, 0);
+        expect("walk cache: hit", &cpu, va + 0x20, HV_ACC_READ, 1, 0x50000020, 0);
+        expect("walk cache: hit, EL0 reads it", &cpu, va + 0x20, HV_ACC_READ, 0, 0x50000020, 0);
+        cpu.pstate_extra |= HV_PSTATE_PAN;
+        expect("walk cache: hit, PAN denies EL1", &cpu, va + 0x20, HV_ACC_READ, 1, 0, HV_FSC_PERMISSION(3));
+        expect("walk cache: hit, PAN leaves EL0", &cpu, va + 0x20, HV_ACC_READ, 0, 0x50000020, 0);
+        cpu.pstate_extra &= ~(uint64_t)HV_PSTATE_PAN;
+        /* The page remapped behind it: a TLBI of the page is what makes the new mapping visible. */
+        *leaf = 0x60000000 | PAGE | AF | AP(1);
+        hv_tlb_flush_va_page(&cpu, va, -1);
+        expect("walk cache: a page TLBI drops it", &cpu, va + 0x20, HV_ACC_READ, 1, 0x60000020, 0);
+        expect("walk cache: and it is cached again", &cpu, va + 0x20, HV_ACC_READ, 1, 0x60000020, 0);
+        /* A whole-TLB flush: the generation moves, and nothing of it answers any more. */
+        *leaf = 0x70000000 | PAGE | AF | AP(1);
+        hv_tlb_flush(&cpu);
+        expect("walk cache: a full flush drops it", &cpu, va + 0x20, HV_ACC_READ, 1, 0x70000020, 0);
+        /* MAIR is what a walk reads for the attribute: another value is another walk. */
+        cpu.mair_el1 = 0x55;
+        HvWalk w;
+        hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w);
+        checks++;
+        if (w.attr != 0x55) printf("  FAIL walk cache answered MAIR %02x after it changed\n", w.attr), failures++;
+        cpu.mair_el1 = 0x00ff;
+        /* A block above it: its size and its level come back with the hit, and WXN reaches it. */
+        map(r, 14, 48, va + (1ull << 25), 2, 0x82000000 | BLOCK | AF, 0);
+        expect("walk cache: a block", &cpu, va + (1ull << 25) + 0x30, HV_ACC_READ, 1, 0x82000030, 0);
+        expect("walk cache: the block hit", &cpu, va + (1ull << 25) + 0x30, HV_ACC_READ, 1, 0x82000030, 0);
+        expect("walk cache: the block executes", &cpu, va + (1ull << 25) + 0x30, HV_ACC_EXEC, 1, 0x82000030, 0);
+        hv_mmu_walk(&cpu, va + (1ull << 25) + 0x30, HV_ACC_READ, 1, &w);
+        checks++;
+        if (w.block_size != (32ull << 20)) printf("  FAIL walk cache kept a block of %llu bytes\n", (unsigned long long)w.block_size), failures++;
+        cpu.sctlr_el1 |= 1u << 19; /* WXN: nothing writable at EL0 may be executed */
+        expect("walk cache: WXN denies execution", &cpu, va + (1ull << 25) + 0x30, HV_ACC_EXEC, 1, 0, HV_FSC_PERMISSION(2));
+        cpu.sctlr_el1 &= ~(uint64_t)(1u << 19);
+        /* Two address spaces at the same VA: the tag holds the table, so neither sees the other. */
+        uint64_t r2 = alloc_table();
+        map(r2, 14, 48, va, 3, 0x80000000 | PAGE | AF | AP(0), 0);
+        uint64_t ttbr0 = cpu.ttbr0_el1;
+        cpu.ttbr0_el1 = r2 | 0x1bull << 48;
+        expect("walk cache: another address space", &cpu, va + 0x20, HV_ACC_READ, 1, 0x80000020, 0);
+        cpu.ttbr0_el1 = ttbr0;
+        expect("walk cache: the first one again", &cpu, va + 0x20, HV_ACC_READ, 1, 0x70000020, 0);
+    }
+
+    /* The same for another CPU's TLBI: its walk of the page goes with its TLB entry, and one that
+       raced its own walk is left to it (0), as the TLB entry is. */
+    {
+        static HvCpu cpu4;
+        hv_cpu_reset_index(&cpu4, &m, 1);
+        uint64_t r = alloc_table();
+        cpu4.ttbr0_el1 = r | 0x1cull << 48;
+        cpu4.mair_el1 = 0x00ff;
+        cpu4.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu4.sctlr_el1 |= 1;
+        const uint64_t va = 0x500000000ull;
+        uint64_t *leaf = map(r, 14, 48, va, 3, 0x90000000 | PAGE | AF | AP(0), 0);
+        expect("remote walk cache: first walk", &cpu4, va + 0x40, HV_ACC_READ, 1, 0x90000040, 0);
+        uint32_t seq = __atomic_load_n(&cpu4.pc_state->walk_seq, __ATOMIC_SEQ_CST) & ~1u;
+        __atomic_store_n(&cpu4.pc_state->walk_seq, seq, __ATOMIC_SEQ_CST);
+        *leaf = 0xa0000000 | PAGE | AF | AP(0);
+        checks++;
+        if (hv_tlbi_drop_remote_va(&cpu4, va, -1) != 1) printf("  FAIL remote walk cache drop was not done\n"), failures++;
+        expect("remote walk cache: dropped", &cpu4, va + 0x40, HV_ACC_READ, 1, 0xa0000040, 0);
+        /* A walk of it under way when the drop comes: the drop is left to that CPU, so the entry stays
+           for it to replace itself (the TLB entry does the same). */
+        expect("remote walk cache: walked again", &cpu4, va + 0x40, HV_ACC_READ, 1, 0xa0000040, 0);
+        __atomic_store_n(&cpu4.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST); /* mid-walk, of another page */
+        cpu4.pc_state->walk_page[((seq + 1) >> 1) & 7] = 0x700000000ull;
+        checks++;
+        if (hv_tlbi_drop_remote_va(&cpu4, va, -1) != 1) printf("  FAIL a walk of another page held up the drop\n"), failures++;
+        __atomic_store_n(&cpu4.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST); /* and of the page itself */
+        cpu4.pc_state->walk_page[((seq + 1) >> 1) & 7] = va;
+        checks++;
+        if (hv_tlbi_drop_remote_va(&cpu4, va, -1) != 0) printf("  FAIL a walk of the page did not hold up the drop\n"), failures++;
+        __atomic_store_n(&cpu4.pc_state->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
     }
 
     printf("%d checks, %d failures\n", checks, failures);
