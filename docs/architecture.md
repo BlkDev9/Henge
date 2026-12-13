@@ -91,9 +91,10 @@ A model with a screen also carries its own panel (`hv_platform_model_display`): 
 pixels, physical millimetres and the centre top cut-out (notch / Dynamic Island) in
 native pixels. The physical size replaces the 400 mm assumption on the page, so the
 built-in answer arrives with the density the taller menu bar is laid out from; an
-external display and the old driver read the old 400 mm there. The cut-out itself has
-no place on the page: the 27-era driver reads no such field, and the earlier guess
-overwrote the page's identity colour matrix at +0xa10.
+external display and the old driver read the old 400 mm there. The cut-out is not a page
+field of its own: it comes from the description of the panel whose DisplayID the page's
+attribute list names (below); the earlier guess overwrote the page's identity colour
+matrix at +0xa10 instead.
 
 Where the cut-out really comes from was decoded from the driver's binary directly
 (Actions › Decode the guest display driver, macOS 27.2 kernelcache), and the answer is
@@ -101,17 +102,22 @@ that the kernel side never carries it. `createDisplayAttributes` reads the page 
 the pointer at ivar +0x1fe8) at +0x00, +0x14/+0x16 (the physical size), +0x60 (the flags)
 and +0x208/+0x210 (the mode list). The gate is page +0x60 masked with ~2 (`ands w19, w8,
 #0xfffffffd; b.ne` — bit 0 clear and bit 1 set means "not the machine's own display").
-The low block +0x2c…+0x58, +0x7c, +0x80 is copied too — but `setupSharedState` *writes*
-those fields itself (16-byte constants to +0x2c and +0x3c, 0xffff to +0x4c/+0x4e, zero
-to +0x7c, -1 to +0xe00), so they are driver initialisation, not host inputs. Everything
-it publishes (`BuiltIn`, `MaxNitsPanel`, `DisplayID`, the `gcp-` keys, …) is walked
-through a cursor (`x28`): the cursor starts at a device-tree node's data
-(`ldrh w28, [x25, #0x208]` — the node's property block), each attribute entry is
-type-tagged (`ldrh w8, [x28, #2]; cmp #1` for numbers), and the value is read at
-`[x28, #4]` into ivars at +0x2e80…+0x2f60 (`DisplayID` last, from `+0x2f60`). So the
-published panel identity is keyed to a tree node, gated on the page's built-in flag —
-not a fixed table, and not a page field. There is no cut-out/safe-area property name
-anywhere in the kernelcache, and no page offset left unaccounted for.
+The low block +0x2c…+0x58, +0x7c and +0xe00 is initialised by `setupSharedState` itself
+(16-byte constants to +0x2c and +0x3c, 0xffff to +0x4c/+0x4e, zero to +0x7c, -1 to
++0xe00). But +0x7c is the *count* of the page's tagged attribute list, and the driver
+zeroes it once at start and then reads it: `ldr x8, [x26, #0x1fe8]` (the page),
+`ldr w9, [x8, #0x7c]` (zero: no list; capped at 0x39), `ldr w9, [x8, #0x80]` (the
+entries' byte offset), `add x28, x8, x9`. Each entry is `{u16 tag, u16 words, u32
+values[words]}` (`ldrh w8, [x28]; ldrh w8, [x28, #2]; ldr w8, [x28, #4]`), tags 1…56
+dispatch through a jump table, and tag 55 stores its single word into ivar +0x2f60 — the
+published `DisplayID`. So the panel's identity is a page input: `devices/pvg_lite.c`
+writes that one entry (`hv_pvg_lite_set_display_id`, with the panel ID from
+`hv_platform_model_display_id` in `devices/platform.c`) and puts the count back when the
+driver's start has cleared it. The values of the other tags are the driver's own
+(`BuiltIn`, `MaxNitsPanel`, the `gcp-` keys, …). There is still no cut-out/safe-area
+property name in the kernelcache: userspace finds the cut-out in the panel description
+that the DisplayID names. The mode list at +0x208/+0x210 is a separate table, so the
+resolution and the selected mode do not change.
 
 So both built-in signals (page flag +0x60, gfx register +0x1234 port type internal) are
 already set and tested (`tests/test_pvg_mapper.c`), the tree already carries the
@@ -121,10 +127,9 @@ taller menu bar appeared once the native mode was offered. The Dynamic Island st
 does not: with the native mode default *or* merely offered, it was absent both times,
 which rules out mode selection as its trigger. The remaining explanation is userspace:
 WindowServer/CoreGraphics looks the published `DisplayID` (and panel geometry) up in
-its known-panels table, and a virtual panel's node has no notch entry to find. That is
-outside anything the host can set — the panel cut-out values in `devices/platform.c`
-are kept for that step; nothing writes them to the page, deliberately, since every
-page offset is now accounted for.
+its known-panels table, and a virtual panel published no ID to find. That gap is now
+filled: the page's attribute list carries the DisplayID of a real panel of the same
+size, so the description — cut-out included — has something to match.
 
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera

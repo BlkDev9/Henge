@@ -120,6 +120,29 @@ int main(void) {
     check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the second mode sits a stride up (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    /* The panel's DisplayID: the page's tagged attribute list carries it (tag 55, one
+       word), at its own offset, and the mode ladder is a different table -- the
+       resolution and the selected mode stay. */
+    hv_pvg_lite_set_display_id(0xa04e);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x7c, &v, 4);
+    check("the panel's DisplayID is the attribute list's one entry", v == 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x80, &v, 4);
+    check("the attribute list sits at its own offset", v == 0xc00);
+    hv_phys_read(&machine, DPAGE_PA + 0xc00, &v, 4);
+    check("the entry is tag 55 with one word", v == (1u << 16 | 55));
+    hv_phys_read(&machine, DPAGE_PA + 0xc04, &v, 4);
+    check("the entry carries the panel's DisplayID", v == 0xa04e);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the DisplayID leaves the mode ladder alone", v == 5);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the DisplayID leaves the selected mode alone", v == (uint32_t)(1080 << 16 | 1920));
+    /* The driver's start zeroes the count: its poll puts the list back. */
+    *(uint32_t *)(dpage + 0x7c) = 0;
+    hv_pvg_lite_poll(lite);
+    hv_phys_read(&machine, DPAGE_PA + 0x7c, &v, 4);
+    check("the poll restores a count the driver cleared", v == 1);
+    hv_pvg_lite_set_display_id(0);
     hv_pvg_lite_set_builtin_display(0);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_phys_read(&machine, DPAGE_PA + 0x60, &v, 4);

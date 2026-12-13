@@ -80,6 +80,10 @@ void hv_pvg_lite_set_builtin_display(int builtin);
 void hv_pvg_lite_set_model_display(uint32_t px_w, uint32_t px_h,
                                    uint32_t mm_w, uint32_t mm_h,
                                    uint32_t cutout_w, uint32_t cutout_h);
+/* The panel's DisplayID (devices/platform.h), published through the display page's
+   attribute list so macOS can find the built-in panel's description, cut-out included.
+   Set before the machine starts; 0 publishes none. The resolution does not change. */
+void hv_pvg_lite_set_display_id(uint32_t display_id);
 
 /* Instant resume (host/snapshot.c). State blobs: called with out NULL they return the size needed. */
 size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap);

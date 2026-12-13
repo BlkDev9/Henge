@@ -189,6 +189,22 @@ int hv_platform_model_has_screen(const char *model) {
     return 0;
 }
 
+/* The DisplayID of a model's own panel: the identifier macOS looks the built-in panel's
+   description up by (DisplayVendorID 610, DisplayProductID <id>). Real panels of the same
+   size supply it -- 0xa04e is the 14-inch PROLED XDR panel of a Mac14,5 (3024 x 1964),
+   0xa052 the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664). A model not on this list
+   answers 0: no DisplayID is published, as before. */
+uint32_t hv_platform_model_display_id(const char *model) {
+    static const struct { const char *model; uint32_t id; } ids[] = {
+        {"Mac17,13", 0xa04e},
+        {"Mac17,3", 0xa052},
+    };
+    if (!model || !*model) return 0;
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
+        if (!strcmp(ids[i].model, model)) return ids[i].id;
+    return 0;
+}
+
 void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,
                                uint32_t *mm_w, uint32_t *mm_h,
                                uint32_t *cutout_w, uint32_t *cutout_h) {
