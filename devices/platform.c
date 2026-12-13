@@ -13,8 +13,9 @@
    Only the shape is Apple's, and the shape is now a Mac Apple actually shipped: a 2021-or-later
    ten-character serial on an iMac21,1 / Mac13,1 / Macmini9,1 with the board serial and part
    number that go with it. Those three are what the ECID picks from. The identity picker can also
-   choose the 2026 14-inch MacBook Pro (Mac17,13); that profile is used only when chosen, and its
-   model, product name and chip follow the choice. A guest checks the serial's characters and the
+   choose one of the MacBooks (the M5 generation, the A18 Pro Neo, the 2026 14-inch PROLED XDR
+   M5 Pro, and the M2 generation); those profiles are used only when chosen, and their model,
+   product name and chip follow the choice. A guest checks the serial's characters and the
    board serial's check character; nothing here tries to make a serial that decodes to its model,
    and Apple's randomized serials do not either. */
 
@@ -55,24 +56,44 @@ static const MacProfile profiles[] = {
     {"Macmini9,1", "Mac mini", "Apple M1", "J274ap", 0, 0, 0, 0, 0, 0, 0},
 };
 
-/* A model the user can choose in About This Mac, beyond the three the ECID picks from. These are
-   the 2025 M5 laptops, the A18 Pro MacBook Neo and the PROLED XDR one: a laptop claims to have its
-   own display, and its chip is the one the model ships with. They are only chosen, never picked
-   from the ECID. The native pixel sizes are Apple's (the 14-inch panels are 3024 wide; the PROLED
-   XDR one adds the strip above the active area, 1986 tall against 1964; the Neo's 13-inch panel
-   is 2408 x 1506 at 219 ppi, with rounded top corners and no notch) and the millimetres follow at
-   each panel's density; the cut-outs are the measured camera housings of those panels (a 185 x
-   32 pt notch at the panel's 2x, on the 16-inch measured Mac16,7; Mac17,13's 2026 panel has a
-   59 x 40 pt pill instead). The board identifiers are
-   the target-types those models ship with (libirecovery's table: Mac17,2 is J704ap, the M5 Pro
-   14-inch Mac17,9 is J714sap). Mac17,13 is the 2026 14-inch PROLED XDR M5 Pro, and its own tree
-   (`DeviceTree.k114sap` in macOS 27.2.1) names the board K114sAP -- not the notched 2025
-   J714sap it carried before, which is a different machine. */
+/* A model the user can choose in About This Mac, beyond the three the ECID picks from: the M5
+   laptops, the A18 Pro MacBook Neo, the 2026 14-inch PROLED XDR one and the M2-generation
+   MacBooks. A laptop claims to have its own display, and its chip is the one the model ships
+   with. They are only chosen, never picked from the ECID. The native pixel sizes are Apple's
+   (the 14-inch panels are 3024 wide; the PROLED XDR one adds the strip above the active area,
+   1986 tall against 1964; the Neo's 13-inch panel is 2408 x 1506 at 219 ppi, with rounded top
+   corners and no notch; the M2 Air panels are 2560 x 1664 and 2880 x 1864 at 224 ppi, notched;
+   the M2 13-inch MacBook Pro keeps the 2560 x 1600 Touch Bar panel, no notch) and the
+   millimetres follow at each panel's density; the cut-outs are the measured camera housings of
+   those panels (a 185 x 32 pt notch at the panel's 2x, on the 16-inch measured Mac16,7 -- the
+   same panel and housing the 2021-2023 14- and 16-inch M2 machines ship, 370 x 64 panel pixels;
+   Mac17,13's 2026 panel has a 59 x 40 pt pill instead; the M2 Air panels are not measured
+   anywhere -- the notch survey at crestnotch.app leaves them unverified rather than estimate
+   them -- so their cut-out is derived here: that same housing at 224 ppi, 326 x 64, whose
+   64 px height is the band those panels grow by over the M1 Air's). The board identifiers
+   are the target-types those models ship with (libirecovery's table: Mac17,2 is J704ap, the M5
+   Pro 14-inch Mac17,9 is J714sap, the M2 Airs j413ap and j415ap, the 13-inch Pro j493ap, the
+   M2 14- and 16-inch Pros j414cap/j414sap and j416cap/j416sap). Mac17,13 is the 2026 14-inch
+   PROLED XDR M5 Pro, and its own tree (`DeviceTree.k114sap` in macOS 27.2.1) names the board
+   K114sAP -- not the notched 2025 J714sap it carried before, which is a different machine. */
 static const MacProfile chosen_profiles[] = {
     {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
     {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
     {"Mac17,5", "MacBook Neo", "Apple A18 Pro", "J700ap", 1, 2408, 1506, 279, 175, 0, 0},
     {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "K114sAP", 1, 3024, 1986, 302, 198, 118, 80},
+    /* The M2 generation: identifiers, product names and target-types from libirecovery's
+       table; panels from Apple's tech specs, the 14- and 16-inch Pros the same ones
+       Mac16,7's notch was measured on. The product names fit the 23-character slot the
+       firmware's tree patches (`host/dt_fixup.c` refuses longer ones), so the 14- and
+       16-inch Pros drop "-inch" to name the chip: the config region and the tree carry
+       the full chip name ("Apple M2 Pro") beside it. */
+    {"Mac14,2", "MacBook Air 13-inch M2", "Apple M2", "J413ap", 1, 2560, 1664, 290, 189, 326, 64},
+    {"Mac14,15", "MacBook Air 15-inch M2", "Apple M2", "J415ap", 1, 2880, 1864, 327, 211, 326, 64},
+    {"Mac14,7", "MacBook Pro 13-inch M2", "Apple M2", "J493ap", 1, 2560, 1600, 286, 179, 0, 0},
+    {"Mac14,9", "MacBook Pro 14 M2 Pro", "Apple M2 Pro", "J414sap", 1, 3024, 1964, 302, 196, 370, 64},
+    {"Mac14,5", "MacBook Pro 14 M2 Max", "Apple M2 Max", "J414cap", 1, 3024, 1964, 302, 196, 370, 64},
+    {"Mac14,10", "MacBook Pro 16 M2 Pro", "Apple M2 Pro", "J416sap", 1, 3456, 2234, 345, 223, 370, 64},
+    {"Mac14,6", "MacBook Pro 16 M2 Max", "Apple M2 Max", "J416cap", 1, 3456, 2234, 345, 223, 370, 64},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -195,12 +216,13 @@ int hv_platform_model_has_screen(const char *model) {
    2026 14-inch PROLED XDR one: 0xa06e is the one ID the guest's own override folder
    (DisplayVendorID-610) carries past 0xa069, and the 14-inch panel of a pair takes the higher
    ID there (a04d/a04e, a051/a052). Other panels of the same size supply the rest -- 0xa052
-   is the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664). A model not on this list
-   answers 0: no DisplayID is published, as before. */
+   is the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664), whose panel the M5 13-inch Air
+   shares. A model not on this list answers 0: no DisplayID is published, as before. */
 uint32_t hv_platform_model_display_id(const char *model) {
     static const struct { const char *model; uint32_t id; } ids[] = {
         {"Mac17,13", 0xa06e},
         {"Mac17,3", 0xa052},
+        {"Mac14,2", 0xa052},
     };
     if (!model || !*model) return 0;
     for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)

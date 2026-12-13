@@ -143,10 +143,14 @@ static void test_model_choice(void) {
     CHECK(!strcmp(id.model, "Mac17,5"));
     CHECK(!strcmp(id.product_name, "MacBook Neo")); /* the Neo is not a Pro: its own name */
     CHECK(!strcmp(id.soc_name, "Apple A18 Pro")); /* and not an M5: the Neo ships with an A18 Pro */
+    CHECK(hv_platform_model(&id, "Mac14,2"));
+    CHECK(!strcmp(id.product_name, "MacBook Air 13-inch M2")); /* fits the 23-character name slot */
+    CHECK(!strcmp(id.board_id, "J413ap")); /* the M2 Air's target-type (libirecovery's table) */
+    CHECK(!strcmp(id.soc_name, "Apple M2"));
     CHECK(!strcmp(id.serial, serial)); /* the serial, board serial and UUID do not follow the model */
     CHECK(!strcmp(id.mlb, mlb));
     CHECK(!hv_platform_model(&id, "Mac99,1"));
-    CHECK(!strcmp(id.model, "Mac17,5")); /* an unknown model leaves the choice alone */
+    CHECK(!strcmp(id.model, "Mac14,2")); /* an unknown model leaves the choice alone */
 }
 
 /* The Macs that have their own display (iMac, MacBook Pro) are the ones whose display reports
@@ -177,6 +181,20 @@ static void test_model_display(void) {
     CHECK(px_w == 2408 && px_h == 1506); /* the Neo's 13-inch panel at 219 ppi, no notch */
     CHECK(mm_w == 279 && mm_h == 175);
     CHECK(cut_w == 0 && cut_h == 0);
+    hv_platform_model_display("Mac14,2", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 2560 && px_h == 1664); /* the M2 Air's 13.6-inch panel at 224 ppi, notched */
+    CHECK(mm_w == 290 && mm_h == 189);
+    CHECK(cut_w == 326 && cut_h == 64);  /* the housing at 224 ppi, derived (see platform.c) */
+    hv_platform_model_display("Mac14,9", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 3024 && px_h == 1964); /* the same 14-inch panel Mac16,7's notch was measured on */
+    CHECK(mm_w == 302 && mm_h == 196);   /* at 254 ppi */
+    CHECK(cut_w == 370 && cut_h == 64);  /* the measured 185 x 32 pt notch, in panel pixels */
+    hv_platform_model_display("Mac14,10", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 3456 && px_h == 2234); /* the 16-inch panel: 345 x 223 mm at 254 ppi */
+    CHECK(cut_w == 370 && cut_h == 64);  /* the same housing in the same panel pixels */
+    hv_platform_model_display("Mac14,7", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
+    CHECK(px_w == 2560 && px_h == 1600); /* the M2 13-inch Pro keeps the Touch Bar panel */
+    CHECK(cut_w == 0 && cut_h == 0);     /* and has no notch */
     hv_platform_model_display("Mac13,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
     CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
     hv_platform_model_display("Mac99,1", &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
@@ -188,6 +206,8 @@ static void test_model_display(void) {
        Mac, the Neo (no notch) and anything unknown have none. */
     CHECK(hv_platform_model_display_id("Mac17,13") == 0xa06e);
     CHECK(hv_platform_model_display_id("Mac17,3") == 0xa052);
+    CHECK(hv_platform_model_display_id("Mac14,2") == 0xa052); /* the panel that really is its */
+    CHECK(hv_platform_model_display_id("Mac14,9") == 0);
     CHECK(hv_platform_model_display_id("Mac17,5") == 0);
     CHECK(hv_platform_model_display_id("Mac13,1") == 0);
     CHECK(hv_platform_model_display_id("Mac99,1") == 0);

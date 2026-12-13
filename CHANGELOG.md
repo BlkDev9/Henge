@@ -6,6 +6,52 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch stops dropping its connection at busy moments and reconnects without the registry's blessing
+- A ready session lived on two 0.7-second heartbeats, the companion's and the
+  sender's. The sender's sat behind the app's UI thread, whose gaps are ordinary
+  jitter for this transport, so a busy moment ended the session, and the
+  reconnect -- a full USB re-setup -- was the "touchscreen disconnects at random
+  times". The sender's watchdog is gone: a held finger whose sender stops is the
+  USB device's watchdog's case (`devices/xhci.c`), and silence with nothing held
+  needs nothing. The companion's window is three seconds
+  (`HV_TOUCH_READY_SECONDS`), still prompt for a dead companion, and the engine's
+  log now says when it fires (`the Mac's companion went silent …`).
+- The USB device's own watchdog widened to the same three seconds. At 0.7 s it
+  tore the touchscreen out mid-touch whenever the companion stalled for less
+  time than a busy guest takes; its firing is logged now too.
+- The setup's detach phase waited for macOS to drop the previous touchscreen's
+  registry entries before attaching the replacement. macOS keeps those entries
+  for seconds after the controller has already dropped the device, so every
+  reconnect after a helper restart started late. The attach waits now take a
+  snapshot of the registry before the attach (`USBDisplayMapper`) and only the
+  new device's entries satisfy them.
+
+### The M2-generation MacBooks join the identity picker, with the notched-panel treatment
+- The picker offers the M2 MacBooks beside the M5 ones now: the two M2 Airs (`Mac14,2`,
+  `Mac14,15`), the 13-inch M2 MacBook Pro (`Mac14,7`) and the 2023 14- and 16-inch Pros in
+  Pro and Max (`Mac14,9`/`Mac14,5`, `Mac14,10`/`Mac14,6`). Identifiers and target-types come
+  from libirecovery's table (`j413ap`, `j415ap`, `j493ap`, `j414cap`/`j414sap`,
+  `j416cap`/`j416sap`); the serial, board serial, UUID and model number stay the machine's
+  own, as with the other choices. Their product names fit the 23-character slot the tree
+  patches ("MacBook Air 13-inch M2", "MacBook Pro 14 M2 Pro" and the like) -- the longer
+  forms are refused and the tree keeps the firmware's stock name -- and the config region
+  carries the full chip name beside them.
+- Each of them carries its own panel through the same two paths Mac17,13's island does (the
+  built-in display answer and `/product`'s display identity, behind the existing *Display
+  identity (tall menu bar)* switch): the panel's native pixels and millimetres from Apple's
+  specs (2560 x 1664 and 2880 x 1864 at 224 ppi for the Airs, 2560 x 1600 for the 13-inch
+  Pro, the 3024 x 1964 and 3456 x 2234 254-ppi panels of the 14- and 16-inch Pros), and the
+  cut-out macOS lays the menu bar from. On the 14- and 16-inch Pros that is the measured
+  185 x 32 pt notch (370 x 64 panel pixels) -- the same panels Mac16,7's notch was measured
+  on. On the Airs it is derived: the same housing at 224 ppi (326 x 64), because nobody has
+  measured an Air panel's notch (the notch survey at crestnotch.app leaves those panels
+  unverified rather than estimate them) and 64 px is the band those panels grow by over the
+  M1 Air's. The 13-inch Pro keeps the Touch Bar panel: no notch, no display identity.
+  Mac14,2's DisplayID 0xa052 is published -- the panel that really is its, which Mac17,3
+  shares -- and the 13-inch Pro publishes none.
+- `tests/test_platform.c` covers the new profiles: the model choice's name, target-type and
+  chip, the built-in-display flag, each panel's geometry and cut-out, and the DisplayID.
+
 ### Both the display identity and the walk cache are switches now
 - The walk cache is back to the form `b721c1e` had: a process switch and ASIDE1
   drop the whole user half again (`7325ee3` is reverted). The per-base generation

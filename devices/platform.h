@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* The identities a Mac reports. A Henge Mac claims to be a Mac Apple shipped -- one of the profiles
-   in devices/platform.c, either the ECID's desktop pick or the 14-inch MacBook Pro the picker
+   in devices/platform.c, either the ECID's desktop pick or one of the MacBooks the picker
    offers -- rather than the firmware's own "Apple Virtual Machine 1" / "VirtualMac2,1" placeholder,
    because macOS, its Setup Assistant and Apple's servers all read the model identifier, the
    product name, the serial and the board serial as one machine's.
