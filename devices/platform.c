@@ -61,8 +61,9 @@ static const MacProfile profiles[] = {
    from the ECID. The native pixel sizes are Apple's (the 14-inch panels are 3024 wide; the PROLED
    XDR one adds the strip above the active area, 1986 tall against 1964; the Neo's 13-inch panel
    is 2408 x 1506 at 219 ppi, with rounded top corners and no notch) and the millimetres follow at
-   each panel's density; the cut-outs are the measured notches of the panels of that size
-   (185 x 32 pt at the panel's 2x, on the 16-inch measured Mac16,7). The board identifiers are
+   each panel's density; the cut-outs are the measured camera housings of those panels (a 185 x
+   32 pt notch at the panel's 2x, on the 16-inch measured Mac16,7; Mac17,13's 2026 panel has a
+   59 x 40 pt pill instead). The board identifiers are
    the target-types those models ship with (libirecovery's table: Mac17,2 is J704ap, the M5 Pro
    14-inch Mac17,9 is J714sap). Mac17,13 is the 2026 14-inch PROLED XDR M5 Pro, and its own tree
    (`DeviceTree.k114sap` in macOS 27.2.1) names the board K114sAP -- not the notched 2025
@@ -71,7 +72,7 @@ static const MacProfile chosen_profiles[] = {
     {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
     {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
     {"Mac17,5", "MacBook Neo", "Apple A18 Pro", "J700ap", 1, 2408, 1506, 279, 175, 0, 0},
-    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "K114sAP", 1, 3024, 1986, 302, 198, 370, 64},
+    {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "K114sAP", 1, 3024, 1986, 302, 198, 118, 80},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */
@@ -190,13 +191,15 @@ int hv_platform_model_has_screen(const char *model) {
 }
 
 /* The DisplayID of a model's own panel: the identifier macOS looks the built-in panel's
-   description up by (DisplayVendorID 610, DisplayProductID <id>). Real panels of the same
-   size supply it -- 0xa04e is the 14-inch PROLED XDR panel of a Mac14,5 (3024 x 1964),
-   0xa052 the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664). A model not on this list
+   description up by (DisplayVendorID 610, DisplayProductID <id>). Mac17,13's panel is the
+   2026 14-inch PROLED XDR one: 0xa06e is the one ID the guest's own override folder
+   (DisplayVendorID-610) carries past 0xa069, and the 14-inch panel of a pair takes the higher
+   ID there (a04d/a04e, a051/a052). Other panels of the same size supply the rest -- 0xa052
+   is the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664). A model not on this list
    answers 0: no DisplayID is published, as before. */
 uint32_t hv_platform_model_display_id(const char *model) {
     static const struct { const char *model; uint32_t id; } ids[] = {
-        {"Mac17,13", 0xa04e},
+        {"Mac17,13", 0xa06e},
         {"Mac17,3", 0xa052},
     };
     if (!model || !*model) return 0;

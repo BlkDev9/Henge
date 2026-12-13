@@ -28,6 +28,7 @@ Every change keeps its original author in the git history.
   (the same question `PasteButton` answers for a String payload); without it the
   row rebuilds without it and its Spacers, and the remaining tools space evenly
   across the width again.
+
 ### A scrolled page no longer tears at the top on a view switch
 - Switching views with a page scrolled down tore the top of the screen as the next
   view appeared: `RootView.page(_:_:)` scaled the page from its bottom anchor, and
@@ -63,6 +64,37 @@ Every change keeps its original author in the git history.
   itself to the window it is actually in (`GeometryReader`): it re-measures with
   the rotation like everything else. The session's boot veil shares the same
   overlay, so it benefits too.
+
+### `/product` gains its display identity on the finished tree only
+- The seven display identity keys (the four flags plus `artwork-device-subtype`,
+  `artwork-scale-factor` and `front-cam-offset-from-center`, from a real
+  Mac17,13 tree and UniXNU's macOS profile) are back: set in place where the
+  tree already carries the slot, and inserted where it does not (`host/dt_fixup.c`).
+  The insert (about 296 bytes, the tree's tail moves) runs only on the
+  finished tree `boot_args` names, which exists after iBootStage1. The old
+  build ran it on every copy the scan found during stage 1, and the ADT guests
+  (macOS 27, Sonoma) panicked in iBootStage1; the FDT guests never grew.
+  Copies still cap at the old 64 bytes of slack, for a longer serial alone;
+  the finished tree may use up to 320 bytes of zero padding after its
+  published length (`slack_after`), and its length is republished in
+  `boot_args` after a grow. No `/product gains` line on a good boot would mean
+  iBoot never handed over a `boot_args` tree to patch.
+- Not checked against a guest: a 27 or Sonoma boot should finish iBoot, and
+  the tall bar with the island is the check for the identity.
+
+### The built-in panel carries the 2026 panel's DisplayID
+- The guest's own display overrides name the panel: `DisplayVendorID-610` in macOS 27.2.1
+  holds `DisplayProductID-a06e` past `a069`, and the 14-inch panel of a pair takes the
+  higher ID there (`a04d`/`a04e`, `a051`/`a052`), so `0xa06e` is the 2026 14-inch PROLED
+  XDR panel.
+- `Mac17,13` publishes `0xa06e` now, not the 2021 panel's `0xa04e`
+  (`hv_platform_model_display_id` in `devices/platform.c`). The page's mode list and the
+  selected mode are untouched.
+- The panel's cut-out is that model's measured 59 x 40 pt camera pill (118 x 80 px), not
+  the 185 x 32 pt notch of the 2021 14-inch panel.
+- `tests/test_platform.c` and `tests/test_pvg_mapper.c` follow. Not checked against a
+  guest yet: the boot's `hengevm: display: built-in ..., DisplayID 0xa06e` line and the
+  island are the check.
 
 ### A boot that never draws a frame gets its presenter back
 - A Mac could boot with the kernel running on every CPU at full block rate and

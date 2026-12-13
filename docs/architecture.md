@@ -152,21 +152,33 @@ mode do not change.
 
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the
-board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is a
-real panel of the same size (0xa04e, the 14-inch PROLED XDR panel of a Mac14,5), not
-the 2026 panel's own; a real Mac17,13's DisplayID is not published in its device tree.
-If the guest still draws no island, that ID — and the description it names — is the
-remaining difference.
+board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is
+the 2026 14-inch panel's own, `0xa06e`: the guest's override folder
+(`DisplayVendorID-610`) holds it past `a069`, and the 14-inch panel of a pair takes the
+higher ID there (`a04d`/`a04e`, `a051`/`a052`). A real Mac17,13's DisplayID is not
+published in its device tree, so the guest's own override list is where it came from.
+The panel's cut-out is the measured 59 x 40 pt camera pill (118 x 80 px), not the
+185 x 32 pt notch of the 2021 14-inch panel. The boot is still the check: the island
+is drawn only if the description `0xa06e` names carries that pill.
 
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera
 housing the menu bar wraps and the island sits in — with `has-round-cornered-mac-display`,
-`oled-display` and `supports-burnin-mitigation` at 1 beside it. `/product` is the host's to
-write, and `host/dt_fixup.c` sets those four for a model with a cut-out; the iPhone keys it
-used to insert are not read by macOS for the island. The final ADT's published slack is 64
-bytes, which fits one 4-byte property, so `room_after` takes up to 160 bytes from the zero
-padding past the tree (stopping at the first nonzero byte), and
-`partially-occluded-display` is inserted first.
+`oled-display` and `supports-burnin-mitigation` at 1 beside it. Three more keys of the
+same `/product` identity are the ones that turned the island on in UniXNU's macOS
+profile (Jakjjeong's UniXNU-gts8wifi, which builds its whole tree):
+`artwork-device-subtype` — the panel's native height in pixels, 1986 on the 14-inch
+trees and 2266 on the 16-inch — `artwork-scale-factor` = 2, and
+`front-cam-offset-from-center`, the same 20-byte blob on all four 2026 trees. `/product` is the host's to
+write, and `host/dt_fixup.c` sets those seven for a model with a cut-out where the tree
+already carries the slot; the iPhone keys it used to insert are not read by macOS for the
+island. Missing keys are inserted too (about 296 bytes), but only on the finished tree
+`boot_args` names: the scan and the string anchors run while iBootStage1 still builds
+that tree and its copies, and moving such a tree's tail panics iBootStage1 on the ADT
+guests, macOS 27 and Sonoma (the FDT guests never grew). The published slack a copy may
+grow into stays 64 bytes, for a longer serial alone; the finished tree may use up to
+320 bytes of the zero padding after its published length, and `patch_final` republishes
+its length in `boot_args` after a grow.
 
 ## The trackpad
 
