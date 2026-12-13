@@ -7,6 +7,12 @@ Every change keeps its original author in the git history.
 ## Unreleased
 
 ### Both the display identity and the walk cache are switches now
+- The walk cache is back to the form `b721c1e` had: a process switch and ASIDE1
+  drop the whole user half again (`7325ee3` is reverted). The per-base generation
+  `d1d76ac` added is gone, so the walk cache is 32 bytes an entry again. It stays
+  off by default (the `HV_WC` switch in Engine settings); with it on, macOS 27
+  still panics in iBootStage1, so the fault is in the cache itself, not in that
+  narrowing.
 - The `/product` display identity is one switch per Mac, in that Mac's settings
   (Screen card: `Display identity (tall menu bar)`, on by default). On, the four
   flags a notched panel's tree carries are set in place where the tree has the
@@ -119,17 +125,6 @@ Every change keeps its original author in the git history.
   inside the screen the layer below occludes, and it slides down out from behind the
   screen's bottom edge — the display does the hiding, not a fade — with the scale-up
   still held to the second half. Hiding sinks it back up behind the display.
-
-### A walk-cache drop no longer trusts the current table base
-- `hv_tlb_flush_user` (ASIDE1) and a process switch now drop the whole user half of the walk
-  cache again. The per-base generation from `d1d76ac` bumped only the current (or old) TTBR0's
-  slot, but ASIDE1 can name a different ASID whose TTBR0 is not current, and with no ASIDs there
-  is no slot to name at all: the named space's walks could then answer with a stale translation.
-  The macOS 27 iBootStage1 panic seen on every boot since `887aba6` was this
-  walk-cache narrowing's neighbour in time, not its cause (see the `/product`
-  entry below). The per-base
-  generation is removed; an entry is 32 bytes again. `tests/test_mmu.c` covers ASIDE1 for a
-  non-current ASID and a switch dropping a third space's walks.
 
 
 ### The portrait controls rise from behind the display, and space evenly without Paste

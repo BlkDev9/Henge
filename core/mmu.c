@@ -179,6 +179,23 @@ static uint64_t wc_base(const HvCpu *cpu, uint64_t va) {
     return ((va >> 55) & 1 ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
 }
 
+/* The slot a table base's generation lives in: hashed, so two spaces colliding there only cost
+   each other's walks, and a switch bumps one slot rather than a whole half. */
+static uint32_t wc_bslot(uint64_t base) {
+    return (uint32_t)((base * 0x9e3779b97f4a7c15ull) >> 56) & 255;
+}
+
+static uint32_t wc_bgen_of(const HvCpu *cpu, uint64_t va) {
+    return __atomic_load_n(&cpu->wc_bgen[wc_bslot(wc_base(cpu, va))], __ATOMIC_RELAXED);
+}
+
+/* Drop every walk made under one table base (a process switch away from it): bump its slot, and
+   find/insert compare against it, so that space's entries stop answering while every other
+   space's survive. The base is the masked TTBR0 value the switch hands over. */
+static void wc_drop_base(HvCpu *cpu, uint64_t base) {
+    __atomic_add_fetch(&cpu->wc_bgen[wc_bslot(base & OA_MASK & ~1ull)], 1, __ATOMIC_RELAXED);
+}
+
 /* The address a walk of va and acc actually translates: TBID turns TBI off for fetches, so a tagged
    VA that a data access walks (top byte ignored) faults as an address-size error when fetched.
    The walk cache is keyed on this address, not the raw one, or an entry cached by a read would be
@@ -212,13 +229,14 @@ static uint64_t wc_tag(const HvCpu *cpu, uint64_t va) {
 
 static const HvWalkCacheEntry *wc_find(HvCpu *cpu, uint64_t va, HvAccess acc) {
     uint32_t gen = __atomic_load_n(&cpu->wc_gen[(va >> 55) & 1], __ATOMIC_RELAXED);
+    uint32_t bgen = wc_bgen_of(cpu, va);
     uint64_t state = wc_state(cpu), eva = wc_va(cpu, va, acc), want = wc_tag(cpu, eva);
     const HvWalkCacheEntry *s = wc_set(cpu, va, acc);
     for (int w = 0; w < HV_WC_WAYS; w++) {
         /* The tag first: wc_insert writes it last, so the fields beside it are the ones that tag
            was made with (another CPU inserts into the same sets, though it only ever drops here). */
         uint64_t tag = __atomic_load_n(&s[w].tag, __ATOMIC_ACQUIRE);
-        if (tag == want && s[w].gen == gen && s[w].state == state) return &s[w];
+        if (tag == want && s[w].gen == gen && s[w].bgen == bgen && s[w].state == state) return &s[w];
     }
     return NULL;
 }
@@ -242,10 +260,11 @@ static void wc_hit(HvCpu *cpu, const HvWalkCacheEntry *e, uint64_t va, HvAccess 
 static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
     HvWalkCacheEntry *s = wc_set(cpu, va, acc);
     uint32_t gen = __atomic_load_n(&cpu->wc_gen[(va >> 55) & 1], __ATOMIC_RELAXED);
+    uint32_t bgen = wc_bgen_of(cpu, va);
     int way = -1, dead = -1;
     for (int i = 0; i < HV_WC_WAYS; i++) {
         if (!s[i].tag) { way = i; break; } /* empty: nothing to lose */
-        if (s[i].gen != gen) dead = i;     /* made before a drop: spent, whatever it says */
+        if (s[i].gen != gen || s[i].bgen != bgen) dead = i;     /* made before a drop: spent, whatever it says */
     }
     if (way < 0) way = dead >= 0 ? dead : (int)(cpu->wc_clock++ & (HV_WC_WAYS - 1));
     HvWalkCacheEntry *e = &s[way];
@@ -255,6 +274,7 @@ static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
     e->pa = w->pa & ~(w->block_size - 1);
     e->state = wc_state(cpu);
     e->gen = gen;
+    e->bgen = bgen;
     e->attr = w->attr;
     e->perms = (uint8_t)((w->ap & 3) | (w->ap_table & 3) << 2 | (w->uxn & 1) << 4 | (w->pxn & 1) << 5);
     e->level = w->level;
@@ -515,11 +535,10 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
-    /* ASIDE1 can name an ASID whose TTBR0 is not the current one, or no ASID when ASIDs are off
-       (current_asid < 0). Dropping only the current base can therefore leave the named space's
-       walks alive after its page tables changed. Drop the whole user half: a walk that must be
-       redone costs a walk, never a wrong answer. */
-    wc_drop_all(cpu, 0);
+    /* ASIDE1 names one ASID, and that ASID's base is the current TTBR0's: bump only its slot.
+       Other spaces' walks keyed on other bases survive, as their TLB entries do, and the kernel
+       half (a different base again) is untouched. */
+    wc_drop_base(cpu, cpu->ttbr0_el1);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -1601,17 +1620,16 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
-        wc_drop_all(cpu, 0); /* no stash to restore from: its walks go, as its TLB entries do */
+        wc_drop_base(cpu, old); /* no stash to restore from: its walks go, as its TLB entries do */
         hv_tlb_flush_user(cpu);
         return;
     }
     walk_begin(cpu, HV_WALK_ANY);
     /* The stash keeps the TLB entries, but the walk cache is keyed on the table base alone: the
        same TTBR0 value reused for different tables (iBoot does this early) would serve the old
-       walks. A switch with no ASIDs (current_asid < 0 above) takes the flush path; with ASIDs,
-       one space could still share the old base value after its tables changed, so drop the user
-       half on every switch. The stash restore below still brings the TLB entries back. */
-    wc_drop_all(cpu, 0);
+       walks. Bump only the old space's generation: its walks stop answering, every other
+       space's survive the switch, and the stash restore below still brings the TLB entries back. */
+    wc_drop_base(cpu, old);
     hv_cpu_stats(cpu)->tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;

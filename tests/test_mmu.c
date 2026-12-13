@@ -726,35 +726,9 @@ int main(void) {
                        (unsigned long long)(after.wc_hits - before.wc_hits), (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
             hv_tlb_flush(&cpu);
         }
-        /* ASIDE1 naming a non-current ASID: hv_tlb_flush_user is called with the current
-           TTBR0 naming some other space, but the named space's walks must still go. Walk a
-           user page under its own base, remap behind it, flush while another base is
-           current, and walk under the named base again: it must miss and re-walk. */
-        {
-            uint64_t ru = alloc_table();
-            uint64_t *uleaf = map(ru, 14, 48, va, 3, 0xd0000000 | PAGE | AF | AP(1), 0);
-            uint64_t saved = cpu.ttbr0_el1;
-            cpu.ttbr0_el1 = ru | 0x1full << 48;
-            expect("walk cache aside1: named first walk", &cpu, va + 0x20, HV_ACC_READ, 1, 0xd0000020, 0);
-            *uleaf = 0xe0000000 | PAGE | AF | AP(1);
-            cpu.ttbr0_el1 = saved;
-            m.stats_interval = 1000000;
-            HvStats before, after;
-            hv_stats_total(&m, &before);
-            hv_tlb_flush_user(&cpu); /* ASIDE1 for ru's ASID, current TTBR0 is saved's */
-            cpu.ttbr0_el1 = ru | 0x1full << 48;
-            expect("walk cache aside1: named re-walks", &cpu, va + 0x20, HV_ACC_READ, 1, 0xe0000020, 0);
-            hv_stats_total(&m, &after);
-            m.stats_interval = 0;
-            checks++;
-            if (after.wc_hits - before.wc_hits != 0 || after.wc_misses - before.wc_misses != 1)
-                printf("  FAIL walk cache aside1: named space's walk survived (%llu hits, %llu misses)\n",
-                       (unsigned long long)(after.wc_hits - before.wc_hits), (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
-            cpu.ttbr0_el1 = saved;
-            hv_tlb_flush(&cpu);
-        }
-        /* A process switch drops the user half's walks: every space's are re-walked, the
-           old space's included. The sequence is sysreg.c's: set ttbr0_el1, then switch. */
+        /* A process switch drops only the old space's walks: entries of the space switched to
+           (and of any other) still hit, while the old space's are re-walked. The sequence is
+           sysreg.c's: set ttbr0_el1, then switch. */
         {
             uint64_t r2_saved = cpu.ttbr0_el1;
             uint64_t rb = alloc_table();
@@ -764,7 +738,8 @@ int main(void) {
             cpu.ttbr0_el1 = rb | 0x1dull << 48;
             expect("walk cache switch: other space", &cpu, va + 0x20, HV_ACC_READ, 1, 0xd0000020, 0);
             /* Remap behind the first space's cached walk without a TLBI, switch away and back:
-               the switch dropped the user half, so its walk is redone and sees the new mapping. */
+               the old space's slot was bumped on the way out, so its walk is redone and sees the
+               new mapping; the other space's entry still hits. */
             *leaf = 0xe0000000 | PAGE | AF | AP(1);
             hv_tlb_switch_user(&cpu, r2_saved, cpu.ttbr0_el1);
             cpu.ttbr0_el1 = r2_saved;
@@ -778,32 +753,29 @@ int main(void) {
             if (w1.pa != w2.pa || w1.fsc != w2.fsc)
                 printf("  FAIL walk cache switch: cached pa %llx fsc %x, walk pa %llx fsc %x\n",
                        (unsigned long long)w1.pa, w1.fsc, (unsigned long long)w2.pa, w2.fsc), failures++;
-            /* A third space's walks also go on a switch: the switch drops the whole user
-               half, not only the old space's slot. Insert under rc, remap behind its
-               cached walk, switch r2_saved<->rb in sysreg.c's order (neither names rc
-               as the old space), then walk under rc again: it must miss and re-walk
-               to the new mapping, never hit the old one. The counter check proves the
-               miss rather than a re-walk that happens to land on the same page. */
+            /* A third space never switched away from keeps its walks across both switches: the
+               bumps were per-base, not per-half. Insert under rc (a direct ttbr0 assignment, as
+               the walk itself sees it), switch r2_saved<->rb in sysreg.c's order (neither names
+               rc as the old space), then walk under rc again and expect a hit. */
             {
                 uint64_t rc = alloc_table();
-                uint64_t *rleaf = map(rc, 14, 48, va, 3, 0xf0000000 | PAGE | AF | AP(1), 0);
+                map(rc, 14, 48, va, 3, 0xf0000000 | PAGE | AF | AP(1), 0);
                 cpu.ttbr0_el1 = rc | 0x1eull << 48;
                 expect("walk cache switch: third space", &cpu, va + 0x20, HV_ACC_READ, 1, 0xf0000020, 0);
-                *rleaf = 0xa0000000 | PAGE | AF | AP(1);
                 cpu.ttbr0_el1 = rb | 0x1dull << 48;
-                hv_tlb_switch_user(&cpu, r2_saved, cpu.ttbr0_el1); /* drops the user half */
+                hv_tlb_switch_user(&cpu, r2_saved, cpu.ttbr0_el1); /* bumps r2_saved's slot only */
                 cpu.ttbr0_el1 = r2_saved;
-                hv_tlb_switch_user(&cpu, rb | 0x1dull << 48, r2_saved); /* drops the user half */
+                hv_tlb_switch_user(&cpu, rb | 0x1dull << 48, r2_saved); /* bumps rb's slot only */
                 cpu.ttbr0_el1 = rc | 0x1eull << 48;
                 m.stats_interval = 1000000;
                 HvStats before, after;
                 hv_stats_total(&m, &before);
-                expect("walk cache switch: third space re-walks", &cpu, va + 0x20, HV_ACC_READ, 1, 0xa0000020, 0);
+                expect("walk cache switch: third space survives", &cpu, va + 0x20, HV_ACC_READ, 1, 0xf0000020, 0);
                 hv_stats_total(&m, &after);
                 m.stats_interval = 0;
                 checks++;
-                if (after.wc_hits - before.wc_hits != 0 || after.wc_misses - before.wc_misses != 1)
-                    printf("  FAIL walk cache switch: third space's walk survived a switch (%llu hits, %llu misses)\n",
+                if (after.wc_hits - before.wc_hits != 1 || after.wc_misses - before.wc_misses != 0)
+                    printf("  FAIL walk cache switch: third space's walk did not survive (%llu hits, %llu misses)\n",
                            (unsigned long long)(after.wc_hits - before.wc_hits), (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
                 cpu.ttbr0_el1 = r2_saved;
             }

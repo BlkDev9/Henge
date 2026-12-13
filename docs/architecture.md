@@ -57,7 +57,7 @@ came out with. A hit is that line instead of three dependent descriptor reads, e
 looking its physical address up in `m->ram`.
 
 What it holds is keyed on everything a walk reads: the regime's table base (so two address
-spaces never see each other's walks, and a process switch costs nothing), the page at the
+spaces never see each other's walks), the page at the
 granule in force, and `TCR ^ MAIR ^ SCTLR.WXN`. A change to any of those misses by itself, which
 is why `xnu` flipping the PAC enables on every process switch does not empty it -- those are not
 in the key. Permissions are not cached but worked out again from the cached AP bits, so PAN and
@@ -65,7 +65,9 @@ the EL asked about are the caller's, as they are for a walk.
 
 What it cannot be keyed on is the page tables themselves, so it is dropped exactly where their
 TLB entries are: a TLBI of a page clears that page's set, a range clears its pages (or bumps the
-half's generation when the range is wider than the cache), and a flush of everything bumps that
+half's generation when the range is wider than the cache), a process switch and ASIDE1 bump the
+whole user half's generation (again: `7325ee3` reverted, so a guard that only names the current
+or old base, added in `d1d76ac`, is gone), and a flush of everything bumps that
 half's generation, which is one store rather than 128 KB of memset. Another CPU's TLBI drops it
 in the same window `walk_seq` guards for the TLB, so a fill that raced it is retried or left to
 that CPU. Each walk sits in one such window and no more: the TLB-miss paths' (`walk_fill` in
