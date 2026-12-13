@@ -35,6 +35,15 @@ Every change keeps its original author in the git history.
   (`cancelShutDown` in `ios/Henge/SessionView.swift`).
 
 ### A minimized Mac shows its picture, and a swap changes its words and colours with its picture
+- Switching Macs snapped both titles again: the settled page runs under a cancelled
+  transaction (`.transaction { $0.animation = nil }`), which also stripped the
+  minimized row's blur-in, and the hero's title followed `chosen` at the tap — before
+  the flight had started covering the slot. Both are restored: `DeskTitleBlur`
+  restores the flight's own animation when a surrounding transaction cancelled it
+  (mid-flight only), so the row's title blurs in on `swapProgress` again; and the hero
+  again holds the leaving Mac's title and version until the flight is actually
+  running (`MacHero.leaving`), cutting to the new Mac's words in the same frame the
+  flying picture starts covering the slot — instantly, no fade.
 - The rows under Other Macs drew their saved picture only while a swap flight involved
   that Mac — at rest each row was the grey slot alone, so a minimized Mac showed no
   preview at all. A row now draws its Mac's picture at rest (`rowPicture` in

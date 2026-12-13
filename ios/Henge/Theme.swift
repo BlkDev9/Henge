@@ -667,6 +667,11 @@ struct DeskTitleBlur: ViewModifier {
             .blur(radius: reduceMotion ? 0 : 12 * (1 - progress))
             .opacity(progress)
             .animation(reduceMotion ? nil : DeskMotion.press, value: progress)
+            // Carried by the flight's own progress, not by this modifier's spring: a
+            // page that cancels its transaction (the settled page under a swap) must
+            // not be able to strip the animation the progress itself is already on —
+            // the swap *is* the animation, set with the flights in `switchTo`.
+            .transaction { if $0.animation == nil, progress > 0, progress < 1 { $0.animation = DeskMotion.switchFly } }
     }
 }
 
