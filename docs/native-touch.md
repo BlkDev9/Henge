@@ -27,19 +27,15 @@ unavailable.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
 The setting is saved. The virtual touchscreen needs Accessibility for
-**Henge Touch Agent**: the companion asks macOS to post input, which raises
-the prompt and lists the helper in System Settings › Privacy & Security ›
-Accessibility. macOS only raises that prompt when TCC can attribute the asking
-process, so the companion also opens the Accessibility pane itself -- if no
-prompt appeared, add the helper by hand there (+ › Henge Touch Agent). Until
-it is allowed the session stays in the wait -- Details shows "allow Henge
-Touch Agent in Accessibility", and touch starts by itself the moment the
-permission is granted; no Helper Update or toggle is needed.
-The USB fallback is not taken while the permission is pending: it is the path
-the desktop has never adopted, and its "no touch" would only bury the
-permission the session is asking for. Details reports connection failures and
-falls back to trackpad mode. A timeout is retried every two seconds; a failed
-setup is retried three times, and then the state stays put.
+**Henge Touch Agent**: posting input is the thing macOS gates, and it raises
+that prompt only when TCC can attribute the asking process -- a helper it has
+no record of gets no prompt at all and an empty pane in System Settings. The
+companion attempts the virtual device anyway, because that attempt is what
+raises the prompt where macOS will; when the permission is still not granted
+it says so once in helper.log and goes on with the USB touchscreen, which needs
+no permission of its own. Details reports connection failures and falls back to
+trackpad mode. A timeout is retried every two seconds; a failed setup is
+retried three times, and then the state stays put.
 
 ## Starting by itself
 

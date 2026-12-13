@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The start leaves from the hero's own place, with its corners, and the tab bar answers a finger
+- The start's flying preview read as a plain rectangle: its clip ran before an opaque blur, and
+  the blur filled the hero's rounded corners back in the moment the flight began. The blur is
+  inside the clip now, so the copy leaves with the picture's own 18-point corners and keeps
+  them all the way out (`ios/Henge/HengeApp.swift`).
+- A start brings Home to its top first, through the page's own scroll animation: the copy
+  leaves from the hero picture's rectangle in the window, and that rectangle is only there
+  while the page is not scrolled past it — scrolled down, the picture flew in from below the
+  fold. Whether the page moved at all is read off the page a frame later, so a page already at
+  its top starts its picture at once rather than waiting out a scroll that never happened
+  (`ios/Henge/HomeView.swift`).
+- The page behind the flying picture fades and settles a little smaller over the flight's own
+  run, with no blur: the blur moved the picture the copy had just left, which read as a cut
+  rather than one movement. The scale-down stays (`ios/Henge/HengeApp.swift`).
+- Pressing the pill of the page already on scrolls that page up to its title as well as popping
+  its stack, as pressing a tab does in iOS. Install takes the same token, and had none before
+  (`ios/Henge/HomeView.swift`, `ios/Henge/SettingsView.swift`, `ios/Henge/InstallView.swift`).
+- The tab bar's highlight is one capsule placed from the three pills' measured frames instead of
+  one carried by matched geometry: a drag across the bar rides the highlight between the two
+  pills the finger is between, the tab under it becomes the tab, and the whole bar comes up to
+  1.1 while the finger is on it (`ios/Henge/HengeApp.swift`).
+
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte
   offset at +0x80, and entries of {u16 tag, u16 words, u32 values[words]}. macOS 27.2's
@@ -195,17 +217,15 @@ Every change keeps its original author in the git history.
 - When the virtual device cannot run -- the activation refused, or the desktop
   would not take it -- the companion falls back to the USB touchscreen
   automatically, and helper.log names the path it took and why the other was
-  refused. The Accessibility permission is not one of these failures: the
-  companion asks macOS to post input, which raises the prompt and lists
-  **Henge Touch Agent** in System Settings › Privacy & Security ›
-  Accessibility -- the earlier check never asked, so the prompt was never
-  raised and the pane stayed empty. Until it is allowed the session stays in
-  the wait ("allow Henge Touch Agent in Accessibility" in Details), the USB
-  fallback is left out, and touch starts by itself the moment the permission
-  is granted. The USB path, its display-association negotiation and its
-  phases are unchanged (`tools/henge-touch-agent.swift`,
-  `tools/native-touch/SystemNativeTouchDevice.swift`,
-  `docs/native-touch.md`).
+  refused. The Accessibility permission the virtual device needs is no longer
+  one of these waits: posting input is what macOS gates, and it raises that
+  prompt only for a process TCC can attribute, so a Mac that does not offer the
+  prompt lists nothing in System Settings however long the session waits (a
+  build waiting there was reported as "no accessibility" for ever). The
+  companion attempts the virtual device once, says the permission is missing in
+  one helper.log line, and goes on with the USB touchscreen, which needs no
+  permission at all; Details reports what that path does
+  (`tools/henge-touch-agent.swift`, `docs/native-touch.md`).
 
 ### The tab highlight travels, and the pill rides the top bar's line
 - The tab pill's highlight is one capsule now, matched across the three: tapping another
