@@ -470,8 +470,13 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         hv_pvg_lite_set_model_display(builtin ? mpx_w : 0, builtin ? mpx_h : 0,
                                       builtin ? mmm_w : 0, builtin ? mmm_h : 0,
                                       builtin ? mcut_w : 0, builtin ? mcut_h : 0);
-        fprintf(stderr, "hengevm: display: %s (%s)\n",
-                builtin ? "built-in" : "external", model_id);
+        /* The panel's DisplayID with it: macOS matches the built-in panel's description
+           (the cut-out included) by that identity. The page's mode list is untouched,
+           so the resolution and the selected mode stay as they were. */
+        uint32_t panel_id = builtin ? hv_platform_model_display_id(model_id) : 0;
+        hv_pvg_lite_set_display_id(panel_id);
+        fprintf(stderr, "hengevm: display: %s (%s), DisplayID %#x\n",
+                builtin ? "built-in" : "external", model_id, panel_id);
     }
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
     if (dt_fixup_on) hv_dt_fixup_run();

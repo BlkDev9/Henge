@@ -184,6 +184,15 @@ static void test_model_display(void) {
     hv_platform_model_display(NULL, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
     CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
     hv_platform_model_display("Mac17,13", NULL, NULL, NULL, NULL, NULL, NULL); /* no pointers: safe */
+    /* The panel's DisplayID: a real panel of the same size supplies it; a screenless
+       Mac, the Neo (no notch) and anything unknown have none. */
+    CHECK(hv_platform_model_display_id("Mac17,13") == 0xa04e);
+    CHECK(hv_platform_model_display_id("Mac17,3") == 0xa052);
+    CHECK(hv_platform_model_display_id("Mac17,5") == 0);
+    CHECK(hv_platform_model_display_id("Mac13,1") == 0);
+    CHECK(hv_platform_model_display_id("Mac99,1") == 0);
+    CHECK(hv_platform_model_display_id(NULL) == 0);
+    CHECK(hv_platform_model_display_id("") == 0);
 }
 
 static void test_uuid_text(void) {

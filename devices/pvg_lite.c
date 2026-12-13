@@ -197,6 +197,36 @@ void hv_pvg_lite_set_model_display(uint32_t px_w, uint32_t px_h,
 
 void hv_pvg_lite_set_builtin_display(int builtin) { builtin_display = builtin; }
 
+static int legacy_display(HvPvgLite *p);
+
+/* The panel's DisplayID (hv_pvg_lite_set_display_id): the one attribute Henge writes to
+   the display page's tagged list. 0 = no list at all. */
+static uint32_t display_id;
+
+void hv_pvg_lite_set_display_id(uint32_t id) { display_id = id; }
+
+/* The display page's tagged attribute list: a count at +0x7c (the driver stops at 0x39
+   entries), the byte offset of the entries from the page's start at +0x80, and entries
+   of {u16 tag, u16 words, u32 values[words]}. createDisplayAttributes in macOS 27.2
+   walks that list (the page pointer is ivar +0x1fe8) and keeps each value in its own
+   ivar: tag 55 is DisplayID -- one word into +0x2f60, published as the
+   IOMobileFramebuffer property "DisplayID", the name macOS matches the built-in panel's
+   description, and the cut-out inside it, by. The mode list at +0x208/+0x210 is a
+   different table, so this leaves the resolution and the mode macOS chose alone.
+   setupSharedState (`str wzr, [x8, #0x7c]`) zeroes the count once, when the driver
+   starts, so the list is put back whenever it is missing. */
+static void display_attributes(HvPvgLite *p) {
+    if (!display_id || legacy_display(p)) return;
+    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+    if (!d || __atomic_load_n((uint32_t *)(d + 0x7c), __ATOMIC_ACQUIRE) == 1) return;
+    uint8_t *e = d + 0xc00;
+    *(uint16_t *)(e + 0) = 55; /* DisplayID */
+    *(uint16_t *)(e + 2) = 1;  /* one word */
+    *(uint32_t *)(e + 4) = display_id;
+    *(uint32_t *)(d + 0x80) = 0xc00;
+    __atomic_store_n((uint32_t *)(d + 0x7c), 1, __ATOMIC_RELEASE);
+}
+
 /* The built-in display's signals and the mode ladder are what the 27-era driver reads (they were
    decoded from macOS 27.2.1's kernelcache). The old one (macOS 14 Sonoma seen) reads the mode
    count and fits the panel to a mode it cannot scan out, which drew black regions and missing
@@ -289,12 +319,10 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
-    /* The built-in panel's cut-out (notch / Dynamic Island) is NOT on this page: the 27-era
-       driver reads no such field -- the earlier guess put it at +0xa10, but that is the
-       colour matrix's first word, and overwriting it with a pixel count corrupted the
-       matrix. Where the cut-out really comes from is the next boot's question (the
-       driver's own decode); the panel's size above is still what macOS works its
-       density and point size out from. */
+    /* The built-in panel's cut-out is not a page field of its own: macOS finds it in the
+       description of the panel whose DisplayID the attribute list names, so the list
+       below carries that identity. (+0xa10 is the colour matrix's first word, not a
+       cut-out: overwriting it corrupted the matrix.) */
     d[0xa73] = 1;
     PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */
@@ -302,6 +330,7 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
 #undef PUT32
 #undef PUTF
+    display_attributes(p);
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
@@ -905,6 +934,7 @@ uint64_t hv_pvg_lite_refresh(HvPvgLite *p) { return p ? vblank(p) : 0; }
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    display_attributes(p); /* the driver's start clears the count: put the list back */
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;

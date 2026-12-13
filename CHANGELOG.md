@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The built-in panel has a DisplayID
+- The display page carries a tagged attribute list: a count at +0x7c, the entries' byte
+  offset at +0x80, and entries of {u16 tag, u16 words, u32 values[words]}. macOS 27.2's
+  `createDisplayAttributes` walks it from the page pointer and keeps each value in its own
+  ivar; tag 55 is `DisplayID` (+0x2f60), published as the IOMobileFramebuffer property of
+  that name — the identity macOS matches the built-in panel's description, and the cut-out
+  inside it, by. Henge wrote no entry, so the guest had no DisplayID at all.
+- A model with its own screen now writes that one entry (`devices/pvg_lite.c`), with the
+  DisplayID of a real panel of the same size (`hv_platform_model_display_id` in
+  `devices/platform.c`: 0xa04e, the 14-inch PROLED XDR panel of a Mac14,5; 0xa052, the
+  13.6-inch Liquid Retina of a Mac14,2). The mode list at +0x208/+0x210 is a separate
+  table: the resolution and the selected mode do not change.
+- `setupSharedState` zeroes the count once, when the driver starts; the device's poll puts
+  the list back if it is missing. The old driver (macOS 14 seen) reads no list, so it keeps
+  none.
+- `tests/test_pvg_mapper.c` checks the entry, its offset and that the mode ladder stays;
+  `tests/test_platform.c` checks the two panel IDs.
+
 ### The power button reaches macOS again
 - Shut Down's press was a 150 ms pulse on PL061 pin 3. An emulated Mac can take longer
   than that to run its interrupt handler, so it read the line after the press had ended

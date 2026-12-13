@@ -82,6 +82,12 @@ void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h
                                uint32_t *mm_w, uint32_t *mm_h,
                                uint32_t *cutout_w, uint32_t *cutout_h);
 
+/* The DisplayID of the panel a model identifier ships with: the identifier macOS
+   matches the built-in panel's description (and the cut-out inside it) by. A real
+   panel of the same size supplies it (see devices/platform.c). 0 for a model with
+   no panel of its own and for a panel not on that list. */
+uint32_t hv_platform_model_display_id(const char *model);
+
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);
 
