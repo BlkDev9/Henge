@@ -30,11 +30,14 @@ static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32], want_soc[32], want_board[16];
 /* The model's own panel display identity for /product (set in start from the
    chosen model, via hv_platform_model_display): the cut-out height in points
-   (island-notch-location), the panel's native height in pixels
-   (artwork-device-subtype: 1986 on the 14-inch trees, 2266 on the 16-inch),
-   and whether the panel has a cut-out at all. Zero height: no display
-   identity is written -- the panel has no camera housing. */
-static uint32_t want_island_pt, want_subtype;
+   (island-notch-location) and whether the panel has one at all. Zero height:
+   no display identity is written -- the panel has no camera housing.
+   The three keys 887aba6 added (artwork-device-subtype, artwork-scale-factor,
+   front-cam-offset-from-center) are NOT written any more, in place or inserted:
+   76ed1f5 removed the insert and 27 still panicked, with the scan showing it
+   had patched nothing before the panic, so the remaining in-place writes from
+   that commit go too. They stay out until a 27 boot is clean without them. */
+static uint32_t want_island_pt;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -242,16 +245,14 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
 
 /* The chosen model's display identity, written into /product's own properties
    only where the firmware's tree already carries those slots. Nothing is
-   inserted: growing a live ADT by about 296 bytes while iBootStage1 walks
-   it panics macOS 27. The values are a real Mac17,13's, read from `DeviceTree.k114sap`
+   inserted, and the three keys 887aba6 added are not written at all (see
+   want_island_pt above): removing the insert in 76ed1f5 did not stop the
+   macOS 27 iBootStage1 panic, whose log shows no patch before it. The values
+   still written are a real Mac17,13's, read from `DeviceTree.k114sap`
    in macOS 27.2.1: partially-occluded-display = 1 (the camera housing the menu
    bar wraps and the Dynamic Island sits in), has-round-cornered-mac-display = 1,
-   oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel,
-   artwork-device-subtype = the panel's native height in pixels (1986 here),
-   artwork-scale-factor = 2, and front-cam-offset-from-center, the 20-byte blob
-   every 2026 Mac tree carries. Those three are the rest of the /product
-   identity UniXNU's macOS profile boots with (Jakjjeong's UniXNU-gts8wifi);
-   with only the first four the guest drew the generic menu bar.
+   oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel.
+   Those four predate 887aba6 and booted before it.
    macOS reads these for the taller menu bar and the island; the display page
    carries no such field (see docs/architecture.md). The iPhone's own island
    keys (island-notch-location, thin-bezel, display-corner-radius, from
@@ -270,24 +271,6 @@ static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) 
          !strcmp(name, "supports-burnin-mitigation")) && len >= 4) {
         if (le32(data) == 1) return 0;
         put_le32(data, 1);
-        return 1;
-    }
-    if (!strcmp(name, "artwork-device-subtype") && want_subtype && len >= 4) {
-        if (le32(data) == want_subtype) return 0;
-        put_le32(data, want_subtype);
-        return 1;
-    }
-    if (!strcmp(name, "artwork-scale-factor") && len >= 4) {
-        if (le32(data) == 2) return 0;
-        put_le32(data, 2);
-        return 1;
-    }
-    if (!strcmp(name, "front-cam-offset-from-center") && len >= 20) {
-        static const uint8_t want[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                         0x00, 0x00, 0x00, 0x00};
-        if (!memcmp(data, want, 20)) return 0;
-        memcpy(data, want, 20);
         return 1;
     }
     if (!strcmp(name, "island-notch-location") && len >= 4) {
@@ -752,7 +735,6 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = want_soc[0] = want_board[0] = 0;
     want_island_pt = 0;
-    want_subtype = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     cpus_logged = 0;
@@ -802,13 +784,11 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
        cut-out height in points stays the island-notch-location value an
        iPhone-shaped tree expects. Only a model with a cut-out gets them. */
     if (want_model[0]) {
-        uint32_t px_w = 0, px_h = 0, mm_w = 0, mm_h = 0, cut_w = 0, cut_h = 0;
-        hv_platform_model_display(want_model, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
-        (void)px_w; (void)mm_w; (void)mm_h;
-        if (cut_h && cut_w) {
+        uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
+        hv_platform_model_display(want_model, &cpx_w, &cpx_h, &cmm_w, &cmm_h, &cut_w, &cut_h);
+        (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
+        if (cut_h && cut_w)
             want_island_pt = (cut_h + 1) / 2;
-            want_subtype = px_h; /* artwork-device-subtype: the panel height in pixels */
-        }
     }
     active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt || have_identity;
     if (active) {

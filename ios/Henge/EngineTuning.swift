@@ -82,8 +82,8 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Memory and TLB", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
-                 detail: "A TLB miss asks a per-CPU cache of the walks it already did, instead of reading four descriptors through the guest's page tables again. Off, every miss walks. Useful for telling a translation problem from the cache's answer.",
-                 on: "1", off: "0", defaultOn: true),
+                 detail: "Off by default: macOS 27 panics in iBootStage1 since this cache landed, before any device-tree patch. On, a TLB miss asks a per-CPU cache of the walks it already did; off, every miss walks the guest's tables again. A boot with it on that still panics clears the cache; a boot with it off that stops panicking names it.",
+                 on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_RECHECK", title: "Exact check for a page's last 15 bytes",
                  detail: "Generates a byte-exact check for accesses near a page's end. Off, those accesses are handled by the helper instead.",
                  on: "1", off: "0", defaultOn: false),
