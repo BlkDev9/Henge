@@ -17,6 +17,10 @@ enum Desk {
     static let warn = tone(light: (184, 119, 0), dark: (255, 188, 46))
     static let bad = tone(light: (210, 56, 43), dark: (255, 122, 112))
     static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.1) : UIColor(white: 0, alpha: 0.1) })
+    /// The tab pill's shade over its thin material: a grey in the light appearance, so the
+    /// pill stands off the white page. Dark needs none: the material is already lighter
+    /// than the black page.
+    static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.45, alpha: 0.22) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -122,21 +126,23 @@ extension Desk {
         }
         return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
     }
-    /// The accent for tints and text: lighter on the dark page, deeper on the light one,
-    /// in the glow's hue — a plain grey when the glow names no hue.
+    /// The accent for tints and text: light on the dark page, deep on the light one, in the
+    /// glow's hue — a plain grey when the glow names no hue. The light value used to keep
+    /// almost the dark one's brightness, so accent text, the chosen tab's label and the
+    /// buttons' labels sat pale on the pale page and could not be read.
     static var accentLight: Color {
         let parts = DeskGlow.parts(in: DeskGlow.shared.color)
         if parts.saturation < 0.12 {
             return Color(UIColor { style in
                 style.userInterfaceStyle == .dark
                     ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
-                    : UIColor(hue: 0, saturation: 0, brightness: 0.55, alpha: 1)
+                    : UIColor(hue: 0, saturation: 0, brightness: 0.45, alpha: 1)
             })
         }
         return Color(UIColor { style in
             style.userInterfaceStyle == .dark
                 ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
-                : UIColor(hue: parts.hue, saturation: 0.87, brightness: 0.92, alpha: 1)
+                : UIColor(hue: parts.hue, saturation: 0.9, brightness: 0.52, alpha: 1)
         })
     }
     /// The accent washed, as the cards' tints take it.
@@ -226,10 +232,19 @@ struct DeskButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 19, weight: .bold))
-            .foregroundStyle(enabled ? Color.white : Desk.dim)
+            // The tab pill's palette: the material of the floating bar, a tint of the accent
+            // behind it, and the light accent for the label instead of white.
+            .foregroundStyle(enabled ? Desk.accentLight : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
-            .background(enabled ? Desk.accent : Desk.raised, in: shape)
+            .background {
+                if enabled {
+                    shape.fill(Desk.accent.opacity(0.24))
+                        .background(.thinMaterial, in: shape)
+                } else {
+                    shape.fill(Desk.raised)
+                }
+            }
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
@@ -291,7 +306,9 @@ struct DeskToolButtonStyle: ButtonStyle {
 struct ActivityWheel: UIViewRepresentable {
     func makeUIView(context: Context) -> UIActivityIndicatorView {
         let wheel = UIActivityIndicatorView(style: .large)
-        wheel.color = UIColor.label // the accent stays out of it: a plain indicator over the wash
+        // The overlay is always dark now (StatusOverlay sets the dark appearance), and a
+        // plain indicator over the wash stays white in either app appearance.
+        wheel.color = .white
         wheel.hidesWhenStopped = false
         wheel.startAnimating()
         return wheel
@@ -307,14 +324,20 @@ struct ActivityWheel: UIViewRepresentable {
 struct StatusOverlay: View {
     var danger = false
     var title: String
+    /// The title's own type: the boot's veil takes a smaller, heavier one than the setup
+    /// screens' 34 point heading.
+    var titleFont: Font = .system(size: 34, weight: .medium)
     var subtext: String? = nil
     /// How far the stack sits above the middle. The session's stopped-Mac card takes the
     /// centre, so the boot's error line lifts above it; the JIT status stays centred.
     var lift: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            // A light page under the wash leaves grey behind black text: light mode takes a
+            // deeper wash, and the overlay always draws with the dark appearance's colours.
+            Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
             VStack(spacing: 24) {
                 if danger {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -325,13 +348,15 @@ struct StatusOverlay: View {
                 }
                 VStack(spacing: 9) {
                     Text(title)
-                        .font(.system(size: 34, weight: .medium))
+                        .font(titleFont)
                         .foregroundStyle(Desk.text)
                         .multilineTextAlignment(.center)
                     if let subtext {
                         Text(subtext)
                             .font(.system(size: 17))
-                            .foregroundStyle(Desk.dim)
+                            // A white overlay at 70%, not the page's grey: over the wash the
+                            // line should read as a dimmed copy of the title.
+                            .foregroundStyle(.white.opacity(0.7))
                             .multilineTextAlignment(.center)
                     }
                 }
@@ -339,7 +364,11 @@ struct StatusOverlay: View {
             .padding(.horizontal, 40)
             .offset(y: -lift)
         }
+        .environment(\.colorScheme, .dark)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The wash covers the status bar and home-indicator strips too: kept in the safe
+        // area, it left those strips at the page's own black while the rest was dimmed.
+        .ignoresSafeArea()
     }
 }
 

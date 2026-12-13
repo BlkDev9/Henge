@@ -994,10 +994,16 @@ void hv_vm_mouse_move(int dx, int dy) {
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
 
-/* The Mac's power button: PL061 pin 3, which is what QEMU's vmapple wires and what macOS's
-   platform driver treats as the power key. A press asks macOS to shut down and lets it close its
-   apps and flush its disks itself; cutting the machine's power at once is what leaves the next
-   start reporting an unexpected shutdown. The pin is released 150 ms later, as a real short press. */
+/* The Mac's power button: PL061 pin 3, which is what QEMU's vmapple wires, and pin 6, which is
+   the line Virtualization.framework's own device tree names as the key. Only a line the guest
+   enabled an interrupt for can raise one, so pressing both costs nothing. A press asks macOS to
+   shut down and lets it close its apps and flush its disks itself; cutting the machine's power at
+   once is what leaves the next start reporting an unexpected shutdown.
+
+   The press stays high until the guest reads the line (pl061.c), as Firecracker's power button
+   does. A fixed short pulse was gone before an emulated Mac had run its interrupt handler, so
+   macOS never saw a press at all. The release after 3 s is a fallback, and lets a second press
+   raise a new edge if the first one was missed. */
 int hv_vm_power_button(void) {
     if (!machine_created || !board.gpio || !machine_running) return -1;
     /* From here a debugger trap is a panic during an asked-for shutdown: the guest trap gives up in
@@ -1005,11 +1011,13 @@ int hv_vm_power_button(void) {
     hv_machine_power_off_asked(&m);
     hv_dev_lock(&m);
     hv_pl061_set_input(board.gpio, 3, 1);
+    hv_pl061_set_input(board.gpio, 6, 1);
     hv_dev_unlock(&m);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (!machine_created || !board.gpio || !machine_running) return;
         hv_dev_lock(&m);
         hv_pl061_set_input(board.gpio, 3, 0);
+        hv_pl061_set_input(board.gpio, 6, 0);
         hv_dev_unlock(&m);
     });
     return 0;

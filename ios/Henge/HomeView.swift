@@ -14,8 +14,6 @@ struct HomeView: View {
     /// The Mac whose picture is flying to the screen, or the one a session is running:
     /// its hero slot holds empty for the while.
     let zoomingID: UUID?
-    /// The namespace the flying picture and the hero's are matched under.
-    let bootNS: Namespace.ID
     @Binding var tab: RootView.Tab
     /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top.
     let popToken: Int
@@ -48,8 +46,10 @@ struct HomeView: View {
                     header
                     notices
                     if let mac {
+                        // Choosing another Mac swaps the hero at once: no blur runs after
+                        // the choice with the new data already behind it.
                         VStack(spacing: 14) {
-                            MacHero(mac: mac, zoomingID: zoomingID, bootNS: bootNS,
+                            MacHero(mac: mac, zoomingID: zoomingID,
                                     jitReady: jitReady, start: { start(mac) },
                                     turnOnJIT: { jit.enable() },
                                     jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
@@ -258,8 +258,6 @@ private struct MacHero: View {
     let mac: VirtualMac
     /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
     let zoomingID: UUID?
-    /// The namespace the flying picture and this one are matched under.
-    let bootNS: Namespace.ID
     let jitReady: Bool
     let start: () -> Void
     let turnOnJIT: () -> Void
@@ -359,17 +357,23 @@ private struct MacHero: View {
     private var previewPicture: some View {
         let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
         let average = image.flatMap { $0.cgImage }.flatMap { MacPreview.average(colorIn: $0) } ?? Desk.glow
-        return ZStack {
-            Desk.raised.opacity(0.5)
-            if let image {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
-            } else {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(Desk.faint)
+        // The slot's shape, not the picture's: a frame saved before the Screen card changed
+        // the Mac's shape fills this slot, and left to size the hero it pushed the card past
+        // the section when the old shape overflowed the new one.
+        return Color.clear
+            .aspectRatio(mac.aspect, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    Desk.raised.opacity(0.5)
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .font(.system(size: 46, weight: .light))
+                            .foregroundStyle(Desk.faint)
+                    }
+                }
             }
-        }
-        .aspectRatio(mac.aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
@@ -380,13 +384,18 @@ private struct MacHero: View {
             if !DeskGlow.throwsNoLight(average) {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .fill(average.opacity(0.2))
-                    .blur(radius: 34)
+                    .blur(radius: 52)
                     .padding(-24)
             }
         }
-        // A start's flying picture is matched to this one: the copy at the root takes this
-        // place's geometry and grows to the screen from it.
-        .matchedGeometryEffect(id: "boot preview", in: bootNS)
+        // The start's flying copy leaves from exactly this rectangle (RootView reads the
+        // preference): the same picture at the same corner radius, nothing re-laid out.
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: PreviewFrameKey.self,
+                                       value: [mac.id: proxy.frame(in: .global)])
+            }
+        }
         .accessibilityHidden(true)
         .task(id: "\(mac.id)-\(previewStamp)") {
             // The same light drives the app's accent: record it, so every page and the next

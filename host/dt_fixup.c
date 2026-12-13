@@ -31,7 +31,7 @@ static char want_name[32], want_model[32], want_soc[32], want_board[16];
 /* The model's own panel display identity for /product (set in start from the
    chosen model, via hv_platform_model_display): the cut-out height in points
    (island-notch-location) and whether the panel has one at all. Zero height:
-   no island properties are written. */
+   no display identity is written -- the panel has no camera housing. */
 static uint32_t want_island_pt;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
@@ -84,6 +84,10 @@ static uint32_t be32(const uint8_t *p) {
 static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
+
+/* adt_find_node reads a child's name. Declared here so that call never sees an
+   implicit declaration, whatever order the two functions keep below. */
+static const char *adt_node_name(const uint8_t *p, uint64_t avail);
 
 /* A flattened device tree (v17 header), whole within avail. */
 static int is_dtb(const uint8_t *b, uint64_t avail) {
@@ -232,20 +236,31 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
 /* The chosen model's display identity, written into /product's own properties
    when the firmware's tree carries them (and inserted when it does not, in an
    ADT -- an FDT has no room to insert, so there only existing slots are
-   rewritten). On a real notched Mac these live in the product node as u32s:
-   island-notch-location (the cut-out height in points), thin-bezel (1: the
-   thin bezels of such a panel), and display-corner-radius (eight bytes:
-   u32 55, u32 1 -- the 55 pt top-corner radius UniXNU's D94AP profile carries
-   from a real iPhone tree, and the value a real Mac's ioreg shows). macOS reads
-   them for the taller menu bar / Dynamic Island; the display page carries no
-   such field (see docs/architecture.md). Only a model with a cut-out gets
-   them; a panel without one (the Neo) keeps the tree as written. */
+   rewritten). The values are a real Mac17,13's, read from `DeviceTree.k114sap`
+   in macOS 27.2.1: partially-occluded-display = 1 (the camera housing the menu
+   bar wraps and the Dynamic Island sits in), has-round-cornered-mac-display = 1,
+   oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel.
+   macOS reads these for the taller menu bar and the island; the display page
+   carries no such field (see docs/architecture.md). The iPhone's own island
+   keys (island-notch-location, thin-bezel, display-corner-radius, from
+   UniXNU's D94AP profile) are rewritten too when a tree already has them, but
+   nothing inserts them: macOS never reads them for the island, and the ADT's
+   slack fits the Mac's four. Only a model with a cut-out gets them; a panel
+   without one (the Neo) keeps the tree as written. */
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
 }
 
 static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) {
     if (!want_island_pt) return 0;
+    if ((!strcmp(name, "partially-occluded-display") ||
+         !strcmp(name, "has-round-cornered-mac-display") ||
+         !strcmp(name, "oled-display") ||
+         !strcmp(name, "supports-burnin-mitigation")) && len >= 4) {
+        if (le32(data) == 1) return 0;
+        put_le32(data, 1);
+        return 1;
+    }
     if (!strcmp(name, "island-notch-location") && len >= 4) {
         if (le32(data) == want_island_pt) return 0;
         put_le32(data, want_island_pt);
@@ -290,7 +305,6 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
    board and product entries. Returns bytes consumed, 0 on error.
    apply=0 only measures the node: the same walk checks a candidate root before
    anything is written to it. */
-static const char *adt_node_name(const uint8_t *p, uint64_t avail);
 static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, int apply, int parent_is_product) {
     if (depth > 64 || avail < 8) return 0;
     uint32_t nprop = le32(p), nchild = le32(p + 4);
@@ -349,9 +363,11 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        after its last property, moving its children along in the grow slack
        the same way a grown value does. The node's prop_count rises to match,
        and the walk's returned size grows with it, so the published length
-       follows (patch_final republishes it). */
+       follows (patch_final republishes it). The Mac's occlusion key goes
+       first: it is the one that turns the tall menu bar and the island on. */
     if (apply && parent_is_product && want_island_pt && grow_root) {
-        static const char *const names[] = {"island-notch-location", "thin-bezel", "display-corner-radius"};
+        static const char *const names[] = {"partially-occluded-display", "has-round-cornered-mac-display",
+                                            "oled-display", "supports-burnin-mitigation"};
         uint64_t at = (uint64_t)(p - grow_root);
         for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
             const char *nm = names[k];
@@ -365,15 +381,13 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             if (have) continue;
             uint32_t vsz = strcmp(nm, "display-corner-radius") ? 4 : 8;
             uint64_t need = 36 + ((vsz + 3) & ~3u);
-            if (at + off + need > grow_span || grow_span + need > grow_room) continue;
+            if (at + off > grow_span || grow_span + need > grow_room) continue;
             memmove(p + off + need, p + off, grow_span - (at + off));
             uint8_t *slot = p + off;
             memset(slot, 0, 32);
             memcpy(slot, nm, strlen(nm));
             put_le32(slot + 32, vsz);
-            if (!strcmp(nm, "island-notch-location")) put_le32(slot + 36, want_island_pt);
-            else if (!strcmp(nm, "thin-bezel")) put_le32(slot + 36, 1);
-            else { put_le32(slot + 36, 55); put_le32(slot + 40, 1); }
+            put_le32(slot + 36, 1); /* all four display identity values are 1 */
             put_le32(p, nprop + 1);
             nprop++;
             off += need;
@@ -381,7 +395,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             (*changed)++;
             if (!diag) {
                 diag = 1;
-                fprintf(stderr, "hengevm: device tree: /product gains %s (island at %u pt)\n", nm, want_island_pt);
+                fprintf(stderr, "hengevm: device tree: /product gains %s\n", nm);
             }
         }
     }
@@ -654,11 +668,10 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the board slot; leaving it\n", board_id);
         else snprintf(want_board, sizeof want_board, "%s", board_id);
     }
-    /* The model's panel cut-out, in points, for /product's island-notch-location:
-       the cut-out height in native pixels at the panel's 2x (64 px = 32 pt on the
-       14-inch; the measured safe-area top is 38 pt by the same accounting -- the
-       island property the D94AP profile carries is 144 on a 2868-tall phone
-       panel, i.e. its notch height in points). Only a notched model gets it. */
+    /* The model's panel cut-out: a panel with one gets /product's display
+       identity (the Mac's partially-occluded-display and the rest), and the
+       cut-out height in points stays the island-notch-location value an
+       iPhone-shaped tree expects. Only a model with a cut-out gets them. */
     if (want_model[0]) {
         uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
         hv_platform_model_display(want_model, NULL, NULL, NULL, NULL, &cut_w, &cut_h);
@@ -711,14 +724,27 @@ static int in_tracked_adt(uint64_t hoff) {
     return 0;
 }
 
+/* The slack a tree may grow into: the 64 bytes a longer serial needs, and up to
+   160 more only where the firmware left zeros after the published length (its
+   tree buffer is page-padded). A nonzero byte past the tree may be another
+   structure, so the growth stops there. 160 fits the four display identity
+   properties /product gains. */
+static uint64_t room_after(uint64_t off, uint64_t len) {
+    uint64_t room = 64, cap = 160;
+    while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
+    return room;
+}
+
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
         uint64_t span = final_span;
         /* Published length plus the slack a grown value needs: a slot iBoot made
-           eight bytes wide holds the full serial only if the tree may grow. */
-        uint64_t bound = (final_len > final_span ? final_len : final_span) + 64;
+           eight bytes wide holds the full serial only if the tree may grow, and
+           /product takes its display identity from the same slack. */
+        uint64_t base = final_len > final_span ? final_len : final_span;
+        uint64_t bound = base + room_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
         int ch = adt_patch(ram + final_off, bound, bound, &span);
         if (ch < 0) return 0;
@@ -748,7 +774,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     } else {
         /* Room past the published length: a short slot (the eight-byte serial) grows
            into the buffer's slack, and patch_final publishes the longer length. */
-        uint64_t room = len + 64;
+        uint64_t room = len + room_after(offset, len);
         if (room > ram_size - offset) room = ram_size - offset;
         int ch = adt_patch(b, room, room, &span);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */

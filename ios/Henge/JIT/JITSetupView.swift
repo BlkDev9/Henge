@@ -36,7 +36,7 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
-        .blur(radius: jit.busy ? 24 : 0)
+        .blur(radius: jit.busy ? 40 : 0)
         .overlay {
             // The helper's connection can hold the app still for seconds while the debugger
             // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
@@ -48,7 +48,9 @@ struct JITSetupFlow: View {
                     .transition(.opacity)
             }
         }
-        .animation(DeskMotion.panel, value: jit.busy)
+        // An ease, not the shared spring: a spring overshoots a blur's radius at the end
+        // of the fade, and the page behind the walkthrough bands as it settles back.
+        .animation(.easeInOut(duration: 0.35), value: jit.busy)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
             case .success(let url): jit.importPairingFile(url)

@@ -126,6 +126,16 @@ outside anything the host can set — the panel cut-out values in `devices/platf
 are kept for that step; nothing writes them to the page, deliberately, since every
 page offset is now accounted for.
 
+That last step is reachable after all, from the product node: a real Mac17,13's tree
+(`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera
+housing the menu bar wraps and the island sits in — with `has-round-cornered-mac-display`,
+`oled-display` and `supports-burnin-mitigation` at 1 beside it. `/product` is the host's to
+write, and `host/dt_fixup.c` sets those four for a model with a cut-out; the iPhone keys it
+used to insert are not read by macOS for the island. The final ADT's published slack is 64
+bytes, which fits one 4-byte property, so `room_after` takes up to 160 bytes from the zero
+padding past the tree (stopping at the first nonzero byte), and
+`partially-occluded-display` is inserted first.
+
 ## The trackpad
 
 The device's screen is the Mac's trackpad. It is presented to the guest as a

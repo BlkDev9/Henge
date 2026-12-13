@@ -1191,6 +1191,17 @@ int main(void) {
     check("gpio edge raises SPI 5", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 1);
     wr32(VMAPPLE_GPIO + 0x41c, 1u << 3);
     check("gpio interrupt cleared", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 0);
+    /* A press is held until the guest reads the line: a guest that looks after its
+       interrupt, long after a fixed pulse would have ended, still sees the press. */
+    hv_pl061_set_input(board.gpio, 3, 1);
+    check("gpio held press reads high", rd32(VMAPPLE_GPIO + (1u << 3 << 2)), 1u << 3);
+    check("gpio held press ends after the read", rd32(VMAPPLE_GPIO + (1u << 3 << 2)), 0);
+    /* Virtualization.framework's own tree names pin 6 as the key; the host presses it too. */
+    wr32(VMAPPLE_GPIO + 0x40c, 1u << 6);
+    wr32(VMAPPLE_GPIO + 0x410, 1u << 6);
+    hv_pl061_set_input(board.gpio, 6, 1);
+    check("gpio pin 6 reads high", rd32(VMAPPLE_GPIO + (1u << 6 << 2)), 1u << 6);
+    check("gpio pin 6 ends after the read", rd32(VMAPPLE_GPIO + (1u << 6 << 2)), 0);
     test_guest_programs();
     test_gic_routing();
     test_gic_private_sources();

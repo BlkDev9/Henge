@@ -137,6 +137,7 @@ static void test_model_choice(void) {
     CHECK(hv_platform_model(&id, "Mac17,13"));
     CHECK(!strcmp(id.model, "Mac17,13"));
     CHECK(!strcmp(id.product_name, "MacBook Pro 14-inch"));
+    CHECK(!strcmp(id.board_id, "K114sAP")); /* the 2026 14-inch PROLED XDR board */
     CHECK(id.soc_name[0]); /* the profile names the chip; the config region reads it */
     CHECK(hv_platform_model(&id, "Mac17,5"));
     CHECK(!strcmp(id.model, "Mac17,5"));

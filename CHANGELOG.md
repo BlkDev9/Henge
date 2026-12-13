@@ -6,15 +6,91 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The power button reaches macOS again
+- Shut Down's press was a 150 ms pulse on PL061 pin 3. An emulated Mac can take longer
+  than that to run its interrupt handler, so it read the line after the press had ended
+  and macOS never saw one — the guest never began a clean shutdown. The line now stays
+  high until the guest reads the data register, as Firecracker's power button does, with
+  a 3-second fallback (`devices/pl061.c`, `host/vm.c`).
+- The host also presses pin 6: Virtualization.framework's own device tree names that line
+  as the key, while QEMU's vmapple names pin 3. Only a line the guest enabled an
+  interrupt for can raise one, so pressing both costs nothing (`host/vm.c`).
+- `tests/test_devices.c` covers a held press ending with the guest's read, and the press
+  on pin 6.
+
+### The boot veil arrives and leaves on its own, and Shut Down during a start just stops the Mac
+- The boot's status line now rises and fades in like the Home page (98 % to full, the
+  shared appear spring), and fades out before the Mac's first frame fades in, so the two
+  never crossfade over each other. Its title is 32 point semibold instead of 34 medium
+  (`ios/Henge/SessionView.swift`, `ios/Henge/Theme.swift`).
+- Shut Down while the Mac is still starting ends it at once, with no question: the guest
+  has no apps to close and does not answer its power button yet. The engine, not the
+  view's polled state, decides whether a Mac was running (`ios/Henge/SessionView.swift`).
+- When every CPU is off but the engine still reports it running, the shutdown card ends
+  after two seconds and cuts the power, instead of waiting out the 90 seconds
+  (`ios/Henge/SessionView.swift`).
+- A stopped Mac no longer springs the whole session: the stopped card carries its own
+  animation, so the screen's frame and the veil do not move with it
+  (`ios/Henge/SessionView.swift`).
+- The JIT overlay's blur fades with an ease instead of the shared spring, whose overshoot
+  banded the page's gradients as the radius settled (`ios/Henge/HengeApp.swift`,
+  `ios/Henge/JIT/JITSetupView.swift`).
+- The start's flying preview grows faster (0.4 s) and eases in and out; the black rises
+  with it sooner, and the session takes over at 640 ms (`ios/Henge/HengeApp.swift`).
+
+### A notched Mac's product node carries what macOS draws the island from
+- The display identity Henge wrote into `/product` was the iPhone's
+  (`island-notch-location`, `thin-bezel`, `display-corner-radius`, from UniXNU's D94AP
+  profile). macOS does not read those for the island. A real Mac17,13's product node
+  (`DeviceTree.k114sap`, macOS 27.2.1) carries `partially-occluded-display = 1` — the
+  camera housing the menu bar wraps and the Dynamic Island sits in — with
+  `has-round-cornered-mac-display`, `oled-display` and `supports-burnin-mitigation` at 1
+  (`host/dt_fixup.c`). A model with a cut-out now gets those four, the occlusion key first;
+  the iPhone keys are rewritten only where a tree already has them.
+- Only one property could ever land: the final ADT's published slack is 64 bytes, which
+  fits one 4-byte property, and the insert also refused a `/product` that is the tree's
+  last node. `room_after` takes up to 160 bytes — the four properties — from the zero
+  padding after the published length, and stops at the first nonzero byte
+  (`host/dt_fixup.c`).
+- Mac17,13 is the 2026 14-inch PROLED XDR M5 Pro, and its own tree names the board
+  `K114sAP` — not the notched 2025 14-inch `J714sap` it claimed (`devices/platform.c`).
+- The tests cover the four keys, their order, and a model with no cut-out; the panel and
+  board tests cover `K114sAP` (`tests/test_dt_fixup.c`, `tests/test_platform.c`). Not run
+  against a guest: a boot's log should say `/product gains partially-occluded-display`,
+  and the taller bar with the island is the check.
+
+### The action buttons take the tab pill's palette, and the tab pages come up whole
+- `DeskButtonStyle` — Start, Resume, Install, Download and Install, Turn On JIT, Back — takes the
+  tab pill's palette: a thin-material background, a 24% accent tint, and `Desk.accentLight` for
+  the label instead of white on solid blue (`ios/Henge/Theme.swift`).
+- A tab's page comes up from 98 % again as it fades in, anchored at its bottom instead of its
+  top: anchored at the top, the scale pulled the page's bottom edge up for the whole spring,
+  and the bottom of the interface was missing until the animation ended
+  (`ios/Henge/HengeApp.swift`).
+- The scroll edge under the tab pill is the page's gradient alone. Its variable blur is gone,
+  and with it the helper that drew it (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- `Desk.accentLight` keeps its light value on the dark page and goes deep on the light one,
+  so accent text, the chosen tab's label and the buttons' labels read on the pale page
+  instead of nearly matching it (`ios/Henge/Theme.swift`).
+- `host/dt_fixup.c` declares `adt_node_name` with the helpers at the top, so the new
+  `createDisplayAttributes` walk can call it before its definition and the build passes.
+
 ### Starting a Mac zooms the hero's preview to the screen
 - Starting a Mac covered the page with a fullscreen opening before anything moved — it
   killed the page behind it. The opening is the launcher's now
   (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`): the page blurs out and scales
   down, and the hero's preview flies from its own place in the card — same picture, same
-  corner radius, matched geometry — to cover the screen, blurring into black on the way.
+  corner radius — to cover the screen, blurring into black on the way.
   Then the session takes over, black, and "Mac is starting" appears over it — the subtext
   about CPUs working is gone. Without a preview to fly, or with Reduce Motion, the session
-  opens at once. The page unblurs as the session closes over it.
+  opens with its own blur-in. The page unblurs as the session closes over it.
+- The flying copy is the hero picture's measured rectangle in the window, and it keeps its
+  own aspect as it grows until it covers the screen; its blur and a black over it rise as
+  it lands, and the session appears under the black with no crossfade of its own. The old
+  copy re-laid itself out inside a full-screen frame, and a second movement came in from
+  the screen's left (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
+- Choosing another Mac swaps the hero at once. The blur-out started after the choice, so
+  the new data had already changed behind it (`ios/Henge/HomeView.swift`).
 - The boot framebuffer picture (which only ever held the progress bar) and the fake Apple
   logo over it are gone (`ios/Henge/BootDisplay.swift`). When the GPU draws its first
   frames, the veil and the screen fade over each other into the live Mac, with no cut
