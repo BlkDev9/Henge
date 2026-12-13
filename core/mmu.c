@@ -36,7 +36,32 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+/* r, w and x at the EL asked about, from what was found, and the fault they leave the access
+   with. A walk and a walk-cache hit both come here, so a hit answers exactly as the walk did: the
+   EL asked about and PAN are the caller's, and change without the mapping changing. */
+static void walk_perms(HvCpu *cpu, HvWalk *out, int el, HvAccess acc) {
+    int el0_access = (out->ap & 1) && !(out->ap_table & 1);
+    int read_only = (out->ap & 2) || (out->ap_table & 2);
+    if (el == 0) {
+        out->r = (uint8_t)el0_access;
+        out->w = (uint8_t)(el0_access && !read_only);
+        out->x = (uint8_t)!out->uxn;
+    } else {
+        int pan = (cpu->pstate_extra & HV_PSTATE_PAN) && el0_access;
+        out->r = (uint8_t)!pan;
+        out->w = (uint8_t)(!pan && !read_only);
+        /* EL1 never executes what EL0 can write. */
+        out->x = (uint8_t)(!out->pxn && !(el0_access && !read_only));
+    }
+    if ((cpu->sctlr_el1 >> 19) & 1 && !read_only && (el == 0 ? el0_access : 1)) out->x = 0; /* WXN */
+    int ok = acc == HV_ACC_READ ? out->r : acc == HV_ACC_WRITE ? out->w : out->x;
+    if (!ok) out->fsc = HV_FSC_PERMISSION(out->level);
+}
+
+/* The walk itself: the descriptors, read one after another. hv_mmu_walk is this with the walk
+   cache in front of it; hv_tlb_check_all is this without, since what it checks for is a walk
+   cache's own way of being wrong. */
+static void walk_page_tables(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     *out = (HvWalk){0};
     uint64_t sctlr = cpu->sctlr_el1;
     if (!(sctlr & 1)) {
@@ -116,36 +141,233 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
             out->fsc = HV_FSC_ACCESS(level);
             return;
         }
-        int ap = (desc >> 6) & 3;
-        int uxn = ((desc >> 54) & 1) | uxn_table;
-        int pxn = ((desc >> 53) & 1) | pxn_table;
-        int el0_access = (ap & 1) && !(ap_table & 1);
-        int read_only = (ap & 2) || (ap_table & 2);
-        if (el == 0) {
-            out->r = el0_access;
-            out->w = el0_access && !read_only;
-            out->x = !uxn;
-        } else {
-            int pan = (cpu->pstate_extra & HV_PSTATE_PAN) && el0_access;
-            out->r = !pan;
-            out->w = !pan && !read_only;
-            /* EL1 never executes what EL0 can write. */
-            out->x = !pxn && !(el0_access && !read_only);
-        }
-        if ((sctlr >> 19) & 1 && !read_only && (el == 0 ? el0_access : 1)) out->x = 0; /* WXN */
-        int ok = acc == HV_ACC_READ ? out->r : acc == HV_ACC_WRITE ? out->w : out->x;
-        if (!ok) out->fsc = HV_FSC_PERMISSION(level);
+        /* What permissions are worked out from, kept so that the walk cache can work them out
+           again: the descriptor's own AP and the tables' aggregates. */
+        out->ap = (uint8_t)((desc >> 6) & 3);
+        out->ap_table = (uint8_t)ap_table;
+        out->uxn = (uint8_t)(((desc >> 54) & 1) | uxn_table);
+        out->pxn = (uint8_t)(((desc >> 53) & 1) | pxn_table);
+        out->level = (uint8_t)level;
+        walk_perms(cpu, out, el, acc);
         return;
     }
 }
 
+/* ---- the walk cache ---- */
+
+/* The granule a walk of va uses, in bits: TG0 or TG1, by the regime the address is in. */
+static int wc_granule(const HvCpu *cpu, uint64_t va) {
+    uint64_t tcr = cpu->tcr_el1;
+    int hi = (int)((va >> 55) & 1);
+    return granule_bits((uint32_t)(hi ? (tcr >> 30) & 3 : (tcr >> 14) & 3), hi);
+}
+
+/* What a walk of va reads besides the page tables, hashed so two different register states cannot
+   share a word: a plain XOR aliases (TCR and MAIR fields can cancel), and the walk reads TCR's
+   TG/TBI/TBID/EPD/HPD/TSZ and MAIR's attribute bytes. The fields are mixed in one at a time rather
+   than XORed together. SCTLR's WXN alone: xnu flips the PAC enables on every process switch, and a
+   state word holding those would miss for every page each time. */
+static uint64_t wc_state(const HvCpu *cpu) {
+    uint64_t h = cpu->tcr_el1 * 0x9e3779b97f4a7c15ull;
+    h ^= cpu->mair_el1 + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h ^= ((cpu->sctlr_el1 >> 19) & 1) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+/* The address space a walk of va starts from: the regime's table base without its ASID. */
+static uint64_t wc_base(const HvCpu *cpu, uint64_t va) {
+    return ((va >> 55) & 1 ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
+}
+
+/* The slot a table base's generation lives in: hashed, so two spaces colliding there only cost
+   each other's walks, and a switch bumps one slot rather than a whole half. */
+static uint32_t wc_bslot(uint64_t base) {
+    return (uint32_t)((base * 0x9e3779b97f4a7c15ull) >> 56) & 255;
+}
+
+static uint32_t wc_bgen_of(const HvCpu *cpu, uint64_t va) {
+    return __atomic_load_n(&cpu->wc_bgen[wc_bslot(wc_base(cpu, va))], __ATOMIC_RELAXED);
+}
+
+/* Drop every walk made under one table base (a process switch away from it): bump its slot, and
+   find/insert compare against it, so that space's entries stop answering while every other
+   space's survive. The base is the masked TTBR0 value the switch hands over. */
+static void wc_drop_base(HvCpu *cpu, uint64_t base) {
+    __atomic_add_fetch(&cpu->wc_bgen[wc_bslot(base & OA_MASK & ~1ull)], 1, __ATOMIC_RELAXED);
+}
+
+/* The address a walk of va and acc actually translates: TBID turns TBI off for fetches, so a tagged
+   VA that a data access walks (top byte ignored) faults as an address-size error when fetched.
+   The walk cache is keyed on this address, not the raw one, or an entry cached by a read would be
+   served to a fetch that must fault (and the other way round). Bits above 55 are the tag the walk
+   ignores when TBI is on, so they are cleared here too: two taggings of one address are one walk. */
+static uint64_t wc_va(const HvCpu *cpu, uint64_t va, HvAccess acc) {
+    uint64_t tcr = cpu->tcr_el1;
+    int hi = (int)((va >> 55) & 1);
+    int tbi = hi ? (tcr >> 38) & 1 : (tcr >> 37) & 1;
+    int tbid = hi ? (tcr >> 52) & 1 : (tcr >> 51) & 1;
+    if (acc == HV_ACC_EXEC && tbid) tbi = 0;
+    return tbi ? va & 0x00ffffffffffffffull : va;
+}
+
+static HvWalkCacheEntry *wc_set(HvCpu *cpu, uint64_t va, HvAccess acc) {
+    return cpu->wc[(wc_va(cpu, va, acc) >> wc_granule(cpu, va)) & (HV_WC_SETS - 1)];
+}
+
+/* A page and the table it was walked in, in one word: the set says which page, and two address
+   spaces' pages can collide there, so the base is in the tag. Never 0 (the prime is odd), which
+   is what leaves a way empty. `va` is the effective address (wc_va), so a fetch and a data access
+   to the same page under TBID tag differently, as they translate differently. The granule is in
+   the tag too, not only in the set index: a TCR change moves a page to another set, but two
+   granules' sets overlap, and an entry made at one granule must not answer a walk at another,
+   whose `shift` would reconstruct the wrong block size. */
+static uint64_t wc_tag(const HvCpu *cpu, uint64_t va) {
+    int g = wc_granule(cpu, va);
+    uint64_t page = va & ~((1ull << g) - 1);
+    return (page ^ wc_base(cpu, va) * 0x9e3779b97f4a7c15ull ^ (uint64_t)(g - 12) * 0x2545f4914f6cdd1dull) | 1;
+}
+
+static const HvWalkCacheEntry *wc_find(HvCpu *cpu, uint64_t va, HvAccess acc) {
+    uint32_t gen = __atomic_load_n(&cpu->wc_gen[(va >> 55) & 1], __ATOMIC_RELAXED);
+    uint32_t bgen = wc_bgen_of(cpu, va);
+    uint64_t state = wc_state(cpu), eva = wc_va(cpu, va, acc), want = wc_tag(cpu, eva);
+    const HvWalkCacheEntry *s = wc_set(cpu, va, acc);
+    for (int w = 0; w < HV_WC_WAYS; w++) {
+        /* The tag first: wc_insert writes it last, so the fields beside it are the ones that tag
+           was made with (another CPU inserts into the same sets, though it only ever drops here). */
+        uint64_t tag = __atomic_load_n(&s[w].tag, __ATOMIC_ACQUIRE);
+        if (tag == want && s[w].gen == gen && s[w].bgen == bgen && s[w].state == state) return &s[w];
+    }
+    return NULL;
+}
+
+/* What the walk found, answered again: the mapping's physical base and the address's bits below
+   its size give the physical address, and walk_perms the permissions. */
+static void wc_hit(HvCpu *cpu, const HvWalkCacheEntry *e, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    uint64_t size = 1ull << (12 + e->shift);
+    *out = (HvWalk){0};
+    out->block_size = size;
+    out->pa = e->pa | (va & (size - 1));
+    out->attr = e->attr;
+    out->ap = (uint8_t)(e->perms & 3);
+    out->ap_table = (uint8_t)((e->perms >> 2) & 3);
+    out->uxn = (uint8_t)((e->perms >> 4) & 1);
+    out->pxn = (uint8_t)((e->perms >> 5) & 1);
+    out->level = e->level;
+    walk_perms(cpu, out, el, acc);
+}
+
+static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
+    HvWalkCacheEntry *s = wc_set(cpu, va, acc);
+    uint32_t gen = __atomic_load_n(&cpu->wc_gen[(va >> 55) & 1], __ATOMIC_RELAXED);
+    uint32_t bgen = wc_bgen_of(cpu, va);
+    int way = -1, dead = -1;
+    for (int i = 0; i < HV_WC_WAYS; i++) {
+        if (!s[i].tag) { way = i; break; } /* empty: nothing to lose */
+        if (s[i].gen != gen || s[i].bgen != bgen) dead = i;     /* made before a drop: spent, whatever it says */
+    }
+    if (way < 0) way = dead >= 0 ? dead : (int)(cpu->wc_clock++ & (HV_WC_WAYS - 1));
+    HvWalkCacheEntry *e = &s[way];
+    /* The tag goes first and comes back last: the page may be here already, and a reader that
+       took its old tag for its new fields would read the mapping it just replaced. */
+    __atomic_store_n(&e->tag, 0, __ATOMIC_RELAXED);
+    e->pa = w->pa & ~(w->block_size - 1);
+    e->state = wc_state(cpu);
+    e->gen = gen;
+    e->bgen = bgen;
+    e->attr = w->attr;
+    e->perms = (uint8_t)((w->ap & 3) | (w->ap_table & 3) << 2 | (w->uxn & 1) << 4 | (w->pxn & 1) << 5);
+    e->level = w->level;
+    e->shift = (uint8_t)(__builtin_ctzll(w->block_size) - 12);
+    __atomic_store_n(&e->tag, wc_tag(cpu, wc_va(cpu, va, acc)), __ATOMIC_RELEASE);
+}
+
+/* A TLBI of one page: its walk goes with its TLB entry. The set goes, which is at most four
+   entries, for the same page in other address spaces: a collision costs a walk, nothing else.
+   Which set a page's entries are in is fixed while TCR is, and a change to TCR goes through
+   hv_tlb_flush, which drops the half outright. Under TBID a fetch and a data access tag the page
+   differently (wc_va), so both sets go: a TLBI names a VA, not an access type. */
+static void wc_drop_page(HvCpu *cpu, uint64_t va) {
+    for (int a = 0; a < 2; a++) {
+        HvWalkCacheEntry *s = wc_set(cpu, va, a ? HV_ACC_EXEC : HV_ACC_READ);
+        for (int w = 0; w < HV_WC_WAYS; w++)
+            if (__atomic_load_n(&s[w].tag, __ATOMIC_RELAXED)) __atomic_store_n(&s[w].tag, 0, __ATOMIC_RELAXED);
+        if (wc_va(cpu, va, HV_ACC_EXEC) == wc_va(cpu, va, HV_ACC_READ)) break; /* one tagging: one set */
+    }
+}
+
+/* A TLBI of everything in one half. The bump is the drop: no entry of that half matches any
+   more, and one made before it leaves like any other. */
+static void wc_drop_all(HvCpu *cpu, int half) {
+    __atomic_add_fetch(&cpu->wc_gen[half & 1], 1, __ATOMIC_RELAXED);
+}
+
+/* A TLBI of a range: page by page while that is cheaper than the half (a set is one 128-byte
+   line, so a few hundred of them is what the flush itself costs; more than the cache holds and
+   the bump wins). */
+static void wc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int half) {
+    if (!len) return;
+    int g = wc_granule(cpu, va);
+    uint64_t first = va & ~((1ull << g) - 1);
+    uint64_t pages = (len + (va - first) + (1ull << g) - 1) >> g;
+    if (pages > HV_WC_SETS) {
+        wc_drop_all(cpu, half);
+        return;
+    }
+    for (uint64_t i = 0; i < pages; i++) wc_drop_page(cpu, first + (i << g));
+}
+
+/* Bracketing a walk (defined with the remote-drop machinery below): a walk's window is the CPU's
+   walk_seq (odd while it runs), which a remote TLBI checks to know no fill from the old tables
+   raced its drop. hv_mmu_walk brackets the lookups of callers that only ask for the answer (an
+   insert from the translator's cross-page lookup, a stats walk, an AT or IC IVAU used to land
+   outside the window, where a drop racing it could be overwritten by a fill from the old tables);
+   walk_fill brackets the TLB-miss paths, whose one window spans the fill it ends in. */
+static void walk_begin(HvCpu *cpu, uint64_t va);
+static void walk_end(HvCpu *cpu);
+
+/* One lookup, without its window: the walk cache, else the tables (and an insert into the cache
+   when the walk succeeded). hv_mmu_walk and walk_fill put it inside theirs. */
+static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    if (hv_wc_on && cpu->m && (cpu->sctlr_el1 & 1)) {
+        const HvWalkCacheEntry *e = wc_find(cpu, va, acc);
+        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_hits += e != NULL, hv_cpu_stats(cpu)->wc_misses += e == NULL; /* hv_tlb_check_all calls walk_page_tables itself, so it never reaches here */
+        if (e) {
+            wc_hit(cpu, e, wc_va(cpu, va, acc), acc, el, out);
+            return;
+        }
+        walk_page_tables(cpu, va, acc, el, out);
+        if (!out->fsc) wc_insert(cpu, va, acc, out);
+        return;
+    }
+    walk_page_tables(cpu, va, acc, el, out);
+}
+
+void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    /* A walk the cache holds is the walk this would do: one cache line instead of three
+       dependent descriptor reads (each one looking its address up in m->ram). What the walk
+       reads of the registers is in the key, so a change to them misses by itself; only the page
+       tables need the drops above. */
+    if (hv_wc_on && cpu->m && (cpu->sctlr_el1 & 1)) {
+        walk_begin(cpu, va);
+        walk_lookup(cpu, va, acc, el, out);
+        walk_end(cpu);
+        return;
+    }
+    walk_page_tables(cpu, va, acc, el, out);
+}
+
 int hv_tlb_tmajor;
+/* HV_WC=0: no walk cache, every miss walks (machine.c sets it, as it sets hv_tlb_tmajor). */
+int hv_wc_on = 1;
 
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
     if (cpu->m) hv_cpu_stats(cpu)->reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
+    wc_drop_all(cpu, 0); /* and so are the walks of either half: what they answered is about to be old */
+    wc_drop_all(cpu, 1);
     /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
     uint32_t nu = cpu->nuser_fills, nk = cpu->nkernel_fills;
     if (!hv_knob[HV_K_FLUSHALL] && nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
@@ -311,6 +533,10 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
+    /* ASIDE1 names one ASID, and that ASID's base is the current TTBR0's: bump only its slot.
+       Other spaces' walks keyed on other bases survive, as their TLB entries do, and the kernel
+       half (a different base again) is untouched. */
+    wc_drop_base(cpu, cpu->ttbr0_el1);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -340,6 +566,7 @@ static int user_entry(const HvTlbEntry *e) {
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint32_t n = cpu->nuser_fills;
+    wc_drop_range(cpu, va, len, 0);
     if (n > HV_USER_FILLS) {
         /* The fill list overflowed, so it cannot say which entries are live. A page's slot
            depends only on its page number, so the range's pages name every slot that can hold
@@ -398,6 +625,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     uint64_t span = len + (va - first);
+    wc_drop_range(cpu, va, span, 1);
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
         for (uint64_t off = 0; off < span; off += 1ull << HV_TLB_PAGE_BITS) hv_tlb_flush_va_asid(cpu, first + off, -1);
         return;
@@ -557,6 +785,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
+    wc_drop_page(cpu, va);
     if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid);
     for (int el = 0; el < 3; el++) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
@@ -570,6 +799,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
+    wc_drop_page(cpu, va);
     if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid);
     for (int el = 0; el < 3; el++) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
@@ -818,6 +1048,10 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
 static void walk_begin(HvCpu *cpu, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
+    /* Brackets nest (a lookup inside another's window would open one): only the outermost one
+       logs a page and moves walk_seq. The page logged is the outermost walk's, which is the one a
+       remote drop must not race; inner walks fill the same page by construction of their callers. */
+    if (p->walk_depth++) return;
     uint32_t k = p->walk_seq >> 1; /* only this CPU moves it */
     /* The entry is walk k - WALK_LOG's too: a reader that sees it rewritten must also see walk_seq at 2k or past it.
        A release store (walks_elsewhere's acquire fence pairs with it; walk_end's release does not order a later store). */
@@ -826,7 +1060,21 @@ static void walk_begin(HvCpu *cpu, uint64_t va) {
 }
 
 static void walk_end(HvCpu *cpu) {
-    if (cpu->pc_state) __atomic_add_fetch(&cpu->pc_state->walk_seq, 1, __ATOMIC_RELEASE);
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || --p->walk_depth) return;
+    __atomic_add_fetch(&p->walk_seq, 1, __ATOMIC_RELEASE);
+}
+
+/* The TLB-miss paths' one window: the lookup and, when it mapped, the fill. The window has to
+   span the fill: a remote TLBI (hv_tlbi_drop_remote_va) reads walk_seq to know no fill from the
+   old tables raced its drop, and the fill's install is what that is about — a window that closed
+   between the walk and the fill would let a stale install survive the drop. Callers that do not
+   fill take hv_mmu_walk's own window instead, so no walk is bracketed twice. */
+static void walk_fill(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    walk_begin(cpu, va);
+    walk_lookup(cpu, va, acc, el, out);
+    if (!out->fsc) tlb_fill(cpu, va, el, out);
+    walk_end(cpu);
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host);
@@ -847,10 +1095,7 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
         }
     }
     HvWalk w;
-    walk_begin(cpu, va);
-    hv_mmu_walk(cpu, va, acc, el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, el, &w);
-    walk_end(cpu);
+    walk_fill(cpu, va, acc, el, &w);
     if (w.fsc) return w.fsc;
     *pa = w.pa;
     return 0;
@@ -907,6 +1152,9 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
     if (!((va >> 55) & 1)) stash_drop_va(p, va, asid);
+    /* Its walk of the page goes too, inside this window: a fill of it that raced the drop is what
+       walk_seq is read for below. */
+    wc_drop_page(target, va);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
@@ -945,6 +1193,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; }
     if (!((va >> 55) & 1)) stash_drop_range(p, va, npages, asid);
+    wc_drop_range(target, va, npages << HV_TLB_PAGE_BITS, (int)((va >> 55) & 1));
     int fetched = 0;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) { /* past HV_TLB_SIZE pages the slots come round again */
         uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
@@ -994,10 +1243,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     }
     HvWalk w;
     hv_cpu_stats(cpu)->fetch_walks++;
-    walk_begin(cpu, va);
-    hv_mmu_walk(cpu, va, HV_ACC_EXEC, cpu->el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, cpu->el, &w);
-    walk_end(cpu);
+    walk_fill(cpu, va, HV_ACC_EXEC, cpu->el, &w);
     if (w.fsc) {
         hv_raise_abort(cpu, 1, va, w.fsc, 0, w.s1ptw, va);
         return NULL;
@@ -1033,10 +1279,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     HvWalk w;
-    walk_begin(cpu, va);
-    hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, el, &w);
-    walk_end(cpu);
+    walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
     if (w.fsc) return 1;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
@@ -1185,10 +1428,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
            walk for it here, as hv_tlb_refill does for data. A fault is for the
            dispatcher to take. */
         HvWalk w;
-        walk_begin(cpu, va);
-        hv_mmu_walk(cpu, va, HV_ACC_EXEC, kernel ? 1 : 0, &w);
-        if (!w.fsc) tlb_fill(cpu, va, kernel ? 1 : 0, &w);
-        walk_end(cpu);
+        walk_fill(cpu, va, HV_ACC_EXEC, kernel ? 1 : 0, &w);
         if (w.fsc || e->exec_tag != hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend)) FAIL(2);
         if (m->stats_interval) hv_cpu_stats(cpu)->light_walks++;
     }
@@ -1206,7 +1446,12 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
-        pcs->jc[j].va = va, pcs->jc[j].b = b;
+        /* The dispatcher's front-hit trusts this slot only while the TLB still holds the exec tag
+           the block was entered under, so it has to be written here too (front_key is the
+           dispatcher's, in dispatch.c; this is the same compare on the entry just walked). */
+        pcs->jc[j].b = b;
+        pcs->jc[j].key = e->exec_tag == hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend) ? e->exec_tag : HV_TLB_INVALID;
+        __atomic_store_n(&pcs->jc[j].va, va, __ATOMIC_RELAXED); /* last, as front_put writes it */
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
@@ -1330,7 +1575,7 @@ int hv_tlb_check_all(HvCpu *cpu) {
             uint64_t va = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : wt != HV_TLB_INVALID ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
             if (s && (va >> 55) & 1) continue; /* stashes hold the user half only */
             HvWalk w;
-            hv_mmu_walk(cpu, va, rt != HV_TLB_INVALID || wt != HV_TLB_INVALID ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, &w);
+            walk_page_tables(cpu, va, rt != HV_TLB_INVALID || wt != HV_TLB_INVALID ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, &w);
             if (m->stats_interval) m->stats.flush_check_entries++;
             const char *why = NULL;
             if (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_ACCESS(3)) {
@@ -1373,10 +1618,16 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
+        wc_drop_base(cpu, old); /* no stash to restore from: its walks go, as its TLB entries do */
         hv_tlb_flush_user(cpu);
         return;
     }
     walk_begin(cpu, HV_WALK_ANY);
+    /* The stash keeps the TLB entries, but the walk cache is keyed on the table base alone: the
+       same TTBR0 value reused for different tables (iBoot does this early) would serve the old
+       walks. Bump only the old space's generation: its walks stop answering, every other
+       space's survive the switch, and the stash restore below still brings the TLB entries back. */
+    wc_drop_base(cpu, old);
     hv_cpu_stats(cpu)->tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;

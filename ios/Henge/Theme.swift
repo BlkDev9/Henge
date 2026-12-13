@@ -7,9 +7,12 @@ import UIKit
 enum Desk {
     /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
     /// page by far (the light appearance keeps its pale page: black there would hide the text).
-    static let page = tone(light: (242, 243, 247), dark: (0, 0, 0))
-    static let card = tone(light: (255, 255, 255), dark: (22, 24, 31))
-    static let raised = tone(light: (228, 230, 236), dark: (35, 38, 47))
+    /// The page, card and raised tones are neutral greys at the lightnesses they always
+    /// had — the sections and cards read grey, whatever the accent does; the text tones
+    /// below keep their slight blue cast, because they are type, not surfaces.
+    static let page = tone(light: (243, 243, 243), dark: (0, 0, 0))
+    static let card = tone(light: (255, 255, 255), dark: (27, 27, 27))
+    static let raised = tone(light: (231, 231, 231), dark: (42, 42, 42))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
     static let dim = tone(light: (92, 97, 112), dark: (144, 149, 164))
     static let faint = tone(light: (138, 143, 157), dark: (106, 111, 126))
@@ -22,6 +25,10 @@ enum Desk {
     /// than the black page. The light grey is a middle ground — a shade between the page's
     /// own near-white and the darker one the pill wore first, which read as a hole in the page.
     static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
+    /// The session overlay's paste button highlight: mid-grey at 30% in either appearance,
+    /// so the circle reads against a pale page and against a dark screen alike. `Desk.raised`
+    /// grey — 42,42,42 in dark mode, nearly the session's black — and vanished.
+    static let pasteHighlight = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.55, alpha: 0.3) : UIColor(white: 0.45, alpha: 0.3) })
 
     /// The pill's row on iPad: a 20-point label, 6 points above and below it, and 4 inside
     /// the bar. The bar sits flush with the safe-area top, on the line iPadOS's own top
@@ -76,10 +83,33 @@ final class DeskGlow: ObservableObject {
     /// when the app opens again. A grey or dark screen is recorded as it is: the theme then
     /// goes monochrome (`Desk.accent`), and a screen too dark to throw light draws no glow.
     func set(_ color: Color) {
+        // Recording the colour already on show changes nothing: the values match, so
+        // there is no accent to animate. Without this, a re-record of the same glow (the
+        // hero's task after a swap, say) still publishes, and every accent observer
+        // re-runs its palette animation to a colour it is already wearing.
+        let current = UIColor(self.color)
+        let recorded = UIColor(color)
+        guard !current.isEqual(recorded) else { return }
         self.color = color
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        recorded.getRed(&r, green: &g, blue: &b, alpha: &a)
         Self.defaults.set("\(r) \(g) \(b) \(a)", forKey: Self.key)
+    }
+
+    /// Each Mac's own measured light, tagged to the Mac and keyed on its preview picture's
+    /// stamp: a swap knows the incoming Mac's glow (and the accent derived from it) before
+    /// the flight even starts, so the accent can change *during* the swap instead of being
+    /// measured when it lands. A new frame a session saved changes the stamp, and the Mac
+    /// is measured again on next ask.
+    private var tagged: [UUID: (stamp: TimeInterval, color: Color)] = [:]
+
+    func color(for mac: VirtualMac) -> Color {
+        let stamp = MacPreview.stamp(for: mac)
+        if let hit = tagged[mac.id], hit.stamp == stamp { return hit.color }
+        guard let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+              let cg = image.cgImage, let measured = MacPreview.average(colorIn: cg) else { return self.color }
+        tagged[mac.id] = (stamp, measured)
+        return measured
     }
 
     /// A screen this dark throws no light: the hero draws no glow for it, for a dark halo
@@ -148,6 +178,177 @@ extension Desk {
     }
     /// The accent washed, as the cards' tints take it.
     static var accentSoft: Color { accent.opacity(0.18) }
+
+    /// An accent derived from a glow, as `accent`/`accentLight` derive theirs from the
+    /// recorded one — the same monochrome stand-down for a grey screen.
+    static func accent(from glow: Color, light: Bool = false) -> Color {
+        let parts = DeskGlow.parts(in: glow)
+        if parts.saturation < 0.12 {
+            if light {
+                return Color(UIColor { style in
+                    style.userInterfaceStyle == .dark
+                        ? UIColor(hue: 0, saturation: 0, brightness: 0.92, alpha: 1)
+                        : UIColor(hue: 0, saturation: 0, brightness: 0.45, alpha: 1)
+                })
+            }
+            return Color(hue: 0, saturation: 0, brightness: min(max(parts.brightness, 0.4), 0.72))
+        }
+        if light {
+            return Color(UIColor { style in
+                style.userInterfaceStyle == .dark
+                    ? UIColor(hue: parts.hue, saturation: 0.64, brightness: 1.0, alpha: 1)
+                    : UIColor(hue: parts.hue, saturation: 0.9, brightness: 0.52, alpha: 1)
+            })
+        }
+        return Color(hue: parts.hue, saturation: 0.82, brightness: 1.0)
+    }
+
+    /// Which accent a swap blends between, in the two forms the Desk draws it.
+    enum AccentKind { case accent, accentLight }
+
+    /// The blend itself: the hue travels the short way round the wheel from one Mac's
+    /// glow to the other's, so the accent changes *during* a swap instead of snapping at
+    /// its end. Saturation and brightness plainly lerp; a monochrome end (a grey screen)
+    /// desaturates partway, like the theme does at rest.
+    ///
+    /// `accentLight` blends in the appearance the page is actually in, not in a solved
+    /// colour: its ends are dynamic colours (dark 1.0 / light 0.52 brightness), and
+    /// resolving them in the *current* trait — which is how the lerp below reads them —
+    /// makes the light end ease brightness *up* toward 0.52 for the whole flight and
+    /// only darken in the landing frame, when `Desk.accentLight` stops answering the
+    /// blend and starts answering the glow directly. So: each end is derived here
+    /// under that fixed trait (dark values in dark, light values in light), both are
+    /// resolved in the section of the trait *in force inside the current environment*,
+    /// and the result is a plain colour in that trait's values — dark throughout in
+    /// dark mode, properly darkening throughout in light mode. At rest (progress 1
+    /// through the landing) it lands on exactly `accentLight`'s own value.
+    static func blend(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
+        switch kind {
+        case .accent:
+            return blendHSB(from, to, t: t, kind: kind)
+        case .accentLight:
+            return Color(UIColor { style in
+                // Resolve both ends in this trait, then blend: the one place the
+                // light/dark split is applied, once, instead of twice (at the ends
+                // and again when the blend's own colour is read).
+                func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+                    let ui = UIColor(color).resolvedColor(with: style)
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                    return (h, s, b, a)
+                }
+                let a = components(accentLightHSB(from, style: style))
+                let b = components(accentLightHSB(to, style: style))
+                var dh = b.hue - a.hue
+                if dh > 0.5 { dh -= 1 }
+                if dh < -0.5 { dh += 1 }
+                return UIColor(hue: a.hue + dh * CGFloat(t),
+                               saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
+                               brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
+                               alpha: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+            })
+        }
+    }
+
+    /// An `accentLight` value as plain HSB numbers before any trait is chosen: the
+    /// light value's own saturation and brightness in each appearance, returned as a
+    /// dynamic colour whose two forms are those numbers — so a blend can resolve
+    /// both ends in one trait and lerp like numbers, instead of easing between
+    /// two already-solved colours.
+    private static func accentLightHSB(_ glow: Color, style: UITraitCollection) -> Color {
+        let parts = DeskGlow.parts(in: glow)
+        let dark = style.userInterfaceStyle == .dark
+        if parts.saturation < 0.12 {
+            return Color(hue: 0, saturation: 0, brightness: dark ? 0.92 : 0.45)
+        }
+        return Color(hue: parts.hue, saturation: 0.64, brightness: dark ? 1.0 : 0.52)
+    }
+
+    private static func blendHSB(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
+        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            return (h, s, b, a)
+        }
+        let a = components(accent(from: from, light: kind == .accentLight))
+        let b = components(accent(from: to, light: kind == .accentLight))
+        var dh = b.hue - a.hue
+        if dh > 0.5 { dh -= 1 }
+        if dh < -0.5 { dh += 1 }
+        let hue = a.hue + dh * CGFloat(t)
+        let sat = a.sat + (b.sat - a.sat) * CGFloat(t)
+        let bright = a.bright + (b.bright - a.bright) * CGFloat(t)
+        return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+    }
+
+    /// One Mac's glow blending toward another's, raw colour to raw colour (no accent
+    /// derivation): the light behind the hero slot while its picture flies. The hue
+    /// travels the short way round, like `blend`; at either end it is exactly that
+    /// Mac's glow.
+    static func blendGlow(_ from: Color, _ to: Color, t: Double) -> Color {
+        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            return (h, s, b, a)
+        }
+        let a = components(from), b = components(to)
+        var dh = b.hue - a.hue
+        if dh > 0.5 { dh -= 1 }
+        if dh < -0.5 { dh += 1 }
+        return Color(hue: a.hue + dh * CGFloat(t),
+                     saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
+                     brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
+                     opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+    }
+}
+
+/// The accent pair a page currently draws, overridable mid-swap: the swapped-in Mac's
+/// accent blends in over the flight (`HomeView.deskAccentNow`), so the change is during
+/// the swap rather than measured at its end. At rest both answer the recorded glow, as
+/// `Desk.accent`/`Desk.accentLight` do.
+private struct DeskAccentKey: EnvironmentKey {
+    static var defaultValue: (accent: Color, accentLight: Color) = (Desk.accent, Desk.accentLight)
+}
+
+extension EnvironmentValues {
+    var deskAccent: (accent: Color, accentLight: Color) {
+        get { self[DeskAccentKey.self] }
+        set { self[DeskAccentKey.self] = newValue }
+    }
+}
+
+/// The accent pair the root currently blends, published up from the Home page while a
+/// swap flies: the tab pill and everything else outside the page that reads the recorded
+/// glow directly would otherwise wait for the flight to land — the recorded glow flips
+/// only at the landing (`switchTo`) — and then switch instantly. Publishing the blend
+/// itself lets them fade-switch with the Start button, on the same progress, instead of
+/// waiting. At rest (no swap) there is nothing published, and every reader answers the
+/// recorded glow as it always did.
+struct DeskAccentBlend: Equatable {
+    var accent: Color
+    var accentLight: Color
+
+    /// The equality the blend needs: two blends are the same when both colours match,
+    /// so an unchanged blend (a re-render mid-flight) is not re-published.
+    static func == (lhs: DeskAccentBlend, rhs: DeskAccentBlend) -> Bool {
+        UIColor(lhs.accent).isEqual(UIColor(rhs.accent)) && UIColor(lhs.accentLight).isEqual(UIColor(rhs.accentLight))
+    }
+}
+
+struct DeskAccentBlendKey: PreferenceKey {
+    static var defaultValue: DeskAccentBlend? = nil
+    static func reduce(value: inout DeskAccentBlend?, nextValue: () -> DeskAccentBlend?) {
+        value = nextValue() ?? value
+    }
+}
+
+extension View {
+    /// Publishes this view's blended accent up to the root, for the chrome that lives
+    /// outside the page (the tab pill's label and highlight): at rest it publishes
+    /// nothing, and those readers keep answering the recorded glow.
+    func deskPublishAccent(_ blend: DeskAccentBlend?) -> some View {
+        preference(key: DeskAccentBlendKey.self, value: blend)
+    }
 }
 
 /// Settings › Appearance.
@@ -222,6 +423,11 @@ struct DeskButtonStyle: ButtonStyle {
     /// card's padding keeps the corners concentric (the hero's 30 under 14 of padding is 16).
     /// nil keeps the capsule a free-standing button has always had.
     var corner: CGFloat? = nil
+    /// A palette to draw in, when the caller is mid-swap: the incoming Mac's accent, blended
+    /// in over the flight, so the button recolours with the words instead of only once the
+    /// flight has landed. Nil: the recorded glow's accent, as always.
+    var accent: Color? = nil
+    var accentLight: Color? = nil
     /// The screen's light: what the accent follows. Observed here, so a button redraws the
     /// moment the glow is recorded, instead of waiting for its page to re-render for
     /// another reason (a hover, a scroll).
@@ -235,12 +441,12 @@ struct DeskButtonStyle: ButtonStyle {
             .font(.system(size: 19, weight: .bold))
             // The tab pill's palette: the material of the floating bar, a tint of the accent
             // behind it, and the light accent for the label instead of white.
-            .foregroundStyle(enabled ? Desk.accentLight : Desk.dim)
+            .foregroundStyle(enabled ? (accentLight ?? Desk.accentLight) : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
             .background {
                 if enabled {
-                    shape.fill(Desk.accent.opacity(0.24))
+                    shape.fill((accent ?? Desk.accent).opacity(0.24))
                         .background(.thinMaterial, in: shape)
                 } else {
                     shape.fill(Desk.raised)
@@ -449,20 +655,63 @@ extension View {
 }
 
 /// A page's title arriving with its tab: it blurs into place instead of only fading with
-/// the page under it, and blurs away as the tab leaves.
+/// the page under it, and blurs away as the tab leaves. Driven by progress (0 hidden and
+/// blurred, 1 clear) so a swap's words can take the same entrance partway through a
+/// flight, not only at its start.
+///
+/// The `active:` form runs on the page's own spring (`DeskMotion.appear`), the one the
+/// page itself is scaled and faded with in `RootView.page(_:_:)` — never on a second,
+/// snappier spring of its own. Two springs on one entrance is what made a switching view
+/// jiggle between positions before standing still: the title resolving at one speed
+/// while the page settled at another, each overshooting on its own bounce. One entrance,
+/// one spring. (Titles in *content* — the tab pages' own `DeskTitle` — keep using this
+/// same form through `deskTitleBlur(active:)`.)
 struct DeskTitleBlur: ViewModifier {
-    let active: Bool
+    let progress: Double
+    private let form: Form
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Form { case active, progress }
+
+    init(active: Bool) {
+        progress = active ? 1 : 0
+        form = .active
+    }
+    init(progress: Double) {
+        self.progress = progress
+        form = .progress
+    }
+
     func body(content: Content) -> some View {
         content
-            .blur(radius: active ? 0 : 12)
-            .opacity(active ? 1 : 0)
-            .animation(reduceMotion ? nil : DeskMotion.press, value: active)
+            .blur(radius: reduceMotion ? 0 : 12 * (1 - progress))
+            .opacity(progress)
+            // The page-entrance form (`active:`) rides the page's own appear spring, so
+            // title and page settle together; the progress form (a swap's words) is
+            // carried by the flight that sets it, and must not be re-sprung here.
+            .animation(reduceMotion ? nil : entrance, value: progress)
+            // Carried by the flight's own progress, not by this modifier's spring: a
+            // page that cancels its transaction (the settled page under a swap) must
+            // not be able to strip the animation the progress itself is already on —
+            // the swap *is* the animation, set with the flights in `switchTo`.
+            .transaction { if $0.animation == nil, progress > 0, progress < 1 { $0.animation = DeskMotion.switchFly } }
+    }
+
+    /// The animation for this entrance: the page's spring for a tab-title arrival, and
+    /// none for a flight-driven progress (the flight's transaction already carries it).
+    private var entrance: Animation? {
+        switch form {
+        case .active: return DeskMotion.appear
+        case .progress: return nil
+        }
     }
 }
 
 extension View {
     func deskTitleBlur(active: Bool) -> some View { modifier(DeskTitleBlur(active: active)) }
+
+    /// The same entrance at a flight's progress: blurred away at 0, clear at 1.
+    func deskTitleBlur(progress: Double) -> some View { modifier(DeskTitleBlur(progress: progress)) }
 }
 
 /// A row of a card.
@@ -488,6 +737,13 @@ enum MacPreview {
     static let previewWidth = 1280
 
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
+
+    /// When the preview picture was last written: a session saving a new frame stamps the
+    /// file, which is what per-Mac glow tags are keyed on.
+    static func stamp(for mac: VirtualMac) -> TimeInterval {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file(for: mac).path)
+        return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    }
 
     static func capture(width: Int, height: Int) -> CGImage? {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)

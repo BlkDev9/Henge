@@ -299,8 +299,8 @@ struct MouseButton: View {
 }
 /// What the Mac sees the touch surface as on its USB bus (Settings > The Mac's Pointer):
 /// a Magic Trackpad 2, whose own multitouch engine turns fingers into pointing, scrolling
-/// and gestures, or a touch screen, which macOS 27 handles itself — CoreHID reads the
-/// digitizer's contacts, so a tap clicks where it lands and a held finger drags. A Mac
+/// and gestures, or a touch screen, which macOS 27 handles itself — the digitizer's
+/// contacts arrive directly, so a tap clicks where it lands and a held finger drags. A Mac
 /// that has started keeps the device it started with.
 enum MacPointer: String, CaseIterable {
     case trackpad, touchscreen

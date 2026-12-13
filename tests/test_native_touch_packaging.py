@@ -1,70 +1,46 @@
 #!/usr/bin/env python3
-"""Check the authorization boundaries before a helper claims a restricted entitlement."""
-import copy
-import datetime
+"""The guest helpers claim no entitlements: the touch companion publishes
+Henge's emulated USB touchscreen, so no signing variable or provisioning
+profile is needed, and any entitlement appearing in the signed bundle fails
+packaging. The source must not import CoreHID or publish a virtual device."""
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 import sys
 sys.dont_write_bytecode = True
 
-spec = importlib.util.spec_from_file_location('packaging', Path(__file__).resolve().parents[1] / 'tools/package_native_touch.py')
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('packaging', ROOT / 'tools/package_native_touch.py')
 packaging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packaging)
 
 
-class ProfileTests(unittest.TestCase):
-    def setUp(self):
-        self.profile = {
-            'Platform': ['OSX'], 'ProvisionsAllDevices': True,
-            'ExpirationDate': datetime.datetime.now() + datetime.timedelta(days=1),
-            'TeamIdentifier': ['TEAM'], 'ApplicationIdentifierPrefix': ['PREFIX'],
-            'DeveloperCertificates': [b'test certificate'],
-            'Entitlements': {
-                packaging.HID: True,
-                packaging.APP_ID: 'PREFIX.dev.henge.touch-agent',
-                packaging.TEAM_ID: 'TEAM',
-                'unrelated-entitlement': True,
-            },
-        }
+class PackagingTests(unittest.TestCase):
+    def test_no_provisioning_surface(self):
+        # The entitlement machinery is gone: no profile variables, no
+        # entitlement constants, nothing to sign with but the default.
+        self.assertFalse(hasattr(packaging, 'profile_entitlements'))
+        self.assertFalse(hasattr(packaging, 'HID'))
+        source = (ROOT / 'tools/package_native_touch.py').read_text(encoding='utf-8')
+        for gone in ('HENGE_TOUCH_PROFILE', 'HENGE_TOUCH_IDENTITY', 'HENGE_TOUCH_DEVELOPMENT',
+                     'hid.virtual.device', 'profile_entitlements'):
+            self.assertNotIn(gone, source)
 
-    def validate(self, **options):
-        return packaging.profile_entitlements(self.profile, 'dev.henge.touch-agent', **options)
+    def test_no_corehid_in_companion_sources(self):
+        sources = [ROOT / 'tools/henge-touch-agent.swift'] + sorted((ROOT / 'tools/native-touch').glob('*.swift'))
+        self.assertTrue(sources)
+        for path in sources:
+            text = path.read_text(encoding='utf-8')
+            self.assertNotIn('CoreHID', text, path)
+            self.assertNotIn('HIDVirtualDevice', text, path)
 
-    def test_only_claim_authorized_required_entitlements(self):
-        claims = self.validate()
-        self.assertEqual(set(claims), {packaging.HID, packaging.APP_ID, packaging.TEAM_ID})
-        self.assertEqual(claims[packaging.APP_ID], 'PREFIX.dev.henge.touch-agent')
-
-    def test_reject_invalid_profiles(self):
-        original = copy.deepcopy(self.profile)
-        mutations = [
-            lambda p: p.update(Platform=['iOS']),
-            lambda p: p.update(ExpirationDate=datetime.datetime.now() - datetime.timedelta(seconds=1)),
-            lambda p: p.pop('ExpirationDate'),
-            lambda p: p.update(ProvisionsAllDevices=False, ProvisionedDevices=['test-mac']),
-            lambda p: p['Entitlements'].update({packaging.APP_ID: 'PREFIX.other.app'}),
-            lambda p: p['Entitlements'].update({packaging.APP_ID: 'PREFIX.*'}),
-            lambda p: p['Entitlements'].update({packaging.TEAM_ID: 'OTHER'}),
-            lambda p: p['Entitlements'].update({packaging.HID: False}),
-            lambda p: p.update(DeveloperCertificates=[]),
-        ]
-        for mutate in mutations:
-            with self.subTest(mutate=mutate):
-                self.profile = copy.deepcopy(original)
-                mutate(self.profile)
-                with self.assertRaises(ValueError):
-                    self.validate()
-
-    def test_development_requires_explicit_opt_in_and_registered_devices(self):
-        self.profile.pop('ProvisionsAllDevices')
-        self.profile['ProvisionedDevices'] = ['test-mac']
-        with self.assertRaises(ValueError):
-            self.validate()
-        self.assertTrue(self.validate(development=True)[packaging.HID])
-        self.profile['ProvisionedDevices'] = []
-        with self.assertRaises(ValueError):
-            self.validate(development=True)
+    def test_signing_claims_no_entitlements(self):
+        # sign() verifies the claimed entitlements are empty; the check is
+        # against the empty dictionary it signs with.
+        source = (ROOT / 'tools/package_native_touch.py').read_text(encoding='utf-8')
+        self.assertRegex(source, r'plistlib\.dumps\(\{\}\)')
+        self.assertRegex(source, r'claimed != \{\}')
 
 
 if __name__ == '__main__':

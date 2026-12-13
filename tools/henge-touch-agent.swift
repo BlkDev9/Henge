@@ -89,61 +89,37 @@ private enum TouchAgent {
                 }
                 state.lastCommand = ProcessInfo.processInfo.systemUptime
                 if command.epoch != state.generation || !command.enabled {
-                    await state.device?.stop(); state.device = nil; state.corehid = false
+                    await state.device?.stop(); state.device = nil
                     state.generation = command.epoch; state.failure = 0; state.reason = nil
-                    state.notedAccessibility = false; state.neutralRequired = true
+                    state.neutralRequired = true
                 }
                 guard command.enabled else { continue }
                 if state.device == nil && state.failure == 0 {
                     if #available(macOS 27.2, *) {
                         state.display = CGMainDisplayID(); state.bounds = CGDisplayBounds(state.display)
-                        // CoreHID first: a virtual digitizer macOS sets up itself, the way the
-                        // machine's own touchscreen arrives -- DisplayIntegrated and the
-                        // display's UUID travel on the device from creation, and the desktop
-                        // is never asked to associate a USB transport. The USB touchscreen the
-                        // host keeps attached takes over when this path cannot run.
-                        let hid = SystemNativeTouchDevice(usb: nil)
-                        hid.onFailure = { reason in
-                            diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
-                        }
-                        var why = ""
-                        do {
-                            try await hid.start(displayID: state.display)
-                            state.device = hid; state.corehid = true; state.reason = nil
-                            diagnostic("touchscreen ready (CoreHID)")
-                        } catch {
-                            diagnostic("CoreHID setup failed: \(error)")
-                            await hid.stop()
-                            why = error.localizedDescription
-                            if !AXIsProcessTrusted() {
-                                /* The virtual device needs a permission macOS may never offer
-                                   this helper; the USB touchscreen needs none, so the session
-                                   goes on with it rather than waiting here. */
-                                noteAccessibilityGap(state)
+                        // The one path there is: Henge's emulated USB touchscreen, associated
+                        // with the display as it is published (USBTouchTransport). It needs
+                        // no Accessibility permission and no virtual-HID entitlement; the
+                        // virtual-device path that preceded it did, and is gone.
+                        if command.usb == true {
+                            let next = SystemNativeTouchDevice(usb: USBTouchTransport(connection: connection, epoch: command.epoch))
+                            next.onFailure = { reason in
+                                diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
                             }
-                        }
-                        if state.device == nil {
-                            if command.usb == true {
-                                diagnostic("falling back to the USB touchscreen")
-                                let next = SystemNativeTouchDevice(usb: USBTouchTransport(connection: connection, epoch: command.epoch))
-                                next.onFailure = { reason in
-                                    diagnostic("report failed: \(reason)"); state.failure = 5; state.reason = reason
-                                }
-                                do {
-                                    try await next.start(displayID: state.display)
-                                    state.device = next; state.corehid = false; state.reason = nil
-                                    diagnostic("touchscreen ready (USB); \(next.note)")
-                                } catch {
-                                    // The phase that ran out (the old device detaching, the new one
-                                    // attaching, the display associating it) is in the error, and
-                                    // goes on to Henge: the engine cannot see it.
-                                    diagnostic("setup failed: \(error)")
-                                    await next.stop(); state.failure = 5
-                                    state.reason = error.localizedDescription
-                                }
-                            } else {
-                                state.failure = 5; state.reason = why
+                            do {
+                                try await next.start(displayID: state.display)
+                                state.device = next; state.reason = nil
+                                diagnostic("touchscreen ready (USB); \(next.note)")
+                            } catch {
+                                // The phase that ran out (the old device detaching, the new one
+                                // attaching, the display associating it) is in the error, and
+                                // goes on to Henge: the engine cannot see it.
+                                diagnostic("setup failed: \(error)")
+                                await next.stop(); state.failure = 5
+                                state.reason = error.localizedDescription
                             }
+                        } else {
+                            state.failure = 5; state.reason = "the host has no USB touchscreen to attach"
                         }
                     } else {
                         // Said once in the helper's own log: on a guest older than 27.2 the
@@ -153,13 +129,8 @@ private enum TouchAgent {
                             + ProcessInfo.processInfo.operatingSystemVersionString)
                     }
                 }
-                if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds ||
-                    (state.corehid && !AXIsProcessTrusted())) {
+                if state.device != nil && (CGMainDisplayID() != state.display || CGDisplayBounds(state.display) != state.bounds) {
                     state.failure = 5
-                    if state.corehid && !AXIsProcessTrusted() {
-                        state.reason = "Accessibility was turned off for the touch helper"
-                        noteAccessibilityGap(state)
-                    }
                 }
                 if state.failure != 0 { await state.device?.stop(); state.device = nil }
                 else {
@@ -182,8 +153,8 @@ private enum TouchAgent {
                 let failure = error as NSError
                 let message = "\(failure.domain) \(failure.code): \(failure.localizedDescription)"
                 if state.lastError != message { diagnostic(message); state.lastError = message }
-                await state.device?.stop(); state.device = nil; state.corehid = false
-                state.generation = 0; state.notedAccessibility = false; state.neutralRequired = true
+                await state.device?.stop(); state.device = nil
+                state.generation = 0; state.neutralRequired = true
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -193,29 +164,17 @@ private enum TouchAgent {
     }
 }
 
-/* The virtual touchscreen posts input, which macOS lets only a process holding Accessibility
-   do, and it raises that prompt only when TCC can attribute the asking process: a companion it
-   has no record of gets no prompt and an empty pane. Said once per session, then the USB
-   touchscreen -- which needs no permission at all -- carries the session. */
-@MainActor
-private func noteAccessibilityGap(_ state: AgentState) {
-    guard !state.notedAccessibility else { return }
-    state.notedAccessibility = true
-    diagnostic("Accessibility is not granted to the touch helper, so the virtual touchscreen cannot post "
-        + "input; the USB touchscreen needs no permission and is used instead. To try the virtual one, add "
-        + "Henge Touch Agent under System Settings > Privacy & Security > Accessibility")
-}
-
+/* The companion's one device: the host's emulated USB touchscreen, driven over
+   the companion's own connection to Henge. No virtual HID device, so no
+   Accessibility permission and no restricted entitlement. */
 @MainActor
 private final class AgentState {
     var device: SystemNativeTouchDevice?
-    var corehid = false /* which path the device took: the Accessibility check only guards CoreHID */
     var generation: UInt32 = 0
     var display: CGDirectDisplayID = 0
     var bounds = CGRect.zero
     var failure = 0
     var reason: String?
-    var notedAccessibility = false /* the permission sentence is in the log once */
     var neutralRequired = true
     var lastCommand = ProcessInfo.processInfo.systemUptime
     var lastError: String?

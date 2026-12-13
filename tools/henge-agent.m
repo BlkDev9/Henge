@@ -307,7 +307,14 @@ int main(void) {
                         O_CREAT | O_RDWR, 0644);
         if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
             hengeLog(@"another helper is already running; leaving it to do the work");
-            return 0;
+            /* Non-zero, deliberately: a clean exit under KeepAlive SuccessfulExit=false is
+               never restarted, so launchd's own copy leaving quietly -- because the set up
+               command's hand-started copy held the lock -- meant nothing at the next login
+               started the helper ever again. Exiting non-zero lets KeepAlive restart this
+               copy, which then finds the lock free (or another live holder, and tries again
+               after ThrottleInterval). The helper that holds the lock is the one doing the
+               work either way; this exit only asks to be rescheduled. */
+            return 1;
         }
         NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
         if (@available(macOS 15.0, *)) {

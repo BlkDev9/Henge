@@ -47,6 +47,7 @@ struct SessionView: View {
     @State private var showWallpaperTip = false
     @State private var confirmStop = false
     @State private var shuttingDown = false
+    @State private var shutdownTask: Task<Void, Never>?
     @State private var confirmForce = false
     /// The session is being closed from its own controls — Shut Down while the Mac was still
     /// starting, Force, or the engine's own stop — so how the Mac ended is no longer news: the
@@ -59,10 +60,15 @@ struct SessionView: View {
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
-    /// the guest died before it ever drew — gone, together with the screen coming up, when
-    /// the GPU draws its first frames. The opening itself (the preview flying to the
-    /// screen) is the root's to play before this session exists.
+    /// the guest died before it ever drew, or never got under way at all — gone, together
+    /// with the screen coming up, when the GPU draws its first frames. The opening itself
+    /// (the preview flying to the screen) is the root's to play before this session exists.
     @State private var screenIn = false
+    /// Still starting, but going nowhere: the engine says a Mac runs, yet fewer CPUs are
+    /// on than the boot was given — a kernel panic's CPUs halt in the trap (one of three
+    /// still "on") — and it never reaches the stopped state the danger sign waits on.
+    /// Latched: once a boot is judged failed it stays failed until the screen comes up.
+    @State private var bootFailed = false
     /// The veil's own entrance and exit: it rises and fades in the way the Home page
     /// arrives, and leaves just before the Mac's first frame fades in, so the two lines
     /// are never crossfaded over each other.
@@ -205,7 +211,7 @@ struct SessionView: View {
         }
         .confirmationDialog("The Mac did not shut down", isPresented: $confirmForce, titleVisibility: .visible) {
             Button("Force Shut Down", role: .destructive) { forceShutDown() }
-            Button("Cancel", role: .cancel) { shuttingDown = false }
+            Button("Cancel", role: .cancel) { cancelShutDown() }
         } message: {
             Text("macOS is still running. Force shut down turns it off at once; anything not saved on it is lost.")
         }
@@ -267,6 +273,8 @@ struct SessionView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             QuickActions.clear()
             zoomFollowing?.cancel()
+            shutdownTask?.cancel()
+            shutdownTask = nil
             StickyKeys.shared.releaseAll()
             HardwareKeys.releaseAll()
             HardwareMouse.shared.stop()
@@ -325,7 +333,10 @@ struct SessionView: View {
         }
     }
 
-    /// The Mac as it ended, over everything, when it is no longer running.
+    /// The Mac as it ended, over everything, when it is no longer running — a crash, a panic
+    /// or an unexpected stop. A guest that shut down cleanly never gets here: `run` closes
+    /// the session the moment it reaches the stopped state, the way a forced shutdown does,
+    /// so there is no "Mac shut down" card to dismiss or restart from.
     @ViewBuilder private func stoppedCard(_ layout: Layout) -> some View {
         if state == 2 && !pausing && !closing {
             StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
@@ -339,20 +350,21 @@ struct SessionView: View {
     // MARK: The boot's veil
 
     /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
-    /// starting" while the CPUs work, and where the guest died before it ever drew a frame,
-    /// the danger sign in the wheel's place. Gone with the screen coming up, when the GPU's
-    /// frames arrive.
+    /// starting" while the CPUs work; where the guest died before it ever drew a frame,
+    /// or never got under way at all, the danger sign in the wheel's place over "This Mac
+    /// isn't starting". Gone with the screen coming up, when the GPU's frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
         if !screenIn && !veilOut {
             // A session closing on its own controls is not a Mac that failed: the veil keeps
             // the line it was showing — "Mac is starting", or the screen's last frame — while
             // the session fades, instead of turning into the danger sign over it.
-            if (state == 2 || state == 3 || error != nil) && !closing {
+            if ((state == 2 || state == 3 || error != nil || bootFailed) && !closing) {
                 // The error text itself stays with the card the session already draws (the
                 // stopped Mac's or the boot's): the veil only says what happened, lifted
                 // above the centre the card takes.
                 StatusOverlay(danger: true,
-                              title: error != nil ? "This Mac could not start" : "The Mac stopped",
+                              title: "This Mac isn't starting",
+                              subtext: "The guest couldn't boot, the reason is reported in the log",
                               lift: full.height * 0.26)
                     .transition(.opacity)
             } else {
@@ -368,12 +380,19 @@ struct SessionView: View {
     }
 
     /// Watches for the GPU's first frames: a few land, then the veil fades out first and
-    /// the screen fades in behind it, so the two never blur through each other.
+    /// the screen fades in behind it, so the two never blur through each other. It is also
+    /// the boot's judge: the engine can report a Mac running while the guest is wedged in
+    /// its own panic trap — CPUs halting as they panic, one of three still not halted, and
+    /// never reaching the stopped state the danger branch waits on, so "Mac is starting"
+    /// would spin over a dead guest for ever. Fewer CPUs on than the boot was given, held
+    /// for three seconds with no frame drawn, is a failed boot, whatever the engine calls it.
     private func watchFrames() async {
         screenIn = false
         veilOut = false
         veilIn = false
+        bootFailed = false
         let baseline = henge_vm_gpu_frames()
+        var shortSince: Date?
         // The veil arrives after the first frame of the session is on screen, the way the
         // Home page arrives: in the same transaction the 0 to 1 would simply be there.
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -384,9 +403,21 @@ struct SessionView: View {
             withAnimation(DeskMotion.appear) { veilIn = true }
         }
         while !Task.isCancelled && henge_vm_gpu_frames() == baseline {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            let expected = bootCPUs > 0 ? bootCPUs : cpus
+            let on = henge_vm_cpus_on()
+            if expected > 0 && on < expected {
+                if shortSince == nil { shortSince = Date() }
+                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 3 {
+                    bootFailed = true
+                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 3 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
+                }
+            } else {
+                shortSince = nil
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
         guard !Task.isCancelled else { return }
+        bootFailed = false
         try? await Task.sleep(nanoseconds: 150_000_000)
         guard !Task.isCancelled else { return }
         if reduceMotion {
@@ -515,10 +546,17 @@ struct SessionView: View {
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
             }
             .padding(.horizontal, 22)
-            .frame(width: layout.pad.width, height: 54)
+            // A little narrower than the pad: the six tools stand closer to one another, so
+            // the row reads as one group under the Mac rather than a strip across the width.
+            .frame(width: layout.pad.width - 26, height: 54)
             // No capsule behind the row: upright, the tools sit on the page itself.
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            // Out of the display's own edge, not out of the bottom of the app: the row rises
+            // from just under the Mac's screen and scales up as it lands. The window's bottom
+            // edge is the trackpad's, and a row arriving from there crossed the whole pad on
+            // its way in — it read as the app's controls, not the Mac's.
+            .transition(reduceMotion ? .opacity
+                        : .offset(y: 22).combined(with: .scale(scale: 0.88, anchor: .top)).combined(with: .opacity))
         }
     }
 
@@ -534,7 +572,8 @@ struct SessionView: View {
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.circle)
-        .tint(Desk.raised)
+        .tint(Desk.pasteHighlight)
+        .foregroundStyle(.white)
     }
 
     /// Hides the session's controls; four fingers on the screen bring them back. The first
@@ -922,7 +961,18 @@ struct SessionView: View {
                 HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
             }
             if state == 2 && pausing { break } /* paused and released: the session closes */
+            // A guest that shut down for good — cleanly, from macOS's own Shut Down, or cut
+            // off while shutting down — is done: close the session the way a forced shutdown
+            // does (`finish`), with no stopped card to dismiss and no phantom restart. The
+            // outcome is read before the close, so the veil's danger branch never sees it.
+            // A restart, a panic and every other end keep the stopped card: those are news.
             if state == 2 {
+                let outcome = henge_vm_exit_outcome()
+                if outcome == Int32(HENGE_VM_OUTCOME_SHUTDOWN.rawValue) {
+                    HengeLog.log("session", "the Mac shut down: closing the session")
+                    finish()
+                    break
+                }
                 QuickActions.clear()
                 typing = false
                 showDetails = false
@@ -933,7 +983,7 @@ struct SessionView: View {
                 HardwareMouse.shared.stop()
                 UIApplication.shared.isIdleTimerDisabled = false
                 HengeLog.log("session", "showing stopped Mac: \(String(cString: henge_vm_exit_reason()))")
-                if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
+                if outcome == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
                     bootAttempt += 1
                 }
                 break
@@ -1006,7 +1056,8 @@ struct SessionView: View {
         }
         shuttingDown = true
         HengeLog.log("session", "asked macOS to shut down")
-        Task { await waitForShutdown() }
+        shutdownTask?.cancel()
+        shutdownTask = Task { await waitForShutdown() }
     }
 
     private func waitForShutdown() async {
@@ -1032,9 +1083,29 @@ struct SessionView: View {
     }
 
     private func forceShutDown() {
+        shutdownTask?.cancel()
+        shutdownTask = nil
         shuttingDown = false
         HengeLog.log("session", "forcing the Mac off")
         finish()
+    }
+
+    /// Backs out of a clean shutdown that is not finishing -- an app holding the guest up
+    /// ("Safari is stopping shutdown"), for instance -- and hands the Mac back. Dropping
+    /// Henge's card alone would leave the guest's own Retry/Cancel dialog up with nobody to
+    /// answer it, so Escape tells the guest to cancel too: that is the dialog's Cancel key,
+    /// and with no dialog up it is an ordinary Escape to the app in front. The wait stops
+    /// with it, so nothing here cuts the power a moment later on its own.
+    private func cancelShutDown() {
+        shutdownTask?.cancel()
+        shutdownTask = nil
+        shuttingDown = false
+        confirmForce = false
+        HengeLog.log("session", "cancelled the shutdown the user asked for; the Mac stays on")
+        if henge_vm_state() == 1 {
+            henge_vm_key_hid(0x29, 1) /* Escape: the guest dialog's Cancel */
+            henge_vm_key_hid(0x29, 0)
+        }
     }
 
     /// Saves the Mac as it is and closes it; starting it again picks it up there (InstantResume.pauseAndRelease).
@@ -1106,12 +1177,19 @@ struct SessionView: View {
                 Text("Shutting down \(mac.name)…").font(.headline)
                 Text("macOS is closing its apps and saving its state.")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                /* The card is the only way out: the 90 s timeout's dialog waited behind it (the card
+                /* The card is the way out: the 90 s timeout's dialog waited behind it (the card
                    covers the screen), so a guest that never finishes -- panicked on the way out, say --
-                   spun here for ever with nowhere to tap. Force is on the card itself, at once. */
-                Button("Force Shut Down", role: .destructive) { confirmForce = true }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                   spun here for ever with nowhere to tap. Force -- and the way back out, for a
+                   guest an app is holding up ("Safari is stopping shutdown") -- are on the card
+                   itself, at once. */
+                HStack(spacing: 12) {
+                    Button("Cancel") { cancelShutDown() }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                    Button("Force", role: .destructive) { confirmForce = true }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                }
             }
             .foregroundStyle(.white)
             .padding(24)
@@ -1129,9 +1207,16 @@ struct SessionView: View {
         // close (a Mac stopped as it started was showing the danger sign over "starting").
         closing = true
         shuttingDown = false
+        shutdownTask?.cancel()
+        shutdownTask = nil
         confirmForce = false
         nativeTouch.stop()
-        if state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
+        // Before the screen is up there is no frame to save: capturing one here reads the
+        // framebuffer synchronously on the main thread, and an early boot's framebuffer is
+        // mid-write — the snapshot call waits on the very CPUs being torn down, which is
+        // the seconds-long hang that followed a shutdown tapped early in boot. A later
+        // shutdown still saves its last frame, as it always has.
+        if screenIn, state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
         // The engine decides whether a Mac was running: a start may still be under way
         // while the view has not polled its state yet.
         henge_vm_stop()

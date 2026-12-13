@@ -56,7 +56,7 @@ $(B)/henge-agent: tools/henge-agent.m
 	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=12.0 -fobjc-arc -Wall -Wextra -O3 -framework AppKit -framework IOKit $< -o $@
 	codesign -f -s - $@
 
-# Guest-side native-touch companion: USB, with provisioned CoreHID compatibility.
+# Guest-side native-touch companion: publishes Henge's emulated USB touchscreen.
 $(B)/henge-touch-agent: tools/henge-touch-agent.swift tools/native-touch/*.swift
 	@mkdir -p $(B)
 	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx swiftc -parse-as-library -target arm64-apple-macos15.0 -O tools/henge-touch-agent.swift tools/native-touch/*.swift -o $@

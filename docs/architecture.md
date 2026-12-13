@@ -46,6 +46,33 @@ between the ones that are.
 
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
+### Walking the page tables once per page
+
+The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
+slot is 32 KB of the address space, so a working set larger than 32 MB of pages (32768 slots,
+one per 16 KB page) keeps taking entries back, and each one taken back was a walk thrown away.
+`core/mmu.c`'s walk cache remembers the *walk*: 1024 sets of four ways per CPU, a set a
+128-byte cache line, holding the physical base, size, MAIR attribute and permission bits a page
+came out with. A hit is that line instead of three dependent descriptor reads, each of them
+looking its physical address up in `m->ram`.
+
+What it holds is keyed on everything a walk reads: the regime's table base (so two address
+spaces never see each other's walks, and a process switch costs nothing), the page at the
+granule in force, and `TCR ^ MAIR ^ SCTLR.WXN`. A change to any of those misses by itself, which
+is why `xnu` flipping the PAC enables on every process switch does not empty it -- those are not
+in the key. Permissions are not cached but worked out again from the cached AP bits, so PAN and
+the EL asked about are the caller's, as they are for a walk.
+
+What it cannot be keyed on is the page tables themselves, so it is dropped exactly where their
+TLB entries are: a TLBI of a page clears that page's set, a range clears its pages (or bumps the
+half's generation when the range is wider than the cache), and a flush of everything bumps that
+half's generation, which is one store rather than 128 KB of memset. Another CPU's TLBI drops it
+in the same window `walk_seq` guards for the TLB, so a fill that raced it is retried or left to
+that CPU. Each walk sits in one such window and no more: the TLB-miss paths' (`walk_fill` in
+`core/mmu.c`) spans the lookup and the fill it ends in, since the race check is about the fill's
+install; a caller that only asks for the answer takes `hv_mmu_walk`'s own. `HV_WC=0` turns it
+off.
+
 ### Apple's matrix instructions
 
 `0x00201xxx` is Apple's block, not Arm's: AMX (the matrix coprocessor) is `0x00201000 | op << 5 | gpr`,
@@ -162,7 +189,7 @@ when the app cannot lock the device's own pointer.
 
 Port 4 is an optional native touch screen (Details › Touch input, macOS 27.2 or
 later): a standard precision-touch digitizer (usage page 0x0D, usage 0x04, five
-finger collections, X and Y in 0..32767), which macOS reads through CoreHID. macOS
+finger collections, X and Y in 0..32767), which macOS reads as a digitizer. macOS
 only routes a digitizer to the desktop when its HID service carries a `displayUUID`
 matching a display, and the property has to be there when the service is created.
 The guest's touch helper (`tools/henge-touch-agent.swift`) takes the main display's

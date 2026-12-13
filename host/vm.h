@@ -111,7 +111,10 @@ void hv_vm_mouse_hwheel(int dx);
 void hv_vm_scroll_step(int dx, int dy);
 /* Press the Mac's virtual power button (PL061 pins 3 and 6, the two lines the trees name):
    macOS's own shutdown, the way a short press on a real Mac asks for it. The press is held until
-   the guest reads the line, or 3 s. 0 if it was pressed, -1 when no Mac is running. */
+   the guest reads the line, or 3 s. A short press only asks -- at the desktop macOS puts up its
+   "Are you sure?" dialog -- so the engine then answers that dialog with Return itself (Henge
+   already asked the user once), a few times over the first seconds while it comes up. 0 if it
+   was pressed, -1 when no Mac is running. */
 int hv_vm_power_button(void);
 /* The Magic Trackpad 2 on the USB bus: a finger on it. phase: 0 down, 1 move, 2 up; id a
    stable 1..15 per touch; x, y in sensor units (HV_TP_SENSOR_* in devices/xhci.h).

@@ -18,6 +18,11 @@ typedef struct HvWalk {
     uint64_t block_size; /* size of the mapping that was found */
     uint8_t r, w, x;     /* permissions at the EL that was asked about */
     uint8_t attr;        /* MAIR attribute byte */
+    /* What r, w and x were derived from: the descriptor's AP, the tables' accumulated
+       APTable, UXN and PXN, and the level it was found at. The walk cache (mmu.c) keeps
+       these, so a hit answers the permissions again exactly as the walk did -- PAN and the
+       EL asked about are the caller's, and change without the mapping changing. */
+    uint8_t ap, ap_table, uxn, pxn, level;
 } HvWalk;
 
 /* Fault status codes (ESR ISS DFSC/IFSC). */

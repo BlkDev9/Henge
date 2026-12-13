@@ -737,6 +737,44 @@ static HvBlock *find_stale(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, u
     return NULL;
 }
 
+/* The exec tag the TLB holds for va's page, or HV_TLB_INVALID when it has no entry for it (a page
+   mapped smaller than the TLB's 16 KB, which tlb_fill does not take). A block is remembered with
+   the tag of the moment it was entered, so that a later pass can tell "the same page, where it
+   was" from "the same virtual address, however it is mapped now" with one compare. */
+static uint64_t front_key(HvCpu *cpu, uint64_t va) {
+    const HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
+    uint64_t key = hv_exec_key(va & ~((1ull << HV_TLB_PAGE_BITS) - 1), t->addend);
+    return __atomic_load_n(&t->exec_tag, __ATOMIC_RELAXED) == key ? key : HV_TLB_INVALID;
+}
+
+/* Put a block in the front cache, with the tag the page is mapped under now. */
+static void front_put(HvCpu *cpu, __typeof__(cpu->pc_state->jc[0]) *jc, uint32_t j, uint64_t va, HvBlock *b) {
+    jc[j].b = b;
+    jc[j].key = front_key(cpu, va);
+    __atomic_store_n(&jc[j].va, va, __ATOMIC_RELAXED); /* last: a reader takes the VA for the rest being its own */
+}
+
+/* The block to enter at va without fetching the page it is in, or NULL when the fetch has to
+   happen (nothing cached, another page mapped there now, the page's code changed, or the entry
+   could not be made executable). `*pa` receives the block's physical address.
+   What a fetch would have answered: the TLB's exec tag for the page, read here rather than
+   compared against a freshly computed one, and the page's generation. If the page is still mapped
+   where it was when the block was entered, the block is the block for it. */
+static HvBlock *front_hit(HvCpu *cpu, uint64_t va, uint32_t flags, uint64_t *pa) {
+    __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
+    uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
+    if (__atomic_load_n(&jc[j].va, __ATOMIC_RELAXED) != va) return NULL; /* another VA took the slot */
+    HvBlock *b = jc[j].b;
+    uint64_t key = jc[j].key;
+    if (key == HV_TLB_INVALID) return NULL;
+    const HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
+    if (__atomic_load_n(&t->exec_tag, __ATOMIC_RELAXED) != key) return NULL; /* another page there, or not executable */
+    if (b->flags != flags) return NULL;
+    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen) return NULL; /* its code changed */
+    *pa = b->pa;
+    return b;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
@@ -750,7 +788,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, va, pa, flags, gen);
     if (b) {
-        jc[j].va = va, jc[j].b = b;
+        front_put(cpu, jc, j, va, b);
         return b;
     }
 
@@ -791,7 +829,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
                 b = s;
             }
             pthread_mutex_unlock(&m->tr_mu);
-            jc[j].va = va, jc[j].b = b;
+            front_put(cpu, jc, j, va, b);
             return b;
         }
         if (changed) m->stats.revive_changed++;
@@ -836,7 +874,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (b) {
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
-        jc[j].va = va, jc[j].b = b;
+        front_put(cpu, jc, j, va, b);
         return b;
     }
     if (m->flush_pending) {
@@ -1568,6 +1606,8 @@ static void print_stats(HvCpu *cpu) {
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
+        fprintf(stderr, "  walk cache: hits %.0fK/s, misses %.0fK/s (%.0f%% hit; HV_WC=0 would walk all of them)\n", RATE(wc_hits) / 1e3,
+                RATE(wc_misses) / 1e3, 100.0 * RATE(wc_hits) / (RATE(wc_hits) + RATE(wc_misses) + 1e-9));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last->stash_hits ? (double)(s->stash_entries - last->stash_entries) / (s->stash_hits - last->stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
@@ -1984,19 +2024,27 @@ static int run_loop(HvCpu *cpu, int one) {
         }
         uint64_t pa;
         uint32_t avail;
-        const uint32_t *code = hv_mmu_fetch(cpu, cpu->pc, &pa, &avail);
-        if (!code) { /* the instruction abort was taken */
-            /* The pc is the vector now, not the branch target: the exit that got
-               here must not be chained to whatever runs next (that put EL0 code
-               on a path straight into the kernel's vector code). */
-            pending_chain = NULL;
-            if (cpu->pc == last_fault) return HV_EXIT_FAULT_LOOP;
-            last_fault = cpu->pc;
-            continue;
+        /* What the block at this pc is, without fetching its page when the front cache already
+           knows: a hit needs no code, only the block. A miss fetches, which is what raises the
+           instruction abort when the page is not there to run. */
+        uint32_t bflags = block_flags(cpu);
+        HvBlock *b = front_hit(cpu, cpu->pc, bflags, &pa);
+        const uint32_t *code = NULL;
+        if (!b) {
+            code = hv_mmu_fetch(cpu, cpu->pc, &pa, &avail);
+            if (!code) { /* the instruction abort was taken */
+                /* The pc is the vector now, not the branch target: the exit that got
+                   here must not be chained to whatever runs next (that put EL0 code
+                   on a path straight into the kernel's vector code). */
+                pending_chain = NULL;
+                if (cpu->pc == last_fault) return HV_EXIT_FAULT_LOOP;
+                last_fault = cpu->pc;
+                continue;
+            }
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes + m->stats.evictions;
-        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail);
+        if (!b) b = lookup(cpu, cpu->pc, pa, bflags, code, avail);
         /* A flush or eviction while translating may have freed the slot the last exit came
            through, and new blocks may have it now: chaining it would rewrite one of theirs. */
         if (m->stats.block_flushes + m->stats.evictions != flushes) pending_chain = NULL;

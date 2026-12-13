@@ -40,6 +40,29 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_RET_TAB 0x401000 /* just past the widened TLB */
 
+/* The walk cache: what a page-table walk last found for a page, so a TLB or fetch miss whose slots
+   no longer hold the page does not walk four levels again. Keyed by the address space's table
+   base, the page, and a hash of TCR/MAIR/SCTLR.WXN, so a change to what a walk reads misses by
+   itself and needs no flush; per-page and range TLBIs drop the pages they name, a whole-regime
+   flush bumps the half's generation, and a process switch bumps only the old space's generation
+   slot, so other spaces' walks survive it. Set-associative: a collision costs a walk, never a
+   wrong answer. */
+#define HV_WC_BITS 10 /* 1024 sets of 4 ways: 4096 entries, 160 KB per CPU */
+#define HV_WC_SETS (1u << HV_WC_BITS)
+#define HV_WC_WAYS 4
+typedef struct HvWalkCacheEntry {
+    uint64_t tag;      /* page VA ^ (table base * a prime), | 1: a cleared way is 0 */
+    uint64_t pa;       /* the mapping's physical base: the address's bits below its size come from the VA */
+    uint64_t state;    /* hash of TCR, MAIR and SCTLR.WXN, as the walk read them */
+    uint32_t gen;      /* wc_gen[half] when it was made: a whole-regime drop bumps it */
+    uint32_t bgen;     /* wc_bgen[hash of the table base] when made: a switch away bumps that slot only */
+    uint8_t attr;      /* its MAIR attribute byte */
+    uint8_t perms;     /* descriptor AP bits 0..1, the tables' APTable 2..3, UXN 4, PXN 5 */
+    uint8_t level;     /* the level it was found at, for HV_FSC_PERMISSION */
+    uint8_t shift;     /* its size is 1 << (12 + shift): 0 a 4 KB page, 2 a 16 KB one, 16 a 32 MB block */
+} HvWalkCacheEntry;
+_Static_assert(sizeof(HvWalkCacheEntry) == 40, "tag, pa, state, two generations and the permission bytes");
+
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
    Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
@@ -174,6 +197,13 @@ typedef struct HvCpu {
     _Atomic int halted;      /* HvHaltReason; published across CPU and UI threads */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    /* The walk cache (HvWalkCacheEntry above). Last, past everything translated code addresses. */
+    HvWalkCacheEntry wc[HV_WC_SETS][HV_WC_WAYS] __attribute__((aligned(128)));
+    uint32_t wc_gen[2];      /* bumped to drop a whole half: [0] user, [1] kernel (another CPU may bump it) */
+    /* Per-table-base generation, hashed: a process switch bumps only the old space's slot, so the
+       other spaces' walks survive it. A collision costs a re-walk, never a wrong answer. */
+    uint32_t wc_bgen[256];
+    uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
@@ -327,6 +357,8 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
    the line holds those of four neighbouring pages. Changed only during a stop-the-world flush, which empties every TLB
    (dispatch.c), and translated code is emitted for the layout in force (put_tlb_slot). */
 extern int hv_tlb_tmajor;
+/* Whether a walk miss asks the walk cache first (mmu.c, HvWalkCacheEntry): HV_WC=0 turns it off. */
+extern int hv_wc_on;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }

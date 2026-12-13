@@ -20,6 +20,281 @@ Every change keeps its original author in the git history.
   guest yet: the boot's `hengevm: display: built-in ..., DisplayID 0xa06e` line and the
   island are the check.
 
+### A boot that never draws a frame gets its presenter back
+- A Mac could boot with the kernel running on every CPU at full block rate and
+  the screen still never come up: `GPU frames/10s 0` for as long as it ran,
+  and the second start stalled even earlier. The presenter (`presentLoop` in
+  `devices/pvg_metal.m`) sizes its drawable to the layer's bounds, and the
+  bounds-wait added for that returned without presenting when the layer was
+  not laid out yet — the usual case at first attach, first frame included —
+  re-dirtying the screen and scheduling a retry. But that exit was the one
+  path that returned without clearing `presenter_running`, and `kickPresenter`
+  does nothing while that flag is still set: the retry's kick was a no-op and
+  every later frame/cursor kick with it, so no frame was ever presented again
+  and the boot veil waited on a first frame that could not come. The exit now
+  clears the flag, as the loop's other unscheduled exits do; the
+  `prepareScreenForLayer` failure exit, which had the same shape when the
+  layer changed mid-prepare, re-dirties and loops instead of stranding the
+  flag set.
+
+### A view switch settles in one motion, top included from the first frame
+- Switching tabs sometimes made the incoming view jiggle between positions before
+  standing still, and the content at the top of the screen sometimes appeared later
+  than the rest. Three entrances were stacked on one switch, each on its own spring:
+  the page's scale/fade (`RootView.page(_:_:)`), the title's blur (`DeskTitleBlur`,
+  on a snappier spring of its own), and — on Home only — its own one-shot `arrived`
+  scale/opacity, which also replayed whenever its content flipped between empty
+  and a Mac. They now agree: the title blur's `active:` form runs on the page's own
+  appear spring (the progress form a swap's words use is untouched, still carried
+  by the flight), and Home's `arrived` entrance is gone — it replayed whenever
+  its content flipped between empty and a Mac, scaling the top of the page in
+  late and again, a frame behind the switch that carried it; its content is now
+  carried by the page switch alone, from the first frame.
+
+### The gradient under the pills sits with the pills, not with the page
+- The scroll edge under the tab pill (`scrollEdge` in `ios/Henge/HengeApp.swift`)
+  scaled down with the previous view on a swap, because it was still tied to the
+  pages' own scale (the counter-scale fix before this one chased that scale rather
+  than removing the tie). It is now plain root chrome, declared beside the pill in
+  the root's own stack with no scale or transaction of its own: independent of the
+  pages entirely, so a view switch or a start flight cannot move, freeze or shrink
+  it. Its only motions are its own — fading with the page while a start flies, and
+  standing down over a pushed page.
+
+### The page's surfaces are grey, not blue-tinted
+- The page, card and raised tones (`Desk.page`, `Desk.card`, `Desk.raised` in
+  `ios/Henge/Theme.swift`) carried a blue cast — the sections in Settings, the cards
+  on Home and Install, the raised rows and tiles all read faintly blue. They are
+  neutral greys now at the same lightnesses (243 light / black page, 27 dark cards,
+  42 dark raised), so every section and card reads grey. The accent is untouched
+  and still follows the screen's hue (Start, the pill, links), and so are the text
+  tones, the hero's glow, and good/warn/bad: only the surfaces changed.
+
+### The sharing helper starts at login again, and the virtual touchscreen is gone
+- The login item was correctly named and allowed, yet the helper never started at
+  login. The trap was its own exit code: the plist asks launchd to restart the
+  helper only when it exits non-zero (`KeepAlive` with `SuccessfulExit` false),
+  and a helper that found another copy already running — the one the set up
+  command starts by hand when launchd has not — left with status 0. Determinate
+  enough on its own, but it meant every later login started nothing: launchd
+  treated a clean exit as finished for good. A duplicate now exits 1, so
+  `KeepAlive` reschedules it and it takes the lock when the hand-started copy
+  is gone (`tools/henge-agent.m`).
+- The CoreHID virtual touchscreen is removed entirely. It never worked here:
+  it needed Accessibility for the touch helper, which macOS would not prompt
+  for an ad-hoc companion TCC has no record of, and the shipped bundles carry
+  no virtual-HID entitlement in any case. The USB touchscreen on port 4 is
+  the one path — it needs no permission and no entitlement, and it is the
+  path that was validated. Gone with it: `HIDVirtualDevice` and its delegate,
+  the descriptor builder only it used, the authorization probe, the
+  provisioning-profile machinery in the packager (which now signs both bundles
+  ad-hoc with empty entitlements and fails the build if that claim changes),
+  and the Accessibility logging and checks in the companion
+  (`tools/henge-touch-agent.swift`, `tools/native-touch/SystemNativeTouchDevice.swift`,
+  `tools/package_native_touch.py`; deleted `tools/native-touch-probe.swift` and
+  `tools/native-touch/NativeTouchDescriptor.swift`). The host's `usb` flag in
+  the touch command stays: it says whether a USB touchscreen is attached, and
+  every command there is has one.
+- `docs/native-touch.md` and `docs/architecture.md` describe the USB path only.
+
+### The app's elements are grey, not blue
+- Every blue in Henge came from one place: `Desk.accent` and `Desk.accentLight`
+  (`ios/Henge/Theme.swift`) took the hue of the Mac's screen light and drew the
+  app's controls — Start, the tab pill, links, toggles, progress — in it, so a yellow
+  wallpaper made the whole interface yellow-blue. The derivation now takes the
+  saturation out and keeps only the depth: grey at the same brightnesses (1.0 on
+  the dark page, 0.52 deep on the light one, and the 0.92 / 0.45 a screen that names
+  no hue already had), in `accent`, `accentLight`, `accent(from:)` and the blend's
+  light ends alike — so a swap still blends its depth during the flight, just
+  between greys. The light behind the hero preview is still the screen's own
+  colour (`Desk.glow`, `blendGlow`): the Mac's screen stays the only colourful
+  thing on the page, its controls no longer borrow its hue. Good, warn and bad
+  are untouched: they were never blue.
+
+### Pressing Start scales up at once, with no scroll to the top first
+- A start used to bring the page to its top through its own animation first — a
+  `pendingStart` wait in `HomeView` that scrolled the page up, held the picture until
+  it landed, and only then let the root fly it — so pressing Start scrolled the page
+  and *then* scaled the preview up. That pre-scroll is gone: Start now hands straight
+  to the root (`start`), and the flying copy leaves from the hero picture's own
+  rectangle wherever the page currently sits. The measurement that only existed to
+  tell "it is coming up" from "it was already at its top" (`contentTop`,
+  `HomeTopKey`) goes with it.
+
+### A clean shutdown answers the Mac's own "Are you sure?" dialog
+- Tapping Shut Down pressed the virtual power button and stopped there: macOS answered the
+  press the way it answers a real one at the desktop, by putting up its own "Are you sure you
+  want to shut down your computer now?" dialog and waiting — under Henge's shutting-down card,
+  where nobody could click it — so a clean shutdown asked once and then waited for ever, and
+  only Force Shut Down ended the Mac. Henge has already asked the user once (its own
+  confirmation), so the press now answers the guest's dialog itself: `hv_vm_power_button`
+  (`host/vm.c`) sends Return over the USB keyboard a few times in the first seconds, while the
+  dialog is coming up on the emulated Mac; once it is confirmed the guest tears down and a
+  stray Return has nothing to act on.
+- A guest an app holds up has the same shape the other way round: an app that will not quit
+  ("Safari is stopping shutdown") replaces the shutdown with LoginWindow's Retry/Cancel
+  dialog, again under Henge's card, and the card offered only Force Shut Down — cut the Mac
+  off or wait out the 90 seconds for the log line. The card now carries Cancel Shut Down
+  beside Force: it stops the shutdown wait, drops the card and sends Escape, the guest
+  dialog's Cancel key, so the Mac stays on and the session carries on as it was
+  (`cancelShutDown` in `ios/Henge/SessionView.swift`).
+
+### A minimized Mac shows its picture, and a swap changes its words and colours with its picture
+- Switching Macs snapped both titles again: the settled page runs under a cancelled
+  transaction (`.transaction { $0.animation = nil }`), which also stripped the
+  minimized row's blur-in, and the hero's title followed `chosen` at the tap — before
+  the flight had started covering the slot. Both are restored: `DeskTitleBlur`
+  restores the flight's own animation when a surrounding transaction cancelled it
+  (mid-flight only), so the row's title blurs in on `swapProgress` again; and the hero
+  again holds the leaving Mac's title and version until the flight is actually
+  running (`MacHero.leaving`), cutting to the new Mac's words in the same frame the
+  flying picture starts covering the slot — instantly, no fade.
+- The rows under Other Macs drew their saved picture only while a swap flight involved
+  that Mac — at rest each row was the grey slot alone, so a minimized Mac showed no
+  preview at all. A row now draws its Mac's picture at rest (`rowPicture` in
+  `ios/Henge/HomeView.swift`), with the grey slot only behind it while the picture is
+  away flying.
+- Each Mac's screen light is tagged to the Mac (`DeskGlow.color(for:)`,
+  `ios/Henge/Theme.swift`, keyed on its preview picture's stamp), so a swap knows the
+  incoming Mac's glow and accent before the flight starts instead of measuring them when
+  it lands: the incoming glow is tagged at the tap, and the accent blends between the
+  two Macs' tagged glows over the flight on its own progress (`Desk.blend`,
+  `HomeView.deskAccentNow`), riding the `deskAccent` environment into the hero's Start
+  button (`DeskButtonStyle` takes the palette a swap is blending to). The landing hands
+  over in one frame — the incoming glow is recorded first, then the flight is cleared
+  with no animation — so the colour change runs once, not again from the hero's task
+  re-recording its glow afterwards (`DeskGlow.set` also stands down when the colour
+  recorded is the one already on show).
+- The hero's title and version (its summary line) change with the image swap at the
+  perfect frame, with no fade: the hero keeps reading the leaving Mac until the flight
+  is actually running, then the incoming Mac's words cut in instantly in the same
+  frame the flying picture starts covering the hero slot — never before the picture,
+  never faded in, never lingering underneath. The
+  minimized row's title, which used to snap when the settled page changed hands at the
+  tap, now blurs in like a page title (`DeskTitleBlur` at the flight's progress,
+  `rowTitleProgress` in `ios/Henge/HomeView.swift`), clear as the flight lands.
+- Effects that belong to the page stay through a swap: the hero's glow now draws behind
+  the empty preview slot too — blended between the two Macs' tagged glows on the
+  flight's progress (`Desk.blendGlow`) — instead of going out with the picture while
+  the overlay carries it; and the iPad scroll edge under the tab pill is exempt from
+  the settled page's cancelled transaction for the swap, so it rides the flight
+  instead of freezing with the page underneath.
+- The tab pill fade-switches with the Start button during a swap, instead of waiting
+  for the landing and switching instantly: the pill lives outside the page and read
+  the recorded glow directly, which only flips when the flight lands (`switchTo`).
+  The Home page now publishes the same accent blend it already gives its own Start
+  button (`Desk.blend` via `deskAccentNow`, republished as `DeskAccentBlend` to the
+  root), and the pill's chosen label and highlight draw in it — nil at rest, the
+  recorded glow's accent as always.
+- In light mode the accent for text and symbols now darkens *during* a swap, instead
+  of only when it finished: `accentLight`'s ends are dynamic colours (dark 1.0,
+  light 0.52 brightness), and the blend resolved them in the current trait, so in
+  light mode it eased brightness *up* toward 0.52 for the whole flight and darkened
+  only in the landing frame, when the page stopped answering the blend and answered
+  the glow directly. `Desk.blend` now resolves both ends in the trait in force and
+  lerps the numbers, so light mode darkens throughout and lands exactly on
+  `accentLight`'s own value.
+- The accent still cut instead of travelling during a swap, despite all of the above: the
+  blend is read from `swapProgress` *inside* the settled page's cancelled transaction
+  (`.transaction { $0.animation = nil }`), and nothing restored the flight's animation there —
+  the titles carry their own restore (`DeskTitleBlur`), the palette had none — so the flight's
+  animation was stripped exactly where the colours are computed, and the accent jumped between
+  its end colours. The settled page now restores the flight's own animation mid-flight only,
+  the same restore the titles carry, so the palette changes *during* the swap, not at its end
+  (`ios/Henge/HomeView.swift`).
+- The shutdown close had the old tab-switch defect at its bottom edge: both the closing
+  session and the page returning under it scaled at the default centre anchor, so their
+  bottom edges rode up for the whole spring and the bottom of the interface appeared late —
+  and the start's fade-out lost its bottom early the same way. Both layers are anchored at
+  the bottom now (`pages` and the session in `ios/Henge/HengeApp.swift`), on the one line
+  they settle on together.
+
+### The tab pill fades with the page on boot and shutdown
+- The page and the iPad scroll edge faded out for a start's flying preview and back in
+  behind the closing session, but the tab pill never took that fade: it stayed lit over
+  the preview while a Mac started — floating at the top on iPad, a row at the bottom on
+  iPhone — and on the way back it was simply revealed at full strength under the fading
+  session, ahead of the page it belongs to. The pill now rides `pageHidden` exactly as
+  the page does (`tabBar` in `ios/Henge/HengeApp.swift`): the flight's ease takes it out
+  with the page and the close's swap brings it back with the page, and while it is out it
+  takes no touches. A start with no preview to fly (or none recorded) hides the page the
+  same way, so the pill's return on close matches the page's there too.
+
+### The upright tools arrive from under the Mac, closer together
+- The portrait session's row of tools slid in from the bottom edge of the window, which is the
+  trackpad's: a long climb up from below the app that read as the app's controls rather than
+  the Mac's. It now rises from just under the Mac's screen where it belongs — 22 points down
+  and scaled to 0.88, growing back to full size as it lands — and leaves the same way
+  (`ios/Henge/SessionView.swift`).
+- The row is 26 points narrower than the pad, so the six tools stand closer to each other
+  instead of stretching across the whole width (`ios/Henge/SessionView.swift`).
+
+### A walk of the page tables is remembered
+- A TLB miss walked four levels of descriptor before it could fill a slot, and the TLB's 32768
+  slots are 512 MB of 16 KB pages, so on a working set larger than that the slots are taken back
+  continuously and every one taken back was a walk thrown away. `core/mmu.c` now keeps what a
+  walk found, in 1024 sets of four ways per CPU (a set one 128-byte cache line): the physical
+  base, the mapping's size, its MAIR attribute and the permission bits. A hit is that line
+  instead of three dependent descriptor reads, each of which looks its physical address up in
+  `m->ram` (`read_desc`); misses, faults and the MMU being off are unchanged.
+- It is keyed on what a walk reads, so a change to any of it misses by itself: the regime's table
+  base (two address spaces sharing a VA never see each other's walks, and a process switch costs
+  nothing), the page at the granule in force, and `TCR ^ MAIR ^ SCTLR.WXN`. `xnu` flips the PAC
+  enables on every process switch, which is why `SCTLR` is in the key by its WXN bit alone: a key
+  holding the whole register would miss for every page each time. Permissions are worked out
+  again from the cached AP bits by `walk_perms`, which the walk itself now uses too, so PAN and
+  the EL asked about stay the caller's.
+- It is dropped exactly where the TLB entries it stands for are: a TLBI of one page clears that
+  page's set, a range clears its pages (and, wider than the cache, bumps the half's generation),
+  `hv_tlb_flush` bumps both halves, and `hv_tlb_flush_user` the user half. Another CPU's drop
+  clears it inside the same `walk_seq` window the TLB entries are cleared in, so a fill that
+  raced the drop is retried or left to that CPU. `hv_tlb_check_all` (`HV_SWITCH_FLUSH=2`) walks
+  the page tables itself, since a cache is what it exists to catch out. `HV_WC=0` turns the cache
+  off, for telling its answer from a walk's.
+- `HvStats` counts the walk cache's answers (`wc_hits`, `wc_misses`), printed with `refills`
+  and `fetch walks` under `HV_STATS`, so a run can say how many of its walks the cache took
+  instead of only how many refills it did. A miss that faults counts as a miss: faults are not
+  cached, so every one of them walks. `tests/test_mmu.c` checks the two counters.
+- The cache is keyed on the address the walk translates, not the raw VA (`wc_va` in `core/mmu.c`):
+  TBID turns TBI off for fetches, so a tagged VA a data access walks (top byte ignored) faults as
+  an address-size error when fetched, and the two must not share an entry. Tag bits above 55 are
+  cleared where the walk ignores them, so two taggings of one address are one walk. A page TLBI
+  drops both taggings' entries, since it names a VA, not an access type. `tests/test_mmu.c`
+  covers the TBID case both ways round.
+- The state word is a hash of what a walk reads, not `TCR ^ MAIR ^ WXN`: fields of the two
+  registers can cancel under XOR (a TCR bit and the same MAIR bit), sharing an entry across two
+  different walks. The fields are mixed in one at a time now, and the granule is in the tag as
+  well as the set index, so an entry made at one granule cannot answer a walk at another. Both
+  are covered in `tests/test_mmu.c`.
+- The drops are now the ones the TLB entries get, in full, and no wider: a process switch bumps
+  only the old space's generation slot (`wc_bgen`, hashed by table base), so other spaces' walks
+  survive it — bumping the whole half on every switch (5–27K/s in a busy window) had collapsed the
+  hit rate from 85% idle to 20–40% busy, which is most of why the cache showed no gain. An ASIDE1
+  (`hv_tlb_flush_user`) bumps only the named ASID's base, and the kernel half under TTBR1 is a
+  different base again, untouched. `hv_mmu_walk` brackets its own walk in `walk_seq`, so an
+  insert from a caller that does not bracket (the translator's cross-page lookup, a stats walk,
+  an AT or IC IVAU scan) lands inside the window a remote TLBI checks instead of overwriting a
+  drop that raced it. `walk_begin`/`walk_end` count depth now, so the nested brackets keep one
+  window. All three are covered in `tests/test_mmu.c`.
+- The bracket around a walk is one, not two: the TLB-miss paths (`hv_mmu_access`, `hv_mmu_fetch`,
+  `hv_tlb_refill` and the light refill in `hv_ijc_resolve`) used to open their own `walk_begin` /
+  `walk_end` around a walk that `hv_mmu_walk` brackets itself, so every miss paid the window's
+  bookkeeping twice over. They take one window now (`walk_fill` in `core/mmu.c`), which spans the
+  lookup *and* the fill it ends in — it has to: a remote TLBI's race check (`walk_seq`) is about
+  the fill's install, so a window that closed between the walk and the fill would let a stale
+  install survive the drop. Callers that only ask for the answer keep `hv_mmu_walk`'s own window.
+  The depth counter stays, so a bracket inside another still keeps one window.
+- `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
+  `level`), which is what lets a hit work the permissions out again.
+- `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
+  is refused (`host/snapshot.c` mixes it into the format's fingerprint) and the Mac starts
+  afresh once.
+- `tests/test_mmu.c` covers it: a hit answering as the walk did at each EL and PAN state, the
+  block size and level coming back with a hit, MAIR and WXN changes missing without a flush, a
+  page TLBI and a whole flush dropping it, two address spaces at one VA, another CPU's drop
+  landing and the walk race around it, and `HV_WC=0`. The test's page-table arena grew from 1 MB
+  to 4 MB for the roots those add.
+
 ### The built-in panel says it is built in
 - The display page's tagged attribute list now carries two entries: tag 16 `BuiltIn` = 1
   and tag 55 `DisplayID`. `createDisplayAttributes` publishes tag 16 as the
@@ -116,6 +391,59 @@ Every change keeps its original author in the git history.
 - In the light appearance the bar's grey is a middle ground between the page's near-white and the
   darker shade it wore first, so the pill stands off the page without reading as a hole in it
   (`Desk.pillShade`, `ios/Henge/Theme.swift`).
+- "Other Macs" sat a little further from its list than every other heading in the app sat from
+  its card: the heading's own paddings were doubled by the page section's 14-point spacing.
+  The section stack is zero-spacing now, its gaps each view's own bottom padding, so the
+  heading stands exactly as it does everywhere else (`ios/Henge/HomeView.swift`).
+- The session overlay's paste button wore `Desk.raised` — flat dark grey, 35/38/47 in dark
+  appearance, nearly the session's own black — for its bordered circle, and vanished against
+  the screen. It is mid-grey at 30% in either appearance now (`Desk.pasteHighlight`,
+  `ios/Henge/Theme.swift`), so the circle reads clearer on a pale page and on the dark screen
+  alike.
+- The tab bar's rise scaled only the buttons: the scale sat inside the bar's paddings and its
+  capsule background, so the labels came up and the pill stayed the old size under them. The
+  scale is the outermost modifier now, capsule, paddings and all inside it, so the whole bar —
+  background included — grows together (`ios/Henge/HengeApp.swift`).
+- The highlight now rides the finger's *travel*, not its landing point: it was placed at the
+  finger's x the moment the touch landed, so starting a drag on a pill away from the chosen
+  one teleported the slab onto the finger. It is driven by the drag's translation from the
+  chosen pill's centre instead — where it stood until the hand moves, then following the hand
+  exactly, like iOS's own segmented controls (`ios/Henge/HengeApp.swift`).
+- The scroll edge under the pill scaled down with the page while a start flew, pulling its top
+  edge off the window's top and leaving a bare strip of page colour above the gradient's 80%
+  top. It fades with the page now and never scales: it stays pinned to the top edge while the
+  page settles smaller behind it (`ios/Henge/HengeApp.swift`).
+- A kernel panic during boot spun on "Mac is starting" for ever: the danger sign only came up
+  once the engine reached its stopped state, but a guest wedged in its panic trap never stops —
+  the engine still reported it running, with one of three CPUs not yet halted, translating
+  nothing and drawing nothing. The boot veil judges CPU count now: fewer CPUs on than the boot
+  was given, held for three seconds with no frame drawn, is a failed boot, whatever the engine
+  calls it, and shows the danger sign over "This Mac isn't starting" with the log pointed at
+  for the reason (`ios/Henge/SessionView.swift`).
+- A Mac that shut down for good closed the session at once instead of leaving its stopped card
+  on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
+  goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there
+  is no "Mac shut down" card to dismiss or restart from. A restart, a panic and every other
+  end keep the card: those are news (`ios/Henge/SessionView.swift`, `ios/Henge/StoppedMacView.swift`).
+- Shutting down early in boot left Home lagging badly for seconds afterwards: `finish` captured
+  a preview frame synchronously on the main thread before stopping the machine, and an early
+  boot's framebuffer is mid-write, so the snapshot waited on the very CPUs being torn down —
+  the close animation and every Home redraw behind it stalled on that wait. Before the screen
+  is up there is no frame worth saving, so the capture is skipped there; a later shutdown
+  still saves its last frame as it always has (`ios/Henge/SessionView.swift`).
+- Dragging across the tab pill outran the finger: the highlight was interpolated between
+  neighbouring pills by the finger's absolute position, and the pills are unequally spaced
+  (Macs → Install is a shorter hop than Install → Settings), so the slab stretched and
+  compressed the travel — moving from Macs toward Install already put it on Settings while the
+  hand was still over Install. It is the anchor pill's own rectangle shifted by the drag's
+  translation now, one-to-one at every point: the slab is exactly as far along as the finger
+  is, wherever the drag started — and clamped to the row the pills span, so a finger running
+  on past the last pill parks it there instead of carrying it out of the bar. The page switches
+  the instant the finger reaches a pill, as it always did: the settle-and-wait commit that
+  replaced it is gone, and with it the teleport that came from re-basing the slab onto each
+  newly chosen pill while the finger was still down — the anchor is fixed when the drag begins
+  and nothing mid-drag moves it (`ios/Henge/HengeApp.swift`).
+
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte
   offset at +0x80, and entries of {u16 tag, u16 words, u32 values[words]}. macOS 27.2's

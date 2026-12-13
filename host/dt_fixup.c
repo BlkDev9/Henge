@@ -85,9 +85,10 @@ static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* adt_find_node reads a child's name. Declared here so that call never sees an
+/* adt_find_path reads a child's name. Declared here so that call never sees an
    implicit declaration, whatever order the two functions keep below. */
 static const char *adt_node_name(const uint8_t *p, uint64_t avail);
+static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, uint64_t *out_off);
 
 /* A flattened device tree (v17 header), whole within avail. */
 static int is_dtb(const uint8_t *b, uint64_t avail) {
@@ -497,6 +498,145 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
     }
 }
 
+/* What the final tree says about its CPUs, printed once, the first time the
+   tree is held: the machine's CPU count against the CPU nodes iBoot built. A
+   Mac17,13 booted with 3 CPUs stalls where 4 is fine and another SMBIOS with 3
+   is fine, and no engine code is count-specific there, so the question is what
+   the tree the kernel actually takes advertises. The dump is read-only and a
+   handful of lines. */
+static int cpus_logged;
+
+static void dump_cpus_prop(const char *pname, const uint8_t *v, uint32_t size) {
+    if (size == 4)
+        fprintf(stderr, "hengevm: device tree:     %s = 0x%08x\n", pname, le32(v));
+    else if (size == 8) {
+        uint64_t q = (uint64_t)le32(v) | (uint64_t)le32(v + 4) << 32;
+        fprintf(stderr, "hengevm: device tree:     %s = 0x%llx\n", pname, (unsigned long long)q);
+    } else {
+        fprintf(stderr, "hengevm: device tree:     %s (%u bytes) =", pname, size);
+        for (uint32_t i = 0; i < size && i < 24; i++) fprintf(stderr, " %02x", v[i]);
+        fprintf(stderr, "\n");
+    }
+}
+
+static void dump_cpus_adt(uint8_t *root, uint64_t avail) {
+    /* The tree's top-level nodes first, one line: where /cpus sits, and what else
+       the guest's kernel gets to work with. */
+    uint32_t nprop = le32(root), nchild = le32(root + 4);
+    char names[512];
+    size_t n = 0;
+    names[0] = 0;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) { /* past the root's own properties */
+        if (off + 36 > avail) return;
+        uint32_t size = le32(root + off + 32) & 0x7fffffff;
+        off += 36 + ((size + 3) & ~3u);
+    }
+    for (uint32_t i = 0; i < nchild && off < avail; i++) {
+        const char *cn = adt_node_name(root + off, avail - off);
+        int dummy = 0;
+        uint64_t used = adt_walk(root + off, avail - off, 0, &dummy, 0, 0);
+        if (!used) return;
+        if (cn) n += (size_t)snprintf(names + n, sizeof names - n, "%s%s", n ? ", " : "", cn);
+        off += used;
+    }
+    fprintf(stderr, "hengevm: device tree: top-level nodes: %s\n", names);
+    /* Then /cpus itself: its own properties, then every CPU node's. */
+    uint64_t cpus_off = 0;
+    uint8_t *cpus = adt_find_path(root, avail, "/cpus", &cpus_off);
+    if (!cpus) {
+        fprintf(stderr, "hengevm: device tree: the final tree has no /cpus node\n");
+        return;
+    }
+    uint64_t cavail = avail - cpus_off;
+    nprop = le32(cpus);
+    nchild = le32(cpus + 4);
+    fprintf(stderr, "hengevm: device tree: /cpus holds %u propert%s and %u CPU node%s\n",
+            nprop, nprop == 1 ? "y" : "ies", nchild, nchild == 1 ? "" : "s");
+    off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > cavail) return;
+        const char *pname = (const char *)(cpus + off);
+        uint32_t size = le32(cpus + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > cavail - off) return;
+        if (memchr(pname, 0, 32)) dump_cpus_prop(pname, cpus + off, size);
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < nchild && off < cavail; i++) {
+        uint8_t *child = cpus + off;
+        const char *cn = adt_node_name(child, cavail - off);
+        int dummy = 0;
+        uint64_t used = adt_walk(child, cavail - off, 0, &dummy, 0, 0);
+        if (!used) return;
+        uint32_t cp = le32(child);
+        fprintf(stderr, "hengevm: device tree:   node \"%s\" (%u propert%s)\n",
+                cn ? cn : "?", cp, cp == 1 ? "y" : "ies");
+        uint64_t poff = 8;
+        for (uint32_t k = 0; k < cp; k++) {
+            if (poff + 36 > cavail - off) break;
+            const char *pname = (const char *)(child + poff);
+            uint32_t size = le32(child + poff + 32) & 0x7fffffff;
+            poff += 36;
+            if (size > cavail - off - poff) break;
+            if (memchr(pname, 0, 32)) dump_cpus_prop(pname, child + poff, size);
+            poff += (size + 3) & ~3u;
+        }
+        off += used;
+    }
+}
+
+static void dump_cpus_fdt(const uint8_t *b) {
+    uint32_t off_struct = be32(b + 8), off_strings = be32(b + 12);
+    uint32_t size_struct = be32(b + 36);
+    const uint8_t *strings = b + off_strings, *stop = b + off_struct + size_struct;
+    const uint8_t *p = b + off_struct;
+    const char *node[20] = {0}; /* the node name at each depth, for the /cpus check */
+    int depth = 0, in_cpus = 0;
+    while (p + 4 <= stop) {
+        uint32_t tok = be32(p);
+        p += 4;
+        if (tok == 9) break;    /* FDT_END */
+        if (tok == 4) continue; /* FDT_NOP */
+        if (tok == 1) {         /* FDT_BEGIN_NODE */
+            const char *name = (const char *)p;
+            while (p < stop && *p) p++;
+            if (p >= stop) break;
+            p++;
+            p += (4 - ((uintptr_t)p & 3)) & 3;
+            if (p > stop) break;
+            depth++;
+            node[depth & 19] = name;
+            if (depth == 2 && !strcmp(name, "cpus")) {
+                in_cpus = 1;
+                fprintf(stderr, "hengevm: device tree: /cpus (FDT)\n");
+            }
+            continue;
+        }
+        if (tok == 2) { /* FDT_END_NODE */
+            if (depth == 2 && in_cpus) in_cpus = 0;
+            depth--;
+            continue;
+        }
+        if (tok != 3 || p + 8 > stop) break;
+        uint32_t len = be32(p), nameoff = be32(p + 4);
+        p += 8;
+        if (len > (uint64_t)(stop - p) || nameoff >= be32(b + 32)) return;
+        if (in_cpus && memchr(strings + nameoff, 0, be32(b + 32) - nameoff))
+            dump_cpus_prop((const char *)(strings + nameoff), p, len);
+        p += (len + 3) & ~3u;
+    }
+}
+
+/* Called once per boot, when the final tree is first held. */
+static void dump_cpus(void) {
+    if (!ram || final_off + 8 > ram_size) return;
+    if (final_adt)
+        dump_cpus_adt(ram + final_off, final_span ? final_span : final_len);
+    else
+        dump_cpus_fdt(ram + final_off);
+}
+
 /* Find a node by path (for "/arm-io"): the first child at each step whose name matches. */
 static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, uint64_t *out_off) {
     if (!path || path[0] != '/') return NULL;
@@ -627,6 +767,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     want_island_pt = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
+    cpus_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
     memset(&identity, 0, sizeof identity);
     if (id_ready) {
@@ -811,6 +952,10 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     final_adt = adt;
     fprintf(stderr, "hengevm: device tree: holding the final tree at RAM +%llx (%llu bytes, %s)\n",
             (unsigned long long)offset, (unsigned long long)len, adt ? "Apple ADT" : "FDT");
+    if (!cpus_logged) { /* read-only look at what iBoot built, once, after the identity is in */
+        cpus_logged = 1;
+        dump_cpus();
+    }
     if (n) {
         fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s\n",
                 (unsigned long long)offset, n, n == 1 ? "" : "s");

@@ -46,9 +46,21 @@ only a line the guest enabled an interrupt for can raise one. A press is held un
 the data register, as Firecracker's power button is: a fixed short pulse was over before an emulated
 Mac had run its handler, so macOS never saw a press. A 3-second fallback releases the line, which
 also lets a second press raise a new edge. The
-result is still `HV_HALT_SHUTDOWN`. The shutting-down card itself carries a Force Shut Down button, so
-a guest that never finishes can be cut off at once, without waiting for a timeout dialog behind it. Only
-that answer uses the old immediate stop.
+result is still `HV_HALT_SHUTDOWN`. The shutting-down card itself carries Force Shut Down and
+Cancel Shut Down buttons, so a guest that never finishes can be cut off at once, without waiting
+for a timeout dialog behind it, and a guest an app is holding up can be handed back instead: an
+app that will not quit ("Safari is stopping shutdown") turns the shutdown into LoginWindow's
+Retry/Cancel dialog, and Cancel sends Escape — that dialog's Cancel key — and drops the card, so
+the Mac stays on. Only that answer uses the old immediate stop.
+
+A short power-button press does not itself shut macOS down: at the desktop it raises
+LoginWindow's "Are you sure you want to shut down your computer now?" dialog, Shut Down as the
+default button, and waits for Return or a click — the dialog in the 2026-12-13 report, sitting
+over Safari while Henge's own card covered the screen, so the shutdown never happened. Henge
+has already asked the user once, so `hv_vm_power_button` answers the guest's dialog itself with
+Return (HID 0x28), repeated at 2, 5 and 8 seconds: the dialog is slow to come up on an emulated
+Mac, a Return sent before it is up would land on the app behind it, and once the dialog is
+confirmed the guest is tearing down and a stray Return has nothing to act on.
 
 `0xe7ffdeff` and `0xe7ffdefe` are XNU's `TRAP_DEBUGGER`, which `Debugger()` executes. The guest is
 panicking or asking for a debugger, not running an instruction the decoder does not know. Henge
