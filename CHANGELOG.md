@@ -16,6 +16,13 @@ Every change keeps its original author in the git history.
   (`host/vm.c`) sends Return over the USB keyboard a few times in the first seconds, while the
   dialog is coming up on the emulated Mac; once it is confirmed the guest tears down and a
   stray Return has nothing to act on.
+- A guest an app holds up has the same shape the other way round: an app that will not quit
+  ("Safari is stopping shutdown") replaces the shutdown with LoginWindow's Retry/Cancel
+  dialog, again under Henge's card, and the card offered only Force Shut Down — cut the Mac
+  off or wait out the 90 seconds for the log line. The card now carries Cancel Shut Down
+  beside Force: it stops the shutdown wait, drops the card and sends Escape, the guest
+  dialog's Cancel key, so the Mac stays on and the session carries on as it was
+  (`cancelShutDown` in `ios/Henge/SessionView.swift`).
 
 ### A minimized Mac shows its picture, and a swap changes its words and colours with its picture
 - The rows under Other Macs drew their saved picture only while a swap flight involved
