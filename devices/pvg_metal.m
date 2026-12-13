@@ -3392,7 +3392,19 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             if (changed) continue;
             return;
         }
+        /* The drawable is sized to the layer's bounds in pixels, not to the
+           scanout's: the layer's frame is the selected mode fitted to the
+           device, and a scaled resolution (a larger scanout surface, smaller
+           text) must be aspect-fitted into it by resizeAspect -- sizing the
+           drawable to the scanout instead drew it 1:1 past the frame, larger
+           than the device. The fragment quad is full-frame either way; the
+           texture sampling scales it. */
         CGSize want = CGSizeMake(W, H);
+        CGRect lb = target.bounds;
+        if (!CGRectIsEmpty(lb) && lb.size.width > 0 && lb.size.height > 0) {
+            CGFloat sc = target.contentsScale > 0 ? target.contentsScale : 1;
+            want = CGSizeMake((CGFloat)llround(lb.size.width * sc), (CGFloat)llround(lb.size.height * sc));
+        }
         if (!CGSizeEqualToSize(target.drawableSize, want)) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -3439,9 +3451,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
         /* A scaled resolution is another surface, or the same mapping resized: either way
-           its size is the one the drawable has to become, not the one nextDrawable was
-           waited on with -- else the new frame draws into the old size and is clipped
-           (or the old frame stays, stretched) until something else reshapes the layer. */
+           the drawable (sized to the layer bounds above) is redrawn at once, and the
+           texture sampling aspect-fits the new scanout into it -- else the new frame
+           draws stretched, or the old frame stays, until something else reshapes the layer. */
         if (same_target && screen_owner == on_screen && (owner_w != W || owner_h != H)) same_size = NO;
         if (same_target && same_size) {
             screen_dirty = NO;
@@ -3478,11 +3490,15 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                drifts away from where macOS has it, more the further from the top left corner). */
             uint32_t mw = 0, mh = 0;
             hv_pvg_lite_mode(&mw, &mh);
-            const float kx = mw ? (float)W / (float)mw : 1, ky = mh ? (float)H / (float)mh : 1;
+            /* The drawable is the layer bounds in pixels (want), which may be a
+               different size from the scanout (W,H) when a scaled resolution is
+               chosen: the cursor is placed in the drawable's coordinates. */
+            const float DW = (float)want.width, DH = (float)want.height;
+            const float kx = mw ? DW / (float)mw : 1, ky = mh ? DH / (float)mh : 1;
             const float scale = cursor_scale();
             float x = ((float)(where & 0xffff) - hx * scale) * kx, y = ((float)(where >> 16) - hy * scale) * ky;
             float cw = cw0 * scale * kx, ch = ch0 * scale * ky;
-            float r[4] = {x / W * 2 - 1, 1 - (y + ch) / H * 2, cw / W * 2, ch / H * 2};
+            float r[4] = {x / DW * 2 - 1, 1 - (y + ch) / DH * 2, cw / DW * 2, ch / DH * 2};
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
