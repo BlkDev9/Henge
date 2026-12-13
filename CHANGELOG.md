@@ -6,6 +6,47 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The sharing helper starts at login again, and the virtual touchscreen is gone
+- The login item was correctly named and allowed, yet the helper never started at
+  login. The trap was its own exit code: the plist asks launchd to restart the
+  helper only when it exits non-zero (`KeepAlive` with `SuccessfulExit` false),
+  and a helper that found another copy already running — the one the set up
+  command starts by hand when launchd has not — left with status 0. Determinate
+  enough on its own, but it meant every later login started nothing: launchd
+  treated a clean exit as finished for good. A duplicate now exits 1, so
+  `KeepAlive` reschedules it and it takes the lock when the hand-started copy
+  is gone (`tools/henge-agent.m`).
+- The CoreHID virtual touchscreen is removed entirely. It never worked here:
+  it needed Accessibility for the touch helper, which macOS would not prompt
+  for an ad-hoc companion TCC has no record of, and the shipped bundles carry
+  no virtual-HID entitlement in any case. The USB touchscreen on port 4 is
+  the one path — it needs no permission and no entitlement, and it is the
+  path that was validated. Gone with it: `HIDVirtualDevice` and its delegate,
+  the descriptor builder only it used, the authorization probe, the
+  provisioning-profile machinery in the packager (which now signs both bundles
+  ad-hoc with empty entitlements and fails the build if that claim changes),
+  and the Accessibility logging and checks in the companion
+  (`tools/henge-touch-agent.swift`, `tools/native-touch/SystemNativeTouchDevice.swift`,
+  `tools/package_native_touch.py`; deleted `tools/native-touch-probe.swift` and
+  `tools/native-touch/NativeTouchDescriptor.swift`). The host's `usb` flag in
+  the touch command stays: it says whether a USB touchscreen is attached, and
+  every command there is has one.
+- `docs/native-touch.md` and `docs/architecture.md` describe the USB path only.
+
+### The app's elements are grey, not blue
+- Every blue in Henge came from one place: `Desk.accent` and `Desk.accentLight`
+  (`ios/Henge/Theme.swift`) took the hue of the Mac's screen light and drew the
+  app's controls — Start, the tab pill, links, toggles, progress — in it, so a yellow
+  wallpaper made the whole interface yellow-blue. The derivation now takes the
+  saturation out and keeps only the depth: grey at the same brightnesses (1.0 on
+  the dark page, 0.52 deep on the light one, and the 0.92 / 0.45 a screen that names
+  no hue already had), in `accent`, `accentLight`, `accent(from:)` and the blend's
+  light ends alike — so a swap still blends its depth during the flight, just
+  between greys. The light behind the hero preview is still the screen's own
+  colour (`Desk.glow`, `blendGlow`): the Mac's screen stays the only colourful
+  thing on the page, its controls no longer borrow its hue. Good, warn and bad
+  are untouched: they were never blue.
+
 ### Pressing Start scales up at once, with no scroll to the top first
 - A start used to bring the page to its top through its own animation first — a
   `pendingStart` wait in `HomeView` that scrolled the page up, held the picture until
