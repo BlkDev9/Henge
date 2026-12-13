@@ -1,16 +1,12 @@
 # Native touch
 
 Native touch sends up to five direct finger contacts to a macOS 27.2 or later
-guest. The touch companion first publishes a CoreHID virtual touchscreen, the
-way the machine's own touchscreen arrives: `DisplayIntegrated` and the
-display's UUID ride the device from creation, and macOS sets it up itself --
-there is no USB device to attach, no display-association negotiation and no
-desktop-adoption wait to fail. That path needs Accessibility for the touch
-helper (macOS asks once). When the virtual device cannot run -- Accessibility
-refused, or the activation turned down -- the companion falls back to Henge's
-emulated USB touchscreen, whose display association is negotiated over
-properties as it is published. The fallback needs no virtual-HID entitlement,
-Apple Developer account or guest provisioning profile.
+guest. The touch companion publishes Henge's emulated USB touchscreen (port 4)
+and associates it with the main display as it is published: the display's UUID
+is written onto the USB HID device before its event driver matches, so the
+event service is created already carrying the display's identity. The USB
+path needs no Accessibility permission and no virtual-HID entitlement, Apple
+Developer account or guest provisioning profile.
 
 Trackpad mode remains the default and the fallback when the guest helper is
 unavailable.
@@ -26,16 +22,11 @@ unavailable.
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
-The setting is saved. The virtual touchscreen needs Accessibility for
-**Henge Touch Agent**: posting input is the thing macOS gates, and it raises
-that prompt only when TCC can attribute the asking process -- a helper it has
-no record of gets no prompt at all and an empty pane in System Settings. The
-companion attempts the virtual device anyway, because that attempt is what
-raises the prompt where macOS will; when the permission is still not granted
-it says so once in helper.log and goes on with the USB touchscreen, which needs
-no permission of its own. Details reports connection failures and falls back to
-trackpad mode. A timeout is retried every two seconds; a failed setup is
-retried three times, and then the state stays put.
+The setting is saved. No Accessibility permission is asked for: the companion
+publishes a real USB device, and kernel-enumerated hardware input is not gated
+the way a userspace process posting events is. Details reports connection
+failures and falls back to trackpad mode. A timeout is retried every two
+seconds; a failed setup is retried three times, and then the state stays put.
 
 ## Starting by itself
 
@@ -56,7 +47,13 @@ script is removed by the set up command, which also says whether launchd is the 
 parent — that is what "starts with the Mac" means — and only starts one itself, as a child
 of the Terminal, when launchd started none: a background item macOS has not been allowed
 to run then still leaves touch and the clipboard working in that session. The helper takes
-a lock in its own directory and a second copy exits, so those two cannot both run.
+a lock in its own directory. A second copy exits non-zero, deliberately:
+`KeepAlive` with `SuccessfulExit` false never restarts a job that exits
+cleanly, so a launchd copy that left quietly because the set up command's
+hand-started copy held the lock made nothing start the helper at the next
+login ever again. Exiting non-zero lets `KeepAlive` reschedule it, and it
+then finds the lock free (or another live holder, and tries again after
+`ThrottleInterval`).
 
 A helper update replaces the bundle's contents without changing its path, so the login item
 keeps pointing at a file that exists. The command also removes Henge Helper, the menu bar
@@ -146,9 +143,6 @@ reveals hidden Henge controls.
 
 ## Display association
 
-The virtual touchscreen needs none of this: its properties carry the display's
-identity from creation. The section below is the USB fallback's negotiation.
-
 Recognizing a standard touchscreen descriptor is insufficient: macOS also needs
 to associate the device with a display. The helper obtains the main display's
 UUID using `CGDisplayCreateUUIDFromDisplayID` and registers an IOKit publication
@@ -234,30 +228,3 @@ and a final all-up sequence. The receiver recorded direct contacts rather than
 mouse synthesis. The same suite passed after a full shutdown and cold start,
 without reinstalling or restarting either helper. Sender expiry and killing the
 touch companion both delivered a terminal zero-active-contact event.
-
-## Legacy CoreHID compatibility
-
-The CoreHID virtual device is the primary path now: the companion publishes
-`Henge touchscreen` through `HIDVirtualDevice` (macOS 15's CoreHID framework,
-transport `virtual`) with the display's UUID and `DisplayIntegrated` beside the
-report descriptor at creation, so the event service inherits both and the
-desktop adopts the device the way it adopts a panel the machine carries. The
-companion's activation logs `CoreHID setup failed: …` before the USB fallback
-begins, so the reason the virtual device was refused (Accessibility, or the
-activation gate) is in helper.log either way.
-
-The packager retains explicit provisioning support for a build that signs the
-companion with a real entitlement:
-
-```sh
-export HENGE_TOUCH_BUNDLE_ID=your.registered.touch-helper.id
-export HENGE_TOUCH_PROFILE=/absolute/path/to/DeveloperID.provisionprofile
-export HENGE_TOUCH_IDENTITY='Developer ID Application: Your Name (TEAMID)'
-make build/henge-touch-agent.tar.gz
-```
-
-A distributable CoreHID profile must authorize all devices. A development profile
-requires `HENGE_TOUCH_DEVELOPMENT=1` and must include the guest's Provisioning UDID.
-The packager validates platform, expiry, App ID, team, grant and certificate.
-No signing variables are required for the USB fallback; its default signatures claim
-no restricted entitlement.

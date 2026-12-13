@@ -183,7 +183,7 @@ when the app cannot lock the device's own pointer.
 
 Port 4 is an optional native touch screen (Details › Touch input, macOS 27.2 or
 later): a standard precision-touch digitizer (usage page 0x0D, usage 0x04, five
-finger collections, X and Y in 0..32767), which macOS reads through CoreHID. macOS
+finger collections, X and Y in 0..32767), which macOS reads as a digitizer. macOS
 only routes a digitizer to the desktop when its HID service carries a `displayUUID`
 matching a display, and the property has to be there when the service is created.
 The guest's touch helper (`tools/henge-touch-agent.swift`) takes the main display's

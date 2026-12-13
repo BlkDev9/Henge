@@ -1,20 +1,6 @@
 import AppKit
-import CoreHID
 import IOKit.hid
 
-
-@available(macOS 15, *)
-actor NativeTouchDeviceDelegate: HIDVirtualDeviceDelegate {
-    enum ReportError: Error { case unsupported }
-    func hidVirtualDevice(_ device: HIDVirtualDevice, receivedSetReportRequestOfType type: HIDReportType,
-                          id: HIDReportID?, data: Data) async throws { throw ReportError.unsupported }
-    func hidVirtualDevice(_ device: HIDVirtualDevice, receivedGetReportRequestOfType type: HIDReportType,
-                          id: HIDReportID?, maxSize: Int) async throws -> Data {
-        guard type == .feature, id?.rawValue == 2, maxSize >= 1 else { throw ReportError.unsupported }
-        let maximum = UInt8(NativeTouchFrame.maximumContacts)
-        return maxSize == 1 ? Data([maximum]) : Data([2, maximum])
-    }
-}
 
 @MainActor
 @available(macOS 15, *)
@@ -26,10 +12,8 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
         var published = false
         var liftedAt: TimeInterval?
     }
-    private var device: HIDVirtualDevice?
-    private let usb: USBTouchTransport?
+    private let usb: USBTouchTransport
     private var started = false
-    private let delegate = NativeTouchDeviceDelegate()
     private var task: Task<Void, Never>?
     private var slots: [Slot?] = Array(repeating: nil, count: NativeTouchFrame.maximumContacts)
     private var pending: [[NativeTouchContact]] = []
@@ -38,52 +22,20 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
     private var lastDownIDs = Set<UInt8>()
     private var transitionDeadline: TimeInterval = 0
     private func allowed(_ contacts: [NativeTouchContact]) -> Bool {
-        contacts.allSatisfy(\.isValid) && (usb != nil || AXIsProcessTrusted())
+        contacts.allSatisfy(\.isValid)
     }
     var onFailure: ((String) -> Void)?
     /// What the USB transport found once it was ready, for helper.log ("the screen reports
-    /// no touch; HengeTouch1 (Transport=USB, ...)"). Empty on the virtual-device path.
+    /// no touch; HengeTouch1 (Transport=USB, ...)").
     private(set) var note = ""
 
-    init(usb: USBTouchTransport? = nil) { self.usb = usb }
+    init(usb: USBTouchTransport) { self.usb = usb }
 
     func start(displayID: CGDirectDisplayID) async throws {
-        if let usb {
-            try await usb.start(displayID: displayID)
-            started = true
-            note = usb.note
-            try await dispatch(report())
-            return
-        }
-        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else { throw CocoaError(.featureUnsupported) }
-        let displayUUID = CFUUIDCreateString(nil, uuid) as String
-        let access = IOHIDCheckAccess(kIOHIDRequestTypePostEvent)
-        if access.rawValue != 0 {
-            /* The Accessibility prompt is only raised when the helper asks to post input:
-               checking AXIsProcessTrusted() without asking left the pane empty and the
-               requirement invisible. Ask now, and say so -- the session picks the device
-               up once the permission is granted. */
-            // The key is kAXTrustedCheckOptionPrompt; its value is a compile-time
-            // string, taken directly to keep the CFString global out of strict
-            // concurrency's shared-mutable-state check.
-            let options = ["AXTrustedCheckOptionPrompt": true] as [String: Any]
-            AXIsProcessTrustedWithOptions(options as CFDictionary)
-            throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.userCancelled.rawValue,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "Accessibility is required to post touch input (IOHIDCheckAccess returned \(access.rawValue))"])
-        }
-        guard let device = HIDVirtualDevice(properties: .init(descriptor: NativeTouchDescriptor.descriptor(),
-            vendorID: 0x1209, productID: 0xD006, transport: .virtual,
-            product: "Henge touchscreen", manufacturer: "Henge",
-            uniqueID: UUID().uuidString,
-            extraProperties: [kIOHIDDisplayIntegratedKey: NSNumber(value: true), "displayUUID": displayUUID as NSString])) else {
-            throw CocoaError(.featureUnsupported)
-        }
-        self.device = device /* taken before activate: a refused activation is still the caller's to stop */
-        await device.activate(delegate: delegate)
+        try await usb.start(displayID: displayID)
         started = true
-        // Validate report dispatch before advertising readiness to the host.
-        try await device.dispatchInputReport(data: report(), timestamp: .now)
+        note = usb.note
+        try await dispatch(report())
     }
 
     func enqueue(_ contacts: [NativeTouchContact]) {
@@ -132,15 +84,13 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
             slots = Array(repeating: nil, count: NativeTouchFrame.maximumContacts)
             try? await dispatch(report())
         }
-        await usb?.stop()
+        await usb.stop()
         started = false
-        device = nil; hadReport = false
+        hadReport = false
     }
 
     private func dispatch(_ report: Data) async throws {
-        if let usb { try await usb.send(report) }
-        else if let device { try await device.dispatchInputReport(data: report, timestamp: .now) }
-        else { throw CocoaError(.featureUnsupported) }
+        try await usb.send(report)
     }
 
     private func tick() async throws {
