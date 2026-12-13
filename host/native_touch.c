@@ -15,7 +15,7 @@ static Frame queue[QUEUE_SIZE], current;
 static size_t queued;
 static uint32_t epoch = 1;
 static int enabled, status;
-static double last_sender, last_helper, started, picked;
+static double last_helper, started, picked;
 static int taken; /* the companion has taken the command: the setup window, not the absent one */
 static HvNativeTouchUSB usb;
 /* The guest's account of why a setup failed. A status number says native touch is off;
@@ -31,6 +31,9 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 #ifndef HV_TOUCH_SETUP_SECONDS
 #define HV_TOUCH_SETUP_SECONDS 90.0
 #endif
+#ifndef HV_TOUCH_READY_SECONDS
+#define HV_TOUCH_READY_SECONDS 3.0
+#endif
 static double env_seconds(const char *name, double fallback) {
     const char *v = getenv(name);
     return v && atof(v) > 0 ? atof(v) : fallback;
@@ -39,7 +42,7 @@ static void reset_locked(void) {
     if (usb.connect) usb.connect(usb.context, 0);
     if (++epoch == 0) epoch = 1;
     queued = 0; memset(&current, 0, sizeof current);
-    started = last_sender = now(); last_helper = 0; picked = 0; taken = 0;
+    started = now(); last_helper = 0; picked = 0; taken = 0;
     status = enabled ? HV_TOUCH_WAITING : HV_TOUCH_OFF;
     pthread_cond_broadcast(&changed);
 }
@@ -59,10 +62,39 @@ static void expire_locked(void) {
        taking can land in the same clock tick as the enable -- the comparison then read false,
        the session kept the five-second absent window, timed out under a helper that was still
        configuring, and the epoch moved on for ever. */
-    if (enabled && ((status == HV_TOUCH_READY && (t-last_helper > 0.7 || t-last_sender > 0.7)) ||
-                    (status == HV_TOUCH_WAITING && t-(taken ? picked : started) >
+    /* A ready session lives on the companion's reports alone, and its window is
+       three seconds: a live companion reports every poll cycle, a dead one is
+       still caught promptly, and a momentary stall no longer tears the
+       touchscreen out. The sender's old 0.7-second heartbeat here ended healthy
+       sessions: it sat behind the app's UI thread, whose gaps are ordinary
+       jitter for this transport, so a busy moment ended the session, and the
+       reconnect -- a full USB re-setup -- was the "disconnect at a random time".
+       A held finger whose sender stopped is the USB device's watchdog's case
+       (xhci.c): it lifts the contact; silence with nothing held needs nothing. */
+    if (enabled && status == HV_TOUCH_READY &&
+        t - last_helper > env_seconds("HV_TOUCH_READY_SECONDS", HV_TOUCH_READY_SECONDS)) {
+        fprintf(stderr, "hengevm: native touch: the ready session ended; the Mac's companion went silent %.1f s (epoch %u)\n",
+                t - last_helper, epoch);
+        enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
+        return;
+    }
+    /* The guest's own setup runs four phases one after another -- the previous touchscreen
+        detaching, the new one attaching, the display associating it, and the desktop adopting
+        it -- and the companion reports once, at the end. A single short window therefore ended
+        healthy negotiations halfway: the epoch moved on under a helper that was still
+        configuring, its READY report was stale, and the app re-enabled on the timeout for ever,
+        unplugging and replugging the touchscreen with every attempt (helper.log 2026-12-10:
+        command epoch 2..10, each setup dead at the four-second window). The window for a
+        companion that has taken the command is long enough for its whole run; one that never
+        takes it is absent rather than slow, and still says so promptly. Only the helper's own
+        reports keep a ready session alive. Which window applies is a flag, not a picked>started
+        comparison: the companion parked in the long poll is woken by the enable itself, and its
+        taking can land in the same clock tick as the enable -- the comparison then read false,
+        the session kept the five-second absent window, timed out under a helper that was still
+        configuring, and the epoch moved on for ever. */
+    if (enabled && status == HV_TOUCH_WAITING && t - (taken ? picked : started) >
                         (taken ? env_seconds("HV_TOUCH_SETUP_SECONDS", HV_TOUCH_SETUP_SECONDS)
-                               : env_seconds("HV_TOUCH_ABSENT_SECONDS", HV_TOUCH_ABSENT_SECONDS))))) {
+                               : env_seconds("HV_TOUCH_ABSENT_SECONDS", HV_TOUCH_ABSENT_SECONDS))) {
         enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
     }
 }
@@ -91,8 +123,7 @@ int hv_native_touch_submit(uint32_t generation, const uint8_t *ids, const double
     }
     pthread_mutex_lock(&mutex); expire_locked();
     if (!enabled || status != HV_TOUCH_READY || generation != epoch) { pthread_mutex_unlock(&mutex); return 0; }
-    last_sender = now();
-    // Keep the sender watchdog alive without waking the helper for an unchanged idle frame.
+    // An unchanged idle frame wakes no one: the companion's long poll holds it.
     if (!count && !queued && !current.count) {
         pthread_mutex_unlock(&mutex);
         return 1;
@@ -106,7 +137,7 @@ int hv_native_touch_submit(uint32_t generation, const uint8_t *ids, const double
 void hv_native_touch_report(uint32_t generation, int value) {
     pthread_mutex_lock(&mutex); expire_locked();
     if (enabled && generation == epoch && value >= HV_TOUCH_READY && value <= HV_TOUCH_DEVICE) {
-        last_helper = now(); if (status == HV_TOUCH_WAITING) last_sender = last_helper; status = value;
+        last_helper = now(); status = value;
         if (value == HV_TOUCH_READY) reason[0] = 0; /* it worked: last time's words are stale */
         if (value != HV_TOUCH_READY) {
             enabled = 0; queued = 0; memset(&current, 0, sizeof current);

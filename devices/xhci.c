@@ -1162,6 +1162,14 @@ static uint64_t touchscreen_now(void) {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+/* How long a held contact may go without a fresh report or the companion's
+   keepalive before the device lifts it by unplugging. The companion reports
+   every poll cycle of its own, and the app's reports refresh it directly, so
+   three seconds means a companion or sender that really stopped -- not a busy
+   moment, which the old 0.7-second window misread and answered by tearing the
+   touchscreen out mid-touch. */
+#define TS_WATCHDOG_NS 3000000000ull
+
 int hv_xhci_touchscreen_report(HvXhci *x, const uint8_t report[HV_TS_REPORT_LEN]) {
     if (!x || !x->ts_enabled || !report || report[0] != 1 || report[31] > HV_TS_FINGERS) return 0;
     unsigned count = report[31];
@@ -1189,7 +1197,7 @@ int hv_xhci_touchscreen_report(HvXhci *x, const uint8_t report[HV_TS_REPORT_LEN]
         x->ts_rhead = x->ts_rtail = 0;
         x->ts_wanted = 0; x->ts_connection_pending = 1;
     }
-    x->ts_deadline_ns = touchscreen_now() + 700000000ull;
+    x->ts_deadline_ns = touchscreen_now() + TS_WATCHDOG_NS;
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
     return accepted;
@@ -1215,7 +1223,7 @@ int hv_xhci_touchscreen_connected(HvXhci *x) {
 void hv_xhci_touchscreen_keepalive(HvXhci *x) {
     if (!x) return;
     pthread_mutex_lock(&x->mu);
-    x->ts_deadline_ns = touchscreen_now() + 700000000ull;
+    x->ts_deadline_ns = touchscreen_now() + TS_WATCHDOG_NS;
     pthread_mutex_unlock(&x->mu);
 }
 
@@ -1562,6 +1570,8 @@ void hv_xhci_poll(HvXhci *x) {
         for (unsigned i = 0; i < HV_TS_FINGERS; i++) {
             if (!(x->ts_state[1 + 6*i] & 1) && !(x->ts_device_state[1 + 6*i] & 1)) continue;
             x->ts_wanted = 0; x->ts_connection_pending = 1;
+            fprintf(stderr, "hengevm: xhci: touchscreen: a contact was held %.1f s past the last report; lifting it\n",
+                    (double)(now - (x->ts_deadline_ns - TS_WATCHDOG_NS)) / 1e9);
             break;
         }
     }

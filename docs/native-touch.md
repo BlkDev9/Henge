@@ -92,8 +92,15 @@ touch works is then the only answer that matters. The host waits five seconds fo
 companion to take the command at all, and then up to ninety seconds for its first
 status report, because the companion reports once, at the end; a shorter window
 moved the epoch under a still-configuring helper and made the app replug the
-touchscreen for ever. A ready session stays alive on the helper's and the sender's
-0.7-second heartbeats.
+touchscreen for ever. A ready session stays alive on the companion's reports alone, and three
+seconds of silence ends it -- the engine's log then says that is why
+(`the Mac's companion went silent`). The sender's old 0.7-second heartbeat
+ended healthy sessions at busy moments: it sat behind the app's UI thread,
+whose gaps are ordinary jitter for this transport, so a busy moment tore the
+touchscreen out and the reconnect -- a full USB re-setup -- followed. A held
+finger whose sender stops is the USB device's own watchdog's case anyway: after
+three seconds without a report or the companion's keepalive it lifts the
+contact, so a stalled helper or sender cannot leave a contact held.
 The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
 find it.
@@ -119,11 +126,18 @@ lift-report interval that macOS needs before a contact slot is reused.
 Opening a Henge panel or backgrounding the app releases the contacts and ends the
 session; it starts again when the surface is back. A change of the image's shape
 (a rotation, a different screen) is a new mapping and resets the session too; a
-layout change that leaves the image's shape alone does not. Sender and helper
-heartbeats protect stationary touches. If either
-stops for 0.7 seconds, the host releases input and restores trackpad mode. The
-USB device also has an independent watchdog, so a stalled helper cannot leave a
-contact held just because the UI stopped polling status.
+layout change that leaves the image's shape alone does not. The companion's
+reports keep a ready session alive, and three seconds of silence ends it (the
+log says so). The USB device has an independent watchdog with the same window,
+so a stalled companion or sender cannot leave a contact held just because the
+UI stopped sending.
+
+The setup no longer waits for macOS to drop the previous touchscreen's registry
+entries before attaching the replacement: the controller's own state says when
+the device is gone, and macOS keeps the entries for seconds after that, which
+delayed every reconnect by however long macOS took. The attach waits take a
+snapshot of the registry before the attach and only the new device's entries
+satisfy them.
 
 USB shutdown delivers lifts and an empty frame before removal. A guest driver
 that stops servicing its interrupt ring cannot hold device teardown indefinitely.

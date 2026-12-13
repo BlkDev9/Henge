@@ -11,6 +11,14 @@ private final class USBDisplayMapper {
     private var iterator: io_iterator_t = 0
     private var displayUUID = ""
     private var mappedRegistryID: UInt64 = 0
+    /* The services in the registry before the attach, so the attach waits can
+       tell the new device's entries from the previous session's: macOS keeps a
+       removed device's registry entries for seconds after the controller has
+       already dropped it, and waiting for that cleanup delayed every reconnect
+       by however long macOS took, while trusting the stale entries would have
+       ended the attach waits before the new device was up at all. */
+    private var priorDevices: Set<UInt64> = []
+    private var priorServices: Set<UInt64> = []
 
     static func matching(_ serviceClass: String) -> CFDictionary {
         let matching = IOServiceMatching(serviceClass)! as NSMutableDictionary
@@ -72,29 +80,43 @@ private final class USBDisplayMapper {
         }
     }
 
-    var devicePresent: Bool {
-        var present = false
-        forEachMatching("IOHIDDevice") { _ in present = true }
-        return present
-    }
-
     var mapped: Bool {
         guard mappedRegistryID != 0 else { return false }
         var found = false
         forEachMatching("IOHIDDevice") { device in
             guard !found else { return }
+            var id: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(device, &id)
+            guard !priorDevices.contains(id) else { return }
             let value = IORegistryEntrySearchCFProperty(device, kIOServicePlane, "displayUUID" as CFString, nil, 0)
             found = value as? String == displayUUID
         }
         return found
     }
 
-    func prepareAttachment() { mappedRegistryID = 0 }
+    private func collectIDs(_ serviceClass: String) -> Set<UInt64> {
+        var ids: Set<UInt64> = []
+        forEachMatching(serviceClass) { device in
+            var id: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(device, &id)
+            ids.insert(id)
+        }
+        return ids
+    }
+
+    func prepareAttachment() {
+        mappedRegistryID = 0
+        priorDevices = collectIDs("IOHIDDevice")
+        priorServices = collectIDs("IOHIDEventService")
+    }
 
     func isAssociated() -> Bool {
         var associated = false
         forEachMatching("IOHIDEventService") { service in
             guard !associated else { return }
+            var id: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(service, &id)
+            guard !priorServices.contains(id) else { return }
             let value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, "displayUUID" as CFString, nil,
                 IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
             associated = value as? String == displayUUID
@@ -182,18 +204,23 @@ final class USBTouchTransport {
         let displayUUID = CFUUIDCreateString(nil, uuid) as String
         try mapper.start(displayUUID: displayUUID)
         do {
-            // A prior session can leave a service with a cached display identity.
-            // Wait for its actual removal before attaching the replacement. Each of
-            // the three phases gets its own window: on an emulated Mac the guest's USB
-            // stack can take seconds for a single phase, and one shared deadline let
-            // the teardown eat the time the attach needed, so a healthy attach timed
-            // out as a whole. The phase's name is in the timeout error, which the
-            // companion logs as `setup failed:` -- that is what tells a slow teardown
-            // apart from a slow enumeration on the next run, and a plain
+            // Detach at the host, then attach again. Each of the three phases gets
+            // its own window: on an emulated Mac the guest's USB stack can take
+            // seconds for a single phase, and one shared deadline let the teardown
+            // eat the time the attach needed, so a healthy attach timed out as a
+            // whole. The phase's name is in the timeout error, which the companion
+            // logs as `setup failed:` -- that is what tells a slow teardown apart
+            // from a slow enumeration on the next run, and a plain
             // NSURLErrorTimedOut otherwise says "(null)".
+            // The detach wait is the controller's state, not macOS's registry:
+            // waiting there for the old device's entries to vanish cost macOS's
+            // own cleanup time -- seconds after the controller had already
+            // dropped the device -- and made every reconnect start late. The
+            // attach waits below compare against the snapshot prepareAttachment
+            // takes, so the stale entries cannot satisfy them either.
             try await setConnected(false)
             try await wait(for: "the previous touchscreen to detach") {
-                try await state().connected || mapper.devicePresent
+                try await state().connected
             }
             mapper.prepareAttachment()
             try await setConnected(true)
