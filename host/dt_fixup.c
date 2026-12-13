@@ -237,9 +237,9 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
 }
 
 /* The chosen model's display identity, written into /product's own properties
-   when the firmware's tree carries them (and inserted when it does not, in an
-   ADT -- an FDT has no room to insert, so there only existing slots are
-   rewritten). The values are a real Mac17,13's, read from `DeviceTree.k114sap`
+   only where the firmware's tree already carries those slots. Nothing is
+   inserted: growing a live tree by moving its tail (about 296 bytes for the
+   seven keys) panics iBootStage1 on the ADT guests, macOS 27 and Sonoma. The values are a real Mac17,13's, read from `DeviceTree.k114sap`
    in macOS 27.2.1: partially-occluded-display = 1 (the camera housing the menu
    bar wraps and the Dynamic Island sits in), has-round-cornered-mac-display = 1,
    oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel,
@@ -252,8 +252,7 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
    carries no such field (see docs/architecture.md). The iPhone's own island
    keys (island-notch-location, thin-bezel, display-corner-radius, from
    UniXNU's D94AP profile) are rewritten too when a tree already has them, but
-   nothing inserts them: macOS never reads them for the island, and the ADT's
-   slack fits the Mac's four. Only a model with a cut-out gets them; a panel
+   nothing inserts them: macOS never reads them for the island. Only a model with a cut-out gets them; a panel
    without one (the Neo) keeps the tree as written. */
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
@@ -383,60 +382,6 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                 *changed += identity_prop(name, p + off, size, &taken);
         }
         off += (taken + 3) & ~3u;
-    }
-    /* A /product node of a notched model that carries none of the display
-       identity yet (the VM firmware's tree may not): append the missing ones
-       after its last property, moving its children along in the grow slack
-       the same way a grown value does. The node's prop_count rises to match,
-       and the walk's returned size grows with it, so the published length
-       follows (patch_final republishes it). The Mac's occlusion key goes
-       first: it is the one that turns the tall menu bar and the island on. */
-    if (apply && parent_is_product && want_island_pt && grow_root) {
-        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
-                                            "artwork-scale-factor", "front-cam-offset-from-center",
-                                            "has-round-cornered-mac-display", "oled-display",
-                                            "supports-burnin-mitigation"};
-        uint64_t at = (uint64_t)(p - grow_root);
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
-            const char *nm = names[k];
-            uint8_t *q = p + 8;
-            int have = 0;
-            for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
-                uint32_t sz = le32(q + 32) & 0x7fffffff;
-                if (!memcmp(q, nm, strlen(nm) + 1)) have = 1;
-                q += 36 + ((sz + 3) & ~3u);
-            }
-            if (have) continue;
-            uint32_t vsz = !strcmp(nm, "front-cam-offset-from-center") ? 20 : 4;
-            uint64_t need = 36 + ((vsz + 3) & ~3u);
-            if (at + off > grow_span || grow_span + need > grow_room) continue;
-            memmove(p + off + need, p + off, grow_span - (at + off));
-            uint8_t *slot = p + off;
-            memset(slot, 0, 32);
-            memcpy(slot, nm, strlen(nm));
-            put_le32(slot + 32, vsz);
-            memset(slot + 36, 0, (vsz + 3) & ~3u);
-            if (!strcmp(nm, "artwork-device-subtype"))
-                put_le32(slot + 36, want_subtype); /* the panel's native height in pixels */
-            else if (!strcmp(nm, "artwork-scale-factor"))
-                put_le32(slot + 36, 2);
-            else if (!strcmp(nm, "front-cam-offset-from-center")) {
-                static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                                 0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                                 0x00, 0x00, 0x00, 0x00};
-                memcpy(slot + 36, blob, 20);
-            } else
-                put_le32(slot + 36, 1); /* the flag keys are 1 */
-            put_le32(p, nprop + 1);
-            nprop++;
-            off += need;
-            grow_span += need;
-            (*changed)++;
-            if (!diag) {
-                diag = 1;
-                fprintf(stderr, "hengevm: device tree: /product gains %s\n", nm);
-            }
-        }
     }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
@@ -907,13 +852,14 @@ static int in_tracked_adt(uint64_t hoff) {
     return 0;
 }
 
-/* The slack a tree may grow into: the 64 bytes a longer serial needs, and up to
-   320 more only where the firmware left zeros after the published length (its
-   tree buffer is page-padded). A nonzero byte past the tree may be another
-   structure, so the growth stops there. 320 fits the seven display identity
-   properties /product gains (about 296 bytes). */
+/* The slack a tree may grow into: the 64 bytes a longer serial needs.
+   The tree must not grow past that: the seven display identity properties
+   are about 296 bytes, and moving the tail of a live ADT tree by that much
+   while iBoot still walks it panics iBootStage1 on the ADT guests (macOS 27
+   and Sonoma; the FDT guests never grew). /product's display identity is
+   rewritten only in slots the tree already carries. */
 static uint64_t room_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 320;
+    uint64_t room = 64, cap = 64;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
@@ -924,8 +870,7 @@ static int patch_final(void) {
     if (final_adt) {
         uint64_t span = final_span;
         /* Published length plus the slack a grown value needs: a slot iBoot made
-           eight bytes wide holds the full serial only if the tree may grow, and
-           /product takes its display identity from the same slack. */
+           eight bytes wide holds the full serial only if the tree may grow. */
         uint64_t base = final_len > final_span ? final_len : final_span;
         uint64_t bound = base + room_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
