@@ -61,7 +61,9 @@ static int http(const char *method, const char *path, const char *headers, const
 }
 
 int main(void) {
-    char dir[] = "/tmp/hv-share-test-XXXXXX";
+    /* A short path relative to here: a Unix socket's address is bounded (104 bytes), and a
+       build machine's build directory, let alone /tmp under a sandbox, is not reachable. */
+    char dir[64] = "./hvs-XXXXXX";
     if (!mkdtemp(dir)) return 1;
     char folder[256];
     snprintf(folder, sizeof folder, "%s/Shared", dir);
@@ -126,15 +128,23 @@ int main(void) {
     check("controls requests taken", hv_share_take_requests() == (HV_SHARE_SHOW_CONTROLS | HV_SHARE_AUTOHIDE_ON));
     check("unknown controls request refused", http("POST", "/.henge/controls?do=dance", NULL, NULL, 0, NULL, 0, NULL, NULL) == 400);
 
-    /* The install script: the sharing helper, started at login, and no menu bar app. */
+    /* The install script: the sharing helper, started at login, and no menu bar app. The login
+       item runs the helper itself (macOS lists an item under the program it runs, so a shell
+       there is an item called "sh"), and the old shell wrapper is removed. */
     s = http("GET", "/.henge/install", NULL, NULL, 0, NULL, 0, &body, &blen);
     check("install script installs the sharing helper", s == 200 && strstr(body, "/.henge/agent") &&
-                                                              strstr(body, "com.henge.agent") && strstr(body, "start-helper.sh"));
+                                                              strstr(body, "com.henge.agent") &&
+                                                              strstr(body, "<string>$PROG</string>") &&
+                                                              !strstr(body, "<string>/bin/sh</string>") &&
+                                                              strstr(body, "rm -f \"$W\""));
     check("install script removes the menu bar app", s == 200 && strstr(body, "com.henge.helper") &&
                                                              strstr(body, "rm -rf \"$HOME/Applications/Henge Helper.app\"") &&
                                                              !strstr(body, "<string>com.henge.helper</string>"));
     free(body);
     free(items);
     printf("%d checks, %d failures\n", checks, failures);
+    unlink(sock_path);
+    rmdir(folder);
+    rmdir(dir);
     return failures != 0;
 }

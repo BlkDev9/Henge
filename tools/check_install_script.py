@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pull install_script out of host/share.c and check that it is a valid shell script
-whose heredocs produce a valid helper runner and a valid LaunchAgent plist."""
+whose heredoc produces a valid LaunchAgent plist."""
+import os
 import plistlib
 import re
 
@@ -18,29 +19,35 @@ text = text.replace('HV_SHARE_ADDR', '10.0.2.4')
 text = text.replace('http:///.henge', 'http://10.0.2.4/.henge')
 assert 'curl -fsS http://10.0.2.4/.henge/agent' in text
 assert 'curl -fsS http://10.0.2.4/.henge/touch-agent' in text
-open('/tmp/install.sh', 'w', encoding='utf-8').write(text)
+os.makedirs('build', exist_ok=True)
+open('build/install.sh', 'w', encoding='utf-8').write(text)
 
 home = '/Users/test'
 d = home + '/Library/Application Support/Henge'
-w = d + '/start-helper.sh'
-runner = text.split("cat > \"$W\" <<'SH'\n", 1)[1].split('\nSH\n', 1)[0]
-open('/tmp/start-helper.sh', 'w', encoding='utf-8').write(runner)
 
-# The script writes one plist: the sharing helper's, whose ProgramArguments point at the wrapper
-# script rather than at a binary inside a bundle an update replaces.
+# The script writes one plist: the sharing helper's, which runs the helper itself -- in its
+# bundle when that verifies -- rather than a shell around it. A shell there is what put an item
+# called "sh" in General > Login Items, so the shell wrapper must not come back.
 at = text.index('<key>Label</key><string>com.henge.agent</string>')
 plist = text[text.rindex('<?xml', 0, at):text.index('</plist>', at) + len('</plist>')]
-plist = plist.replace('$W', w)
+program = plist.split('<key>ProgramArguments</key><array><string>', 1)[1].split('</string>', 1)[0]
+plist = plist.replace('$PROG', d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent')
 loaded = plistlib.loads(plist.encode())
 
 print('install.sh bytes:', len(text))
-print('wrapper first/last:', runner.splitlines()[0], '|', runner.splitlines()[-1])
+print('login item program:', program)
 print('plist Label:', loaded['Label'])
 print('plist ProgramArguments:', loaded['ProgramArguments'])
-assert loaded['ProgramArguments'] == ['/bin/sh', w]
-assert loaded['KeepAlive'] is True and loaded['RunAtLoad'] is True
+assert program == '$PROG', 'the login item does not run the helper it resolved'
+assert loaded['ProgramArguments'] == [d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent']
+assert loaded['KeepAlive'] == {'SuccessfulExit': False} and loaded['RunAtLoad'] is True
 assert loaded['LimitLoadToSessionType'] == 'Aqua'
-assert 'Henge Sharing Agent.app' in runner and 'pgrep -x Dock' in runner
+assert '/bin/sh' not in program, 'a shell wrapper is back in front of the helper'
+# The old wrapper is removed from a Mac that still has one, and nothing writes it again.
+assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapper is left behind'
+assert 'cat > "$W"' not in text, 'the wrapper script is written again'
+# The set up says whether launchd owns the helper, which is what makes it start with the Mac.
+assert 'ps -o ppid=' in text and 'login item' in text
 # Henge Helper, the menu bar app an earlier build installed, is taken out rather than written: the
 # sharing helper has to be the only clipboard pump, and that app's login item would keep a second
 # one alive. It must not get a plist of its own again.

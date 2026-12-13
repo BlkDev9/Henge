@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The helper is its own login item, and says whether launchd is running it
+- General › Login Items listed the helper's background activity as **sh**, with "Not running
+  in background": the LaunchAgent ran `start-helper.sh`, and macOS names a background item after
+  the program it runs. The item is now the helper itself — `Henge Sharing Agent.app/Contents/
+  MacOS/henge-agent` when the bundle verifies, the loose `henge-agent` otherwise — so it is
+  listed as Henge Sharing Agent, and `KeepAlive` restarts it when it exits non-zero instead of a
+  shell looping every two seconds. The wait for the session (AppKit, the pasteboard and the
+  shared folder's mount need a window server session) moved into the helper
+  (`waitForSession`, up to twenty seconds), so the login item needs no shell in front of it.
+- The set up command now says whether the helper it just started has launchd as its parent,
+  which is what "starts with the Mac" means, and names the login item to allow when it does not;
+  it starts a helper itself only when launchd started none. A Mac that updates re-runs the
+  command once, which also deletes the old `start-helper.sh`
+  (`host/share.c`, `tools/henge-agent.m`, `docs/native-touch.md`).
+- `test_share` now makes its temporary directory under the current directory: a Unix socket's
+  address is bounded and a build machine's build directory is deeper than that, so the test
+  could not start its server there (`tests/test_share.c`, `tools/check_install_script.py`).
+
 ### Native touch stops waiting for a screen answer that is not about the screen
 - The USB touchscreen's setup ended by waiting for `NSScreen.touchCapabilities` to
   report the display as multi-touch, and reported `timed out waiting for the desktop to
@@ -189,6 +207,18 @@ Every change keeps its original author in the git history.
   darkening mid-swap, and fought the glow the new Mac's preview records into `DeskGlow`.
   The blur is gone (`ios/Henge/HomeView.swift`): the hero, its titles and the rest of the
   block change at once, and the app's recolour follows the screen as before.
+- The later whole-card unfold ran the swap at about 10 fps: the outgoing card was a full
+  second copy of the hero — its preview re-decoded and re-averaged on every frame under
+  the glow's live blur — drawn over the incoming card scaling and fading with it. The
+  swap is the pictures now (`ios/Henge/HomeView.swift`): the incoming Mac's already-loaded
+  preview rises out of its row to cover the hero slot while the outgoing picture shrinks
+  down into the row it now owns, both corners adapting as they cross. The page changes
+  hands underneath the flight — the names, the tiles and the list settle with the choice
+  at once, never animated — so only the two pictures move, on the GPU, in one state
+  flight: an update landing mid-flight can only snap to the settled page, never freeze
+  halfway. The row pictures are the Macs' own previews at last, and the flight's
+  endpoints are the measured rectangles, so the picture leaves from exactly where the
+  tapped row's picture stood.
 
 ### The settings' notes keep off the line above them
 - A note that followed a divider — the second caption in the Mouse and Trackpad and
