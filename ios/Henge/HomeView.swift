@@ -24,16 +24,20 @@ struct HomeView: View {
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
     @State private var path = NavigationPath()
-    /// The Mac whose card is on its way out: while another takes the hero, its card is still
-    /// drawn over the new one, giving way and dropping toward the list it joins.
-    @State private var leaving: VirtualMac?
-    /// That card has started to sink. Set a frame after it is drawn, so the tap itself moves
-    /// nothing: the old card starts exactly where it stood.
-    @State private var sinking = false
-    /// The card taking the hero's place has unfolded. False for one frame when it arrives:
-    /// its picture folded against its name, its name still at the list's size.
-    @State private var unfolding = true
-    @State private var switchTask: Task<Void, Never>?
+    /// The Macs' pictures sit in the hero slot and the list rows: the switch flies the
+    /// incoming Mac's picture out of its row into the hero slot while the outgoing one
+    /// shrinks back down into the row it now owns. State, not a transition, so an update
+    /// landing mid-flight only snaps to the settled page. Nil at rest.
+    @State private var flying: SwitchFlight?
+    /// The running flight, done: it landed as the flying pictures, and the settled page
+    /// takes over only when nothing is left flying. Nil at rest.
+    @State private var landed = false
+    /// Where each minimised row and the hero picture sit in the window, read off the rows
+    /// themselves for the swap: the flight is drawn between those rectangles.
+    @State private var switchFrames: [UUID: CGRect] = [:]
+    /// The hero picture's height for the Mac on show, as last drawn: the heights on either
+    /// side of a swap are measured against it, never guessed.
+    @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Where the page's content sits in the window, so a start can see whether its scroll
     /// moved the page at all — and so tell "it is coming up" from "it was already at its top".
@@ -71,27 +75,22 @@ struct HomeView: View {
                         notices
                         if let mac {
                             // Another Mac takes the hero in one move rather than popping:
-                            // the card on show gives way and sinks toward the list below,
-                            // and the new card's picture unfolds above its name (see switchTo).
+                            // the incoming Mac's picture flies out of its row up into the
+                            // hero slot while the outgoing one shrinks back into its row
+                            // (see switchTo). The settled page only takes over once the
+                            // flying pictures land.
                             VStack(spacing: 14) {
-                                MacHero(mac: mac, zoomingID: zoomingID,
-                                        jitReady: jitReady, start: { beginStart(mac) },
-                                        turnOnJIT: { jit.enable() },
-                                        jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
-                                        revealing: unfolding)
-                                    // A card per Mac: the one taking the hero is drawn for the
-                                    // first time folded against its name, so nothing of it
-                                    // plays the fold backwards when the swap begins, and it
-                                    // takes the slot without a cross-fade under the one leaving.
-                                    .id(mac.id)
-                                    .transition(.identity)
-                                    .overlay(alignment: .top) { departing }
+                                hero(mac)
                                 HStack(spacing: 10) {
                                     FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
                                     FactTile(title: "Last used", value: mac.lastUsedText)
                                 }
                                 others(besides: mac)
                             }
+                            // While the pictures fly, the page changes hands underneath
+                            // them: the names, the tiles and the list settle with the
+                            // choice at once, never animated, so only the pictures move.
+                            .transaction { $0.animation = nil }
                             .transition(.opacity)
                         } else {
                             firstMac
@@ -110,11 +109,18 @@ struct HomeView: View {
                     .id(Self.top)
                 }
                 .background(Desk.page)
+                // A swap plays out over this page, in window space: the flying pictures
+                // sit above everything else on it, moving on their own rectangles.
+                .overlay(alignment: .topLeading) { switchOverlay }
+                .allowsHitTesting(flying == nil)
                 // The bar would only ever be an empty slab over the title when this scrolls.
                 .deskBarless()
                 .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
                 .onPreferenceChange(HomeTopKey.self) { y in
                     if y.isFinite { contentTop = y }
+                }
+                .onPreferenceChange(SwitchFrameKey.self) { frames in
+                    for (id, frame) in frames where frame.width > 0 { switchFrames[id] = frame }
                 }
                 .onChange(of: popToken) { _ in
                     // The pill of the page already on: back to the top of the stack, and up to
@@ -291,6 +297,23 @@ struct HomeView: View {
                 ForEach(rest) { other in
                     Button { switchTo(other) } label: {
                         HStack {
+                            // The outgoing Mac's landing slot: while it flies back up from
+                            // the hero it shrinks toward this row's picture corner, and the
+                            // row itself waits black for it — nothing moves inside the row.
+                            ZStack(alignment: .topLeading) {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Desk.raised.opacity(0.5))
+                                    .frame(width: 44, height: 44 / other.aspect)
+                                if flying?.to.id == other.id || flying?.from.id == other.id {
+                                    switchThumb(other)
+                                }
+                            }
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: SwitchFrameKey.self,
+                                                           value: [other.id: proxy.frame(in: .global)])
+                                }
+                            }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(other.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
                                 Text(InstantResume.hasSave(for: other) ? "\(other.summary) · Paused" : other.summary)
@@ -311,47 +334,114 @@ struct HomeView: View {
         }
     }
 
-    /// One Mac handing the hero to another. The card on show gives way at once — it holds its
-    /// place, shrinks a little from its own top edge the way a menu's background gives under a
-    /// popup, and drops toward the other Macs it is joining — while the card taking the slot is
-    /// already there behind it: its picture unfolds from its name up, and its Start rises under
-    /// the name. One move, eased, over about 0.8 s.
-    private func switchTo(_ other: VirtualMac) {
-        guard let shown = mac, shown.id != other.id else { return }
-        switchTask?.cancel()
-        guard !reduceMotion else { chosen = other.id; return }
-        leaving = shown
-        sinking = false    // drawn exactly where the card on show stood: the tap moves nothing
-        unfolding = false  // the new card's picture waits, folded against its name
-        withAnimation(DeskMotion.switchCard) { chosen = other.id }
-        switchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 20_000_000) // the frame the new card is drawn on
-            guard !Task.isCancelled else { return }
-            withAnimation(DeskMotion.switchSink) { sinking = true }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(DeskMotion.switchUnfold) { unfolding = true }
-            try? await Task.sleep(nanoseconds: 860_000_000)
-            guard !Task.isCancelled else { return }
-            // Nothing of it is left on screen: it is invisible and under the cards below.
-            leaving = nil
-            sinking = false
+    /// A row's own picture, while its Mac is moving: the outgoing one arrives at the end
+    /// of its flight — before that the flying copy is still over it, and the incoming one
+    /// left rising out of here at the flight's start.
+    @ViewBuilder private func switchThumb(_ mac: VirtualMac) -> some View {
+        if let flight = flying, flight.from.id == mac.id, landed {
+            switchPicture(mac, image: flight.outgoingImage, width: 44, height: 44 / mac.aspect)
+        } else if let flight = flying, flight.to.id == mac.id, !flight.flying {
+            switchPicture(mac, image: flight.incomingImage, width: 44, height: 44 / mac.aspect)
         }
     }
 
-    /// The card that was on show, over the one taking its place: it keeps the picture and the
-    /// name it had, holds still for its first frame, then gives down and sinks behind the new
-    /// card toward the list. It is a drawing, not a control: nothing on it answers a touch,
-    /// and it reports no geometry the start's flying picture would read.
-    @ViewBuilder private var departing: some View {
-        if let leaving {
-            MacHero(mac: leaving, zoomingID: nil, jitReady: jitReady,
-                    start: {}, turnOnJIT: {}, jitNote: nil, ghost: true)
-                .scaleEffect(sinking ? 0.93 : 1, anchor: .top)
-                .offset(y: sinking ? 56 : 0)
-                .opacity(sinking ? 0 : 1)
-                .allowsHitTesting(false)
+    /// One Mac handing the hero to another: the incoming Mac's picture flies out of its
+    /// row up into the hero slot, covering the outgoing one as it lands; the outgoing
+    /// picture shrinks down the page into the row it now owns. The page changes hands
+    /// underneath the flight — the names, the tiles and the list settle with the choice
+    /// at once, never animated — and only the two already-loaded pictures move, which is
+    /// what keeps the swap at the display's speed. Everything is state, so an update
+    /// landing mid-flight can only snap to the settled page, never freeze halfway.
+    private func switchTo(_ other: VirtualMac) {
+        guard let shown = mac, shown.id != other.id else { return }
+        guard !reduceMotion, let hero = switchFrames[shown.id],
+              let row = switchFrames[other.id], hero.width > 0, row.width > 0 else {
+            flying = nil
+            landed = false
+            chosen = other.id
+            return
         }
+        let flight = SwitchFlight(
+            from: shown, to: other,
+            heroFrom: hero, heroTo: hero,
+            rowFrom: row, rowTo: row,
+            incomingImage: UIImage(contentsOfFile: MacPreview.file(for: other).path),
+            outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
+        flying = flight
+        landed = false
+        chosen = other.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
+            guard flying?.to.id == other.id else { return }
+            withAnimation(DeskMotion.switchFly) { flying?.flying = true }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard flying?.to.id == other.id else { return }
+            landed = true
+            flying = nil
+        }
+    }
+
+    /// The flying pictures, over the settled page: the incoming one rises out of its row
+    /// to cover the hero slot, the outgoing one shrinks down into its row before it.
+    @ViewBuilder private var switchOverlay: some View {
+        if let flight = flying {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let hero = flight.heroTo.offsetBy(dx: -origin.x, dy: -origin.y)
+                let row = flight.rowTo.offsetBy(dx: -origin.x, dy: -origin.y)
+                let incoming = flight.flying ? hero : row
+                let outgoing = flight.flying ? row : hero
+                ZStack(alignment: .topLeading) {
+                    if !landed {
+                        switchPicture(flight.from, image: flight.outgoingImage,
+                                      width: flight.flying ? row.width : hero.width,
+                                      height: flight.flying ? row.height : hero.height)
+                            .offset(x: outgoing.minX, y: outgoing.minY)
+                    }
+                    switchPicture(flight.to, image: flight.incomingImage,
+                                  width: flight.flying ? hero.width : row.width,
+                                  height: flight.flying ? hero.height : row.height)
+                        .offset(x: incoming.minX, y: incoming.minY)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// The hero on show, as it is mid-swap: while the pictures fly its own picture slot
+    /// stands empty behind them, and its name and Start are already the new Mac's.
+    @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
+        MacHero(mac: mac, zoomingID: zoomingID,
+                jitReady: jitReady, start: { beginStart(mac) },
+                turnOnJIT: { jit.enable() },
+                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
+                pictureHidden: flying != nil)
+            // A card per Mac: the one taking the hero is drawn already as the hero, so the
+            // names and Start are there the moment the flying picture covers the slot.
+            .id(mac.id)
+            .transition(.identity)
+    }
+
+    /// A Mac's picture at a size, with the row's own corners or the hero's, as it flies.
+    private func switchPicture(_ mac: VirtualMac, image: UIImage?, width: CGFloat, height: CGFloat) -> some View {
+        let heroSize = width > 100
+        return ZStack {
+            Desk.raised.opacity(0.5)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: heroSize ? 46 : 15, weight: .light))
+                    .foregroundStyle(Desk.faint)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous)
+            .stroke(Desk.hairline, lineWidth: 0.5))
+        .accessibilityHidden(true)
     }
 }
 
@@ -384,12 +474,11 @@ private struct MacHero: View {
     let start: () -> Void
     let turnOnJIT: () -> Void
     let jitNote: String?
-    /// The card has just taken the hero's place: its picture is still folded against its
-    /// name, its name still at the list's size, its Start still on its way. False for the
-    /// one frame a swap starts on, then true; at rest it is true and nothing moves.
-    var revealing = true
-    /// The same card drawn as the one that was on show: it measures the screen's light for
-    /// nothing and reports no geometry, and it has already arrived, whatever `revealing` says.
+    /// The card's picture is being carried by a flying copy (a hero swap, or a start):
+    /// the slot holds its shape, empty.
+    var pictureHidden = false
+    /// The card on its way out, drawn as a drawing only: it measures nothing and reports
+    /// no geometry.
     var ghost = false
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -399,27 +488,15 @@ private struct MacHero: View {
     /// When it was paused, if it was (InstantResume).
     private var pausedAt: Date? { InstantResume.hasSave(for: mac) ? InstantResume.savedAt(for: mac) ?? Date() : nil }
 
-    /// At rest: the card is where it belongs and nothing of it is still on its way in.
-    private var settled: Bool { revealing || ghost }
-
     var body: some View {
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
                     preview
-                        // The picture unfolding from just above the name — which was there
-                        // already — up to the card's top edge, as the card takes the height
-                        // of the hero it replaces.
-                        .scaleEffect(x: 1, y: settled ? 1 : 0.04, anchor: .bottom)
-                        .opacity(settled ? 1 : 0.15)
-                        .animation(reduceMotion ? nil : DeskMotion.switchUnfold, value: revealing)
                     HStack {
                         Text(mac.name)
                             .font(.system(.title2, design: .rounded, weight: .bold))
                             .foregroundStyle(Desk.text).lineLimit(1)
-                            // The name the list had, grown to the size the hero's own is.
-                            .scaleEffect(settled ? 1 : 0.74, anchor: .leading)
-                            .animation(reduceMotion ? nil : DeskMotion.switchUnfold.delay(0.06), value: revealing)
                         Spacer()
                         Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
                     }
@@ -431,9 +508,6 @@ private struct MacHero: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 5)
                         .padding(.top, 3)
-                        .opacity(settled ? 1 : 0)
-                        .offset(y: settled ? 0 : 7)
-                        .animation(reduceMotion ? nil : DeskMotion.switchUnfold.delay(0.12), value: revealing)
                 }
             }
             .buttonStyle(.plain)
@@ -484,23 +558,14 @@ private struct MacHero: View {
                         .padding(.top, 15)
                 }
             }
-            // Start, and whatever else sits under the name, arriving after the picture:
-            // nothing but the name and its picture is there when the card lands.
-            .opacity(settled ? 1 : 0)
-            .offset(y: settled ? 0 : 10)
-            .animation(reduceMotion ? nil : DeskMotion.switchUnfold.delay(0.2), value: revealing)
         }
         .padding(14)
         .deskCard(radius: 30)
-        // The container itself sizing up into the hero's height with the picture: at rest it
-        // is exactly its own size, and on the frame a swap begins it is a hair inside it.
-        .scaleEffect(settled ? 1 : 0.97, anchor: .top)
-        .animation(reduceMotion ? nil : DeskMotion.switchUnfold, value: revealing)
     }
 
     @ViewBuilder private var preview: some View {
-        if zoomingID == mac.id {
-            // The picture is flying to the screen: the slot keeps the card's shape.
+        if pictureHidden || zoomingID == mac.id {
+            // A flying copy has the picture: this slot holds the card's shape, empty.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Desk.raised.opacity(0.5))
                 .aspectRatio(mac.aspect, contentMode: .fit)
@@ -544,15 +609,19 @@ private struct MacHero: View {
             }
         }
         // The start's flying copy leaves from exactly this rectangle (RootView reads the
-        // preference): the same picture at the same corner radius, nothing re-laid out. The
-        // card on its way out reports nothing: it would name its Mac at the place the card
-        // taking the hero is standing.
+        // preference): the same picture at the same corner radius, nothing re-laid out.
         .background {
-            if !ghost {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: PreviewFrameKey.self,
-                                           value: [mac.id: proxy.frame(in: .global)])
-                }
+            GeometryReader { proxy in
+                Color.clear.preference(key: PreviewFrameKey.self,
+                                       value: [mac.id: proxy.frame(in: .global)])
+            }
+        }
+        .background {
+            // Where the hero picture sits, for a swap: the outgoing picture shrinks back
+            // from exactly this rectangle.
+            GeometryReader { proxy in
+                Color.clear.preference(key: SwitchFrameKey.self,
+                                       value: [mac.id: proxy.frame(in: .global)])
             }
         }
         .accessibilityHidden(true)
@@ -631,6 +700,32 @@ private struct FactTile: View {
 private struct HomeTopKey: PreferenceKey {
     static var defaultValue: CGFloat = .nan
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Where the hero picture and each list row's picture sit in the window, for the swap
+/// flight between them. Keyed per Mac, as the start's frames are.
+private struct SwitchFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// One hero swap in flight: the incoming Mac's picture rising out of its row, the
+/// outgoing one's sinking back into its row. Its rectangles are the hero picture's and
+/// the row picture's as they stood at the tap.
+private struct SwitchFlight {
+    let from: VirtualMac
+    let to: VirtualMac
+    let heroFrom: CGRect
+    let heroTo: CGRect
+    let rowFrom: CGRect
+    let rowTo: CGRect
+    let incomingImage: UIImage?
+    let outgoingImage: UIImage?
+    /// Set when the flight is actually running: a frame after it is drawn, so the flying
+    /// pictures start exactly on the rectangles they replace.
+    var flying = false
 }
 
 struct NoticeRow: View {

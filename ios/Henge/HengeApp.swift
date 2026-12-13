@@ -116,10 +116,12 @@ struct RootView: View {
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
                     // With no preview to fly, the session blurs in over the page (the
                     // macSwap transition); a start with one hands over on the preview's
-                    // black. Closing blurs it back out into the page — state-driven, so a
-                    // mid-flight update can only snap to the end, never freeze halfway.
+                    // black. Closing fades it back out and settles it a little smaller —
+                    // state-driven, so a mid-flight update can only snap to the end, never
+                    // freeze halfway — with no blur: a blur that hides the Mac's own picture
+                    // turns every line of text on the session into blocks, the stopped card's
+                    // and the boot veil's alike, and the fade carries the close on its own.
                     .transition(reduceMotion ? .opacity : .macSwap)
-                    .blur(radius: sessionDown ? 16 : 0, opaque: true)
                     .opacity(sessionDown ? 0 : 1)
                     .scaleEffect(sessionDown ? 0.96 : 1)
             }
@@ -356,6 +358,9 @@ private struct TabPill: View {
     /// Where each pill sits, in the bar's own space, and how far across it a finger is.
     @State private var frames: [RootView.Tab: CGRect] = [:]
     @State private var dragX: CGFloat?
+    /// A finger is on the bar, before it has moved far enough to be a drag: the bar
+    /// comes up as soon as it is touched, not only once the drag is recognised.
+    @State private var touching = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The three tabs in the pill's order: the highlight is placed between them in this order.
@@ -440,27 +445,37 @@ private struct TabPill: View {
             }
         }
         // One highlight for all three, behind the labels, sliding to the tab that was
-        // chosen and riding the finger between two while the bar is dragged.
+        // chosen and riding the finger between two while the bar is dragged. Never
+        // animated while a finger is on the bar: it is the finger's own position there,
+        // and an implicit animation on the tab would leave it trailing behind the hand.
+        // It is drawn for a frame it has not landed on yet too: `tab` changes mid-drag
+        // before the highlight's own state catches up, and it must not wait for that.
         .background(alignment: .topLeading) {
-            if let slab = highlightRect {
-                Capsule()
-                    .fill(Desk.accentLight.opacity(0.14))
-                    .frame(width: slab.width, height: slab.height)
-                    .offset(x: slab.minX, y: slab.minY)
-                    .allowsHitTesting(false)
+            ZStack(alignment: .topLeading) {
+                if let slab = highlightRect {
+                    Capsule()
+                        .fill(Desk.accentLight.opacity(0.14))
+                        .frame(width: slab.width, height: slab.height)
+                        .offset(x: slab.minX, y: slab.minY)
+                }
             }
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
         }
-        // The highlight slides with the tab, with the give a press has — but not while a
-        // finger is on the bar: there the highlight is the finger's own position, and an
-        // implicit animation on the tab would leave it trailing behind the hand.
-        .animation(reduceMotion || dragX != nil ? nil : DeskMotion.press, value: tab)
+        .animation(reduceMotion || touching ? nil : DeskMotion.press, value: tab)
         .coordinateSpace(name: "tab pill")
         // A drag across the pill carries the selection with the finger: the slot under it
         // becomes the tab, live, and the highlight follows. Both are plain assignments, so
         // the bar answers the hand at once; the pages still arrive with their own spring.
-        .gesture(
-            DragGesture(minimumDistance: 8, coordinateSpace: .named("tab pill"))
+        //
+        // The bar itself is doing the picking up, below — the gesture sits on the padded
+        // bar, not on the row: a gesture on the row alone ended at the row's edge and the
+        // finger outran it, and a gesture on the buttons inside it lost against their own
+        // presses, so the highlight only ever settled once the touch let go.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("tab pill"))
                 .onChanged { value in
+                    touching = true
                     dragX = value.location.x
                     if let chosen = slot(at: value.location.x) { tab = chosen }
                 }
@@ -470,22 +485,38 @@ private struct TabPill: View {
                     // that pill and brings the bar back down.
                     if let chosen = slot(at: value.location.x) { tab = chosen }
                     dragX = nil
+                    touching = false
+                }
+        )
+        .simultaneousGesture(
+            SpatialTapGesture()
+                .onEnded { value in
+                    // A tap on the pill is the button's own business; this only sees the
+                    // touch end, so a held bar comes back down however it was let go.
+                    touching = false
+                    dragX = nil
                 }
         )
         // A hand on it: the bar comes up a little, the way a control under a finger does.
-        .scaleEffect(dragX != nil ? 1.1 : 1)
-        .animation(reduceMotion ? nil : DeskMotion.press, value: dragX != nil)
+        // From `touching`, set by the drag above the moment the finger lands — before
+        // any travel, and from a hold too: waiting for the drag's own recognition is
+        // why a held bar never rose.
+        .scaleEffect(touching ? 1.1 : 1)
+        .animation(reduceMotion ? nil : DeskMotion.press, value: touching)
         // The same 4 points between the pills as at the bar's two ends: no pill gets a
         // different gap from its neighbours.
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
         // The thin material the session's floating controls take, so the bar reads as the same
         // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
-        // shade goes over it in light mode, or the pill vanished into the white page.
+        // shade goes over it in light mode, or the pill vanished into the white page. Hit
+        // testing is on, here on the whole bar: the touches this bar answers are the ones that
+        // land on it, and a bar the gestures cannot see is a bar that never answers.
         .background {
             Capsule().fill(.thinMaterial)
             Capsule().fill(Desk.pillShade)
         }
+        .contentShape(Capsule())
         // The pills' own places, for the one highlight that is drawn for all three.
         .onPreferenceChange(TabPillFramesKey.self) { places in
             if !places.isEmpty { frames = places }

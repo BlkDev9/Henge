@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A Mac stopped as it started leaves no failure behind it
+- Shutting down a Mac that was still on "Mac is starting" closed the session, but the session
+  spent its closing fade in the engine's terminal state: `henge_vm_stop` puts the Mac in state 2
+  with the danger sign's branch of the veil, so the wheel and its line turned into the warning
+  ("The Mac stopped") and the stopped Mac's card came up under them — a failure screen over a
+  Mac the user had simply turned off. A close the session asked for itself now says so
+  (`closing`): the veil keeps the line it was showing and the stopped card stands down, and a
+  start still under way when the tap lands is dropped instead of booting a Mac with no session
+  to show it (`ios/Henge/SessionView.swift`).
+- The session's close blurred it out into the page, and that blur was opaque: with the alpha
+  ignored, every line of text on the session — the stopped card's, the boot veil's, the
+  controls' — smeared into solid blocks as it scaled down. The close fades the session out and
+  settles it a little smaller with no blur, and the fade carries the close on its own
+  (`ios/Henge/HengeApp.swift`).
+
 ### The helper is its own login item, and says whether launchd is running it
 - General › Login Items listed the helper's background activity as **sh**, with "Not running
   in background": the LaunchAgent ran `start-helper.sh`, and macOS names a background item after
@@ -65,6 +80,14 @@ Every change keeps its original author in the git history.
   one carried by matched geometry: a drag across the bar rides the highlight between the two
   pills the finger is between, the tab under it becomes the tab, and the whole bar comes up to
   1.1 while the finger is on it (`ios/Henge/HengeApp.swift`).
+- The drag now actually wins the touch, which it never did before: the drag was a plain
+  gesture over the tab buttons, so the buttons took the touch — the view changed on the
+  press, the highlight stayed put until the lift, and a held bar never rose, because both rode
+  on the drag's own state. The bar carries a simultaneous zero-distance drag and tap on the
+  padded bar itself, hit-testing over the whole capsule: the touch sets the finger's position
+  and the bar's rise the moment it lands (a hold included), and the highlight slab is stripped
+  of any transaction, so it rides the hand exactly instead of trailing a frame behind it
+  (`ios/Henge/HengeApp.swift`).
 - In the light appearance the bar's grey is a middle ground between the page's near-white and the
   darker shade it wore first, so the pill stands off the page without reading as a hole in it
   (`Desk.pillShade`, `ios/Henge/Theme.swift`).

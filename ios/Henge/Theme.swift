@@ -268,15 +268,11 @@ enum DeskMotion {
     static var pressDown: Animation { .spring(duration: 0.3, bounce: 0.08) }
     /// Letting it go: the same give, shorter.
     static var pressUp: Animation { .spring(duration: 0.2, bounce: 0.14) }
-    /// One Mac handing the hero to another, about 0.8 s in all: the card on show giving way
-    /// and sinking toward the other Macs, the page settling around the card taking its place.
-    /// An ease, not a spring: the two cards move together, and a spring's overshoot would
-    /// push the one that is leaving back over the one that is arriving.
-    static var switchCard: Animation { .timingCurve(0.22, 0.88, 0.22, 1, duration: 0.8) }
-    /// The card that is leaving: it starts at once and is gone well inside the swap.
-    static var switchSink: Animation { .timingCurve(0.3, 0.1, 0.3, 1, duration: 0.62) }
-    /// The new card's picture unfolding above its name, and what arrives under the name.
-    static var switchUnfold: Animation { .timingCurve(0.25, 0.1, 0.2, 1, duration: 0.58) }
+    /// One Mac handing the hero to another: the incoming Mac's picture flies from its row
+    /// up into the hero slot while the outgoing one sinks back into the row it now owns.
+    /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
+    /// it is landing in.
+    static var switchFly: Animation { .timingCurve(0.32, 0.72, 0.24, 1, duration: 0.55) }
     /// What each of these becomes when the user asked for less motion.
     static func gated(_ animation: Animation, reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
 }

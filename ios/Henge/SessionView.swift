@@ -48,6 +48,11 @@ struct SessionView: View {
     @State private var confirmStop = false
     @State private var shuttingDown = false
     @State private var confirmForce = false
+    /// The session is being closed from its own controls — Shut Down while the Mac was still
+    /// starting, Force, or the engine's own stop — so how the Mac ended is no longer news: the
+    /// failure veil and the stopped card stand down instead of flashing up under the fade, and
+    /// a start still under way does not go on to boot a Mac nobody is looking at.
+    @State private var closing = false
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
@@ -322,7 +327,7 @@ struct SessionView: View {
 
     /// The Mac as it ended, over everything, when it is no longer running.
     @ViewBuilder private func stoppedCard(_ layout: Layout) -> some View {
-        if state == 2 && !pausing {
+        if state == 2 && !pausing && !closing {
             StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                            start: { bootAttempt += 1 }, close: close)
                 .frame(width: min(layout.touch.width - 32, 360))
@@ -339,7 +344,10 @@ struct SessionView: View {
     /// frames arrive.
     @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
         if !screenIn && !veilOut {
-            if state == 2 || state == 3 || error != nil {
+            // A session closing on its own controls is not a Mac that failed: the veil keeps
+            // the line it was showing — "Mac is starting", or the screen's last frame — while
+            // the session fades, instead of turning into the danger sign over it.
+            if (state == 2 || state == 3 || error != nil) && !closing {
                 // The error text itself stays with the card the session already draws (the
                 // stopped Mac's or the boot's): the veil only says what happened, lifted
                 // above the centre the card takes.
@@ -800,7 +808,7 @@ struct SessionView: View {
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !closing else { return } // closed before it got to start
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)
@@ -1116,6 +1124,10 @@ struct SessionView: View {
     }
 
     private func finish() {
+        // Leaving on the user's own word: from here nothing about the Mac's end is news, so
+        // the veil keeps what it was showing and the stopped card never comes up under the
+        // close (a Mac stopped as it started was showing the danger sign over "starting").
+        closing = true
         shuttingDown = false
         confirmForce = false
         nativeTouch.stop()
