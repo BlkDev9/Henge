@@ -91,6 +91,10 @@ Every change keeps its original author in the git history.
 - In the light appearance the bar's grey is a middle ground between the page's near-white and the
   darker shade it wore first, so the pill stands off the page without reading as a hole in it
   (`Desk.pillShade`, `ios/Henge/Theme.swift`).
+- "Other Macs" sat a little further from its list than every other heading in the app sat from
+  its card: the heading's own paddings were doubled by the page section's 14-point spacing.
+  The section stack is zero-spacing now, its gaps each view's own bottom padding, so the
+  heading stands exactly as it does everywhere else (`ios/Henge/HomeView.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte

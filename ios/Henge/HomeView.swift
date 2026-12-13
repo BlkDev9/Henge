@@ -79,12 +79,14 @@ struct HomeView: View {
                             // hero slot while the outgoing one shrinks back into its row
                             // (see switchTo). The settled page only takes over once the
                             // flying pictures land.
-                            VStack(spacing: 14) {
+                            VStack(spacing: 0) {
                                 hero(mac)
+                                    .padding(.bottom, 14)
                                 HStack(spacing: 10) {
                                     FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
                                     FactTile(title: "Last used", value: mac.lastUsedText)
                                 }
+                                .padding(.bottom, 14)
                                 others(besides: mac)
                             }
                             // While the pictures fly, the page changes hands underneath
@@ -292,6 +294,10 @@ struct HomeView: View {
     @ViewBuilder private func others(besides shown: VirtualMac) -> some View {
         let rest = machines.all.filter { $0.id != shown.id }
         if !rest.isEmpty {
+            // The heading carries its own 18 above and 12 below, like every other
+            // section heading in the app, which stands in a zero-spacing stack: the
+            // page's section stack is zero-spacing too, and the gaps between the
+            // hero, the tiles and this section are each view's own bottom padding.
             DeskHeading("Other Macs")
             VStack(spacing: 0) {
                 ForEach(rest) { other in
