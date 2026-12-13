@@ -6,6 +6,57 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A clean shutdown answers the Mac's own "Are you sure?" dialog
+- Tapping Shut Down pressed the virtual power button and stopped there: macOS answered the
+  press the way it answers a real one at the desktop, by putting up its own "Are you sure you
+  want to shut down your computer now?" dialog and waiting — under Henge's shutting-down card,
+  where nobody could click it — so a clean shutdown asked once and then waited for ever, and
+  only Force Shut Down ended the Mac. Henge has already asked the user once (its own
+  confirmation), so the press now answers the guest's dialog itself: `hv_vm_power_button`
+  (`host/vm.c`) sends Return over the USB keyboard a few times in the first seconds, while the
+  dialog is coming up on the emulated Mac; once it is confirmed the guest tears down and a
+  stray Return has nothing to act on.
+
+### A minimized Mac shows its picture, and a swap changes its words and colours with its picture
+- The rows under Other Macs drew their saved picture only while a swap flight involved
+  that Mac — at rest each row was the grey slot alone, so a minimized Mac showed no
+  preview at all. A row now draws its Mac's picture at rest (`rowPicture` in
+  `ios/Henge/HomeView.swift`), with the grey slot only behind it while the picture is
+  away flying.
+- Each Mac's screen light is tagged to the Mac (`DeskGlow.color(for:)`,
+  `ios/Henge/Theme.swift`, keyed on its preview picture's stamp), so a swap knows the
+  incoming Mac's glow and accent before the flight starts instead of measuring them when
+  it lands: the incoming glow is tagged at the tap, and the accent blends between the
+  two Macs' tagged glows over the flight on its own progress (`Desk.blend`,
+  `HomeView.deskAccentNow`), riding the `deskAccent` environment into the hero's Start
+  button (`DeskButtonStyle` takes the palette a swap is blending to).
+- The hero's title and version (its summary line) now change with the image swap, not
+  before it and not after it: the card for the Mac taking the hero also draws the leaving
+  Mac's name and summary over its own, crossfading both on the flight's progress
+  (`MacHero.leaving`/`swapProgress`, `SwitchFlight.swapProgress`), so the words are gone
+  exactly as the new picture lands. Both lines use the Mac's `summary` (macOS version
+  and RAM) alike.
+
+### The tab pill fades with the page on boot and shutdown
+- The page and the iPad scroll edge faded out for a start's flying preview and back in
+  behind the closing session, but the tab pill never took that fade: it stayed lit over
+  the preview while a Mac started — floating at the top on iPad, a row at the bottom on
+  iPhone — and on the way back it was simply revealed at full strength under the fading
+  session, ahead of the page it belongs to. The pill now rides `pageHidden` exactly as
+  the page does (`tabBar` in `ios/Henge/HengeApp.swift`): the flight's ease takes it out
+  with the page and the close's swap brings it back with the page, and while it is out it
+  takes no touches. A start with no preview to fly (or none recorded) hides the page the
+  same way, so the pill's return on close matches the page's there too.
+
+### The upright tools arrive from under the Mac, closer together
+- The portrait session's row of tools slid in from the bottom edge of the window, which is the
+  trackpad's: a long climb up from below the app that read as the app's controls rather than
+  the Mac's. It now rises from just under the Mac's screen where it belongs — 22 points down
+  and scaled to 0.88, growing back to full size as it lands — and leaves the same way
+  (`ios/Henge/SessionView.swift`).
+- The row is 26 points narrower than the pad, so the six tools stand closer to each other
+  instead of stretching across the whole width (`ios/Henge/SessionView.swift`).
+
 ### A walk of the page tables is remembered
 - A TLB miss walked four levels of descriptor before it could fill a slot, and the TLB's 32768
   slots are 512 MB of 16 KB pages, so on a working set larger than that the slots are taken back
@@ -28,6 +79,16 @@ Every change keeps its original author in the git history.
   raced the drop is retried or left to that CPU. `hv_tlb_check_all` (`HV_SWITCH_FLUSH=2`) walks
   the page tables itself, since a cache is what it exists to catch out. `HV_WC=0` turns the cache
   off, for telling its answer from a walk's.
+- `HvStats` counts the walk cache's answers (`wc_hits`, `wc_misses`), printed with `refills`
+  and `fetch walks` under `HV_STATS`, so a run can say how many of its walks the cache took
+  instead of only how many refills it did. A miss that faults counts as a miss: faults are not
+  cached, so every one of them walks. `tests/test_mmu.c` checks the two counters.
+- The cache is keyed on the address the walk translates, not the raw VA (`wc_va` in `core/mmu.c`):
+  TBID turns TBI off for fetches, so a tagged VA a data access walks (top byte ignored) faults as
+  an address-size error when fetched, and the two must not share an entry. Tag bits above 55 are
+  cleared where the walk ignores them, so two taggings of one address are one walk. A page TLBI
+  drops both taggings' entries, since it names a VA, not an access type. `tests/test_mmu.c`
+  covers the TBID case both ways round.
 - `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
   `level`), which is what lets a hit work the permissions out again.
 - `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
@@ -139,6 +200,36 @@ Every change keeps its original author in the git history.
   its card: the heading's own paddings were doubled by the page section's 14-point spacing.
   The section stack is zero-spacing now, its gaps each view's own bottom padding, so the
   heading stands exactly as it does everywhere else (`ios/Henge/HomeView.swift`).
+- The session overlay's paste button wore `Desk.raised` — flat dark grey, 35/38/47 in dark
+  appearance, nearly the session's own black — for its bordered circle, and vanished against
+  the screen. It is mid-grey at 30% in either appearance now (`Desk.pasteHighlight`,
+  `ios/Henge/Theme.swift`), so the circle reads clearer on a pale page and on the dark screen
+  alike.
+- The tab bar's rise scaled only the buttons: the scale sat inside the bar's paddings and its
+  capsule background, so the labels came up and the pill stayed the old size under them. The
+  scale is the outermost modifier now, capsule, paddings and all inside it, so the whole bar —
+  background included — grows together (`ios/Henge/HengeApp.swift`).
+- The highlight now rides the finger's *travel*, not its landing point: it was placed at the
+  finger's x the moment the touch landed, so starting a drag on a pill away from the chosen
+  one teleported the slab onto the finger. It is driven by the drag's translation from the
+  chosen pill's centre instead — where it stood until the hand moves, then following the hand
+  exactly, like iOS's own segmented controls (`ios/Henge/HengeApp.swift`).
+- The scroll edge under the pill scaled down with the page while a start flew, pulling its top
+  edge off the window's top and leaving a bare strip of page colour above the gradient's 80%
+  top. It fades with the page now and never scales: it stays pinned to the top edge while the
+  page settles smaller behind it (`ios/Henge/HengeApp.swift`).
+- A kernel panic during boot spun on "Mac is starting" for ever: the danger sign only came up
+  once the engine reached its stopped state, but a guest wedged in its panic trap never stops —
+  the engine still reported it running, with one of three CPUs not yet halted, translating
+  nothing and drawing nothing. The boot veil judges progress now: twenty seconds without a
+  translated block or a drawn frame is a failed boot, whatever the engine calls it, and shows
+  the danger sign over "This Mac isn't starting" with the log pointed at for the reason
+  (`ios/Henge/SessionView.swift`).
+- A Mac that shut down for good closed the session at once instead of leaving its stopped card
+  on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
+  goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there
+  is no "Mac shut down" card to dismiss or restart from. A restart, a panic and every other
+  end keep the card: those are news (`ios/Henge/SessionView.swift`, `ios/Henge/StoppedMacView.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte

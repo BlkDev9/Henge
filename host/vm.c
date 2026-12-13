@@ -1025,6 +1025,24 @@ int hv_vm_power_button(void) {
         hv_pl061_set_input(board.gpio, 6, 0);
         hv_dev_unlock(&m);
     });
+    /* The press only asks. At the desktop macOS answers a short power-button press with its own
+       "Are you sure you want to shut down your computer now?" dialog (LoginWindow's, Shut Down
+       the default button) and waits there for Return or a click. Henge has already asked the
+       user -- its own confirmation stands in for this one -- and its shutting-down card covers
+       the Mac's screen meanwhile, so nobody can answer the guest's dialog: left alone it waits
+       for ever, which reads as a shutdown that never happens. So the engine answers it with
+       Return itself. The dialog takes a moment to come up on an emulated Mac, and a Return sent
+       before it is up would land on the app behind it, so the answer repeats over the first
+       seconds; once the dialog is confirmed the guest is tearing down and a stray Return has
+       nothing left to act on. */
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 + i * 3) * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!machine_created || !machine_running) return;
+            hv_vm_key_hid(0x28, 1); /* Return: the dialog's default button */
+            hv_vm_key_hid(0x28, 0);
+        });
+    }
     return 0;
 }
 

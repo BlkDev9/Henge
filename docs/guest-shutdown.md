@@ -50,6 +50,15 @@ result is still `HV_HALT_SHUTDOWN`. The shutting-down card itself carries a Forc
 a guest that never finishes can be cut off at once, without waiting for a timeout dialog behind it. Only
 that answer uses the old immediate stop.
 
+A short power-button press does not itself shut macOS down: at the desktop it raises
+LoginWindow's "Are you sure you want to shut down your computer now?" dialog, Shut Down as the
+default button, and waits for Return or a click — the dialog in the 2026-12-13 report, sitting
+over Safari while Henge's own card covered the screen, so the shutdown never happened. Henge
+has already asked the user once, so `hv_vm_power_button` answers the guest's dialog itself with
+Return (HID 0x28), repeated at 2, 5 and 8 seconds: the dialog is slow to come up on an emulated
+Mac, a Return sent before it is up would land on the app behind it, and once the dialog is
+confirmed the guest is tearing down and a stray Return has nothing to act on.
+
 `0xe7ffdeff` and `0xe7ffdefe` are XNU's `TRAP_DEBUGGER`, which `Debugger()` executes. The guest is
 panicking or asking for a debugger, not running an instruction the decoder does not know. Henge
 raises it to XNU's vector as Apple silicon does, prints the panic text it finds in the first GiB of
