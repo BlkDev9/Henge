@@ -6,14 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### `/product` display identity is rewritten in place, never inserted
+### `/product` gains its display identity on the finished tree only
 - The seven display identity keys (the four flags plus `artwork-device-subtype`,
   `artwork-scale-factor` and `front-cam-offset-from-center`, from a real
-  Mac17,13 tree and UniXNU's macOS profile) are set only where the tree already
-  carries the slot (`host/dt_fixup.c`). The insert that grew the tree (about
-  296 bytes, tail moved while iBoot still walked it) is gone: it panics
-  iBootStage1 on macOS 27 and Sonoma, the ADT guests; the FDT guests never
-  grew. `room_after` stays at the old 64 bytes, for a longer serial alone.
+  Mac17,13 tree and UniXNU's macOS profile) are back: set in place where the
+  tree already carries the slot, and inserted where it does not (`host/dt_fixup.c`).
+  The insert (about 296 bytes, the tree's tail moves) runs only on the
+  finished tree `boot_args` names, which exists after iBootStage1. The old
+  build ran it on every copy the scan found during stage 1, and the ADT guests
+  (macOS 27, Sonoma) panicked in iBootStage1; the FDT guests never grew.
+  Copies still cap at the old 64 bytes of slack, for a longer serial alone;
+  the finished tree may use up to 320 bytes of zero padding after its
+  published length (`slack_after`), and its length is republished in
+  `boot_args` after a grow. No `/product gains` line on a good boot would mean
+  iBoot never handed over a `boot_args` tree to patch.
 - Not checked against a guest: a 27 or Sonoma boot should finish iBoot, and
   the tall bar with the island is the check for the identity.
 

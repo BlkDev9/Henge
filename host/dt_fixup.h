@@ -28,10 +28,13 @@
    with its own notched panel also gets the product node's display identity
    (partially-occluded-display, artwork-device-subtype, artwork-scale-factor,
    front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
-   supports-burnin-mitigation) set there where a slot already exists -- the
-   values a real notched Mac's tree carries, which macOS reads for the taller
-   menu bar / Dynamic Island (see display_identity_prop in dt_fixup.c). Nothing
-   is inserted: growing a live ADT tree panics iBootStage1 on macOS 27/Sonoma. */
+   supports-burnin-mitigation) -- the values a real notched Mac's tree carries,
+   which macOS reads for the taller menu bar / Dynamic Island (see
+   display_identity_prop and the /product insert in dt_fixup.c). Slots the tree
+   already carries are set in place anywhere; missing keys are inserted only
+   on the finished tree boot_args names, never on a copy iBoot is still
+   building in iBootStage1 (that insert panics the ADT guests, macOS 27 and
+   Sonoma). */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
                       const char *soc_name, const char *board_id);
 
