@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A walk-cache drop no longer trusts the current table base
+- `hv_tlb_flush_user` (ASIDE1) and a process switch now drop the whole user half of the walk
+  cache again. The per-base generation from `d1d76ac` bumped only the current (or old) TTBR0's
+  slot, but ASIDE1 can name a different ASID whose TTBR0 is not current, and with no ASIDs there
+  is no slot to name at all: the named space's walks could then answer with a stale translation.
+  That is a candidate for the macOS 27 iBootStage1 panic seen on every boot since (the panic
+  fires before any device tree appears, so it is not the `/product` insert). The per-base
+  generation is removed; an entry is 32 bytes again. `tests/test_mmu.c` covers ASIDE1 for a
+  non-current ASID and a switch dropping a third space's walks.
+
+
 ### The portrait controls rise from behind the display, and space evenly without Paste
 - The session's portrait tool row (`uprightControls` in
   `ios/Henge/SessionView.swift`) appeared from *above* the guest display: drawn
