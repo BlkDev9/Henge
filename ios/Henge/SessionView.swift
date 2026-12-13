@@ -64,11 +64,10 @@ struct SessionView: View {
     /// with the screen coming up, when the GPU draws its first frames. The opening itself
     /// (the preview flying to the screen) is the root's to play before this session exists.
     @State private var screenIn = false
-    /// Still starting, but going nowhere: the engine says a Mac runs and CPUs are on, yet
-    /// the guest has drawn no frame and translated no block for a while — a kernel panic
-    /// whose CPUs sit halted in the trap (one of three still "on") reads exactly like this
-    /// from here, and never reaches the stopped state the danger sign waits on. Latched:
-    /// once a boot is judged failed it stays failed until the screen comes up.
+    /// Still starting, but going nowhere: the engine says a Mac runs, yet fewer CPUs are
+    /// on than the boot was given — a kernel panic's CPUs halt in the trap (one of three
+    /// still "on") — and it never reaches the stopped state the danger sign waits on.
+    /// Latched: once a boot is judged failed it stays failed until the screen comes up.
     @State private var bootFailed = false
     /// The veil's own entrance and exit: it rises and fades in the way the Home page
     /// arrives, and leaves just before the Mac's first frame fades in, so the two lines
@@ -382,19 +381,18 @@ struct SessionView: View {
 
     /// Watches for the GPU's first frames: a few land, then the veil fades out first and
     /// the screen fades in behind it, so the two never blur through each other. It is also
-    /// the boot's judge: the engine can report a Mac running with CPUs on while the guest
-    /// is wedged in its own panic trap — one CPU of three still not halted, no block
-    /// translated, no frame drawn — and never reach the stopped state the danger sign
-    /// waits on, so "Mac is starting" would spin over a dead guest for ever. A boot that
-    /// makes no progress at all for a while is failed, whatever the engine calls it.
+    /// the boot's judge: the engine can report a Mac running while the guest is wedged in
+    /// its own panic trap — CPUs halting as they panic, one of three still not halted, and
+    /// never reaching the stopped state the danger branch waits on, so "Mac is starting"
+    /// would spin over a dead guest for ever. Fewer CPUs on than the boot was given, held
+    /// for three seconds with no frame drawn, is a failed boot, whatever the engine calls it.
     private func watchFrames() async {
         screenIn = false
         veilOut = false
         veilIn = false
         bootFailed = false
         let baseline = henge_vm_gpu_frames()
-        var lastProgress = Date()
-        var lastBlocksSeen = henge_vm_blocks()
+        var shortSince: Date?
         // The veil arrives after the first frame of the session is on screen, the way the
         // Home page arrives: in the same transaction the 0 to 1 would simply be there.
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -405,14 +403,16 @@ struct SessionView: View {
             withAnimation(DeskMotion.appear) { veilIn = true }
         }
         while !Task.isCancelled && henge_vm_gpu_frames() == baseline {
-            let blocks = henge_vm_blocks()
-            if blocks != lastBlocksSeen {
-                lastBlocksSeen = blocks
-                lastProgress = Date()
-            }
-            if !bootFailed && Date().timeIntervalSince(lastProgress) > 20 {
-                bootFailed = true
-                HengeLog.log("session", "no boot progress for 20 s (state \(henge_vm_state()), \(henge_vm_cpus_on()) of \(bootCPUs > 0 ? bootCPUs : cpus) CPUs on, \(blocks) blocks): the guest isn't starting")
+            let expected = bootCPUs > 0 ? bootCPUs : cpus
+            let on = henge_vm_cpus_on()
+            if expected > 0 && on < expected {
+                if shortSince == nil { shortSince = Date() }
+                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 3 {
+                    bootFailed = true
+                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 3 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
+                }
+            } else {
+                shortSince = nil
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
@@ -1211,7 +1211,12 @@ struct SessionView: View {
         shutdownTask = nil
         confirmForce = false
         nativeTouch.stop()
-        if state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
+        // Before the screen is up there is no frame to save: capturing one here reads the
+        // framebuffer synchronously on the main thread, and an early boot's framebuffer is
+        // mid-write — the snapshot call waits on the very CPUs being torn down, which is
+        // the seconds-long hang that followed a shutdown tapped early in boot. A later
+        // shutdown still saves its last frame, as it always has.
+        if screenIn, state == 1 || state == 4 { MacPreview.saveNow(for: mac) }
         // The engine decides whether a Mac was running: a start may still be under way
         // while the view has not polled its state yet.
         henge_vm_stop()

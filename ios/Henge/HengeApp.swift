@@ -239,9 +239,10 @@ struct RootView: View {
     /// screen — the same picture, growing out of the geometry it had — while the page behind
     /// it fades out and settles a little smaller. Near the end the copy blurs into black, and
     /// the session takes over, black with "Mac is starting". Nothing covers the page but the
-    /// flying preview and the black it carries with it. Home has already brought the page to
-    /// its top (HomeView's beginStart), so the picture leaves from where it is drawn. Without
-    /// a preview to fly, or with Reduce Motion, the session opens with its own blur-in.
+    /// flying preview and the black it carries with it. The copy leaves from the hero
+    /// picture's own rectangle wherever the page currently sits — there is no scroll to the
+    /// top first. Without a preview to fly, or with Reduce Motion, the session opens with
+    /// its own blur-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil, bootZoom == nil else { return }
         zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)

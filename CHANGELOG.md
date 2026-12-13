@@ -6,6 +6,16 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Pressing Start scales up at once, with no scroll to the top first
+- A start used to bring the page to its top through its own animation first — a
+  `pendingStart` wait in `HomeView` that scrolled the page up, held the picture until
+  it landed, and only then let the root fly it — so pressing Start scrolled the page
+  and *then* scaled the preview up. That pre-scroll is gone: Start now hands straight
+  to the root (`start`), and the flying copy leaves from the hero picture's own
+  rectangle wherever the page currently sits. The measurement that only existed to
+  tell "it is coming up" from "it was already at its top" (`contentTop`,
+  `HomeTopKey`) goes with it.
+
 ### A clean shutdown answers the Mac's own "Are you sure?" dialog
 - Tapping Shut Down pressed the virtual power button and stopped there: macOS answered the
   press the way it answers a real one at the desktop, by putting up its own "Are you sure you
@@ -268,15 +278,21 @@ Every change keeps its original author in the git history.
 - A kernel panic during boot spun on "Mac is starting" for ever: the danger sign only came up
   once the engine reached its stopped state, but a guest wedged in its panic trap never stops —
   the engine still reported it running, with one of three CPUs not yet halted, translating
-  nothing and drawing nothing. The boot veil judges progress now: twenty seconds without a
-  translated block or a drawn frame is a failed boot, whatever the engine calls it, and shows
-  the danger sign over "This Mac isn't starting" with the log pointed at for the reason
-  (`ios/Henge/SessionView.swift`).
+  nothing and drawing nothing. The boot veil judges CPU count now: fewer CPUs on than the boot
+  was given, held for three seconds with no frame drawn, is a failed boot, whatever the engine
+  calls it, and shows the danger sign over "This Mac isn't starting" with the log pointed at
+  for the reason (`ios/Henge/SessionView.swift`).
 - A Mac that shut down for good closed the session at once instead of leaving its stopped card
   on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there
   is no "Mac shut down" card to dismiss or restart from. A restart, a panic and every other
   end keep the card: those are news (`ios/Henge/SessionView.swift`, `ios/Henge/StoppedMacView.swift`).
+- Shutting down early in boot left Home lagging badly for seconds afterwards: `finish` captured
+  a preview frame synchronously on the main thread before stopping the machine, and an early
+  boot's framebuffer is mid-write, so the snapshot waited on the very CPUs being torn down —
+  the close animation and every Home redraw behind it stalled on that wait. Before the screen
+  is up there is no frame worth saving, so the capture is skipped there; a later shutdown
+  still saves its last frame as it always has (`ios/Henge/SessionView.swift`).
 - Dragging across the tab pill outran the finger: the highlight was interpolated between
   neighbouring pills by the finger's absolute position, and the pills are unequally spaced
   (Macs → Install is a shorter hop than Install → Settings), so the slab stretched and

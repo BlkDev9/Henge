@@ -165,9 +165,6 @@ struct HomeView: View {
                 // The bar would only ever be an empty slab over the title when this scrolls.
                 .deskBarless()
                 .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
-                .onPreferenceChange(HomeTopKey.self) { y in
-                    if y.isFinite { contentTop = y }
-                }
                 .onPreferenceChange(SwitchFrameKey.self) { frames in
                     for (id, frame) in frames where frame.width > 0 { switchFrames[id] = frame }
                 }
@@ -178,6 +175,9 @@ struct HomeView: View {
                     withAnimation(reduceMotion ? nil : DeskMotion.panel) {
                         proxy.scrollTo(Self.top, anchor: .top)
                     }
+                }
+                .onPreferenceChange(HomeTopKey.self) { y in
+                    if y.isFinite { contentTop = y }
                 }
                 .onChange(of: pendingStart?.id) { _ in
                     // A start: the page comes up to its top through its own animation, and the
@@ -222,7 +222,7 @@ struct HomeView: View {
         }
     }
 
-    /// The page's own top, for the scrolls the pills and a start ask for.
+    /// The page's own top, for the scrolls the pills ask for.
     private static let top = "home top"
 
     /// The start's way in: the page comes up to its top first, through its own animation, and
@@ -869,13 +869,6 @@ private struct FactTile: View {
     }
 }
 
-/// Where the page's content sits in the window: a start reads it to see whether the scroll it
-/// asked for moved anything, or whether the page was already at its top.
-private struct HomeTopKey: PreferenceKey {
-    static var defaultValue: CGFloat = .nan
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 /// Where the hero picture and each list row's picture sit in the window, for the swap
 /// flight between them. Keyed per Mac, as the start's frames are.
 private struct SwitchFrameKey: PreferenceKey {
@@ -906,6 +899,13 @@ private struct SwitchFlight {
     /// with the pictures. (The hero's own title cuts in with no fade, so it needs no
     /// progress of its own.)
     var swapProgress = 0.0
+}
+
+/// Where the page's content sits in the window: a start reads it to see whether the scroll it
+/// asked for moved anything, or whether the page was already at its top.
+private struct HomeTopKey: PreferenceKey {
+    static var defaultValue: CGFloat = .nan
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 struct NoticeRow: View {

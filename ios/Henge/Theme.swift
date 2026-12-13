@@ -332,7 +332,7 @@ struct DeskAccentBlend: Equatable {
     }
 }
 
-private struct DeskAccentBlendKey: PreferenceKey {
+struct DeskAccentBlendKey: PreferenceKey {
     static var defaultValue: DeskAccentBlend? = nil
     static func reduce(value: inout DeskAccentBlend?, nextValue: () -> DeskAccentBlend?) {
         value = nextValue() ?? value
