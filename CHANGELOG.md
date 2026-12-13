@@ -50,8 +50,9 @@ Every change keeps its original author in the git history.
   cache again. The per-base generation from `d1d76ac` bumped only the current (or old) TTBR0's
   slot, but ASIDE1 can name a different ASID whose TTBR0 is not current, and with no ASIDs there
   is no slot to name at all: the named space's walks could then answer with a stale translation.
-  That is a candidate for the macOS 27 iBootStage1 panic seen on every boot since (the panic
-  fires before any device tree appears, so it is not the `/product` insert). The per-base
+  The macOS 27 iBootStage1 panic seen on every boot since `887aba6` was this
+  walk-cache narrowing's neighbour in time, not its cause (see the `/product`
+  entry below). The per-base
   generation is removed; an entry is 32 bytes again. `tests/test_mmu.c` covers ASIDE1 for a
   non-current ASID and a switch dropping a third space's walks.
 
@@ -115,22 +116,18 @@ Every change keeps its original author in the git history.
   the rotation like everything else. The session's boot veil shares the same
   overlay, so it benefits too.
 
-### `/product` gains its display identity on the finished tree only
-- The seven display identity keys (the four flags plus `artwork-device-subtype`,
-  `artwork-scale-factor` and `front-cam-offset-from-center`, from a real
-  Mac17,13 tree and UniXNU's macOS profile) are back: set in place where the
-  tree already carries the slot, and inserted where it does not (`host/dt_fixup.c`).
-  The insert (about 296 bytes, the tree's tail moves) runs only on the
-  finished tree `boot_args` names, which exists after iBootStage1. The old
-  build ran it on every copy the scan found during stage 1, and the ADT guests
-  (macOS 27, Sonoma) panicked in iBootStage1; the FDT guests never grew.
-  Copies still cap at the old 64 bytes of slack, for a longer serial alone;
-  the finished tree may use up to 320 bytes of zero padding after its
-  published length (`slack_after`), and its length is republished in
-  `boot_args` after a grow. No `/product gains` line on a good boot would mean
-  iBoot never handed over a `boot_args` tree to patch.
-- Not checked against a guest: a 27 or Sonoma boot should finish iBoot, and
-  the tall bar with the island is the check for the identity.
+### `/product` display identity is set in place, never inserted
+- Commit `887aba6` added three keys and raised the tree growth room from 160
+  to 320 bytes, so all seven display identity keys fit. That grow moved the
+  tree tail by about 296 bytes while iBootStage1 still walked the tree, and
+  macOS 27 panicked in iBootStage1 on every boot since. The seven keys are
+  now set only where the tree already carries the slot (`host/dt_fixup.c`);
+  nothing is inserted, on any copy, held or not. The room is back to the
+  old 64 bytes, for a longer serial alone.
+- Not checked against a guest: a macOS 27 boot should finish iBoot. The tall
+  bar with the island is still the check for the identity; the VM firmware's
+  tree may not carry the slots at all, in which case this change only stops
+  the panic and the bar work needs another path.
 
 ### The built-in panel carries the 2026 panel's DisplayID
 - The guest's own display overrides name the panel: `DisplayVendorID-610` in macOS 27.2.1

@@ -71,13 +71,10 @@ static int ntracked_adt;
    long for its slot can grow in place. These say which buffer a patch may grow, and by how much. */
 static uint8_t *grow_root;
 static uint64_t grow_span, grow_room;
-/* Only the finished tree `boot_args` names may grow by the display identity's
-   insert (about 296 bytes): that tree exists after iBootStage1, so iBoot never
-   walks it while its tail moves. Every tree the scan finds during stage 1 keeps
-   its size: an old build inserted there too (cap 320, log line `/product gains`), and
-   the ADT guests (macOS 27, Sonoma) panicked in iBootStage1. Set by adt_patch
-   for the one tree in question, 0 everywhere else. */
-static int grow_final_only;
+/* The /product display identity is never inserted: growing a live ADT by
+   about 296 bytes while iBootStage1 walks it panics macOS 27 (887aba6
+   raised the room to 320 and added three keys; every 27 boot after that
+   panicked). Slots the tree already carries are set in place only. */
 static double property_scan_at; /* find_by_property's throttle, reset for each new machine */
 
 static double now(void) {
@@ -244,11 +241,9 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
 }
 
 /* The chosen model's display identity, written into /product's own properties
-   where the firmware's tree already carries those slots, and inserted where it
-   does not -- in an ADT only, and only on the finished tree `boot_args` names
-   (see grow_final_only: inserting into a tree copy iBoot is still building in
-   iBootStage1 panics the ADT guests, macOS 27 and Sonoma). An FDT has no room
-   to insert, so there only existing slots are rewritten. The values are a real Mac17,13's, read from `DeviceTree.k114sap`
+   only where the firmware's tree already carries those slots. Nothing is
+   inserted: growing a live ADT by about 296 bytes while iBootStage1 walks
+   it panics macOS 27. The values are a real Mac17,13's, read from `DeviceTree.k114sap`
    in macOS 27.2.1: partially-occluded-display = 1 (the camera housing the menu
    bar wraps and the Dynamic Island sits in), has-round-cornered-mac-display = 1,
    oled-display = 1 and supports-burnin-mitigation = 1 for the PROLED panel,
@@ -391,62 +386,6 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                 *changed += identity_prop(name, p + off, size, &taken);
         }
         off += (taken + 3) & ~3u;
-    }
-    /* A /product node of a notched model that carries none of the display
-       identity yet (the VM firmware's tree may not): append the missing ones
-       after its last property, moving its children along in the grow slack
-       the same way a grown value does. The node's prop_count rises to match,
-       and the walk's returned size grows with it, so the published length
-       follows (patch_final republishes it). The Mac's occlusion key goes
-       first: it is the one that turns the tall menu bar and the island on.
-       Only on the finished tree `boot_args` names (grow_final_only), never on
-       a copy iBoot still builds in iBootStage1. */
-    if (apply && parent_is_product && want_island_pt && grow_root && grow_final_only) {
-        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
-                                            "artwork-scale-factor", "front-cam-offset-from-center",
-                                            "has-round-cornered-mac-display", "oled-display",
-                                            "supports-burnin-mitigation"};
-        uint64_t at = (uint64_t)(p - grow_root);
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
-            const char *nm = names[k];
-            uint8_t *q = p + 8;
-            int have = 0;
-            for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
-                uint32_t sz = le32(q + 32) & 0x7fffffff;
-                if (!memcmp(q, nm, strlen(nm) + 1)) have = 1;
-                q += 36 + ((sz + 3) & ~3u);
-            }
-            if (have) continue;
-            uint32_t vsz = !strcmp(nm, "front-cam-offset-from-center") ? 20 : 4;
-            uint64_t need = 36 + ((vsz + 3) & ~3u);
-            if (at + off > grow_span || grow_span + need > grow_room) continue;
-            memmove(p + off + need, p + off, grow_span - (at + off));
-            uint8_t *slot = p + off;
-            memset(slot, 0, 32);
-            memcpy(slot, nm, strlen(nm));
-            put_le32(slot + 32, vsz);
-            memset(slot + 36, 0, (vsz + 3) & ~3u);
-            if (!strcmp(nm, "artwork-device-subtype"))
-                put_le32(slot + 36, want_subtype); /* the panel's native height in pixels */
-            else if (!strcmp(nm, "artwork-scale-factor"))
-                put_le32(slot + 36, 2);
-            else if (!strcmp(nm, "front-cam-offset-from-center")) {
-                static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                                 0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                                 0x00, 0x00, 0x00, 0x00};
-                memcpy(slot + 36, blob, 20);
-            } else
-                put_le32(slot + 36, 1); /* the flag keys are 1 */
-            put_le32(p, nprop + 1);
-            nprop++;
-            off += need;
-            grow_span += need;
-            (*changed)++;
-            if (!diag) {
-                diag = 1;
-                fprintf(stderr, "hengevm: device tree: /product gains %s\n", nm);
-            }
-        }
     }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
@@ -833,7 +772,6 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     have_final_len_off = 0;
     ntracked_adt = 0;
     grow_root = NULL;
-    grow_final_only = 0;
     property_scan_at = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
@@ -883,11 +821,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
 }
 
 /* Patch an ADT, measuring it first so a value can grow within `room` bytes of root (0: only the
-   tree's own span, so nothing outside it can move). `final_only` allows the
-   /product display identity insert (see grow_final_only); only patch_final
-   passes it, so a tree copy iBoot is still building in iBootStage1 never grows
-   past its own span here. Returns strings changed, or -1 for no tree. */
-static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out, int final_only) {
+   tree's own span, so nothing outside it can move). Returns strings changed, or -1 for no tree. */
+static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out) {
     int dummy = 0;
     uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
     if (!span) return -1;
@@ -895,12 +830,10 @@ static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *spa
     grow_root = root;
     grow_span = span;
     grow_room = room;
-    grow_final_only = final_only;
     int changed = 0;
     adt_walk(root, room, 0, &changed, 1, 0); /* room >= span: a value grown past the tree's old span still walks */
     if (span_out) *span_out = grow_span;
     grow_root = NULL;
-    grow_final_only = 0;
     return changed;
 }
 
@@ -923,25 +856,12 @@ static int in_tracked_adt(uint64_t hoff) {
     return 0;
 }
 
-/* The slack a tree copy iBoot is still building (or its template) may grow
-   into: the 64 bytes a longer serial needs. Nothing here may move a live
-   tree's tail by more than that in iBootStage1. The finished tree `boot_args`
-   names gets the bigger allowance from slack_after. */
+/* The slack a tree may grow into: 64 bytes, for a longer serial alone.
+   887aba6 raised this to 320 so the seven display identity keys fit; that
+   growth panicked iBootStage1 on macOS 27. The display identity is set in
+   slots the tree already has, never inserted. */
 static uint64_t room_after(uint64_t off, uint64_t len) {
     uint64_t room = 64, cap = 64;
-    while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
-    return room;
-}
-
-/* The slack the finished tree may grow into: the seven display identity
-   properties are about 296 bytes, so up to 320 bytes of zero padding after
-   the published length -- the firmware's tree buffer is page-padded (the log
-   read 112 bytes to the 16K page end; a buffer above that may carry more).
-   A nonzero byte past the tree may be another structure, so the growth stops
-   there. Only patch_final uses this: by then `boot_args` names the tree, so
-   iBootStage1 is over. */
-static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 320;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
@@ -954,9 +874,9 @@ static int patch_final(void) {
         /* Published length plus the slack a grown value needs: a slot iBoot made
            eight bytes wide holds the full serial only if the tree may grow. */
         uint64_t base = final_len > final_span ? final_len : final_span;
-        uint64_t bound = base + slack_after(final_off, base);
+        uint64_t bound = base + room_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
-        int ch = adt_patch(ram + final_off, bound, bound, &span, 1);
+        int ch = adt_patch(ram + final_off, bound, bound, &span);
         if (ch < 0) return 0;
         /* A grown tree is longer than the length boot_args published: publish
            the new length there too, or the kernel copies a tree missing its tail. */
@@ -986,10 +906,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
            into the buffer's slack, and patch_final publishes the longer length. */
         uint64_t room = len + room_after(offset, len);
         if (room > ram_size - offset) room = ram_size - offset;
-        /* Not the finished tree yet in any sense that can grow its tail: the
-           display identity insert waits for patch_final, once `boot_args`
-           names this tree and iBootStage1 is over. */
-        int ch = adt_patch(b, room, room, &span, 0);
+        int ch = adt_patch(b, room, room, &span);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;
@@ -1155,7 +1072,7 @@ static int patch_adt_containing(uint64_t hoff) {
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
         patch_real = 1; /* the tree that owns this product name is this machine's */
-        int changed = adt_patch(ram + r, room, room, &after, 0);
+        int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
         else track_adt(r, after); /* iBoot may write its placeholders into it later: keep patching */
         fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
@@ -1182,7 +1099,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
         patch_real = 1; /* its serial-number names this machine's tree */
-        int changed = adt_patch(ram + r, room, room, &after, 0);
+        int changed = adt_patch(ram + r, room, room, &after);
         if (changed < 0) changed = 0;
         else track_adt(r, after);
         fprintf(stderr, "hengevm: device tree: an ADT at RAM +%llx (%llu bytes) carries serial-number; "

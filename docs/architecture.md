@@ -172,13 +172,10 @@ trees and 2266 on the 16-inch — `artwork-scale-factor` = 2, and
 `front-cam-offset-from-center`, the same 20-byte blob on all four 2026 trees. `/product` is the host's to
 write, and `host/dt_fixup.c` sets those seven for a model with a cut-out where the tree
 already carries the slot; the iPhone keys it used to insert are not read by macOS for the
-island. Missing keys are inserted too (about 296 bytes), but only on the finished tree
-`boot_args` names: the scan and the string anchors run while iBootStage1 still builds
-that tree and its copies, and moving such a tree's tail panics iBootStage1 on the ADT
-guests, macOS 27 and Sonoma (the FDT guests never grew). The published slack a copy may
-grow into stays 64 bytes, for a longer serial alone; the finished tree may use up to
-320 bytes of the zero padding after its published length, and `patch_final` republishes
-its length in `boot_args` after a grow.
+island. Nothing is inserted: commit `887aba6` raised the growth room to 320 bytes so
+the seven keys fit, moving the tree tail by about 296 bytes while iBootStage1 walked
+it, and macOS 27 panicked in iBootStage1 on every boot since. The room stays at the
+old 64 bytes, for a longer serial alone.
 
 ## The trackpad
 
