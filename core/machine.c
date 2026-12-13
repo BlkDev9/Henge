@@ -385,8 +385,12 @@ static int init_rest(HvMachine *m) {
        (`1e87eca99c7dc29:8117`) on every boot since the walk cache landed the same day as
        887aba6, and removing the /product insert (76ed1f5) did not cure it: the log shows
        the panic about 60 ms in, before the device-tree scan patched anything. A stale
-       walk answered from the cache fits that timing; a tree insert does not. HV_WC=1
-       turns it back on, so a boot with it on that still panics clears the cache. */
+       walk answered from the cache fits that timing; a tree insert does not. The cause
+       was the same-value TTBR0 rewrite: iBootStage1 reuses one TTBR0 value for different
+       tables early, and hv_tlb_switch_user's `old == now` early return skipped the
+       walk-cache drop the changed-value path does, so walks of the old tables kept
+       answering. That drop now happens there too; HV_WC=1 turns the cache back on, and
+       a boot with it on that still panics clears the cache (the check in the app). */
     hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 0;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */

@@ -1616,7 +1616,15 @@ int hv_tlb_check_all(HvCpu *cpu) {
 void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
-    if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
+    if (old == now) {
+        /* The same TTBR0 value rewritten: iBootStage1 reuses one TTBR0 value for
+           different tables early in boot (the comment at the changed-value path
+           below names this), and the walk cache -- keyed on the base alone --
+           would keep answering walks of the old tables. Drop them here too:
+           the bump is all that is needed, and no TLB entry is touched. */
+        wc_drop_base(cpu, old);
+        return;
+    }
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
