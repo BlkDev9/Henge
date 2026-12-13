@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Pressing the pill no longer switches; only a crossing or a click does
+- The pill bar's drag gesture ran with zero minimum distance, so its first update — the
+  finger landing — set the slot under it and committed: a bare press on another pill
+  highlighted the bar and switched the tab, highlight slab, label colours and page
+  included. Worse, the release then fired the pill button's own action, which saw the
+  tab already switched and *reselected*, popping that page to the top under a plain tap.
+  A press now only raises the bar (`touching`): the slot under the hand commits once it
+  has carried the finger into a different pill (`dragStartSlot`), and the release
+  commits nothing — the button's own click does, so a tap switches exactly once
+  (`ios/Henge/HengeApp.swift`, `TabPill`).
+
+### The tab pill's accent travels with the swap instead of snapping
+- The pill — chosen label and highlight — read the accent blend the Home page publishes
+  while a swap flies, but the blend arrives as the flight's final colours in one shot (a
+  body read, not an animatable attribute), and nothing on the pill animated the change:
+  both snapped to the incoming accent at the tap while the Start button was still
+  travelling. They now run the change themselves on the flight's own curve
+  (`DeskMotion.switchFly`), scoped to blend changes alone (`value: accentLight`, so tab
+  presses and drags keep their own motion), and gated off while a finger is on the bar —
+  there the highlight still answers the hand only (`ios/Henge/HengeApp.swift`, `TabPill`).
+
 ### Both swap titles travel with the flight again, instead of snapping
 - Switching Macs snapped both titles (`HomeView`'s `switchTo` / `MacHero` /
   `rowTitleProgress`): the settled page runs under a cancelled transaction, which
@@ -19,7 +40,24 @@ Every change keeps its original author in the git history.
   cuts in covered, and the minimized one blurs in, instead of both swapping at
   the tap.
 
+### A boot that can only dead-end takes the fullscreen veil
+- Two boot failures used to land on the small "This Mac could not start" card: no room
+  for the Mac's memory, and a boot the engine kept, where `finish` is never called and
+  only a restart of Henge starts another Mac. Both take the failed-boot veil now
+  (`BootFailure`, `ios/Henge/SessionView.swift`), with the description reporting the
+  corresponding error — the memory failure names the room the Mac needs, and the kept
+  boot says only a restart of Henge starts another. A boot the engine releases and
+  allows to retry keeps the small card, with the engine's own words; whether it does is
+  read from `henge_vm_can_start()` at the failure.
+
 ### The failed boot's buttons take touches, and the paste disc reads
+- The failed-boot veil's **Close** now ends the machine, not just the view: a wedged
+  boot's engine still runs the guest, and the plain close left it running with no UI
+  over it, holding its memory until the app quit. The veil's Close takes `finish` —
+  engine stopped, resume save discarded, session closed
+  (`ios/Henge/SessionView.swift`). The two capsules share one shape now — a 40-point
+  capsule with the content centred in it — instead of a fixed label frame over
+  vertical padding that left the Share log's icon and text off centre.
 - The failed-boot veil's Share log and Close did nothing with a pointer attached, even
   after the layering was fixed: the pointer stayed **locked to the Mac**, which the
   engine insists is still running in a wedged boot, so every click went into the guest.

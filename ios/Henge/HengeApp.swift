@@ -426,7 +426,9 @@ private struct TabPill: View {
     /// The accent pair to draw in while a swap blends (published by the Home page, in
     /// `tabBar`): the label and highlight fade-switch with the Start button during the
     /// flight instead of waiting for the recorded glow to flip at the landing. Nil at
-    /// rest: the recorded glow's accent, as always.
+    /// rest: the recorded glow's accent, as always. The blend arrives as the flight's
+    /// final colours in one shot, so both run the change themselves on the flight's own
+    /// curve — see the two `.animation(value: accentLight)`s in `body`.
     var accent: Color? = nil
     var accentLight: Color? = nil
     /// Where each pill sits, in the bar's own space, and how far across it a finger is.
@@ -450,6 +452,11 @@ private struct TabPill: View {
     /// settle to wait out. Held apart from `tab` only so the anchor below can stay fixed
     /// while the page changes hands underneath it. Nil at rest.
     @State private var dragSlot: RootView.Tab?
+
+    /// The slot the finger was over when it landed. A press alone is not a choice: the
+    /// slot under the hand commits only once it has carried the finger into a different
+    /// one, so a still press never switches. Nil at rest.
+    @State private var dragStartSlot: RootView.Tab?
 
     /// The pill the highlight stood on when the current drag began, and its rectangle:
     /// the slab's anchor for the whole gesture. Fixed at the drag's start, however `tab`
@@ -586,12 +593,27 @@ private struct TabPill: View {
                         .fill((accentLight ?? Desk.accentLight).opacity(0.14))
                         .frame(width: slab.width, height: slab.height)
                         .offset(x: slab.minX, y: slab.minY)
+                        // Its colour rides the swap's blend: the blend arrives as the
+                        // flight's final colours in one shot — a body read, not an
+                        // animatable attribute — so without a run of its own the slab
+                        // snapped to the incoming accent at the tap while the Start
+                        // button was still travelling. The flight's own curve, gated
+                        // off while a finger is on the bar: there the slab answers the
+                        // hand alone, as the nil transaction above already insists.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                                   value: accentLight)
                 }
             }
             .transaction { $0.animation = nil }
             .allowsHitTesting(false)
         }
         .animation(reduceMotion || dragging ? nil : DeskMotion.press, value: tab)
+        // And the labels' accent: the chosen one recolours with the swap's blend, on the
+        // flight's own curve, for the same reason the slab does above — the blend arrives
+        // once, at its end colours, so the pill needs the run; tab presses and drags keep
+        // their own motion (`value:` scopes this to blend changes alone).
+        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                   value: accentLight)
         .coordinateSpace(name: "tab pill")
         // A drag across the pill carries the highlight with the hand, and the page with it:
         // the slot under the finger becomes the tab the moment the finger reaches it, no
@@ -604,23 +626,39 @@ private struct TabPill: View {
             DragGesture(minimumDistance: 0, coordinateSpace: .named("tab pill"))
                 .onChanged { value in
                     touching = true
-                    // The slab's anchor, fixed on the drag's first move from the tab then
-                    // chosen: the hand's travel is measured from here for the whole
-                    // gesture, however the page switches underneath it.
-                    if dragAnchor == nil { dragAnchor = frames[tab] }
+                    // The slab's anchor and the slot the hand landed on, both fixed on the
+                    // touch's first sight: the hand's travel is measured from here for the
+                    // whole gesture, however the page switches underneath it.
+                    if dragAnchor == nil {
+                        dragAnchor = frames[tab]
+                        dragStartSlot = slot(at: value.location.x)
+                    }
                     dragTranslation = value.translation.width
-                    dragSlot = slot(at: value.location.x)
-                    commitDrag()
+                    // A press is not a choice. The bar only rises under a still finger —
+                    // the highlight, the labels and the page stay exactly where they were;
+                    // the slot under the hand commits only once it has carried the finger
+                    // into a different one. A click is the button's own release, a switch
+                    // mid-press is a real crossing: never the landing.
+                    let under = slot(at: value.location.x)
+                    if under != dragStartSlot {
+                        dragSlot = under
+                        commitDrag()
+                    } else {
+                        dragSlot = nil
+                    }
                     HengeLog.log("pill", "drag x=\(String(format: "%.1f", value.location.x)) tr=\(String(format: "%.1f", value.translation.width)) slab=\(String(describing: highlightRect)) frames=\(dictDescription(frames)) tab=\(tab)")
                 }
                 .onEnded { value in
-                    // Where the finger left the bar is the tab it chose, even if it stopped
-                    // in the gap between two pills. Lifting it settles the highlight into
-                    // that pill, commits the page switch there, and brings the bar back down.
-                    dragSlot = slot(at: value.location.x)
-                    commitDrag()
+                    // No commit here: a release over a pill is the button's own click, and
+                    // its action commits — committing here as well made the button see the
+                    // tab already its own and reselect, popping the page under a plain
+                    // tap, and made the landing itself the switch. This only sees the
+                    // touch end, so the slab's states reset and the bar comes back down
+                    // however the touch was let go.
                     dragTranslation = nil
                     dragAnchor = nil
+                    dragSlot = nil
+                    dragStartSlot = nil
                     touching = false
                 }
         )
@@ -633,6 +671,7 @@ private struct TabPill: View {
                     dragTranslation = nil
                     dragAnchor = nil
                     dragSlot = nil
+                    dragStartSlot = nil
                 }
         )
         // A hand on it: the bar comes up a little, the way a control under a finger does.

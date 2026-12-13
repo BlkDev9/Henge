@@ -1,5 +1,25 @@
 import SwiftUI
 
+/// A boot that failed before it ever drew, and what the user can do about it. `.retry`
+/// keeps the small card the session has always shown; the two dead ends take the
+/// fullscreen veil instead — the memory failure names the room the Mac needs, and a
+/// boot the engine kept names the restart that starts another Mac.
+struct BootFailure {
+    enum Kind { case memory, needsRestart, retry }
+    let kind: Kind
+    /// The prepare step's or the engine's own words.
+    let message: String
+
+    /// What the veil says under the title. Nil for `.retry`, which stays with the card.
+    var veilSubtext: String? {
+        switch kind {
+        case .memory: return message
+        case .needsRestart: return "The guest couldn't boot, and only a restart of Henge starts another Mac."
+        case .retry: return nil
+        }
+    }
+}
+
 /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
 /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
 /// A keyboard, trackpad or mouse attached to an iPad works throughout.
@@ -8,7 +28,7 @@ struct SessionView: View {
     let close: () -> Void
 
     @StateObject private var display = DisplayRouter()
-    @State private var error: String?
+    @State private var bootFailure: BootFailure?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
     @State private var cpusOn: Int32 = 0
@@ -156,8 +176,13 @@ struct SessionView: View {
                 // and the veil moved with them.
                 stoppedCard(layout)
                     .animation(reduceMotion ? nil : DeskMotion.panel, value: state == 2)
-                if let error {
-                    errorCard(error, layout)
+                // A boot that failed before the engine had a machine at all takes the
+                // fullscreen veil, not the small card: the two dead ends — no room for
+                // the Mac's memory, and a boot the engine kept so only a restart starts
+                // another — say what to do where the Share log lives. A retryable boot
+                // keeps the card.
+                if let failure = bootFailure, failure.kind == .retry {
+                    errorCard(failure.message, layout)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                 }
                 if pausing {
@@ -369,11 +394,42 @@ struct SessionView: View {
             // before it ever drew has no card: the veil is the interface, and its buttons
             // are the only way out.
             let cardShows = state == 2 && !pausing && !closing
-            if (state == 2 || state == 3 || error != nil || bootFailed) && !cardShows {
-                // Centred on the screen, like the starting veil: the error text itself
-                // stays with the card the session already draws (the boot's), and the
-                // veil only says what happened. No lift — lifted to clear that card it
-                // sat visibly off-centre.
+            if let failure = bootFailure {
+                // A boot that failed before the engine ever had a machine: the veil
+                // carries it, with the description naming what to do — the room the
+                // memory needs, or the restart that starts another Mac.
+                StatusOverlay(danger: true,
+                              title: "This mac couldn't start",
+                              subtext: failure.veilSubtext,
+                              buttons: { AnyView(
+                                HStack(spacing: 12) {
+                                    ShareLink(item: HengeLog.logFileURL) {
+                                        Label("Share log", systemImage: "square.and.arrow.up")
+                                            .font(.system(size: 15, weight: .semibold))
+                                    }
+                                    // Ends the machine, not just the view: in a wedged
+                                    // boot the engine still runs the guest — the plain
+                                    // close left it running with no UI over it, holding
+                                    // its memory until the app quit. `finish` stops the
+                                    // engine, throws the resume save away and closes.
+                                    Button("Close") { finish() }
+                                        .font(.system(size: 15, weight: .semibold))
+                                }
+                                // One shape for both: a 40-point capsule with the content
+                                // centred in it. The old pair — a 22-point frame plus
+                                // vertical padding — left the Label's icon and text off
+                                // centre inside the taller capsule.
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .frame(height: 40)
+                                .background(.white.opacity(0.16), in: Capsule())
+                              ) })
+                    .transition(.opacity)
+            } else if (state == 2 || state == 3 || bootFailed) && !cardShows {
+                // Centred on the screen, like the starting veil: the reason itself stays
+                // with the log the Share log button opens, and the veil only says what
+                // happened. No lift — lifted to clear the stopped card it sat visibly
+                // off-centre.
                 StatusOverlay(danger: true,
                               title: "This mac couldn't start",
                               subtext: "The guest couldn't boot.\nThe reason is reported in the log.",
@@ -382,23 +438,19 @@ struct SessionView: View {
                                     ShareLink(item: HengeLog.logFileURL) {
                                         Label("Share log", systemImage: "square.and.arrow.up")
                                             .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                            // One height for both capsules: the Label's icon
-                                            // raised this one above the text-only Close, so
-                                            // the pair sat unevenly side by side.
-                                            .frame(height: 22)
-                                            .padding(.horizontal, 18)
-                                            .padding(.vertical, 10)
-                                            .background(.white.opacity(0.16), in: Capsule())
                                     }
-                                    Button("Close") { close() }
+                                    // Ends the machine, not just the view: in a wedged
+                                    // boot the engine still runs the guest — the plain
+                                    // close left it running with no UI over it, holding
+                                    // its memory until the app quit. `finish` stops the
+                                    // engine, throws the resume save away and closes.
+                                    Button("Close") { finish() }
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .frame(height: 22)
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 10)
-                                        .background(.white.opacity(0.16), in: Capsule())
                                 }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .frame(height: 40)
+                                .background(.white.opacity(0.16), in: Capsule())
                               ) })
                     .transition(.opacity)
             } else if !closing && !cardShows {
@@ -473,7 +525,7 @@ struct SessionView: View {
     /// A wedged boot counts: with the pointer still locked to the Mac — which the engine
     /// insists is running — every click on the veil's buttons went into the guest and the
     /// buttons did nothing. Finishing a shutdown counts too, the transient before the stop.
-    private var pointerNeeded: Bool { state == 2 || state == 3 || bootFailed || showDetails || confirmStop || error != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
+    private var pointerNeeded: Bool { state == 2 || state == 3 || bootFailed || showDetails || confirmStop || bootFailure != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
@@ -486,7 +538,7 @@ struct SessionView: View {
         if showWallpaperTip { tag |= 1 << 4 }
         if resumeNote != nil { tag |= 1 << 5 }
         if pausing { tag |= 1 << 6 }
-        if error != nil { tag |= 1 << 8 }
+        if bootFailure != nil { tag |= 1 << 8 }
         if shuttingDown { tag |= 1 << 9 }
         if confirmForce { tag |= 1 << 10 }
         // A stopped Mac is not part of this: the card's spring is its own (`stoppedCard`),
@@ -774,7 +826,7 @@ struct SessionView: View {
 
     private var phase: String {
         switch state {
-        case 0: return error == nil ? "Starting…" : "Not started"
+        case 0: return bootFailure == nil ? "Starting…" : "Not started"
         case 1: return userCode ? "macOS is running" : "Booting"
         case 3: return "Finishing shutdown…"
         default: return "Stopped (\(String(cString: henge_vm_exit_reason())))"
@@ -896,7 +948,7 @@ struct SessionView: View {
     }
 
     private func run() async {
-        error = nil
+        bootFailure = nil
         state = 0
         userCode = false
         cpusOn = 0
@@ -927,7 +979,8 @@ struct SessionView: View {
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {
-            error = "There is not room for this Mac's memory: it needs a few GB of free storage."
+            bootFailure = BootFailure(kind: .memory,
+                                      message: "There is not room for this Mac's memory: it needs a few GB of free storage.")
             return
         }
         var buffer = [CChar](repeating: 0, count: 256)
@@ -1001,7 +1054,10 @@ struct SessionView: View {
             }
         }
         if rc != 0 {
-            error = String(cString: buffer)
+            // The engine releases a failed boot's machine and allows a retry — where it
+            // does not, only a restart of Henge starts another Mac, and the veil says so.
+            bootFailure = BootFailure(kind: henge_vm_can_start() != 0 ? .retry : .needsRestart,
+                                      message: String(cString: buffer))
             return
         }
         HengeLog.log("session", "virtual sound device \(bootSound ? "on" : "off")")
