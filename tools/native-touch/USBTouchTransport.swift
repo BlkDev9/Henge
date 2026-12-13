@@ -102,6 +102,31 @@ private final class USBDisplayMapper {
         return associated
     }
 
+    /// What the guest's HID stack made of the digitizer, in one line for helper.log: the
+    /// event service the driver created for it, and the properties macOS set on that
+    /// service. A service here is the driver's acceptance; the properties say how the
+    /// desktop classed the device (a transport of "USB" with Built-In off is a screen's
+    /// digitizer on a cable, not a panel's).
+    var serviceDescription: String {
+        var said = "no event service"
+        forEachMatching("IOHIDEventService") { service in
+            guard said == "no event service" else { return }
+            var name = [CChar](repeating: 0, count: 128)
+            guard IORegistryEntryGetName(service, &name) == KERN_SUCCESS else { return }
+            var parts: [String] = []
+            for key in [kIOHIDTransportKey, kIOHIDBuiltInKey, "DisplayIntegrated"] {
+                guard let value = IORegistryEntryCreateCFProperty(service, key as CFString, nil, 0)?.takeRetainedValue()
+                else { continue }
+                parts.append("\(key)=\(value)")
+            }
+            let text = name.withUnsafeBufferPointer { buffer in
+                String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            }
+            said = text + (parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))")
+        }
+        return said
+    }
+
     func stop() {
         if let port { IONotificationPortDestroy(port) }
         port = nil
@@ -123,6 +148,9 @@ final class USBTouchTransport {
     private let mapper = USBDisplayMapper()
     private let base = URL(string: "http://10.0.2.4/.henge/native-touch-usb")!
     private(set) var active = false
+    /// What the setup found, for helper.log: the screen's own touch answer (recorded, not
+    /// believed) and the event service the guest's driver made for the digitizer.
+    private(set) var note = ""
 
     init(connection: GuestConnection, epoch: UInt32) { self.connection = connection; self.epoch = epoch }
 
@@ -156,7 +184,7 @@ final class USBTouchTransport {
         do {
             // A prior session can leave a service with a cached display identity.
             // Wait for its actual removal before attaching the replacement. Each of
-            // the four phases gets its own window: on an emulated Mac the guest's USB
+            // the three phases gets its own window: on an emulated Mac the guest's USB
             // stack can take seconds for a single phase, and one shared deadline let
             // the teardown eat the time the attach needed, so a healthy attach timed
             // out as a whole. The phase's name is in the timeout error, which the
@@ -174,27 +202,15 @@ final class USBTouchTransport {
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
             try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
-            // The desktop also has to discover the newly associated service. A timeout here
-            // is macOS's own decision, so the screens it was choosing between go into the
-            // error: "adopted, but the screen says it cannot be touched" is a different
-            // answer from "the desktop has not adopted it at all".
-            do {
-                try await wait(for: "the desktop to adopt the touchscreen") {
-                    !NSScreen.screens.contains(where: {
-                        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID &&
-                            $0.touchCapabilities.contains(.multiTouch)
-                    })
-                }
-            } catch {
-                let failure = error as NSError
-                let screens = NSScreen.screens.map { screen -> String in
-                    let identifier = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-                    return "screen \(identifier): \(screen.touchCapabilities.contains(.multiTouch) ? "multi-touch" : "no touch")"
-                }
-                throw NSError(domain: failure.domain, code: failure.code, userInfo: [
-                    NSLocalizedDescriptionKey: "\(failure.localizedDescription) (\(screens.isEmpty ? "no screens" : screens.joined(separator: ", ")))",
-                ])
-            }
+            /* The setup ends here, because everything after it is the desktop's and is not
+               observable from here. macOS 27's NSScreen.touchCapabilities is not a per-screen
+               answer: Apple's TN3212 says it "returns true for all displays when a touch-capable
+               Sidecar display is connected" and tells apps to handle events regardless of input
+               source rather than to check it. Waited on as a phase, it timed out a screen the
+               guest had already adopted, and reported it as "no touch" -- the state this setting
+               was stuck in. It is recorded here, and the digitizer's own reports are the test. */
+            note = "the screen reports \(Self.screenSaysTouch(displayID) ? "multi-touch" : "no touch"); "
+                + mapper.serviceDescription
             active = true
         } catch {
             await stop()
@@ -212,6 +228,18 @@ final class USBTouchTransport {
             }
             try await Task.sleep(for: .milliseconds(25))
         }
+    }
+
+    /// macOS 27's own answer about one screen. Read once, for the log: see the note in
+    /// `start` about why it is not a gate. A guest older than 27 has no such API at all.
+    private static func screenSaysTouch(_ displayID: CGDirectDisplayID) -> Bool {
+        if #available(macOS 27.0, *) {
+            return NSScreen.screens.contains {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+                    && $0.touchCapabilities.contains(.multiTouch)
+            }
+        }
+        return false
     }
 
     func send(_ report: Data) async throws {

@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native touch stops waiting for a screen answer that is not about the screen
+- The USB touchscreen's setup ended by waiting for `NSScreen.touchCapabilities` to
+  report the display as multi-touch, and reported `timed out waiting for the desktop to
+  adopt the touchscreen (screen 1: no touch)` when it did not. That is not a per-display
+  answer: Apple's TN3212 says it "returns true for all displays when a touch-capable
+  Sidecar display is connected" and tells apps to handle events whatever the input
+  source rather than check it. In a guest with no Sidecar screen it reads false on a
+  display whose digitizer the guest's own HID stack had already accepted -- which is the
+  state this setting had been stuck in, with the association phase passing and the last
+  one always timing out.
+- The setup now ends at the third phase -- the previous device detached, the new one
+  attached, its event service created carrying the display's UUID -- because that is the
+  last thing the guest can see for itself, and the digitizer's own reports are the test.
+  helper.log records, once: the screen's own touch answer, the event service's name, and
+  the `Transport`, `BuiltIn` and `DisplayIntegrated` macOS set on it, so a run that
+  touches nothing still says what the desktop made of the device
+  (`tools/native-touch/USBTouchTransport.swift`,
+  `tools/native-touch/SystemNativeTouchDevice.swift`, `tools/henge-touch-agent.swift`,
+  `docs/native-touch.md`).
+
 ### The start leaves from the hero's own place, with its corners, and the tab bar answers a finger
 - The start's flying preview read as a plain rectangle: its clip ran before an opaque blur, and
   the blur filled the hero's rounded corners back in the moment the flight began. The blur is

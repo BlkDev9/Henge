@@ -132,10 +132,11 @@ private enum TouchAgent {
                                 do {
                                     try await next.start(displayID: state.display)
                                     state.device = next; state.corehid = false; state.reason = nil
-                                    diagnostic("touchscreen ready (USB)")
+                                    diagnostic("touchscreen ready (USB); \(next.note)")
                                 } catch {
-                                    // The phase that ran out (attach, associate, adopt) is in the
-                                    // error, and goes on to Henge: the engine cannot see it.
+                                    // The phase that ran out (the old device detaching, the new one
+                                    // attaching, the display associating it) is in the error, and
+                                    // goes on to Henge: the engine cannot see it.
                                     diagnostic("setup failed: \(error)")
                                     await next.stop(); state.failure = 5
                                     state.reason = error.localizedDescription

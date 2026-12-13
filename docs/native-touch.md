@@ -74,16 +74,23 @@ reports) beside the `hengevm: xhci:` lines that show the guest enumerating the d
 A failure carries the companion's sentence about the phase that gave up: the engine logs
 it as `hengevm: native touch: the Mac says: …`, and the session's own `native touch:`
 line ends with the same words.
-The setup is one negotiation over four phases -- the previous touchscreen
-detaching, the new one attaching, the display associating it, and the desktop
-adopting it -- each with its own twenty-second window, and the phase's name is
-in the timeout error the companion logs (`setup failed: timed out waiting for
-…`). The last two are macOS's decision about the device, which no setting
-inside Henge changes. The host waits five seconds for a companion to take the
-command at all, and then up to ninety seconds for its first status report,
-because the companion reports once, at the end; a shorter window moved the
-epoch under a still-configuring helper and made the app replug the touchscreen
-for ever. A ready session stays alive on the helper's and the sender's
+The setup is one negotiation over three phases -- the previous touchscreen
+detaching, the new one attaching, and the display associating it -- each with its
+own twenty-second window, and the phase's name is in the timeout error the companion
+logs (`setup failed: timed out waiting for …`). The third is the guest's own HID
+stack accepting the device; what the desktop does with an accepted digitizer
+afterwards is not observable from inside the guest, and the setup does not wait for
+it. `NSScreen.touchCapabilities` was tried as that wait and is not a per-screen
+answer: Apple's TN3212 says it "returns true for all displays when a touch-capable
+Sidecar display is connected" and advises apps to handle events whatever the input
+source, so a guest with an adopted digitizer and no Sidecar screen reads "no touch"
+-- which is what the setting reported as its last phase timing out. The value is
+recorded once in helper.log beside the event service the driver made, and whether
+touch works is then the only answer that matters. The host waits five seconds for a
+companion to take the command at all, and then up to ninety seconds for its first
+status report, because the companion reports once, at the end; a shorter window
+moved the epoch under a still-configuring helper and made the app replug the
+touchscreen for ever. A ready session stays alive on the helper's and the sender's
 0.7-second heartbeats.
 The helper update command itself now ends
 by saying whether the companion is running, and the sharing agent logs when it cannot
@@ -154,8 +161,13 @@ The observer writes a `displayUUID` string on Henge's USB HID device as it is
 published. Its child event service inherits that property. This happens before
 the desktop caches the service identity: the USB controller holds the standard
 Digitizer Report Rate feature reply until the helper verifies the current device's
-UUID and acknowledges the mapping. The helper then checks the event-service
-association and the display's multitouch capability before advertising readiness.
+UUID and acknowledges the mapping. The helper then waits for that associated event
+service to exist and advertises readiness: an event service of its own, carrying the
+display's identity, is the last thing the guest can see for itself. It records what
+the desktop made of the device in helper.log -- the service's name and its
+`Transport`, `BuiltIn` and `DisplayIntegrated` -- and the screen's own
+`touchCapabilities` answer beside them, which TN3212 says is a whole-system answer
+and not this display's.
 
 `displayUUID` routing is undocumented and can change with macOS updates. This
 is why the setting remains experimental. Henge does not change SIP, boot policy

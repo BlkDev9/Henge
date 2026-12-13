@@ -41,6 +41,9 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
         contacts.allSatisfy(\.isValid) && (usb != nil || AXIsProcessTrusted())
     }
     var onFailure: ((String) -> Void)?
+    /// What the USB transport found once it was ready, for helper.log ("the screen reports
+    /// no touch; HengeTouch1 (Transport=USB, ...)"). Empty on the virtual-device path.
+    private(set) var note = ""
 
     init(usb: USBTouchTransport? = nil) { self.usb = usb }
 
@@ -48,6 +51,7 @@ final class SystemNativeTouchDevice: NativeTouchDevice {
         if let usb {
             try await usb.start(displayID: displayID)
             started = true
+            note = usb.note
             try await dispatch(report())
             return
         }
