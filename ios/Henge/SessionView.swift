@@ -1183,10 +1183,10 @@ struct SessionView: View {
                    guest an app is holding up ("Safari is stopping shutdown") -- are on the card
                    itself, at once. */
                 HStack(spacing: 12) {
-                    Button("Cancel Shut Down") { cancelShutDown() }
+                    Button("Cancel") { cancelShutDown() }
                         .buttonStyle(.bordered)
                         .tint(.white)
-                    Button("Force Shut Down", role: .destructive) { confirmForce = true }
+                    Button("Force", role: .destructive) { confirmForce = true }
                         .buttonStyle(.bordered)
                         .tint(.white)
                 }
