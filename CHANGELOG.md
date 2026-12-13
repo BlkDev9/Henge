@@ -42,12 +42,34 @@ Every change keeps its original author in the git history.
   re-recording its glow afterwards (`DeskGlow.set` also stands down when the colour
   recorded is the one already on show).
 - The hero's title and version (its summary line) change with the image swap at the
-  perfect frame, with no fade: the card for the Mac taking the hero is drawn as that
-  Mac from the settled page's first frame, so its words cut in at full strength timed
-  with the pictures flying, never faded in and never lingering underneath. The
+  perfect frame, with no fade: the hero keeps reading the leaving Mac until the flight
+  is actually running, then the incoming Mac's words cut in instantly in the same
+  frame the flying picture starts covering the hero slot — never before the picture,
+  never faded in, never lingering underneath. The
   minimized row's title, which used to snap when the settled page changed hands at the
   tap, now blurs in like a page title (`DeskTitleBlur` at the flight's progress,
   `rowTitleProgress` in `ios/Henge/HomeView.swift`), clear as the flight lands.
+- Effects that belong to the page stay through a swap: the hero's glow now draws behind
+  the empty preview slot too — blended between the two Macs' tagged glows on the
+  flight's progress (`Desk.blendGlow`) — instead of going out with the picture while
+  the overlay carries it; and the iPad scroll edge under the tab pill is exempt from
+  the settled page's cancelled transaction for the swap, so it rides the flight
+  instead of freezing with the page underneath.
+- The tab pill fade-switches with the Start button during a swap, instead of waiting
+  for the landing and switching instantly: the pill lives outside the page and read
+  the recorded glow directly, which only flips when the flight lands (`switchTo`).
+  The Home page now publishes the same accent blend it already gives its own Start
+  button (`Desk.blend` via `deskAccentNow`, republished as `DeskAccentBlend` to the
+  root), and the pill's chosen label and highlight draw in it — nil at rest, the
+  recorded glow's accent as always.
+- In light mode the accent for text and symbols now darkens *during* a swap, instead
+  of only when it finished: `accentLight`'s ends are dynamic colours (dark 1.0,
+  light 0.52 brightness), and the blend resolved them in the current trait, so in
+  light mode it eased brightness *up* toward 0.52 for the whole flight and darkened
+  only in the landing frame, when the page stopped answering the blend and answered
+  the glow directly. `Desk.blend` now resolves both ends in the trait in force and
+  lerps the numbers, so light mode darkens throughout and lands exactly on
+  `accentLight`'s own value.
 
 ### The tab pill fades with the page on boot and shutdown
 - The page and the iPad scroll edge faded out for a start's flying preview and back in
@@ -106,6 +128,14 @@ Every change keeps its original author in the git history.
   different walks. The fields are mixed in one at a time now, and the granule is in the tag as
   well as the set index, so an entry made at one granule cannot answer a walk at another. Both
   are covered in `tests/test_mmu.c`.
+- The drops are now the ones the TLB entries get, in full: `hv_tlb_flush_user` bumps both halves'
+  generations (a user TLBI must not leave a kernel-half walk standing), a process switch drops
+  the user half on the stash path too (the same TTBR0 value reused for different tables would
+  otherwise serve the old walks), and `hv_mmu_walk` brackets its own walk in `walk_seq`, so an
+  insert from a caller that does not bracket (the translator's cross-page lookup, a stats walk,
+  an AT or IC IVAU scan) lands inside the window a remote TLBI checks instead of overwriting a
+  drop that raced it. `walk_begin`/`walk_end` count depth now, so the nested brackets keep one
+  window. All three are covered in `tests/test_mmu.c`.
 - `HvWalk` now also carries what the answer was derived from (`ap`, `ap_table`, `uxn`, `pxn`,
   `level`), which is what lets a hit work the permissions out again.
 - `sizeof(HvCpu)` grew by 128 KB per CPU, so an Instant Resume snapshot saved before this build
@@ -251,11 +281,14 @@ Every change keeps its original author in the git history.
   neighbouring pills by the finger's absolute position, and the pills are unequally spaced
   (Macs → Install is a shorter hop than Install → Settings), so the slab stretched and
   compressed the travel — moving from Macs toward Install already put it on Settings while the
-  hand was still over Install. It is the chosen pill's own rectangle shifted by the drag's
+  hand was still over Install. It is the anchor pill's own rectangle shifted by the drag's
   translation now, one-to-one at every point: the slab is exactly as far along as the finger
-  is, wherever the drag started. The page still only follows once the finger settles on a pill
-  (or lifts there), and that commit — like a tap's — takes the pages' own appear spring, so a
-  drag and a tap arrive alike (`ios/Henge/HengeApp.swift`).
+  is, wherever the drag started — and clamped to the row the pills span, so a finger running
+  on past the last pill parks it there instead of carrying it out of the bar. The page switches
+  the instant the finger reaches a pill, as it always did: the settle-and-wait commit that
+  replaced it is gone, and with it the teleport that came from re-basing the slab onto each
+  newly chosen pill while the finger was still down — the anchor is fixed when the drag begins
+  and nothing mid-drag moves it (`ios/Henge/HengeApp.swift`).
 
 ### The built-in panel has a DisplayID
 - The display page carries a tagged attribute list: a count at +0x7c, the entries' byte

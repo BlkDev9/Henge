@@ -207,7 +207,61 @@ extension Desk {
     /// glow to the other's, so the accent changes *during* a swap instead of snapping at
     /// its end. Saturation and brightness plainly lerp; a monochrome end (a grey screen)
     /// desaturates partway, like the theme does at rest.
+    ///
+    /// `accentLight` blends in the appearance the page is actually in, not in a solved
+    /// colour: its ends are dynamic colours (dark 1.0 / light 0.52 brightness), and
+    /// resolving them in the *current* trait — which is how the lerp below reads them —
+    /// makes the light end ease brightness *up* toward 0.52 for the whole flight and
+    /// only darken in the landing frame, when `Desk.accentLight` stops answering the
+    /// blend and starts answering the glow directly. So: each end is derived here
+    /// under that fixed trait (dark values in dark, light values in light), both are
+    /// resolved in the section of the trait *in force inside the current environment*,
+    /// and the result is a plain colour in that trait's values — dark throughout in
+    /// dark mode, properly darkening throughout in light mode. At rest (progress 1
+    /// through the landing) it lands on exactly `accentLight`'s own value.
     static func blend(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
+        switch kind {
+        case .accent:
+            return blendHSB(from, to, t: t, kind: kind)
+        case .accentLight:
+            return Color(UIColor { style in
+                // Resolve both ends in this trait, then blend: the one place the
+                // light/dark split is applied, once, instead of twice (at the ends
+                // and again when the blend's own colour is read).
+                func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+                    let ui = UIColor(color).resolvedColor(with: style)
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                    return (h, s, b, a)
+                }
+                let a = components(accentLightHSB(from, style: style))
+                let b = components(accentLightHSB(to, style: style))
+                var dh = b.hue - a.hue
+                if dh > 0.5 { dh -= 1 }
+                if dh < -0.5 { dh += 1 }
+                return UIColor(hue: a.hue + dh * CGFloat(t),
+                               saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
+                               brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
+                               alpha: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+            })
+        }
+    }
+
+    /// An `accentLight` value as plain HSB numbers before any trait is chosen: the
+    /// light value's own saturation and brightness in each appearance, returned as a
+    /// dynamic colour whose two forms are those numbers — so a blend can resolve
+    /// both ends in one trait and lerp like numbers, instead of easing between
+    /// two already-solved colours.
+    private static func accentLightHSB(_ glow: Color, style: UITraitCollection) -> Color {
+        let parts = DeskGlow.parts(in: glow)
+        let dark = style.userInterfaceStyle == .dark
+        if parts.saturation < 0.12 {
+            return Color(hue: 0, saturation: 0, brightness: dark ? 0.92 : 0.45)
+        }
+        return Color(hue: parts.hue, saturation: 0.64, brightness: dark ? 1.0 : 0.52)
+    }
+
+    private static func blendHSB(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
         func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
             var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
@@ -221,12 +275,27 @@ extension Desk {
         let hue = a.hue + dh * CGFloat(t)
         let sat = a.sat + (b.sat - a.sat) * CGFloat(t)
         let bright = a.bright + (b.bright - a.bright) * CGFloat(t)
-        if kind == .accentLight {
-            // Keep the light/dark split of `accentLight`: the two ends themselves are
-            // already appearance-aware colours, so their HSB blend is too.
-            return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
-        }
         return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+    }
+
+    /// One Mac's glow blending toward another's, raw colour to raw colour (no accent
+    /// derivation): the light behind the hero slot while its picture flies. The hue
+    /// travels the short way round, like `blend`; at either end it is exactly that
+    /// Mac's glow.
+    static func blendGlow(_ from: Color, _ to: Color, t: Double) -> Color {
+        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            return (h, s, b, a)
+        }
+        let a = components(from), b = components(to)
+        var dh = b.hue - a.hue
+        if dh > 0.5 { dh -= 1 }
+        if dh < -0.5 { dh += 1 }
+        return Color(hue: a.hue + dh * CGFloat(t),
+                     saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
+                     brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
+                     opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
     }
 }
 
@@ -242,6 +311,40 @@ extension EnvironmentValues {
     var deskAccent: (accent: Color, accentLight: Color) {
         get { self[DeskAccentKey.self] }
         set { self[DeskAccentKey.self] = newValue }
+    }
+}
+
+/// The accent pair the root currently blends, published up from the Home page while a
+/// swap flies: the tab pill and everything else outside the page that reads the recorded
+/// glow directly would otherwise wait for the flight to land — the recorded glow flips
+/// only at the landing (`switchTo`) — and then switch instantly. Publishing the blend
+/// itself lets them fade-switch with the Start button, on the same progress, instead of
+/// waiting. At rest (no swap) there is nothing published, and every reader answers the
+/// recorded glow as it always did.
+struct DeskAccentBlend: Equatable {
+    var accent: Color
+    var accentLight: Color
+
+    /// The equality the blend needs: two blends are the same when both colours match,
+    /// so an unchanged blend (a re-render mid-flight) is not re-published.
+    static func == (lhs: DeskAccentBlend, rhs: DeskAccentBlend) -> Bool {
+        UIColor(lhs.accent).isEqual(UIColor(rhs.accent)) && UIColor(lhs.accentLight).isEqual(UIColor(rhs.accentLight))
+    }
+}
+
+private struct DeskAccentBlendKey: PreferenceKey {
+    static var defaultValue: DeskAccentBlend? = nil
+    static func reduce(value: inout DeskAccentBlend?, nextValue: () -> DeskAccentBlend?) {
+        value = nextValue() ?? value
+    }
+}
+
+extension View {
+    /// Publishes this view's blended accent up to the root, for the chrome that lives
+    /// outside the page (the tab pill's label and highlight): at rest it publishes
+    /// nothing, and those readers keep answering the recorded glow.
+    func deskPublishAccent(_ blend: DeskAccentBlend?) -> some View {
+        preference(key: DeskAccentBlendKey.self, value: blend)
     }
 }
 

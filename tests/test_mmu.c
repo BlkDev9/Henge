@@ -702,6 +702,57 @@ int main(void) {
             cpu.tcr_el1 = tcr0;
             hv_tlb_flush(&cpu);
         }
+        /* hv_tlb_flush_user drops both halves' walks: a kernel-half entry made under TTBR1 must
+           not survive it, any more than a user one does. */
+        {
+            uint64_t rk = alloc_table();
+            cpu.ttbr1_el1 = rk;
+            const uint64_t kva = 0xffffffc040000000ull;
+            uint64_t *kleaf = map(rk, 14, 39, kva, 3, 0xb0000000 | PAGE | AF | AP(0), 0);
+            expect("walk cache flush_user: kernel first walk", &cpu, kva + 0x20, HV_ACC_READ, 1, 0xb0000020, 0);
+            *kleaf = 0xc0000000 | PAGE | AF | AP(0);
+            hv_tlb_flush_user(&cpu);
+            expect("walk cache flush_user: kernel walk dropped", &cpu, kva + 0x20, HV_ACC_READ, 1, 0xc0000020, 0);
+        }
+        /* A process switch drops the user half on the stash path too: the same TTBR0 value back
+           with different tables (iBoot reuses roots early) must not serve the old walks. The
+           sequence is sysreg.c's: set ttbr0_el1, then switch. */
+        {
+            uint64_t r2_saved = cpu.ttbr0_el1;
+            uint64_t rb = alloc_table();
+            map(rb, 14, 48, va, 3, 0xd0000000 | PAGE | AF | AP(1), 0);
+            expect("walk cache switch: before", &cpu, va + 0x20, HV_ACC_READ, 1, 0x90000020, 0);
+            /* Remap behind the cached walk without a TLBI, switch away and back: the second
+               switch must drop the user half, so the walk is redone and sees the new mapping. */
+            *leaf = 0xe0000000 | PAGE | AF | AP(1);
+            cpu.ttbr0_el1 = rb | 0x1dull << 48;
+            hv_tlb_switch_user(&cpu, r2_saved, cpu.ttbr0_el1);
+            cpu.ttbr0_el1 = r2_saved;
+            hv_tlb_switch_user(&cpu, rb | 0x1dull << 48, r2_saved);
+            HvWalk w1, w2;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w1);
+            hv_wc_on = 0;
+            hv_mmu_walk(&cpu, va + 0x20, HV_ACC_READ, 1, &w2);
+            hv_wc_on = 1;
+            checks++;
+            if (w1.pa != w2.pa || w1.fsc != w2.fsc)
+                printf("  FAIL walk cache switch: cached pa %llx fsc %x, walk pa %llx fsc %x\n",
+                       (unsigned long long)w1.pa, w1.fsc, (unsigned long long)w2.pa, w2.fsc), failures++;
+            hv_tlb_flush(&cpu);
+        }
+        /* hv_mmu_walk brackets its own walk: an insert from a bare caller is inside the window a
+           remote TLBI checks, so a drop racing it is retried (0) rather than overwritten. The
+           test sets up walk_seq mid-walk for this page, as walk_begin would, and drops remotely. */
+        {
+            uint32_t seq = (__atomic_load_n(&cpu.pc_state->walk_seq, __ATOMIC_SEQ_CST) & ~1u) + 1;
+            __atomic_store_n(&cpu.pc_state->walk_seq, seq, __ATOMIC_SEQ_CST);
+            cpu.pc_state->walk_page[((seq >> 1)) & 7] = va & 0x00ffffffffffc000ull;
+            checks++;
+            if (hv_tlbi_drop_remote_va(&cpu, va, -1) != 0)
+                printf("  FAIL bracketed walk: remote drop of a walk under way was done\n"), failures++;
+            __atomic_store_n(&cpu.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
+            hv_tlb_flush(&cpu);
+        }
     }
 
     /* The same for another CPU's TLBI: its walk of the page goes with its TLB entry, and one that

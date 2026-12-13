@@ -52,8 +52,17 @@ struct HomeView: View {
     @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
 
-    /// The Mac on show: the one picked, or the one used last.
+    /// The Mac on show: the one picked, or the one used last — except while a swap
+    /// flies, where the hero keeps reading the leaving Mac until the flight is
+    /// actually running. The title and version then cut in instantly, in the same
+    /// frame the flying picture starts covering the hero slot: timed with the
+    /// picture (never before it, never fading), exactly as it was when the swap
+    /// was a crossfade — only the cut, not the fade.
     private var mac: VirtualMac? {
+        if let flight = flying, !flight.flying,
+           let leaving = machines.all.first(where: { $0.id == flight.from.id }) {
+            return leaving
+        }
         if let chosen, let mac = machines.all.first(where: { $0.id == chosen }) { return mac }
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
@@ -70,6 +79,16 @@ struct HomeView: View {
         let t = flight.swapProgress
         return (Desk.blend(DeskGlow.shared.color(for: flight.from), DeskGlow.shared.color(for: flight.to), t: t, kind: .accent),
                 Desk.blend(DeskGlow.shared.color(for: flight.from), DeskGlow.shared.color(for: flight.to), t: t, kind: .accentLight))
+    }
+
+    /// The same blend, as the value published to the root for its chrome: nil at rest
+    /// (nothing published, the pill answers the recorded glow as always) and the
+    /// in-flight pair while a swap runs, so the pill fades-switches with the Start
+    /// button instead of waiting for the landing and switching at once.
+    private var deskAccentBlendNow: DeskAccentBlend? {
+        guard let flight = flying, flight.flying else { return nil }
+        let pair = deskAccentNow
+        return DeskAccentBlend(accent: pair.accent, accentLight: pair.accentLight)
     }
 
     var body: some View {
@@ -91,7 +110,8 @@ struct HomeView: View {
                             // Another Mac takes the hero in one move rather than popping:
                             // the incoming Mac's picture flies out of its row up into the
                             // hero slot while the outgoing one shrinks back into its row,
-                            // and its title cuts in at the perfect frame with no fade (see switchTo).
+                            // and its title cuts in instantly the frame the flight starts
+                            // covering the slot (see `mac`).
                             // The settled page only takes over once the flying pictures land.
                             VStack(spacing: 0) {
                                 hero(mac)
@@ -114,6 +134,13 @@ struct HomeView: View {
                             .transaction { $0.animation = nil }
                             .transition(.opacity)
                             .environment(\.deskAccent, deskAccentNow)
+                            // The same blend, published to the root: the tab pill (outside
+                            // this page, reading the recorded glow directly) would
+                            // otherwise wait for the flight to land and then switch
+                            // instantly, while the Start button — inside the page —
+                            // already blends. Publishing lets the pill fade-switch with
+                            // it, on the same progress.
+                            .deskPublishAccent(deskAccentBlendNow)
                         } else {
                             firstMac
                                 .transition(.opacity)
@@ -410,8 +437,9 @@ struct HomeView: View {
     /// One Mac handing the hero to another: the incoming Mac's picture flies out of its
     /// row up into the hero slot, covering the outgoing one as it lands; the outgoing
     /// picture shrinks down the page into the row it now owns. The hero's title and
-    /// version change *with* the pictures — cut in at the perfect frame, no fade — the
-    /// palette blends between the two Macs' tagged glows on the flight's progress
+    /// version cut in instantly the frame the flight starts covering the slot — before
+    /// that the hero keeps reading the leaving Mac (`mac`), with no fade — the palette
+    /// blends between the two Macs' tagged glows on the flight's progress
     /// (`deskAccentNow`), and the minimized row's title blurs in like a page title
     /// (`rowTitleProgress`) — all known before the flight starts, so nothing is measured
     /// at its end. Only the two already-loaded pictures move in the overlay, which is
@@ -497,16 +525,18 @@ struct HomeView: View {
         }
     }
 
-    /// What the hero reads while a swap is in flight: the Mac taking over. Its title and
-    /// version cut in at the perfect frame with no fade — the card is drawn as the new
-    /// Mac from the first frame of the settled page, timed with the pictures flying
-    /// between the row and the hero slot, so the words change *with* the image swap.
+    /// What the hero reads while a swap is in flight: the Mac taking over, from the
+    /// frame the flight starts covering the slot (`mac` holds the leaving Mac until
+    /// then). Its title and version cut in at that frame with no fade — the card is
+    /// drawn as the new Mac the moment the flying picture begins covering it, timed
+    /// with the pictures between the row and the hero slot.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
         MacHero(mac: mac, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
-                pictureHidden: flying != nil)
+                pictureHidden: flying != nil,
+                swapFlight: flying)
             // A card per Mac, with an identity transition: the one taking the hero is
             // drawn already as the hero, so its title is there the moment the flying
             // picture covers the slot.
@@ -567,6 +597,10 @@ private struct MacHero: View {
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
     /// the slot holds its shape, empty.
     var pictureHidden = false
+    /// The swap in flight, when this card is the one taking (or keeping) the hero: its
+    /// progress drives the glow behind the empty slot (`previewGlow`), so the light
+    /// changes during the swap rather than going out with the picture.
+    var swapFlight: SwitchFlight?
     /// The card on its way out, drawn as a drawing only: it measures nothing and reports
     /// no geometry.
     var ghost = false
@@ -587,10 +621,10 @@ private struct MacHero: View {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
                     preview
-                    // The title and version cut in at the perfect frame, at full
-                    // strength, with no fade: the card is drawn as the new Mac from
-                    // the settled page's first frame, so the words change with the
-                    // picture — never faded in, never lingering underneath.
+                    // The title and version cut in instantly, at full strength, in
+                    // the frame the flying picture starts covering the hero slot —
+                    // `mac` holds the leaving Mac until that frame, so the new
+                    // words are never there before the picture, and never faded in.
                     nameRow(mac)
                     .padding(.top, 15)
                     .padding(.horizontal, 5)
@@ -606,7 +640,7 @@ private struct MacHero: View {
                     TimelineView(.periodic(from: .now, by: 30)) { _ in
                         Label("Paused \(pausedAt.formatted(.relative(presentation: .named)))", systemImage: "pause.circle.fill")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(Desk.accentLight)
+                            .foregroundStyle(deskAccentValue.accentLight)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 5)
                             .padding(.top, 8)
@@ -677,13 +711,40 @@ private struct MacHero: View {
 
     @ViewBuilder private var preview: some View {
         if pictureHidden || zoomingID == mac.id {
-            // A flying copy has the picture: this slot holds the card's shape, empty.
+            // A flying copy has the picture: this slot holds the card's shape, empty — but
+            // not bare. The screen's own light stays behind it for the whole flight (here,
+            // and as the picture flies, the pictures are carried by the overlay alone):
+            // at rest it is this Mac's tagged glow; mid-swap it blends between the two
+            // Macs' tagged glows on the flight's progress, so the light never goes out
+            // while the swap runs and never jumps at its end either.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Desk.raised.opacity(0.5))
                 .aspectRatio(mac.aspect, contentMode: .fit)
+                .background {
+                    let average = previewGlow
+                    if !DeskGlow.throwsNoLight(average) {
+                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                            .fill(average.opacity(0.2))
+                            .blur(radius: 52)
+                            .padding(-24)
+                    }
+                }
         } else {
             previewPicture
         }
+    }
+
+    /// The light behind an empty preview slot: this Mac's own tagged glow at rest, blended
+    /// toward the incoming Mac's over a swap flight. Both ends are per-Mac tags, known
+    /// before the flight starts, so the glow changes *during* the swap — never measured
+    /// at its end and never simply gone while the pictures fly.
+    private var previewGlow: Color {
+        if let flight = swapFlight {
+            return Desk.blendGlow(DeskGlow.shared.color(for: flight.from),
+                                  DeskGlow.shared.color(for: flight.to),
+                                  t: flight.swapProgress)
+        }
+        return DeskGlow.shared.color(for: mac)
     }
 
     private var previewPicture: some View {

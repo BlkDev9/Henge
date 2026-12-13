@@ -297,20 +297,34 @@ static void wc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int half) {
     for (uint64_t i = 0; i < pages; i++) wc_drop_page(cpu, first + (i << g));
 }
 
+/* Bracketing a walk (defined with the remote-drop machinery below): hv_mmu_walk brackets its own
+   walk in it, so a walk-cache insert is always inside the window a remote TLBI checks, whichever
+   caller asked for the walk. */
+static void walk_begin(HvCpu *cpu, uint64_t va);
+static void walk_end(HvCpu *cpu);
+
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     /* A walk the cache holds is the walk this would do: one cache line instead of three
        dependent descriptor reads (each one looking its address up in m->ram). What the walk
        reads of the registers is in the key, so a change to them misses by itself; only the page
        tables need the drops above. */
     if (hv_wc_on && cpu->m && (cpu->sctlr_el1 & 1)) {
+        /* Bracketed here, not by the caller: an insert from an unbracketed caller (the translator's
+           cross-page lookup, a stats walk, an AT or IC IVAU) used to land outside the window a
+           remote TLBI checks, so a drop racing it could be overwritten by a fill from the old
+           tables. The bracket nests inside a caller's own (hv_mmu_access and friends), which is
+           why walk_begin counts depth. */
+        walk_begin(cpu, va);
         const HvWalkCacheEntry *e = wc_find(cpu, va, acc);
         if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_hits += e != NULL, hv_cpu_stats(cpu)->wc_misses += e == NULL; /* hv_tlb_check_all calls walk_page_tables itself, so it never reaches here */
         if (e) {
             wc_hit(cpu, e, wc_va(cpu, va, acc), acc, el, out);
+            walk_end(cpu);
             return;
         }
         walk_page_tables(cpu, va, acc, el, out);
         if (!out->fsc) wc_insert(cpu, va, acc, out);
+        walk_end(cpu);
         return;
     }
     walk_page_tables(cpu, va, acc, el, out);
@@ -492,7 +506,11 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
+    /* Both halves, as hv_tlb_flush does: a user TLBI (ASIDE1 above all) drops non-global entries,
+       and a kernel-half walk made under a shared kernel mapping must not survive it either. The
+       generation is only a counter, so bumping the half that stays costs a walk, never correctness. */
     wc_drop_all(cpu, 0); /* every process's walks here went with their entries */
+    wc_drop_all(cpu, 1);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -1004,6 +1022,10 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
 static void walk_begin(HvCpu *cpu, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
+    /* hv_mmu_walk brackets its own walk too, so a caller's bracket nests: only the outermost one
+       logs a page and moves walk_seq. The page logged is the outermost walk's, which is the one a
+       remote drop must not race; inner walks fill the same page by construction of their callers. */
+    if (p->walk_depth++) return;
     uint32_t k = p->walk_seq >> 1; /* only this CPU moves it */
     /* The entry is walk k - WALK_LOG's too: a reader that sees it rewritten must also see walk_seq at 2k or past it.
        A release store (walks_elsewhere's acquire fence pairs with it; walk_end's release does not order a later store). */
@@ -1012,7 +1034,9 @@ static void walk_begin(HvCpu *cpu, uint64_t va) {
 }
 
 static void walk_end(HvCpu *cpu) {
-    if (cpu->pc_state) __atomic_add_fetch(&cpu->pc_state->walk_seq, 1, __ATOMIC_RELEASE);
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || --p->walk_depth) return;
+    __atomic_add_fetch(&p->walk_seq, 1, __ATOMIC_RELEASE);
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host);
@@ -1572,6 +1596,11 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         return;
     }
     walk_begin(cpu, HV_WALK_ANY);
+    /* The stash keeps the TLB entries, but the walk cache is keyed on the table base alone: the
+       same TTBR0 value reused for different tables (iBoot does this early) would serve the old
+       walks. Drop the user half on every switch; the stash restore below still brings the TLB
+       entries back, and the walks are simply re-done. */
+    wc_drop_all(cpu, 0);
     hv_cpu_stats(cpu)->tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
