@@ -381,9 +381,13 @@ static int init_rest(HvMachine *m) {
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
-    /* The walk cache (mmu.c, cpu.h): on unless asked. HV_WC=0 answers every miss with a walk, which is how a
-       suspicious translation or a race is told apart from the cache's answer. */
-    hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 1;
+    /* The walk cache (mmu.c, cpu.h): OFF by default. macOS 27 panics in iBootStage1
+       (`1e87eca99c7dc29:8117`) on every boot since the walk cache landed the same day as
+       887aba6, and removing the /product insert (76ed1f5) did not cure it: the log shows
+       the panic about 60 ms in, before the device-tree scan patched anything. A stale
+       walk answered from the cache fits that timing; a tree insert does not. HV_WC=1
+       turns it back on, so a boot with it on that still panics clears the cache. */
+    hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 0;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
     hv_knob[HV_K_MOVIMM] = getenv("HV_MOVIMM") ? atoi(getenv("HV_MOVIMM")) : 0;

@@ -338,8 +338,10 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 }
 
 int hv_tlb_tmajor;
-/* HV_WC=0: no walk cache, every miss walks (machine.c sets it, as it sets hv_tlb_tmajor). */
-int hv_wc_on = 1;
+/* HV_WC=1: remember walks. Off by default (machine.c): macOS 27's iBootStage1 panic
+   followed this cache's landing and survived removing the /product insert; a boot with
+   HV_WC=1 that still panics clears it. Every miss walks while it is off. */
+int hv_wc_on;
 
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;

@@ -306,13 +306,13 @@ static void test_adt(void) {
    (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
    -- the camera housing the menu bar wraps and the island sits in --
    has-round-cornered-mac-display = 1, oled-display = 1 and
-   supports-burnin-mitigation = 1, plus artwork-device-subtype = the panel's
-   native height in pixels (1986 on the 14-inch trees), artwork-scale-factor = 2
-   and front-cam-offset-from-center (the same 20-byte blob on all four 2026
-   trees). The host sets only slots the tree already carries, in place, and
-   never inserts: growing a live ADT by about 296 bytes while iBootStage1
-   walks it panics macOS 27 (887aba6). A tree with no such slots gains nothing,
-   held or not. A model with no cut-out (the Neo) gets nothing either way.
+   supports-burnin-mitigation = 1. The host sets only slots the tree already
+   carries, in place, and never inserts. The three keys 887aba6 added
+   (artwork-device-subtype, artwork-scale-factor, front-cam-offset-from-center)
+   are NOT written any more: removing the insert in 76ed1f5 did not stop the
+   macOS 27 iBootStage1 panic, whose log shows nothing patched before it, so
+   they stay out even where a slot exists. A tree with no such slots gains
+   nothing, held or not. A model with no cut-out (the Neo) gets nothing.
    Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
     /* A tree with none of the slots: nothing is inserted, on any pass. */
@@ -333,28 +333,34 @@ static void test_adt_display_identity(void) {
     CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
     CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
     CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
-    /* Slots the tree already carries are set in place, nothing grows. */
+    /* Slots the tree already carries are set in place (the four flags), nothing grows;
+       the three 887aba6 keys stay at their builder values. */
     build_adt_with_identity();
     uint32_t before = apos;
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     hv_dt_fixup_poll();
     CHECK(apos == before); /* the tree did not grow: builder length, walk span unchanged */
-    static const char *const ikeys[] = {"partially-occluded-display", "artwork-device-subtype",
-                                       "artwork-scale-factor", "has-round-cornered-mac-display",
+    static const char *const ikeys[] = {"partially-occluded-display", "has-round-cornered-mac-display",
                                        "oled-display", "supports-burnin-mitigation"};
-    static const uint32_t ivals[] = {1, 1986, 2, 1, 1, 1};
     for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
         const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
         CHECK(in != NULL);
-        if (in) CHECK(le32t(in + 36) == ivals[k]);
+        if (in) CHECK(le32t(in + 36) == 1);
     }
-    { /* the front-camera blob, byte for byte as the 2026 trees carry it */
-        static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                         0x00, 0x00, 0x00, 0x00};
-        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
-        CHECK(in && !memcmp(in + 36, blob, 20));
+    /* The three keys 887aba6 added are not written at all now, even where the
+       tree carries the slot: their builder values (0) stay untouched. */
+    {
+        const uint8_t *in = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+        CHECK(in && le32t(in + 32) == 4 && le32t(in + 36) == 0);
+        in = memmem(adt, sizeof adt, "artwork-scale-factor", 21);
+        CHECK(in && le32t(in + 36) == 0);
+        in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
+        CHECK(in && le32t(in + 32) == 20);
+        if (in) {
+            static const uint8_t zero[20] = {0};
+            CHECK(!memcmp(in + 36, zero, 20));
+        }
     }
 }
 

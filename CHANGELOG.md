@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The walk cache is off by default, and the three 887aba6 keys are not written
+- macOS 27 still panics in iBootStage1 (`1e87eca99c7dc29:8117`) on the build with the
+  /product insert removed (76ed1f5). That log shows the scan had patched nothing
+  before the panic -- no held tree, no `/product gains` line -- two passes in, so growing
+  a live tree cannot be what those boots died of. Two changes from the same day as
+  887aba6 remain: the remaining in-place `/product` writes it added
+  (artwork-device-subtype, artwork-scale-factor, front-cam-offset-from-center) and the
+  page-table walk cache (b721c1e). This build takes both out of the boot path: the three
+  keys are not written at all, in place or inserted, and the walk cache is off by
+  default (`HV_WC=1` turns it back on). If 27 boots here, re-enabling one at a time
+  names the cause; if it still panics, the cause is elsewhere and the next step is a
+  device bisect from `887aba6^` (`bisect-27`). The four display flags and the
+  resolution / selected mode are untouched.
+
+
 ### Pressing the pill no longer switches; only a crossing or a click does
 - The pill bar's drag gesture ran with zero minimum distance, so its first update — the
   finger landing — set the slot under it and committed: a bare press on another pill
