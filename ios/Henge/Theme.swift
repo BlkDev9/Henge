@@ -754,11 +754,12 @@ struct DeskTitleBlur: ViewModifier {
             // page that cancels its transaction (the settled page under a swap) must
             // not be able to strip the animation the progress itself is already on —
             // the swap *is* the animation, set with the flights in `switchTo`. The
-            // progress form only: endpoints included — a run that starts at 0 and
-            // lands at 1 has to start blurred and land clear, and a restore that
-            // only fires strictly between 0 and 1 misses both ends of it, snapping
-            // the title between the two instead of blurring it in.
-            .transaction { if $0.animation == nil, form == .progress { $0.animation = DeskMotion.switchFly } }
+            // progress form only, and only on the way up (progress above 0): a run that
+            // starts at 0 and lands at 1 has to start blurred and land clear, while the
+            // reset *to* 0 is the swap's first frame and must be blurred at once —
+            // animating that one blurred the words down for a frame before the flight
+            // reversed it, so the run started almost clear and was never seen to blur in.
+            .transaction { if $0.animation == nil, form == .progress, progress > 0 { $0.animation = DeskMotion.switchFly } }
     }
 
     /// The animation for this entrance: the page's spring for a tab-title arrival, and

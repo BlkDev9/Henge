@@ -32,6 +32,12 @@ struct HomeView: View {
     /// The running flight, done: it landed as the flying pictures, and the settled page
     /// takes over only when nothing is left flying. Nil at rest.
     @State private var landed = false
+    /// The Mac whose name and summary the hero card reads while a swap covers them: held
+    /// on the leaving Mac at the tap, cut to the incoming one while the flying pictures
+    /// are across the words — the change is never there to be seen — and let go at the
+    /// landing. Nil at rest. (A progress threshold cannot do this: `swapProgress` jumps
+    /// from 0 to 1 in state, so a "past 0.6" read is true from the flight's first frame.)
+    @State private var heroWords: VirtualMac?
     /// Where each minimised row and the hero picture sit in the window, read off the rows
     /// themselves for the swap: the flight is drawn between those rectangles.
     @State private var switchFrames: [UUID: CGRect] = [:]
@@ -52,16 +58,23 @@ struct HomeView: View {
 
     /// The Mac on show: the one picked, or the one used last — except while a swap
     /// flies, where the hero keeps reading the leaving Mac until the flight is
-    /// actually running. The title and version then cut in instantly, in the same
-    /// frame the flying picture starts covering the hero slot: timed with the
-    /// picture (never before it, never fading), exactly as it was when the swap
-    /// was a crossfade — only the cut, not the fade.
+    /// actually running.
     private var mac: VirtualMac? {
         if let flight = flying, !flight.flying,
            let leaving = machines.all.first(where: { $0.id == flight.from.id }) {
             return leaving
         }
         if let chosen, let mac = machines.all.first(where: { $0.id == chosen }) { return mac }
+        return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
+    }
+
+    /// The Mac the list under the hero leaves out: the incoming one from the tap frame
+    /// on, so the rows change places on the frame the swap starts. The row taking the
+    /// outgoing Mac's picture is then drawn a frame before the flight runs, at progress
+    /// 0 — blurred — and blurs in with the flight. A row that first appeared with the
+    /// progress already at 1 could never be seen to resolve.
+    private var listLead: VirtualMac? {
+        if let chosen, let picked = machines.all.first(where: { $0.id == chosen }) { return picked }
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
 
@@ -117,9 +130,9 @@ struct HomeView: View {
                         if let mac {
                             // Another Mac takes the hero in one move rather than popping:
                             // the incoming Mac's picture flies out of its row up into the
-                            // hero slot while the outgoing one shrinks back into its row,
-                            // and its title cuts in instantly the frame the flight starts
-                            // covering the slot (see `mac`).
+                            // hero slot while the outgoing one shrinks back into its row.
+                            // The hero's words cut over unseen, while the flying pictures
+                            // are across them (see `heroWords`).
                             // The settled page only takes over once the flying pictures land.
                             VStack(spacing: 0) {
                                 hero(mac)
@@ -129,18 +142,20 @@ struct HomeView: View {
                                     FactTile(title: "Last used", value: mac.lastUsedText)
                                 }
                                 .padding(.bottom, 14)
-                                others(besides: mac)
+                                others(besides: listLead ?? mac)
                             }
                             // While the pictures fly, the page is the settled one underneath
                             // them, and a cancelled animation there must not freeze a frame:
                             // the pictures and the hero's words carry the swap on state
                             // (`flying`, `swapProgress`), so an update landing mid-flight
-                            // only snaps to the settled page. The hero's title and the
-                            // minimized row's title need their animation to survive this
-                            // transaction — they blur in on the flight's progress — so
-                            // each carries its own, set in the same transaction as the
-                            // flight (`switchTo`): the modifier restores it only if a
-                            // surrounding transaction cancelled it, and only mid-flight.
+                            // only snaps to the settled page. The minimized row's title
+                            // needs its animation to survive this transaction — it blurs in
+                            // on the flight's progress — so it carries its own, set in the
+                            // same transaction as the flight (`switchTo`): the modifier
+                            // restores it only if a surrounding transaction cancelled it,
+                            // and only mid-flight. (The hero's words take no part in the
+                            // flight's progress: they are cut over in one frame, under the
+                            // pictures, so there is nothing to animate.)
                             // The accent is the third exception, and the one that was
                             // missing: it is read from `swapProgress` *inside* this
                             // cancelled transaction (the `deskAccent` environment and the
@@ -193,7 +208,17 @@ struct HomeView: View {
                 .deskBarless()
                 .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
                 .onPreferenceChange(SwitchFrameKey.self) { frames in
-                    for (id, frame) in frames where frame.width > 0 { switchFrames[id] = frame }
+                    for (id, frame) in frames where frame.width > 0 {
+                        // A row shrinks under the hand (`MinimizedMacStyle`'s press), and
+                        // that shrunken rect must never become a flight's target: the
+                        // press ends as the swap starts, the row's grey slot springs back
+                        // to full size, and the outgoing picture would land on the small
+                        // rect, off the slot that moved back under it. The picture slot's
+                        // width is fixed (44 points), so a narrower frame is only ever the
+                        // press; the last full-size rect, from the same place, is kept.
+                        if let kept = switchFrames[id], frame.width < kept.width - 0.5 { continue }
+                        switchFrames[id] = frame
+                    }
                 }
                 .onChange(of: popToken) { _ in
                     // The pill of the page already on: back to the top of the stack, and up to
@@ -484,9 +509,9 @@ struct HomeView: View {
 
     /// One Mac handing the hero to another: the incoming Mac's picture flies out of its
     /// row up into the hero slot, covering the outgoing one as it lands; the outgoing
-    /// picture shrinks down the page into the row it now owns. The hero's title and
-    /// version cut in instantly the frame the flight starts covering the slot — before
-    /// that the hero keeps reading the leaving Mac (`mac`), with no fade — the palette
+    /// picture shrinks down the page into the row it now owns. The hero's words stay the
+    /// leaving Mac's until the pictures are across them, then cut over in one frame
+    /// (`heroWords`) — never before the cover, never after it, never faded. The palette
     /// blends between the two Macs' tagged glows on the flight's progress
     /// (`deskAccentNow`), and the minimized row's title blurs in like a page title
     /// (`rowTitleProgress`) — all known before the flight starts, so nothing is measured
@@ -499,6 +524,7 @@ struct HomeView: View {
               let row = switchFrames[other.id], hero.width > 0, row.width > 0 else {
             flying = nil
             landed = false
+            heroWords = nil
             chosen = other.id
             return
         }
@@ -516,6 +542,7 @@ struct HomeView: View {
             outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
         flying = flight
         landed = false
+        heroWords = shown
         chosen = other.id
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
@@ -526,9 +553,20 @@ struct HomeView: View {
             }
         }
         Task { @MainActor in
+            // The hero's words cut over while the flying pictures are across them. The
+            // flight's curve is fast at the start: the pictures cover the words from
+            // about half of the travel to about 85% of it, which is 0.17 s to 0.27 s
+            // into the 0.55 s flight — 0.21 s sits inside that. No animation and no
+            // fade: under the pictures, the new words are simply there.
+            try? await Task.sleep(nanoseconds: 210_000_000)
+            guard flying?.to.id == other.id else { return }
+            heroWords = other
+        }
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard flying?.to.id == other.id else { return }
             landed = true
+            heroWords = nil
             // The palette handoff, in one frame: record the incoming Mac's tagged glow
             // first, then clear the flight with no animation. Until this moment the
             // recorded glow is still the leaving Mac's, and `deskAccentNow`'s blend (at
@@ -573,21 +611,21 @@ struct HomeView: View {
         }
     }
 
-    /// What the hero reads while a swap is in flight: the Mac leaving, held until the
-    /// flight is actually running (`leaving`), then the Mac taking over. Its title and
-    /// version cut in at that frame with no fade — the card is drawn as the new Mac
-    /// the moment the flying picture begins covering it, timed with the pictures
-    /// between the row and the hero slot.
+    /// What the hero reads while a swap is in flight: the card takes the incoming Mac as
+    /// the flight starts, but its words stay the leaving Mac's (`heroWords`) until the
+    /// flying pictures are over them, then cut over unseen. No fade, and never before
+    /// or after that cover.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
         MacHero(mac: mac, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
+                words: heroWords,
                 swapFlight: flying)
             // A card per Mac, with an identity transition: the one taking the hero is
-            // drawn already as the hero, so its title is there the moment the flying
-            // picture covers the slot.
+            // drawn already as the hero, so the card is in place the moment the flight
+            // starts, and only its words wait for the pictures to cover them.
             .id(mac.id)
             .transition(.identity)
     }
@@ -645,17 +683,11 @@ private struct MacHero: View {
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
     /// the slot holds its shape, empty.
     var pictureHidden = false
-    /// The Mac this card is handing the hero to, while a swap flies, in the form the
-    /// title below reads it, so the read is one place: held until the flight is
-    /// actually running (and until the incoming picture has covered most of the
-    /// slot, `swapProgress` past 0.6 — until then the words still read the leaving
-    /// Mac, so the new title is never there before the picture is, and never
-    /// faded in), then the new Mac's words cut in instantly at full strength.
-    /// Nil at rest, and once the flight is running and covered.
-    var leaving: VirtualMac? {
-        guard let flight = swapFlight, flight.flying, flight.swapProgress < 0.6 else { return nil }
-        return flight.from
-    }
+    /// The Mac whose name and summary this card reads while a swap covers them: the
+    /// leaving Mac until the flying pictures are over the words, then the incoming one,
+    /// cut over in one frame (never faded) with the pictures across it. Nil at rest, and
+    /// at the landing.
+    var words: VirtualMac?
     /// The swap in flight, when this card is the one taking (or keeping) the hero: its
     /// progress drives the glow behind the empty slot (`previewGlow`), so the light
     /// changes during the swap rather than going out with the picture.
@@ -680,15 +712,13 @@ private struct MacHero: View {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
                     preview
-                    // The title and version cut in instantly, at full strength, in
-                    // the frame the flying picture starts covering the hero slot —
-                    // while `leaving` is held the words below still read the leaving
-                    // Mac, so the new ones are never there before the picture, and
-                    // never faded in.
-                    nameRow(leaving ?? mac)
+                    // The words cut over in one frame, never faded: while `words`
+                    // holds the leaving Mac they are his, and they become the new
+                    // Mac's only in the frame the flying pictures are across them.
+                    nameRow(words ?? mac)
                     .padding(.top, 15)
                     .padding(.horizontal, 5)
-                    summaryLine(leaving ?? mac)
+                    summaryLine(words ?? mac)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 5)
                     .padding(.top, 3)

@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A swap's hero title changes unseen, and its minimized title blurs in
+- The hero's title and summary cut over at the tap of a swap, long before the flying
+  pictures were near them: `MacHero.leaving` held the leaving Mac until `swapProgress`
+  was past 0.6, but the progress jumps from 0 to 1 in state, so the 0.6 read was true
+  from the flight's first frame and the new title was on screen while the pictures were
+  still in the row. The words are now held by `HomeView`'s `heroWords` and cut over in
+  one frame 0.21 s into the 0.55 s flight, while the incoming and outgoing pictures are
+  across the title — never before that cover, never after it, and never faded.
+- The minimized row's title never actually blurred: setting the flight at the tap reset
+  the progress to 0 *with* the flight's animation, and the flight start one frame later
+  reversed it, so the run began almost clear. `DeskTitleBlur` restores the flight's
+  animation only on the way up (progress above 0) now, so the 0-then-1 run starts
+  blurred and lands clear.
+- The list under the hero changes places on the tap frame instead of a frame later, so
+  the row taking the outgoing Mac's picture is drawn (blurred) before the flight runs
+  and is seen to resolve; a row that first appeared at progress 1 could not be.
+- A swap no longer starts from a pressed, shrunken row: while a row is held,
+  `MinimizedMacStyle` scales it to 0.94, and the swap's frames were read from that
+  scaled row. The press ends as the flight starts, the row's grey slot springs back to
+  its full size, and the outgoing hero picture landed on the small rect, off the slot
+  that had moved back under it. A row's picture slot is always 44 points wide, so a
+  narrower frame is only ever the press and is now ignored (`HomeView`'s
+  `onPreferenceChange(SwitchFrameKey.self)`).
+
 ### Both the display identity and the walk cache are switches now
 - The walk cache is back to the form `b721c1e` had: a process switch and ASIDE1
   drop the whole user half again (`7325ee3` is reverted). The per-base generation
