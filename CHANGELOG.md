@@ -6,6 +6,95 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### /product gains its display identity on the finished tree again, and the three keys are back
+- The tall menu bar and the Dynamic Island stopped: the guest's `/product` carries none of
+  the display identity keys, and since `76ed1f5` the fixup only rewrote slots the tree
+  already had -- so it wrote nothing. The insert (`887aba6`, scoped to the finished tree in
+  `30814ab`) was taken out whole while the macOS 27 iBootStage1 panic had no name; the panic
+  has since turned out to be the page-table walk cache answering before the tables were
+  built (`core/mmu.c`), not the tree growth, so the insert is back on `30814ab`'s terms:
+  set in place wherever a slot exists, inserted only on the tree `boot_args` names, whose
+  tail may move by the ~296 bytes the seven keys need (up to 320 bytes of zero padding,
+  length republished in `boot_args`) -- `host/dt_fixup.c`.
+- The three keys `0b8bdb5` stopped writing (`artwork-device-subtype` = the panel's native
+  height, `artwork-scale-factor` = 2, `front-cam-offset-from-center` = the 2026 blob) are
+  written in place again beside the four flags. All of it is still the Mac's display
+  identity switch (`Screen card`, on by default).
+- `tests/test_dt_fixup.c`: the held tree gains the seven keys on the first poll after
+  `boot_args` names it, the occlusion key first, a second pass adds nothing; a scan-found
+  copy still gains nothing; the in-place case writes the three keys' real values now.
+
+### The garbled serial is fixed for good: the tracked trees are re-patched every poll
+- The scan's anchors patch each device-tree copy they find once, remember it,
+  and the comment said "re-patched every pass" -- but only the FDT copies were
+  ever re-patched. The ADT copies (every Sonoma and 27 guest tree) were
+  remembered and then left alone: `scan_pass` re-patched `tracked[]` and
+  `find_by_property` skipped hits inside them, so once iBoot's finalize wrote
+  its own serial into the same buffer -- an eight-character prefix, the bytes
+  behind it set and never NUL-terminated, running into the next property's
+  name ("...target-type") -- nothing ever wrote the identity back. The guest
+  printed the garbled serial again, and the chip that went in with the same
+  pass went with it (the blank Chip row beside it). Now `hv_dt_fixup_poll`
+  re-patches every tracked ADT at its own cadence -- every millisecond, the
+  same treatment the boot_args-named final tree gets -- so a finalize write
+  lands at most a millisecond before the identity is put back
+  (`host/dt_fixup.c`).
+- The Sonoma guest's stock tree itself was read to confirm the shape: the
+  restore image's `DeviceTree.vma2macosap` carries `serial-number` as a
+  twenty-nine-byte syscfg reference (`syscfg/SrNm/0x20,zeroes/0x20`), which
+  iBoot resolves at the finalize into thirty-two bytes of the serial area --
+  not NUL-terminated at the tree's own boundary -- followed by thirty-two zero
+  bytes. The tools that read it (`tools/kcfetch.py`, `tools/kcdec.c`,
+  `tools/dtdec.c`, `tools/dtnames.py`, `tools/ipswlist.py`) and the boot-ROM
+  fetcher (`tools/romfetch.py`, `tools/romdec.c`) are kept as debug tools, and
+  `tools/netstub.c` lets the Mac CLI build without libslirp.
+- `tests/test_dt_fixup.c` covers it: an ADT found by its serial-number anchor
+  (no stock name, the way a Sonoma guest's tree is), then iBoot's finalize
+  write simulated over the serial and the model, and the next poll has to put
+  both back.
+
+### The page-end check is exact, and the branch cache says why it refuses
+- The fast TLB check for a small access accepted an access only outside a page's
+  last 15 bytes: the tag is the page minus HV_TLB_ADJ, and the check folded the
+  access's length into that constant instead of adding it, so a small access
+  landing in the last bytes missed, the refill refused it (`hv_tlb_refill`'s own
+  check said a refill would come straight back), and it went to the helper every
+  time it ran. On the device that was the biggest single slow-path cause -- up to
+  873K accesses a second during one stretch, all of them for this arithmetic and
+  nothing else. The check adds the access's length now (one word in the hot path;
+  `put_add_imm` subtracts when the correction is negative), so any access that
+  ends in its page passes inline, and only an access that truly crosses into the
+  next page takes the helper (`core/translate.c`, both the single-access and the
+  grouped forms). `hv_tlb_refill` fills those accesses again, and the helper's
+  "page end" cause counts true crossings only (`core/memop.c`).
+- That made the page-end recheck knob dead: a refused refill is a fault, device
+  memory or a crossing, which the recheck's exact arithmetic cannot pass either.
+  HV_RECHECK and its six words per access's slow path are gone (the knob leaves
+  the app's engine settings with it).
+- The branch cache's `odd` refusals -- up to 952K a second at boot -- now say
+  which refusal they are: a stop pc or chain off, an EL mismatch with the flags
+  the caller named, or an unaligned target (`core/mmu.c`, one new stats line).
+  An EL mismatch would be a bug; the rest are expected.
+
+### The swap's titles wait for the picture, and blur in with it
+- The hero's covered cut never waited: the flight's progress is *state* — it reads as
+  its end value (1) from the flight's first frame — so `swapProgress < 0.6` was false
+  immediately and the hero's words cut in while the incoming picture was still at its
+  row, over an empty slot. The cut is timed now: `covered` is set about six tenths into
+  the flight's run (the late-biased curve has the picture most of the way over the slot
+  by then), and the hero holds the leaving Mac's words until it, then cuts instantly —
+  never before the picture, never fading (`ios/Henge/HomeView.swift`, `MacHero.leaving`).
+- The outgoing Mac's row is *born* mid-flight (it appears when the flight starts), and a
+  view with no earlier frame cannot animate its own attributes — its words appeared at
+  full strength at once, however the progress-driven blur was fixed around them. The
+  blur rides a transition now (`AnyTransition.deskTitle`, the same `deskTitleBlur`
+  modifier as a transition): the row's name and summary arrive blurred away and
+  transparent and unblur on the flight's curve as it lands, and a row vacated mid-flight
+  (the incoming Mac's, as its picture flies up) runs the same transition in reverse and
+  blurs out. The row itself carries the same restore the title had, so its arrival
+  fades rather than popping in under the settled page's cancelled transaction
+  (`ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
+
 ### HV_RECHECK is off by default now
 - The exact check for an access in a page's last 15 bytes costs ~13% of the code, and on
   the phone the code cache filling every 40-60 s matters more than the helper trips it
@@ -768,7 +857,9 @@ Every change keeps its original author in the git history.
   `square.and.arrow.up`'s glyph sits high in its own bounds, so the pair rode up. The button
   now composes the icon and words by hand (`shareLogLabel` in
   `ios/Henge/SessionView.swift`) — an `HStack` on one centre line, dead centre in the capsule
-  either way it is framed.
+  either way it is framed. The stack centres the glyph's bounds, and its ink sits high in
+  them, so the glyph alone still rode a point above the words; it carries a 1-point nudge
+  down onto the ink's line.
 - A Mac that shut down for good closed the session at once instead of leaving its stopped card
   on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there

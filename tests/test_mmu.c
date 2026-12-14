@@ -578,6 +578,10 @@ int main(void) {
        half, and a change to what the walk reads of TCR/MAIR/SCTLR misses by itself, no flush. */
     {
         hv_cpu_reset(&cpu, &m);
+        /* The machine arms the cache on the guest's first changed-value TTBR0 switch
+           (mmu.c); a test has no such switch before its walks, so arm it as the switch
+           would. */
+        cpu.wc_armed = 1;
         uint64_t r = alloc_table();
         cpu.ttbr0_el1 = r | 0x1bull << 48;
         cpu.mair_el1 = 0x00ff;
@@ -589,6 +593,8 @@ int main(void) {
         uint64_t *leaf = map(r, 14, 48, va, 3, 0x50000000 | PAGE | AF | AP(1), 0);
         /* The counters HV_STATS prints: off, nothing counts; on, a first walk is a miss and the
            next is a hit. hv_cpu_reset does not clear the per-CPU copy, so snapshot it. */
+        int wc_on = hv_wc_on;
+        hv_wc_on = 1;
         m.stats_interval = 1000000;
         HvStats before, after;
         hv_stats_total(&m, &before);
@@ -794,6 +800,7 @@ int main(void) {
             __atomic_store_n(&cpu.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
             hv_tlb_flush(&cpu);
         }
+        hv_wc_on = wc_on;
     }
 
     /* The same for another CPU's TLBI: its walk of the page goes with its TLB entry, and one that

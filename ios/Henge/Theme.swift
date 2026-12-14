@@ -527,6 +527,16 @@ extension AnyTransition {
     static var toolsRise: AnyTransition {
         .modifier(active: SessionToolsRise(active: true), identity: SessionToolsRise(active: false))
     }
+
+    /// A title arriving or leaving as a swap moves the rows around: the same modifier
+    /// the progress form drives (`deskTitleBlur`), as a transition. A row born
+    /// mid-flight (the outgoing Mac's, appearing when the flight starts) has no earlier
+    /// frame for its words to animate from, so the blur rides this — blurred away and
+    /// transparent on arrival, unblurring into place on whatever curve the change
+    /// rides; a row vacated mid-flight runs it in reverse and blurs out.
+    static var deskTitle: AnyTransition {
+        .modifier(active: DeskTitleBlur(active: true), identity: DeskTitleBlur(active: false))
+    }
 }
 
 /// One half of the portrait tools' rise from behind the guest display: `active` is

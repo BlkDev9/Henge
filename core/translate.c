@@ -47,10 +47,9 @@ typedef struct {
     uint8_t kind;
     uint8_t nrestore;
     uint8_t restore[4]; /* scratch registers to reload from cpu->spill first */
-    /* Loads and stores: redo the TLB check exactly (the fast one rejects an
-       access in a page's last HV_TLB_ADJ bytes) and go back if it passes. */
-    uint8_t recheck, addr, t, u, bytes;
-    uint32_t tag_off;
+    /* Loads and stores: the refill's way back re-runs the access from `retry`,
+       where the fast check runs again and passes what it refused to fill. */
+    uint8_t addr, t, u, bytes;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
@@ -1092,7 +1091,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el);
         put(e, LDR_X(U, T, gtlb + (grp->store ? 8 : 0)));
         put(e, SUB_X(U, ch, U));
-        if (len > HV_TLB_ADJ + 1) put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ);
+        put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ); /* the exact end, like a single access */
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
@@ -1159,7 +1158,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | U << 5 | U); /* sub U, U, #ADJ */
         put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | U << 5 | U);
     } else {
-        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
+        /* The exact end: inpage + bytes - 1. For a small access the correction is
+           negative (put_add_imm subtracts); it is what lets an access in a page's
+           last bytes pass here instead of in the helper, where they were up to
+           873K a second on the device (henge.log 2026-12-14). */
+        put_add_imm(e, U, U, (int64_t)op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
@@ -1169,11 +1172,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (off by default,
-                        see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                     .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
+                     .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
     put(e, LDR_X(U, T, tlb + 24));
@@ -2043,10 +2044,9 @@ static void emit_ool(Emit *e) {
         Ool *o = &e->ool[i];
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
-        /* Which part of the out-of-line tail this entry is: --stats says what to attack next
-           (2 TLB-miss and 3 page-end recheck overlap: a rechecked access that misses is 3). */
+        /* Which part of the out-of-line tail this entry is: --stats says what to attack next. */
         uint32_t before = e->n;
-        int why = o->recheck ? 3 : o->kind == OOL_EXIT ? 0 : o->kind == OOL_GROUP ? 4 : refill ? 2 : 1;
+        int why = o->kind == OOL_EXIT ? 0 : o->kind == OOL_GROUP ? 4 : refill ? 2 : 1;
 #define TALLY_WORDS() do { if (e->m->stats_interval) e->m->stats.words_ool_kind[why] += e->n - before; } while (0)
         if (refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
@@ -2055,15 +2055,6 @@ static void emit_ool(Emit *e) {
             plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
-        if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
-            put(e, LDR_X(o->u, o->t, o->tag_off));
-            put(e, SUB_X(o->u, o->addr, o->u));
-            put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
-            put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
-            put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
-            put(e, B_OP);
-            plink(e, e->n - 1, 1, o->at + 1, 0);
-        }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
             put(e, B_OP);

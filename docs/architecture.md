@@ -172,16 +172,19 @@ profile (Jakjjeong's UniXNU-gts8wifi, which builds its whole tree):
 `artwork-device-subtype` — the panel's native height in pixels, 1986 on the 14-inch
 trees and 2266 on the 16-inch — `artwork-scale-factor` = 2, and
 `front-cam-offset-from-center`, the same 20-byte blob on all four 2026 trees. `/product` is the host's to
-write, and `host/dt_fixup.c` sets those seven for a model with a cut-out where the tree
+write, and `host/dt_fixup.c` sets those seven for a model with a cut-out wherever the tree
 already carries the slot; the iPhone keys it used to insert are not read by macOS for the
-island. Nothing is inserted: commit `887aba6` raised the growth room to 320 bytes so
-the seven keys fit, moving the tree tail by about 296 bytes while iBootStage1 walked
-it, and macOS 27 panicked in iBootStage1 on every boot since. The room stays at the
-old 64 bytes, for a longer serial alone. The three extra keys are not written at all;
-the remaining keys go in only with the Mac's display identity switch on (in the app's
-machine settings, on by default; `HvVmConfig.omit_display_identity` /
-`hv_dt_fixup_set_display_identity()`). Resolution, the selected mode and the display
-page are untouched.
+island. Missing keys are inserted too (about 296 bytes), but only on the finished tree
+`boot_args` names: the scan and the string anchors run while iBootStage1 still builds that
+tree and its copies, and `30814ab` scoped the insert to the finished tree for that (the panic
+those days' boots died of later turned out to be the walk cache answering before the tables
+were built, not the growth — `76ed1f5` had taken the insert out whole while the panic had no
+name). A copy may still grow only 64 bytes, for a longer serial alone; the finished tree may
+use up to 320 bytes of the zero padding after its published length, and `patch_final`
+republishes its length in `boot_args` after a grow. All of it goes in only with the Mac's
+display identity switch on (in the app's machine settings, on by default;
+`HvVmConfig.omit_display_identity` / `hv_dt_fixup_set_display_identity()`). Resolution, the
+selected mode and the display page are untouched.
 
 ## The trackpad
 

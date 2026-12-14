@@ -13,10 +13,11 @@ enum HvHaltReason {
 
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
    VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
-   translated code checks "same page, and the access ends in it" for any access
-   of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
-   be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
+   translated code checks "same page, and the access ends in it" with one
+   subtract, one add and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
+   must be below 16 KB. (Only an access that crosses into the next page takes
+   the slow path.) Invalid tags are HV_TLB_INVALID, which no address minus it
+   brings near 0. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
     uint64_t write_tag;
@@ -204,7 +205,10 @@ typedef struct HvCpu {
        other spaces' walks survive it. A collision costs a re-walk, never a wrong answer. */
     uint32_t wc_bgen[256];
     uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
-    uint32_t wc_armed;       /* the guest has flushed or switched once: its tables are built, not building */
+    uint32_t wc_armed;       /* the guest's first real address-space change has happened (a changed TTBR0) */
+    /* The panic dump (vmapple.c, hv_wc_dump): the last inserts, va and pa, newest at wc_log_at. */
+    uint64_t wc_log[8], wc_log_pa[8];
+    uint32_t wc_log_at;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

@@ -1550,10 +1550,10 @@ static void print_stats(HvCpu *cpu) {
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
-                        RATE(words_ool_kind[3]) + RATE(words_ool_kind[4]) + 1e-9;
-            fprintf(stderr, "  out of line: TLB-miss slow paths %.0f%%, exits %.0f%%, helper calls %.0f%%, page-end recheck %.0f%%, group copies %.0f%%\n",
+                        RATE(words_ool_kind[4]) + 1e-9;
+            fprintf(stderr, "  out of line: TLB-miss slow paths %.0f%%, exits %.0f%%, helper calls %.0f%%, group copies %.0f%%\n",
                     100 * RATE(words_ool_kind[2]) / to, 100 * RATE(words_ool_kind[0]) / to,
-                    100 * RATE(words_ool_kind[1]) / to, 100 * RATE(words_ool_kind[3]) / to, 100 * RATE(words_ool_kind[4]) / to);
+                    100 * RATE(words_ool_kind[1]) / to, 100 * RATE(words_ool_kind[4]) / to);
         }
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
@@ -1571,6 +1571,8 @@ static void print_stats(HvCpu *cpu) {
         }
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",
                 RATE(light_fail[0]), RATE(light_fail[1]), RATE(light_fail[2]), RATE(light_fail[3]), RATE(light_walks) / 1e3);
+        fprintf(stderr, "  ijc refusals/s: stop pc or chain off %.0f, EL mismatch %.0f, unaligned %.0f\n",
+                RATE(ijc_refuse[0]), RATE(ijc_refuse[1]), RATE(ijc_refuse[2]));
         fprintf(stderr, "  big user-range TLBIs/s: %.0f TLB only in the range, %.0f with no cached targets to drop; big kernel ranges %.0f\n",
                 RATE(tlb_range_flushes), RATE(range_spared), RATE(kernel_ranges));
         fprintf(stderr, "  whole branch-cache drops/s: user half %.0f, kernel half %.0f, a process's by TLBI ASID %.0f, by a range of 64 MB+ %.0f\n",

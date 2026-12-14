@@ -26,7 +26,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -385,12 +385,14 @@ static int init_rest(HvMachine *m) {
        (`1e87eca99c7dc29:8117`) on every boot since the walk cache landed the same day as
        887aba6, and removing the /product insert (76ed1f5) did not cure it: the log shows
        the panic about 60 ms in, before the device-tree scan patched anything. A stale
-       walk answered from the cache fits that timing; a tree insert does not. The cause
-       was the same-value TTBR0 rewrite: iBootStage1 reuses one TTBR0 value for different
+       walk answered from the cache fits that timing; a tree insert does not. Two causes
+       were found and both are fixed: iBootStage1 reuses one TTBR0 value for different
        tables early, and hv_tlb_switch_user's `old == now` early return skipped the
-       walk-cache drop the changed-value path does, so walks of the old tables kept
-       answering. That drop now happens there too; HV_WC=1 turns the cache back on, and
-       a boot with it on that still panics clears the cache (the check in the app). */
+       walk-cache drop (91f4d4a); and the arming gate ("first flush or switch") never
+       engaged at all, because hv_cpu_reset flushes at machine creation, so wc_armed was
+       1 from the first instruction. The cache now arms only on a changed-value TTBR0
+       switch. HV_WC=1 turns the cache on; a boot with it on that still panics now also
+       prints what the cache held (hv_wc_dump, through the pvpanic write). */
     hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 0;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
@@ -416,12 +418,6 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
     if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
-    /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
-       off since 2026-12-14, the phone's code cache filling every 40-60 s matters more than the helper trips it
-       saves there (80-240K a second during Golden Gate's boot and login; it costs ~13% of the code: Mac
-       2026-11-09: 296-300 against 259-261 bytes a block) — worth a phone A/B (HV_RECHECK 0 vs 1 over a login),
-       not a Mac one (~7K such accesses/s). */
-    hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 0;
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
