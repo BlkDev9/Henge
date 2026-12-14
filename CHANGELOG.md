@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The helper's login item belongs to its app, so it starts at login
+- The set up command now registers `Henge Sharing Agent.app` with LaunchServices and the
+  LaunchAgent names it in `AssociatedBundleIdentifiers`. macOS keeps a login item's approval
+  against the app the item belongs to: a job whose program was only a file in
+  `~/Library/Application Support` was a nameless background item, shown as allowed in Login
+  Items, and launchd still started nothing at the next login.
+- The touch helper is unchanged: the sharing helper starts it, so the one login item starts
+  both, and the item is named Henge Sharing Agent rather than after a program or a shell.
+
 ### A swap's hero title changes unseen, and its minimized title blurs in
 - The hero's title and summary cut over at the tap of a swap, long before the flying
   pictures were near them: `MacHero.leaving` held the leaving Mac until `swapProgress`

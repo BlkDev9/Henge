@@ -38,10 +38,17 @@ print('install.sh bytes:', len(text))
 print('login item program:', program)
 print('plist Label:', loaded['Label'])
 print('plist ProgramArguments:', loaded['ProgramArguments'])
+print('plist AssociatedBundleIdentifiers:', loaded['AssociatedBundleIdentifiers'])
 assert program == '$PROG', 'the login item does not run the helper it resolved'
 assert loaded['ProgramArguments'] == [d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent']
 assert loaded['KeepAlive'] == {'SuccessfulExit': False} and loaded['RunAtLoad'] is True
 assert loaded['LimitLoadToSessionType'] == 'Aqua'
+# macOS keeps the login item's approval against the app it belongs to: the job names the
+# helper's bundle, and the set up registers that bundle with LaunchServices, or the item is
+# a nameless background one that launchd never starts at login.
+assert loaded['AssociatedBundleIdentifiers'] == ['dev.henge.sharing-agent'], loaded
+assert 'lsregister -f "$APP"' in text, 'the helper bundle is not registered with LaunchServices'
+assert 'APP="$D/Henge Sharing Agent.app"' in text
 assert '/bin/sh' not in program, 'a shell wrapper is back in front of the helper'
 # The old wrapper is removed from a Mac that still has one, and nothing writes it again.
 assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapper is left behind'

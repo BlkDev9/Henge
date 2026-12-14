@@ -750,11 +750,21 @@ static const char install_script[] =
        case KeepAlive restarts. */
     "PROG=\"$D/henge-agent\"\n"
     "if [ -x \"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$D/Henge Sharing Agent.app\" 2>/dev/null; then PROG=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"; fi\n"
+    /* macOS keeps a login item's approval against the app it belongs to. An agent whose
+       program is a loose file, or a bundle LaunchServices has never seen, is a nameless
+       background item: Login Items may show it allowed, and launchd still starts nothing at
+       the next login. The bundle is registered here, and the job names it
+       (`AssociatedBundleIdentifiers` below), so the item is Henge Sharing Agent. */
+    "APP=\"$D/Henge Sharing Agent.app\"\n"
+    "if [ -x \"$APP/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$APP\" 2>/dev/null; then\n"
+    "  /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f \"$APP\" 2>/dev/null || true\n"
+    "fi\n"
     "cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>\n"
     "<key>Label</key><string>com.henge.agent</string>\n"
+    "<key>AssociatedBundleIdentifiers</key><array><string>dev.henge.sharing-agent</string></array>\n"
     "<key>ProgramArguments</key><array><string>$PROG</string></array>\n"
     "<key>RunAtLoad</key><true/>\n"
     "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"

@@ -55,6 +55,16 @@ login ever again. Exiting non-zero lets `KeepAlive` reschedule it, and it
 then finds the lock free (or another live holder, and tries again after
 `ThrottleInterval`).
 
+The item belongs to the app, not only to the job: the set up command registers
+`Henge Sharing Agent.app` with LaunchServices, and the plist names the bundle in
+`AssociatedBundleIdentifiers` (`dev.henge.sharing-agent`). macOS keeps a login item's approval
+against the app an item belongs to, so a job whose program was only a loose file in
+`~/Library/Application Support/Henge` was a nameless background item: Login Items showed it,
+and launchd started nothing at the next login.
+
+The touch helper has no login item of its own: the sharing helper starts it and feeds it, so
+one item starts both.
+
 A helper update replaces the bundle's contents without changing its path, so the login item
 keeps pointing at a file that exists. The command also removes Henge Helper, the menu bar
 app an earlier build installed, and its login item: the sharing agent is the only helper
