@@ -6,6 +6,16 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The minimized row is visible again: the transition's two forms were swapped
+- The row's `deskTitle` transition settled every row it touched into invisibility:
+  `DeskTitleBlur(active:)` means *clear* when true (it is the page-title form, where
+  "active" is the tab being on), so the transition's identity — the state a settled row
+  renders in forever — was built with `active: false` and read as progress 0: blur 12,
+  opacity 0. A row materialized from invisible into invisible and stayed there. The
+  forms are swapped: the identity is `active: true` (clear), the active form the hidden
+  one, and a born row now unblurs into a visible, tappable row
+  (`ios/Henge/Theme.swift`).
+
 ### The hero's cut is back on the flight's start, and the row's blur hangs on the row
 - The hero's covered cut was retimed to six tenths into the flight — and read late.
   The cut the first implementation had is the right one: the words change the frame the

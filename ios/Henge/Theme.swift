@@ -533,9 +533,13 @@ extension AnyTransition {
     /// mid-flight (the outgoing Mac's, appearing when the flight starts) has no earlier
     /// frame for its words to animate from, so the blur rides this — blurred away and
     /// transparent on arrival, unblurring into place on whatever curve the change
-    /// rides; a row vacated mid-flight runs it in reverse and blurs out.
+    /// rides; a row vacated mid-flight runs it in reverse and blurs out. The forms:
+    /// `active` is the hidden state — `DeskTitleBlur(active:)` means *clear* when true
+    /// (it is the page-title form) — so the transition's identity, the state a settled
+    /// row renders in forever, must be `active: true`. The forms the other way round
+    /// settled every row they touched into permanent invisibility.
     static var deskTitle: AnyTransition {
-        .modifier(active: DeskTitleBlur(active: true), identity: DeskTitleBlur(active: false))
+        .modifier(active: DeskTitleBlur(active: false), identity: DeskTitleBlur(active: true))
     }
 }
 
