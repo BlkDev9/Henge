@@ -669,8 +669,6 @@ struct SessionView: View {
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
-                // Room to keep the controls off the Mac's menu bar.
-                let bar: CGFloat = 62
                 // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
                 let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
                 let rest = max(min(full.height, (full.width - side) / aspect), 200)
@@ -680,11 +678,13 @@ struct SessionView: View {
                 // stamp, and the guest was unreadable for as long as typing lasted.
                 let height = typing ? rest * 0.95 : rest
                 let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - rest) / 2
+                // The picture stays centred while typing: the keyboard and the controls
+                // layer over it instead of pushing it into a row below them.
+                let y = (full.height - height) / 2
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
-                corner = concentric((rest - height) / 2, buffer: 0)
+                corner = typing ? concentric((rest - height) / 2, buffer: 0) : 0
                 toolsY = 0
                 pad = .zero
                 if y - insets.top >= 54 { barY = insets.top + (y - insets.top) / 2 }
@@ -924,7 +924,7 @@ struct SessionView: View {
         .frame(height: 50)
         .deskGlass(in: Capsule())
         .transition(reduceMotion ? .opacity : .move(edge: landscape ? .top : .bottom).combined(with: .opacity))
-        if controlsHidden {
+        if controlsHidden || typing {
             EmptyView()
         } else if let barY = layout.barY {
             pill.position(x: layout.touch.midX, y: barY)

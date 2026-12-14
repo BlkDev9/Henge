@@ -12,6 +12,15 @@ Every change keeps its original author in the git history.
 - `HV_DT_FIXUP=0` (or `off`) turns the whole tree pass off for a boot (the log says so), so a guest that still stops with the pass off shows the fault is not in the tree. The default stays on.
 - `tests/test_dt_fixup.c` gains a check that a short slot behind a non-zero byte keeps its size and takes a cut prefix, and that the same slot grows when the slack is all zero.
 
+### The keyboard no longer drags the picture down with it, and the overlay buttons stay put
+- Opening the on-screen keyboard no longer moves the Mac picture into a row below the
+  controls, and no longer reveals the overlay buttons: they keep whatever shown or
+  hidden state they had, and stay hidden while typing, the way the portrait tool row
+  does. The picture stays centred at 0.95 of its size, with the keyboard and the
+  controls layered over it.
+- The picture's outline now follows its corners: a full screen (nothing scaled
+  down) has no outline, and a scaled or rounded one keeps its hairline.
+
 ### The picture steps back less while typing, and its corners follow the device
 - With the on-screen keyboard up in landscape, the Mac picture now steps back to 0.95 of
   its size, not 0.9 (`SessionView`'s landscape layout): it stays bigger under the
