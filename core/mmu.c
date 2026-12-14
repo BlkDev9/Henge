@@ -329,7 +329,7 @@ static void walk_end(HvCpu *cpu);
 /* One lookup, without its window: the walk cache, else the tables (and an insert into the cache
    when the walk succeeded). hv_mmu_walk and walk_fill put it inside theirs. */
 static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
-    if (hv_wc_on && cpu->m && (cpu->sctlr_el1 & 1)) {
+    if (hv_wc_on && cpu->wc_armed && cpu->m && (cpu->sctlr_el1 & 1)) {
         const HvWalkCacheEntry *e = wc_find(cpu, va, acc);
         if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_hits += e != NULL, hv_cpu_stats(cpu)->wc_misses += e == NULL; /* hv_tlb_check_all calls walk_page_tables itself, so it never reaches here */
         if (e) {
@@ -348,7 +348,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
        dependent descriptor reads (each one looking its address up in m->ram). What the walk
        reads of the registers is in the key, so a change to them misses by itself; only the page
        tables need the drops above. */
-    if (hv_wc_on && cpu->m && (cpu->sctlr_el1 & 1)) {
+    if (hv_wc_on && cpu->wc_armed && cpu->m && (cpu->sctlr_el1 & 1)) {
         walk_begin(cpu, va);
         walk_lookup(cpu, va, acc, el, out);
         walk_end(cpu);
@@ -358,14 +358,20 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 }
 
 int hv_tlb_tmajor;
-/* HV_WC=1: remember walks. Off by default (machine.c): macOS 27's iBootStage1 panic
-   followed this cache's landing and survived removing the /product insert; a boot with
-   HV_WC=1 that still panics clears it. Every miss walks while it is off. */
+/* HV_WC=1: remember walks. Off by default (machine.c). The cache only answers
+   once wc_armed is set -- the first full flush or process switch on this CPU --
+   because iBootStage1 builds its tables in place with no TLBI to drop on, and a
+   cached walk from its identity-mapping phase answered after a remap (same
+   TTBR, no TLBI) is stale: that was the macOS 27 `1e87eca99c7dc29:8117` panic.
+   Dropping on same-value TTBR0 rewrites (hv_tlb_switch_user) covers the
+   reused-base case; arming covers the table-building case. Every miss walks
+   while it is off. */
 int hv_wc_on;
 
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
     if (cpu->m) hv_cpu_stats(cpu)->reset_why[0]++;
+    cpu->wc_armed = 1; /* a full flush: the guest's tables are built, not being built */
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
     wc_drop_all(cpu, 0); /* and so are the walks of either half: what they answered is about to be old */
@@ -1616,6 +1622,7 @@ int hv_tlb_check_all(HvCpu *cpu) {
 void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
+    cpu->wc_armed = 1; /* a process switch: the kernel proper is running, its tables are stable */
     if (old == now) {
         /* The same TTBR0 value rewritten: iBootStage1 reuses one TTBR0 value for
            different tables early in boot (the comment at the changed-value path

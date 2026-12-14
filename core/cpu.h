@@ -204,6 +204,7 @@ typedef struct HvCpu {
        other spaces' walks survive it. A collision costs a re-walk, never a wrong answer. */
     uint32_t wc_bgen[256];
     uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
+    uint32_t wc_armed;       /* the guest has flushed or switched once: its tables are built, not building */
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
