@@ -420,14 +420,14 @@ struct SessionView: View {
 
     /// Share log's content, by hand for the reason above: the icon and the words on one
     /// centre line, whatever the glyph's own bounds do. The hand-composed stack centres
-    /// the glyph's *bounds*, and `square.and.arrow.up`'s ink sits high in them (the box's
-    /// empty foot), so the glyph alone still rode ~1 pt above the text's centre — the
-    /// text was centred by the stack, the icon was not. The nudge below puts the ink,
-    /// not the bounds, on the line the words sit on.
+    /// the glyph's *bounds*, and `square.and.arrow.up`'s ink sits low in them on the
+    /// device, so the glyph alone rode ~1 pt under the text's centre — the text was
+    /// centred by the stack, the icon was not. The nudge below puts the ink, not the
+    /// bounds, on the line the words sit on.
     private var shareLogLabel: some View {
         HStack(spacing: 6) {
             Image(systemName: "square.and.arrow.up")
-                .offset(y: 1)
+                .offset(y: -1)
             Text("Share log")
         }
         .accessibilityElement(children: .combine)

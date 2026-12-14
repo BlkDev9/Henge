@@ -51,7 +51,7 @@ Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is 32 KB of the address space, so a working set larger than 32 MB of pages (32768 slots,
 one per 16 KB page) keeps taking entries back, and each one taken back was a walk thrown away.
-`core/mmu.c`'s walk cache remembers the *walk* (off by default, and a switch in the app's Engine settings; `HV_WC=1` re-enables; macOS 27 panics in iBootStage1 since it landed): 1024 sets of four ways per CPU, a set a
+`core/mmu.c`'s walk cache remembers the *walk* (off by default, and a switch in the app's Engine settings; `HV_WC=1` re-enables; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 1024 sets of four ways per CPU, a set a
 128-byte cache line, holding the physical base, size, MAIR attribute and permission bits a page
 came out with. A hit is that line instead of three dependent descriptor reads, each of them
 looking its physical address up in `m->ram`.

@@ -42,6 +42,10 @@ void hv_tlb_flush_user(HvCpu *cpu);
 /* The guest's panic dump: the walk cache's armed state and last inserts (HV_WC). */
 struct HvMachine;
 void hv_wc_dump(struct HvMachine *m);
+/* The walk cache answers only once the guest has drawn its first frame
+   (host/vm.c calls this with 1 then, 0 at machine creation): iBoot's own
+   table-building must never be served from it. */
+void hv_wc_gate_set(int on);
 void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
 /* A big range of kernel VAs: its kernel entries and cached branch targets, not every process's entries. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len);

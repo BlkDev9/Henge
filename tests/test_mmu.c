@@ -578,9 +578,9 @@ int main(void) {
        half, and a change to what the walk reads of TCR/MAIR/SCTLR misses by itself, no flush. */
     {
         hv_cpu_reset(&cpu, &m);
-        /* The machine arms the cache on the guest's first changed-value TTBR0 switch
-           (mmu.c); a test has no such switch before its walks, so arm it as the switch
-           would. */
+        /* The machine opens the cache with hv_wc_gate_set (host/vm.c, at the
+           guest's first frame); a test has no host, so it arms the per-CPU
+           flag the same condition reads. */
         cpu.wc_armed = 1;
         uint64_t r = alloc_table();
         cpu.ttbr0_el1 = r | 0x1bull << 48;
@@ -800,6 +800,24 @@ int main(void) {
             __atomic_store_n(&cpu.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
             hv_tlb_flush(&cpu);
         }
+        /* The host's gate (hv_wc_gate_set) opens the cache without the per-CPU
+           flag the tests arm: the flush above emptied it, so the first walk is
+           a miss and the next a hit, as the counters say. */
+        cpu.wc_armed = 0;
+        hv_wc_gate_set(1);
+        m.stats_interval = 1000000;
+        HvStats gbefore, gafter;
+        hv_stats_total(&m, &gbefore);
+        expect("walk cache gate: first walk", &cpu, va + 0x20, HV_ACC_READ, 1, 0xe0000020, 0);
+        expect("walk cache gate: hit", &cpu, va + 0x20, HV_ACC_READ, 1, 0xe0000020, 0);
+        hv_stats_total(&m, &gafter);
+        m.stats_interval = 0;
+        checks++;
+        if (gafter.wc_misses - gbefore.wc_misses != 1 || gafter.wc_hits - gbefore.wc_hits != 1)
+            printf("  FAIL walk cache gate: %llu misses, %llu hits, expected 1 and 1\n",
+                   (unsigned long long)(gafter.wc_misses - gbefore.wc_misses),
+                   (unsigned long long)(gafter.wc_hits - gbefore.wc_hits)), failures++;
+        hv_wc_gate_set(0);
         hv_wc_on = wc_on;
     }
 

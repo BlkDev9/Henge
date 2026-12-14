@@ -6,6 +6,36 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The hero's cut is back on the flight's start, and the row's blur hangs on the row
+- The hero's covered cut was retimed to six tenths into the flight — and read late.
+  The cut the first implementation had is the right one: the words change the frame the
+  flight starts, while the flying pictures are on their way. `MacHero.leaving` is back
+  on `swapProgress < 0.6` (which reads past its threshold the frame the flight runs),
+  and the timed `covered` flag is gone (`ios/Henge/HomeView.swift`).
+- The minimized row's blur never moved because it hung on the texts *inside* the row —
+  and a transition on a child of a newly inserted parent never fires: the row itself is
+  the view that is born (the outgoing Mac's, when the flight starts) or vacated (the
+  incoming Mac's, as its picture flies up). The `deskTitle` transition now sits on the
+  row: a born row materializes blurred and unblurs on the flight's curve as it lands, a
+  vacated one dissolves the same way in reverse, and the row's own transaction restore
+  gives that transition its curve under the settled page's cancelled transaction
+  (`ios/Henge/HomeView.swift`).
+
+### The walk cache opens at the guest's first frame, and the panic dump told on it
+- HV_WC=1 still panicked macOS 27 in iBootStage1 (`1e87eca99c7dc29:8117`), and the new
+  panic dump said why: cpu 0's cache was armed with 4096 live entries and 3846
+  replacements before the stage's banner had printed. iBootStage1 switches TTBR0 to a new
+  value very early, so arming on "the first changed-value process switch" was still inside
+  its table-building window, and the cache -- which, unlike a real CPU's TLB, is unbounded
+  -- then served stage 1 a stale walk for a page it had remapped. Every flush-shaped or
+  switch-shaped signal is too early: `core/mmu.c` no longer arms on any of them. The cache
+  answers only once the guest has drawn its first frame (`host/vm.c` calls
+  `hv_wc_gate_set` there, and again with 0 at machine creation and on a stop), which is
+  the one thing that actually means iBoot is over. The tests' `wc_armed` still opens it
+  the same way, and `tests/test_mmu.c` checks the gate alone does.
+- The panic dump's ring now records the *hits* the cache answered (va and pa), not the
+  inserts, so a stale answer names its page; the dump line says whether the gate was open.
+
 ### /product gains its display identity on the finished tree again, and the three keys are back
 - The tall menu bar and the Dynamic Island stopped: the guest's `/product` carries none of
   the display identity keys, and since `76ed1f5` the fixup only rewrote slots the tree
@@ -857,9 +887,9 @@ Every change keeps its original author in the git history.
   `square.and.arrow.up`'s glyph sits high in its own bounds, so the pair rode up. The button
   now composes the icon and words by hand (`shareLogLabel` in
   `ios/Henge/SessionView.swift`) — an `HStack` on one centre line, dead centre in the capsule
-  either way it is framed. The stack centres the glyph's bounds, and its ink sits high in
-  them, so the glyph alone still rode a point above the words; it carries a 1-point nudge
-  down onto the ink's line.
+  either way it is framed. The stack centres the glyph's bounds, and its ink sits low in
+  them on the device, so the glyph alone rode a point under the words; it carries a
+  1-point nudge up onto the ink's line.
 - A Mac that shut down for good closed the session at once instead of leaving its stopped card
   on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there

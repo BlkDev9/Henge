@@ -32,12 +32,6 @@ struct HomeView: View {
     /// The running flight, done: it landed as the flying pictures, and the settled page
     /// takes over only when nothing is left flying. Nil at rest.
     @State private var landed = false
-    /// The incoming picture is over the hero slot: the flight's own progress is state —
-    /// its end value from the first frame — so "the picture has covered the slot" cannot
-    /// be read off it. It is timed instead: set about six tenths into the flight's run,
-    /// when the flying picture is most of the way over the slot, and it is what the
-    /// hero's words wait on before they cut.
-    @State private var covered = false
     /// Where each minimised row and the hero picture sit in the window, read off the rows
     /// themselves for the swap: the flight is drawn between those rectangles.
     @State private var switchFrames: [UUID: CGRect] = [:]
@@ -412,10 +406,17 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(MinimizedMacStyle())
-                    // The row's own restore, like its title's: a row born mid-flight sits
-                    // under the settled page's cancelled transaction, and its arrival —
-                    // or a vacated row's departure — keeps the flight's curve, so the
-                    // whole row fades rather than popping in beside the flying picture.
+                    // The row's blur lives HERE, not on the texts inside it: the row is
+                    // the view that is born (the outgoing Mac's, when the flight starts)
+                    // or vacated (the incoming Mac's, as its picture flies up), and a
+                    // transition on a child of a newly inserted parent never fires —
+                    // which is why the words stayed motionless. The whole row materializes
+                    // blurred and unblurs on the flight's curve as it lands, and a
+                    // vacated row dissolves the same way in reverse. The restore below
+                    // gives that transition its curve: a born row sits under the settled
+                    // page's cancelled transaction, which would strip the flight's
+                    // animation exactly here.
+                    .transition(reduceMotion ? .opacity : .deskTitle)
                     .transaction { swap in
                         if swap.animation == nil, rowTitleFlying(other) {
                             swap.animation = reduceMotion ? nil : DeskMotion.switchFly
@@ -443,13 +444,6 @@ struct HomeView: View {
                     swap.animation = reduceMotion ? nil : DeskMotion.switchFly
                 }
             }
-            // The blur itself, for a row that is *born* mid-flight: the outgoing Mac's
-            // row appears when the flight starts, and a view with no earlier frame
-            // cannot animate its own attributes — the blur rides the transition
-            // instead, unblurring on the flight's curve as it lands. A row vacated
-            // mid-flight (the incoming Mac's, as its picture flies up) runs the same
-            // transition in reverse and blurs out.
-            .transition(reduceMotion ? .opacity : .deskTitle)
     }
 
     /// A row's summary line, with the same entrance as its title.
@@ -463,7 +457,6 @@ struct HomeView: View {
                     swap.animation = reduceMotion ? nil : DeskMotion.switchFly
                 }
             }
-            .transition(reduceMotion ? .opacity : .deskTitle)
     }
 
     /// How far a row's title has resolved: 1 at rest; while a swap flies, the flight's
@@ -542,7 +535,6 @@ struct HomeView: View {
             outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
         flying = flight
         landed = false
-        covered = false
         chosen = other.id
         Task { @MainActor in
             // A few frames, not one: the settled page's first render is a heavy one (the
@@ -557,16 +549,6 @@ struct HomeView: View {
                 flying?.flying = true
                 flying?.swapProgress = 1
             }
-        }
-        Task { @MainActor in
-            // The covered cut. The flight runs from the flip above for 0.55 s on a
-            // late-biased curve, so at six tenths of the run the incoming picture is
-            // most of the way over the hero slot — the frame the new words cut in,
-            // never before the picture and never fading. Timed, because the flight's
-            // progress is state: it reads as its end value from the first frame.
-            try? await Task.sleep(nanoseconds: 370_000_000)
-            guard flying?.to.id == other.id else { return }
-            covered = true
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
@@ -635,8 +617,7 @@ struct HomeView: View {
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
-                swapFlight: flying,
-                covered: covered)
+                swapFlight: flying)
             // A card per Mac, with an identity transition: the one taking the hero is
             // drawn already as the hero, so its title is there the moment the flying
             // picture covers the slot.
@@ -699,23 +680,19 @@ private struct MacHero: View {
     var pictureHidden = false
     /// The Mac this card is handing the hero to, while a swap flies, in the form the
     /// title below reads it, so the read is one place: held until the flight is
-    /// actually running, and until the incoming picture is over the slot (`covered`,
-    /// timed about six tenths into the flight — the flight's own progress is state, its
-    /// end value from the first frame, so it cannot say "covered" itself). Until then
-    /// the words still read the leaving Mac, so the new title is never there before
-    /// the picture is, and never faded in; then the new Mac's words cut in instantly
-    /// at full strength. Nil at rest, and once the flight is covered.
+    /// actually running (and until the incoming picture has covered most of the
+    /// slot, `swapProgress` past 0.6 — until then the words still read the leaving
+    /// Mac, so the new title is never there before the picture is, and never
+    /// faded in), then the new Mac's words cut in instantly at full strength.
+    /// Nil at rest, and once the flight is running and covered.
     var leaving: VirtualMac? {
-        guard let flight = swapFlight, flight.flying, !covered else { return nil }
+        guard let flight = swapFlight, flight.flying, flight.swapProgress < 0.6 else { return nil }
         return flight.from
     }
     /// The swap in flight, when this card is the one taking (or keeping) the hero: its
     /// progress drives the glow behind the empty slot (`previewGlow`), so the light
     /// changes during the swap rather than going out with the picture.
     var swapFlight: SwitchFlight?
-    /// The flying picture is over the hero slot: the hero's words may cut. Set by the
-    /// swap's timer in `HomeView.switchTo`, six tenths into the flight's run.
-    var covered = false
     /// The card on its way out, drawn as a drawing only: it measures nothing and reports
     /// no geometry.
     var ghost = false

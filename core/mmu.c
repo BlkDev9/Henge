@@ -255,6 +255,12 @@ static void wc_hit(HvCpu *cpu, const HvWalkCacheEntry *e, uint64_t va, HvAccess 
     out->pxn = (uint8_t)((e->perms >> 5) & 1);
     out->level = e->level;
     walk_perms(cpu, out, el, acc);
+    /* The panic dump's ring: what the cache last *answered*, newest at
+       wc_log_at -- a stale hit is what a walk-cache bug shows as. */
+    uint32_t at = (cpu->wc_log_at + 1) & 7;
+    cpu->wc_log_at = at;
+    cpu->wc_log[at] = wc_va(cpu, va, acc);
+    cpu->wc_log_pa[at] = out->pa & ~(size - 1);
 }
 
 static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
@@ -280,11 +286,6 @@ static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
     e->level = w->level;
     e->shift = (uint8_t)(__builtin_ctzll(w->block_size) - 12);
     __atomic_store_n(&e->tag, wc_tag(cpu, wc_va(cpu, va, acc)), __ATOMIC_RELEASE);
-    /* The panic dump's ring: what the cache last answered, newest at wc_log_at. */
-    uint32_t at = (cpu->wc_log_at + 1) & 7;
-    cpu->wc_log_at = at;
-    cpu->wc_log[at] = wc_va(cpu, va, acc);
-    cpu->wc_log_pa[at] = w->pa & ~(w->block_size - 1);
 }
 
 /* A TLBI of one page: its walk goes with its TLB entry. The set goes, which is at most four
@@ -331,10 +332,24 @@ static void wc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int half) {
 static void walk_begin(HvCpu *cpu, uint64_t va);
 static void walk_end(HvCpu *cpu);
 
+int hv_wc_on;
+/* The walk cache answers only once hv_wc_gate is set -- the guest's first frame
+   is drawn (host/vm.c), iBoot is over -- or wc_armed is, which only the tests
+   set. Everything earlier was tried and was too early: a full flush never meant
+   the tables were done (hv_cpu_reset flushes at machine creation), and
+   iBootStage1 switches TTBR0 to a new value long before its tables are, so even
+   a changed-value process switch had the cache answering mid-build, where its
+   unbounded memory served stage 1 a stale walk for a page it had remapped: the
+   macOS 27 `1e87eca99c7dc29:8117` panic (the panic dump showed the cache full,
+   4096 live and 3846 replacements, before the stage's banner had printed).
+   Every miss walks until the guest is drawing. */
+int hv_wc_gate;
+void hv_wc_gate_set(int on) { hv_wc_gate = on != 0; }
+
 /* One lookup, without its window: the walk cache, else the tables (and an insert into the cache
    when the walk succeeded). hv_mmu_walk and walk_fill put it inside theirs. */
 static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
-    if (hv_wc_on && cpu->wc_armed && cpu->m && (cpu->sctlr_el1 & 1)) {
+    if (hv_wc_on && (hv_wc_gate || cpu->wc_armed) && cpu->m && (cpu->sctlr_el1 & 1)) {
         const HvWalkCacheEntry *e = wc_find(cpu, va, acc);
         if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_hits += e != NULL, hv_cpu_stats(cpu)->wc_misses += e == NULL; /* hv_tlb_check_all calls walk_page_tables itself, so it never reaches here */
         if (e) {
@@ -353,7 +368,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
        dependent descriptor reads (each one looking its address up in m->ram). What the walk
        reads of the registers is in the key, so a change to them misses by itself; only the page
        tables need the drops above. */
-    if (hv_wc_on && cpu->wc_armed && cpu->m && (cpu->sctlr_el1 & 1)) {
+    if (hv_wc_on && (hv_wc_gate || cpu->wc_armed) && cpu->m && (cpu->sctlr_el1 & 1)) {
         walk_begin(cpu, va);
         walk_lookup(cpu, va, acc, el, out);
         walk_end(cpu);
@@ -363,17 +378,6 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 }
 
 int hv_tlb_tmajor;
-/* HV_WC=1: remember walks. Off by default (machine.c). The cache only answers
-   once wc_armed is set -- and that is only a process switch that changed the
-   TTBR0 value, never a full flush: iBootStage1 flushes (MMU on, its first
-   TLBI ALLs) long before its tables are done, and keeps building them in
-   place with no TLBI after that, so a walk cached for a page it remapped
-   (same TTBR, no TLBI) is stale: that was the macOS 27
-   `1e87eca99c7dc29:8117` panic. (The older "first flush or process switch"
-   rule never engaged at all: hv_cpu_reset flushes at machine creation, so
-   wc_armed was 1 from the first instruction.) Every miss walks until the
-   guest's first real address-space change. */
-int hv_wc_on;
 
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
@@ -1642,16 +1646,14 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvMachine *m = cpu->m;
     if (old == now) {
         /* The same TTBR0 value rewritten: iBootStage1 reuses one TTBR0 value for
-           different tables early in boot (the comment at the changed-value path
-           below names this), and the walk cache -- keyed on the base alone --
-           would keep answering walks of the old tables. Drop them here too:
-           the bump is all that is needed, and no TLB entry is touched. This
-           does not arm the cache: a same-value rewrite is what its table
-           building looks like, not the end of it. */
+           different tables early in boot, and the walk cache -- keyed on the
+           base alone -- would keep answering walks of the old tables. Drop
+           them here too: the bump is all that is needed, and no TLB entry is
+           touched. This does not open the cache (hv_wc_gate): a same-value
+           rewrite is what stage 1's table building looks like, not its end. */
         wc_drop_base(cpu, old);
         return;
     }
-    cpu->wc_armed = 1; /* a changed TTBR0: the guest's first real address-space change */
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
@@ -1747,8 +1749,9 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
 }
 
 /* What the walk cache holds, for the guest's panic dump: whether it was even
-   answering (armed), how many entries are live, and the last inserts' va/pa
-   (wc_insert's ring). A panic whose dump shows no inserts exonerates the cache. */
+   answering (the gate, or a test's wc_armed), how many entries are live, and
+   the last hits' va/pa (wc_hit's ring). A panic whose dump shows no hits
+   exonerates the cache; one with hits names what it last answered. */
 void hv_wc_dump(HvMachine *m) {
     if (!hv_wc_on || !m) return;
     for (uint32_t i = 0; i < m->ncpus; i++) {
@@ -1758,12 +1761,12 @@ void hv_wc_dump(HvMachine *m) {
         for (uint32_t s = 0; s < HV_WC_SETS; s++)
             for (int w = 0; w < HV_WC_WAYS; w++)
                 if (cpu->wc[s][w].tag) live++;
-        fprintf(stderr, "  wc cpu %u: armed %u, %u live of %u, clock %u\n", i, cpu->wc_armed, live,
+        fprintf(stderr, "  wc cpu %u: gate %d armed %u, %u live of %u, clock %u\n", i, hv_wc_gate, cpu->wc_armed, live,
                 (unsigned)HV_WC_SETS * HV_WC_WAYS, cpu->wc_clock);
         for (int k = 0; k < 8; k++) { /* newest first, until the ring has an unused slot */
             uint32_t at = (cpu->wc_log_at - (uint32_t)k) & 7;
             if (!cpu->wc_log[at]) break;
-            fprintf(stderr, "    insert va %llx pa %llx\n", (unsigned long long)cpu->wc_log[at],
+            fprintf(stderr, "    hit va %llx pa %llx\n", (unsigned long long)cpu->wc_log[at],
                     (unsigned long long)cpu->wc_log_pa[at]);
         }
     }

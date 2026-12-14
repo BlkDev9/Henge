@@ -205,7 +205,7 @@ typedef struct HvCpu {
        other spaces' walks survive it. A collision costs a re-walk, never a wrong answer. */
     uint32_t wc_bgen[256];
     uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
-    uint32_t wc_armed;       /* the guest's first real address-space change has happened (a changed TTBR0) */
+    uint32_t wc_armed;       /* the walk cache may answer: only tests set this now; the machine's rule is hv_wc_gate (mmu.c) */
     /* The panic dump (vmapple.c, hv_wc_dump): the last inserts, va and pa, newest at wc_log_at. */
     uint64_t wc_log[8], wc_log_pa[8];
     uint32_t wc_log_at;
