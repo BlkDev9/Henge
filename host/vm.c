@@ -205,6 +205,12 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         }
         for (int i = 0; i < ncpus; i++)
             fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx\n", i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site);
+        { /* Which translated block owns the code it is running (its slow path may run past its end). */
+            HvBlock *blk = hv_block_at(&m, (uint32_t *)(uintptr_t)pc);
+            if (blk) fprintf(stderr, "  owning block: va %llx flags %x, %u insns, gen %u, code at rx+%llx, pc is rx%+lld into it\n",
+                             (unsigned long long)blk->va, blk->flags, blk->ninsns, blk->jit_gen,
+                             (unsigned long long)((uint64_t)(uintptr_t)blk->code - rx), (long long)((int64_t)(pc - (uint64_t)(uintptr_t)blk->code)));
+        }
         if (in_rx) { /* the code it ran up to here, as it stands */
             uint64_t from = pc - 0x300 < rx ? rx : pc - 0x300;
             fprintf(stderr, "  words from rx+%llx:", (unsigned long long)(from - rx));
@@ -234,8 +240,8 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 shown++;
             }
         }
-        if (!in_rx || pc >= rx + used) {
-            /* Who branches there? */
+        { /* Who branches there? Runs even when the pc is inside the used region:
+             the words a slow path ran past are literal-pool data within it. */
             const uint32_t *w = (const uint32_t *)(uintptr_t)rx;
             int found = 0;
             uint64_t words = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
