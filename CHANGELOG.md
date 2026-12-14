@@ -12,6 +12,30 @@ Every change keeps its original author in the git history.
 - `HV_DT_FIXUP=0` (or `off`) turns the whole tree pass off for a boot (the log says so), so a guest that still stops with the pass off shows the fault is not in the tree. The default stays on.
 - `tests/test_dt_fixup.c` gains a check that a short slot behind a non-zero byte keeps its size and takes a cut prefix, and that the same slot grows when the slack is all zero.
 
+### The picture steps back less while typing, and its corners follow the device
+- With the on-screen keyboard up in landscape, the Mac picture now steps back to 0.95 of
+  its size, not 0.9 (`SessionView`'s landscape layout): it stays bigger under the
+  controls.
+- The picture keeps the rounded corners it wears upright, and they scale with it. The
+  corner is now one value in `Layout`, shared by the picture's clip, its hairline and
+  the portrait tool row's cut-out, so the three can never disagree. Edge to edge it stays
+  square, as before. Pulled in from the edge — the typing step-back, or the turn from
+  landscape to portrait — the corner is concentric with the device border: the host
+  corner (the 15 pt of the upright picture) less the pull-in past the strip the picture
+  must stay out of, at least that pull-in itself.
+
+### What is being typed shows big while the keyboard is up
+- While the on-screen keyboard is up, the corner popup that showed the zoom map now shows
+  a magnified piece of the Mac's screen around its pointer instead, so the text in the
+  field can be read while typing (`SessionView`'s typing loupe). It takes the popup's own
+  shape and place, is fed by the same small screen snapshot the map uses, and goes away
+  when the keyboard goes away. Zooming in hides it: there the whole screen is already big,
+  and the map takes the corner back.
+- The piece is centred on the Mac's pointer, held inside the screen's edges, so the caret
+  stays in the picture at a corner too. It is the pointer that is shown, not the text
+  caret: Henge does not know where the caret is, only where the pointer is, so after a
+  click the pointer must be moved into the field for the loupe to look at what is typed.
+
 ### The account hook no longer trusts a stale process offset, and reshaped kernels match more carefully
 - The process-name offset found by the first routed caller was cached for the whole boot and never re-checked. A first scan over the wrong buffer (or a short read) then misrouted every later caller, `akd` included, until the machine restarted. The hook now checks the cached offset against each caller's own name fields, forgets it when they do not fit, and scans the caller again; it also requires the process it reads to be a kernel address. The relaxed matcher for a reshaped handler now refuses a `vmm-present` pair when a later `ADRP x0` in the same window builds a different key, so the string name from earlier code in the window cannot claim the site.
 - `HV_LEGACY_VMM=0` turns the hook off for a boot (the log says so), for the one-knob test of a guest that stops with it on. The default stays on.
