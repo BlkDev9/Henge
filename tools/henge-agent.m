@@ -52,7 +52,7 @@ static void hengeLog(NSString *format, ...) {
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"Henge sharing: %@", message);
+    NSLog(@"Henge Helper: %@", message);
     if (!helperDirectory) return;
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *path = [helperDirectory stringByAppendingPathComponent:@"helper.log"];
@@ -96,7 +96,7 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         int error = errno;
         if (atomic_exchange(&lastConnectionError, error) != error)
-            NSLog(@"Henge sharing connection failed: %d (%s)", error, strerror(error));
+            NSLog(@"Henge Helper connection failed: %d (%s)", error, strerror(error));
         close(fd);
         return nil;
     }
@@ -324,7 +324,7 @@ int main(void) {
         [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [application finishLaunching];
         // The optional companion binds USB touch to the display and encodes
-        // contact lifecycles. Old guests keep the original sharing helper.
+        // contact lifecycles. Old guests keep the original Henge Helper.
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
         helperDirectory = directory;

@@ -25,13 +25,13 @@ open('build/install.sh', 'w', encoding='utf-8').write(text)
 home = '/Users/test'
 d = home + '/Library/Application Support/Henge'
 
-# The script writes one plist: the sharing helper's, which runs the helper itself -- in its
+# The script writes one plist: Henge Helper's, which runs the helper itself -- in its
 # bundle when that verifies -- rather than a shell around it. A shell there is what put an item
 # called "sh" in General > Login Items, so the shell wrapper must not come back.
 at = text.index('<key>Label</key><string>com.henge.agent</string>')
 plist = text[text.rindex('<?xml', 0, at):text.index('</plist>', at) + len('</plist>')]
 program = plist.split('<key>ProgramArguments</key><array><string>', 1)[1].split('</string>', 1)[0]
-plist = plist.replace('$PROG', d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent')
+plist = plist.replace('$PROG', d + '/Henge Helper.app/Contents/MacOS/henge-agent')
 loaded = plistlib.loads(plist.encode())
 
 print('install.sh bytes:', len(text))
@@ -39,7 +39,7 @@ print('login item program:', program)
 print('plist Label:', loaded['Label'])
 print('plist ProgramArguments:', loaded['ProgramArguments'])
 assert program == '$PROG', 'the login item does not run the helper it resolved'
-assert loaded['ProgramArguments'] == [d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent']
+assert loaded['ProgramArguments'] == [d + '/Henge Helper.app/Contents/MacOS/henge-agent']
 assert loaded['KeepAlive'] == {'SuccessfulExit': False} and loaded['RunAtLoad'] is True
 assert loaded['LimitLoadToSessionType'] == 'Aqua'
 assert '/bin/sh' not in program, 'a shell wrapper is back in front of the helper'
@@ -48,9 +48,9 @@ assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapp
 assert 'cat > "$W"' not in text, 'the wrapper script is written again'
 # The set up says whether launchd owns the helper, which is what makes it start with the Mac.
 assert 'ps -o ppid=' in text and 'login item' in text
-# Henge Helper, the menu bar app an earlier build installed, is taken out rather than written: the
-# sharing helper has to be the only clipboard pump, and that app's login item would keep a second
-# one alive. It must not get a plist of its own again.
+# The old menu bar app, also called Henge Helper, from an earlier build is taken out rather than
+# written: Henge Helper (in Application Support) has to be the only clipboard pump, and that app's
+# login item would keep a second one alive. It must not get a plist of its own again.
 assert 'launchctl bootout "gui/$(id -u)/com.henge.helper"' in text
 assert 'rm -rf "$HOME/Applications/Henge Helper.app"' in text
 assert '<key>Label</key><string>com.henge.helper</string>' not in text, 'the menu bar app is installed again'

@@ -1017,7 +1017,7 @@ struct SessionView: View {
                     }
                     Text(helperRunning
                          ? "Put files in Files, Henge, Shared to see them in the Henge folder in this Mac's home folder. What you copy on the Mac is copied here too, and the paste button pastes from here into the Mac."
-                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand).")
+                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about Henge Helper and local networks, choose Allow. Henge Helper is required for native touch to work on macOS 27 guests. It types \(Sharing.setUpCommand).")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
                     Text("What you copy on this iPad goes to the Mac's clipboard too. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")

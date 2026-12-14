@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The sharing helper is now Henge Helper, and its description says macOS 27 native touch needs it
+- The guest helper that mounts the shared folder, follows the clipboard and supervises the
+  touch companion was `Henge Sharing Agent.app`. It is now `Henge Helper.app`
+  (`tools/package_native_touch.py`: bundle name `Henge Helper`, bundle id `dev.henge.helper`),
+  and the install script in `host/share.c` installs, starts and finds it under that name. The
+  script still ends a leftover `Henge Sharing Agent.app` process and removes that bundle on
+  update, and still uses the loose `henge-agent` binary when the bundle does not verify. The
+  `--sharing-binary` packager flag is kept as an alias for `--helper-binary`.
+- Its Local Network description now ends: "Henge Helper is required for native touch to work
+  on macOS 27 guests." The same sentence is in the native-touch note in Settings, the Sharing
+  note in Details, the README and `docs/native-touch.md`. The old menu bar app an earlier build
+  installed in ~/Applications was also called Henge Helper; the install script still removes
+  that app and its `com.henge.helper` login item, so only the Application Support bundle remains.
+- `tools/check_install_script.py` passes with the new bundle path.
+
 ### A swap's hero title changes unseen, and its minimized title blurs in
 - The hero's title and summary cut over at the tap of a swap, long before the flying
   pictures were near them: `MacHero.leaving` held the leaving Mac until `swapProgress`
