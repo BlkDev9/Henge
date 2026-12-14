@@ -477,21 +477,23 @@ static void a_prop_bytes(const char *name, const uint8_t *value, uint32_t size) 
    the firmware made up. */
 static void build_identity_adt(void) {
     static const uint8_t stale[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    static const uint8_t stale_rom[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01}; /* the firmware's placeholder */
     apos = 0;
     memset(adt, 0, sizeof adt);
-    a_u32(4); /* root: four properties */
+    a_u32(5); /* root: five properties */
     a_u32(1); /* one child */
     a_prop("serial-number", "C02XXXXXXXXX\0", 13);
     a_prop("mlb-serial-number", "C0212345678901234\0", 18);
     a_prop("model-number", "Z0000000000\0", 12);
     a_prop_bytes("system-id", stale, 16);
+    a_prop_bytes("rom", stale_rom, 6);
     a_u32(1);
     a_u32(0);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
 }
 
 static void test_identity_props(void) {
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42}; /* not the firmware's placeholder */
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x1234, mac, NULL);
     build_identity_adt();
@@ -502,6 +504,7 @@ static void test_identity_props(void) {
     CHECK(memmem(adt, apos, id.mlb, 17));
     CHECK(memmem(adt, apos, id.model_number, 11)); /* the model number, where the tree had a slot */
     CHECK(memmem(adt, apos, id.uuid, 16));
+    CHECK(memmem(adt, apos, id.rom, 6)); /* the ROM, where the tree had a six-byte slot */
     CHECK(!memmem(adt, apos, "C02XXXXXXXXX", 12));
     CHECK(!memmem(adt, apos, "C0212345678901234", 17));
     CHECK(!memmem(adt, apos, "Z0000000000", 11));
@@ -682,6 +685,7 @@ static void b_prop_bytes(const char *name, const uint8_t *value, uint32_t size) 
 
 static void b_vmapple_identity(const char *product_name) {
     static const uint8_t stale[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    static const uint8_t stale_rom[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01}; /* the firmware's placeholder */
     b_reset();
     b_begin("");
     b_prop("model", "VirtualMac2,1");
@@ -689,6 +693,7 @@ static void b_vmapple_identity(const char *product_name) {
     b_prop("mlb-serial-number", "C0212345678901234"); /* eighteen */
     b_prop("model-number", "Z0000000000");            /* twelve */
     b_prop_bytes("system-id", stale, 16);
+    b_prop_bytes("rom", stale_rom, 6);
     b_begin("product");
     b_prop("product-name", product_name);
     b_end();
@@ -746,17 +751,18 @@ static void test_fdt_chosen_over_profile(void) {
 }
 
 static void test_identity_fdt(void) {
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42}; /* not the firmware's placeholder */
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x777, mac, NULL);
     b_vmapple_identity("Apple Virtual Machine 1");
     hv_dt_fixup_set_identity(&id);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL, NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 4); /* serial, board serial, model number, system-id */
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 5); /* serial, board serial, model number, system-id, rom */
     CHECK(memmem(blob, get32(blob + 4), id.serial, strlen(id.serial)));
     CHECK(memmem(blob, get32(blob + 4), id.mlb, 17));
     CHECK(memmem(blob, get32(blob + 4), id.model_number, 11));
     CHECK(memmem(blob, get32(blob + 4), id.uuid, 16));
+    CHECK(memmem(blob, get32(blob + 4), id.rom, 6)); /* the ROM, where the tree had a six-byte slot */
     CHECK(!memmem(blob, get32(blob + 4), "C02XXXXXXXXX", 12));
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* held */
 }

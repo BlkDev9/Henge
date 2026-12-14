@@ -352,6 +352,17 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;
     }
+    /* ROM: the primary interface's address, six raw bytes. It is the NIC's own
+       address (hv_platform_from_ecid stores the MAC vm.c gives the NIC), so the
+       tree and the card report one address instead of two: the firmware's ROM
+       is a locally administered placeholder the same on every virtual Mac,
+       while the card reports this Mac's. An all-zero ROM (an identity built
+       without a MAC) is not written over the firmware's. */
+    if (!strcmp(name, "rom") && len == 6 && memcmp(data, identity.rom, 6) &&
+        (identity.rom[0] | identity.rom[1] | identity.rom[2] | identity.rom[3] | identity.rom[4] | identity.rom[5])) {
+        memcpy(data, identity.rom, 6);
+        return 1;
+    }
     return 0;
 }
 
@@ -542,7 +553,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         if (size > avail - off) return;
         static const char *wanted[] = {"model", "target-type", "sub-product-type", "fdr-product-type",
                                        "product-name", "product-soc-name", "serial-number",
-                                       "mlb-serial-number", "model-number", "system-id"};
+                                       "mlb-serial-number", "model-number", "system-id", "rom"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
             char value[40];
