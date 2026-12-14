@@ -54,6 +54,7 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
+    @State private var isPortrait = false
     /// The keyboard is up because a text field in the Mac took the text, not because the person
     /// pressed the button: only that one goes away by itself when the field lets go.
     @State private var typingFromFocus = false
@@ -262,8 +263,10 @@ struct SessionView: View {
             }
             .onAppear {
                 shown = layout.shown
+                isPortrait = full.width <= full.height
                 AbsolutePointer.screen = display.isExternal ? nil : layout.screen
             }
+            .onChange(of: full) { _ in isPortrait = full.width <= full.height }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
             .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
@@ -601,8 +604,9 @@ struct SessionView: View {
 
     /// The typing loupe is up: the keyboard is up, the screen is not already zoomed in
     /// (there the whole screen is big, and a loupe would say nothing new), the Mac is
-    /// running and its screen is the one on this device.
-    private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal }
+    /// running and its screen is the one on this device. It stays in landscape only:
+    /// in portrait the picture already fills the width and a loupe says nothing new.
+    private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal && !isPortrait }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
