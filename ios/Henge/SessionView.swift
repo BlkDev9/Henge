@@ -1149,7 +1149,7 @@ struct SessionView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.page)
+            .background(Desk.detailsPage)
             .deskClearBar()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
