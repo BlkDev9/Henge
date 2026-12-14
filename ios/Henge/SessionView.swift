@@ -54,6 +54,9 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
+    /// The keyboard is up because a text field in the Mac took the text, not because the person
+    /// pressed the button: only that one goes away by itself when the field lets go.
+    @State private var typingFromFocus = false
     @State private var zoomed = false
     @State private var showDetails = false
     @State private var controlsHidden = false
@@ -234,6 +237,20 @@ struct SessionView: View {
                 }
                 if !controlsHidden { hideControls() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: Sharing.keyboardFocus)) { note in
+                // Henge Input in the Mac says when a text field takes the text: the keyboard comes
+                // up on its own, and goes when the field lets go. A keyboard the person opened
+                // stays theirs: only one focus opened is closed this way.
+                guard let focused = note.userInfo?["text"] as? Bool, !zoomed else { return }
+                if focused {
+                    guard !typing else { return }
+                    typing = true
+                    typingFromFocus = true
+                } else if typingFromFocus {
+                    typing = false
+                }
+            }
+            .onChange(of: typing) { if !$0 { typingFromFocus = false } }
             .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
             .onContinuousHover(coordinateSpace: .local) { phase in
                 if case .active(let p) = phase { AbsolutePointer.move(to: p) }
@@ -622,14 +639,18 @@ struct SessionView: View {
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
-                // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
+                // Room to keep the controls off the Mac's menu bar.
                 let bar: CGFloat = 62
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height
                 // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
                 let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
-                let height = max(min(room, (full.width - side) / aspect), 200)
+                let rest = max(min(full.height, (full.width - side) / aspect), 200)
+                // While the keyboard is up the Mac keeps its size: it steps back to 0.9 of
+                // it and stays under the controls, and the keyboard lies over its lower
+                // part. Fitting the picture above the keyboard shrank the whole Mac to a
+                // stamp, and the guest was unreadable for as long as typing lasted.
+                let height = typing ? rest * 0.9 : rest
                 let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - height) / 2
+                let y = typing ? insets.top + bar : (full.height - rest) / 2
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
@@ -696,7 +717,7 @@ struct SessionView: View {
                         HStack {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             Spacer()
-                            tool("keyboard", "Keyboard") { typing = true }
+                            tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
                             if pasteAvailable {
                                 Spacer()
                                 pasteTool
@@ -852,7 +873,7 @@ struct SessionView: View {
         let top = layout.insets.top + (landscape ? 8 : 6)
         let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
-            tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
+            tool("keyboard", "Keyboard", tint: .white) { typingFromFocus = false; typing.toggle() }
             // Only while there is something to paste: the disc is the app's own now, and
             // without the gate a clipboard with nothing in it left a dead disc behind
             // (the system button, which used to hide itself, is invisible under it).
@@ -970,79 +991,171 @@ struct SessionView: View {
     }
     private var pauseMessage: String { "\(pauseError ?? ""). The Mac keeps running." }
 
-    /// The Details sheet's numbers. Conversions, a conditional and String(format:) inside a LabeledContent value are
-    /// the same shape, so each one is computed here and the labels only read a String.
+    /// The Details sheet's numbers. Conversions, conditionals and String(format:) in a row value are
+    /// the same shape, so each one is computed here and the rows only read a String.
     private var cpusOnText: String { "\(cpusOn) of \(bootCPUs > 0 ? bootCPUs : cpus)" }
     private var blocksText: String { String(format: "%.1f M/s", blocksPerSecond / 1e6) }
     private var upText: String { "\(Int(Date().timeIntervalSince(started))) s" }
     private var brightnessText: String { "\(Int(screenBrightness * 100))%" }
+    private var scrollSpeedText: String { String(format: "%.1f×", scrollSpeed) }
+    private var networkText: String { "\(framesOut) out · \(framesIn) in" }
 
     private var details: some View {
         NavigationStack {
-            List {
-                Section(phase) {
-                    LabeledContent("CPUs on", value: cpusOnText)
-                    LabeledContent("Temperature", value: Self.thermalLabel(thermalState))
-                    LabeledContent("Translated blocks", value: blocksText)
-                    LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
-                    LabeledContent("Up", value: upText)
-                }
-                Section("Display") {
-                    Toggle("Color matching", isOn: $matchScreenColors)
-                    LabeledContent("Brightness", value: brightnessText)
-                    Slider(value: $screenBrightness, in: 0.4...1)
-                    Text("Brightness dims only the Mac's screen.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Pointer") {
-                    Picker("Size", selection: $cursorScale) {
-                        Text("1×").tag(1)
-                        Text("2×").tag(2)
-                        Text("3×").tag(3)
+            ScrollView {
+                VStack(spacing: 0) {
+                    DeskSubtitle("Details")
+
+                    DeskHeading(phase)
+                    VStack(spacing: 0) {
+                        SettingsValueRow(title: "CPUs on", value: cpusOnText)
+                        SettingsDivider()
+                        SettingsValueRow(title: "Device temperature", value: Self.thermalLabel(thermalState))
+                        SettingsDivider()
+                        SettingsValueRow(title: "Translated code", value: blocksText)
+                        SettingsDivider()
+                        SettingsValueRow(title: "Network", value: networkText)
+                        SettingsDivider()
+                        SettingsValueRow(title: "Running time", value: upText)
                     }
-                    .pickerStyle(.segmented)
-                    Toggle("Sharp edges", isOn: $sharpCursor)
-                    if Device.isPad { HardwareScrollPicker() }
-                    LabeledContent("Scroll speed", value: String(format: "%.1f×", scrollSpeed))
-                    Slider(value: $scrollSpeed, in: 0.1...1.5)
-                    Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Sharing") {
-                    LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
-                    if !helperRunning {
-                        Button("Type the Set Up Command") {
-                            typeDetailsCommand(Sharing.setUpCommand)
+                    .deskCard()
+
+                    DeskHeading("Display")
+                    VStack(spacing: 0) {
+                        Toggle("Color matching", isOn: $matchScreenColors)
+                            .font(.system(size: 16))
+                            .settingsRow()
+                        SettingsDivider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                SettingsRowTitle("Brightness")
+                                Spacer()
+                                Text(brightnessText)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(Desk.dim)
+                            }
+                            Slider(value: $screenBrightness, in: 0.4...1)
                         }
+                        .settingsRow()
+                        SettingsNote("Dims the Mac's screen only.")
                     }
-                    Text(helperRunning
-                         ? "Put files in Files, Henge, Shared to see them in the Henge folder in this Mac's home folder. What you copy on the Mac is copied here too, and the paste button pastes from here into the Mac."
-                         : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about Henge Helper and local networks, choose Allow. Henge Helper is required for native touch to work on macOS 27 guests. It types \(Sharing.setUpCommand).")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
-                    Text("What you copy on this iPad goes to the Mac's clipboard too. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                }
-                Section("Apple Account") {
-                    Button("Fix Apple Sign In") {
-                        typeDetailsCommand(Sharing.fixSignInCommand)
-                    }
-                    Text("Sign-in failing with a verification error: open Terminal on the Mac, tap this, then press Return and type the account password. It clears the account's cached identity and restarts the account processes, then sign in again.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Log") {
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(log.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                    .deskCard()
+
+                    DeskHeading("Pointer")
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            SettingsRowTitle("Pointer size")
+                            Picker("Pointer size", selection: $cursorScale) {
+                                Text("1×").tag(1)
+                                Text("2×").tag(2)
+                                Text("3×").tag(3)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
                         }
+                        .settingsRow()
+                        SettingsDivider()
+                        Toggle("Sharp edges", isOn: $sharpCursor)
+                            .font(.system(size: 16))
+                            .settingsRow()
+                        if Device.isPad {
+                            SettingsDivider()
+                            HardwareScrollPicker()
+                                .font(.system(size: 16))
+                                .settingsRow()
+                        }
+                        SettingsDivider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                SettingsRowTitle("Scroll speed")
+                                Spacer()
+                                Text(scrollSpeedText)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(Desk.dim)
+                            }
+                            Slider(value: $scrollSpeed, in: 0.1...1.5)
+                        }
+                        .settingsRow()
+                        SettingsNote("Bigger can look blurry. 1× is sharpest on iPad. Scroll speed applies right away.")
                     }
+                    .deskCard()
+
+                    DeskHeading("Sharing")
+                    VStack(spacing: 0) {
+                        SettingsValueRow(title: "Helper", value: helperRunning ? "On" : "Not set up")
+                        SettingsDivider()
+                        if !helperRunning {
+                            SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Henge Helper and local networks. Henge Helper is required for native touch to work on macOS 27 guests.")
+                            Button("Paste command") {
+                                typeDetailsCommand(Sharing.setUpCommand)
+                            }
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Desk.accentLight)
+                            .settingsRow()
+                            .contentShape(Rectangle())
+                        } else {
+                            SettingsNote("Files in Files › Henge › Shared appear on the Mac. The clipboard syncs both ways.")
+                        }
+                        SettingsDivider()
+                        Toggle("Send my copies to the Mac", isOn: $sendCopies)
+                            .font(.system(size: 16))
+                            .settingsRow()
+                        SettingsNote("iPadOS may ask each time Henge reads a copy from another app. To stop the questions, allow Paste from Other Apps in Settings › Apps › Henge.")
+                        SettingsDivider()
+                        Button("Open Henge in Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .settingsRow()
+                        .contentShape(Rectangle())
+                    }
+                    .deskCard()
+
+                    DeskHeading("Apple Account")
+                    VStack(spacing: 0) {
+                        Button("Fix Apple Sign-In") {
+                            typeDetailsCommand(Sharing.fixSignInCommand)
+                        }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .settingsRow()
+                        .contentShape(Rectangle())
+                        SettingsNote("For sign-in errors. In Terminal on the Mac: tap this, press Return, then enter your password.")
+                    }
+                    .deskCard()
+
+                    DeskHeading("Recent Log")
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if log.isEmpty {
+                                Text("No log lines yet.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Desk.dim)
+                            }
+                            ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(Desk.dim)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(17)
+                    }
+                    .deskCard()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, Desk.contentTop(pushed: true))
+                .padding(.bottom, 24)
+                .deskColumn()
+            }
+            .background(Desk.page)
+            .deskClearBar()
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showDetails = false }
                 }
             }
-            .navigationTitle("Details")
-            .navigationBarTitleDisplayMode(.inline)
         }
     }
 
@@ -1061,7 +1174,7 @@ struct SessionView: View {
         switch state {
         case .nominal: return "Normal"
         case .fair: return "Warm"
-        case .serious: return "Hot, performance reduced"
+        case .serious: return "Hot"
         case .critical: return "Critical"
         @unknown default: return "Unknown"
         }

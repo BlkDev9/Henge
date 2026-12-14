@@ -38,16 +38,30 @@ print('install.sh bytes:', len(text))
 print('login item program:', program)
 print('plist Label:', loaded['Label'])
 print('plist ProgramArguments:', loaded['ProgramArguments'])
+print('plist AssociatedBundleIdentifiers:', loaded['AssociatedBundleIdentifiers'])
 assert program == '$PROG', 'the login item does not run the helper it resolved'
 assert loaded['ProgramArguments'] == [d + '/Henge Helper.app/Contents/MacOS/henge-agent']
 assert loaded['KeepAlive'] == {'SuccessfulExit': False} and loaded['RunAtLoad'] is True
 assert loaded['LimitLoadToSessionType'] == 'Aqua'
+# macOS keeps the login item's approval against the app it belongs to: the job names the
+# helper's bundle, and the set up registers that bundle with LaunchServices, or the item is
+# a nameless background one that launchd never starts at login.
+assert loaded['AssociatedBundleIdentifiers'] == ['dev.henge.helper'], loaded
+assert 'lsregister -f "$APP"' in text, 'the helper bundle is not registered with LaunchServices'
+assert 'APP="$D/Henge Helper.app"' in text
 assert '/bin/sh' not in program, 'a shell wrapper is back in front of the helper'
 # The old wrapper is removed from a Mac that still has one, and nothing writes it again.
 assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapper is left behind'
 assert 'cat > "$W"' not in text, 'the wrapper script is written again'
 # The set up says whether launchd owns the helper, which is what makes it start with the Mac.
 assert 'ps -o ppid=' in text and 'login item' in text
+# Henge Input, the input method that opens the device's keyboard when a Mac text field takes the
+# text: it goes where macOS reads input methods from, and it is selected there, or it never sees a
+# text field. It must be the same binary, from the same archive.
+assert '"$HOME/Library/Input Methods"' in text
+assert 'cp -R "$D/Henge Input.app" "$IM/Henge Input.app"' in text
+assert 'henge-input" --enable' in text
+assert 'mv "$T/Henge Input.app" "$D/Henge Input.app"' in text
 # The old menu bar app, also called Henge Helper, from an earlier build is taken out rather than
 # written: Henge Helper (in Application Support) has to be the only clipboard pump, and that app's
 # login item would keep a second one alive. It must not get a plist of its own again.

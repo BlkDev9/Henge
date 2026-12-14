@@ -137,6 +137,15 @@ int main(void) {
     check("layout taken once", hv_share_take_keyboard_layout() == NULL);
     check("overlong layout refused", http("PUT", "/.henge/keyboard", NULL, "com.apple.keylayout.US\0x", 24, NULL, 0, NULL, NULL) == 400);
 
+    /* The focus Henge's input method in the Mac reports: stored, taken once, and only 1 or 0. */
+    check("no focus yet", hv_share_take_keyboard_focus() == -1);
+    check("focus posted", http("PUT", "/.henge/focus", "X-Henge-Helper: 1.test\r\n", "1", 1, NULL, 0, NULL, NULL) == 204);
+    check("focus taken", hv_share_take_keyboard_focus() == 1);
+    check("focus taken once", hv_share_take_keyboard_focus() == -1);
+    check("focus let go posted", http("POST", "/.henge/focus", NULL, "0", 1, NULL, 0, NULL, NULL) == 204);
+    check("focus let go taken", hv_share_take_keyboard_focus() == 0);
+    check("bad focus refused", http("PUT", "/.henge/focus", NULL, "2", 1, NULL, 0, NULL, NULL) == 400);
+
     /* The install script: Henge Helper, started at login, and no old menu bar app. The login
        item runs the helper itself (macOS lists an item under the program it runs, so a shell
        there is an item called "sh"), and the old shell wrapper is removed. */

@@ -55,6 +55,11 @@ enum Sharing {
     /// still bring them back.
     static let autoHideKey = "henge.controls.autoHideWithHelper"
     static let controlsRequest = Notification.Name("henge.sharing.controlsRequest") /* userInfo["hidden"]: Bool */
+    /// A text field in the Mac took the text, or let it go, as Henge Input reports it
+    /// (`/.henge/focus`). The session opens the on-screen keyboard on the first and hides it on the
+    /// second; the keyboard button still does both by hand. No report arrives while Henge Input is
+    /// not the Mac's input source, and nothing breaks then.
+    static let keyboardFocus = Notification.Name("henge.sharing.keyboardFocus") /* userInfo["text"]: Bool */
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
 
     /// The layout the guest's own input source belongs to, as the helper reports it
@@ -124,6 +129,10 @@ enum Sharing {
                     HengeLog.log("sharing", "the Mac's input source is \(reported): no offered layout matches, Automatic stands down to US")
                     guestKeyboardLayout = nil
                 }
+            }
+            let focus = henge_share_take_keyboard_focus()
+            if focus >= 0 {
+                NotificationCenter.default.post(name: keyboardFocus, object: nil, userInfo: ["text": focus == 1])
             }
             if asked & 2 != 0 { requestControls(hidden: false) }
             if asked & 4 != 0 { requestControls(hidden: true) }

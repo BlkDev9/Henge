@@ -56,6 +56,16 @@ login ever again. Exiting non-zero lets `KeepAlive` reschedule it, and it
 then finds the lock free (or another live holder, and tries again after
 `ThrottleInterval`).
 
+The item belongs to the app, not only to the job: the set up command registers
+`Henge Helper.app` with LaunchServices, and the plist names the bundle in
+`AssociatedBundleIdentifiers` (`dev.henge.helper`). macOS keeps a login item's approval
+against the app an item belongs to, so a job whose program was only a loose file in
+`~/Library/Application Support/Henge` was a nameless background item: Login Items showed it,
+and launchd started nothing at the next login.
+
+The touch helper has no login item of its own: Henge Helper starts it and feeds it, so
+one item starts both.
+
 A helper update replaces the bundle's contents without changing its path, so the login item
 keeps pointing at a file that exists. The command also removes the old menu bar app of the same name that an earlier build
 installed, and its login item: Henge Helper is the only helper
@@ -210,7 +220,16 @@ The installer delivers two normally signed, unentitled bundles:
   launches it and restarts it when it exits; it no longer forwards anything for it.
   The companion's bundle declares the Local Network purpose, so macOS asks once.
 
-Both bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
+A third bundle, **Henge Input.app**, holds the same binary as Henge Helper,
+run as an input method. macOS tells an input method when a text field takes the text
+and when it lets go (`activateServer:` and `deactivateServer:`), which no other part
+of the Mac may learn without Accessibility permission; the method passes every key on
+untouched and reports the change to Henge at `/.henge/focus`, and Henge opens its
+on-screen keyboard to match. The installer copies it to `~/Library/Input Methods` and
+runs it with `--enable` to register and select it. It reports only while it is the
+Mac's input source; if the Mac refuses it, the keyboard button still works.
+
+All the bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before
 replacing helpers and keeps a previously installed Henge Helper bundle as a fallback
 if an update fails.
