@@ -40,7 +40,8 @@ static size_t serial_value(char c) {
 /* The Macs a Henge Mac can credibly claim to be: models macOS recognises, desktops only (see
    above), each with the product name and chip its System Information shows. A profile is picked
    from the ECID, so a machine keeps the same Mac across boots; the identifiers fit the firmware's
-   model slot (`host/dt_fixup.c` refuses longer ones). */
+   thirteen-character model slot, and the product names are Apple's own however long they are
+   (see the note above chosen_profiles). */
 typedef struct {
     const char *model, *product_name, *soc_name, *board_id;
     int has_screen; /* the machine has its own display: iMac, MacBook Pro; not Mac mini, Mac Studio */
@@ -75,25 +76,39 @@ static const MacProfile profiles[] = {
    Pro 14-inch Mac17,9 is J714sap, the M2 Airs j413ap and j415ap, the 13-inch Pro j493ap, the
    M2 14- and 16-inch Pros j414cap/j414sap and j416cap/j416sap). Mac17,13 is the 2026 14-inch
    PROLED XDR M5 Pro, and its own tree (`DeviceTree.k114sap` in macOS 27.2.1) names the board
-   K114sAP -- not the notched 2025 J714sap it carried before, which is a different machine. */
+   K114sAP -- not the notched 2025 J714sap it carried before, which is a different machine.
+
+   What Apple names these machines, measured, not guessed: the real trees in the macOS 27.2
+   restore image (DeviceTree.j413ap &c., fetched with tools/kcfetch.py and decoded with
+   tools/dtdec + tools/dtnames.py) carry the full marketing name in /product/product-name and
+   macOS shows it verbatim as the About title -- "MacBook Air (M2, 2022)" on Mac14,2,
+   "MacBook Air (15-inch, M2, 2023)" on Mac14,15, "MacBook Pro (13-inch, M2, 2022)" on
+   Mac14,7, "MacBook Pro (14-inch, 2023)" and "(16-inch, 2023)" on Mac14,9/14,5/14,10/14,6
+   (the Pro and Max machines share the name; the chip line differs), "MacBook Neo" on
+   Mac17,5, "MacBook Air (13-inch, M5)" and "(15-inch, M5)" on Mac17,3/17,4, with the SoC
+   names exactly as used here ("Apple M2", "Apple M2 Pro", "Apple M2 Max", "Apple A18 Pro",
+   "Apple M5"). Those names are used whole, however long: a real tree's property is as long
+   as the name needs, and host/dt_fixup.c grows the firmware's twenty-four-byte slot in the
+   trees it can grow (the ADT iBoot builds), leaving the firmware's own where it cannot (an
+   FDT blob, or a bare string with no tree found). Mac17,13's own name was not in that batch,
+   so it keeps the descriptive "MacBook Pro 14-inch" rather than an invented one. */
 static const MacProfile chosen_profiles[] = {
-    {"Mac17,3", "MacBook Air 13-inch (M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
-    {"Mac17,4", "MacBook Air 15-inch (M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
+    {"Mac17,3", "MacBook Air (13-inch, M5)", "Apple M5", "J813ap", 1, 2560, 1664, 256, 166, 190, 60},
+    {"Mac17,4", "MacBook Air (15-inch, M5)", "Apple M5", "J815ap", 1, 2880, 1864, 288, 186, 210, 60},
     {"Mac17,5", "MacBook Neo", "Apple A18 Pro", "J700ap", 1, 2408, 1506, 279, 175, 0, 0},
     {"Mac17,13", "MacBook Pro 14-inch", "Apple M5 Pro", "K114sAP", 1, 3024, 1986, 302, 198, 118, 80},
     /* The M2 generation: identifiers, product names and target-types from libirecovery's
        table; panels from Apple's tech specs, the 14- and 16-inch Pros the same ones
-       Mac16,7's notch was measured on. The product names fit the 23-character slot the
-       firmware's tree patches (`host/dt_fixup.c` refuses longer ones), so the 14- and
-       16-inch Pros drop "-inch" to name the chip: the config region and the tree carry
-       the full chip name ("Apple M2 Pro") beside it. */
-    {"Mac14,2", "MacBook Air 13-inch M2", "Apple M2", "J413ap", 1, 2560, 1664, 290, 189, 326, 64},
-    {"Mac14,15", "MacBook Air 15-inch M2", "Apple M2", "J415ap", 1, 2880, 1864, 327, 211, 326, 64},
-    {"Mac14,7", "MacBook Pro 13-inch M2", "Apple M2", "J493ap", 1, 2560, 1600, 286, 179, 0, 0},
-    {"Mac14,9", "MacBook Pro 14 M2 Pro", "Apple M2 Pro", "J414sap", 1, 3024, 1964, 302, 196, 370, 64},
-    {"Mac14,5", "MacBook Pro 14 M2 Max", "Apple M2 Max", "J414cap", 1, 3024, 1964, 302, 196, 370, 64},
-    {"Mac14,10", "MacBook Pro 16 M2 Pro", "Apple M2 Pro", "J416sap", 1, 3456, 2234, 345, 223, 370, 64},
-    {"Mac14,6", "MacBook Pro 16 M2 Max", "Apple M2 Max", "J416cap", 1, 3456, 2234, 345, 223, 370, 64},
+       Mac16,7's notch was measured on. The names are Apple's own, as the trees in that
+       restore image carry them; the Pro and Max machines of a size share one, and the chip
+       line beside it is what tells them apart. */
+    {"Mac14,2", "MacBook Air (M2, 2022)", "Apple M2", "J413ap", 1, 2560, 1664, 290, 189, 326, 64},
+    {"Mac14,15", "MacBook Air (15-inch, M2, 2023)", "Apple M2", "J415ap", 1, 2880, 1864, 327, 211, 326, 64},
+    {"Mac14,7", "MacBook Pro (13-inch, M2, 2022)", "Apple M2", "J493ap", 1, 2560, 1600, 286, 179, 0, 0},
+    {"Mac14,9", "MacBook Pro (14-inch, 2023)", "Apple M2 Pro", "J414sap", 1, 3024, 1964, 302, 196, 370, 64},
+    {"Mac14,5", "MacBook Pro (14-inch, 2023)", "Apple M2 Max", "J414cap", 1, 3024, 1964, 302, 196, 370, 64},
+    {"Mac14,10", "MacBook Pro (16-inch, 2023)", "Apple M2 Pro", "J416sap", 1, 3456, 2234, 345, 223, 370, 64},
+    {"Mac14,6", "MacBook Pro (16-inch, 2023)", "Apple M2 Max", "J416cap", 1, 3456, 2234, 345, 223, 370, 64},
 };
 
 /* Apple's registered OUIs, the ones its Macs' Ethernet addresses start with. */

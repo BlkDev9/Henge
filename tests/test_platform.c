@@ -143,8 +143,28 @@ static void test_model_choice(void) {
     CHECK(!strcmp(id.model, "Mac17,5"));
     CHECK(!strcmp(id.product_name, "MacBook Neo")); /* the Neo is not a Pro: its own name */
     CHECK(!strcmp(id.soc_name, "Apple A18 Pro")); /* and not an M5: the Neo ships with an A18 Pro */
+    /* Apple's names whole, past the firmware's twenty-three-character slot: the fixup grows
+       the slot in the trees it can grow, so nothing here is cut to fit. */
+    CHECK(hv_platform_model(&id, "Mac14,15"));
+    CHECK(!strcmp(id.product_name, "MacBook Air (15-inch, M2, 2023)"));
+    CHECK(hv_platform_model(&id, "Mac14,7"));
+    CHECK(!strcmp(id.product_name, "MacBook Pro (13-inch, M2, 2022)"));
+    CHECK(hv_platform_model(&id, "Mac14,10"));
+    CHECK(!strcmp(id.product_name, "MacBook Pro (16-inch, 2023)"));
+    CHECK(hv_platform_model(&id, "Mac17,3"));
+    CHECK(!strcmp(id.product_name, "MacBook Air (13-inch, M5)"));
+    /* Every model the picker offers keeps its name whole: the identity's slot has room for
+       the longest, and the fixup writes what the identity holds. */
+    static const char *const every[] = {"Mac13,1", "Macmini9,1", "iMac21,1", "Mac17,3", "Mac17,4",
+                                        "Mac17,5", "Mac17,13", "Mac14,2", "Mac14,15", "Mac14,7",
+                                        "Mac14,9", "Mac14,5", "Mac14,10", "Mac14,6"};
+    for (size_t i = 0; i < sizeof every / sizeof every[0]; i++) {
+        CHECK(hv_platform_model(&id, every[i]));
+        CHECK(strlen(id.product_name) <= 39); /* what host/dt_fixup.c writes in one go */
+        CHECK(strlen(id.model) <= 12);
+    }
     CHECK(hv_platform_model(&id, "Mac14,2"));
-    CHECK(!strcmp(id.product_name, "MacBook Air 13-inch M2")); /* fits the 23-character name slot */
+    CHECK(!strcmp(id.product_name, "MacBook Air (M2, 2022)")); /* Apple's own tree's name */
     CHECK(!strcmp(id.board_id, "J413ap")); /* the M2 Air's target-type (libirecovery's table) */
     CHECK(!strcmp(id.soc_name, "Apple M2"));
     CHECK(!strcmp(id.serial, serial)); /* the serial, board serial and UUID do not follow the model */

@@ -250,6 +250,14 @@ tree as it takes iBoot's own fixups. Nothing on disk changes. The tree is found 
 the address `boot_args` names (`DeviceTreeP`, a virtual address: physical is
 vaddr − virtBase + physBase) and by the product-name string itself, re-patched every
 tick until the guest's GPU has drawn — by then the kernel has the tree in its registry.
+The firmware's product-name slot is twenty-three characters, and Apple's own names are
+longer ("MacBook Pro (13-inch, M2, 2022)" is thirty-one, and macOS shows it whole), so a
+name that does not fit grows the slot in the ADT: the rest of the tree moves along behind
+it, the property's size field follows, and where `boot_args` published the tree's length
+that length is republished. The room it may grow into is the same 64 bytes the short serial
+grows by. A tree that cannot grow — an FDT blob, whose properties have no size field to move
+a tail with, or a bare product-name string with no tree found — keeps the firmware's name,
+said once in the log; the ADT the kernel reads carries the whole name either way.
 The tree is Apple's ADT — no FDT magic: nodes of property and child counts, properties
 of a 32-byte name, a size and a value (m1n1's adt.py documents it). The fixup rewrites
 `product-name` and `model` by property name, leaving `compatible` (driver matching)

@@ -27,7 +27,11 @@
 
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
-static char want_name[32], want_model[32], want_soc[32], want_board[16];
+/* want_name holds Apple's own product name, which is longer than the firmware's stock
+   twenty-three characters ("MacBook Pro (13-inch, M2, 2022)" is thirty-one). The longest one
+   the profiles name is 31, and a name past this buffer's end is refused in start() rather
+   than written cut short, so nothing here depends on the stock length. */
+static char want_name[40], want_model[32], want_soc[32], want_board[16];
 /* The model's own panel display identity for /product (set in start from the
    chosen model, via hv_platform_model_display): the cut-out height in points
    (island-notch-location) and whether the panel has one at all. Zero height:
@@ -448,7 +452,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
                                        "mlb-serial-number", "model-number", "system-id"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
-            char value[25];
+            char value[40];
             uint32_t n = 0;
             while (n < size && n < sizeof value - 1 && p[off + n] >= 0x20 && p[off + n] <= 0x7e) {
                 value[n] = (char)p[off + n];
@@ -772,8 +776,15 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     started = last_pass = 0;
     if (!r) return 0;
     if (product_name && *product_name) {
-        if (strlen(product_name) > strlen(STOCK_NAME))
-            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the name slot; leaving it\n", product_name);
+        /* Longer than the firmware's slot is fine, and is what Apple's own names are: where the
+           tree can grow (the ADT iBoot builds -- replace_identity moves the rest of it along
+           and the property's size field follows), the whole name goes in. Where it cannot (an
+           FDT blob, or a bare string with no tree found) the firmware's name stays, said once.
+           Past this buffer there is nothing to write with, so the name is refused rather than
+           cut short: a cut name is a different Mac's. */
+        if (strlen(product_name) > sizeof want_name - 1)
+            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the %u characters the fixup writes; leaving it\n",
+                    product_name, (unsigned)(sizeof want_name - 1));
         else snprintf(want_name, sizeof want_name, "%s", product_name);
     }
     if (model_id && *model_id) {
@@ -1023,7 +1034,9 @@ static void find_boot_args_tree(void) {
    point at a wrapped tree, and the magic may sit at any alignment, so find the
    string itself, then the tree header before it. If the tree parses, both strings
    are rewritten through it; if its format is opaque, the display string is patched
-   in place (safe for product-name; the model identifier is left to a real tree). */
+   in place (safe for product-name; the model identifier is left to a real tree).
+   A bare string has no slot to grow: a name longer than the stock one ends here, and
+   the firmware's own stays. */
 static void patch_name_in_place(uint64_t off) {
     uint32_t sl = (uint32_t)strlen(STOCK_NAME) + 1, n = (uint32_t)strlen(want_name) + 1;
     if (!want_name[0] || n > sl || memcmp(ram + off, STOCK_NAME, sl)) return;

@@ -3,9 +3,11 @@ import Foundation
 /// The host device's identity, and how to report it to a guest macOS so the guest
 /// shows a matching icon. Pure Foundation (no UIKit) so the Mac tests can compile it.
 ///
-/// Identifiers and names: adamawolf/3048717 (definitive) and AppleDB. Names fit the
-/// firmware's 23-character product-name slot, so generation-numbered iPads use their
-/// chip ("iPad Pro 11-inch (M1)"). Anything newer than the table reports its identifier.
+/// Identifiers and names: adamawolf/3048717 (definitive) and AppleDB. The names are the
+/// marketing ones, generation-numbered iPads by their chip ("iPad Pro 11-inch (M1)"), and
+/// they no longer have to fit the firmware's twenty-three-character product-name slot: the
+/// fixup grows that slot where the tree can grow (`host/dt_fixup.c`). Anything newer than the
+/// table reports its identifier.
 enum DeviceIdentity {
     struct Device {
         let name: String

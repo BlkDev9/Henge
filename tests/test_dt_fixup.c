@@ -116,13 +116,29 @@ static void test_name_only(void) {
     CHECK(memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
 }
 
-static void test_too_long(void) {
+/* Apple's names are longer than the firmware's twenty-three-character slot, and the two kinds
+   of tree take them differently: an FDT cannot grow a property in place (no size field to move
+   the tail with), so it keeps the firmware's name -- but the name is offered, not refused, since
+   the ADT copies of the same tree can take it. A name past the fixup's own buffer is refused
+   outright: writing it would cut it, and a cut name is a different Mac's. */
+static void test_long_name(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL, NULL, NULL) == 0); /* nothing fits: nothing to do */
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "MacBook Air (15-inch, M2, 2023)", NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 1);    /* the tree boot_args would name */
+    CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0); /* the slot has no room */
+    CHECK(get32(blob + len_off) == 24);                  /* and it did not move: nothing was written */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0,
+                            "A name far too long for anything the fixup writes", NULL, NULL, NULL) == 0);
+    CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 0);    /* nothing to do: the name was refused */
     CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0);
 }
+
+/* In the ADT iBoot builds, the slot does grow: the value's size follows, the rest of the node
+   moves along behind it, and the properties after it are still found and patched.
+   (Defined with the ADT tests below, where the builders are.) */
+static void test_long_name_grows_the_slot(void);
+
 
 static void test_other_tree(void) {
     b_vmapple("Some Other Machine", NULL);
@@ -263,6 +279,41 @@ static void build_adt(void) {
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
 }
 
+/* Apple's names are longer than the firmware's twenty-four-byte slot, and here the slot grows:
+   the value's size follows, the rest of the node moves along behind it, and the properties
+   after it are still found and patched in their new places. */
+static void test_long_name_grows_the_slot(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);                       /* root: model */
+    a_u32(1);                       /* one child, product */
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(3);                       /* product: its name, the product name, the chip */
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    uint32_t len_off = apos - 24;   /* the value's offset: 32 bytes of name, 4 of size, the value */
+    a_prop("product-soc-name", "Apple M1 (Virtual)\0", 18);
+    uint32_t before = apos;
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (15-inch, M2, 2023)", "Mac14,15", "Apple M2", NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, before) == 1);
+    CHECK(le32t(adt + len_off - 4) == 32);                        /* the slot is thirty-two bytes now */
+    CHECK(memcmp(adt + len_off, "MacBook Air (15-inch, M2, 2023)\0", 32) == 0);
+    CHECK(!memmem(adt, sizeof adt, "Apple Virtual Machine 1", 24));
+    CHECK(memmem(adt, sizeof adt, "Mac14,15", 8));
+    /* The property behind the grown one moved with the tail, and was patched in its new place.
+       Its own slot was wide enough for the chip, so it kept the size the firmware gave it. */
+    const uint8_t *soc = memmem(adt, sizeof adt, "product-soc-name", 16);
+    CHECK(soc != NULL);
+    if (soc) {
+        CHECK(le32t(soc + 32) == 18);
+        CHECK(!memcmp(soc + 36, "Apple M2\0", 9));
+        for (int i = 9; i < 18; i++) CHECK(soc[36 + i] == 0);
+    }
+    hv_dt_fixup_poll();                              /* re-patched every pass, as the real tree is */
+    CHECK(le32t(adt + len_off - 4) == 32);           /* and a second pass grows nothing */
+}
+
 /* A product node that already carries the display identity slots, with
    wrong values: the fixup sets them in place and grows nothing. */
 static void a_prop_u32(const char *name, uint32_t value) {
@@ -302,8 +353,7 @@ static void test_adt(void) {
     (void)again;
 }
 
-/* A model's own display identity in /product: a real Mac17,13's product node
-   (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
+/* A model's own display identity in /product: a real Mac17,13's product node   (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
    -- the camera housing the menu bar wraps and the island sits in --
    has-round-cornered-mac-display = 1, oled-display = 1 and
    supports-burnin-mitigation = 1. The host sets only slots the tree already
@@ -755,7 +805,8 @@ int main(void) {
     test_fdt_chosen_over_profile();
     test_both();
     test_name_only();
-    test_too_long();
+    test_long_name();
+    test_long_name_grows_the_slot();
     test_other_tree();
     test_garbage();
     test_scan();
