@@ -38,9 +38,14 @@ struct HomeView: View {
     /// landing. Nil at rest. (A progress threshold cannot do this: `swapProgress` jumps
     /// from 0 to 1 in state, so a "past 0.6" read is true from the flight's first frame.)
     @State private var heroWords: VirtualMac?
-    /// Where each minimised row and the hero picture sit in the window, read off the rows
-    /// themselves for the swap: the flight is drawn between those rectangles.
-    @State private var switchFrames: [UUID: CGRect] = [:]
+    /// Where each minimised row's picture and the hero picture sit in the window, read off
+    /// the views themselves for the swap: the flight is drawn between those rectangles.
+    /// Two maps, not one: a Mac's row slot and its hero slot are different rectangles, and
+    /// a Mac moves from one to the other on every swap — one map per key would keep the
+    /// wider hero rect for a Mac now in the list, and the next flight would measure
+    /// hero→hero, with nothing to travel.
+    @State private var heroFrames: [UUID: CGRect] = [:]
+    @State private var rowFrames: [UUID: CGRect] = [:]
     /// The hero picture's height for the Mac on show, as last drawn: the heights on either
     /// side of a swap are measured against it, never guessed.
     @State private var heroPictureHeight: CGFloat = 0
@@ -194,7 +199,10 @@ struct HomeView: View {
                 // The bar would only ever be an empty slab over the title when this scrolls.
                 .deskBarless()
                 .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
-                .onPreferenceChange(SwitchFrameKey.self) { frames in
+                .onPreferenceChange(HeroSwitchFrameKey.self) { frames in
+                    for (id, frame) in frames where frame.width > 0 { heroFrames[id] = frame }
+                }
+                .onPreferenceChange(RowSwitchFrameKey.self) { frames in
                     for (id, frame) in frames where frame.width > 0 {
                         // A row shrinks under the hand (`MinimizedMacStyle`'s press), and
                         // that shrunken rect must never become a flight's target: the
@@ -203,8 +211,8 @@ struct HomeView: View {
                         // rect, off the slot that moved back under it. The picture slot's
                         // width is fixed (44 points), so a narrower frame is only ever the
                         // press; the last full-size rect, from the same place, is kept.
-                        if let kept = switchFrames[id], frame.width < kept.width - 0.5 { continue }
-                        switchFrames[id] = frame
+                        if let kept = rowFrames[id], frame.width < kept.width - 0.5 { continue }
+                        rowFrames[id] = frame
                     }
                 }
                 .onChange(of: popToken) { _ in
@@ -375,7 +383,7 @@ struct HomeView: View {
                             }
                             .background {
                                 GeometryReader { proxy in
-                                    Color.clear.preference(key: SwitchFrameKey.self,
+                                    Color.clear.preference(key: RowSwitchFrameKey.self,
                                                            value: [other.id: proxy.frame(in: .global)])
                                 }
                             }
@@ -490,8 +498,8 @@ struct HomeView: View {
     /// landing mid-flight can only snap to the settled page, never freeze halfway.
     private func switchTo(_ other: VirtualMac) {
         guard let shown = mac, shown.id != other.id else { return }
-        guard !reduceMotion, let hero = switchFrames[shown.id],
-              let row = switchFrames[other.id], hero.width > 0, row.width > 0 else {
+        guard !reduceMotion, let hero = heroFrames[shown.id],
+              let row = rowFrames[other.id], hero.width > 0, row.width > 0 else {
             flying = nil
             landed = false
             heroWords = nil
@@ -874,7 +882,7 @@ private struct MacHero: View {
             // Where the hero picture sits, for a swap: the outgoing picture shrinks back
             // from exactly this rectangle.
             GeometryReader { proxy in
-                Color.clear.preference(key: SwitchFrameKey.self,
+                Color.clear.preference(key: HeroSwitchFrameKey.self,
                                        value: [mac.id: proxy.frame(in: .global)])
             }
         }
@@ -948,9 +956,18 @@ private struct FactTile: View {
     }
 }
 
-/// Where the hero picture and each list row's picture sit in the window, for the swap
-/// flight between them. Keyed per Mac, as the start's frames are.
-private struct SwitchFrameKey: PreferenceKey {
+/// Where the hero picture sits in the window, for the swap flight: the outgoing picture
+/// shrinks back from exactly this rectangle.
+private struct HeroSwitchFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// Where each list row's picture sits in the window, for the swap flight: the incoming
+/// picture rises out of exactly this rectangle.
+private struct RowSwitchFrameKey: PreferenceKey {
     static var defaultValue: [UUID: CGRect] = [:]
     static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
         value.merge(nextValue()) { _, new in new }

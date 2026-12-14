@@ -24,7 +24,12 @@ Every change keeps its original author in the git history.
   its full size, and the outgoing hero picture landed on the small rect, off the slot
   that had moved back under it. A row's picture slot is always 44 points wide, so a
   narrower frame is only ever the press and is now ignored (`HomeView`'s
-  `onPreferenceChange(SwitchFrameKey.self)`).
+  `onPreferenceChange(RowSwitchFrameKey.self)`).
+- The swap now plays on every tap, not only the first: the hero picture and the row
+  pictures shared one frame map, so the wider hero rect of a Mac that had just moved
+  down into the list was kept over its row rect, and the next flight measured hero to
+  hero and had nothing to travel. The two slots have a key each now
+  (`HeroSwitchFrameKey`, `RowSwitchFrameKey`, mapped to `heroFrames` and `rowFrames`).
 
 ### The walk cache keeps a space's walks across a process switch, and says what a miss was
 - On 27 (`HV_WC=1`, `HV_STATS=10`) the cache answered 15–28% of the walks it was asked
