@@ -219,7 +219,16 @@ The installer delivers two normally signed, unentitled bundles:
   launches it and restarts it when it exits; it no longer forwards anything for it.
   The companion's bundle declares the Local Network purpose, so macOS asks once.
 
-Both bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
+A third bundle, **Henge Input.app**, holds the same binary as Henge Sharing Agent,
+run as an input method. macOS tells an input method when a text field takes the text
+and when it lets go (`activateServer:` and `deactivateServer:`), which no other part
+of the Mac may learn without Accessibility permission; the method passes every key on
+untouched and reports the change to Henge at `/.henge/focus`, and Henge opens its
+on-screen keyboard to match. The installer copies it to `~/Library/Input Methods` and
+runs it with `--enable` to register and select it. It reports only while it is the
+Mac's input source; if the Mac refuses it, the keyboard button still works.
+
+All the bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before
 replacing helpers and keeps a previously installed sharing bundle as a fallback
 if an update fails.

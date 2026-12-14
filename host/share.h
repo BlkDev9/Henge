@@ -44,4 +44,10 @@ unsigned hv_share_take_requests(void);
 void hv_share_set_keyboard_layout(const char *source_id); /* stored; latest wins */
 char *hv_share_take_keyboard_layout(void); /* malloc'd, or NULL if none is new: the source id, once */
 
+/* Whether a text field in the Mac has the text, as Henge's input method in the guest reports it
+   (/.henge/focus): 1 while one has it, 0 when it lets go. The device opens its on-screen keyboard
+   on the first and hides it on the second. */
+void hv_share_set_keyboard_focus(int focused); /* stored; latest wins */
+int hv_share_take_keyboard_focus(void); /* 1, 0, or -1 if none is new: the report, once */
+
 #endif

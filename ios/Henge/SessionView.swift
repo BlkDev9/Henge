@@ -54,6 +54,9 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
+    /// The keyboard is up because a text field in the Mac took the text, not because the person
+    /// pressed the button: only that one goes away by itself when the field lets go.
+    @State private var typingFromFocus = false
     @State private var zoomed = false
     @State private var showDetails = false
     @State private var controlsHidden = false
@@ -234,6 +237,20 @@ struct SessionView: View {
                 }
                 if !controlsHidden { hideControls() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: Sharing.keyboardFocus)) { note in
+                // Henge Input in the Mac says when a text field takes the text: the keyboard comes
+                // up on its own, and goes when the field lets go. A keyboard the person opened
+                // stays theirs: only one focus opened is closed this way.
+                guard let focused = note.userInfo?["text"] as? Bool, !zoomed else { return }
+                if focused {
+                    guard !typing else { return }
+                    typing = true
+                    typingFromFocus = true
+                } else if typingFromFocus {
+                    typing = false
+                }
+            }
+            .onChange(of: typing) { if !$0 { typingFromFocus = false } }
             .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
             .onContinuousHover(coordinateSpace: .local) { phase in
                 if case .active(let p) = phase { AbsolutePointer.move(to: p) }
@@ -700,7 +717,7 @@ struct SessionView: View {
                         HStack {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             Spacer()
-                            tool("keyboard", "Keyboard") { typing = true }
+                            tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
                             if pasteAvailable {
                                 Spacer()
                                 pasteTool
@@ -856,7 +873,7 @@ struct SessionView: View {
         let top = layout.insets.top + (landscape ? 8 : 6)
         let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
-            tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
+            tool("keyboard", "Keyboard", tint: .white) { typingFromFocus = false; typing.toggle() }
             // Only while there is something to paste: the disc is the app's own now, and
             // without the gate a clipboard with nothing in it left a dead disc behind
             // (the system button, which used to hide itself, is invisible under it).

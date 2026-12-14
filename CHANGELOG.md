@@ -6,6 +6,13 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The keyboard opens when a text field in the Mac takes the text
+- A click on a Mac text field now brings the on-screen keyboard up by itself, and closing
+  the field puts it away again. The set up command installs **Henge Input**, an input method
+  that sits in front of the Mac's layout, passes every key through untouched and reports
+  focus changes to Henge (`/.henge/focus`). It needs no Accessibility permission, which a
+  background helper cannot be given. A keyboard opened with the button stays put.
+
 ### The keyboard lies over the Mac instead of shrinking it to a stamp
 - On an iPad on its side, opening the on-screen keyboard shrank the guest picture until
   it fitted above the keyboard, and the Mac became tiny for as long as typing lasted. The

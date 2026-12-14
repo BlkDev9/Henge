@@ -94,6 +94,8 @@ unsigned henge_share_take_requests(void);
 /* The keyboard layout the guest helper reports (host/share.h): the Mac's current input
    source id, matched by the host to a layout for Automatic (Settings › Keyboard). */
 char *henge_share_take_keyboard_layout(void);
+/* Whether a text field in the Mac has the text (host/share.h): 1, 0, or -1 if no new report. */
+int henge_share_take_keyboard_focus(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */

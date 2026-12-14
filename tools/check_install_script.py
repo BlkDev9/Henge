@@ -55,6 +55,13 @@ assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapp
 assert 'cat > "$W"' not in text, 'the wrapper script is written again'
 # The set up says whether launchd owns the helper, which is what makes it start with the Mac.
 assert 'ps -o ppid=' in text and 'login item' in text
+# Henge Input, the input method that opens the device's keyboard when a Mac text field takes the
+# text: it goes where macOS reads input methods from, and it is selected there, or it never sees a
+# text field. It must be the same binary, from the same archive.
+assert '"$HOME/Library/Input Methods"' in text
+assert 'cp -R "$D/Henge Input.app" "$IM/Henge Input.app"' in text
+assert 'henge-input" --enable' in text
+assert 'mv "$T/Henge Input.app" "$D/Henge Input.app"' in text
 # Henge Helper, the menu bar app an earlier build installed, is taken out rather than written: the
 # sharing helper has to be the only clipboard pump, and that app's login item would keep a second
 # one alive. It must not get a plist of its own again.

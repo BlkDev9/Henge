@@ -60,6 +60,7 @@ static char *status_json; /* the device's status for the helper's menu */
 static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
 static char *keyboard_source; /* the Mac's input source id, as the helper reports it */
+static int keyboard_focus = -1; /* 1: a text field in the Mac has the text, 0: none has, -1: nothing new */
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -184,6 +185,23 @@ char *hv_share_take_keyboard_layout(void) {
     keyboard_source = NULL;
     pthread_mutex_unlock(&clip_mu);
     return source;
+}
+
+/* The input method Henge installs in the Mac reports when a text field takes the text and when it
+   lets go. The device opens its on-screen keyboard on the first and hides it on the second, so a
+   click on a Mac text field brings the keyboard up without pressing the button. */
+void hv_share_set_keyboard_focus(int focused) {
+    pthread_mutex_lock(&clip_mu);
+    keyboard_focus = focused ? 1 : 0;
+    pthread_mutex_unlock(&clip_mu);
+}
+
+int hv_share_take_keyboard_focus(void) {
+    pthread_mutex_lock(&clip_mu);
+    int focused = keyboard_focus;
+    keyboard_focus = -1;
+    pthread_mutex_unlock(&clip_mu);
+    return focused;
 }
 
 /* ---- connections ---- */
@@ -737,8 +755,27 @@ static const char install_script[] =
     "    rm -rf \"$D/Henge Sharing Agent.app\"\n"
     "    mv \"$T/Henge Sharing Agent.app\" \"$D/Henge Sharing Agent.app\"\n"
     "  fi\n"
+    "  if [ -d \"$T/Henge Input.app\" ] && codesign --verify --strict \"$T/Henge Input.app\"; then\n"
+    "    rm -rf \"$D/Henge Input.app\"\n"
+    "    mv \"$T/Henge Input.app\" \"$D/Henge Input.app\"\n"
+    "  fi\n"
     "else echo \"Touch helper update failed; keeping the previous helper.\"; fi\n"
     "rm -rf \"$T\"\n"
+    /* An input method opens the device's keyboard when a Mac text field takes the text. It lives
+       where macOS reads input methods from, and it is selected there: one that is installed but
+       not selected never sees a text field, so the keyboard would never open on its own. Nothing
+       else depends on it: if the Mac refuses it, the keyboard button still does the same. */
+    "IM=\"$HOME/Library/Input Methods\"\n"
+    "if [ -d \"$D/Henge Input.app\" ] && codesign --verify --strict \"$D/Henge Input.app\" 2>/dev/null; then\n"
+    "  mkdir -p \"$IM\"\n"
+    "  rm -rf \"$IM/Henge Input.app\"\n"
+    "  cp -R \"$D/Henge Input.app\" \"$IM/Henge Input.app\"\n"
+    "  if \"$IM/Henge Input.app/Contents/MacOS/henge-input\" --enable; then\n"
+    "    echo \"Henge Input is the Mac's input source: the keyboard opens when a text field takes focus.\"\n"
+    "  else\n"
+    "    echo 'Henge Input is installed but not selected: pick it in the input menu at the top of the screen.'\n"
+    "  fi\n"
+    "fi\n"
     "rm -f \"$W\"\n"
     /* The login item is the helper itself, in its bundle, and not a shell around it. macOS lists a
        background item under the program it runs: with `sh` in front, General > Login Items showed an
@@ -1081,6 +1118,18 @@ static int serve_henge(Conn *c, Request *r) {
         if (!body) return respond_empty(c, r, 400, "Bad Request");
         if (n == 0 || n > 127 || memchr(body, 0, n)) { free(body); return respond_empty(c, r, 400, "Bad Request"); }
         hv_share_set_keyboard_layout(body);
+        free(body);
+        pthread_mutex_lock(&clip_mu);
+        heard_from(r);
+        pthread_mutex_unlock(&clip_mu);
+        return respond_empty(c, r, 204, "No Content");
+    }
+    if (!strcmp(what, "focus") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* "1" or "0", from the input method in the Mac */
+        size_t n = 0;
+        char *body = body_small(c, r, &n);
+        if (!body) return respond_empty(c, r, 400, "Bad Request");
+        if (n != 1 || (body[0] != '0' && body[0] != '1')) { free(body); return respond_empty(c, r, 400, "Bad Request"); }
+        hv_share_set_keyboard_focus(body[0] == '1');
         free(body);
         pthread_mutex_lock(&clip_mu);
         heard_from(r);
