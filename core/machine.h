@@ -397,7 +397,7 @@ typedef struct HvMachine {
     int (*compat_match)(HvCpu *cpu, uint64_t pc);
     void (*compat_apply)(HvCpu *cpu);
     uint64_t compat_pc;          /* the verified handler site, 0 until seen */
-    uint32_t compat_proc_comm;   /* the kernel profile's proc command offset, 0 until verified */
+    uint32_t compat_proc_comm;   /* proc's command_t offset, found in the guest, 0 until a routed caller */
 
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */

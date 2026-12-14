@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Account compatibility follows the Mac through macOS updates
+- The `vmm-present` answer that Apple's account, activation and cloud services read is
+  replaced for those processes only, and it now works on any macOS Henge runs instead of
+  the three kernels that were measured. The guest's own sysctl handler is recognised by its
+  instruction shape and the `vmm-present` key string it builds, and the process name is
+  read where the process itself carries it, whatever its offset. A later release whose
+  handler is reshaped is still recognised while the answer instruction and key are there.
+
 ### The keyboard opens when a text field in the Mac takes the text
 - A click on a Mac text field now brings the on-screen keyboard up by itself, and closing
   the field puts it away again. The set up command installs **Henge Input**, an input method
