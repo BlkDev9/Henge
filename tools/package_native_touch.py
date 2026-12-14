@@ -60,21 +60,21 @@ def package(args):
 
         sharing_app = None
         if args.sharing_binary:
-            sharing_app = root / 'Henge Sharing Agent.app'
+            sharing_app = root / 'Henge Helper.app'
             sharing_contents = sharing_app / 'Contents'
             sharing_executable = sharing_contents / 'MacOS' / 'henge-agent'
             sharing_executable.parent.mkdir(parents=True)
             shutil.copy2(args.sharing_binary, sharing_executable)
             sharing_executable.chmod(0o755)
             (sharing_contents / 'Info.plist').write_bytes(plistlib.dumps({
-                'CFBundleIdentifier': 'dev.henge.sharing-agent',
+                'CFBundleIdentifier': 'dev.henge.helper',
                 'CFBundleExecutable': sharing_executable.name,
-                'CFBundleName': 'Henge Sharing Agent',
+                'CFBundleName': 'Henge Helper',
                 'CFBundlePackageType': 'APPL',
                 'CFBundleVersion': '1',
                 'LSMinimumSystemVersion': '12.0',
                 'LSUIElement': True,
-                'NSLocalNetworkUsageDescription': 'Connect to Henge on your device for the shared folder, clipboard and touch input.',
+                'NSLocalNetworkUsageDescription': 'Connect to Henge on your device for the shared folder, clipboard and touch input. Henge Helper is required for native touch to work on macOS 27 guests.',
             }))
             sign(sharing_app)
 
@@ -117,7 +117,7 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
-    parser.add_argument('--sharing-binary', type=Path)
+    parser.add_argument('--helper-binary', '--sharing-binary', dest='sharing_binary', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--bundle-id', default=os.getenv('HENGE_TOUCH_BUNDLE_ID', 'dev.henge.touch-agent'))
     args = parser.parse_args()

@@ -1025,6 +1025,44 @@ static int in_tracked_adt(uint64_t hoff) {
     return 0;
 }
 
+/* An ADT root, cheaply: {u32 prop_count, u32 child_count}. Nothing marks an ADT (no magic),
+   so the counts are the only gate the scan can afford at every position; the walk and the
+   path check behind it do the real work. */
+static int looks_like_adt_root(const uint8_t *b, uint64_t avail) {
+    if (avail < 16) return 0;
+    uint32_t nprop = le32(b), nchild = le32(b + 4);
+    return nprop > 0 && nprop <= 256 && nchild > 0 && nchild <= 256;
+}
+
+/* A copy of the boot tree the scan meets at its own root instead of at an anchor.
+   iBoot builds one copy after another, and the copy the kernel takes is not always
+   the one an anchor or an early boot_args named: on a Sonoma guest a later copy
+   reached the kernel and the guest printed iBoot's eight-character serial and the
+   bytes behind it, ending in "target-type" (2026-12-14). The walk must reach the
+   tree's end, and /product and /arm-io say it is the boot tree rather than a block
+   that happens to look like one. Patched and tracked like an anchored copy, so a
+   value iBoot writes back is restored on the next poll. */
+static void consider_adt(uint64_t off, uint64_t avail) {
+    if (off + 16 > ram_size || in_tracked_adt(off)) return;
+    if (have_final && off == final_off) return; /* the held tree has its own 1 ms re-patch */
+    uint8_t *root = ram + off;
+    int dummy = 0;
+    uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
+    if (!span) return;
+    if (!adt_find_path(root, span, "/product", NULL) || !adt_find_path(root, span, "/arm-io", NULL)) return;
+    uint64_t room = off + span + 64 <= ram_size ? span + 64 : span;
+    uint64_t after = span;
+    patch_real = 1; /* its /product and /arm-io name this machine's tree */
+    int changed = adt_patch(root, room, room, &after, 0);
+    if (changed < 0) return;
+    track_adt(off, after);
+    if (changed) {
+        fprintf(stderr, "hengevm: device tree at RAM +%llx: an ADT root with /product and /arm-io; "
+                "rewrote %d identity string%s\n", (unsigned long long)off, changed, changed == 1 ? "" : "s");
+        total_changed += changed;
+    }
+}
+
 /* The slack a tree copy iBoot is still building (or its template) may grow
    into: the 64 bytes a longer serial needs. Nothing here may move a live
    tree's tail by more than that in iBootStage1. The finished tree `boot_args`
@@ -1175,7 +1213,7 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 }
 
 static void find_boot_args_tree(void) {
-    if (have_final) return;
+    int had_final = have_final;
     for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
@@ -1203,7 +1241,7 @@ static void find_boot_args_tree(void) {
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
             if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
-                if (c == 0) { /* the length field patch_final republishs after a grow */
+                if (c == 0 && !had_final) { /* the length field patch_final republishs after a grow */
                     final_len_off = off + 104;
                     have_final_len_off = 1;
                 }
@@ -1403,10 +1441,15 @@ static void scan_pass(void) {
             total_changed += n;
         }
     }
-    /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
+    /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. An ADT carries
+       no magic, so a page that starts one is recognised by its root and patched the same
+       way, anchors or not (see consider_adt). */
     for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
         const uint8_t *b = ram + off;
-        if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
+        if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) {
+            if (looks_like_adt_root(b, ram_size - off)) consider_adt(off, ram_size - off);
+            continue;
+        }
         magic_seen++;
         if (!is_dtb(b, ram_size - off)) {
             if (magic_logged < 5) {
@@ -1424,9 +1467,14 @@ static void scan_pass(void) {
     for (uint64_t off = 0; off + 40 <= limit; off += 16) {
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
+        else if (looks_like_adt_root(b, limit - off)) consider_adt(off, limit - off);
     }
     find_boot_args_tree();
-    find_by_string();
+    /* The string anchors are the expensive part (a whole-RAM search per pass). While no tree
+       is held they can find the only copy; once one is held, its copies are tracked and the
+       root scan above reaches a later one, so the property anchor runs at its own 1 Hz pace. */
+    if (have_final) find_by_property();
+    else find_by_string();
 }
 
 /* Re-patch the tracked ADTs. The scan's anchors patch each copy once and
@@ -1474,6 +1522,14 @@ void hv_dt_fixup_poll(void) {
                     (unsigned long long)final_off, n, n == 1 ? "" : "s");
             total_changed += n;
         }
+        /* A held tree is not the last word: iBoot builds copies after the one an earlier
+           boot_args named, and the copy the kernel takes keeps the firmware's serial when
+           nothing ever finds it (Sonoma's garbled serial). The scan knows an ADT by its
+           root, so a later copy needs no anchor, and everything it finds is tracked and
+           re-patched every 1 ms until stop() ends the window. */
+        if (t - last_pass < SCAN_EVERY) return;
+        last_pass = t;
+        scan_pass();
         return;
     }
     if (t - last_pass < SCAN_EVERY) return;

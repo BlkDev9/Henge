@@ -959,6 +959,50 @@ static void test_adt_by_string(void) {
     free(ram);
 }
 
+/* The tree boot_args names is not always the last one iBoot builds. On a Sonoma guest a
+   later copy reached the kernel, and the guest printed iBoot's eight-character serial and
+   the bytes behind it, ending in "target-type" (2026-12-14). That copy has no stock string
+   to anchor it (its product name is already the chosen one) and no magic (an ADT), so the
+   scan has to know it by its root. */
+static void test_late_tree_copy(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6163, mac, NULL);
+    uint64_t size = 4 << 20;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint64_t len = apos;
+    memcpy(ram + 0x10000, adt, len); /* the copy an early boot_args names: held as final */
+    /* The later copy: the chosen product name (no stock string to anchor), and iBoot's serial
+       in a slot with room for the real one, the bytes behind it set and no NUL. */
+    uint8_t *late = ram + 0x20000;
+    memcpy(late, adt, len);
+    uint8_t *name = memmem(late, len, "Apple Virtual Machine 1", 22);
+    CHECK(name != NULL);
+    if (name) {
+        memset(name, 0, 24);
+        memcpy(name, "MacBook Pro 14-inch", 19);
+    }
+    uint8_t *ser = memmem(late, len, "C02XXXXXXXXX", 12);
+    CHECK(ser != NULL);
+    if (ser) {
+        memset(ser, 0, 13);
+        memcpy(ser, id.serial, 8); /* iBoot's eight-character prefix ... */
+        memset(ser + 8, 0x9e, 4);  /* ... then bytes it never set */
+    }
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0x10000, len) == 1); /* boot_args named this one */
+    hv_dt_fixup_poll(); /* the copy that appeared afterwards has to be patched too */
+    CHECK(memmem(late, len, id.serial, strlen(id.serial)));
+    CHECK(!memmem(late, len, "\x9e\x9e\x9e\x9e", 4));
+    CHECK(memmem(ram + 0x10000, len, id.serial, strlen(id.serial))); /* the held tree keeps its own */
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -975,6 +1019,7 @@ int main(void) {
     test_scan();
     test_oversized_slot();
     test_final_tree();
+    test_late_tree_copy();
     test_string_fallback();
     test_string_tree();
     test_adt();

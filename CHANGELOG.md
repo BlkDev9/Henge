@@ -14,6 +14,41 @@ Every change keeps its original author in the git history.
   read where the process itself carries it, whatever its offset. A later release whose
   handler is reshaped is still recognised while the answer instruction and key are there.
 
+### The sharing helper is now Henge Helper, and its description says macOS 27 native touch needs it
+- The guest helper that mounts the shared folder, follows the clipboard and supervises the
+  touch companion was `Henge Sharing Agent.app`. It is now `Henge Helper.app`
+  (`tools/package_native_touch.py`: bundle name `Henge Helper`, bundle id `dev.henge.helper`),
+  and the install script in `host/share.c` installs, starts and finds it under that name. The
+  script still ends a leftover `Henge Sharing Agent.app` process and removes that bundle on
+  update, and still uses the loose `henge-agent` binary when the bundle does not verify. The
+  `--sharing-binary` packager flag is kept as an alias for `--helper-binary`.
+- Its Local Network description now ends: "Henge Helper is required for native touch to work
+  on macOS 27 guests." The same sentence is in the native-touch note in Settings, the Sharing
+  note in Details, the README and `docs/native-touch.md`. The old menu bar app an earlier build
+  installed in ~/Applications was also called Henge Helper; the install script still removes
+  that app and its `com.henge.helper` login item, so only the Application Support bundle remains.
+- `tools/check_install_script.py` passes with the new bundle path.
+### Device-tree copies built after the held one are found and patched too
+- The scan stopped looking for trees the moment one was held (`hv_dt_fixup_poll`
+  returned after `patch_final`, and `find_boot_args_tree` returned early when a tree
+  was held). iBoot builds more than one copy, and the copy the kernel takes is not
+  always the one an earlier pass held: a Sonoma guest then printed iBoot's
+  eight-character serial and the bytes behind it, ending in `target-type` (About This
+  Mac, 2026-12-14), while a macOS 27 boot happened to hold the right copy. The scan now
+  keeps running at its 50 ms pace while the window is open, and boot_args is read again
+  then: a later tree is patched and tracked like the held one (`host/dt_fixup.c`).
+- An ADT has no magic, so a copy with no stock string to anchor it stayed invisible until
+  the 1 Hz property scan -- too late for a copy that appears just before the handoff.
+  The page-aligned and 16-byte scans now recognise an ADT root (`prop_count`,
+  `child_count`), validate the walk and require `/product` and `/arm-io`, then patch and
+  track it (`consider_adt`). The string anchors keep their own pace, so the expensive
+  whole-RAM search no longer runs on every pass once a tree is held.
+- `tests/test_dt_fixup.c`: `test_late_tree_copy` holds a tree boot_args named, then adds
+  a later copy whose product name is already the chosen one and whose serial is iBoot's
+  eight characters plus set bytes; the next poll has to put the full serial in. It fails
+  on the previous `dt_fixup.c` (both checks) and passes now, as does the rest of
+  `test_dt_fixup` with gcc. Not built or run here: the engine (no macOS or arm64
+  toolchain) and no guest was booted -- a Sonoma boot is what shows the timing result.
 ### The keyboard opens when a text field in the Mac takes the text
 - A click on a Mac text field now brings the on-screen keyboard up by itself, and closing
   the field puts it away again. The set up command installs **Henge Input**, an input method
@@ -28,13 +63,13 @@ Every change keeps its original author in the git history.
   over its lower part (`SessionView`'s landscape layout).
 
 ### The helper's login item belongs to its app, so it starts at login
-- The set up command now registers `Henge Sharing Agent.app` with LaunchServices and the
+- The set up command now registers `Henge Helper.app` with LaunchServices and the
   LaunchAgent names it in `AssociatedBundleIdentifiers`. macOS keeps a login item's approval
   against the app the item belongs to: a job whose program was only a file in
   `~/Library/Application Support` was a nameless background item, shown as allowed in Login
   Items, and launchd still started nothing at the next login.
-- The touch helper is unchanged: the sharing helper starts it, so the one login item starts
-  both, and the item is named Henge Sharing Agent rather than after a program or a shell.
+- The touch helper is unchanged: Henge Helper starts it, so the one login item starts
+  both, and the item is named Henge Helper rather than after a program or a shell.
 
 ### A swap's hero title changes unseen, and its minimized title blurs in
 - The hero's title and summary cut over at the tap of a swap, long before the flying
