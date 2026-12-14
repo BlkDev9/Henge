@@ -147,10 +147,10 @@ struct SessionView: View {
                         }
                     }
                     .frame(width: layout.screen.width, height: layout.screen.height)
-                    .clipShape(RoundedRectangle(cornerRadius: layout.fillsPhone ? 0 : 15, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: layout.corner, style: .continuous))
                     .overlay {
-                        if !layout.fillsPhone {
-                            RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                        if layout.corner > 0 {
+                            RoundedRectangle(cornerRadius: layout.corner, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
@@ -630,6 +630,7 @@ struct SessionView: View {
         let screen: CGRect
         let touch: CGRect     // what is a trackpad besides the pad itself
         let fillsPhone: Bool
+        let corner: CGFloat
         let toolsY: CGFloat
         let pad: CGRect
         let insets: EdgeInsets
@@ -642,6 +643,19 @@ struct SessionView: View {
         init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat) {
             self.insets = insets
             let big = full.height >= 600 // an iPad on its side, or a window on one
+            // The picture's corner. Edge to edge the picture takes the host window's own
+            // shape: clipped by the device edge it stays square, as before. Pulled in
+            // from that edge — the typing step-back, or the turn to upright — the corner
+            // comes back and stays concentric with the device border: the host corner
+            // (the 15 pt the upright picture has worn) less the pull-in beyond the
+            // strip the picture must stay out of, at least that pull-in itself, so it
+            // scales down with the shrinking picture instead of staying one flat cut.
+            let hostCorner: CGFloat = 15
+            func concentric(_ pullIn: CGFloat, buffer: CGFloat) -> CGFloat {
+                let beyond = pullIn - buffer
+                if beyond <= 0 { return hostCorner }
+                return max(hostCorner - beyond, beyond)
+            }
             if zoomed {
                 // Upright, as tall as the device. On its side, bigger than it fits: a big screen needs less.
                 let height = landscape ? full.height * (big ? 1.5 : 2) : max(full.height - insets.bottom, full.width / aspect)
@@ -651,6 +665,7 @@ struct SessionView: View {
                 screen = CGRect(x: x, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                corner = 0
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
@@ -659,16 +674,17 @@ struct SessionView: View {
                 // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
                 let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
                 let rest = max(min(full.height, (full.width - side) / aspect), 200)
-                // While the keyboard is up the Mac keeps its size: it steps back to 0.9 of
+                // While the keyboard is up the Mac keeps its size: it steps back to 0.95 of
                 // it and stays under the controls, and the keyboard lies over its lower
                 // part. Fitting the picture above the keyboard shrank the whole Mac to a
                 // stamp, and the guest was unreadable for as long as typing lasted.
-                let height = typing ? rest * 0.9 : rest
+                let height = typing ? rest * 0.95 : rest
                 let width = height * aspect
                 let y = typing ? insets.top + bar : (full.height - rest) / 2
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                corner = concentric((rest - height) / 2, buffer: 0)
                 toolsY = 0
                 pad = .zero
                 if y - insets.top >= 54 { barY = insets.top + (y - insets.top) / 2 }
@@ -680,6 +696,7 @@ struct SessionView: View {
                 screen = CGRect(x: (full.width - width) / 2, y: (full.height - height) / 2, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                corner = 0
                 toolsY = 0
                 pad = .zero
             } else {
@@ -692,6 +709,7 @@ struct SessionView: View {
                 screen = CGRect(x: 8, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
+                corner = concentric(width < full.width - 16 ? 8 : 0, buffer: 8)
                 toolsY = screen.maxY + 10
                 let top = typing ? screen.maxY + 8 : toolsY + 54 + 10
                 let bottom = full.height - insets.bottom - (typing ? 8 : 0)
@@ -792,7 +810,7 @@ struct SessionView: View {
             // the transition, so it stays on the screen while the row moves through
             // it.
             .mask {
-                ScreenHoleMask(screen: layout.screen)
+                ScreenHoleMask(screen: layout.screen, corner: layout.corner)
                     .fill(Color.white, style: FillStyle(eoFill: true))
             }
     }
@@ -808,11 +826,12 @@ struct SessionView: View {
     /// same space the plate is laid out in.
     private struct ScreenHoleMask: Shape {
         var screen: CGRect
+        var corner: CGFloat
 
         func path(in rect: CGRect) -> Path {
             var path = Path()
             path.addRect(rect)
-            path.addPath(Path(roundedRect: screen, cornerRadius: 15, style: .continuous))
+            path.addPath(Path(roundedRect: screen, cornerRadius: corner, style: .continuous))
             return path
         }
     }

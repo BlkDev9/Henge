@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The picture steps back less while typing, and its corners follow the device
+- With the on-screen keyboard up in landscape, the Mac picture now steps back to 0.95 of
+  its size, not 0.9 (`SessionView`'s landscape layout): it stays bigger under the
+  controls.
+- The picture keeps the rounded corners it wears upright, and they scale with it. The
+  corner is now one value in `Layout`, shared by the picture's clip, its hairline and
+  the portrait tool row's cut-out, so the three can never disagree. Edge to edge it stays
+  square, as before. Pulled in from the edge — the typing step-back, or the turn from
+  landscape to portrait — the corner is concentric with the device border: the host
+  corner (the 15 pt of the upright picture) less the pull-in past the strip the picture
+  must stay out of, at least that pull-in itself.
+
 ### What is being typed shows big while the keyboard is up
 - While the on-screen keyboard is up, the corner popup that showed the zoom map now shows
   a magnified piece of the Mac's screen around its pointer instead, so the text in the
