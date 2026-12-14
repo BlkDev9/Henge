@@ -710,7 +710,7 @@ struct SessionView: View {
             // transition, so a hiding row keeps its own cut-out while it sinks.
             .mask {
                 ScreenHoleMask(screen: layout.screen)
-                    .fill(style: FillStyle(evenOdd: true))
+                    .fill(Color.white, style: FillStyle(eoFill: true))
             }
             // Out from *behind* the display, in both directions — below in depth, not
             // just below on screen. The `.toolsRise` transition (Theme) starts the row
