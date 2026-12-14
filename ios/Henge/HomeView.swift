@@ -373,8 +373,11 @@ struct HomeView: View {
                             // the hero it shrinks toward this row's picture corner, and the
                             // row itself waits black for it — nothing moves inside the row.
                             ZStack(alignment: .topLeading) {
+                                // The landing slot: a step more present than the hero's own
+                                // backing, so a row whose picture is away flying (and the one
+                                // still waiting to land) reads as a slot, not a gap.
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Desk.raised.opacity(0.5))
+                                    .fill(Desk.raised.opacity(0.75))
                                     .frame(width: 44, height: 44 / other.aspect)
                                 // The row's own picture, as it is at rest: the grey slot
                                 // behind it only shows while this Mac's picture is away
@@ -518,7 +521,13 @@ struct HomeView: View {
         landed = false
         chosen = other.id
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
+            // A few frames, not one: the settled page's first render is a heavy one (the
+            // hero card swaps, the glow blurs re-lay), and a start that lands on the same
+            // commit as it — 16 ms is one frame at 60 Hz, two at 120 — would fold the
+            // flight's start into it, and the pictures would be born already flying: the
+            // whole swap instantaneous. The pictures hold their rest places for the
+            // frames the settled page needs, then fly.
+            try? await Task.sleep(nanoseconds: 40_000_000)
             guard flying?.to.id == other.id else { return }
             withAnimation(DeskMotion.switchFly) {
                 flying?.flying = true
@@ -569,6 +578,14 @@ struct HomeView: View {
                         .offset(x: incoming.minX, y: incoming.minY)
                 }
                 .allowsHitTesting(false)
+                // The flight's own curve, carried by the flag itself: the pictures' run
+                // takes its animation from whatever transaction the flip rides, and any
+                // stripped or coalesced one around the tap must not be able to take it —
+                // the same insurance the start's flying copy carries
+                // (`.animation(_:value:)` on `zoomOut`, HengeApp). The flag flips once per
+                // flight, so this fires for the flight alone; the landing's copy handoff
+                // (`landed`, 600 ms in) stays unanimated, as the seamless swap it is.
+                .animation(reduceMotion ? nil : DeskMotion.switchFly, value: flight.flying)
             }
         }
     }

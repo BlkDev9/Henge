@@ -6,6 +6,74 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### HV_RECHECK is off by default now
+- The exact check for an access in a page's last 15 bytes costs ~13% of the code, and on
+  the phone the code cache filling every 40-60 s matters more than the helper trips it
+  saves during a boot/login (80-240K such accesses a second). HV_RECHECK defaults to 0
+  in the tests/`--phone` path (`core/machine.c`); the iOS path reads it in `knobs_init`
+  from the environment, which the settings knob already defaults off. Set HV_RECHECK=1
+  to bring the exact check back.
+
+### The product name is Apple's own, at its full length
+- The firmware's `product-name` slot is twenty-three characters ("Apple Virtual Machine 1"),
+  and the fixup refused anything longer, so the M2 and M5 laptops carried names cut to fit
+  ("MacBook Pro 14 M2 Pro") beside the model identifier macOS actually knows. Apple's own
+  names are longer -- "MacBook Pro (13-inch, M2, 2022)" is thirty-one -- and are written as
+  they are now.
+- How: `host/dt_fixup.c` grows the slot in the tree iBoot builds, the same way it already
+  grew iBoot's eight-byte serial slot. The property's size field follows, the rest of the
+  tree moves along behind it, and where `boot_args` published the tree's length that length
+  is republished, so the kernel takes the whole tree and not one missing its tail. The room
+  it may grow into stays at the 64 bytes it was left at for the serial; a name past the
+  fixup's own 39-character buffer is refused rather than written cut short, since a cut name
+  is a different Mac's.
+- A tree that cannot grow keeps the firmware's name: an FDT blob, whose properties have no
+  size field to move a tail with, and a bare `product-name` string with no tree found. It is
+  said once in the log and the boot is unaffected -- the ADT the kernel reads carries the
+  whole name.
+- `HvPlatformId.product_name` is 40 bytes now, from 24, and the app's bridge buffers with it.
+  `tests/test_dt_fixup.c`'s "too long" case became a growth case: the grown slot, the
+  property behind it still lining up and patched in its new place, and a second pass growing
+  nothing; plus a name the fixup refuses outright, and an FDT keeping its own. `tests/test_platform.c`
+  checks every offered model's name whole, and the M5 Airs' names with them.
+- Mac17,13 and the three desktops keep their descriptive names ("MacBook Pro 14-inch",
+  "Mac Studio", "Mac mini", "iMac 24-inch"): their own trees were not in the batch the others
+  were read from, and an invented name is worse than a plain one.
+
+### The Mac swap flies again, and the landing slot reads as a slot
+- The swap's flight started one frame (16 ms) after the tap — exactly on the commit
+  boundary of the settled page's own first render, which is a heavy one (the hero card
+  swaps, the glow blurs re-lay). When that render overran the frame, the flight's start
+  folded into it: the pictures were born already flying, `swapProgress` jumped straight
+  to its end, and the whole swap was instantaneous however the titles and the accent
+  were fixed around it. The start now waits a few frames instead of one, and the flying
+  pictures carry the flight's curve on the flag itself
+  (`.animation(_:value:)` on `flight.flying` — the same insurance the start's flying
+  copy has on `zoomOut`), so neither a slow first commit nor a stripped transaction can
+  take the run away (`ios/Henge/HomeView.swift`).
+- The grey slot a row's preview leaves behind while it flies — and the one the
+  outgoing picture lands on — is a step more present (0.75 instead of 0.5 of the
+  raised grey), so a row whose picture is away reads as a slot, not a gap
+  (`ios/Henge/HomeView.swift`).
+
+### The portrait tools stay crisp over "Mac is starting", and hide backwards
+- The portrait tool row sat below the display in the session's stack — which also put
+  it below the boot veil, so the "Mac is starting" wash read its buttons grey (the
+  landscape pill was already above the veil; portrait was the one left under it). The
+  row now sits above the veil, and keeps its emerge-from-behind depth by a mask
+  instead of z-order: the screen's own rounded rect is cut out of the row (even-odd
+  fill, `ScreenHoleMask`), so the travelling part is invisible exactly as if the
+  display still covered it, and the buttons stay full-strength over the veil
+  (`ios/Henge/SessionView.swift`).
+- The hide's reverse rise now carries its curve from the source transaction as well:
+  `hideControls` and both reveals wrap the flag flip in `withAnimation(toolsRise)`
+  instead of the panel spring, and the shared chrome (the floating pill, the hints)
+  keeps panel through the stack-wide `.animation` on `chromeMotion` — the row's own
+  transaction override re-asserts `toolsRise` beneath it. A removal transition takes
+  its animation from the transaction the change rides, so the row sinks back behind
+  the screen on the same curve it rose on, whatever the surrounding spring hands down
+  (`ios/Henge/SessionView.swift`).
+
 ### Native touch stops dropping its connection at busy moments and reconnects without the registry's blessing
 - A ready session lived on two 0.7-second heartbeats, the companion's and the
   sender's. The sender's sat behind the app's UI thread, whose gaps are ordinary
@@ -32,10 +100,16 @@ Every change keeps its original author in the git history.
   Pro and Max (`Mac14,9`/`Mac14,5`, `Mac14,10`/`Mac14,6`). Identifiers and target-types come
   from libirecovery's table (`j413ap`, `j415ap`, `j493ap`, `j414cap`/`j414sap`,
   `j416cap`/`j416sap`); the serial, board serial, UUID and model number stay the machine's
-  own, as with the other choices. Their product names fit the 23-character slot the tree
-  patches ("MacBook Air 13-inch M2", "MacBook Pro 14 M2 Pro" and the like) -- the longer
-  forms are refused and the tree keeps the firmware's stock name -- and the config region
-  carries the full chip name beside them.
+  own, as with the other choices.
+- What Apple names them is measured now, not guessed: the real trees in the macOS 27.2
+  restore image (`tools/kcfetch.py` + `tools/dtdec` + `tools/dtnames.py`) carry the full
+  marketing name in `/product/product-name` and macOS shows it verbatim -- "MacBook Air
+  (M2, 2022)", "MacBook Pro (14-inch, 2023)", "MacBook Neo" and so on, 22-31 characters,
+  with the SoC names exactly as the profiles already used them ("Apple M2", "Apple M2 Pro",
+  "Apple M2 Max", "Apple A18 Pro", "Apple M5"). Those names are what the profiles carry,
+  whole: the fixup grows the firmware's shorter slot for them now (see above), so the 14- and
+  16-inch Pros no longer drop "-inch" to name the chip, and the M5 Airs' names are their own
+  rather than the 24-character ones that used to be cut to 22.
 - Each of them carries its own panel through the same two paths Mac17,13's island does (the
   built-in display answer and `/product`'s display identity, behind the existing *Display
   identity (tall menu bar)* switch): the panel's native pixels and millimetres from Apple's
@@ -90,6 +164,13 @@ Every change keeps its original author in the git history.
   takes another pill's page. Whoever answers first takes the click (`clickTaken`), the
   other stands down, and a lift anywhere else is no click — the crossings the hand made
   on the way stand (`ios/Henge/HengeApp.swift`, `TabPill`).
+- A hand that lands anywhere but the highlighted pill — another pill, the bar's own
+  padding — now scrolls nothing: its drag neither moves the highlight (the slab stayed
+  anchored to the pressed hand's travel and slid off the highlighted pill with any
+  movement) nor changes the view (a crossing still committed). Only a hand that lands
+  on the highlighted pill rides the highlight and switches on crossing; every other
+  press just raises the bar and answers its click on the lift
+  (`ios/Henge/HengeApp.swift`, `TabPill`).
 
 ### The tab pill's accent travels with the swap instead of snapping
 - The pill — chosen label and highlight — read the accent blend the Home page publishes
@@ -677,9 +758,17 @@ Every change keeps its original author in the git history.
   once the engine reached its stopped state, but a guest wedged in its panic trap never stops —
   the engine still reported it running, with one of three CPUs not yet halted, translating
   nothing and drawing nothing. The boot veil judges CPU count now: fewer CPUs on than the boot
-  was given, held for three seconds with no frame drawn, is a failed boot, whatever the engine
+  was given, held for five seconds with no frame drawn, is a failed boot, whatever the engine
   calls it, and shows the danger sign over "This Mac isn't starting" with the log pointed at
-  for the reason (`ios/Henge/SessionView.swift`).
+  for the reason (`ios/Henge/SessionView.swift`). The five seconds are the decision's grace —
+  secondary CPUs come on one by one in a healthy boot, and at three seconds the judge was
+  killing boots still on their way up.
+- Share log's icon and text sat above the centre of their capsule no matter how the button
+  was framed: a `Label` centres icon and text on the text's baseline, and
+  `square.and.arrow.up`'s glyph sits high in its own bounds, so the pair rode up. The button
+  now composes the icon and words by hand (`shareLogLabel` in
+  `ios/Henge/SessionView.swift`) — an `HStack` on one centre line, dead centre in the capsule
+  either way it is framed.
 - A Mac that shut down for good closed the session at once instead of leaving its stopped card
   on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there
