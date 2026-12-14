@@ -87,9 +87,9 @@ ones, and their exit slots are handed out again -- a slot number means nothing a
 ## Reading it
 
 A load maps the file (`MAP_PRIVATE`) instead of reading it. The plans are then a view of the file's
-own pages: a start costs no 24 MB read and no 24 MB of heap, and a plan is faulted in when it is
-first replayed. Making room writes into that mapping, so a page it compacts is copied once and the
-rest stay the file's. A file smaller than the arena `HV_TRANS_CACHE_MB` asks for is read into that
+own pages: a start costs no arena-sized read and no arena-sized heap, and a plan is faulted in when
+it is first replayed. Making room writes into that mapping, so a page it compacts is copied once and
+the rest stay the file's. A file smaller than the arena `HV_TRANS_CACHE_MB` asks for is read into that
 arena instead, because a small file must not cap what the boot can record -- and a loaded cache gets
 entry headroom (an eighth more, plus 256) so that recording does not start by evicting.
 
@@ -104,24 +104,30 @@ written:
 - when the app goes to the background (`henge_vm_trans_cache_save`), because iOS can kill a
   backgrounded app without the engine's own stop path ever running.
 
-The dump copies the entries and the arena under the cache's lock and writes the copy, so a 24 MB write
+The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
 does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done. The blobs are written grouped by guest page and VA rather than in translation order, so the
+done. That copy is why the arena is capped at 256 MB: while it is live the cache costs twice its
+arena. The blobs are written grouped by guest page and VA rather than in translation order, so the
 plans one page owns are one file page apart when the next load maps them; the entry table keeps its
 own order and each entry's offset follows its blob.
 
 ## Bounds, and what happens when they are reached
 
-The cache holds 65536 entries and 24 MB of plans per boot (`HV_TRANS_CACHE_MB` changes the arena); the
-file is the arena. What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
+The cache holds 256 MB of plans per boot by default (`HV_TRANS_CACHE_MB` changes the arena, up to
+that same 256 MB) and between 65536 and 2M entries, sized from the arena at about one plan in 512
+bytes. The entries used to stop at 65536 whatever the arena was, which capped a boot at about 30 MB
+of plans however much room it had been given. The spill below is where a bigger cache really lives:
+it is the size of the code cache, and it is written as plans are dropped rather than copied whole at
+a save.
+
+What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
 matters: a full cache drops the oldest plans **nothing replayed this boot**, then compacts the arena and
 builds the lookup index again, and only if that was not enough does it drop the oldest of the ones it
 did replay. It frees a quarter of the arena at a time, so this is not paid for on every plan. What a
 second boot keeps is therefore what it used, not what the first boot happened to run first -- which was
 the whole point of keeping it.
 
-What gets recorded is filtered for the same reason. A boot translates about 4M blocks and the default
-arena holds about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
+What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
 has not been translated before in the current window is recorded only while the arena is under half full:
 a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. The

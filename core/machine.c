@@ -417,10 +417,11 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
-       on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
-       costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
-       fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
-    hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
+       off since 2026-12-14, the phone's code cache filling every 40-60 s matters more than the helper trips it
+       saves there (80-240K a second during Golden Gate's boot and login; it costs ~13% of the code: Mac
+       2026-11-09: 296-300 against 259-261 bytes a block) — worth a phone A/B (HV_RECHECK 0 vs 1 over a login),
+       not a Mac one (~7K such accesses/s). */
+    hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 0;
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
@@ -487,19 +488,25 @@ static int init_rest(HvMachine *m) {
     }
     /* Persistent translation cache (phase 3): a plan per block, placed again when the guest bytes
        at that VA and flags are the same (the physical page may differ). Recording costs a copy of
-       each block's words, so it
-       only runs when a dump path is set; nothing is read when no load path is. The arena bounds
-       what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
-       the file can be. */
+       each block's words, so it only runs when a dump path is set; nothing is read when no load path
+       is. The arena bounds what one boot keeps (and therefore what the file can be). */
     /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
-       The default is what a first boot on a phone measured at: about 24k plans of an ordinary mix.
-       A larger arena is only worth its memory if a boot fills it -- what it keeps is what it
-       translated, until an eviction makes room for newer plans. */
+       The default is the cap, 256 MB -- about half a million plans of an ordinary mix, against the
+       ~4M blocks a macOS boot translates, so a warm boot finds more of what it ran. It used to be
+       24 MB, about 24k plans: the first second or two of a boot, which a boot then evicted anyway.
+       A larger arena is only worth its memory if a boot fills it, and a save copies the arena to
+       write it, so the peak while the copy is live is twice the arena. */
     {
-        size_t mb = 24;
+        /* 256 MB at most for the same reason. The entry table is sized from the arena -- about one
+           plan in 512 bytes, 64K to 2M entries -- or an arena past some 32 MB would keep its plans
+           and have nowhere to name them. */
+        size_t mb = 256;
         const char *v = getenv("HV_TRANS_CACHE_MB");
         if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
-        if (hv_trans_cache_init(&m->trans_cache, 1u << 16, mb << 20) != 0) return -1;
+        size_t plans = (mb << 20) / 512;
+        if (plans < (1u << 16)) plans = 1u << 16;
+        if (plans > (1u << 21)) plans = 1u << 21;
+        if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
     }
     {
         /* What a plan means: the emitter's format version, every knob, and the things a block's
