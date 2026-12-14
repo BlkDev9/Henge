@@ -1835,7 +1835,7 @@ static int is_fp_insn(uint32_t insn) {
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     /* Account compatibility: this one instruction (CSET w8, ne) is the verified vmm-present sysctl
        handler's guarded answer. The machine's matcher decides, for this exact PC only, and nothing
-       is changed if the kernel is not one the policy knows. */
+       is changed if the handler's shape and key string are not the vmm-present ones. */
     if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && e->cpu && e->m->compat_match &&
         e->m->compat_match(e->cpu, pc)) {
         put_helper(e, pc, insn, HV_OP_COMPAT);

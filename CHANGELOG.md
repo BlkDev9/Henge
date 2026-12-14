@@ -6,6 +6,80 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Portrait typing keeps the picture centred, and the typing loupe stays live
+- In portrait, the Mac picture no longer sticks to the top while the keyboard is up:
+  it stays centred in the space left above the keyboard, moving up only as far as it
+  needs to avoid being covered.
+- The typing loupe stays in landscape now; in portrait the picture already fills the
+  width, so it says nothing new. In landscape it refreshes on every tick instead of a
+  frozen frame, so the text being typed shows live.
+
+### Only the tree `boot_args` names may grow, and only into zero slack
+- Every device-tree copy the pass patched could move its tail: a value too long for its slot (a short serial, a longer product name) took room from the 64 bytes behind the tree. Those copies are the ones iBoot is still building in iBootStage1, so iBoot could walk a tree whose tail had moved under it. Now only the tree `boot_args` names may grow -- the one iBoot has finished -- and a value that does not fit anywhere else is cut to a NUL-terminated prefix where the property is a string, or left as the firmware wrote it.
+- The growth measured its slack from 64 bytes into the buffer, so the first 64 bytes past a tree were never checked. It now counts from the tree's own end, so a byte that belongs to another structure stops the growth instead of being overwritten. `room_after` and `slack_after` both start at zero.
+- `HV_DT_FIXUP=0` (or `off`) turns the whole tree pass off for a boot (the log says so), so a guest that still stops with the pass off shows the fault is not in the tree. The default stays on.
+- `tests/test_dt_fixup.c` gains a check that a short slot behind a non-zero byte keeps its size and takes a cut prefix, and that the same slot grows when the slack is all zero.
+
+### The keyboard no longer drags the picture down with it, and the overlay buttons stay put
+- Opening the on-screen keyboard no longer moves the Mac picture into a row below the
+  controls, and no longer reveals the overlay buttons: they keep whatever shown or
+  hidden state they had, and stay hidden while typing, the way the portrait tool row
+  does. The picture stays centred at 0.95 of its size, with the keyboard and the
+  controls layered over it.
+- The picture's outline now follows its corners: a full screen (nothing scaled
+  down) has no outline, and a scaled or rounded one keeps its hairline.
+
+### The picture steps back less while typing, and its corners follow the device
+- With the on-screen keyboard up in landscape, the Mac picture now steps back to 0.95 of
+  its size, not 0.9 (`SessionView`'s landscape layout): it stays bigger under the
+  controls.
+- The picture keeps the rounded corners it wears upright, and they scale with it. The
+  corner is now one value in `Layout`, shared by the picture's clip, its hairline and
+  the portrait tool row's cut-out, so the three can never disagree. Edge to edge it stays
+  square, as before. Pulled in from the edge — the typing step-back, or the turn from
+  landscape to portrait — the corner is concentric with the device border: the host
+  corner (the 15 pt of the upright picture) less the pull-in past the strip the picture
+  must stay out of, at least that pull-in itself.
+
+### What is being typed shows big while the keyboard is up
+- While the on-screen keyboard is up, the corner popup that showed the zoom map now shows
+  a magnified piece of the Mac's screen around its pointer instead, so the text in the
+  field can be read while typing (`SessionView`'s typing loupe). It takes the popup's own
+  shape and place, is fed by the same small screen snapshot the map uses, and goes away
+  when the keyboard goes away. Zooming in hides it: there the whole screen is already big,
+  and the map takes the corner back.
+- The piece is centred on the Mac's pointer, held inside the screen's edges, so the caret
+  stays in the picture at a corner too. It is the pointer that is shown, not the text
+  caret: Henge does not know where the caret is, only where the pointer is, so after a
+  click the pointer must be moved into the field for the loupe to look at what is typed.
+
+### The account hook no longer trusts a stale process offset, and reshaped kernels match more carefully
+- The process-name offset found by the first routed caller was cached for the whole boot and never re-checked. A first scan over the wrong buffer (or a short read) then misrouted every later caller, `akd` included, until the machine restarted. The hook now checks the cached offset against each caller's own name fields, forgets it when they do not fit, and scans the caller again; it also requires the process it reads to be a kernel address. The relaxed matcher for a reshaped handler now refuses a `vmm-present` pair when a later `ADRP x0` in the same window builds a different key, so the string name from earlier code in the window cannot claim the site.
+- `HV_LEGACY_VMM=0` turns the hook off for a boot (the log says so), for the one-knob test of a guest that stops with it on. The default stays on.
+- `tests/test_legacy_vmm.c`: 174 checks, 0 failures; `host/legacy_vmm.c` compiles clean with gcc. No guest was booted here (no macOS toolchain in this environment), so the next step is a Sonoma boot with the hook on and with `HV_LEGACY_VMM=0`.
+
+### Account compatibility follows the Mac through macOS updates
+- The `vmm-present` answer that Apple's account, activation and cloud services read is
+  replaced for those processes only, and it now works on any macOS Henge runs instead of
+  the three kernels that were measured. The guest's own sysctl handler is recognised by its
+  instruction shape and the `vmm-present` key string it builds, and the process name is
+  read where the process itself carries it, whatever its offset. A later release whose
+  handler is reshaped is still recognised while the answer instruction and key are there.
+
+### The sharing helper is now Henge Helper, and its description says macOS 27 native touch needs it
+- The guest helper that mounts the shared folder, follows the clipboard and supervises the
+  touch companion was `Henge Sharing Agent.app`. It is now `Henge Helper.app`
+  (`tools/package_native_touch.py`: bundle name `Henge Helper`, bundle id `dev.henge.helper`),
+  and the install script in `host/share.c` installs, starts and finds it under that name. The
+  script still ends a leftover `Henge Sharing Agent.app` process and removes that bundle on
+  update, and still uses the loose `henge-agent` binary when the bundle does not verify. The
+  `--sharing-binary` packager flag is kept as an alias for `--helper-binary`.
+- Its Local Network description now ends: "Henge Helper is required for native touch to work
+  on macOS 27 guests." The same sentence is in the native-touch note in Settings, the Sharing
+  note in Details, the README and `docs/native-touch.md`. The old menu bar app an earlier build
+  installed in ~/Applications was also called Henge Helper; the install script still removes
+  that app and its `com.henge.helper` login item, so only the Application Support bundle remains.
+- `tools/check_install_script.py` passes with the new bundle path.
 ### Device-tree copies built after the held one are found and patched too
 - The scan stopped looking for trees the moment one was held (`hv_dt_fixup_poll`
   returned after `patch_final`, and `find_boot_args_tree` returned early when a tree
@@ -41,13 +115,13 @@ Every change keeps its original author in the git history.
   over its lower part (`SessionView`'s landscape layout).
 
 ### The helper's login item belongs to its app, so it starts at login
-- The set up command now registers `Henge Sharing Agent.app` with LaunchServices and the
+- The set up command now registers `Henge Helper.app` with LaunchServices and the
   LaunchAgent names it in `AssociatedBundleIdentifiers`. macOS keeps a login item's approval
   against the app the item belongs to: a job whose program was only a file in
   `~/Library/Application Support` was a nameless background item, shown as allowed in Login
   Items, and launchd still started nothing at the next login.
-- The touch helper is unchanged: the sharing helper starts it, so the one login item starts
-  both, and the item is named Henge Sharing Agent rather than after a program or a shell.
+- The touch helper is unchanged: Henge Helper starts it, so the one login item starts
+  both, and the item is named Henge Helper rather than after a program or a shell.
 
 ### A swap's hero title changes unseen, and its minimized title blurs in
 - The hero's title and summary cut over at the tap of a swap, long before the flying

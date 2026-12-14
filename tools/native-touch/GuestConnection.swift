@@ -1,6 +1,6 @@
 import Foundation
 
-/// Multiplexes requests through the sharing helper's standard-I/O pipes.
+/// Multiplexes requests through Henge Helper's standard-I/O pipes.
 /// The touch app has no network connection or listener of its own.
 actor GuestConnection {
     private struct Request: Encodable {

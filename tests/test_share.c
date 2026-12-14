@@ -146,11 +146,11 @@ int main(void) {
     check("focus let go taken", hv_share_take_keyboard_focus() == 0);
     check("bad focus refused", http("PUT", "/.henge/focus", NULL, "2", 1, NULL, 0, NULL, NULL) == 400);
 
-    /* The install script: the sharing helper, started at login, and no menu bar app. The login
+    /* The install script: Henge Helper, started at login, and no old menu bar app. The login
        item runs the helper itself (macOS lists an item under the program it runs, so a shell
        there is an item called "sh"), and the old shell wrapper is removed. */
     s = http("GET", "/.henge/install", NULL, NULL, 0, NULL, 0, &body, &blen);
-    check("install script installs the sharing helper", s == 200 && strstr(body, "/.henge/agent") &&
+    check("install script installs Henge Helper", s == 200 && strstr(body, "/.henge/agent") &&
                                                               strstr(body, "com.henge.agent") &&
                                                               strstr(body, "<string>$PROG</string>") &&
                                                               !strstr(body, "<string>/bin/sh</string>") &&

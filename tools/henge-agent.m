@@ -57,7 +57,7 @@ static void hengeLog(NSString *format, ...) {
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"Henge sharing: %@", message);
+    NSLog(@"Henge Helper: %@", message);
     if (!helperDirectory) return;
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *path = [helperDirectory stringByAppendingPathComponent:@"helper.log"];
@@ -101,7 +101,7 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         int error = errno;
         if (atomic_exchange(&lastConnectionError, error) != error)
-            NSLog(@"Henge sharing connection failed: %d (%s)", error, strerror(error));
+            NSLog(@"Henge Helper connection failed: %d (%s)", error, strerror(error));
         close(fd);
         return nil;
     }
@@ -325,7 +325,7 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
 /* macOS tells an input method when a text field takes the text and when it lets go — that is
    what activateServer: and deactivateServer: are — and nothing else on the Mac may learn it
    without Accessibility permission, which a background helper cannot be given by itself. So the
-   same binary is installed twice: as the sharing helper above, and as Henge Input, an input
+   same binary is installed twice: as Henge Helper above, and as Henge Input, an input
    method in ~/Library/Input Methods. In that bundle it reports the focus changes to Henge, which
    opens its on-screen keyboard, and passes every key on untouched. It only reports while it is
    the Mac's input source, and secure fields never reach it. */
@@ -399,7 +399,7 @@ static int enableInputMethod(void) {
 int main(int argc, char *argv[]) {
 #ifdef HENGE_INPUT
     /* The same binary runs as Henge Input when it is launched from that bundle. Its log goes to the
-       sharing helper's, so a focus report that never arrives has one place to look. */
+       Henge Helper's, so a focus report that never arrives has one place to look. */
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.henge.input"]) {
         @autoreleasepool {
             signal(SIGPIPE, SIG_IGN);
@@ -419,7 +419,7 @@ int main(int argc, char *argv[]) {
         [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [application finishLaunching];
         // The optional companion binds USB touch to the display and encodes
-        // contact lifecycles. Old guests keep the original sharing helper.
+        // contact lifecycles. Old guests keep the original Henge Helper.
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
         helperDirectory = directory;

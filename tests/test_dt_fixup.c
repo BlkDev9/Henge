@@ -1003,9 +1003,51 @@ static void test_late_tree_copy(void) {
     free(ram);
 }
 
+/* A slot too short for the value grows only where the bytes behind the tree are
+   all zero, counted from the tree's own end: a byte that belongs to another
+   structure stops it, and the value is cut to a NUL-terminated prefix. */
+static void test_growth_needs_verified_slack(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    static const uint8_t stub[8] = {'C', '0', '2', 'D', '5', 'T', '2', 'M'};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x7777, mac, NULL);
+    uint64_t size = 1 << 20, off = 0x10000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(0);
+    a_prop_bytes("serial-number", stub, 8);
+    /* A non-zero byte right behind the tree: something else lives there. */
+    memcpy(ram + off, adt, apos);
+    ram[off + apos] = 0xaa;
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(off, apos) == 1);
+    CHECK(le32t(ram + off + 40) == 8);                 /* the slot kept its size */
+    CHECK(!memcmp(ram + off + 44, id.serial, 7));      /* a cut, NUL-terminated prefix */
+    CHECK(ram[off + 51] == 0);
+    CHECK(ram[off + apos] == 0xaa);                    /* nothing behind the tree was touched */
+    CHECK(!memmem(ram + off, apos, id.serial, strlen(id.serial)));
+    hv_dt_fixup_stop();
+    /* The same tree with all-zero slack behind it does grow. */
+    memset(ram + off, 0, 0x1000);
+    memcpy(ram + off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(off, apos) == 1);
+    CHECK(le32t(ram + off + 40) == (uint32_t)(strlen(id.serial) + 1));
+    CHECK(!memcmp(ram + off + 44, id.serial, strlen(id.serial) + 1));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
+    test_growth_needs_verified_slack();
     test_identity_by_serial_anchor();
     test_identity_binary_slot();
     test_identity_fdt();
