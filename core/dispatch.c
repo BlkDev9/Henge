@@ -1550,10 +1550,10 @@ static void print_stats(HvCpu *cpu) {
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
-                        RATE(words_ool_kind[3]) + RATE(words_ool_kind[4]) + 1e-9;
-            fprintf(stderr, "  out of line: TLB-miss slow paths %.0f%%, exits %.0f%%, helper calls %.0f%%, page-end recheck %.0f%%, group copies %.0f%%\n",
+                        RATE(words_ool_kind[4]) + 1e-9;
+            fprintf(stderr, "  out of line: TLB-miss slow paths %.0f%%, exits %.0f%%, helper calls %.0f%%, group copies %.0f%%\n",
                     100 * RATE(words_ool_kind[2]) / to, 100 * RATE(words_ool_kind[0]) / to,
-                    100 * RATE(words_ool_kind[1]) / to, 100 * RATE(words_ool_kind[3]) / to, 100 * RATE(words_ool_kind[4]) / to);
+                    100 * RATE(words_ool_kind[1]) / to, 100 * RATE(words_ool_kind[4]) / to);
         }
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
@@ -1571,6 +1571,8 @@ static void print_stats(HvCpu *cpu) {
         }
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",
                 RATE(light_fail[0]), RATE(light_fail[1]), RATE(light_fail[2]), RATE(light_fail[3]), RATE(light_walks) / 1e3);
+        fprintf(stderr, "  ijc refusals/s: stop pc or chain off %.0f, EL mismatch %.0f, unaligned %.0f\n",
+                RATE(ijc_refuse[0]), RATE(ijc_refuse[1]), RATE(ijc_refuse[2]));
         fprintf(stderr, "  big user-range TLBIs/s: %.0f TLB only in the range, %.0f with no cached targets to drop; big kernel ranges %.0f\n",
                 RATE(tlb_range_flushes), RATE(range_spared), RATE(kernel_ranges));
         fprintf(stderr, "  whole branch-cache drops/s: user half %.0f, kernel half %.0f, a process's by TLBI ASID %.0f, by a range of 64 MB+ %.0f\n",
@@ -1606,8 +1608,9 @@ static void print_stats(HvCpu *cpu) {
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
-        fprintf(stderr, "  walk cache: hits %.0fK/s, misses %.0fK/s (%.0f%% hit; HV_WC=0 would walk all of them)\n", RATE(wc_hits) / 1e3,
-                RATE(wc_misses) / 1e3, 100.0 * RATE(wc_hits) / (RATE(wc_hits) + RATE(wc_misses) + 1e-9));
+        fprintf(stderr, "  walk cache: hits %.0fK/s, misses %.0fK/s (%.0f%% hit, %.0fK/s into a full set; HV_WC=0 would walk all of them)\n",
+                RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3,
+                100.0 * RATE(wc_hits) / (RATE(wc_hits) + RATE(wc_misses) + 1e-9), RATE(wc_replaced) / 1e3);
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last->stash_hits ? (double)(s->stash_entries - last->stash_entries) / (s->stash_hits - last->stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",

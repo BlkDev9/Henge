@@ -45,20 +45,15 @@ struct HomeView: View {
     /// side of a swap are measured against it, never guessed.
     @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Where the page's content sits in the window, so a start can see whether its scroll
-    /// moved the page at all — and so tell "it is coming up" from "it was already at its top".
-    @State private var contentTop: CGFloat?
-    /// A start waiting on the page's own scroll: its picture flies once the page has landed.
-    @State private var pendingStart: VirtualMac?
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
     /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
     @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
 
-    /// The Mac on show: the one picked, or the one used last — except while a swap
-    /// flies, where the hero keeps reading the leaving Mac until the flight is
-    /// actually running.
+    /// The Mac on show: the one picked, or the one used last — except for the few frames
+    /// between the tap and the flight's start, where the hero keeps reading the leaving
+    /// Mac (the rows change places on the tap frame already, see `listLead`).
     private var mac: VirtualMac? {
         if let flight = flying, !flight.flying,
            let leaving = machines.all.first(where: { $0.id == flight.from.id }) {
@@ -117,15 +112,7 @@ struct HomeView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 14) {
-                        // Where the page's content sits, for the start's own scroll: read on the
-                        // header, so nothing is added to the page to measure it.
                         header
-                            .background {
-                                GeometryReader { geo in
-                                    Color.clear.preference(key: HomeTopKey.self,
-                                                           value: geo.frame(in: .global).minY)
-                                }
-                            }
                         notices
                         if let mac {
                             // Another Mac takes the hero in one move rather than popping:
@@ -228,30 +215,6 @@ struct HomeView: View {
                         proxy.scrollTo(Self.top, anchor: .top)
                     }
                 }
-                .onPreferenceChange(HomeTopKey.self) { y in
-                    if y.isFinite { contentTop = y }
-                }
-                .onChange(of: pendingStart?.id) { _ in
-                    // A start: the page comes up to its top through its own animation, and the
-                    // picture flies once it has landed. Whether it moved at all is read off the
-                    // page a frame later, so a page already at its top starts at once instead of
-                    // waiting out a scroll that never happened.
-                    guard let waiting = pendingStart else { return }
-                    pendingStart = nil
-                    let before = contentTop
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
-                        proxy.scrollTo(Self.top, anchor: .top)
-                    }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 60_000_000) // a frame: did it move?
-                        let after = contentTop
-                        if !reduceMotion, let before, let after, abs(before - after) > 1 {
-                            // It is on its way up: the picture leaves when it lands.
-                            try? await Task.sleep(nanoseconds: 300_000_000)
-                        }
-                        start(waiting)
-                    }
-                }
                 .onChange(of: path.count) { pushed = $0 > 0 }
                 .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                     if case let .success(url) = result { machines.importFolder(url) }
@@ -269,12 +232,13 @@ struct HomeView: View {
     /// The page's own top, for the scrolls the pills ask for.
     private static let top = "home top"
 
-    /// The start's way in: the page comes up to its top first, through its own animation, and
-    /// the picture flies once it has landed. The copy leaves from the hero picture's own
-    /// rectangle in the window, and that rectangle is only there while the page is not
-    /// scrolled past it — scrolled down, the picture flew in from below the fold.
+    /// The start's way in: straight to the root, which flies the picture from where it is
+    /// in the window — the hero picture's own rectangle, wherever the page currently sits.
+    /// No scroll to the top first: the page used to come up to its title before the picture
+    /// left, so a start read as a scroll and then a flight, and the picture only ever left
+    /// from under the pill.
     private func beginStart(_ mac: VirtualMac) {
-        pendingStart = mac
+        start(mac)
     }
 
     /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
@@ -398,8 +362,11 @@ struct HomeView: View {
                             // the hero it shrinks toward this row's picture corner, and the
                             // row itself waits black for it — nothing moves inside the row.
                             ZStack(alignment: .topLeading) {
+                                // The landing slot: a step more present than the hero's own
+                                // backing, so a row whose picture is away flying (and the one
+                                // still waiting to land) reads as a slot, not a gap.
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Desk.raised.opacity(0.5))
+                                    .fill(Desk.raised.opacity(0.75))
                                     .frame(width: 44, height: 44 / other.aspect)
                                 // The row's own picture, as it is at rest: the grey slot
                                 // behind it only shows while this Mac's picture is away
@@ -428,6 +395,13 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(MinimizedMacStyle())
+                    // No transition on the row. A transition covers the row's whole
+                    // subtree, so the `deskTitle` one that sat here blurred the row's
+                    // *picture* along with its words — and a picture is exactly what a
+                    // row is. The words carry their own blur (`rowTitle`/`rowSummary`,
+                    // driven by the flight's progress and animated on the flight's own
+                    // curve by the modifier), which is the only part of a row that should
+                    // move; the picture, the slot and the chevron simply arrive.
                     if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
                 }
             }
@@ -441,10 +415,9 @@ struct HomeView: View {
             .font(.system(size: 16, weight: .medium))
             .foregroundStyle(Desk.text)
             .deskTitleBlur(progress: progress)
-            // Its own restore of the flight's animation, mid-flight: this text is read
-            // inside the settled page's cancelled transaction (see `rowTitleProgress`),
-            // which would otherwise snap it. Endpoints included — the run has to
-            // start blurred (progress 0) and land clear (progress 1).
+            // The curve itself comes from the modifier (`.animation(_:value:)` on the
+            // progress, the flight's own); this puts it back where the settled page's
+            // cancelled transaction (see `rowTitleProgress`) reaches the text first.
             .transaction { swap in
                 if swap.animation == nil, rowTitleFlying(mac) {
                     swap.animation = reduceMotion ? nil : DeskMotion.switchFly
@@ -471,13 +444,10 @@ struct HomeView: View {
     /// flight lands); 1 for every other row, whose words never changed.
     ///
     /// Mid-flight this is `swapProgress` itself, and it must be *seen to move*: the
-    /// settled page runs under `.transaction { $0.animation = nil }`, which strips the
-    /// flight's animation (`fly`/`swapProgress` in `switchTo`, set outside this page)
-    /// exactly where this progress is read — so without its own restore the row's title
-    /// snapped between blurred-out and clear instead of blurring in, the same defect
-    /// the accent blend had. The restore below is the row's own (mid-flight only,
-    /// endpoints included: the 0→1 run has to start blurred and land clear, and a
-    /// restore that only fires strictly between 0 and 1 misses both ends of it).
+    /// settled page runs under `.transaction { $0.animation = nil }`, which reaches the
+    /// words where this progress is read. The modifier carries the flight's curve itself
+    /// (`.animation(_:value:)` on the progress) and each text restores the same curve
+    /// under a cancelled transaction, so the run is animated from both sides.
     private func rowTitleProgress(for mac: VirtualMac) -> Double {
         guard let flight = flying else { return 1 }
         if flight.to.id == mac.id || flight.from.id == mac.id {
@@ -545,7 +515,13 @@ struct HomeView: View {
         heroWords = shown
         chosen = other.id
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 16_000_000) // the frame the settled page is drawn on
+            // A few frames, not one: the settled page's first render is a heavy one (the
+            // hero card swaps, the glow blurs re-lay), and a start that lands on the same
+            // commit as it — 16 ms is one frame at 60 Hz, two at 120 — would fold the
+            // flight's start into it, and the pictures would be born already flying: the
+            // whole swap instantaneous. The pictures hold their rest places for the
+            // frames the settled page needs, then fly.
+            try? await Task.sleep(nanoseconds: 40_000_000)
             guard flying?.to.id == other.id else { return }
             withAnimation(DeskMotion.switchFly) {
                 flying?.flying = true
@@ -555,10 +531,12 @@ struct HomeView: View {
         Task { @MainActor in
             // The hero's words cut over while the flying pictures are across them. The
             // flight's curve is fast at the start: the pictures cover the words from
-            // about half of the travel to about 85% of it, which is 0.17 s to 0.27 s
-            // into the 0.55 s flight — 0.21 s sits inside that. No animation and no
-            // fade: under the pictures, the new words are simply there.
-            try? await Task.sleep(nanoseconds: 210_000_000)
+            // about half of the travel to about 85% of it, 0.17 s to 0.27 s into the
+            // 0.55 s flight, and the pictures hold their rest places for the first
+            // 0.04 s — so from the tap the cover runs 0.21 s to 0.31 s, and 0.25 s sits
+            // inside it. No animation and no fade: under the pictures, the new words are
+            // simply there, and never before or after it.
+            try? await Task.sleep(nanoseconds: 250_000_000)
             guard flying?.to.id == other.id else { return }
             heroWords = other
         }
@@ -607,6 +585,14 @@ struct HomeView: View {
                         .offset(x: incoming.minX, y: incoming.minY)
                 }
                 .allowsHitTesting(false)
+                // The flight's own curve, carried by the flag itself: the pictures' run
+                // takes its animation from whatever transaction the flip rides, and any
+                // stripped or coalesced one around the tap must not be able to take it —
+                // the same insurance the start's flying copy carries
+                // (`.animation(_:value:)` on `zoomOut`, HengeApp). The flag flips once per
+                // flight, so this fires for the flight alone; the landing's copy handoff
+                // (`landed`, 600 ms in) stays unanimated, as the seamless swap it is.
+                .animation(reduceMotion ? nil : DeskMotion.switchFly, value: flight.flying)
             }
         }
     }
@@ -683,10 +669,13 @@ private struct MacHero: View {
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
     /// the slot holds its shape, empty.
     var pictureHidden = false
-    /// The Mac whose name and summary this card reads while a swap covers them: the
-    /// leaving Mac until the flying pictures are over the words, then the incoming one,
-    /// cut over in one frame (never faded) with the pictures across it. Nil at rest, and
-    /// at the landing.
+    /// The Mac whose words this card reads while a swap covers them, handed down by
+    /// `HomeView` (`heroWords`): the leaving Mac's until the flying pictures are over the
+    /// words, then the incoming one's, cut over in one frame with the pictures across it.
+    /// It cannot be a reading of the flight itself: the flight's lifetime is the whole
+    /// swap (and its progress is state, at its end value the moment the flight runs), so
+    /// either one cuts the words at the landing, where nothing covers them, or at the
+    /// tap, while the picture is still down in its row. Nil at rest and at the landing.
     var words: VirtualMac?
     /// The swap in flight, when this card is the one taking (or keeping) the hero: its
     /// progress drives the glow behind the empty slot (`previewGlow`), so the light
@@ -989,13 +978,6 @@ private struct SwitchFlight {
     /// with the pictures. (The hero's own title cuts in with no fade, so it needs no
     /// progress of its own.)
     var swapProgress = 0.0
-}
-
-/// Where the page's content sits in the window: a start reads it to see whether the scroll it
-/// asked for moved anything, or whether the page was already at its top.
-private struct HomeTopKey: PreferenceKey {
-    static var defaultValue: CGFloat = .nan
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 struct NoticeRow: View {

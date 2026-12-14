@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* The identities a Mac reports. A Henge Mac claims to be a Mac Apple shipped -- one of the profiles
-   in devices/platform.c, either the ECID's desktop pick or the 14-inch MacBook Pro the picker
+   in devices/platform.c, either the ECID's desktop pick or one of the MacBooks the picker
    offers -- rather than the firmware's own "Apple Virtual Machine 1" / "VirtualMac2,1" placeholder,
    because macOS, its Setup Assistant and Apple's servers all read the model identifier, the
    product name, the serial and the board serial as one machine's.
@@ -40,8 +40,13 @@ typedef struct HvPlatformId {
     /* The model identifier, in the firmware's thirteen-character slot: "iMac21,1", "Mac13,1",
        "Macmini9,1", "Mac17,13". */
     char model[13];
-    /* The product's name, in the firmware's twenty-three-character product-name slot. */
-    char product_name[24];
+    /* The product's name, as macOS shows it in About This Mac. The firmware's own slot is
+       twenty-three characters ("Apple Virtual Machine 1"), but Apple's real names are longer
+       -- "MacBook Pro (13-inch, M2, 2022)" is thirty-one -- and a real tree's property is as
+       long as the name needs. host/dt_fixup.c grows the slot in the trees that can grow,
+       so the name is kept whole here; one longer than the fixup can write is refused there
+       rather than written cut short. */
+    char product_name[40];
     /* The chip, as the guest's config region carries it ("Apple M1", "Apple M1 Max"). */
     char soc_name[16];
     /* The board identifier (target-type in the tree, e.g. "J714sap" for Mac17,9):

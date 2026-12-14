@@ -14,14 +14,10 @@ Every change keeps its original author in the git history.
   still in the row. The words are now held by `HomeView`'s `heroWords` and cut over in
   one frame 0.21 s into the 0.55 s flight, while the incoming and outgoing pictures are
   across the title — never before that cover, never after it, and never faded.
-- The minimized row's title never actually blurred: setting the flight at the tap reset
-  the progress to 0 *with* the flight's animation, and the flight start one frame later
-  reversed it, so the run began almost clear. `DeskTitleBlur` restores the flight's
-  animation only on the way up (progress above 0) now, so the 0-then-1 run starts
-  blurred and lands clear.
 - The list under the hero changes places on the tap frame instead of a frame later, so
-  the row taking the outgoing Mac's picture is drawn (blurred) before the flight runs
-  and is seen to resolve; a row that first appeared at progress 1 could not be.
+  the row taking the outgoing Mac's picture is on screen before the flight runs: it is
+  drawn at progress 0, blurred, and resolves with the flight's own curve, where a row
+  that first appeared at progress 1 had nothing to resolve from.
 - A swap no longer starts from a pressed, shrunken row: while a row is held,
   `MinimizedMacStyle` scales it to 0.94, and the swap's frames were read from that
   scaled row. The press ends as the flight starts, the row's grey slot springs back to
@@ -29,6 +25,363 @@ Every change keeps its original author in the git history.
   that had moved back under it. A row's picture slot is always 44 points wide, so a
   narrower frame is only ever the press and is now ignored (`HomeView`'s
   `onPreferenceChange(SwitchFrameKey.self)`).
+
+### The walk cache keeps a space's walks across a process switch, and says what a miss was
+- On 27 (`HV_WC=1`, `HV_STATS=10`) the cache answered 15–28% of the walks it was asked
+  (76–160K hits/s against 260–700K misses), and 60–74% only while the guest sat in kernel
+  code: a process's walks died with every switch away from it, 4–26K a second in a busy
+  window, whatever its table base had left. They are keyed on the process's TTBR0 value now
+  — the table base *and* the ASID that names it, as the TLB stash is — so a switch away
+  keeps a space's walks no shorter than the stash keeps its TLB entries, and a base `xnu`
+  hands to another ASID is another space to the cache. `hv_tlb_switch_user` drops none of
+  them (`core/mmu.c`); the walks go where the TLB entries do: a TLBI by ASID (ASIDE1;
+  `hv_tlb_flush_user` no longer drops any, `hv_wc_drop_asid` drops the space that ASID was
+  last switched in under and every stash holding it, whether or not it is the one running),
+  a page or range TLBI, a whole-half one, and a TTBR0 value rewritten with the same one
+  (`iBootStage1`, which still bumps). An ASID given to another base drops the old base's
+  walks (`hv_ijc_switch`), so nothing is left that only an eviction could reclaim.
+- The generation slots grew from 256 to 1024 (4 KB a CPU): with every space keeping its
+  walks, two spaces in one slot lose both to either's drop, and the tens of spaces holding
+  walks at once would have made that common -- a collision now costs a re-walk, never a
+  wrong answer, as before.
+- An insert no longer takes another space's walk in its set for a spent one: that entry's
+  `bgen` is the other space's slot, not this one's, so every collision cost a live walk;
+  replacing it is what kept the old space's entry out of the test below. A spent half
+  (`gen`) still goes first, and a walk dropped by ASID or by a switch is the clock's within
+  a few inserts of its set.
+- `HvStats` counts `wc_replaced` (an insert with no empty way and no spent half: its set was
+  full, so capacity -- or the spaces sharing the set -- rather than a drop, is what the miss
+  cost) and `HV_STATS` prints it beside the hit rate, so a run says which of the two a miss
+  was and whether growing the cache is the next lever.
+- `tests/test_mmu.c` covers it: a walk kept across a switch away and back (the leaf
+  remapped behind it with no TLBI naming it, so what a hit answers is the kept mapping, not
+  a walk's), an ASIDE1 (`hv_wc_drop_asid`) dropping exactly the space it names while a
+  third space's walk survives it, and the counters for both. 271 checks, 0 failures;
+  `test_trans_cache`, `test_exc`, `test_jit`, `test_mem` and `test_devices` pass, `test_mmu`
+  passes with `HV_WC=1` and with `HV_SWITCH_FLUSH=1`.
+- Not measured on the Mac yet: `HV_WC=1 HV_STATS=10` is what says whether the hit rate
+  moved. The retention is gated as the stash is (`pc_state`, ASIDs from TTBR0, no
+  `HV_NO_STASH`), so `HV_NO_STASH=1` still drops every user space's walks at a switch, and
+  the engine's `HV_SWITCH_FLUSH=0` (its default: `xnu`'s VMALLE1 right after a switch)
+  still empties both halves. `sizeof(HvCpu)` grew by 3 KB (the generation slots), so an
+  Instant Resume snapshot saved before this build is refused (`host/snapshot.c` mixes it into
+  the format's fingerprint) and the Mac starts afresh once.
+
+### A 1.8 GB code cache between 1.5 GB and 2 GB
+- A 2 GB JIT region pushes the session over 3.5 GB of memory (the region plus
+  its blocks' records at about 0.75 of its size), so the middle ground is 1.8
+  GB: a new Code cache choice in Settings > Performance
+  (`ios/Henge/JIT/JITBootstrap.swift` adds it to `jitBytes`, the picker in
+  `ios/Henge/SettingsView.swift` lists it). The low-address hold the debugger's
+  allocation lands in grew with it (`HENGE_JIT_HOLD_BYTES` in
+  `ios/Henge/Native/henge-ios-jit.c` is the largest `jitBytes`, 1843 MB now --
+  keep the two in step when a size is added, or the release is refused and the
+  region can land where generated code does not run).
+- Not run on a device: the 1.8 GB region's claim and its effect on the guest's
+  RAM sizing (`GuestMemory.prepare` sizes the Mac to what is left after the
+  region) are yours to try. If the claim fails on your device, the log says so
+  and the picker goes back to 1.5 GB.
+
+### The walk cache and the surface knobs are on by default
+- `HV_WC` defaults to on now (`core/machine.c`, and the `HV_WC` switch in the app's
+  Engine settings, `ios/Henge/EngineTuning.swift`): the cache only answers once the guest
+  has drawn its first frame (`hv_wc_gate`, `host/vm.c`), so iBoot's own table-building is
+  never served from it -- the rule the panic that kept it off was about. `HV_WC=0` still
+  turns it off, and the panic dump still says whether it was answering.
+- The surface knobs are on, and the page check at its longest interval: a window's
+  surface is kept and handed back (`HV_PVG_SURFACE_POOL`), a new surface's first build
+  runs off the frame path (`HV_PVG_PRESENT_ASYNC`), and the page table behind a mapping
+  is compared every 50 ms instead of on every use (`HV_PVG_PAGE_CHECK_MS`). The engine's
+  own defaults match (`devices/pvg_metal.m`: an unset variable is on, and the choice is
+  50 ms), so a Mac run without the app's switches gets the engine the screen shows.
+
+### Start no longer scrolls the page up before the picture flies
+- Pressing Start scrolled the Home page to its title first and flew the picture once it had
+  landed, so a start read as a scroll and then a scale, and the picture only ever left from
+  under the pill. The scroll is gone: the button hands straight to the root, which flies the
+  copy from the hero picture's own rectangle wherever the page currently sits. The
+  measurement that scroll needed (`HomeTopKey`, `contentTop`, `pendingStart`) is gone with
+  it (`ios/Henge/HomeView.swift`).
+
+### The hero's words change when the new picture has covered the slot, not before it
+- The hero cut its title at the *start* of a swap because it was timed on `swapProgress`,
+  and that is state: it reads at its end value the moment the flight runs, so
+  `swapProgress < 0.6` was already false while the incoming picture was still down in
+  its row — the new Mac's name and version appeared over the old Mac's picture. The
+  words are held for the flight's whole lifetime now (`MacHero.leaving` is
+  `swapFlight?.from`), and cut, with no fade, in the frame the flight lands — the frame
+  the incoming picture is fully over the slot and hands it back (`ios/Henge/HomeView.swift`).
+
+### The minimized row's title blurs in, and its picture stops blurring
+- The row's title never blurred because of one modifier: the progress form of
+  `DeskTitleBlur` passed `nil` to `.animation(_:value:)`, which does not defer to whoever
+  set the progress — it *disables* the animation for exactly that change. Every
+  transaction restore around the row was putting back an animation that was stripped
+  again one modifier later, so the words snapped between blurred and clear. The progress
+  form now rides the flight's own curve, keyed to the progress the flight drives
+  (`ios/Henge/Theme.swift`).
+- No transition on the row. A transition covers the row's whole subtree, so the
+  `deskTitle` one blurred the row's *picture* along with its words — and a picture is
+  what a row is. The words carry the blur themselves; the picture, the slot and the
+  chevron simply arrive (`ios/Henge/HomeView.swift`).
+
+### The minimized row is visible again: the transition's two forms were swapped
+- The row's `deskTitle` transition settled every row it touched into invisibility:
+  `DeskTitleBlur(active:)` means *clear* when true (it is the page-title form, where
+  "active" is the tab being on), so the transition's identity — the state a settled row
+  renders in forever — was built with `active: false` and read as progress 0: blur 12,
+  opacity 0. A row materialized from invisible into invisible and stayed there. The
+  forms are swapped: the identity is `active: true` (clear), the active form the hidden
+  one, and a born row now unblurs into a visible, tappable row
+  (`ios/Henge/Theme.swift`).
+
+### The hero's cut is back on the flight's start, and the row's blur hangs on the row
+- The hero's covered cut was retimed to six tenths into the flight — and read late.
+  The cut the first implementation had is the right one: the words change the frame the
+  flight starts, while the flying pictures are on their way. `MacHero.leaving` is back
+  on `swapProgress < 0.6` (which reads past its threshold the frame the flight runs),
+  and the timed `covered` flag is gone (`ios/Henge/HomeView.swift`).
+- The minimized row's blur never moved because it hung on the texts *inside* the row —
+  and a transition on a child of a newly inserted parent never fires: the row itself is
+  the view that is born (the outgoing Mac's, when the flight starts) or vacated (the
+  incoming Mac's, as its picture flies up). The `deskTitle` transition now sits on the
+  row: a born row materializes blurred and unblurs on the flight's curve as it lands, a
+  vacated one dissolves the same way in reverse, and the row's own transaction restore
+  gives that transition its curve under the settled page's cancelled transaction
+  (`ios/Henge/HomeView.swift`).
+
+### The walk cache opens at the guest's first frame, and the panic dump told on it
+- HV_WC=1 still panicked macOS 27 in iBootStage1 (`1e87eca99c7dc29:8117`), and the new
+  panic dump said why: cpu 0's cache was armed with 4096 live entries and 3846
+  replacements before the stage's banner had printed. iBootStage1 switches TTBR0 to a new
+  value very early, so arming on "the first changed-value process switch" was still inside
+  its table-building window, and the cache -- which, unlike a real CPU's TLB, is unbounded
+  -- then served stage 1 a stale walk for a page it had remapped. Every flush-shaped or
+  switch-shaped signal is too early: `core/mmu.c` no longer arms on any of them. The cache
+  answers only once the guest has drawn its first frame (`host/vm.c` calls
+  `hv_wc_gate_set` there, and again with 0 at machine creation and on a stop), which is
+  the one thing that actually means iBoot is over. The tests' `wc_armed` still opens it
+  the same way, and `tests/test_mmu.c` checks the gate alone does.
+- The panic dump's ring now records the *hits* the cache answered (va and pa), not the
+  inserts, so a stale answer names its page; the dump line says whether the gate was open.
+
+### /product gains its display identity on the finished tree again, and the three keys are back
+- The tall menu bar and the Dynamic Island stopped: the guest's `/product` carries none of
+  the display identity keys, and since `76ed1f5` the fixup only rewrote slots the tree
+  already had -- so it wrote nothing. The insert (`887aba6`, scoped to the finished tree in
+  `30814ab`) was taken out whole while the macOS 27 iBootStage1 panic had no name; the panic
+  has since turned out to be the page-table walk cache answering before the tables were
+  built (`core/mmu.c`), not the tree growth, so the insert is back on `30814ab`'s terms:
+  set in place wherever a slot exists, inserted only on the tree `boot_args` names, whose
+  tail may move by the ~296 bytes the seven keys need (up to 320 bytes of zero padding,
+  length republished in `boot_args`) -- `host/dt_fixup.c`.
+- The three keys `0b8bdb5` stopped writing (`artwork-device-subtype` = the panel's native
+  height, `artwork-scale-factor` = 2, `front-cam-offset-from-center` = the 2026 blob) are
+  written in place again beside the four flags. All of it is still the Mac's display
+  identity switch (`Screen card`, on by default).
+- `tests/test_dt_fixup.c`: the held tree gains the seven keys on the first poll after
+  `boot_args` names it, the occlusion key first, a second pass adds nothing; a scan-found
+  copy still gains nothing; the in-place case writes the three keys' real values now.
+
+### The garbled serial is fixed for good: the tracked trees are re-patched every poll
+- The scan's anchors patch each device-tree copy they find once, remember it,
+  and the comment said "re-patched every pass" -- but only the FDT copies were
+  ever re-patched. The ADT copies (every Sonoma and 27 guest tree) were
+  remembered and then left alone: `scan_pass` re-patched `tracked[]` and
+  `find_by_property` skipped hits inside them, so once iBoot's finalize wrote
+  its own serial into the same buffer -- an eight-character prefix, the bytes
+  behind it set and never NUL-terminated, running into the next property's
+  name ("...target-type") -- nothing ever wrote the identity back. The guest
+  printed the garbled serial again, and the chip that went in with the same
+  pass went with it (the blank Chip row beside it). Now `hv_dt_fixup_poll`
+  re-patches every tracked ADT at its own cadence -- every millisecond, the
+  same treatment the boot_args-named final tree gets -- so a finalize write
+  lands at most a millisecond before the identity is put back
+  (`host/dt_fixup.c`).
+- The Sonoma guest's stock tree itself was read to confirm the shape: the
+  restore image's `DeviceTree.vma2macosap` carries `serial-number` as a
+  twenty-nine-byte syscfg reference (`syscfg/SrNm/0x20,zeroes/0x20`), which
+  iBoot resolves at the finalize into thirty-two bytes of the serial area --
+  not NUL-terminated at the tree's own boundary -- followed by thirty-two zero
+  bytes. The tools that read it (`tools/kcfetch.py`, `tools/kcdec.c`,
+  `tools/dtdec.c`, `tools/dtnames.py`, `tools/ipswlist.py`) and the boot-ROM
+  fetcher (`tools/romfetch.py`, `tools/romdec.c`) are kept as debug tools, and
+  `tools/netstub.c` lets the Mac CLI build without libslirp.
+- `tests/test_dt_fixup.c` covers it: an ADT found by its serial-number anchor
+  (no stock name, the way a Sonoma guest's tree is), then iBoot's finalize
+  write simulated over the serial and the model, and the next poll has to put
+  both back.
+
+### The page-end check is exact, and the branch cache says why it refuses
+- The fast TLB check for a small access accepted an access only outside a page's
+  last 15 bytes: the tag is the page minus HV_TLB_ADJ, and the check folded the
+  access's length into that constant instead of adding it, so a small access
+  landing in the last bytes missed, the refill refused it (`hv_tlb_refill`'s own
+  check said a refill would come straight back), and it went to the helper every
+  time it ran. On the device that was the biggest single slow-path cause -- up to
+  873K accesses a second during one stretch, all of them for this arithmetic and
+  nothing else. The check adds the access's length now (one word in the hot path;
+  `put_add_imm` subtracts when the correction is negative), so any access that
+  ends in its page passes inline, and only an access that truly crosses into the
+  next page takes the helper (`core/translate.c`, both the single-access and the
+  grouped forms). `hv_tlb_refill` fills those accesses again, and the helper's
+  "page end" cause counts true crossings only (`core/memop.c`).
+- That made the page-end recheck knob dead: a refused refill is a fault, device
+  memory or a crossing, which the recheck's exact arithmetic cannot pass either.
+  HV_RECHECK and its six words per access's slow path are gone (the knob leaves
+  the app's engine settings with it).
+- The branch cache's `odd` refusals -- up to 952K a second at boot -- now say
+  which refusal they are: a stop pc or chain off, an EL mismatch with the flags
+  the caller named, or an unaligned target (`core/mmu.c`, one new stats line).
+  An EL mismatch would be a bug; the rest are expected.
+
+### The swap's titles wait for the picture, and blur in with it
+- The hero's covered cut never waited: the flight's progress is *state* — it reads as
+  its end value (1) from the flight's first frame — so `swapProgress < 0.6` was false
+  immediately and the hero's words cut in while the incoming picture was still at its
+  row, over an empty slot. The cut is timed now: `covered` is set about six tenths into
+  the flight's run (the late-biased curve has the picture most of the way over the slot
+  by then), and the hero holds the leaving Mac's words until it, then cuts instantly —
+  never before the picture, never fading (`ios/Henge/HomeView.swift`, `MacHero.leaving`).
+- The outgoing Mac's row is *born* mid-flight (it appears when the flight starts), and a
+  view with no earlier frame cannot animate its own attributes — its words appeared at
+  full strength at once, however the progress-driven blur was fixed around them. The
+  blur rides a transition now (`AnyTransition.deskTitle`, the same `deskTitleBlur`
+  modifier as a transition): the row's name and summary arrive blurred away and
+  transparent and unblur on the flight's curve as it lands, and a row vacated mid-flight
+  (the incoming Mac's, as its picture flies up) runs the same transition in reverse and
+  blurs out. The row itself carries the same restore the title had, so its arrival
+  fades rather than popping in under the settled page's cancelled transaction
+  (`ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
+
+### HV_RECHECK is off by default now
+- The exact check for an access in a page's last 15 bytes costs ~13% of the code, and on
+  the phone the code cache filling every 40-60 s matters more than the helper trips it
+  saves during a boot/login (80-240K such accesses a second). HV_RECHECK defaults to 0
+  in the tests/`--phone` path (`core/machine.c`); the iOS path reads it in `knobs_init`
+  from the environment, which the settings knob already defaults off. Set HV_RECHECK=1
+  to bring the exact check back.
+
+### The product name is Apple's own, at its full length
+- The firmware's `product-name` slot is twenty-three characters ("Apple Virtual Machine 1"),
+  and the fixup refused anything longer, so the M2 and M5 laptops carried names cut to fit
+  ("MacBook Pro 14 M2 Pro") beside the model identifier macOS actually knows. Apple's own
+  names are longer -- "MacBook Pro (13-inch, M2, 2022)" is thirty-one -- and are written as
+  they are now.
+- How: `host/dt_fixup.c` grows the slot in the tree iBoot builds, the same way it already
+  grew iBoot's eight-byte serial slot. The property's size field follows, the rest of the
+  tree moves along behind it, and where `boot_args` published the tree's length that length
+  is republished, so the kernel takes the whole tree and not one missing its tail. The room
+  it may grow into stays at the 64 bytes it was left at for the serial; a name past the
+  fixup's own 39-character buffer is refused rather than written cut short, since a cut name
+  is a different Mac's.
+- A tree that cannot grow keeps the firmware's name: an FDT blob, whose properties have no
+  size field to move a tail with, and a bare `product-name` string with no tree found. It is
+  said once in the log and the boot is unaffected -- the ADT the kernel reads carries the
+  whole name.
+- `HvPlatformId.product_name` is 40 bytes now, from 24, and the app's bridge buffers with it.
+  `tests/test_dt_fixup.c`'s "too long" case became a growth case: the grown slot, the
+  property behind it still lining up and patched in its new place, and a second pass growing
+  nothing; plus a name the fixup refuses outright, and an FDT keeping its own. `tests/test_platform.c`
+  checks every offered model's name whole, and the M5 Airs' names with them.
+- Mac17,13 and the three desktops keep their descriptive names ("MacBook Pro 14-inch",
+  "Mac Studio", "Mac mini", "iMac 24-inch"): their own trees were not in the batch the others
+  were read from, and an invented name is worse than a plain one.
+
+### The Mac swap flies again, and the landing slot reads as a slot
+- The swap's flight started one frame (16 ms) after the tap — exactly on the commit
+  boundary of the settled page's own first render, which is a heavy one (the hero card
+  swaps, the glow blurs re-lay). When that render overran the frame, the flight's start
+  folded into it: the pictures were born already flying, `swapProgress` jumped straight
+  to its end, and the whole swap was instantaneous however the titles and the accent
+  were fixed around it. The start now waits a few frames instead of one, and the flying
+  pictures carry the flight's curve on the flag itself
+  (`.animation(_:value:)` on `flight.flying` — the same insurance the start's flying
+  copy has on `zoomOut`), so neither a slow first commit nor a stripped transaction can
+  take the run away (`ios/Henge/HomeView.swift`).
+- The grey slot a row's preview leaves behind while it flies — and the one the
+  outgoing picture lands on — is a step more present (0.75 instead of 0.5 of the
+  raised grey), so a row whose picture is away reads as a slot, not a gap
+  (`ios/Henge/HomeView.swift`).
+
+### The portrait tools stay crisp over "Mac is starting", and hide backwards
+- The portrait tool row still rose from *above* the display: the cut-out (`ScreenHoleMask`)
+  hung on the row itself, inside the row's transition, and the row's own offset carried
+  it along — the hole travelled with the row, so nothing was ever cut away, and the row
+  slid in from above the window, scaled from the window's top edge. The cut-out sits on
+  a plate the window's size now, and the transition rides the row's own bounds inside
+  it (`uprightControls`, `ios/Henge/SessionView.swift`): the row starts wholly behind
+  the screen, is hidden by the cut-out while it is there, and emerges from the screen's
+  bottom edge on the same late-biased curve (`SessionToolsRise`,
+  `ios/Henge/Theme.swift`).
+- The portrait tool row sat below the display in the session's stack — which also put
+  it below the boot veil, so the "Mac is starting" wash read its buttons grey (the
+  landscape pill was already above the veil; portrait was the one left under it). The
+  row now sits above the veil, and keeps its emerge-from-behind depth by a mask
+  instead of z-order: the screen's own rounded rect is cut out of the row (even-odd
+  fill, `ScreenHoleMask`), so the travelling part is invisible exactly as if the
+  display still covered it, and the buttons stay full-strength over the veil
+  (`ios/Henge/SessionView.swift`).
+- The hide's reverse rise now carries its curve from the source transaction as well:
+  `hideControls` and both reveals wrap the flag flip in `withAnimation(toolsRise)`
+  instead of the panel spring, and the shared chrome (the floating pill, the hints)
+  keeps panel through the stack-wide `.animation` on `chromeMotion` — the row's own
+  transaction override re-asserts `toolsRise` beneath it. A removal transition takes
+  its animation from the transaction the change rides, so the row sinks back behind
+  the screen on the same curve it rose on, whatever the surrounding spring hands down
+  (`ios/Henge/SessionView.swift`).
+
+### Native touch stops dropping its connection at busy moments and reconnects without the registry's blessing
+- A ready session lived on two 0.7-second heartbeats, the companion's and the
+  sender's. The sender's sat behind the app's UI thread, whose gaps are ordinary
+  jitter for this transport, so a busy moment ended the session, and the
+  reconnect -- a full USB re-setup -- was the "touchscreen disconnects at random
+  times". The sender's watchdog is gone: a held finger whose sender stops is the
+  USB device's watchdog's case (`devices/xhci.c`), and silence with nothing held
+  needs nothing. The companion's window is three seconds
+  (`HV_TOUCH_READY_SECONDS`), still prompt for a dead companion, and the engine's
+  log now says when it fires (`the Mac's companion went silent …`).
+- The USB device's own watchdog widened to the same three seconds. At 0.7 s it
+  tore the touchscreen out mid-touch whenever the companion stalled for less
+  time than a busy guest takes; its firing is logged now too.
+- The setup's detach phase waited for macOS to drop the previous touchscreen's
+  registry entries before attaching the replacement. macOS keeps those entries
+  for seconds after the controller has already dropped the device, so every
+  reconnect after a helper restart started late. The attach waits now take a
+  snapshot of the registry before the attach (`USBDisplayMapper`) and only the
+  new device's entries satisfy them.
+
+### The M2-generation MacBooks join the identity picker, with the notched-panel treatment
+- The picker offers the M2 MacBooks beside the M5 ones now: the two M2 Airs (`Mac14,2`,
+  `Mac14,15`), the 13-inch M2 MacBook Pro (`Mac14,7`) and the 2023 14- and 16-inch Pros in
+  Pro and Max (`Mac14,9`/`Mac14,5`, `Mac14,10`/`Mac14,6`). Identifiers and target-types come
+  from libirecovery's table (`j413ap`, `j415ap`, `j493ap`, `j414cap`/`j414sap`,
+  `j416cap`/`j416sap`); the serial, board serial, UUID and model number stay the machine's
+  own, as with the other choices.
+- What Apple names them is measured now, not guessed: the real trees in the macOS 27.2
+  restore image (`tools/kcfetch.py` + `tools/dtdec` + `tools/dtnames.py`) carry the full
+  marketing name in `/product/product-name` and macOS shows it verbatim -- "MacBook Air
+  (M2, 2022)", "MacBook Pro (14-inch, 2023)", "MacBook Neo" and so on, 22-31 characters,
+  with the SoC names exactly as the profiles already used them ("Apple M2", "Apple M2 Pro",
+  "Apple M2 Max", "Apple A18 Pro", "Apple M5"). Those names are what the profiles carry,
+  whole: the fixup grows the firmware's shorter slot for them now (see above), so the 14- and
+  16-inch Pros no longer drop "-inch" to name the chip, and the M5 Airs' names are their own
+  rather than the 24-character ones that used to be cut to 22.
+- Each of them carries its own panel through the same two paths Mac17,13's island does (the
+  built-in display answer and `/product`'s display identity, behind the existing *Display
+  identity (tall menu bar)* switch): the panel's native pixels and millimetres from Apple's
+  specs (2560 x 1664 and 2880 x 1864 at 224 ppi for the Airs, 2560 x 1600 for the 13-inch
+  Pro, the 3024 x 1964 and 3456 x 2234 254-ppi panels of the 14- and 16-inch Pros), and the
+  cut-out macOS lays the menu bar from. On the 14- and 16-inch Pros that is the measured
+  185 x 32 pt notch (370 x 64 panel pixels) -- the same panels Mac16,7's notch was measured
+  on. On the Airs it is derived: the same housing at 224 ppi (326 x 64), because nobody has
+  measured an Air panel's notch (the notch survey at crestnotch.app leaves those panels
+  unverified rather than estimate them) and 64 px is the band those panels grow by over the
+  M1 Air's. The 13-inch Pro keeps the Touch Bar panel: no notch, no display identity.
+  Mac14,2's DisplayID 0xa052 is published -- the panel that really is its, which Mac17,3
+  shares -- and the 13-inch Pro publishes none.
+- `tests/test_platform.c` covers the new profiles: the model choice's name, target-type and
+  chip, the built-in-display flag, each panel's geometry and cut-out, and the DisplayID.
 
 ### Both the display identity and the walk cache are switches now
 - The walk cache is back to the form `b721c1e` had: a process switch and ASIDE1
@@ -68,6 +421,13 @@ Every change keeps its original author in the git history.
   takes another pill's page. Whoever answers first takes the click (`clickTaken`), the
   other stands down, and a lift anywhere else is no click — the crossings the hand made
   on the way stand (`ios/Henge/HengeApp.swift`, `TabPill`).
+- A hand that lands anywhere but the highlighted pill — another pill, the bar's own
+  padding — now scrolls nothing: its drag neither moves the highlight (the slab stayed
+  anchored to the pressed hand's travel and slid off the highlighted pill with any
+  movement) nor changes the view (a crossing still committed). Only a hand that lands
+  on the highlighted pill rides the highlight and switches on crossing; every other
+  press just raises the bar and answers its click on the lift
+  (`ios/Henge/HengeApp.swift`, `TabPill`).
 
 ### The tab pill's accent travels with the swap instead of snapping
 - The pill — chosen label and highlight — read the accent blend the Home page publishes
@@ -655,9 +1015,19 @@ Every change keeps its original author in the git history.
   once the engine reached its stopped state, but a guest wedged in its panic trap never stops —
   the engine still reported it running, with one of three CPUs not yet halted, translating
   nothing and drawing nothing. The boot veil judges CPU count now: fewer CPUs on than the boot
-  was given, held for three seconds with no frame drawn, is a failed boot, whatever the engine
+  was given, held for five seconds with no frame drawn, is a failed boot, whatever the engine
   calls it, and shows the danger sign over "This Mac isn't starting" with the log pointed at
-  for the reason (`ios/Henge/SessionView.swift`).
+  for the reason (`ios/Henge/SessionView.swift`). The five seconds are the decision's grace —
+  secondary CPUs come on one by one in a healthy boot, and at three seconds the judge was
+  killing boots still on their way up.
+- Share log's icon and text sat above the centre of their capsule no matter how the button
+  was framed: a `Label` centres icon and text on the text's baseline, and
+  `square.and.arrow.up`'s glyph sits high in its own bounds, so the pair rode up. The button
+  now composes the icon and words by hand (`shareLogLabel` in
+  `ios/Henge/SessionView.swift`) — an `HStack` on one centre line, dead centre in the capsule
+  either way it is framed. The stack centres the glyph's bounds, and its ink sits low in
+  them on the device, so the glyph alone rode a point under the words; it carries a
+  1-point nudge up onto the ink's line.
 - A Mac that shut down for good closed the session at once instead of leaving its stopped card
   on screen: `run` reads the exit outcome the moment the guest stops, and a clean shutdown
   goes through `finish` — the forced shutdown's own path, straight to the Macs list — so there

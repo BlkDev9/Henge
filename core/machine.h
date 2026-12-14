@@ -108,7 +108,7 @@ typedef struct HvStats {
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
-    uint64_t words_ool_kind[5]; /* of words_ool: 0 exit stub, 1 sysreg/MRS helper, 2 TLB-miss slow path, 3 page-end recheck, 4 group copy */
+    uint64_t words_ool_kind[5]; /* of words_ool: 0 exit stub, 1 sysreg/MRS helper, 2 TLB-miss slow path, 3 unused (the page-end recheck is gone: the fast check is exact), 4 group copy */
     uint64_t cold_sampled, cold_hits; /* the cache the last flush dropped: blocks sampled, and how many were wanted again */
     uint64_t refills;
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
@@ -122,6 +122,7 @@ typedef struct HvStats {
     uint64_t slow_kind[12];   /* hv_mem_emulate calls by HV_MEM_* kind */
     uint64_t light_kind[4];
     uint64_t light_fail[4];
+    uint64_t ijc_refuse[3];   /* of light_fail[0]'s odd: a stop pc or chain off, an EL mismatch with the flags, an unaligned target */
     uint64_t light_walks;
     uint64_t fast_resumes;
     uint64_t fr_fail[5];    /* SVCs and ERETs that went to their block without the dispatcher */
@@ -160,6 +161,7 @@ typedef struct HvStats {
     uint64_t helper[13];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
+    uint64_t wc_replaced;        /* inserts with no empty way and no spent half: that set was full, so capacity (or the spaces sharing it), not a drop, is what the miss cost */
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
 
@@ -617,7 +619,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

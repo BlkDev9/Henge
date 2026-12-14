@@ -70,6 +70,10 @@ $(B)/henge-touch-agent.tar.gz: $(B)/henge-touch-agent $(B)/henge-agent tools/pac
 $(B)/native_touch.o: host/native_touch.c host/native_touch.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The session test's copy: its 0.8-second cadence needs a short ready window.
+$(B)/native_touch_test.o: host/native_touch.c host/native_touch.h | $(B)
+	$(CC) $(CFLAGS) -DHV_TOUCH_READY_SECONDS=0.3 -c $< -o $@
+
 # Compressed in the app: tools that sign an IPA would try to sign a bare Mach-O too.
 $(B)/henge-agent.gz: $(B)/henge-agent
 	gzip -9 -n -c $< > $@
@@ -338,8 +342,8 @@ restore-objs: $(RESTORE_OBJ)
 $(B)/test_native_touch: tests/test_native_touch.c host/native_touch.c host/native_touch.h host/share.c host/share.h | $(B)
 	$(CC) $(CFLAGS) -DHV_TOUCH_ABSENT_SECONDS=0.3 -DHV_TOUCH_SETUP_SECONDS=1.2 tests/test_native_touch.c host/native_touch.c host/share.c -o $@
 
-$(B)/test_native_touch_session: tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o
-	xcrun --sdk macosx swiftc -parse-as-library -import-objc-header host/native_touch.h tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch.o -o $@
+$(B)/test_native_touch_session: tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch_test.o
+	xcrun --sdk macosx swiftc -parse-as-library -import-objc-header host/native_touch.h tests/test_native_touch_session.swift tests/native_touch_session_stub.swift ios/Henge/NativeTouchSession.swift $(B)/native_touch_test.o -o $@
 
 test-native-touch: $(B)/test_native_touch $(B)/test_native_touch_session
 	./$(B)/test_native_touch

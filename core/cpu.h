@@ -13,10 +13,11 @@ enum HvHaltReason {
 
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
    VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
-   translated code checks "same page, and the access ends in it" for any access
-   of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
-   be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
+   translated code checks "same page, and the access ends in it" with one
+   subtract, one add and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
+   must be below 16 KB. (Only an access that crosses into the next page takes
+   the slow path.) Invalid tags are HV_TLB_INVALID, which no address minus it
+   brings near 0. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
     uint64_t write_tag;
@@ -41,21 +42,22 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_CPU_RET_TAB 0x401000 /* just past the widened TLB */
 
 /* The walk cache: what a page-table walk last found for a page, so a TLB or fetch miss whose slots
-   no longer hold the page does not walk four levels again. Keyed by the address space's table
-   base, the page, and a hash of TCR/MAIR/SCTLR.WXN, so a change to what a walk reads misses by
-   itself and needs no flush; per-page and range TLBIs drop the pages they name, a whole-regime
-   flush bumps the half's generation, and a process switch bumps only the old space's generation
-   slot, so other spaces' walks survive it. Set-associative: a collision costs a walk, never a
-   wrong answer. */
+   no longer hold the page does not walk four levels again. Keyed by the address space (for a process,
+   its TTBR0 value: the table base with the ASID that names it, as the TLB stash is), the page, and a
+   hash of TCR/MAIR/SCTLR.WXN, so a change to what a walk reads misses by itself and needs no flush;
+   per-page and range TLBIs drop the pages they name, a whole-regime flush bumps the half's
+   generation, and a TLBI by ASID bumps only the space it names, so a process switch keeps a
+   space's walks no shorter than the stash keeps its TLB entries. Set-associative: a collision
+   costs a walk, never a wrong answer. */
 #define HV_WC_BITS 10 /* 1024 sets of 4 ways: 4096 entries, 160 KB per CPU */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
-    uint64_t tag;      /* page VA ^ (table base * a prime), | 1: a cleared way is 0 */
+    uint64_t tag;      /* page VA ^ (its address space * a prime), | 1: a cleared way is 0 */
     uint64_t pa;       /* the mapping's physical base: the address's bits below its size come from the VA */
     uint64_t state;    /* hash of TCR, MAIR and SCTLR.WXN, as the walk read them */
     uint32_t gen;      /* wc_gen[half] when it was made: a whole-regime drop bumps it */
-    uint32_t bgen;     /* wc_bgen[hash of the table base] when made: a switch away bumps that slot only */
+    uint32_t bgen;     /* wc_bgen[hash of its space] when made: dropping that space bumps that slot only */
     uint8_t attr;      /* its MAIR attribute byte */
     uint8_t perms;     /* descriptor AP bits 0..1, the tables' APTable 2..3, UXN 4, PXN 5 */
     uint8_t level;     /* the level it was found at, for HV_FSC_PERMISSION */
@@ -200,10 +202,17 @@ typedef struct HvCpu {
     /* The walk cache (HvWalkCacheEntry above). Last, past everything translated code addresses. */
     HvWalkCacheEntry wc[HV_WC_SETS][HV_WC_WAYS] __attribute__((aligned(128)));
     uint32_t wc_gen[2];      /* bumped to drop a whole half: [0] user, [1] kernel (another CPU may bump it) */
-    /* Per-table-base generation, hashed: a process switch bumps only the old space's slot, so the
-       other spaces' walks survive it. A collision costs a re-walk, never a wrong answer. */
-    uint32_t wc_bgen[256];
+    /* Per-address-space generation, hashed on the TTBR0 value: a TLBI by ASID, or the same TTBR0
+       rewritten, bumps one slot, so a switch away keeps a space's walks and the others' survive
+       both. 1024 slots, for the tens of spaces that hold walks at once (a collision is two
+       spaces' walks lost together, so it costs more now than it did when every switch bumped).
+       A collision costs a re-walk, never a wrong answer. */
+    uint32_t wc_bgen[1024];
     uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
+    uint32_t wc_armed;       /* the walk cache may answer: only tests set this now; the machine's rule is hv_wc_gate (mmu.c) */
+    /* The panic dump (vmapple.c, hv_wc_dump): the last inserts, va and pa, newest at wc_log_at. */
+    uint64_t wc_log[8], wc_log_pa[8];
+    uint32_t wc_log_at;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

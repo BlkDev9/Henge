@@ -104,6 +104,6 @@ else:
     d = zlib.decompressobj(-15)
     data = d.decompress(cdata)
     data += d.flush()
-out = name
+out = name.split("/")[-1] # pathed members (DeviceTree.*.im4p) write flat, as kcdec expects
 open(out, "wb").write(data)
 print("wrote %s: %d bytes (uncompressed size %d)" % (out, len(data), usize))

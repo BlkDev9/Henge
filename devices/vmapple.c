@@ -1,6 +1,7 @@
 #include "vmapple.h"
 #include "pvg_lite.h"
 #include "sysreg.h"
+#include "mmu.h" /* hv_wc_dump, for the panic dump */
 
 #include <errno.h>
 #include <mach/mach.h>
@@ -62,6 +63,7 @@ void hv_vmapple_debugger_trap(HvVmapple *b) {
     /* The kernel's panic buffer is in the first part of RAM; a full scan of a big Mac would hold
        every CPU for seconds at a moment the guest is already stopped. */
     dump_panic_text(b, 1ull << 30);
+    hv_wc_dump(b->m); /* the walk cache's state where the panic met it (HV_WC) */
 }
 
 static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
@@ -69,6 +71,7 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
     HvVmapple *b = opaque;
     b->panic_events = v;
     fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
+    hv_wc_dump(b->m); /* the walk cache's state where the panic met it (HV_WC) */
     dump_panic_text(b, 0);
     if (v & 1) hv_machine_halt(b->m, HV_HALT_PANIC);
 }

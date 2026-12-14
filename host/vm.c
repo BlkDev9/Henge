@@ -25,6 +25,7 @@
 #include "dispatch.h"
 #include "dt_fixup.h"
 #include "legacy_vmm.h"
+#include "mmu.h" /* hv_wc_gate_set: the walk cache opens at the guest's first frame */
 #include "trans_cache.h" /* the persistent cache's env paths, written out while the Mac runs */
 #include "platform.h" /* the identities the guest is given (dt_fixup.h includes it too) */
 #include "net_slirp.h"
@@ -43,6 +44,8 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+/* The walk cache's gate (HV_WC, mmu.c) was opened: this boot has drawn. */
+static int wc_gate_on;
 /* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
    be made, and has to know before it reaches the thread's definition below. */
 static int refresh_started;
@@ -161,6 +164,14 @@ static void board_poll(void) {
             dt_fixup_on = 0;
         }
     }
+    if (!wc_gate_on && hv_vm_gpu_frames() > 0) {
+        /* The first frame: iBoot is over, and the walk cache (HV_WC) may answer.
+           Before it, the cache stays shut -- iBootStage1 builds its tables in
+           place, and its memory served stage 1 a stale walk (the macOS 27
+           `1e87eca99c7dc29:8117` panic; see mmu.c's hv_wc_gate). */
+        hv_wc_gate_set(1);
+        wc_gate_on = 1;
+    }
     if (net_on) hv_net_poll();
     /* Only if the refresh thread could not be made: the display still has to keep time. */
     if (!refresh_started) hv_pvg_lite_refresh(board.pvg);
@@ -205,6 +216,12 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         }
         for (int i = 0; i < ncpus; i++)
             fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx\n", i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site);
+        { /* Which translated block owns the code it is running (its slow path may run past its end). */
+            HvBlock *blk = hv_block_at(&m, (uint32_t *)(uintptr_t)pc);
+            if (blk) fprintf(stderr, "  owning block: va %llx flags %x, %u insns, gen %u, code at rx+%llx, pc is rx%+lld into it\n",
+                             (unsigned long long)blk->va, blk->flags, blk->ninsns, blk->jit_gen,
+                             (unsigned long long)((uint64_t)(uintptr_t)blk->code - rx), (long long)((int64_t)(pc - (uint64_t)(uintptr_t)blk->code)));
+        }
         if (in_rx) { /* the code it ran up to here, as it stands */
             uint64_t from = pc - 0x300 < rx ? rx : pc - 0x300;
             fprintf(stderr, "  words from rx+%llx:", (unsigned long long)(from - rx));
@@ -234,8 +251,8 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 shown++;
             }
         }
-        if (!in_rx || pc >= rx + used) {
-            /* Who branches there? */
+        { /* Who branches there? Runs even when the pc is inside the used region:
+             the words a slow path ran past are literal-pool data within it. */
             const uint32_t *w = (const uint32_t *)(uintptr_t)rx;
             int found = 0;
             uint64_t words = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
@@ -373,6 +390,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
     machine_created = 1;
+    /* A new boot starts with the walk cache's gate shut: only this boot's first
+       drawn frame opens it (board_poll). */
+    hv_wc_gate_set(0);
+    wc_gate_on = 0;
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
     ill.sa_sigaction = on_ill;
     if (!signals_installed) {
@@ -546,6 +567,8 @@ void hv_vm_destroy(void) {
     boot_last_scan = 0;
     extra_poll = NULL;
     machine_created = 0;
+    hv_wc_gate_set(0); /* the next boot starts with the walk cache's gate shut */
+    wc_gate_on = 0;
 }
 
 static int any_cpu_active(void) {

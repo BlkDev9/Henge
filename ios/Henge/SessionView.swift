@@ -113,16 +113,15 @@ struct SessionView: View {
             let veilDanger = bootFailure != nil || bootFailed || state == 2 || state == 3
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
-                // One view in every layout: it holds the layer the engine draws into. In
-                // portrait the tool row is drawn *before* it, at a lower level: the row
-                // emerges from behind the display in depth, sliding out from behind the
-                // screen's bottom edge, and hides back behind it (see `uprightControls`
-                // under `toolsY`). The boot's veil draws just above the display and
-                // *below* the input layer and the cards — its wash must not sit over the
-                // session's own controls, which read grey under it — and while the danger
-                // veil is up the input layer stands down instead, so the veil's buttons
-                // take the touches that would otherwise land on the trackpad over it.
-                if !layout.fillsPhone { uprightControls(layout) }
+                // One view in every layout: it holds the layer the engine draws into. The
+                // boot's veil draws just above the display and *below* the input layer and
+                // the cards — its wash must not sit over the session's own controls, which
+                // read grey under it — and while the danger veil is up the input layer
+                // stands down instead, so the veil's buttons take the touches that would
+                // otherwise land on the trackpad over it. The portrait tool row sits above
+                // the veil too, not below the display: below the display meant below the
+                // veil as well, and the wash read the tools grey during "Mac is starting"
+                // (see `uprightControls` for how the row keeps its depth all the same).
                 BootDisplay(display: display, role: .device, watch: false, screenIn: screenIn,
                             stopped: state == 2 || state == 3)
                     .opacity(display.isExternal ? 0 : 1)
@@ -149,6 +148,12 @@ struct SessionView: View {
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
                 bootVeil(full)
+                // The portrait tool row, above the veil so the wash never greys it: the
+                // row keeps its depth by a mask instead of z-order — the screen's own
+                // rounded rect is cut out of the plate it travels over
+                // (`uprightControls`), so the part of the row over the display is
+                // invisible, exactly as if the display still covered it.
+                if !layout.fillsPhone { uprightControls(layout) }
                 Group {
                     if state != 2 {
                         Group {
@@ -208,14 +213,20 @@ struct SessionView: View {
             .ignoresSafeArea()
             .animation(reduceMotion ? nil : DeskMotion.panel, value: chromeMotion)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
-                withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                // The row's own curve at the source: a transition takes its animation
+                // from the transaction the change rides, so the rise and the hide both
+                // carry `toolsRise` from here, not only from the row's own restore. The
+                // shared chrome (the pill, the hints) keeps the panel spring — the
+                // stack-wide `.animation` on `chromeMotion` re-asserts it for everything
+                // but the row, whose transaction override stands.
+                withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
                     controlsHidden = false
                     showRevealHint = false
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
                 guard let hidden = note.userInfo?["hidden"] as? Bool, hidden else {
-                    withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+                    withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
                         controlsHidden = false
                         showRevealHint = false
                     }
@@ -391,6 +402,13 @@ struct SessionView: View {
     /// dead centre. (Earlier tries had a fixed label frame over vertical padding, and
     /// then the whole chrome on the pair's HStack, which made the two buttons one
     /// capsule with their contents adrift inside it.)
+    ///
+    /// The Share log content is an explicit HStack, not a `Label`: a `Label` with a
+    /// 15-point semibold font centres its icon and text on the text's baseline, and
+    /// `square.and.arrow.up`'s glyph sits high in its own bounds, so the pair rode
+    /// above the capsule's centre no matter how the container was framed. Composing
+    /// the icon and text by hand with the stack's default centre alignment puts both
+    /// on the capsule's centre line.
     private func veilAction<V: View>(_ content: V) -> some View {
         content
             .font(.system(size: 15, weight: .semibold))
@@ -398,6 +416,21 @@ struct SessionView: View {
             .padding(.horizontal, 18)
             .frame(height: 40)
             .background(.white.opacity(0.16), in: Capsule())
+    }
+
+    /// Share log's content, by hand for the reason above: the icon and the words on one
+    /// centre line, whatever the glyph's own bounds do. The hand-composed stack centres
+    /// the glyph's *bounds*, and `square.and.arrow.up`'s ink sits low in them on the
+    /// device, so the glyph alone rode ~1 pt under the text's centre — the text was
+    /// centred by the stack, the icon was not. The nudge below puts the ink, not the
+    /// bounds, on the line the words sit on.
+    private var shareLogLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "square.and.arrow.up")
+                .offset(y: -1)
+            Text("Share log")
+        }
+        .accessibilityElement(children: .combine)
     }
 
     /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
@@ -426,7 +459,7 @@ struct SessionView: View {
                                     // HStack once, and the two buttons came out as one
                                     // capsule with their contents adrift inside it.
                                     veilAction(ShareLink(item: HengeLog.logFileURL) {
-                                        Label("Share log", systemImage: "square.and.arrow.up")
+                                        shareLogLabel
                                     })
                                     // Ends the machine, not just the view: in a wedged
                                     // boot the engine still runs the guest — the plain
@@ -451,7 +484,7 @@ struct SessionView: View {
                                     // HStack once, and the two buttons came out as one
                                     // capsule with their contents adrift inside it.
                                     veilAction(ShareLink(item: HengeLog.logFileURL) {
-                                        Label("Share log", systemImage: "square.and.arrow.up")
+                                        shareLogLabel
                                     })
                                     // Ends the machine, not just the view: in a wedged
                                     // boot the engine still runs the guest — the plain
@@ -482,7 +515,10 @@ struct SessionView: View {
     /// its own panic trap — CPUs halting as they panic, one of three still not halted, and
     /// never reaching the stopped state the danger branch waits on, so "Mac is starting"
     /// would spin over a dead guest for ever. Fewer CPUs on than the boot was given, held
-    /// for three seconds with no frame drawn, is a failed boot, whatever the engine calls it.
+    /// for five seconds with no frame drawn, is a failed boot, whatever the engine calls it.
+    /// The five seconds are the decision's grace: secondary CPUs come on one by one in a
+    /// healthy boot, and a shortfall that brief is start-up, not a panic — judging it at
+    /// three seconds killed boots that were still on their way up.
     private func watchFrames() async {
         screenIn = false
         veilOut = false
@@ -504,9 +540,9 @@ struct SessionView: View {
             let on = henge_vm_cpus_on()
             if expected > 0 && on < expected {
                 if shortSince == nil { shortSince = Date() }
-                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 3 {
+                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 5 {
                     bootFailed = true
-                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 3 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
+                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 5 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
                 }
             } else {
                 shortSince = nil
@@ -631,69 +667,117 @@ struct SessionView: View {
     // MARK: Upright
 
     @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
-        // The wrapper is what the row's transaction hangs on: it survives the row's
-        // removal, so the hide keeps its own curve instead of the one the session's
-        // shared spring hands down — the two fire on the same flag, and between them
-        // the hide arrived with no animation at all.
-        Group {
-            if !typing && !controlsHidden {
-            // Paste is the system's PasteButton, which hides itself when there is
-            // nothing pasteable to offer — and a hidden item between Spacers is a
-            // hole, not a gap: the tools either side of it stand one slot apart from
-            // each other while every other pair is evenly spaced. So it is only in
-            // the row while it can be used: with nothing to paste, the row rebuilds
-            // without it (and without its two Spacers), and the remaining five tools
-            // space evenly across the width again. Checked here, on the main actor:
-            // `UIPasteboard.general.hasStrings` is the same question PasteButton
-            // answers about a String payload.
-            let pasteAvailable = UIPasteboard.general.hasStrings
-            HStack {
-                tool("eye.slash", "Hide controls") { hideControls() }
-                Spacer()
-                tool("keyboard", "Keyboard") { typing = true }
-                if pasteAvailable {
-                    Spacer()
-                    pasteTool
+        // A plate the window's size, under the row: the mask at the end has to stay
+        // where the screen is while the row travels, and a mask hung on the row itself
+        // rode with its own offset — the cut-out moved up with the row, so nothing was
+        // ever hidden and the row slid in from above the window. The plate holds the
+        // cut-out still, and takes no touches of its own: the row on it takes theirs.
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .overlay(alignment: .topLeading) {
+                // The wrapper is what the row's transaction hangs on: it survives the
+                // row's removal, so the hide keeps its own curve instead of the one the
+                // session's shared spring hands down — the two fire on the same flag,
+                // and between them the hide arrived with no animation at all.
+                Group {
+                    if !typing && !controlsHidden {
+                        // Paste is the system's PasteButton, which hides itself when
+                        // there is nothing pasteable to offer — and a hidden item
+                        // between Spacers is a hole, not a gap: the tools either side
+                        // of it stand one slot apart from each other while every other
+                        // pair is evenly spaced. So it is only in the row while it can
+                        // be used: with nothing to paste, the row rebuilds without it
+                        // (and without its two Spacers), and the remaining five tools
+                        // space evenly across the width again. Checked here, on the
+                        // main actor: `UIPasteboard.general.hasStrings` is the same
+                        // question PasteButton answers about a String payload.
+                        let pasteAvailable = UIPasteboard.general.hasStrings
+                        HStack {
+                            tool("eye.slash", "Hide controls") { hideControls() }
+                            Spacer()
+                            tool("keyboard", "Keyboard") { typing = true }
+                            if pasteAvailable {
+                                Spacer()
+                                pasteTool
+                            }
+                            Spacer()
+                            tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
+                            Spacer()
+                            tool("info.circle", "Details") { showDetails = true }
+                            Spacer()
+                            tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+                        }
+                        .padding(.horizontal, 22)
+                        // A little narrower than the pad: the six tools stand closer
+                        // to one another, so the row reads as one group under the Mac
+                        // rather than a strip across the width.
+                        .frame(width: layout.pad.width - 26, height: 54)
+                        // No capsule behind the row: upright, the tools sit on the
+                        // page itself.
+                        // Out from *behind* the display, in both directions — below
+                        // in depth, not just below on screen. The `.toolsRise`
+                        // transition (Theme) rides the row's own bounds, and starts it
+                        // wholly behind the screen — 84 points above its rest puts all
+                        // of it inside the display's rect, where the plate's cut-out
+                        // hides it — and slides it down out from behind the screen's
+                        // bottom edge on a late-biased curve: the slide keeps its
+                        // speed throughout, but the scale-up is held back to the
+                        // second half, so at the midpoint the row is still near its
+                        // starting size and only grows to full size as it lands — a
+                        // slide first, a scale-up second, instead of both in lockstep.
+                        // Until it clears the edge it is hidden by the *cut-out*, not
+                        // merely faded. Hiding is the same transition played backwards
+                        // (removing a view runs its insertion transition in reverse):
+                        // it sinks back up behind the screen and shrinks into the edge
+                        // it came from. The old form — drawn over the screen, offset
+                        // down from above, anchored at the top — dropped the row in
+                        // from over the guest picture, and hiding it dropped it back
+                        // over the screen instead of away under it. Reduce Motion just
+                        // fades.
+                        .transition(reduceMotion ? .opacity : .toolsRise)
+                    }
                 }
-                Spacer()
-                tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
-                Spacer()
-                tool("info.circle", "Details") { showDetails = true }
-                Spacer()
-                tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+                .padding(.leading, layout.pad.minX + 13)
+                .padding(.top, layout.toolsY)
+                .transaction { transaction in
+                    // The row's own curve, for its own coming and going: the
+                    // session's shared spring fires on the same flag (it drives the
+                    // floating pill too), and between the two the hide arrived with
+                    // no animation at all.
+                    transaction.animation = reduceMotion ? nil : DeskMotion.toolsRise
+                }
             }
-            .padding(.horizontal, 22)
-            // A little narrower than the pad: the six tools stand closer to one another, so
-            // the row reads as one group under the Mac rather than a strip across the width.
-            .frame(width: layout.pad.width - 26, height: 54)
-            // No capsule behind the row: upright, the tools sit on the page itself.
-            .position(x: layout.pad.midX, y: layout.toolsY + 27)
-            // Out from *behind* the display, in both directions — below in depth, not
-            // just below on screen: this row is drawn before `BootDisplay` in the
-            // stack (see the layout above), at a lower level than the guest screen,
-            // so the transition's travel is occluded by the screen itself. The
-            // `.toolsRise` transition (Theme) starts the row wholly behind the
-            // screen — 84 points above its rest puts all of it inside the display —
-            // and slides it down out from behind the screen's bottom edge on a
-            // late-biased curve: the slide keeps its speed throughout, but the
-            // scale-up is held back to the second half, so at the midpoint the row is
-            // still near its starting size and only grows to full size as it lands —
-            // a slide first, a scale-up second, instead of both in lockstep. Until
-            // it clears the edge it is hidden *by the display*, not merely faded.
-            // Hiding is the same transition played backwards (removing a view runs
-            // its insertion transition in reverse): it sinks back up behind the
-            // screen and shrinks into the edge it came from. The old form — drawn
-            // over the screen, offset down from above, anchored at the top — dropped
-            // the row in from over the guest picture, and hiding it dropped it back
-            // over the screen instead of away under it. Reduce Motion just fades.
-            .transition(reduceMotion ? .opacity : .toolsRise)
-        }
-        }
-        .transaction { transaction in
-            // The row's own curve, for its own coming and going: the session's shared
-            // spring fires on the same flag (it drives the floating pill too), and
-            // between the two the hide arrived with no animation at all.
-            transaction.animation = reduceMotion ? nil : DeskMotion.toolsRise
+            // The screen's own rounded rect cut out of the plate — even-odd fill of
+            // the window with the screen inside it — so the part of the row over the
+            // screen, which is its whole travelling height on the way out or the way
+            // back, is invisible. What is left appears at the screen's bottom edge
+            // exactly as if the display still covered it. Hung on the plate, outside
+            // the transition, so it stays on the screen while the row moves through
+            // it.
+            .mask {
+                ScreenHoleMask(screen: layout.screen)
+                    .fill(Color.white, style: FillStyle(eoFill: true))
+            }
+    }
+
+    /// The window with the screen's rounded rect cut out of it — even-odd fill of the
+    /// two, so the inner one is a hole. The portrait tool row's mask: the row sits above
+    /// the boot veil now (its wash read the tools grey under the display's old z-order),
+    /// so the emerge-from-behind illusion is this shape's, not the display's z-order.
+    /// It hangs on the window-sized plate the row travels over, never on the row itself:
+    /// on the row it rode with the row's own offset and cut nothing away
+    /// (`uprightControls`). The screen rect is in the window's own space (`Layout` works
+    /// in `full`, and the session's stack is the full window over the safe areas), the
+    /// same space the plate is laid out in.
+    private struct ScreenHoleMask: Shape {
+        var screen: CGRect
+
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            path.addRect(rect)
+            path.addPath(Path(roundedRect: screen, cornerRadius: 15, style: .continuous))
+            return path
         }
     }
 
@@ -731,10 +815,13 @@ struct SessionView: View {
     }
 
     /// Hides the session's controls; four fingers on the screen bring them back. The first
-    /// few times say so. Both ways take the same panel spring, so leaving looks like arriving
-    /// played backwards.
+    /// few times say so. The row takes its own rise both ways (see `uprightControls`);
+    /// everything else the flag moves keeps the panel spring through `chromeMotion`.
     private func hideControls() {
-        withAnimation(reduceMotion ? nil : DeskMotion.panel) {
+        // The row's own curve at the source, like the reveals above: the hide's removal
+        // transition takes its animation from this transaction, and the shared chrome
+        // keeps the panel spring through the stack-wide `.animation` on `chromeMotion`.
+        withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
             controlsHidden = true
             typing = false
         }

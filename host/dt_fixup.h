@@ -26,13 +26,15 @@
    identifier rewrites the root node's `compatible` list's first entry (and the
    tree's target-type); its family entry is left as the firmware wrote it. A model
    with its own notched panel also gets the product node's display identity
-   (partially-occluded-display, has-round-cornered-mac-display, oled-display,
+   (partially-occluded-display, artwork-device-subtype, artwork-scale-factor,
+   front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
    supports-burnin-mitigation) -- the values a real notched Mac's tree carries,
    which macOS reads for the taller menu bar / Dynamic Island (see
-   display_identity_prop in dt_fixup.c). Slots the tree already carries are
-   set in place anywhere; missing keys are never inserted. The three keys
-   887aba6 added (artwork-*, front-cam-*) are not written at all since that
-   commit and 76ed1f5 still left macOS 27 panicking in iBootStage1. All of
+   display_identity_prop and the /product insert in dt_fixup.c). Slots the tree
+   already carries are set in place anywhere; missing keys are inserted only
+   on the finished tree boot_args names, never on a copy iBoot is still
+   building in iBootStage1 (the insert moves the tree's tail by about
+   296 bytes, and 30814ab scoped it to the finished tree for that). All of
    /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
    (the Mac's own switch; on when it is not called). Resolution, the selected
    mode and the display page are untouched either way. */

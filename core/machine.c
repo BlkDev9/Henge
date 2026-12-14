@@ -26,7 +26,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -381,13 +381,16 @@ static int init_rest(HvMachine *m) {
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
-    /* The walk cache (mmu.c, cpu.h): OFF by default. macOS 27 panics in iBootStage1
-       (`1e87eca99c7dc29:8117`) on every boot since the walk cache landed the same day as
-       887aba6, and removing the /product insert (76ed1f5) did not cure it: the log shows
-       the panic about 60 ms in, before the device-tree scan patched anything. A stale
-       walk answered from the cache fits that timing; a tree insert does not. HV_WC=1
-       turns it back on, so a boot with it on that still panics clears the cache. */
-    hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 0;
+    /* The walk cache (mmu.c, cpu.h): ON by default, now that its gate holds. macOS 27
+       panicked in iBootStage1 (`1e87eca99c7dc29:8117`) with it answering there, and
+       every weaker arm rule was too early: the cache was full before the stage's
+       banner had printed, so neither a flush nor stage 1's first changed-value TTBR0
+       switch means its tables are done. The rule: the cache answers only once the
+       guest has drawn its first frame (host/vm.c calls hv_wc_gate_set there, 0 at
+       machine creation) -- iBoot is over. The panic dump (hv_wc_dump, through the
+       pvpanic write) says whether the cache was answering and what it last answered.
+       HV_WC=0 turns it off. */
+    hv_wc_on = getenv("HV_WC") ? atoi(getenv("HV_WC")) != 0 : 1;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
     hv_knob[HV_K_MOVIMM] = getenv("HV_MOVIMM") ? atoi(getenv("HV_MOVIMM")) : 0;
@@ -412,11 +415,6 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
     if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
-    /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
-       on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
-       costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
-       fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
-    hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
@@ -483,19 +481,25 @@ static int init_rest(HvMachine *m) {
     }
     /* Persistent translation cache (phase 3): a plan per block, placed again when the guest bytes
        at that VA and flags are the same (the physical page may differ). Recording costs a copy of
-       each block's words, so it
-       only runs when a dump path is set; nothing is read when no load path is. The arena bounds
-       what one boot keeps (about 24k blocks: the ones a boot translates first) and therefore what
-       the file can be. */
+       each block's words, so it only runs when a dump path is set; nothing is read when no load path
+       is. The arena bounds what one boot keeps (and therefore what the file can be). */
     /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
-       The default is what a first boot on a phone measured at: about 24k plans of an ordinary mix.
-       A larger arena is only worth its memory if a boot fills it -- what it keeps is what it
-       translated, until an eviction makes room for newer plans. */
+       The default is the cap, 256 MB -- about half a million plans of an ordinary mix, against the
+       ~4M blocks a macOS boot translates, so a warm boot finds more of what it ran. It used to be
+       24 MB, about 24k plans: the first second or two of a boot, which a boot then evicted anyway.
+       A larger arena is only worth its memory if a boot fills it, and a save copies the arena to
+       write it, so the peak while the copy is live is twice the arena. */
     {
-        size_t mb = 24;
+        /* 256 MB at most for the same reason. The entry table is sized from the arena -- about one
+           plan in 512 bytes, 64K to 2M entries -- or an arena past some 32 MB would keep its plans
+           and have nowhere to name them. */
+        size_t mb = 256;
         const char *v = getenv("HV_TRANS_CACHE_MB");
         if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
-        if (hv_trans_cache_init(&m->trans_cache, 1u << 16, mb << 20) != 0) return -1;
+        size_t plans = (mb << 20) / 512;
+        if (plans < (1u << 16)) plans = 1u << 16;
+        if (plans > (1u << 21)) plans = 1u << 21;
+        if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
     }
     {
         /* What a plan means: the emitter's format version, every knob, and the things a block's

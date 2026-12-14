@@ -74,16 +74,26 @@ enum MachineIdentity {
         var label: String { "\(name) (\(identifier))" }
     }
 
-    /// The models the Mac can report: the three its machine identifier picks from, and the M5
-    /// laptops it can claim to be instead.
+    /// The models the Mac can report: the three its machine identifier picks from, the M5
+    /// laptops it can claim to be instead, and the M2-generation MacBooks below them.
+    /// Each name is Apple's own for that model, measured from the real trees in the macOS
+    /// restore image, and it is also the product-name the engine writes into the guest's
+    /// tree -- at its full length, since the fixup grows the firmware's shorter slot.
     static let models = [
         Model(identifier: "Mac13,1", name: "Mac Studio"),
         Model(identifier: "Macmini9,1", name: "Mac mini"),
         Model(identifier: "iMac21,1", name: "iMac 24-inch"),
-        Model(identifier: "Mac17,3", name: "MacBook Air 13-inch (M5)"),
-        Model(identifier: "Mac17,4", name: "MacBook Air 15-inch (M5)"),
+        Model(identifier: "Mac17,3", name: "MacBook Air (13-inch, M5)"),
+        Model(identifier: "Mac17,4", name: "MacBook Air (15-inch, M5)"),
         Model(identifier: "Mac17,5", name: "MacBook Neo"),
         Model(identifier: "Mac17,13", name: "MacBook Pro 14-inch"),
+        Model(identifier: "Mac14,2", name: "MacBook Air (M2, 2022)"),
+        Model(identifier: "Mac14,15", name: "MacBook Air (15-inch, M2, 2023)"),
+        Model(identifier: "Mac14,7", name: "MacBook Pro (13-inch, M2, 2022)"),
+        Model(identifier: "Mac14,9", name: "MacBook Pro (14-inch, 2023)"),
+        Model(identifier: "Mac14,5", name: "MacBook Pro (14-inch, 2023)"),
+        Model(identifier: "Mac14,10", name: "MacBook Pro (16-inch, 2023)"),
+        Model(identifier: "Mac14,6", name: "MacBook Pro (16-inch, 2023)"),
     ]
 
     /// Why a serial cannot be used, or nil if it can: 10 to 12 letters and digits, without I or O,

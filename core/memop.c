@@ -320,7 +320,7 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             HvRam *ram = hv_ram_lookup(cpu->m, pa);
             uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
             int why = !ram ? 0 : write && ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS] ? 1
-                    : inpage + len > (1ull << HV_TLB_PAGE_BITS) - HV_TLB_ADJ ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
+                    : inpage + len > (1ull << HV_TLB_PAGE_BITS) ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
             hv_cpu_stats(cpu)->slow_why[why]++;
             if (why == 3) { /* a miss the light refill could not fill: a small guest page? */
                 HvWalk w;

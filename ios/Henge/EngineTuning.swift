@@ -82,11 +82,8 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Memory and TLB", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
-                 detail: "Off by default: macOS 27 panics in iBootStage1 since this cache landed, before any device-tree patch. On, a TLB miss asks a per-CPU cache of the walks it already did; off, every miss walks the guest's tables again. A boot with it on that still panics clears the cache; a boot with it off that stops panicking names it.",
-                 on: "1", off: "0", defaultOn: false),
-            Knob(name: "HV_RECHECK", title: "Exact check for a page's last 15 bytes",
-                 detail: "Generates a byte-exact check for accesses near a page's end. Off, those accesses are handled by the helper instead.",
-                 on: "1", off: "0", defaultOn: false),
+                 detail: "On, a TLB miss asks a per-CPU cache of the walks it already did; off, every miss walks the guest's tables again. It answers only once the Mac has drawn its first frame.",
+                 on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WALK_LOG", title: "Log walks for remote TLB flushes",
                  detail: "On, a remote flush skips the walks another CPU had already redone.",
                  on: "1", off: "0", defaultOn: true),
@@ -103,7 +100,7 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "Off by default: a process switch can leave a stale user entry behind.",
+                 detail: "On here, off in the engine: the TLBI VMALLE1 xnu sends right after a process switch is left out, which keeps a process's TLB entries (and its cached walks) across the switch. Worth ~3% on a process-spawn loop; the engine keeps it off because a checked skip on the phone once found a kept user entry out of date.",
                  on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", knobs: [
@@ -132,6 +129,24 @@ enum EngineTuning {
                        Choice.Option(label: "512 MB", value: "512"),
                        Choice.Option(label: "1 GB", value: "1024"),
                        Choice.Option(label: "2 GB", value: "2048"),
+                   ]),
+        ]),
+        KnobSection(title: "Surfaces", knobs: [
+            Knob(name: "HV_PVG_SURFACE_POOL", title: "Reuse a window's surface",
+                 detail: "Stage Manager makes a surface for every window snapshot it draws, and each one maps the window's scattered pages again on the worker that also draws the screen. On, a surface the Mac lets go is kept and handed back to the next snapshot of the same window at the same size; a take waits for the GPU to finish with the buffer first. Off, every snapshot maps its pages again.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_PVG_PRESENT_ASYNC", title: "Build a new surface off the frame path",
+                 detail: "The first frame of a snapshot does not stop to map the window's pages; it is built on another queue and the swap applies a frame later. Planar surfaces (video) still build on the frame path.",
+                 on: "1", off: "0", defaultOn: true),
+        ], choices: [
+            Choice(name: "HV_PVG_PAGE_CHECK_MS", title: "Check a surface's pages",
+                   detail: "How often the Mac's page table behind a mapped surface or buffer is compared with the pages this host mapped. Every use is what it did before; less often costs fewer walks per frame, and lets a mapping the Mac has since moved be used until the next check. Every 50 ms by default.",
+                   defaultValue: "50",
+                   options: [
+                       Choice.Option(label: "Every use", value: "0"),
+                       Choice.Option(label: "Every 4 ms", value: "4"),
+                       Choice.Option(label: "Every 16 ms", value: "16"),
+                       Choice.Option(label: "Every 50 ms", value: "50"),
                    ]),
         ]),
         KnobSection(title: "Power", knobs: [

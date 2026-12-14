@@ -116,13 +116,29 @@ static void test_name_only(void) {
     CHECK(memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
 }
 
-static void test_too_long(void) {
+/* Apple's names are longer than the firmware's twenty-three-character slot, and the two kinds
+   of tree take them differently: an FDT cannot grow a property in place (no size field to move
+   the tail with), so it keeps the firmware's name -- but the name is offered, not refused, since
+   the ADT copies of the same tree can take it. A name past the fixup's own buffer is refused
+   outright: writing it would cut it, and a cut name is a different Mac's. */
+static void test_long_name(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL, NULL, NULL) == 0); /* nothing fits: nothing to do */
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "MacBook Air (15-inch, M2, 2023)", NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 1);    /* the tree boot_args would name */
+    CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0); /* the slot has no room */
+    CHECK(get32(blob + len_off) == 24);                  /* and it did not move: nothing was written */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0,
+                            "A name far too long for anything the fixup writes", NULL, NULL, NULL) == 0);
+    CHECK(hv_dt_fixup_tree(0, get32(blob + 4)) == 0);    /* nothing to do: the name was refused */
     CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0);
 }
+
+/* In the ADT iBoot builds, the slot does grow: the value's size follows, the rest of the node
+   moves along behind it, and the properties after it are still found and patched.
+   (Defined with the ADT tests below, where the builders are.) */
+static void test_long_name_grows_the_slot(void);
+
 
 static void test_other_tree(void) {
     b_vmapple("Some Other Machine", NULL);
@@ -263,6 +279,41 @@ static void build_adt(void) {
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
 }
 
+/* Apple's names are longer than the firmware's twenty-four-byte slot, and here the slot grows:
+   the value's size follows, the rest of the node moves along behind it, and the properties
+   after it are still found and patched in their new places. */
+static void test_long_name_grows_the_slot(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);                       /* root: model */
+    a_u32(1);                       /* one child, product */
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(3);                       /* product: its name, the product name, the chip */
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    uint32_t len_off = apos - 24;   /* the value's offset: 32 bytes of name, 4 of size, the value */
+    a_prop("product-soc-name", "Apple M1 (Virtual)\0", 18);
+    uint32_t before = apos;
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (15-inch, M2, 2023)", "Mac14,15", "Apple M2", NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, before) == 1);
+    CHECK(le32t(adt + len_off - 4) == 32);                        /* the slot is thirty-two bytes now */
+    CHECK(memcmp(adt + len_off, "MacBook Air (15-inch, M2, 2023)\0", 32) == 0);
+    CHECK(!memmem(adt, sizeof adt, "Apple Virtual Machine 1", 24));
+    CHECK(memmem(adt, sizeof adt, "Mac14,15", 8));
+    /* The property behind the grown one moved with the tail, and was patched in its new place.
+       Its own slot was wide enough for the chip, so it kept the size the firmware gave it. */
+    const uint8_t *soc = memmem(adt, sizeof adt, "product-soc-name", 16);
+    CHECK(soc != NULL);
+    if (soc) {
+        CHECK(le32t(soc + 32) == 18);
+        CHECK(!memcmp(soc + 36, "Apple M2\0", 9));
+        for (int i = 9; i < 18; i++) CHECK(soc[36 + i] == 0);
+    }
+    hv_dt_fixup_poll();                              /* re-patched every pass, as the real tree is */
+    CHECK(le32t(adt + len_off - 4) == 32);           /* and a second pass grows nothing */
+}
+
 /* A product node that already carries the display identity slots, with
    wrong values: the fixup sets them in place and grows nothing. */
 static void a_prop_u32(const char *name, uint32_t value) {
@@ -306,24 +357,50 @@ static void test_adt(void) {
    (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
    -- the camera housing the menu bar wraps and the island sits in --
    has-round-cornered-mac-display = 1, oled-display = 1 and
-   supports-burnin-mitigation = 1. The host sets only slots the tree already
-   carries, in place, and never inserts. The three keys 887aba6 added
-   (artwork-device-subtype, artwork-scale-factor, front-cam-offset-from-center)
-   are NOT written any more: removing the insert in 76ed1f5 did not stop the
-   macOS 27 iBootStage1 panic, whose log shows nothing patched before it, so
-   they stay out even where a slot exists. A tree with no such slots gains
-   nothing, held or not. A model with no cut-out (the Neo) gets nothing.
-   Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
+   supports-burnin-mitigation = 1, plus artwork-device-subtype = the panel's
+   native height in pixels (1986 on the 14-inch trees), artwork-scale-factor = 2
+   and front-cam-offset-from-center (the same 20-byte blob on all four 2026
+   trees). The host sets slots the tree already carries in place, and
+   inserts the missing ones only on the finished tree `boot_args` names
+   (hv_dt_fixup_tree holds it, then a poll patches it as the final tree):
+   inserting into a copy iBoot is still building in iBootStage1 is what
+   30814ab scoped the insert away from. A model with no cut-out (the Neo)
+   gets nothing either way. Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
-    /* A tree with none of the slots: nothing is inserted, on any pass. */
+    /* A tree with none of the slots: the holding pass inserts nothing; the
+       final-tree patch on the next poll does. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
-    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
-    CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
-    CHECK(!memmem(adt, sizeof adt, "island-notch-location", 21));
+    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26)); /* the holding pass inserts nothing */
+    hv_dt_fixup_poll(); /* the final tree: now the insert may run */
+    static const char *const keys[] = {"partially-occluded-display", "artwork-device-subtype",
+                                       "artwork-scale-factor", "front-cam-offset-from-center",
+                                       "has-round-cornered-mac-display", "oled-display",
+                                       "supports-burnin-mitigation"};
+    static const uint32_t sizes[] = {4, 4, 4, 20, 4, 4, 4};
+    static const uint32_t values[] = {1, 1986, 2, 0, 1, 1, 1}; /* the blob is checked below */
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+        const uint8_t *in = memmem(adt, sizeof adt, keys[k], strlen(keys[k]));
+        CHECK(in != NULL);
+        if (in) {
+            CHECK(le32t(in + 32) == sizes[k]);  /* the property's size */
+            CHECK(le32t(in + 36) == values[k]); /* its value (0 for the blob) */
+        }
+    }
+    CHECK(!memmem(adt, sizeof adt, "island-notch-location", 21)); /* the iPhone's key is not inserted */
+    /* The occlusion key goes first: it is the one that turns the island on. */
+    const uint8_t *occl = memmem(adt, sizeof adt, "partially-occluded-display", 26);
+    const uint8_t *other = memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30);
+    CHECK(occl && other && occl < other);
+    hv_dt_fixup_poll(); /* a second pass adds nothing */
+    { /* the front-camera blob, byte for byte as the 2026 trees carry it */
+        static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00};
+        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
+        CHECK(in && !memcmp(in + 36, blob, 20));
+    }
     /* A model with no cut-out gains no display identity, held or not. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
@@ -333,34 +410,28 @@ static void test_adt_display_identity(void) {
     CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
     CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
     CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
-    /* Slots the tree already carries are set in place (the four flags), nothing grows;
-       the three 887aba6 keys stay at their builder values. */
+    /* Slots the tree already carries are set in place, nothing grows. */
     build_adt_with_identity();
     uint32_t before = apos;
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     hv_dt_fixup_poll();
     CHECK(apos == before); /* the tree did not grow: builder length, walk span unchanged */
-    static const char *const ikeys[] = {"partially-occluded-display", "has-round-cornered-mac-display",
+    static const char *const ikeys[] = {"partially-occluded-display", "artwork-device-subtype",
+                                       "artwork-scale-factor", "has-round-cornered-mac-display",
                                        "oled-display", "supports-burnin-mitigation"};
+    static const uint32_t ivals[] = {1, 1986, 2, 1, 1, 1};
     for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
         const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
         CHECK(in != NULL);
-        if (in) CHECK(le32t(in + 36) == 1);
+        if (in) CHECK(le32t(in + 36) == ivals[k]);
     }
-    /* The three keys 887aba6 added are not written at all now, even where the
-       tree carries the slot: their builder values (0) stay untouched. */
-    {
-        const uint8_t *in = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
-        CHECK(in && le32t(in + 32) == 4 && le32t(in + 36) == 0);
-        in = memmem(adt, sizeof adt, "artwork-scale-factor", 21);
-        CHECK(in && le32t(in + 36) == 0);
-        in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
-        CHECK(in && le32t(in + 32) == 20);
-        if (in) {
-            static const uint8_t zero[20] = {0};
-            CHECK(!memcmp(in + 36, zero, 20));
-        }
+    { /* the front-camera blob, byte for byte as the 2026 trees carry it */
+        static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00};
+        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
+        CHECK(in && !memcmp(in + 36, blob, 20));
     }
     /* The display switch off: none of the flags is written, even where the
        tree carries the slots. The name and model still go in. */
@@ -375,7 +446,8 @@ static void test_adt_display_identity(void) {
         if (in) CHECK(le32t(in + 36) == 0); /* builder value kept */
     }
     CHECK(memmem(adt, apos, "Mac17,13", 8));
-    /* The switch is one shot: the next start with no call writes them again. */
+    /* The switch is one shot: the next start with no call writes them again,
+       each with its own value (1986 and 2 among them). */
     build_adt_with_identity();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
@@ -383,7 +455,7 @@ static void test_adt_display_identity(void) {
     for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
         const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
         CHECK(in != NULL);
-        if (in) CHECK(le32t(in + 36) == 1);
+        if (in) CHECK(le32t(in + 36) == ivals[k]);
     }
 }
 
@@ -524,6 +596,56 @@ static void test_identity_by_serial_anchor(void) {
     hv_dt_fixup_poll(); /* no stock name, no boot_args, no FDT magic: serial-number is the anchor */
     CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
     CHECK(!memmem(ram, size, "C02XXXXXXXXX", 12));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
+/* iBoot finalizes the tree after the anchors patch it, writing its own
+   eight-character serial (no NUL, and bytes past it that were never set) and
+   the stock target-type back into the same buffer. A tracked copy has to be
+   restored by the next poll, or the guest prints the garbled serial again
+   (Sonoma's, 2026-12-13) and loses the chip that went in with the same pass. */
+static void test_tracked_adt_repatched_after_iboot_write(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6162, mac, NULL);
+    uint64_t size = 4 << 20, off = 0x1f004;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint8_t *name = memmem(adt, apos, "Apple Virtual Machine 1", 22);
+    CHECK(name != NULL);
+    if (name) { /* the name is already the chosen one: no stock string to anchor */
+        memset(name, 0, 24);
+        memcpy(name, "Mac Studio", 10);
+    }
+    memcpy(ram + off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
+    hv_dt_fixup_poll(); /* no stock name, no boot_args, no magic: serial-number anchors and tracks */
+    CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
+    CHECK(memmem(ram, size, "Mac17,13", 8));
+    /* iBoot's finalize: the eight-character serial back over the slot, the bytes
+       behind it set (no NUL anywhere in the slot), the stock model back. */
+    uint8_t *ser = memmem(ram, size, id.serial, strlen(id.serial));
+    CHECK(ser != NULL);
+    if (ser) {
+        memset(ser, 0, strlen(id.serial) + 1);
+        memcpy(ser, "C02D5T2M", 8);
+        memset(ser + 8, 0x9e, 5); /* the slot's remaining bytes, set and not a string */
+    }
+    uint8_t *model = memmem(ram, size, "Mac17,13", 8);
+    CHECK(model != NULL);
+    if (model) {
+        memset(model, 0, 14);
+        memcpy(model, "VirtualMac2,1\0", 14);
+    }
+    hv_dt_fixup_poll(); /* the tracked copy is re-patched at the poll's cadence */
+    CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
+    CHECK(!memmem(ram, size, "C02D5T2M", 8));
+    CHECK(memmem(ram, size, "Mac17,13", 8));
+    CHECK(!memmem(ram, size, "VirtualMac2,1", 12));
     hv_dt_fixup_stop();
     free(ram);
 }
@@ -711,8 +833,9 @@ static void test_adt_chosen_over_profile(void) {
     CHECK(!memmem(ram, size, "Mac13,1", 7));
     CHECK(!memmem(ram, size, "Mac Studio", 10));
     CHECK(memmem(ram, size, id.serial, strlen(id.serial)));
-    /* A scan-found copy gains nothing: the display identity is never
-       inserted (growing a live ADT panics iBootStage1 on macOS 27). */
+    /* A scan-found copy gains nothing: the display identity insert runs only
+       on the finished tree boot_args names, never on a copy iBoot may still
+       be building in iBootStage1 (30814ab's rule). */
     CHECK(!memmem(ram, size, "partially-occluded-display", 26));
     CHECK(!memmem(ram, size, "artwork-device-subtype", 23));
     hv_dt_fixup_stop();
@@ -755,7 +878,8 @@ int main(void) {
     test_fdt_chosen_over_profile();
     test_both();
     test_name_only();
-    test_too_long();
+    test_long_name();
+    test_long_name_grows_the_slot();
     test_other_tree();
     test_garbage();
     test_scan();
@@ -765,6 +889,7 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_adt_display_identity();
+    test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();
     test_stop_waits_for_the_scan_thread();

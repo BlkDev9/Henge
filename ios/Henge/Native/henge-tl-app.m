@@ -159,7 +159,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         /* Google Chrome runs a renderer and a storage helper beside the browser, each with its own copy of Chrome's
            code (about 250 MB): four copies need the largest code cache. */
         if (is_branded_chrome(@(app_path)) && jit->size < (size_t)1400 << 20)
-            return snprintf(err, errlen, "Google Chrome needs the largest code cache (Settings > Performance > Code cache: 1.5 GB). Chromium runs in less."), -1;
+            return snprintf(err, errlen, "Google Chrome needs a 1.5 GB or larger code cache (Settings > Performance > Code cache). Chromium runs in less."), -1;
         HengeTlInfo info;
         if (henge_tl_info(app_path, &info, err, errlen)) return -1;
         static TlHost host;

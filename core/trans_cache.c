@@ -865,7 +865,7 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
     if (ok && (fread(word, 1, 8, f) != 8)) ok = 0;
     if (ok) arena_len = get_u64(word);
     /* A count or a plan arena larger than this build could ever write is not one of ours. */
-    if (ok && (count > (1u << 20) || count * 40ull + arena_len > (256ull << 20))) ok = 0;
+    if (ok && (count > (1u << 21) || count * 40ull + arena_len > (512ull << 20))) ok = 0;
     if (ok && fingerprint != c->fingerprint) ok = 0;
     /* Exactly header, entries and plans, and nothing else. The length is checked here rather than
        by reading one byte past the arena, because the plans are mapped below, not read. */
@@ -883,7 +883,7 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
         n.fingerprint = fingerprint;
         n.recording = c->recording;
         size_t cap = (size_t)count + (size_t)count / 8 + 256;   /* room to keep learning this boot */
-        if (cap > (1u << 16)) cap = 1u << 16;
+        if (cap > (1u << 21)) cap = 1u << 21;
         if (cap < (size_t)count) cap = (size_t)count;
         n.entries = calloc(cap, sizeof *n.entries);
         if (!n.entries) ok = 0;
