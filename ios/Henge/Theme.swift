@@ -529,15 +529,15 @@ extension AnyTransition {
     }
 
     /// A title arriving or leaving as a swap moves the rows around: the same modifier
-    /// the progress form drives (`deskTitleBlur`), as a transition. A row born
-    /// mid-flight (the outgoing Mac's, appearing when the flight starts) has no earlier
-    /// frame for its words to animate from, so the blur rides this — blurred away and
-    /// transparent on arrival, unblurring into place on whatever curve the change
-    /// rides; a row vacated mid-flight runs it in reverse and blurs out. The forms:
+    /// the progress form drives (`deskTitleBlur`), as a transition. The forms:
     /// `active` is the hidden state — `DeskTitleBlur(active:)` means *clear* when true
     /// (it is the page-title form) — so the transition's identity, the state a settled
     /// row renders in forever, must be `active: true`. The forms the other way round
     /// settled every row they touched into permanent invisibility.
+    ///
+    /// Not used by the home page's minimized rows: a transition covers the whole subtree,
+    /// so on a row it blurred the row's picture along with its words. A row's words take
+    /// the blur from the progress form itself, which now carries its own animation.
     static var deskTitle: AnyTransition {
         .modifier(active: DeskTitleBlur(active: false), identity: DeskTitleBlur(active: true))
     }
@@ -546,12 +546,14 @@ extension AnyTransition {
 /// One half of the portrait tools' rise from behind the guest display: `active` is
 /// the hidden state — slid up wholly *behind* the screen (the row sits 64 points
 /// below the display's bottom edge in its rest, so 84 points of offset put all of
-/// it, plus margin, inside the screen the layer below occludes) — and identity the
+/// it, plus margin, inside the screen the cut-out hides) — and identity the
 /// shown one. The travel is downward, out from under the screen's bottom edge: the
-/// display does the hiding, not a fade. The scale rides the progress's square, so
+/// cut-out does the hiding, not a fade. The scale rides the progress's square, so
 /// it stays small through the first half of the travel and grows late
 /// (`toolsRise`'s curve biases the progress itself the same way), anchored at the
-/// top so the emerging edge stays on the screen's bottom line.
+/// top so the emerging edge stays on the screen's bottom line. The transition
+/// rides the row's own bounds: the row carries it, and the window-sized plate it
+/// travels over holds the cut-out still (`uprightControls`).
 struct SessionToolsRise: ViewModifier {
     let active: Bool
     func body(content: Content) -> some View {
@@ -761,26 +763,25 @@ struct DeskTitleBlur: ViewModifier {
             .blur(radius: reduceMotion ? 0 : 12 * (1 - progress))
             .opacity(progress)
             // The page-entrance form (`active:`) rides the page's own appear spring, so
-            // title and page settle together; the progress form (a swap's words) is
-            // carried by the flight that sets it, and must not be re-sprung here.
+            // title and page settle together; the progress form (a swap's words) rides
+            // the flight's own curve, keyed to the progress the flight drives.
+            //
+            // The progress form used to pass `nil` here, on the reading that a nil
+            // animation means "leave it to whoever set the progress". It does not:
+            // `.animation(nil, value:)` *disables* the animation for exactly that change.
+            // That is why the minimized row's title never blurred in — the flight's
+            // animation was stripped one modifier after every transaction restore around
+            // the row had put it back. Endpoints included: a run that starts at 0 and
+            // lands at 1 has to start blurred and land clear.
             .animation(reduceMotion ? nil : entrance, value: progress)
-            // Carried by the flight's own progress, not by this modifier's spring: a
-            // page that cancels its transaction (the settled page under a swap) must
-            // not be able to strip the animation the progress itself is already on —
-            // the swap *is* the animation, set with the flights in `switchTo`. The
-            // progress form only: endpoints included — a run that starts at 0 and
-            // lands at 1 has to start blurred and land clear, and a restore that
-            // only fires strictly between 0 and 1 misses both ends of it, snapping
-            // the title between the two instead of blurring it in.
-            .transaction { if $0.animation == nil, form == .progress { $0.animation = DeskMotion.switchFly } }
     }
 
-    /// The animation for this entrance: the page's spring for a tab-title arrival, and
-    /// none for a flight-driven progress (the flight's transaction already carries it).
+    /// The animation for this entrance: the page's spring for a tab-title arrival, the
+    /// flight's own curve for a swap's progress.
     private var entrance: Animation? {
         switch form {
         case .active: return DeskMotion.appear
-        case .progress: return nil
+        case .progress: return DeskMotion.switchFly
         }
     }
 }

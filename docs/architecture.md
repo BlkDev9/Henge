@@ -51,29 +51,33 @@ Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is 32 KB of the address space, so a working set larger than 32 MB of pages (32768 slots,
 one per 16 KB page) keeps taking entries back, and each one taken back was a walk thrown away.
-`core/mmu.c`'s walk cache remembers the *walk* (off by default, and a switch in the app's Engine settings; `HV_WC=1` re-enables; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 1024 sets of four ways per CPU, a set a
-128-byte cache line, holding the physical base, size, MAIR attribute and permission bits a page
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 1024 sets of four ways per CPU, a set 160 bytes
+(past one cache line), holding the physical base, size, MAIR attribute and permission bits a page
 came out with. A hit is that line instead of three dependent descriptor reads, each of them
 looking its physical address up in `m->ram`.
 
-What it holds is keyed on everything a walk reads: the regime's table base (so two address
-spaces never see each other's walks), the page at the
-granule in force, and `TCR ^ MAIR ^ SCTLR.WXN`. A change to any of those misses by itself, which
-is why `xnu` flipping the PAC enables on every process switch does not empty it -- those are not
-in the key. Permissions are not cached but worked out again from the cached AP bits, so PAN and
-the EL asked about are the caller's, as they are for a walk.
+What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
+names it for a process, the table base alone for the kernel, so two address spaces never see each
+other's walks), the page at the granule in force, and `TCR ^ MAIR ^ SCTLR.WXN` -- mixed field by
+field, never XORed, since fields of the two registers can cancel. A change to any of those misses
+by itself, which is why `xnu` flipping the PAC enables on every process switch does not empty it
+-- those are not in the key. Permissions are not cached but worked out again from the cached AP
+bits, so PAN and the EL asked about are the caller's, as they are for a walk.
 
 What it cannot be keyed on is the page tables themselves, so it is dropped exactly where their
-TLB entries are: a TLBI of a page clears that page's set, a range clears its pages (or bumps the
-half's generation when the range is wider than the cache), a process switch and ASIDE1 bump the
-whole user half's generation (again: `7325ee3` reverted, so a guard that only names the current
-or old base, added in `d1d76ac`, is gone), and a flush of everything bumps that
-half's generation, which is one store rather than 128 KB of memset. Another CPU's TLBI drops it
-in the same window `walk_seq` guards for the TLB, so a fill that raced it is retried or left to
-that CPU. Each walk sits in one such window and no more: the TLB-miss paths' (`walk_fill` in
-`core/mmu.c`) spans the lookup and the fill it ends in, since the race check is about the fill's
-install; a caller that only asks for the answer takes `hv_mmu_walk`'s own. `HV_WC=0` turns it
-off.
+TLB entries are, and no sooner: a TLBI of a page clears that page's set, a range
+clears its pages (or bumps the half's generation when the range is wider than the cache), ASIDE1
+drops the space that ASID was last switched in under (`asid_base`, and every stash holding it),
+a process switch drops nothing -- the stash keeps the incoming space's TLB entries, and the cache
+keeps every space's walks the same way -- a TTBR0 value rewritten with the same one drops that
+space (`iBootStage1` building its tables), and a flush of everything bumps the half's generation,
+which is one store rather than 128 KB of memset. Another CPU's TLBI drops it in the same window
+`walk_seq` guards for the TLB, so a fill that raced it is retried or left to that CPU. Each walk
+sits in one such window and no more: the TLB-miss paths' (`walk_fill` in `core/mmu.c`) spans the
+lookup and the fill it ends in, since the race check is about the fill's install; a caller that
+only asks for the answer takes `hv_mmu_walk`'s own. `HV_STATS` prints its hit rate and the inserts
+that evicted a walk still in the cache (`wc_replaced`), which is how a run tells capacity from
+drops. `HV_WC=0` turns it off.
 
 ### Apple's matrix instructions
 

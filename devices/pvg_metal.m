@@ -362,30 +362,30 @@ static double now_seconds(void) {
 }
 
 /* HV_PVG_SURFACE_POOL: keep a surface the guest let go, so the next snapshot of the same window at the same size
-   reuses its mapping instead of mapping a thousand scattered guest pages again on the GPU worker. Off unless
-   asked: a mapping handed back while the GPU may still be reading it would show the new window in the old one's
-   pixels, so a take waits for the buffer's own last command buffer first. */
+   reuses its mapping instead of mapping a thousand scattered guest pages again on the GPU worker. On unless asked:
+   a mapping handed back while the GPU may still be reading it would show the new window in the old one's pixels,
+   so a take waits for the buffer's own last command buffer first. HV_PVG_SURFACE_POOL=0 turns it off. */
 static int surface_pool_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load(&on);
     if (v < 0) {
         const char *e = getenv("HV_PVG_SURFACE_POOL");
-        v = e && *e && strcmp(e, "0") != 0;
+        v = !e || !*e || strcmp(e, "0") != 0;
         atomic_store(&on, v);
     }
     return v;
 }
 
 /* HV_PVG_PAGE_CHECK_MS: how often the guest's page table behind a mapped object is compared with the pages this
-   host mapped (`refresh_pages` in exec). 0 compares every exec, which is what it did before. A mapping made from
-   pages the guest has since freed and given to something else is refused late rather than at once: the GPU draws
-   into whatever those pages hold now, which is why the switch is off unless asked. */
+   host mapped (`refresh_pages` in exec). 50 ms by default -- the fewest walks the switch offers; 0 compares every
+   exec, which is what it did before. A mapping made from pages the guest has since freed and given to something
+   else is refused late rather than at once: the GPU draws into whatever those pages hold now. */
 static double page_check_seconds(void) {
     static _Atomic int ms = -1;
     int v = atomic_load(&ms);
     if (v < 0) {
         const char *e = getenv("HV_PVG_PAGE_CHECK_MS");
-        v = e ? atoi(e) : 0;
+        v = e ? atoi(e) : 50;
         if (v < 0) v = 0;
         atomic_store(&ms, v);
     }
@@ -406,13 +406,14 @@ static BOOL page_check_due(HvObject *o, double *when) {
 /* HV_PVG_PRESENT_ASYNC: a swap to a surface this host has not built yet does not stop to build it (a mapping of
    the window's scattered pages, a thousand remaps on the worker that also draws). The build runs on a queue of
    its own and the swap is applied when it is done: the frame showing stays one frame longer, and the worker
-   keeps drawing. Only plain (one-plane) surfaces defer; a planar surface's build touches tables the worker owns. */
+   keeps drawing. Only plain (one-plane) surfaces defer; a planar surface's build touches tables the worker owns.
+   On unless asked: HV_PVG_PRESENT_ASYNC=0 turns it off. */
 static int present_async_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load(&on);
     if (v < 0) {
         const char *e = getenv("HV_PVG_PRESENT_ASYNC");
-        v = e && *e && strcmp(e, "0") != 0;
+        v = !e || !*e || strcmp(e, "0") != 0;
         atomic_store(&on, v);
     }
     return v;

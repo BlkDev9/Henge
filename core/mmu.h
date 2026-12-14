@@ -38,7 +38,11 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
+/* The user half's TLB entries only: the walk cache's walks are the caller's, by the space it
+   names (hv_wc_drop_asid, or hv_tlb_switch_user with no stash to keep them). */
 void hv_tlb_flush_user(HvCpu *cpu);
+/* A TLBI by ASID (ASIDE1): every walk of the space that ASID names, or of every ASID (-1). */
+void hv_wc_drop_asid(HvCpu *cpu, int asid);
 /* The guest's panic dump: the walk cache's armed state and last inserts (HV_WC). */
 struct HvMachine;
 void hv_wc_dump(struct HvMachine *m);

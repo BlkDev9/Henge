@@ -164,7 +164,7 @@ decompose cleanly, and they point at three other things, in this order.
 - `slow mem causes: page end / tlb miss / mmio` — every guest access that
   leaves the fast path, by why (core/machine.h:121).
 - `tlb misses: el0/el1 empty/conflict` + `fetch walks` — each miss re-walks four
-  page-table levels today, because the walk cache is off (HV_WC=0).
+  page-table levels; these sessions ran with the walk cache off (HV_WC=0).
 
 ## Finding 1 — translation is 5–26% of thread time; it is never the wall
 
@@ -191,10 +191,11 @@ The same sessions, interactive periods:
 - `exc` 11–114 K/s (mostly sysreg/msr/sys exits).
 
 Each of those costs a host round trip, and each TLB miss additionally walks four
-levels because the walk cache is off. The walk cache exists, is bug-fixed, and is
-off by default only because of the macOS 27 iBoot panic
+levels when the cache does not answer. The walk cache exists and is bug-fixed; it
+was off by default only for the macOS 27 iBoot panic
 (core/machine.c:384-393: the stale answer after a same-value TTBR0 rewrite, now
-dropped on that path too, with the clear-on-panic check in the app). This is the
+dropped on that path too, with the clear-on-panic check in the app), and is on by
+default now that the gate opens only at the guest's first frame. This is the
 cheapest large lever the engine already has.
 
 ## Finding 3 — the host schedule takes the threads away
@@ -218,7 +219,7 @@ boot is real time.
 
 ## Recommended order
 
-1. **A/B the walk cache: two boots with HV_WC=1.** Keep every other knob
+1. **A/B the walk cache: two boots, one with HV_WC=0.** Keep every other knob
    unchanged between the two boots — the trans-cache fingerprint covers every
    knob, so a knob change invalidates the warm cache and the comparison is
    worthless. Read: `translated % of time`, `cpu thread ran%`, `tlb misses`,
@@ -233,6 +234,42 @@ boot is real time.
    conditions fires) to the stats line — one counter — and decide from there.
    Cheapest possible change, tells us whether it is a bug (EL mismatch) or
    expected (stop PC).
+"""#),
+        EngineNote(id: "walk-cache", title: "Walk cache", text: #"""
+# "Walk cache": why 27 answers 15–28% of walks, and what changed
+
+The device's own `HV_STATS=10` line (iPad Pro 11-inch M4, 3 vCPUs, macOS 27.3,
+`HV_WC=1`):
+
+## What the runs said
+
+- `walk cache: hits 76–160K/s, misses 260–700K/s`: 15–28% answered, almost all of
+  it data misses (`tlb misses el1 empty` up to 126K/s, `el1 conflict` up to 128K/s).
+- The hits climb to 60–74% only while the guest sits in kernel code. The kernel's
+  table base (TTBR1) never changes; every process's (TTBR0) did, 4–26K switches a
+  second in a busy window, with 5–7K ASID drops.
+
+## What the code did about it
+
+- A space's walks are kept across a process switch, keyed on the whole TTBR0 value
+  (table base and ASID, as the TLB stash is), and dropped where its TLB entries
+  are: a TLBI by ASID, by page, by range, or the whole half. `HV_NO_STASH=1` drops
+  them at every switch, and the engine's `HV_SWITCH_FLUSH=0` empties them with
+  xnu's VMALLE1 right after one (the app's switch keeps that flush out).
+- `replaced` is new on that line: an insert whose set was full (no empty way, no spent
+  half). Close to `misses`, capacity is the wall (4096 entries, 4 ways a set) and growing
+  the set count or the ways is the next lever; far below it, misses land in sets with a
+  free or spent way, so the drops above are what is left.
+
+## What to read next
+
+1. **One boot with `HV_WC=1 HV_STATS=10`, every other knob unchanged** (the
+   trans-cache fingerprint covers every knob, so a knob change invalidates the warm
+   cache): `walk cache` hits and `replaced` on the same interactive scene as before.
+2. If `replaced` is most of `misses`, the cache is too small for the pages a
+   process walks; if it is a small part, the drops are still the wall, and the next
+   one is a page TLBI's set (the cache drops a whole set of four for a page, where
+   the TLB drops one entry).
 """#),
     ]
 }

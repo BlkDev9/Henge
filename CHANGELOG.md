@@ -6,6 +6,105 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The walk cache keeps a space's walks across a process switch, and says what a miss was
+- On 27 (`HV_WC=1`, `HV_STATS=10`) the cache answered 15–28% of the walks it was asked
+  (76–160K hits/s against 260–700K misses), and 60–74% only while the guest sat in kernel
+  code: a process's walks died with every switch away from it, 4–26K a second in a busy
+  window, whatever its table base had left. They are keyed on the process's TTBR0 value now
+  — the table base *and* the ASID that names it, as the TLB stash is — so a switch away
+  keeps a space's walks no shorter than the stash keeps its TLB entries, and a base `xnu`
+  hands to another ASID is another space to the cache. `hv_tlb_switch_user` drops none of
+  them (`core/mmu.c`); the walks go where the TLB entries do: a TLBI by ASID (ASIDE1;
+  `hv_tlb_flush_user` no longer drops any, `hv_wc_drop_asid` drops the space that ASID was
+  last switched in under and every stash holding it, whether or not it is the one running),
+  a page or range TLBI, a whole-half one, and a TTBR0 value rewritten with the same one
+  (`iBootStage1`, which still bumps). An ASID given to another base drops the old base's
+  walks (`hv_ijc_switch`), so nothing is left that only an eviction could reclaim.
+- The generation slots grew from 256 to 1024 (4 KB a CPU): with every space keeping its
+  walks, two spaces in one slot lose both to either's drop, and the tens of spaces holding
+  walks at once would have made that common -- a collision now costs a re-walk, never a
+  wrong answer, as before.
+- An insert no longer takes another space's walk in its set for a spent one: that entry's
+  `bgen` is the other space's slot, not this one's, so every collision cost a live walk;
+  replacing it is what kept the old space's entry out of the test below. A spent half
+  (`gen`) still goes first, and a walk dropped by ASID or by a switch is the clock's within
+  a few inserts of its set.
+- `HvStats` counts `wc_replaced` (an insert with no empty way and no spent half: its set was
+  full, so capacity -- or the spaces sharing the set -- rather than a drop, is what the miss
+  cost) and `HV_STATS` prints it beside the hit rate, so a run says which of the two a miss
+  was and whether growing the cache is the next lever.
+- `tests/test_mmu.c` covers it: a walk kept across a switch away and back (the leaf
+  remapped behind it with no TLBI naming it, so what a hit answers is the kept mapping, not
+  a walk's), an ASIDE1 (`hv_wc_drop_asid`) dropping exactly the space it names while a
+  third space's walk survives it, and the counters for both. 271 checks, 0 failures;
+  `test_trans_cache`, `test_exc`, `test_jit`, `test_mem` and `test_devices` pass, `test_mmu`
+  passes with `HV_WC=1` and with `HV_SWITCH_FLUSH=1`.
+- Not measured on the Mac yet: `HV_WC=1 HV_STATS=10` is what says whether the hit rate
+  moved. The retention is gated as the stash is (`pc_state`, ASIDs from TTBR0, no
+  `HV_NO_STASH`), so `HV_NO_STASH=1` still drops every user space's walks at a switch, and
+  the engine's `HV_SWITCH_FLUSH=0` (its default: `xnu`'s VMALLE1 right after a switch)
+  still empties both halves. `sizeof(HvCpu)` grew by 3 KB (the generation slots), so an
+  Instant Resume snapshot saved before this build is refused (`host/snapshot.c` mixes it into
+  the format's fingerprint) and the Mac starts afresh once.
+
+### A 1.8 GB code cache between 1.5 GB and 2 GB
+- A 2 GB JIT region pushes the session over 3.5 GB of memory (the region plus
+  its blocks' records at about 0.75 of its size), so the middle ground is 1.8
+  GB: a new Code cache choice in Settings > Performance
+  (`ios/Henge/JIT/JITBootstrap.swift` adds it to `jitBytes`, the picker in
+  `ios/Henge/SettingsView.swift` lists it). The low-address hold the debugger's
+  allocation lands in grew with it (`HENGE_JIT_HOLD_BYTES` in
+  `ios/Henge/Native/henge-ios-jit.c` is the largest `jitBytes`, 1843 MB now --
+  keep the two in step when a size is added, or the release is refused and the
+  region can land where generated code does not run).
+- Not run on a device: the 1.8 GB region's claim and its effect on the guest's
+  RAM sizing (`GuestMemory.prepare` sizes the Mac to what is left after the
+  region) are yours to try. If the claim fails on your device, the log says so
+  and the picker goes back to 1.5 GB.
+
+### The walk cache and the surface knobs are on by default
+- `HV_WC` defaults to on now (`core/machine.c`, and the `HV_WC` switch in the app's
+  Engine settings, `ios/Henge/EngineTuning.swift`): the cache only answers once the guest
+  has drawn its first frame (`hv_wc_gate`, `host/vm.c`), so iBoot's own table-building is
+  never served from it -- the rule the panic that kept it off was about. `HV_WC=0` still
+  turns it off, and the panic dump still says whether it was answering.
+- The surface knobs are on, and the page check at its longest interval: a window's
+  surface is kept and handed back (`HV_PVG_SURFACE_POOL`), a new surface's first build
+  runs off the frame path (`HV_PVG_PRESENT_ASYNC`), and the page table behind a mapping
+  is compared every 50 ms instead of on every use (`HV_PVG_PAGE_CHECK_MS`). The engine's
+  own defaults match (`devices/pvg_metal.m`: an unset variable is on, and the choice is
+  50 ms), so a Mac run without the app's switches gets the engine the screen shows.
+
+### Start no longer scrolls the page up before the picture flies
+- Pressing Start scrolled the Home page to its title first and flew the picture once it had
+  landed, so a start read as a scroll and then a scale, and the picture only ever left from
+  under the pill. The scroll is gone: the button hands straight to the root, which flies the
+  copy from the hero picture's own rectangle wherever the page currently sits. The
+  measurement that scroll needed (`HomeTopKey`, `contentTop`, `pendingStart`) is gone with
+  it (`ios/Henge/HomeView.swift`).
+
+### The hero's words change when the new picture has covered the slot, not before it
+- The hero cut its title at the *start* of a swap because it was timed on `swapProgress`,
+  and that is state: it reads at its end value the moment the flight runs, so
+  `swapProgress < 0.6` was already false while the incoming picture was still down in
+  its row — the new Mac's name and version appeared over the old Mac's picture. The
+  words are held for the flight's whole lifetime now (`MacHero.leaving` is
+  `swapFlight?.from`), and cut, with no fade, in the frame the flight lands — the frame
+  the incoming picture is fully over the slot and hands it back (`ios/Henge/HomeView.swift`).
+
+### The minimized row's title blurs in, and its picture stops blurring
+- The row's title never blurred because of one modifier: the progress form of
+  `DeskTitleBlur` passed `nil` to `.animation(_:value:)`, which does not defer to whoever
+  set the progress — it *disables* the animation for exactly that change. Every
+  transaction restore around the row was putting back an animation that was stripped
+  again one modifier later, so the words snapped between blurred and clear. The progress
+  form now rides the flight's own curve, keyed to the progress the flight drives
+  (`ios/Henge/Theme.swift`).
+- No transition on the row. A transition covers the row's whole subtree, so the
+  `deskTitle` one blurred the row's *picture* along with its words — and a picture is
+  what a row is. The words carry the blur themselves; the picture, the slot and the
+  chevron simply arrive (`ios/Henge/HomeView.swift`).
+
 ### The minimized row is visible again: the transition's two forms were swapped
 - The row's `deskTitle` transition settled every row it touched into invisibility:
   `DeskTitleBlur(active:)` means *clear* when true (it is the page-title form, where
@@ -186,6 +285,15 @@ Every change keeps its original author in the git history.
   (`ios/Henge/HomeView.swift`).
 
 ### The portrait tools stay crisp over "Mac is starting", and hide backwards
+- The portrait tool row still rose from *above* the display: the cut-out (`ScreenHoleMask`)
+  hung on the row itself, inside the row's transition, and the row's own offset carried
+  it along — the hole travelled with the row, so nothing was ever cut away, and the row
+  slid in from above the window, scaled from the window's top edge. The cut-out sits on
+  a plate the window's size now, and the transition rides the row's own bounds inside
+  it (`uprightControls`, `ios/Henge/SessionView.swift`): the row starts wholly behind
+  the screen, is hidden by the cut-out while it is there, and emerges from the screen's
+  bottom edge on the same late-biased curve (`SessionToolsRise`,
+  `ios/Henge/Theme.swift`).
 - The portrait tool row sat below the display in the session's stack — which also put
   it below the boot veil, so the "Mac is starting" wash read its buttons grey (the
   landscape pill was already above the veil; portrait was the one left under it). The
