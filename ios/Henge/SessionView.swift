@@ -80,6 +80,10 @@ struct SessionView: View {
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
+    @State private var loupeCentre = CGPoint(x: 0.5, y: 0.5) // where the typing loupe looks, 0...1 of the Mac's screen
+    @State private var loupeImage: UIImage?
+    @State private var loupeKnown = false // the Mac has reported a pointer once, so the loupe has somewhere true to look
+    @State private var loupeFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
@@ -188,6 +192,7 @@ struct SessionView: View {
                     }
                 }
                 .allowsHitTesting(!veilDanger)
+                typingLoupe(layout)
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
                 // and the veil moved with them.
@@ -291,7 +296,12 @@ struct SessionView: View {
         }
         .onChange(of: zoomed) { on in
             zoomFollowing?.cancel()
+            loupeFollowing?.cancel()
             zoomFollowing = on ? Task { await followPointer() } : nil
+        }
+        .onChange(of: loupeActive) { active in
+            loupeFollowing?.cancel()
+            loupeFollowing = active ? Task { await followTypingLoupe() } : nil
         }
         .onChange(of: display.isExternal) { _, external in
             if external { nativeTouch.stop() }
@@ -588,6 +598,11 @@ struct SessionView: View {
     /// insists is running — every click on the veil's buttons went into the guest and the
     /// buttons did nothing. Finishing a shutdown counts too, the transient before the stop.
     private var pointerNeeded: Bool { state == 2 || state == 3 || bootFailed || showDetails || confirmStop || bootFailure != nil || pausing || pauseError != nil || shuttingDown || confirmForce }
+
+    /// The typing loupe is up: the keyboard is up, the screen is not already zoomed in
+    /// (there the whole screen is big, and a loupe would say nothing new), the Mac is
+    /// running and its screen is the one on this device.
+    private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
@@ -949,6 +964,99 @@ struct SessionView: View {
         c.y = min(max(c.y, shownY / 2), 1 - shownY / 2)
         guard c != zoomCentre else { return }
         withAnimation(.linear(duration: 0.08)) { zoomCentre = c }
+    }
+
+    // MARK: The typing loupe
+
+    /// The piece of the Mac's screen the loupe shows, as a share of the whole screen:
+    /// about a quarter across, so what is typed reads big, and the text before and
+    /// after the pointer stays in the picture.
+    private static let loupeShare = CGSize(width: 0.28, height: 0.28)
+
+    /// The zoom popup's shape again, turned inside out: the map showed the whole screen
+    /// small, with the zoomed view marked on it; this shows a zoomed piece large, with
+    /// nothing marked — the piece is the point. It sits where the map sits, and it goes
+    /// when the keyboard goes (`.onChange(of: loupeActive)` stops its capture, and
+    /// `typing` going false takes the view with it), so the two never stand together:
+    /// zooming in hides the loupe, and the map takes the corner.
+    @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
+        if loupeActive, loupeKnown, let loupeImage {
+            let width: CGFloat = layout.fillsPhone ? 220 : 200
+            let height = width / mac.aspect
+            ZStack(alignment: .topLeading) {
+                Color.black
+                Image(uiImage: loupeImage).resizable().interpolation(.high)
+                // A hairline ring at the centre: where the pointer the piece is centred
+                // on sits, so the eye lands on the caret and not on the middle of the box.
+                Circle().stroke(Color.white.opacity(0.55), lineWidth: 1)
+                    .frame(width: 18, height: 18)
+                    .position(x: width / 2, y: height / 2)
+            }
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.35), lineWidth: 0.5)
+            }
+            .padding(3)
+            .deskGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .position(x: layout.touch.width - width / 2 - 15, y: layout.insets.top + height / 2 + 20)
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// The loupe's picture, kept fresh while the keyboard is up: a crop of the Mac's
+    /// screen around its pointer, snapped at the map's size and refreshed when the
+    /// guest draws a new frame or the pointer moves, so what is being typed shows as it
+    /// is typed and not a frame behind. The crop is read off one small snapshot of the
+    /// whole screen — the same 224-wide snapshot the zoom map takes — so the loupe
+    /// costs no more than the map does. Capturing off the main thread would be better
+    /// (the snapshot walks the screen texture), but the map captures on this thread
+    /// every two seconds and the loupe only while typing, on a 33 ms tick with the
+    /// capture skipped when nothing changed; a snapshot that fails (nothing drawn yet)
+    /// leaves the last picture standing rather than blanking the popup.
+    private func followTypingLoupe() async {
+        var lastFrames = henge_vm_gpu_frames()
+        var lastCentre = loupeCentre
+        while !Task.isCancelled {
+            var x: Int32 = 0, y: Int32 = 0
+            let havePointer = henge_vm_pointer(&x, &y) == 0
+            if havePointer { loupeKnown = true }
+            let frames = henge_vm_gpu_frames()
+            let centre = Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
+                                                       y: CGFloat(y) / CGFloat(mac.screen.height)))
+            if havePointer, loupeActive, centre != lastCentre || frames != lastFrames,
+               let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) {
+                lastCentre = centre
+                lastFrames = frames
+                loupeCentre = centre
+                if let crop = Self.loupeCrop(of: image, centre: centre) { loupeImage = crop }
+            } else if frames != lastFrames {
+                lastFrames = frames
+            }
+            try? await Task.sleep(for: .milliseconds(33))
+        }
+    }
+
+    /// The loupe's centre for a pointer place: the pointer itself, pushed back inside
+    /// the screen by half the piece, so the piece never shows past an edge — at a corner
+    /// the held-in centre is what keeps the caret in the picture.
+    private static func loupeCentre(for pointer: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(pointer.x, loupeShare.width / 2), 1 - loupeShare.width / 2),
+                y: min(max(pointer.y, loupeShare.height / 2), 1 - loupeShare.height / 2))
+    }
+
+    /// A crop of a whole-screen picture around its centre: `centre` is 0...1 of the
+    /// picture, and the crop is `loupeShare` of it. The picture's own coordinates, so
+    /// the crop tracks whatever size the snapshot was taken at.
+    private static func loupeCrop(of image: CGImage, centre: CGPoint) -> UIImage? {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let cw = w * loupeShare.width, ch = h * loupeShare.height
+        let rect = CGRect(x: min(max(centre.x * w - cw / 2, 0), w - cw),
+                          y: min(max(centre.y * h - ch / 2, 0), h - ch),
+                          width: cw, height: ch)
+        guard let crop = image.cropping(to: rect) else { return nil }
+        return UIImage(cgImage: crop)
     }
 
     // MARK: Status
