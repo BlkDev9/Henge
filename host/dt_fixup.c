@@ -91,6 +91,13 @@ static uint64_t grow_span, grow_room;
    moves. Every tree the scan finds during stage 1 keeps its size. Set by
    adt_patch for the one tree in question, 0 everywhere else. */
 static int grow_final_only;
+/* Whether the tree being walked may move its tail at all. Only the tree
+   `boot_args` names may: every other copy is one iBoot is still building in
+   iBootStage1, and iBoot walks it, so its tail must never move under it. A
+   value too long for its slot is then cut to a NUL-terminated prefix where the
+   property is a string (replace_identity's may_truncate), or left as the
+   firmware wrote it. */
+static int grow_ok;
 /* The /product display identity is inserted where the tree carries none of the
    keys -- but only on the finished tree `boot_args` names, which exists after
    iBootStage1: the insert moves the tree's tail (about 296 bytes), and an old
@@ -159,7 +166,7 @@ static int replace_identity(uint8_t *data, uint32_t len, const char *prop, const
         uint32_t oldpad = (len + 3) & ~3u, newpad = (wl + 3) & ~3u;
         uint64_t delta = (uint64_t)newpad - oldpad;
         uint64_t at = grow_root ? (uint64_t)(data - grow_root) : 0;
-        if (!grow_root || at + oldpad > grow_span || grow_span + delta > grow_room || delta > 64) {
+        if (!grow_root || !grow_ok || at + oldpad > grow_span || grow_span + delta > grow_room || delta > 64) {
             /* No room to grow. A serial slot iBoot made eight bytes wide then keeps the
                firmware's bytes, and the guest prints them and the next property's name as
                the serial (Sonoma, 2026-12-09). A NUL-terminated prefix is still a string. */
@@ -929,10 +936,19 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ntracked_adt = 0;
     grow_root = NULL;
     grow_final_only = 0;
+    grow_ok = 0;
     property_scan_at = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
+    /* One switch for the whole tree pass, for the A/B boot: HV_DT_FIXUP=0 (or
+       "off") leaves the firmware's tree exactly as it wrote it, so a guest that
+       still stops with this pass off says the fault is not in the tree. */
+    const char *env = getenv("HV_DT_FIXUP");
+    if (env && (!strcmp(env, "0") || !strcmp(env, "off"))) {
+        fprintf(stderr, "hengevm: device tree: off (HV_DT_FIXUP=%s)\n", env);
+        return 0;
+    }
     if (!r) return 0;
     if (product_name && *product_name) {
         /* Longer than the firmware's slot is fine, and is what Apple's own names are: where the
@@ -988,8 +1004,11 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
    tree's own span, so nothing outside it can move). `final_only` allows the inserts (the
    /product display identity, and the root's rom where the tree carries none; see
    grow_final_only); only patch_final passes it, so a tree copy iBoot is still building in
-   iBootStage1 never grows past its own span here. Returns strings changed, or -1 for no tree. */
-static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out, int final_only) {
+   iBootStage1 never grows past its own span here. `may_grow` allows a value too long for its
+   slot to move the tail: only the tree `boot_args` names may (grow_ok). Returns strings
+   changed, or -1 for no tree. */
+static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out, int final_only,
+                     int may_grow) {
     int dummy = 0;
     uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
     if (!span) return -1;
@@ -998,11 +1017,13 @@ static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *spa
     grow_span = span;
     grow_room = room;
     grow_final_only = final_only;
+    grow_ok = may_grow;
     int changed = 0;
     adt_walk(root, room, 0, &changed, 1, 0); /* room >= span: a value grown past the tree's old span still walks */
     if (span_out) *span_out = grow_span;
     grow_root = NULL;
     grow_final_only = 0;
+    grow_ok = 0;
     return changed;
 }
 
@@ -1053,7 +1074,7 @@ static void consider_adt(uint64_t off, uint64_t avail) {
     uint64_t room = off + span + 64 <= ram_size ? span + 64 : span;
     uint64_t after = span;
     patch_real = 1; /* its /product and /arm-io name this machine's tree */
-    int changed = adt_patch(root, room, room, &after, 0);
+    int changed = adt_patch(root, room, room, &after, 0, 0); /* in place only: iBoot still walks this copy */
     if (changed < 0) return;
     track_adt(off, after);
     if (changed) {
@@ -1066,9 +1087,11 @@ static void consider_adt(uint64_t off, uint64_t avail) {
 /* The slack a tree copy iBoot is still building (or its template) may grow
    into: the 64 bytes a longer serial needs. Nothing here may move a live
    tree's tail by more than that in iBootStage1. The finished tree `boot_args`
-   names gets the bigger allowance from slack_after. */
+   names gets the bigger allowance from slack_after. Counted from the tree's
+   own end, with no unchecked head start: a byte right behind the tree may be
+   another structure, and growing over it would overwrite it. */
 static uint64_t room_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 64;
+    uint64_t room = 0, cap = 64;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
@@ -1081,7 +1104,7 @@ static uint64_t room_after(uint64_t off, uint64_t len) {
    structure, so the growth stops there. Only patch_final uses this: by then
    `boot_args` names the tree, so iBootStage1 is over. */
 static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 368;
+    uint64_t room = 0, cap = 368;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
@@ -1097,7 +1120,7 @@ static int patch_final(void) {
         uint64_t base = final_len > final_span ? final_len : final_span;
         uint64_t bound = base + slack_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
-        int ch = adt_patch(ram + final_off, bound, bound, &span, 1);
+        int ch = adt_patch(ram + final_off, bound, bound, &span, 1, 1);
         if (ch < 0) return 0;
         /* A grown tree is longer than the length boot_args published: publish
            the new length there too, or the kernel copies a tree missing its tail. */
@@ -1130,7 +1153,9 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         /* Not the finished tree yet in any sense that can grow its tail: the
            display identity insert waits for patch_final, once `boot_args`
            names this tree and iBootStage1 is over. */
-        int ch = adt_patch(b, room, room, &span, 0);
+        /* The tree `boot_args` names, so it may move its tail: into the zero slack
+           verified from the tree's own end, and no further. */
+        int ch = adt_patch(b, room, room, &span, 0, 1);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;
@@ -1298,7 +1323,7 @@ static int patch_adt_containing(uint64_t hoff) {
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
         patch_real = 1; /* the tree that owns this product name is this machine's */
-        int changed = adt_patch(ram + r, room, room, &after, 0);
+        int changed = adt_patch(ram + r, room, room, &after, 0, 0);
         if (changed < 0) changed = 0;
         else track_adt(r, after); /* iBoot may write its placeholders into it later: keep patching */
         fprintf(stderr, "hengevm: device tree: the name sits in an ADT at RAM +%llx (%llu bytes, no boot_args "
@@ -1325,7 +1350,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
         uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
         patch_real = 1; /* its serial-number names this machine's tree */
-        int changed = adt_patch(ram + r, room, room, &after, 0);
+        int changed = adt_patch(ram + r, room, room, &after, 0, 0);
         if (changed < 0) changed = 0;
         else track_adt(r, after);
         fprintf(stderr, "hengevm: device tree: an ADT at RAM +%llx (%llu bytes) carries serial-number; "
@@ -1492,7 +1517,7 @@ static int repatch_tracked_adts(void) {
         if (tracked_adt[i] + span > ram_size) continue;
         uint64_t room = tracked_adt[i] + span + 64 <= ram_size ? span + 64 : span;
         uint64_t after = span;
-        int n = adt_patch(ram + tracked_adt[i], room, room, &after, 0);
+        int n = adt_patch(ram + tracked_adt[i], room, room, &after, 0, 0);
         if (n < 0) continue;
         tracked_adt_span[i] = after;
         if (n) {

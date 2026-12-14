@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Only the tree `boot_args` names may grow, and only into zero slack
+- Every device-tree copy the pass patched could move its tail: a value too long for its slot (a short serial, a longer product name) took room from the 64 bytes behind the tree. Those copies are the ones iBoot is still building in iBootStage1, so iBoot could walk a tree whose tail had moved under it. Now only the tree `boot_args` names may grow -- the one iBoot has finished -- and a value that does not fit anywhere else is cut to a NUL-terminated prefix where the property is a string, or left as the firmware wrote it.
+- The growth measured its slack from 64 bytes into the buffer, so the first 64 bytes past a tree were never checked. It now counts from the tree's own end, so a byte that belongs to another structure stops the growth instead of being overwritten. `room_after` and `slack_after` both start at zero.
+- `HV_DT_FIXUP=0` (or `off`) turns the whole tree pass off for a boot (the log says so), so a guest that still stops with the pass off shows the fault is not in the tree. The default stays on.
+- `tests/test_dt_fixup.c` gains a check that a short slot behind a non-zero byte keeps its size and takes a cut prefix, and that the same slot grows when the slack is all zero.
+
 ### The account hook no longer trusts a stale process offset, and reshaped kernels match more carefully
 - The process-name offset found by the first routed caller was cached for the whole boot and never re-checked. A first scan over the wrong buffer (or a short read) then misrouted every later caller, `akd` included, until the machine restarted. The hook now checks the cached offset against each caller's own name fields, forgets it when they do not fit, and scans the caller again; it also requires the process it reads to be a kernel address. The relaxed matcher for a reshaped handler now refuses a `vmm-present` pair when a later `ADRP x0` in the same window builds a different key, so the string name from earlier code in the window cannot claim the site.
 - `HV_LEGACY_VMM=0` turns the hook off for a boot (the log says so), for the one-knob test of a guest that stops with it on. The default stays on.
