@@ -45,7 +45,7 @@ void henge_vm_set_sound_device(int enabled) { omit_sound_device = !enabled; }
 static int desired_pointer_mode = HV_POINTER_TRACKPAD;
 
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
-static char identity_soc[32], identity_name[32], identity_model[32];
+static char identity_soc[32], identity_name[40], identity_model[32];
 
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id) {
     snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
@@ -56,7 +56,7 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
 /* The machine identity the user chose in the Mac's settings (MachineIdentity, Machines.swift): the
    serial it reports, its model identifier and the product name that goes with that model. Empty
    leaves the ECID's own, as before. */
-static char identity_serial[13], identity_machine_model[16], identity_machine_name[32];
+static char identity_serial[13], identity_machine_model[16], identity_machine_name[40];
 
 void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name) {
     snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");

@@ -48,9 +48,11 @@ struct DeviceIdentityTests {
         precondition(DeviceIdentity.name("iPhone17,2") == "iPhone 16 Pro Max")
         precondition(DeviceIdentity.name("iPhone20,1") == "iPhone20,1") // unknown: the identifier
         precondition(DeviceIdentity.chip("iPhone20,1") == nil)
-        // Every name fits the firmware's 23-character product-name slot.
+        // The product-name slot is grown for a longer name where the tree can grow
+        // (host/dt_fixup.c), so this is a guard on the table and not on the firmware: no name
+        // in it needs more than the twenty-three characters the firmware's own name takes.
         for (_, d) in DeviceIdentity.table {
-            precondition(d.name.count <= 23, "\(d.name) is too long for the product-name slot")
+            precondition(d.name.count <= 23, "\(d.name) is longer than any name in this table")
         }
         print("Device identity: all snapping checks passed")
     }
