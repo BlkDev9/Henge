@@ -6,6 +6,11 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The account hook no longer trusts a stale process offset, and reshaped kernels match more carefully
+- The process-name offset found by the first routed caller was cached for the whole boot and never re-checked. A first scan over the wrong buffer (or a short read) then misrouted every later caller, `akd` included, until the machine restarted. The hook now checks the cached offset against each caller's own name fields, forgets it when they do not fit, and scans the caller again; it also requires the process it reads to be a kernel address. The relaxed matcher for a reshaped handler now refuses a `vmm-present` pair when a later `ADRP x0` in the same window builds a different key, so the string name from earlier code in the window cannot claim the site.
+- `HV_LEGACY_VMM=0` turns the hook off for a boot (the log says so), for the one-knob test of a guest that stops with it on. The default stays on.
+- `tests/test_legacy_vmm.c`: 174 checks, 0 failures; `host/legacy_vmm.c` compiles clean with gcc. No guest was booted here (no macOS toolchain in this environment), so the next step is a Sonoma boot with the hook on and with `HV_LEGACY_VMM=0`.
+
 ### Account compatibility follows the Mac through macOS updates
 - The `vmm-present` answer that Apple's account, activation and cloud services read is
   replaced for those processes only, and it now works on any macOS Henge runs instead of

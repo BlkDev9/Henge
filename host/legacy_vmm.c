@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "machine.h"
@@ -78,7 +79,11 @@ static void legacy_apply(HvCpu *c) {
     unsigned result = (c->nzcv & (1u << 30)) == 0;
     uint64_t proc = 0;
     size_t comm = __atomic_load_n(&c->m->compat_proc_comm, __ATOMIC_ACQUIRE);
-    if (c->el != 1 || !read_kernel(c, c->x[19], &proc, sizeof proc) || !proc) {
+    /* x19 holds this call's process in the measured handlers. Read it as a pointer and check the
+       result is a kernel address too, so a handler that keeps something else in x19 on another
+       release simply keeps the truthful answer instead of scanning the wrong buffer. */
+    if (c->el != 1 || !read_kernel(c, c->x[19], &proc, sizeof proc) ||
+        (proc >> 40) != 0xfffffe || !proc) {
         c->x[8] = result;
         return;
     }
@@ -86,14 +91,33 @@ static void legacy_apply(HvCpu *c) {
     size_t want = comm && comm + 17 + 33 <= sizeof fields ? comm + 17 + 33 : sizeof fields;
     size_t got = read_kernel_up_to(c, proc, fields, want);
     if (comm) {
-        /* The offset is known: one pair check answers for this caller. */
-        const char *name = NULL;
-        if (hv_legacy_vmm_process_at(fields, got, comm, &name)) result = 0;
         char caller[33];
-        if (hv_legacy_vmm_process_name_at(fields, got, comm, caller)) log_scope(caller, result);
-    } else {
-        /* First routed caller since this machine started: find the name fields in its own proc_t
-           and keep the offset for every later call. */
+        if (hv_legacy_vmm_process_name_at(fields, got, comm, caller)) {
+            /* The offset is known and this process really carries its name there. */
+            const char *name = NULL;
+            if (hv_legacy_vmm_process_at(fields, got, comm, &name)) result = 0;
+            log_scope(caller, result);
+            c->x[8] = result;
+            return;
+        }
+        if (got < comm + 17 + 33) { /* the fields ran off the readable part: keep the truth */
+            c->x[8] = result;
+            return;
+        }
+        /* The cached offset does not fit this process. It was taken from a first caller whose
+           buffer was not the proc_t the hook expects (or from a stale scan), and keeping it
+           would misroute every later caller, akd included. Forget it and look again below. */
+        __atomic_store_n(&c->m->compat_proc_comm, 0, __ATOMIC_RELEASE);
+        if (got < sizeof fields) {
+            got = read_kernel_up_to(c, proc, fields, sizeof fields);
+            if (got < comm + 17 + 33 && got < sizeof fields) { /* nothing more to scan */
+                /* fall through with what was read; the scan below refuses short buffers */
+            }
+        }
+    }
+    /* No trusted offset yet: find the name fields in this caller's own proc_t and keep the offset
+       for every later call. The pair check inside the scan is what makes an offset believable. */
+    {
         size_t found = hv_legacy_vmm_find_offset(fields, got);
         if (found) {
             __atomic_store_n(&c->m->compat_proc_comm, found, __ATOMIC_RELEASE);
@@ -127,8 +151,20 @@ static int relaxed_handler(HvCpu *c, uint64_t va) {
     uint32_t before;
     memcpy(&before, code + 52, 4);
     if (before != 0x7100011f) return 0; /* CMP w8, #0 */
-    for (size_t at = 0; at + 8 <= 56; at += 4)
-        if (names_vmm_present(c, code, at, va)) return 1;
+    for (size_t at = 0; at + 8 <= 56; at += 4) {
+        if (!names_vmm_present(c, code, at, va)) continue;
+        /* The pair must be the last thing built into x0 before the answer: if another ADRP x0
+           follows it, the vmm-present key belongs to earlier code in the window (for example the
+           tail of the sysctl registration above this handler), not to this CSET, and this site is
+           not the handler. */
+        int shadowed = 0;
+        for (size_t later = at + 8; later < 56; later += 4) {
+            uint32_t op;
+            memcpy(&op, code + later, 4);
+            if ((op & 0x9f00001fu) == 0x90000000u) { shadowed = 1; break; } /* ADRP x0 */
+        }
+        if (!shadowed) return 1;
+    }
     return 0;
 }
 
@@ -155,6 +191,17 @@ void hv_legacy_vmm_configure(HvMachine *m) {
     if (!m) return;
     scope_count = 0;
     __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
+    /* HV_LEGACY_VMM=0 leaves the guest's answer untouched (the matcher stays NULL, so the
+       translator never emits the helper). This is the one-knob test for a guest that stops
+       with the hook on: the same build boots with the hook off, and the log says which ran. */
+    const char *off = getenv("HV_LEGACY_VMM");
+    if (off && (!strcmp(off, "0") || !strcmp(off, "off"))) {
+        m->compat_match = NULL;
+        m->compat_apply = NULL;
+        __atomic_store_n(&m->compat_pc, 0, __ATOMIC_RELEASE);
+        fprintf(stderr, "hengevm: account compatibility: off (HV_LEGACY_VMM=0)\n");
+        return;
+    }
     m->compat_match = hv_legacy_vmm_handle;
     m->compat_apply = legacy_apply;
 }
