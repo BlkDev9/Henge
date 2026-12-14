@@ -27,6 +27,27 @@ Every change keeps its original author in the git history.
   on the previous `dt_fixup.c` (both checks) and passes now, as does the rest of
   `test_dt_fixup` with gcc. Not built or run here: the engine (no macOS or arm64
   toolchain) and no guest was booted -- a Sonoma boot is what shows the timing result.
+### The keyboard opens when a text field in the Mac takes the text
+- A click on a Mac text field now brings the on-screen keyboard up by itself, and closing
+  the field puts it away again. The set up command installs **Henge Input**, an input method
+  that sits in front of the Mac's layout, passes every key through untouched and reports
+  focus changes to Henge (`/.henge/focus`). It needs no Accessibility permission, which a
+  background helper cannot be given. A keyboard opened with the button stays put.
+
+### The keyboard lies over the Mac instead of shrinking it to a stamp
+- On an iPad on its side, opening the on-screen keyboard shrank the guest picture until
+  it fitted above the keyboard, and the Mac became tiny for as long as typing lasted. The
+  picture now keeps 0.9 of its size and stays under the controls, and the keyboard lies
+  over its lower part (`SessionView`'s landscape layout).
+
+### The helper's login item belongs to its app, so it starts at login
+- The set up command now registers `Henge Sharing Agent.app` with LaunchServices and the
+  LaunchAgent names it in `AssociatedBundleIdentifiers`. macOS keeps a login item's approval
+  against the app the item belongs to: a job whose program was only a file in
+  `~/Library/Application Support` was a nameless background item, shown as allowed in Login
+  Items, and launchd still started nothing at the next login.
+- The touch helper is unchanged: the sharing helper starts it, so the one login item starts
+  both, and the item is named Henge Sharing Agent rather than after a program or a shell.
 
 ### A swap's hero title changes unseen, and its minimized title blurs in
 - The hero's title and summary cut over at the tap of a swap, long before the flying

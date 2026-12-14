@@ -165,7 +165,7 @@ struct MacSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 Toggle(isOn: displayIdentityOn) {
-                    Text("Display identity (tall menu bar)").font(.system(size: 16))
+                    Text("Expose model display data").font(.system(size: 16))
                 }
                 Text(displayIdentityReport)
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -291,7 +291,7 @@ struct MacSettingsView: View {
     /// The line under the display identity switch. Hoisted for the same
     /// type-checker reason as modelReport.
     private var displayIdentityReport: String {
-        "Writes the notched panel's /product flags (partially-occluded-display and the rest) where this Mac's tree already carries them, for the taller menu bar and Dynamic Island. Off writes none of them. The resolution and selected mode are unchanged either way. Applies the next time this Mac starts."
+        "For a macOS 27 guest using Mac17,13, this shows the taller menu bar and Dynamic Island."
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for

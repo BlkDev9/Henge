@@ -85,10 +85,11 @@ static int ntracked_adt;
    long for its slot can grow in place. These say which buffer a patch may grow, and by how much. */
 static uint8_t *grow_root;
 static uint64_t grow_span, grow_room;
-/* Only the finished tree `boot_args` names may grow by the display identity's
-   insert (about 296 bytes): that tree exists after iBootStage1, so iBoot never
-   walks it while its tail moves. Every tree the scan finds during stage 1 keeps
-   its size. Set by adt_patch for the one tree in question, 0 everywhere else. */
+/* Only the finished tree `boot_args` names may grow by the inserts
+   (the display identity's about 296 bytes, and the root's six-byte rom of 44):
+   that tree exists after iBootStage1, so iBoot never walks it while its tail
+   moves. Every tree the scan finds during stage 1 keeps its size. Set by
+   adt_patch for the one tree in question, 0 everywhere else. */
 static int grow_final_only;
 /* The /product display identity is inserted where the tree carries none of the
    keys -- but only on the finished tree `boot_args` names, which exists after
@@ -97,7 +98,9 @@ static int grow_final_only;
    building them. Whether that ever killed a boot is now doubtful (the panic
    those boots died of was the walk cache, mmu.c), but the finished tree is
    still the only place a tail may move that much. Slots the tree already
-   carries are set in place only. */
+   carries are set in place only. The root's rom follows the same rule (see the
+   insert in adt_walk): no tree Apple ships carries one, so where no slot is
+   carried the finished tree gains it, and nowhere else. */
 static double property_scan_at; /* find_by_property's throttle, reset for each new machine */
 
 static double now(void) {
@@ -352,6 +355,17 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;
     }
+    /* ROM: the primary interface's address, six raw bytes. It is the NIC's own
+       address (hv_platform_from_ecid stores the MAC vm.c gives the NIC), so the
+       tree and the card report one address instead of two: the firmware's ROM
+       is a locally administered placeholder the same on every virtual Mac,
+       while the card reports this Mac's. An all-zero ROM (an identity built
+       without a MAC) is not written over the firmware's. */
+    if (!strcmp(name, "rom") && len == 6 && memcmp(data, identity.rom, 6) &&
+        (identity.rom[0] | identity.rom[1] | identity.rom[2] | identity.rom[3] | identity.rom[4] | identity.rom[5])) {
+        memcpy(data, identity.rom, 6); /* a slot the tree carries: set it in place */
+        return 1;
+    }
     return 0;
 }
 
@@ -472,6 +486,57 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
             }
         }
     }
+    /* The root's rom, where the tree carries no slot for it. No tree Apple ships
+       has one -- the firmware's DeviceTree.vma2macosap (checked against the macOS
+       27.2 restore image) and a real Mac's (DeviceTree.j714sap) alike carry the
+       primary address only as /chosen's mac-address-ethernet0 syscfg reference,
+       which iBoot resolves in place at finalize -- so identity_prop's in-place
+       write never fires on a tree the guest boots. iBoot finalizes that reference
+       from the config region's mac_en0 slot (devices/cfg.c), which vm.c already
+       fills with this Mac's address, so the resolved value and the NIC's agree;
+       the guest's ROM, which macOS reads on IOPlatformExpertDevice, is still
+       that reference's resolution, not a root property. This insert is the
+       belt to those braces: on the finished tree boot_args names -- the same
+       grow_final_only gate the display insert uses, and the only place a tail
+       may move -- the root gains a six-byte rom holding the NIC's own address,
+       so a reader of the root finds the same value either way. It is not done
+       on a copy iBoot is still building in iBootStage1, and an identity built
+       without a MAC (an all-zero rom) gains nothing. The grow slack covers it:
+       slack_after's cap carries the display insert's 296 bytes and this one's
+       44. */
+    if (apply && depth == 0 && id_active && grow_root && grow_final_only &&
+        (identity.rom[0] | identity.rom[1] | identity.rom[2] | identity.rom[3] | identity.rom[4] | identity.rom[5])) {
+        uint64_t at = (uint64_t)(p - grow_root);
+        static const char rom_name[] = "rom";
+        uint8_t *q = p + 8;
+        int have = 0;
+        for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
+            uint32_t sz = le32(q + 32) & 0x7fffffff;
+            if (!memcmp(q, rom_name, sizeof rom_name)) have = 1; /* "rom\\0" */
+            q += 36 + ((sz + 3) & ~3u);
+        }
+        if (!have) {
+            uint64_t need = 36 + 8; /* the six bytes, padded to four */
+            if (!(at + off > grow_span || grow_span + need > grow_room)) {
+                memmove(p + off + need, p + off, grow_span - (at + off));
+                uint8_t *slot = p + off;
+                memset(slot, 0, 32);
+                memcpy(slot, rom_name, sizeof rom_name - 1);
+                put_le32(slot + 32, 6);
+                memset(slot + 36, 0, 8);
+                memcpy(slot + 36, identity.rom, 6);
+                put_le32(p, nprop + 1);
+                nprop++;
+                off += need;
+                grow_span += need;
+                (*changed)++;
+                if (!diag) {
+                    diag = 1;
+                    fprintf(stderr, "hengevm: device tree: root gains rom\n");
+                }
+            }
+        }
+    }
     for (uint32_t i = 0; i < nchild; i++) {
         if (off >= avail) return 0;
         /* /product is the root's child named "product": only there do the
@@ -542,7 +607,7 @@ static void log_identity_node(uint8_t *p, uint64_t avail, int depth, int *left) 
         if (size > avail - off) return;
         static const char *wanted[] = {"model", "target-type", "sub-product-type", "fdr-product-type",
                                        "product-name", "product-soc-name", "serial-number",
-                                       "mlb-serial-number", "model-number", "system-id"};
+                                       "mlb-serial-number", "model-number", "system-id", "rom"};
         for (size_t k = 0; k < sizeof wanted / sizeof wanted[0]; k++) {
             if (strcmp(name, wanted[k])) continue;
             char value[40];
@@ -920,10 +985,10 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
 }
 
 /* Patch an ADT, measuring it first so a value can grow within `room` bytes of root (0: only the
-   tree's own span, so nothing outside it can move). `final_only` allows the /product display
-   identity insert (see grow_final_only); only patch_final passes it, so a tree copy iBoot is
-   still building in iBootStage1 never grows past its own span here. Returns strings changed,
-   or -1 for no tree. */
+   tree's own span, so nothing outside it can move). `final_only` allows the inserts (the
+   /product display identity, and the root's rom where the tree carries none; see
+   grow_final_only); only patch_final passes it, so a tree copy iBoot is still building in
+   iBootStage1 never grows past its own span here. Returns strings changed, or -1 for no tree. */
 static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out, int final_only) {
     int dummy = 0;
     uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
@@ -1009,14 +1074,14 @@ static uint64_t room_after(uint64_t off, uint64_t len) {
 }
 
 /* The slack the finished tree may grow into: the seven display identity
-   properties are about 296 bytes, so up to 320 bytes of zero padding after
-   the published length -- the firmware's tree buffer is page-padded (the log
-   read 112 bytes to the 16K page end; a buffer above that may carry more).
-   A nonzero byte past the tree may be another structure, so the growth stops
-   there. Only patch_final uses this: by then `boot_args` names the tree, so
-   iBootStage1 is over. */
+   properties are about 296 bytes and the root's rom is 44 more, so up to 368
+   bytes of zero padding after the published length -- the firmware's tree
+   buffer is page-padded (the log read 112 bytes to the 16K page end; a buffer
+   above that may carry more). A nonzero byte past the tree may be another
+   structure, so the growth stops there. Only patch_final uses this: by then
+   `boot_args` names the tree, so iBootStage1 is over. */
 static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 64, cap = 320;
+    uint64_t room = 64, cap = 368;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
@@ -1026,8 +1091,9 @@ static int patch_final(void) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
         uint64_t span = final_span;
-        /* Published length plus the slack a grown value needs: a slot iBoot made
-           eight bytes wide holds the full serial only if the tree may grow. */
+        /* Published length plus the slack a grown value (and the inserts) need:
+           a slot iBoot made eight bytes wide holds the full serial only if the
+           tree may grow. */
         uint64_t base = final_len > final_span ? final_len : final_span;
         uint64_t bound = base + slack_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;

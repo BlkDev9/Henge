@@ -54,6 +54,9 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
+    /// The keyboard is up because a text field in the Mac took the text, not because the person
+    /// pressed the button: only that one goes away by itself when the field lets go.
+    @State private var typingFromFocus = false
     @State private var zoomed = false
     @State private var showDetails = false
     @State private var controlsHidden = false
@@ -234,6 +237,20 @@ struct SessionView: View {
                 }
                 if !controlsHidden { hideControls() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: Sharing.keyboardFocus)) { note in
+                // Henge Input in the Mac says when a text field takes the text: the keyboard comes
+                // up on its own, and goes when the field lets go. A keyboard the person opened
+                // stays theirs: only one focus opened is closed this way.
+                guard let focused = note.userInfo?["text"] as? Bool, !zoomed else { return }
+                if focused {
+                    guard !typing else { return }
+                    typing = true
+                    typingFromFocus = true
+                } else if typingFromFocus {
+                    typing = false
+                }
+            }
+            .onChange(of: typing) { if !$0 { typingFromFocus = false } }
             .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
             .onContinuousHover(coordinateSpace: .local) { phase in
                 if case .active(let p) = phase { AbsolutePointer.move(to: p) }
@@ -622,14 +639,18 @@ struct SessionView: View {
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
-                // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
+                // Room to keep the controls off the Mac's menu bar.
                 let bar: CGFloat = 62
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height
                 // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
                 let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
-                let height = max(min(room, (full.width - side) / aspect), 200)
+                let rest = max(min(full.height, (full.width - side) / aspect), 200)
+                // While the keyboard is up the Mac keeps its size: it steps back to 0.9 of
+                // it and stays under the controls, and the keyboard lies over its lower
+                // part. Fitting the picture above the keyboard shrank the whole Mac to a
+                // stamp, and the guest was unreadable for as long as typing lasted.
+                let height = typing ? rest * 0.9 : rest
                 let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - height) / 2
+                let y = typing ? insets.top + bar : (full.height - rest) / 2
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
@@ -696,7 +717,7 @@ struct SessionView: View {
                         HStack {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             Spacer()
-                            tool("keyboard", "Keyboard") { typing = true }
+                            tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
                             if pasteAvailable {
                                 Spacer()
                                 pasteTool
@@ -852,7 +873,7 @@ struct SessionView: View {
         let top = layout.insets.top + (landscape ? 8 : 6)
         let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
-            tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
+            tool("keyboard", "Keyboard", tint: .white) { typingFromFocus = false; typing.toggle() }
             // Only while there is something to paste: the disc is the app's own now, and
             // without the gate a clipboard with nothing in it left a dead disc behind
             // (the system button, which used to hide itself, is invisible under it).

@@ -33,8 +33,9 @@
    display_identity_prop and the /product insert in dt_fixup.c). Slots the tree
    already carries are set in place anywhere; missing keys are inserted only
    on the finished tree boot_args names, never on a copy iBoot is still
-   building in iBootStage1 (the insert moves the tree's tail by about
-   296 bytes, and 30814ab scoped it to the finished tree for that). All of
+   building in iBootStage1 (the inserts move the tree's tail by about
+   296 bytes, and 30814ab scoped them to the finished tree for that; the root's
+   rom, 44 bytes, follows the same rule -- see hv_dt_fixup_set_identity). All of
    /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
    (the Mac's own switch; on when it is not called). Resolution, the selected
    mode and the display page are untouched either way. */
@@ -43,10 +44,15 @@ int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const 
 
 /* The rest of the machine's identity (devices/platform.c), written into the tree's own properties
    when the firmware's tree has them: serial-number, mlb-serial-number and model-number as strings
-   (only into a slot with room for the value), and system-id as sixteen bytes. A tree without them
-   is left alone, so this adds nothing a firmware does not already carry. The installer keeps the
-   stock identity. Call before hv_dt_fixup_start; it applies to that start only, so a later machine
-   does not inherit it. */
+   (only into a slot with room for the value), system-id as sixteen bytes, and rom as six bytes
+   (the primary interface's address, the same one the NIC card reports). The rom is the one
+   property no firmware tree carries (checked against DeviceTree.vma2macosap and a real Mac's
+   DeviceTree.j714sap in the macOS 27.2 restore image: the address lives only as /chosen's
+   mac-address-ethernet0 syscfg reference, resolved in place by iBoot at finalize), so where no
+   slot is carried the finished tree boot_args names gains one -- the same rule, and the same
+   grow_final_only gate, as /product's display identity insert -- and no other tree is touched.
+   A tree with a rom slot keeps it, set in place. The installer keeps the stock identity. Call
+   before hv_dt_fixup_start; it applies to that start only, so a later machine does not inherit it. */
 void hv_dt_fixup_set_identity(const HvPlatformId *id);
 /* Whether /product's display identity is written at all for the next start (the
    per-Mac switch in the app's machine settings). One shot, like the identity
