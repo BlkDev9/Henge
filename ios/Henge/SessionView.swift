@@ -702,10 +702,12 @@ struct SessionView: View {
             } else {
                 let width = full.width - 16
                 let height = width / aspect
-                // Upright, the screen sits in the middle of the window; while the keyboard
-                // is up it stays near the top, where the keyboard cannot cover it. The
-                // controls and the room below follow the screen either way.
-                let y = typing ? insets.top + 6 : (full.height - height) / 2
+                // Upright, the screen sits in the middle of the window. While the keyboard
+                // is up it stays centred in the space left above it, so it moves up to
+                // avoid being covered but does not stick to the top.
+                let y = typing
+                    ? insets.top + max((full.height - insets.top - insets.bottom - height) / 2, 0)
+                    : (full.height - height) / 2
                 screen = CGRect(x: 8, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
@@ -1035,23 +1037,25 @@ struct SessionView: View {
     /// capture skipped when nothing changed; a snapshot that fails (nothing drawn yet)
     /// leaves the last picture standing rather than blanking the popup.
     private func followTypingLoupe() async {
-        var lastFrames = henge_vm_gpu_frames()
-        var lastCentre = loupeCentre
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
-            if havePointer { loupeKnown = true }
             let frames = henge_vm_gpu_frames()
-            let centre = Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
-                                                       y: CGFloat(y) / CGFloat(mac.screen.height)))
-            if havePointer, loupeActive, centre != lastCentre || frames != lastFrames,
-               let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) {
-                lastCentre = centre
-                lastFrames = frames
-                loupeCentre = centre
-                if let crop = Self.loupeCrop(of: image, centre: centre) { loupeImage = crop }
-            } else if frames != lastFrames {
-                lastFrames = frames
+            let centre = havePointer
+                ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
+                                                y: CGFloat(y) / CGFloat(mac.screen.height)))
+                : loupeCentre
+            if loupeActive {
+                // The loupe must be visible while typing even before the Mac has
+                // reported a pointer; it then looks at the middle of the screen.
+                if !loupeKnown { loupeKnown = true }
+                if havePointer { loupeKnown = true; if centre != loupeCentre { loupeCentre = centre } }
+                // A fresh snapshot every tick keeps the typed text live instead of
+                // a frozen frame whose colours still drift with the guest.
+                if let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)),
+                   let crop = Self.loupeCrop(of: image, centre: loupeCentre) {
+                    loupeImage = crop
+                }
             }
             try? await Task.sleep(for: .milliseconds(33))
         }

@@ -6,6 +6,13 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Portrait typing keeps the picture centred, and the typing loupe stays live
+- In portrait, the Mac picture no longer sticks to the top while the keyboard is up:
+  it stays centred in the space left above the keyboard, moving up only as far as it
+  needs to avoid being covered.
+- The typing loupe now appears in portrait too, and it refreshes on every tick instead
+  of a frozen frame, so the text being typed shows live.
+
 ### Only the tree `boot_args` names may grow, and only into zero slack
 - Every device-tree copy the pass patched could move its tail: a value too long for its slot (a short serial, a longer product name) took room from the 64 bytes behind the tree. Those copies are the ones iBoot is still building in iBootStage1, so iBoot could walk a tree whose tail had moved under it. Now only the tree `boot_args` names may grow -- the one iBoot has finished -- and a value that does not fit anywhere else is cut to a NUL-terminated prefix where the property is a string, or left as the firmware wrote it.
 - The growth measured its slack from 64 bytes into the buffer, so the first 64 bytes past a tree were never checked. It now counts from the tree's own end, so a byte that belongs to another structure stops the growth instead of being overwritten. `room_after` and `slack_after` both start at zero.
