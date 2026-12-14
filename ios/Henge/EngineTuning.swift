@@ -134,6 +134,24 @@ enum EngineTuning {
                        Choice.Option(label: "2 GB", value: "2048"),
                    ]),
         ]),
+        KnobSection(title: "Surfaces", knobs: [
+            Knob(name: "HV_PVG_SURFACE_POOL", title: "Reuse a window's surface",
+                 detail: "Stage Manager makes a surface for every window snapshot it draws, and each one maps the window's scattered pages again on the worker that also draws the screen. On, a surface the Mac lets go is kept and handed back to the next snapshot of the same window at the same size. Off by default: a mapping is only handed back once the GPU has finished with it, but that is not yet tried on a device.",
+                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_PVG_PRESENT_ASYNC", title: "Build a new surface off the frame path",
+                 detail: "The first frame of a snapshot does not stop to map the window's pages; it is built on another queue and the swap applies a frame later. Off by default. Planar surfaces (video) still build on the frame path.",
+                 on: "1", off: "0", defaultOn: false),
+        ], choices: [
+            Choice(name: "HV_PVG_PAGE_CHECK_MS", title: "Check a surface's pages",
+                   detail: "How often the Mac's page table behind a mapped surface or buffer is compared with the pages this host mapped. Every use is what it did before; less often costs fewer walks per frame, and lets a mapping the Mac has since moved be used until the next check.",
+                   defaultValue: "0",
+                   options: [
+                       Choice.Option(label: "Every use", value: "0"),
+                       Choice.Option(label: "Every 4 ms", value: "4"),
+                       Choice.Option(label: "Every 16 ms", value: "16"),
+                       Choice.Option(label: "Every 50 ms", value: "50"),
+                   ]),
+        ]),
         KnobSection(title: "Power", knobs: [
             Knob(name: "HV_EFFICIENCY", title: "Slow the CPUs down when the Mac is idle",
                  detail: "Off by default. On, the CPU threads take the background class after a few seconds without input while the guest is lightly loaded, which runs cooler but starts the next work slower. Related tuning stays in the file: HV_EFFICIENCY_HOLD_MS and _UP/_DOWN.",
