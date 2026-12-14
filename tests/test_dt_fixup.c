@@ -459,6 +459,90 @@ static void test_adt_display_identity(void) {
     }
 }
 
+/* The root's rom: no tree Apple ships carries one (the firmware's
+   DeviceTree.vma2macosap and a real Mac's DeviceTree.j714sap carry the primary
+   address only as /chosen's mac-address-ethernet0 syscfg reference), so the
+   in-place write never fires on a tree the guest boots. Where no slot is
+   carried the finished tree boot_args names gains a six-byte rom -- the same
+   grow_final_only gate as /product's display insert -- and no other tree is
+   touched: not the holding pass, not a scan copy, not a tree whose identity
+   came with no MAC. A slot the tree does carry is still set in place (see
+   test_identity_props). */
+static void build_no_rom_adt(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(3); /* root: model, serial, and nothing for the ROM */
+    a_u32(1); /* one child */
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_prop("serial-number", "C02XXXXXXXXX\0", 13);
+    a_prop("name", "device-tree\0", 12);
+    a_u32(1);
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+}
+static int count_rom_props(void) {
+    int n = 0;
+    const uint8_t *at = adt;
+    while ((at = memmem(at + 1, sizeof adt - (size_t)(at + 1 - adt), "rom\0", 4)) != NULL) {
+        if (((at - adt) % 4) == 0 && le32t(at + 32) == 6) n++;
+        if ((size_t)(at + 1 - adt) >= sizeof adt) break;
+    }
+    return n;
+}
+static void test_rom_insert_final_only(void) {
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42}; /* not the firmware's placeholder */
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x4321, mac, NULL);
+    CHECK(memcmp(id.rom, mac, 6) == 0);
+    build_no_rom_adt();
+    uint32_t before = apos;
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);      /* held as the final tree, not yet patched as one */
+    CHECK(count_rom_props() == 0);              /* the holding pass inserts nothing */
+    CHECK(le32t(adt) == 3);                     /* the root's property count is unchanged */
+    hv_dt_fixup_poll();                         /* the final tree: now the insert may run */
+    CHECK(count_rom_props() == 1);
+    const uint8_t *romp = memmem(adt, sizeof adt, "rom\0", 4);
+    CHECK(romp != NULL);
+    if (romp != NULL) {
+        CHECK(le32t(romp + 32) == 6);           /* the property's size: six bytes */
+        CHECK(!memcmp(romp + 36, id.rom, 6));   /* the NIC's own address */
+        CHECK(romp[36 + 6] == 0 && romp[36 + 7] == 0); /* padded to four, and nothing past it */
+    }
+    CHECK(le32t(adt) == 4);                     /* the root's property count rose by one */
+    hv_dt_fixup_poll();                         /* a second pass inserts nothing more */
+    CHECK(count_rom_props() == 1);
+    CHECK(le32t(adt) == 4);
+    /* A scan copy gains nothing: the display insert's rule, for the rom too. */
+    build_no_rom_adt();
+    uint64_t size = 4 << 20, off = 0x1f004;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (ram) {
+        memcpy(ram + off, adt, apos);
+        hv_dt_fixup_set_identity(&id);
+        CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1", NULL, NULL) == 1);
+        hv_dt_fixup_poll(); /* the scan finds it by its stock name; it is never the finished tree */
+        CHECK(!memmem(ram, size, "rom\0", 4));
+        hv_dt_fixup_stop();
+        free(ram);
+    }
+    /* An identity built without a MAC gains no rom either. */
+    HvPlatformId bare;
+    memset(&bare, 0, sizeof bare);
+    snprintf(bare.serial, sizeof bare.serial, "%s", "C02TEST0001");
+    build_no_rom_adt();
+    hv_dt_fixup_set_identity(&bare);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    CHECK(count_rom_props() == 0);
+    /* The tree did not grow past the builder's slack in the first case: the
+       insert took its 44 bytes from the buffer the final tree publishes. */
+    CHECK(before > 0);
+}
+
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the
    firmware put a printable string, sixteen bytes where it put system-id, and nothing anywhere
    else -- a binary property of another size keeps its bytes, and a tree without them is untouched
@@ -895,6 +979,7 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_adt_display_identity();
+    test_rom_insert_final_only();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();
