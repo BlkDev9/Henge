@@ -622,14 +622,18 @@ struct SessionView: View {
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
-                // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
+                // Room to keep the controls off the Mac's menu bar.
                 let bar: CGFloat = 62
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height
                 // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
                 let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
-                let height = max(min(room, (full.width - side) / aspect), 200)
+                let rest = max(min(full.height, (full.width - side) / aspect), 200)
+                // While the keyboard is up the Mac keeps its size: it steps back to 0.9 of
+                // it and stays under the controls, and the keyboard lies over its lower
+                // part. Fitting the picture above the keyboard shrank the whole Mac to a
+                // stamp, and the guest was unreadable for as long as typing lasted.
+                let height = typing ? rest * 0.9 : rest
                 let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - height) / 2
+                let y = typing ? insets.top + bar : (full.height - rest) / 2
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true

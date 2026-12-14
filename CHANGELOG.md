@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The keyboard lies over the Mac instead of shrinking it to a stamp
+- On an iPad on its side, opening the on-screen keyboard shrank the guest picture until
+  it fitted above the keyboard, and the Mac became tiny for as long as typing lasted. The
+  picture now keeps 0.9 of its size and stays under the controls, and the keyboard lies
+  over its lower part (`SessionView`'s landscape layout).
+
 ### The helper's login item belongs to its app, so it starts at login
 - The set up command now registers `Henge Sharing Agent.app` with LaunchServices and the
   LaunchAgent names it in `AssociatedBundleIdentifiers`. macOS keeps a login item's approval
