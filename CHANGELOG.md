@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The pill bar's window has a smallest size, and the bar sits two points lower
+- A window on an iPad (Stage Manager's, or a Mac's) could be made narrower than the
+  three pills clear the page's own buttons at — the back button, the window's controls —
+  and the bar overlapped them. The app's window now keeps a minimum of 636 × 600 points
+  (`sizeRestrictions` in `ios/Henge/HengeApp.swift`); a phone's window is the device's
+  own and is left alone.
+- The pill bar drew a hair above the page's back button and the window's controls beside
+  it: the bar now sits two points lower, level with them.
+
+### The desk pill bar's highlight shows again
+- The highlight slab was drawn *behind* the bar's thin material: once the pills were padded
+  into the capsule, the material's background came before the slab's, and a background
+  applied later sits further back — so the material covered the slab, and only the accent
+  words through the mask were seen. The slab's background now goes on first and the
+  material's after it, so the material is behind the highlight
+  (`ios/Henge/HengeApp.swift`, `TabPill`).
+
 ### The Install page's cards settle into place as they change
 - Pressing Install cut the whole page over in one frame: the choosing card was gone and the
   install screen, with its steps, was simply there. Each card now settles into its place as

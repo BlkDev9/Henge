@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+#if canImport(StikJIT)
 import StikJIT
 
 /// The debugger half of Built-in StikJIT (docs/06-built-in-jit.md).
@@ -141,3 +142,22 @@ final class HengeJITHelperHandler: NSObject, NSExtensionRequestHandling {
         }
     }
 }
+
+#else
+
+/// iOS Simulator (and any build without the StikJIT framework): the helper
+/// builds and embeds, and answers every request saying it is unavailable.
+@objc(HengeJITHelperHandler)
+final class HengeJITHelperHandler: NSObject, NSExtensionRequestHandling {
+    func beginRequest(with context: NSExtensionContext) {
+        let response = HengeJITRequest.Response(
+            success: false,
+            message: "Built-in JIT is available only on a physical device.",
+            txmPresent: nil)
+        let item = NSExtensionItem()
+        item.userInfo = [HengeJITRequest.Response.itemKey: (try? JSONEncoder().encode(response)) ?? Data()]
+        context.completeRequest(returningItems: [item], completionHandler: nil)
+    }
+}
+
+#endif

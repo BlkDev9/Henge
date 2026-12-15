@@ -1,16 +1,23 @@
 # Henge for iOS
 
-The Henge app on HengeVM's engine. Build: `ios/scripts/package_ipa.sh` (writes
-`~/Desktop/Henge.ipa`; `--trollstore` writes `Henge.tipa`, for TrollStore and
-TrollStore Lite, without the entitlements TrollStore bans). Needs Xcode 27 or later, xcodegen,
-and the prebuilt pieces
-`ios/scripts/fetch_deps.sh` copies from Husk (StikJIT, the pairing library,
-libslirp and glib for iOS). `HENGE_ENTITLEMENTS` picks the app's entitlements file
-(default `Henge/Henge.entitlements`). A free personal team uses
-`Henge/Henge.personal.entitlements`: pass it to xcodebuild as a build setting
-(`xcodebuild ... HENGE_ENTITLEMENTS=Henge/Henge.personal.entitlements`, since
-`project.yml` sets it and an environment variable does not override that), and to
-the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/package_ipa.sh`).
+Open the root `Henge.xcworkspace` (or `ios/Henge.xcodeproj`) in Xcode 27 or later and build. A simulator build needs
+no other setup: the pre-build phase compiles the engine for the iOS Simulator with
+stand-ins for libslirp, the installer and on-device pairing (and the JIT helper
+extension compiles without StikJIT). A device build also compiles from a fresh
+clone; it uses the real pieces when `ios/deps` is populated, and the same
+stand-ins otherwise, with a warning in the build log. StikJIT 1.9.0 is vendored in
+`ios/vendor/StikJIT/StikJIT.framework`.
+
+For a complete device build, `ios/scripts/fetch_deps.sh` copies the remaining
+prebuilt pieces from a built Husk checkout into `ios/deps` (not in git):
+on-device pairing, libslirp and glib for iOS. Then `ios/scripts/package_ipa.sh`
+writes `~/Desktop/Henge.ipa`; `--trollstore` writes `Henge.tipa`, for TrollStore
+and TrollStore Lite, without the entitlements TrollStore bans. Packaging needs
+Xcode 27 or later and `xcodegen`, and still accepts
+`HENGE_ENTITLEMENTS=Henge/Henge.personal.entitlements` for a free personal team
+(pass it to xcodebuild as a build setting, since `project.yml` sets it and an
+environment variable does not override that, and to the packager as an
+environment variable).
 
 - **JIT**: on iOS 26+ (TXM) only an attached debugger can grant executable
   memory. Henge uses the same machinery as Husk: StikDebug, TrollStore, a

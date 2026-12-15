@@ -96,6 +96,12 @@ struct RootView: View {
                         pages
                         scrollEdge
                         tabBar
+                            // Two points down: the bar's top line sits level with the
+                            // page's own back button and the window's controls beside it
+                            // (Stage Manager's, the Mac's), which it drew a hair above —
+                            // the pill is centred on its labels and the row's padding is
+                            // even all round, so the bar meets them on one line.
+                            .padding(.top, 2)
                     }
                 } else {
                     pages
@@ -183,6 +189,17 @@ struct RootView: View {
             // stop path, and the translation this boot did is what the next start would replay.
             // Returns at once when the cache is off (no HV_TRANS_CACHE).
             if phase == .background { henge_vm_trans_cache_save() }
+        }
+        // The window's smallest size: below this the bar's pills ran into the page's own
+        // buttons — the back button, the window's controls beside it — so a window on an
+        // iPad (Stage Manager's, or a Mac's) keeps at least this much room. A phone's window
+        // is the device's own and has no size to set.
+        .task {
+            guard Device.isPad else { return }
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            where scene.activationState == .foregroundActive {
+                scene.sizeRestrictions?.minimumSize = CGSize(width: 636, height: 600)
+            }
         }
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
@@ -644,15 +661,6 @@ private struct TabPill: View {
         // are all measured in one space.
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
-        // The thin material the session's floating controls take, so the bar reads as the same
-        // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
-        // shade goes over it in light mode, or the pill vanished into the white page. Hit
-        // testing is on, here on the whole bar: the touches this bar answers are the ones that
-        // land on it, and a bar the gestures cannot see is a bar that never answers.
-        .background {
-            Capsule().fill(.thinMaterial)
-            Capsule().fill(Desk.pillShade)
-        }
         // One highlight for all three, behind the labels, sliding to the tab that was
         // chosen and riding the finger between two while the bar is dragged. Never
         // animated while a finger is on the bar: it is the finger's own position there,
@@ -661,6 +669,10 @@ private struct TabPill: View {
         // before the highlight's own state catches up, and it must not wait for that.
         // The slab carries no transaction of its own: the only thing that may move it is
         // the hand, at the hand's own speed.
+        //
+        // Drawn first, from the padded bar: a background applied later sits further
+        // back, and the material below is applied after this — behind the slab it would
+        // have covered, the highlight was never seen at all.
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 if let slab = highlightRect {
@@ -681,6 +693,16 @@ private struct TabPill: View {
             }
             .transaction { $0.animation = nil }
             .allowsHitTesting(false)
+        }
+        // The thin material the session's floating controls take, so the bar reads as the same
+        // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
+        // shade goes over it in light mode, or the pill vanished into the white page. Hit
+        // testing is on, here on the whole bar: the touches this bar answers are the ones that
+        // land on it, and a bar the gestures cannot see is a bar that never answers.
+        // Applied after the slab, so it is drawn behind it.
+        .background {
+            Capsule().fill(.thinMaterial)
+            Capsule().fill(Desk.pillShade)
         }
         // The accent shows only through the highlight: the labels are the dim ink always,
         // and an accent copy of each pill is drawn here, masked to the slab's own

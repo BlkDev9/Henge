@@ -3822,12 +3822,15 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         // returned must not be followed by a commit to its old target.
         os_unfair_lock_lock(&screen_lock);
         if (layer_generation == generation && layer == target) {
+#if !TARGET_OS_SIMULATOR
+            /* The iPhone Simulator SDK does not declare MTLDrawable's presentation callback. */
             uint64_t capture = hv_scroll_trace_active();
             if (capture) {
                 [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
                     if (shown.presentedTime > 0) hv_scroll_trace_frame(capture, (uint64_t)(shown.presentedTime * 1e9));
                 }];
             }
+#endif
             [cb presentDrawable:drawable];
             [cb commit];
             gpu_frames++;

@@ -61,9 +61,10 @@ jobs:
         run: python3 tools/check_merge_duplicates.py
 
       # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
-      # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
       # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
-      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      # libslirp/glib/intl/pcre2 static libs and libslirp headers
+      # (scripts/build_ios.sh). StikJIT is vendored in ios/vendor and needs no
+      # separate checkout.
       - name: Check out Husk
         uses: actions/checkout@v4
         with:
@@ -111,14 +112,8 @@ jobs:
         working-directory: Henge
         run: zsh ios/scripts/fetch_deps.sh
 
-      - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
-        working-directory: Henge
-        run: zsh tools/build_ios_restore.sh
-
-      - name: Build the engine
-        working-directory: Henge
-        run: make ios-lib
-
+      # Xcode's pre-build phase builds the engine, restore stack and bundled Mac
+      # helpers; package_ipa.sh builds the app and writes the IPA.
       - name: Package Henge.ipa
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh

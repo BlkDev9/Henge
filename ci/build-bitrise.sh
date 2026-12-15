@@ -48,8 +48,9 @@ done
 cd "$HENGE_ROOT"
 ./ios/scripts/fetch_deps.sh
 bash ci/build-stikjit.sh "$STIKJIT_ROOT"
-rm -rf "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
-ditto "$STIKJIT_ROOT/StikJIT.xcframework" "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
+rm -rf "$HENGE_ROOT/ios/vendor/StikJIT"
+mkdir -p "$HENGE_ROOT/ios/vendor/StikJIT"
+ditto "$STIKJIT_ROOT/StikJIT.xcframework/ios-arm64/StikJIT.framework" "$HENGE_ROOT/ios/vendor/StikJIT/StikJIT.framework"
 ./tools/build_ios_restore.sh
 make ios-lib
 mkdir -p "$HOME/Desktop"

@@ -197,8 +197,10 @@ merge-check:
 # ---- iOS: the engine as a static library for the Henge app (ios/) ----
 # make ios-lib -> build/ios/libhengevm.a. Networking links the arm64 iOS builds
 # of libslirp and glib from Husk's sysroot (scripts there make them); see ios/README.md.
-IOS_SDK = $(shell xcrun --sdk iphoneos --show-sdk-path)
-IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot $(IOS_SDK)
+IOS_SDK_NAME ?= iphoneos
+IOS_SDK = $(shell xcrun --sdk $(IOS_SDK_NAME) --show-sdk-path)
+IOS_TARGET = $(if $(filter iphonesimulator,$(IOS_SDK_NAME)),arm64-apple-ios17.0-simulator,arm64-apple-ios17.0)
+IOS_CC = xcrun --sdk $(IOS_SDK_NAME) clang -target $(IOS_TARGET) -isysroot $(IOS_SDK)
 # ios/deps/include/slirp first when it holds libslirp's headers (they are all the engine takes from there).
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 # The iPhoneOS 27.1 SDK's Foundation/NSURL.h imports <Foundation/NSURLHandle.h> and the SDK no longer
@@ -207,9 +209,13 @@ IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/dep
 # either way; tl/'s Objective-C and devices/pvg_metal.m are not.
 IOS_COMPAT = -I$(CURDIR)/ios/compat/include
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp $(IOS_COMPAT)
-IB = build/ios
-IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/legacy_vmm.c host/legacy_vmm_policy.c host/snapshot.c host/dt_fixup.c host/net_slirp.c host/net_wait.c host/dns_proxy.c host/share.c host/native_touch.c host/audio_mac.c host/hvsparse.c host/diskgrow.c host/usb_host.c \
+IB ?= $(if $(filter iphonesimulator,$(IOS_SDK_NAME)),build/ios-sim,build/ios)
+IOS_STUBS ?= 0
+IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/legacy_vmm.c host/legacy_vmm_policy.c host/snapshot.c host/dt_fixup.c host/net_wait.c host/dns_proxy.c host/share.c host/native_touch.c host/audio_mac.c host/hvsparse.c host/diskgrow.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
+ifneq ($(IOS_STUBS),1)
+IOS_SRC += host/net_slirp.c
+endif
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/devices/pvg_metal.o
 
 $(IB)/core/mmu.o: core/mmu.c core/*.h host/*.h devices/*.h
@@ -226,7 +232,7 @@ $(IB)/host/enter.o: host/enter.S core/chain_layout.h
 	$(IOS_CC) -c $< -o $@
 $(IB)/libhengevm.a: $(IOS_OBJ)
 	rm -f $@
-	xcrun --sdk iphoneos libtool -static -o $@ $(IOS_OBJ)
+	xcrun --sdk $(IOS_SDK_NAME) libtool -static -o $@ $(IOS_OBJ)
 # The translation layer (tl/) for the app's experimental Mac apps: its loader and disk-image reader, not the toy AppKit.
 TL_SRC = tl/loader/tl_loader.c tl/loader/tl_bundle.m tl/loader/tl_stubs.m tl/loader/tl_tlv.S tl/dmg/udif.c tl/dmg/volume.c tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c
 TL_IOS_OBJ = $(patsubst %,$(IB)/%.o,$(TL_SRC))
@@ -243,9 +249,34 @@ $(IB)/tl/shim/hk_symbols.o: $(IB)/tl/shim/hk_symbols.c
 	$(IOS_CC) -c $< -o $@
 $(IB)/libhengetl.a: $(TL_IOS_OBJ) $(TL_SHIM_IOS_OBJ) $(IB)/tl/shim/hk_symbols.o
 	rm -f $@
-	xcrun --sdk iphoneos libtool -static -o $@ $(TL_IOS_OBJ) $(TL_SHIM_IOS_OBJ) $(IB)/tl/shim/hk_symbols.o
+	xcrun --sdk $(IOS_SDK_NAME) libtool -static -o $@ $(TL_IOS_OBJ) $(TL_SHIM_IOS_OBJ) $(IB)/tl/shim/hk_symbols.o
 ios-lib: $(IB)/libhengevm.a $(IB)/libhengetl.a
 .PHONY: ios-lib
+
+# Link stand-ins for builds without the external dependencies: the iOS
+# Simulator, and a device checkout that has not run ios/scripts/fetch_deps.sh.
+$(IB)/stub-net.o: tools/netstub.c host/net_slirp.h host/install.h devices/virtio_usb.h devices/virtio_net.h core/machine.h
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) -c $< -o $@
+$(IB)/stub-rppairing.o: tools/rppairing_stub.c ios/Henge/Native/HuskRPPairing.h
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) -Iios/Henge/Native -c $< -o $@
+$(IB)/libhengerestore.a: $(IB)/stub-net.o
+	rm -f $@
+	xcrun --sdk $(IOS_SDK_NAME) ar rcs $@ $^
+$(IB)/libhusk_rppairing.a: $(IB)/stub-rppairing.o
+	rm -f $@
+	xcrun --sdk $(IOS_SDK_NAME) ar rcs $@ $^
+ios-sim-lib:
+	$(MAKE) ios-lib IOS_SDK_NAME=iphonesimulator IOS_STUBS=1 IB=build/ios-sim
+	$(MAKE) build/ios-sim/libhengerestore.a build/ios-sim/libhusk_rppairing.a IOS_SDK_NAME=iphonesimulator IOS_STUBS=1 IB=build/ios-sim
+	printf 'static int henge_stub_placeholder;\n' > build/ios-sim/stub.c
+	xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -c build/ios-sim/stub.c -o build/ios-sim/stub.o
+	for l in libslirp libglib-2.0 libintl libpcre2-8; do \
+	  rm -f build/ios-sim/$$l.a; \
+	  xcrun --sdk iphonesimulator ar rcs build/ios-sim/$$l.a build/ios-sim/stub.o; \
+	done
+.PHONY: ios-sim-lib
 
 # The app's glue to it (ios/Henge/Native/henge-tl.c) on the Mac: import a disk image, describe what it holds, run a program.
 $(B)/test_tl_glue: tests/test_tl_glue.c ios/Henge/Native/henge-tl.c $(TL_SRC) host/jit_region.c | $(B)
@@ -290,14 +321,13 @@ $(B)/tl-samples.dmg: tests/tl/exit3.c tl/tests/hello.c tl/tests/fnd.m tl/tests/s
 	major=$$(sw_vers -productVersion 2>/dev/null | cut -d. -f1); \
 	for maker in hdiutil diskutil; do \
 	  	for try in 1 2 3 4 5; do \
-	    	sudo hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
+	    	hdiutil detach "/Volumes/Henge Samples" -force >/dev/null 2>&1; \
     rm -f "$@"; \
     if [ "$$maker" = diskutil ]; then \
-      sudo diskutil image create from --volumeName "Henge Samples" --format UDZO "$(B)/tl-samples" "$@"; \
+      diskutil image create from --volumeName "Henge Samples" --format UDZO "$(B)/tl-samples" "$@"; \
     else \
-      sudo hdiutil create -srcfolder "$(B)/tl-samples" -volname "Henge Samples" -format UDZO "$@"; \
+      hdiutil create -srcfolder "$(B)/tl-samples" -volname "Henge Samples" -format UDZO "$@"; \
     fi; \
-    sudo chown "$$(id -u):$$(id -g)" "$@" 2>/dev/null || true; \
 	    if [ -s "$@" ]; then made=1; break; fi; \
 	    echo "error: $$maker could not make $(B)/tl-samples.dmg (try $$try of 3)" >&2; sleep 3; \
 	  done; \

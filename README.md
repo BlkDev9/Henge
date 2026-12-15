@@ -79,16 +79,25 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › Hen
 
 To use Henge, install the [latest release](https://github.com/Leviidev/Henge/releases). Every change lands on `main` as it's made, so `main` can be unfinished between releases.
 
-On a Mac with Xcode 27 or later and `xcodegen`. Henge takes StikJIT, on-device pairing, libslirp and glib from a built [Husk](https://github.com/Leviidev/Husk) checkout at `~/Documents/Coding/Husk` (set `HUSK` to use another path):
+On a Mac with Xcode 27 or later, clone the repository and open `Henge.xcworkspace` (or
+`ios/Henge.xcodeproj`). It builds and runs in the iOS Simulator with no other setup, and a
+device build also compiles from a fresh clone: until the optional prebuilt libraries below
+are fetched, a device build has stand-ins for the guest network, the installer and
+on-device pairing.
+
+For a complete device build, Henge takes on-device pairing, libslirp and glib from a built
+[Husk](https://github.com/Leviidev/Husk) checkout at `~/Documents/Coding/Husk` (set `HUSK`
+to use another path). StikJIT is vendored in `ios/vendor/StikJIT`. Building an IPA needs
+`xcodegen`:
 
 ```bash
 ios/scripts/fetch_deps.sh
-tools/build_ios_restore.sh
-make ios-lib
 ios/scripts/package_ipa.sh
 ```
 
 That produces `~/Desktop/Henge.ipa`, and `package_ipa.sh --trollstore` writes `Henge.tipa`.
+The Xcode pre-build phase builds the engine, the restore stack and the bundled Mac helpers
+itself (on a machine without `cmake`, libzip compiles directly from its vendored sources).
 
 `make` builds the engine for the Mac, `build/hengevm`, and `make test` runs its tests.
 

@@ -18,6 +18,7 @@
 		22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0824C7894FFD7D70B69158B /* ScrollWheel.swift */; };
 		29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */; };
 		2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */; };
+		2DCE4035F2161FCC37C61BD1 /* TouchBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96DB4CFD4CC68EC4F360C568 /* TouchBar.swift */; };
 		3501B6BD765E0A90F59CEB5D /* Entitlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9458546F575805B8B3BB8280 /* Entitlements.swift */; };
 		3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */; };
 		3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CF3B5232759C987D49B9BDA /* Theme.swift */; };
@@ -52,7 +53,6 @@
 		B26CDE7687F34B82593806CB /* RangedDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CD434100531EF349A2BE04 /* RangedDownload.swift */; };
 		B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17CD4DF57D36DE39932CF8E /* Autopilot.swift */; };
 		B56BEF86C1830D7A5D56BB25 /* HengeJITMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F35E08F8BCE86772834256F /* HengeJITMessages.swift */; };
-		B5A6170DBE48622D03886C8B /* StikJIT.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */; };
 		B6EBAD02CF88FA7A718D373B /* henge-vm.c in Sources */ = {isa = PBXBuildFile; fileRef = 2C267D27F802A9A83E5D624A /* henge-vm.c */; };
 		B7C30C15BC29844AED66F772 /* guest-audio-routing.sh in Resources */ = {isa = PBXBuildFile; fileRef = 49A947262979C3E8BD0FAC20 /* guest-audio-routing.sh */; };
 		C0C00E8EBEDE33490B794F85 /* JITNetworkAdvice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */; };
@@ -101,7 +101,6 @@
 		016E06DAE5CFA1025A1D045D /* HuskRPPairing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HuskRPPairing.h; sourceTree = "<group>"; };
 		027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITNetworkAdvice.swift; sourceTree = "<group>"; };
 		070B106508162613180EB014 /* Trackpad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Trackpad.swift; sourceTree = "<group>"; };
-		0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = StikJIT.xcframework; path = deps/StikJIT.xcframework; sourceTree = "<group>"; };
 		10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayRouter.swift; sourceTree = "<group>"; };
 		15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareShortcutMapper.swift; sourceTree = "<group>"; };
 		1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-ios-jit.c"; sourceTree = "<group>"; };
@@ -140,6 +139,7 @@
 		93FC6BFC875B3C0644CEEF53 /* NativeTouchSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTouchSurface.swift; sourceTree = "<group>"; };
 		9458546F575805B8B3BB8280 /* Entitlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Entitlements.swift; sourceTree = "<group>"; };
 		952173CFB0A57028E3626CD3 /* JITSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITSetupView.swift; sourceTree = "<group>"; };
+		96DB4CFD4CC68EC4F360C568 /* TouchBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchBar.swift; sourceTree = "<group>"; };
 		991FA32736D4B4085CD530EA /* RSDPortScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSDPortScanner.swift; sourceTree = "<group>"; };
 		9BE904F1491A24361E07A9B5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		9FBE31A47FC2AAF2CFF6FB38 /* NativeTouchSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTouchSession.swift; sourceTree = "<group>"; };
@@ -167,17 +167,6 @@
 		FC1806412328B2038D0D4428 /* JITSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITSetup.swift; sourceTree = "<group>"; };
 		FD58820C6C3DD406745C7C01 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
-
-/* Begin PBXFrameworksBuildPhase section */
-		BE72F4B4E8F2ED84A79129EB /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				B5A6170DBE48622D03886C8B /* StikJIT.xcframework in Frameworks */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		13A00D68459A08823C8FDCE6 /* Henge */ = {
@@ -220,14 +209,6 @@
 				69CA2EA2FD7E00A0A82B45C0 /* tcg-apple-jit.h */,
 			);
 			path = Native;
-			sourceTree = "<group>";
-		};
-		802DE5B153FEE5F2982A13AB /* Frameworks */ = {
-			isa = PBXGroup;
-			children = (
-				0C6AAC123C5AB95D9E565A91 /* StikJIT.xcframework */,
-			);
-			name = Frameworks;
 			sourceTree = "<group>";
 		};
 		9CDECB30F9419E802C22C6FC /* Henge */ = {
@@ -274,6 +255,7 @@
 				B0573A97D3E9B88296B09324 /* Sharing.swift */,
 				7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */,
 				6CF3B5232759C987D49B9BDA /* Theme.swift */,
+				96DB4CFD4CC68EC4F360C568 /* TouchBar.swift */,
 				070B106508162613180EB014 /* Trackpad.swift */,
 				D2D90A50D8A7FE29C1B15166 /* VolumeClicks.swift */,
 				FA15D647654125B58380BA4D /* JIT */,
@@ -318,7 +300,6 @@
 				9CDECB30F9419E802C22C6FC /* Henge */,
 				13A00D68459A08823C8FDCE6 /* Henge */,
 				ABF335388395951D16FB41EB /* HengeJITHelper */,
-				802DE5B153FEE5F2982A13AB /* Frameworks */,
 				261E779C2D0F6BCCA16F83BA /* Products */,
 			);
 			sourceTree = "<group>";
@@ -367,7 +348,6 @@
 			buildConfigurationList = 8A26098E12C034DC9B7ECA11 /* Build configuration list for PBXNativeTarget "HengeJITHelper" */;
 			buildPhases = (
 				212E83DD104D20B73D686E1B /* Sources */,
-				BE72F4B4E8F2ED84A79129EB /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -387,7 +367,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1600;
+				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					034ABC4C86AE5F2E461BEB3F = {
 						ProvisioningStyle = Automatic;
@@ -452,7 +432,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\ncd \"$SRCROOT/..\"\nunset SDKROOT IPHONEOS_DEPLOYMENT_TARGET\nmake ios-lib build/henge-agent.gz build/tl-samples.dmg build/henge-touch-agent.tar.gz\n./tools/build_ios_restore.sh\n";
+			shellScript = "set -e\ncd \"$SRCROOT/..\"\nzsh ios/scripts/build_engine.sh\n";
 		};
 		7F29BC259EDA1CAEBF9ED92A /* Embed StikJIT */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -471,7 +451,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nSRC=\"$SRCROOT/deps/StikJIT.xcframework/ios-arm64/StikJIT.framework\"\nDST=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/StikJIT.framework\"\nrm -rf \"$DST\"\nmkdir -p \"$(dirname \"$DST\")\"\nditto \"$SRC\" \"$DST\"\nrm -rf \"$DST/Headers\" \"$DST/Modules\"\nPLIST=\"$DST/Info.plist\"\nif [ ! -f \"$PLIST\" ]; then\n  plutil -create xml1 \"$PLIST\"\n  plutil -insert CFBundleIdentifier -string \"$PRODUCT_BUNDLE_IDENTIFIER.StikJIT\" \"$PLIST\"\n  plutil -insert CFBundleExecutable -string StikJIT \"$PLIST\"\n  plutil -insert CFBundleName -string StikJIT \"$PLIST\"\n  plutil -insert CFBundlePackageType -string FMWK \"$PLIST\"\n  plutil -insert CFBundleInfoDictionaryVersion -string 6.0 \"$PLIST\"\n  plutil -insert CFBundleShortVersionString -string 1.9.0 \"$PLIST\"\n  plutil -insert CFBundleVersion -string 1.9.0 \"$PLIST\"\n  plutil -insert MinimumOSVersion -string 17.4 \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms -array \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms.0 -string iPhoneOS \"$PLIST\"\nfi\nif [ -n \"$EXPANDED_CODE_SIGN_IDENTITY\" ] && [ \"$CODE_SIGNING_ALLOWED\" != \"NO\" ]; then\n  codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none \"$DST\"\nfi\n";
+			shellScript = "set -e\nif [ \"${PLATFORM_NAME:-iphoneos}\" = \"iphonesimulator\" ]; then\n  exit 0\nfi\nSRC=\"$SRCROOT/vendor/StikJIT/StikJIT.framework\"\nif [ ! -d \"$SRC\" ]; then\n  echo \"error: StikJIT.framework is missing at $SRC\" >&2\n  exit 1\nfi\nDST=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/StikJIT.framework\"\nrm -rf \"$DST\"\nmkdir -p \"$(dirname \"$DST\")\"\nditto \"$SRC\" \"$DST\"\nchmod +x \"$DST/StikJIT\"\nrm -rf \"$DST/Headers\" \"$DST/Modules\"\nPLIST=\"$DST/Info.plist\"\nif [ ! -f \"$PLIST\" ]; then\n  plutil -create xml1 \"$PLIST\"\n  plutil -insert CFBundleIdentifier -string \"$PRODUCT_BUNDLE_IDENTIFIER.StikJIT\" \"$PLIST\"\n  plutil -insert CFBundleExecutable -string StikJIT \"$PLIST\"\n  plutil -insert CFBundleName -string StikJIT \"$PLIST\"\n  plutil -insert CFBundlePackageType -string FMWK \"$PLIST\"\n  plutil -insert CFBundleInfoDictionaryVersion -string 6.0 \"$PLIST\"\n  plutil -insert CFBundleShortVersionString -string 1.9.0 \"$PLIST\"\n  plutil -insert CFBundleVersion -string 1.9.0 \"$PLIST\"\n  plutil -insert MinimumOSVersion -string 17.4 \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms -array \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms.0 -string iPhoneOS \"$PLIST\"\nfi\nif [ -n \"$EXPANDED_CODE_SIGN_IDENTITY\" ] && [ \"$CODE_SIGNING_ALLOWED\" != \"NO\" ]; then\n  codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none \"$DST\"\nfi\n";
 		};
 		F75A985658AC27F1FD5D7DF2 /* Bundle the Mac helper */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -490,7 +470,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\ncp \"$SRCROOT/../build/henge-agent.gz\" \"$SRCROOT/../build/henge-touch-agent.tar.gz\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/\"\nrm -f \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg\"\ncp -X \"$SRCROOT/../build/tl-samples.dmg\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tl-samples.dmg\"\n";
+			shellScript = "set -e\nDST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\ncp \"$SRCROOT/../build/henge-agent.gz\" \"$SRCROOT/../build/henge-touch-agent.tar.gz\" \"$DST/\"\nrm -f \"$DST/tl-samples.dmg\"\nif [ -f \"$SRCROOT/../build/tl-samples.dmg\" ]; then\n  cp -X \"$SRCROOT/../build/tl-samples.dmg\" \"$DST/tl-samples.dmg\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -555,6 +535,7 @@
 				1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */,
 				3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */,
 				3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */,
+				2DCE4035F2161FCC37C61BD1 /* TouchBar.swift in Sources */,
 				DAE4D44797FB6964F14E3534 /* Trackpad.swift in Sources */,
 				94655015B1D114710B0EBA7B /* VolumeClicks.swift in Sources */,
 				4BB8ADAB8EFB7213BEC61CF2 /* henge-brk.S in Sources */,
@@ -614,6 +595,7 @@
 				ENABLE_BITCODE = NO;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_OPTIMIZATION_LEVEL = 3;
@@ -644,7 +626,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
-					"\"deps\"",
+				);
+				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/vendor/StikJIT",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -655,6 +640,11 @@
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../../Frameworks",
+				);
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-framework",
+					StikJIT,
 				);
 				OTHER_SWIFT_FLAGS = (
 					"-Xcc",
@@ -692,6 +682,10 @@
 					"$(inherited)",
 					"$(SRCROOT)/../build/ios",
 					"$(SRCROOT)/deps/lib",
+				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../build/ios-sim",
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -746,7 +740,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
-					"\"deps\"",
+				);
+				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/vendor/StikJIT",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -757,6 +754,11 @@
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../../Frameworks",
+				);
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-framework",
+					StikJIT,
 				);
 				OTHER_SWIFT_FLAGS = (
 					"-Xcc",
@@ -794,6 +796,10 @@
 					"$(inherited)",
 					"$(SRCROOT)/../build/ios",
 					"$(SRCROOT)/deps/lib",
+				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../build/ios-sim",
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -881,6 +887,7 @@
 				ENABLE_BITCODE = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;

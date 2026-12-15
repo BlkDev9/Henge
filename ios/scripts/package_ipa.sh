@@ -11,7 +11,20 @@ TROLLSTORE=false
 [ "$1" = "--trollstore" ] && TROLLSTORE=true
 OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else (a trial build that must not replace the one on the Desktop)
 [ "$TROLLSTORE" = true ] && OUT="$HOME/Desktop/Henge.tipa"
-[ -d "$IOS/deps/StikJIT.xcframework" ] || "$IOS/scripts/fetch_deps.sh"
+# The full device build needs the prebuilt iOS libraries; a fresh clone builds
+# with stand-ins for them, but an IPA has to carry the real networking,
+# installer and pairing pieces.
+need_deps() {
+    for f in include/slirp/libslirp.h lib/libslirp.a lib/libglib-2.0.a lib/libintl.a lib/libpcre2-8.a lib/libhusk_rppairing.a; do
+        [ -f "$IOS/deps/$f" ] || return 1
+    done
+    return 0
+}
+need_deps || "$IOS/scripts/fetch_deps.sh"
+if ! need_deps; then
+    echo "==> ios/deps is incomplete; refusing to package without the full iOS dependencies" >&2
+    exit 1
+fi
 # A merge that kept both sides of a function, a case label or a property fails the build below at the
 # first copy, after everything before it has compiled. This lists every one of them in a second. It
 # exits non-zero, and set -e stops here: nothing is packaged from a tree that cannot compile.
