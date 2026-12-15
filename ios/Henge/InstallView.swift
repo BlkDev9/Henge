@@ -349,17 +349,24 @@ struct InstallView: View {
     }
 
     /// The mark at the end of a step's row: a tick once the step is behind, a turning
-    /// indicator while it is the stage, nothing ahead. One symbol whose name changes, so
-    /// the spinner gives way to the tick by the symbol replace rather than one view
-    /// leaving as the next arrives.
+    /// indicator while it is the stage, nothing ahead. On iOS 18 and later it is one symbol
+    /// whose name changes, so the spinner gives way to the tick by the symbol replace rather
+    /// than one view leaving as the next arrives, and turns by the rotate effect. iOS 17 has
+    /// neither (rotate is iOS 18's), so there it is the tick and the wheel as they were.
     @ViewBuilder private func stepMark(_ i: Int) -> some View {
-        if i <= stage {
-            Image(systemName: i < stage ? "checkmark" : "progress.indicator")
-                .font(.system(size: 15, weight: i < stage ? .bold : .regular))
-                .foregroundStyle(i < stage ? Desk.good : Desk.dim)
-                .symbolEffect(.rotate, options: .repeating, isActive: i == stage && !reduceMotion)
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+        if #available(iOS 18.0, *) {
+            if i <= stage {
+                Image(systemName: i < stage ? "checkmark" : "progress.indicator")
+                    .font(.system(size: 15, weight: i < stage ? .bold : .regular))
+                    .foregroundStyle(i < stage ? Desk.good : Desk.dim)
+                    .symbolEffect(.rotate, options: .repeating, isActive: i == stage && !reduceMotion)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+            }
+        } else if i < stage {
+            Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Desk.good)
+        } else if i == stage {
+            ProgressView().controlSize(.small)
         }
     }
 
