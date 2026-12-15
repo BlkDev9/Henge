@@ -41,15 +41,33 @@ struct InstallView: View {
                         // empty bar above it, so it starts at the same height on every page.
                         DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
                             .deskTitleBlur(active: active)
-                        switch installer.phase {
-                        case .idle: chooser
-                        case .checking:
-                            ProgressView("Preparing to install macOS…")
-                                .padding(20)
-                        case .downloading, .preparing, .installing: progress
-                        case .done(let text): finished(text)
-                        case .failed(let text): failed(text)
+                        // Each card settles into its place as the one before gives
+                        // way: pressing Install fades the choosing card out and settles
+                        // the install screen — with its steps — into place, a fade with a
+                        // small scale on the page's own spring, instead of the page
+                        // cutting over in one frame. The steps card is part of the
+                        // screen, so it settles with it.
+                        Group {
+                            switch installer.phase {
+                            case .idle:
+                                chooser
+                                    .transition(reduceMotion ? .opacity : .deskRise)
+                            case .checking:
+                                ProgressView("Preparing to install macOS…")
+                                    .padding(20)
+                                    .transition(reduceMotion ? .opacity : .deskRise)
+                            case .downloading, .preparing, .installing:
+                                progress
+                                    .transition(reduceMotion ? .opacity : .deskRise)
+                            case .done(let text):
+                                finished(text)
+                                    .transition(reduceMotion ? .opacity : .deskRise)
+                            case .failed(let text):
+                                failed(text)
+                                    .transition(reduceMotion ? .opacity : .deskRise)
+                            }
                         }
+                        .animation(reduceMotion ? nil : DeskMotion.appear, value: installer.phase)
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, Desk.pageTop) // the same title height as Home and Settings

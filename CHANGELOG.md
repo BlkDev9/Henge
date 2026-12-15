@@ -6,6 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Install page's cards settle into place as they change
+- Pressing Install cut the whole page over in one frame: the choosing card was gone and the
+  install screen, with its steps, was simply there. Each card now settles into its place as
+  the one before gives way — the choosing card fades out and the next fades and scales into
+  place on the page's own spring (`DeskMotion.appear`), a fade alone under Reduce Motion
+  (`AnyTransition.deskRise` in `ios/Henge/Theme.swift`). The checking, progress, done and
+  failed cards take the same settle (`ios/Henge/InstallView.swift`).
+- The settle is a small scale about the card's centre, not a slide: the offset from below
+  drew the card 16 points past the bottom of the place it was given, where the page clipped
+  it, so the bottom of the screen was missing for a moment — and from above did the same to
+  its top. Drawn smaller, the card stays inside its place on every side.
+
 ### With the Touch Bar on and no Guest Tools yet, the strip says so once a boot
 - The Touch Bar strip only ever drew a frame the guest helper sent, so a Mac without Henge
   Helper (or with an old one) showed nothing at all. Now, with the switch on and no strip

@@ -547,6 +547,31 @@ extension AnyTransition {
     static var deskTitle: AnyTransition {
         .modifier(active: DeskTitleBlur(active: false), identity: DeskTitleBlur(active: true))
     }
+
+    /// A card settling into its place as the one before it gives way: a fade with a small
+    /// scale, on the page's own settle (`DeskMotion.appear`). The card leaving goes with
+    /// a fade alone, so the page beneath it is never seen to slide out.
+    ///
+    /// Nothing is slid: an offset from below drew the card past the bottom of the place
+    /// it was given, where the page clips it — the bottom of the screen missing for a
+    /// moment — and an offset from above did the same to its top. Drawn smaller about
+    /// its centre, the card stays inside its place on every side.
+    static var deskRise: AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: DeskRise(active: true), identity: DeskRise(active: false)),
+            removal: .opacity)
+    }
+}
+
+/// One half of a card settling into its place: `active` is the hidden state — a little
+/// smaller and transparent — and identity the shown one.
+struct DeskRise: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(active ? 0 : 1)
+            .scaleEffect(active ? 0.96 : 1)
+    }
 }
 
 /// One half of the portrait tools' rise from behind the guest display: `active` is
