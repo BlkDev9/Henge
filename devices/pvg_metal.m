@@ -223,6 +223,13 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t layer_generation;
     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
+    /* The typing loupe's crop of the screen, drawn by the GPU straight from the scanout
+       into snapshot_tex (hv_pvg_metal_snapshot_region): region_pipe is published under
+       screen_lock when the screen's pipelines are built, and snapshot_tex is the w x h
+       picture kept for the next crop of the same size. */
+    id<MTLRenderPipelineState> region_pipe;
+    id<MTLTexture> snapshot_tex;
+    uint32_t snapshot_w, snapshot_h;
     id<MTLFunction> stand_in; /* computeStandIn */
     /* Compiled pipelines kept across sessions (pipelineState:descriptor:). iOS clears its own shader cache between
        launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
@@ -3444,10 +3451,19 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     "  if (mode == 1) c = select(1.055 * powr(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n"
     "  return float4(c, 1); }\n"
     "fragment float4 screen_cursor(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
-    "  return t.sample(s, v.uv); }\n";
+    "  return t.sample(s, v.uv); }\n"
+    /* A piece of the screen (uv: x, y, width, height, each a share of it) drawn into the
+       texture the crop reads, with the same half-float conversion as the screen itself. */
+    "vertex V screen_region_v(uint i [[vertex_id]], constant float4 &uv [[buffer(0)]]) {\n"
+    "  float2 c = float2(i & 1, (i >> 1) & 1);\n"
+    "  V o; o.at = float4(c * 2 - 1, 0, 1); o.uv = float2(uv.x + c.x * uv.z, uv.y + (1 - c.y) * uv.w); return o; }\n"
+    "fragment float4 screen_region(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant uint &mode [[buffer(0)]]) {\n"
+    "  float3 c = saturate(t.sample(s, v.uv).rgb);\n"
+    "  if (mode == 1) c = select(1.055 * powr(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n"
+    "  return float4(c, 1); }\n";
 
 - (BOOL)prepareScreenForLayer:(CAMetalLayer *)target {
-    if (!screen_pipe || !linear_pipe || !cursor_pipe) {
+    if (!screen_pipe || !linear_pipe || !cursor_pipe || !region_pipe) {
         NSError *err = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:screen_shaders options:nil error:&err];
         if (!lib) { [self complain:[NSString stringWithFormat:@"screen shaders: %@", err.localizedDescription]]; return NO; }
@@ -3458,6 +3474,10 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         screen_pipe = [device newRenderPipelineStateWithDescriptor:d error:&err];
         d.fragmentFunction = [lib newFunctionWithName:@"screen_linear"];
         linear_pipe = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        d.vertexFunction = [lib newFunctionWithName:@"screen_region_v"];
+        d.fragmentFunction = [lib newFunctionWithName:@"screen_region"];
+        id<MTLRenderPipelineState> region = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        d.vertexFunction = [lib newFunctionWithName:@"screen_v"];
         d.fragmentFunction = [lib newFunctionWithName:@"screen_cursor"];
         d.colorAttachments[0].blendingEnabled = YES;
         d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -3470,7 +3490,10 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         screen_sampler = [device newSamplerStateWithDescriptor:sd];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
         cursor_sampler = [device newSamplerStateWithDescriptor:sd];
-        if (!screen_pipe || !linear_pipe || !cursor_pipe || !screen_sampler || !cursor_sampler) { [self complain:[NSString stringWithFormat:@"screen pipelines: %@", err.localizedDescription]]; return NO; }
+        if (!screen_pipe || !linear_pipe || !cursor_pipe || !region || !screen_sampler || !cursor_sampler) { [self complain:[NSString stringWithFormat:@"screen pipelines: %@", err.localizedDescription]]; return NO; }
+        os_unfair_lock_lock(&screen_lock);
+        region_pipe = region; /* the loupe's crop reads it from the app's own thread */
+        os_unfair_lock_unlock(&screen_lock);
     }
     // Pipelines are shared, but a newly connected monitor has a fresh layer.
     if (prepared_layer != target) {
@@ -4012,6 +4035,9 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->planar = nil;
             r->screen_tex = nil;
             r->cursor_tex = nil;
+            r->region_pipe = nil;
+            r->snapshot_tex = nil;
+            r->snapshot_w = r->snapshot_h = 0;
             r->last_cb = nil;
             r->readback = r->test_readback = nil;
             free(r->frame); r->frame = NULL;
@@ -4234,10 +4260,18 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
 }
 
 /* A crop of what the display shows: the screen rectangle rx, ry, rw, rh (each a share of
-   the screen, 0..1) drawn into a w x h BGRA picture with no padding, four samples to a
-   pixel. The typing loupe's own snapshot: it reads only the piece of the screen the
-   loupe shows, at the size the loupe draws it, so text is sharp instead of being cropped
-   out of a thumbnail of the whole screen. */
+   the screen, 0..1) drawn into a w x h BGRA picture with no padding. The typing loupe's
+   own snapshot: it reads only the piece of the screen the loupe shows, at the size the
+   loupe draws it, so text is sharp instead of being cropped out of a thumbnail of the
+   whole screen.
+
+   The piece is drawn by the GPU, on the display's own queue, and not read out of the
+   surface's memory by the CPU: the guest's GPU is drawing its next frame into that same
+   memory, and a CPU read that catches a frame half drawn tears the picture -- the flicker
+   the loupe showed on the surfaces that move. Committed after the frames already on the
+   queue, this crop reads the last whole frame, and its linear sampler averages the piece
+   into the loupe's pixels instead of picking at them. -1 where there is no screen, or the
+   screen is not prepared to be drawn yet: the loupe then keeps the picture it has. */
 int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h,
                                  double rx, double ry, double rw, double rh) {
     if (!m || !bgra || !w || !h) return -1;
@@ -4253,36 +4287,41 @@ int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint3
     BOOL half = r->screen_half, shown = r->cursor_shown;
     uint32_t W = r->screen_w, H = r->screen_h, cw0 = r->cursor_w, ch0 = r->cursor_h;
     int hx = r->cursor_hot_x, hy = r->cursor_hot_y;
-    os_unfair_lock_unlock(&r->screen_lock);
-    id<MTLBuffer> buffer = tex.buffer;
-    if (!buffer || !W || !H || buffer.storageMode == MTLStorageModePrivate) return -1;
-    const uint8_t *base = (const uint8_t *)buffer.contents + tex.bufferOffset;
-    size_t row = tex.bufferBytesPerRow;
-    const uint8_t *lut = half ? half_to_byte() : NULL;
-    for (uint32_t y = 0; y < h; y++) {
-        uint8_t *out = bgra + (size_t)y * w * 4;
-        uint64_t sy0 = (uint64_t)((ry + ((y + 0.25) / h) * rh) * H);
-        uint64_t sy1 = (uint64_t)((ry + ((y + 0.75) / h) * rh) * H);
-        const uint8_t *rows[2] = {base + (sy0 < H ? sy0 : H - 1) * row, base + (sy1 < H ? sy1 : H - 1) * row};
-        for (uint32_t x = 0; x < w; x++, out += 4) {
-            uint32_t sum[3] = {0, 0, 0};
-            uint64_t sx0 = (uint64_t)((rx + ((x + 0.25) / w) * rw) * W);
-            uint64_t sx1 = (uint64_t)((rx + ((x + 0.75) / w) * rw) * W);
-            size_t cols[2] = {sx0 < W ? sx0 : W - 1, sx1 < W ? sx1 : W - 1};
-            for (uint32_t k = 0; k < 4; k++) {
-                size_t sx = cols[k & 1];
-                const uint8_t *src = rows[k >> 1];
-                if (!half) {
-                    for (int c = 0; c < 3; c++) sum[c] += src[sx * 4 + c];
-                    continue;
-                }
-                const uint16_t *p = (const uint16_t *)(src + sx * 8);
-                for (int c = 0; c < 3; c++) sum[2 - c] += lut[p[c]];
-            }
-            for (int c = 0; c < 3; c++) out[c] = (uint8_t)((sum[c] + 2) / 4);
-            out[3] = 255;
+    id<MTLRenderPipelineState> pipe = r->region_pipe;
+    id<MTLSamplerState> sampler = r->screen_sampler;
+    id<MTLTexture> dst = nil;
+    if (tex && pipe && sampler) {
+        if (r->snapshot_w != w || r->snapshot_h != h || !r->snapshot_tex) {
+            MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:w height:h mipmapped:NO];
+            t.storageMode = MTLStorageModeShared;
+            t.usage = MTLTextureUsageRenderTarget;
+            r->snapshot_tex = [r->device newTextureWithDescriptor:t];
+            r->snapshot_w = r->snapshot_tex ? w : 0, r->snapshot_h = r->snapshot_tex ? h : 0;
         }
+        dst = r->snapshot_tex;
     }
+    os_unfair_lock_unlock(&r->screen_lock);
+    if (!tex || !W || !H || !dst) return -1;
+    float uv[4] = {(float)rx, (float)ry, (float)rw, (float)rh};
+    uint32_t mode = half ? (uint32_t)hv_half_mode_get() : 0;
+    id<MTLCommandBuffer> cb = [r->queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = dst;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:pipe];
+    [e setVertexBytes:uv length:sizeof uv atIndex:0];
+    [e setFragmentTexture:tex atIndex:0];
+    [e setFragmentSamplerState:sampler atIndex:0];
+    [e setFragmentBytes:&mode length:sizeof mode atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) return -1;
+    [dst getBytes:bgra bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
     const uint8_t *page = hv_pvg_lite_display_page(r->lite);
     uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
     if (ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {

@@ -24,13 +24,25 @@ struct Trackpad: UIViewRepresentable {
     /// taken over this rect, not over the view: over the view, a tap lands offset by the
     /// letterbox border (and scaled wrong in zoom).
     var imageRect: CGRect? = nil
+    /// Whether a finger on the screen reaches the Mac: the keyboard is up (the typing
+    /// loupe is what the screen is for then), and until it goes the pad takes no
+    /// touches — a thumb resting on the screen must not move the Mac's pointer under
+    /// the loupe. See Surface.acceptsTouches.
+    var acceptsTouches: Bool = true
 
     func makeUIView(context: Context) -> Surface { Surface() }
-    func updateUIView(_ view: Surface, context: Context) { view.imageRect = imageRect }
+    func updateUIView(_ view: Surface, context: Context) {
+        view.imageRect = imageRect
+        view.acceptsTouches = acceptsTouches
+    }
 
     final class Surface: UIView, UIPointerInteractionDelegate {
         /// Set from the representable on every update; see Trackpad.imageRect.
         var imageRect: CGRect?
+        /// Set from the representable on every update; see Trackpad.acceptsTouches.
+        var acceptsTouches = true {
+            didSet { if !acceptsTouches { releaseFingers() } }
+        }
         /// The emulated pad's sensor, in the Magic Trackpad 2's own units.
         private static let sensorW: Int32 = 8134
         private static let sensorH: Int32 = 5206
@@ -137,6 +149,7 @@ struct Trackpad: UIViewRepresentable {
         private static func ms(_ t: TimeInterval) -> UInt32 { UInt32(truncatingIfNeeded: Int(t * 1000)) }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard acceptsTouches else { return }
             let touches = touches.filter { $0.type != .indirectPointer }
             guard !touches.isEmpty else { return }
             if fingers.isEmpty {
@@ -183,6 +196,8 @@ struct Trackpad: UIViewRepresentable {
             let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
             /* A drag with the iPad's own pointer, while it isn't locked: the Mac's pointer follows it. */
             if let t = touches.first(where: { $0.type == .indirectPointer }) { AbsolutePointer.move(to: t.location(in: nil)) }
+            /* The keyboard is up: no finger reaches the Mac until it goes. */
+            guard acceptsTouches else { return }
             /* Two fingers on the touch screen scroll the Mac; one finger points. */
             if MacPointer.current == .touchscreen, fingers.count >= 2, scrollIfNeeded() { return }
             for t in touches where t.type != .indirectPointer {
@@ -263,6 +278,26 @@ struct Trackpad: UIViewRepresentable {
         private func cancelHold() {
             holdTimer?.invalidate()
             holdTimer = nil
+        }
+
+        /// Lets go of every finger the Mac still sees, and of a held button: a finger
+        /// that is down when the keyboard comes up must not leave a contact held in the
+        /// guest (or a drag stuck down), and the fingers it moved are no longer its.
+        private func releaseFingers() {
+            guard !fingers.isEmpty || holding else { return }
+            let ts = Self.ms(fingers.map(\.touch.timestamp).max() ?? 0)
+            for finger in fingers { henge_vm_touch(finger.id, 2, 0, 0, ts) }
+            if !fingers.isEmpty { henge_vm_touch_frame(ts) }
+            for finger in fingers { freeIds.insert(finger.id) }
+            fingers.removeAll()
+            if holding {
+                holding = false
+                henge_vm_mouse_button(0, 0)
+            }
+            cancelHold()
+            scrolling = false
+            centroid = nil
+            scrollLeftover = .zero
         }
     }
 }

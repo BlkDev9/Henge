@@ -55,6 +55,9 @@ struct SessionView: View {
 
     @State private var typing = false
     @State private var isPortrait = false
+    /// The window's size (the `full` the layout is built from), kept for the typing loupe's
+    /// capture, which runs its own way and has no layout beside it.
+    @State private var fullSize = CGSize.zero
     /// The keyboard is up because a text field in the Mac took the text, not because the person
     /// pressed the button: only that one goes away by itself when the field lets go.
     @State private var typingFromFocus = false
@@ -171,14 +174,16 @@ struct SessionView: View {
                         Group {
                             if nativeTouch.ready && !display.isExternal {
                                 NativeTouchSurface(imageRect: layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY),
-                                                   revealsControls: controlsHidden)
+                                                   revealsControls: controlsHidden,
+                                                   acceptsTouches: !typing)
                             } else {
                                 /* The touch screen's range is the visible screen inside the
                                    full-window touch view (imageRect, as the native touch
                                    surface above gets it), not the view itself: over the view
                                    a tap lands offset by the letterbox border. */
                                 Trackpad(imageRect: layout.fillsPhone
-                                    ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil)
+                                    ? layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY) : nil,
+                                    acceptsTouches: !typing)
                             }
                         }
                         .frame(width: layout.touch.width, height: layout.touch.height)
@@ -273,12 +278,16 @@ struct SessionView: View {
             }
             .onAppear {
                 shown = layout.shown
+                fullSize = full
                 isPortrait = full.width <= full.height
                 AbsolutePointer.screen = display.isExternal ? nil : layout.screen
                 TouchBarRelay.shared.bootStarted()
                 TouchBarRelay.shared.setWanted(touchBarOn)
             }
-            .onChange(of: full) { _ in isPortrait = full.width <= full.height }
+            .onChange(of: full) { _ in
+                fullSize = full
+                isPortrait = full.width <= full.height
+            }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
             .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
@@ -1029,24 +1038,27 @@ struct SessionView: View {
     /// after the pointer stays in the picture.
     private static let loupeShare = CGSize(width: 0.28, height: 0.28)
 
+    /// The loupe's width: half the screen across (or as much of its height as the
+    /// loupe's shape fits), a lot bigger than the 220 points it was, and the same in the
+    /// loupe and in its capture.
+    private static func loupeWidth(full: CGSize, aspect: CGFloat) -> CGFloat {
+        max(200, min(full.width, full.height * aspect) * 0.5)
+    }
+
     /// The zoom popup's shape again, turned inside out: the map showed the whole screen
     /// small, with the zoomed view marked on it; this shows a zoomed piece large, with
-    /// nothing marked — the piece is the point. It sits where the map sits, and it goes
-    /// when the keyboard goes (`.onChange(of: loupeActive)` stops its capture, and
-    /// `typing` going false takes the view with it), so the two never stand together:
-    /// zooming in hides the loupe, and the map takes the corner.
+    /// nothing marked — the piece is the point. It sits in the middle of the screen,
+    /// centred in the part the keyboard leaves so the whole of it stays above the
+    /// keyboard, and it goes when the keyboard goes (`.onChange(of: loupeActive)`
+    /// stops its capture, and `typing` going false takes the view with it), so the two
+    /// never stand together: zooming in hides the loupe, and the map takes the corner.
     @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
         if loupeActive, loupeKnown, let loupeImage {
-            let width: CGFloat = layout.fillsPhone ? 220 : 200
+            let width = Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect)
             let height = width / mac.aspect
             ZStack(alignment: .topLeading) {
                 Color.black
                 Image(uiImage: loupeImage).resizable().interpolation(.high)
-                // A hairline ring at the centre: where the pointer the piece is centred
-                // on sits, so the eye lands on the caret and not on the middle of the box.
-                Circle().stroke(Color.white.opacity(0.55), lineWidth: 1)
-                    .frame(width: 18, height: 18)
-                    .position(x: width / 2, y: height / 2)
             }
             .frame(width: width, height: height)
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -1055,27 +1067,26 @@ struct SessionView: View {
             }
             .padding(3)
             .deskGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .position(x: layout.touch.width - width / 2 - 15, y: layout.insets.top + height / 2 + 20)
+            .position(x: layout.touch.midX,
+                      y: layout.insets.top + (layout.touch.height - layout.insets.top - layout.insets.bottom) / 2)
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
             .allowsHitTesting(false)
         }
     }
 
     /// The loupe's picture, kept fresh while the keyboard is up: the piece of the Mac's
-    /// screen around its pointer, sampled straight from that piece of the screen at the
-    /// size the loupe draws it, and refreshed when the guest draws a new frame or the
-    /// pointer moves, so what is being typed shows as it is typed and not a frame
-    /// behind. Reading the region itself — rather than cropping the map's 224-wide
-    /// thumbnail of the whole screen, which stretched a 60-pixel crop across the popup —
-    /// is what keeps the typed text sharp. The region is the same share of the screen
-    /// the crop was, so a snapshot still costs about what the map's thumbnail does; the
-    /// loupe only runs while typing, on a 33 ms tick, and a snapshot that fails (nothing
-    /// drawn yet) leaves the last picture standing rather than blanking the popup.
+    /// screen around its pointer, drawn straight from that piece of the screen at the
+    /// size the loupe draws it, so what is being typed shows as it is typed and stays
+    /// sharp. The picture is taken again when the guest has drawn a new frame or the
+    /// pointer has moved — a still screen costs nothing — and the GPU draws it
+    /// (`hv_pvg_metal_snapshot_region`), so a frame is never caught half drawn: that
+    /// tearing was the flicker the loupe showed on the surfaces that move. The region
+    /// is the same share of the screen the crop was; the loupe only runs while typing,
+    /// on a 33 ms tick, and a snapshot that fails (nothing drawn yet) leaves the last
+    /// picture standing rather than blanking the popup.
     private func followTypingLoupe() async {
-        // The loupe is 220 points wide wherever it is up (landscape), drawn at the screen's
-        // own scale, so the region is sampled at that many pixels and stays sharp.
-        let width = max(1, Int((220 * displayScale).rounded()))
-        let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
+        var frames = henge_vm_gpu_frames()
+        var havePicture = false
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
@@ -1087,14 +1098,27 @@ struct SessionView: View {
                 // The loupe must be visible while typing even before the Mac has
                 // reported a pointer; it then looks at the middle of the screen.
                 if !loupeKnown { loupeKnown = true }
-                if havePointer { loupeKnown = true; if centre != loupeCentre { loupeCentre = centre } }
-                // A fresh snapshot every tick keeps the typed text live instead of
-                // a frozen frame whose colours still drift with the guest.
-                let region = CGRect(x: loupeCentre.x - Self.loupeShare.width / 2,
-                                    y: loupeCentre.y - Self.loupeShare.height / 2,
-                                    width: Self.loupeShare.width, height: Self.loupeShare.height)
-                if let image = MacPreview.capture(region: region, width: width, height: height) {
-                    loupeImage = UIImage(cgImage: image)
+                let moved = havePointer && centre != loupeCentre
+                if havePointer { loupeKnown = true; if moved { loupeCentre = centre } }
+                let drawn = henge_vm_gpu_frames()
+                if !havePicture || moved || drawn != frames {
+                    frames = drawn
+                    // The loupe is drawn at the screen's own scale, so the region is
+                    // sampled at that many pixels and stays sharp.
+                    let width = max(1, Int((Self.loupeWidth(full: fullSize, aspect: mac.aspect) * displayScale).rounded()))
+                    let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
+                    let region = CGRect(x: loupeCentre.x - Self.loupeShare.width / 2,
+                                        y: loupeCentre.y - Self.loupeShare.height / 2,
+                                        width: Self.loupeShare.width, height: Self.loupeShare.height)
+                    // Off the main thread: the crop waits for the GPU's frame, and the
+                    // keyboard must not wait with it.
+                    let image = await Task.detached(priority: .userInitiated) {
+                        MacPreview.capture(region: region, width: width, height: height)
+                    }.value
+                    if let image {
+                        loupeImage = UIImage(cgImage: image)
+                        havePicture = true
+                    }
                 }
             }
             try? await Task.sleep(for: .milliseconds(33))

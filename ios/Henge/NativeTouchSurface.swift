@@ -6,9 +6,15 @@ import UIKit
 struct NativeTouchSurface: UIViewRepresentable {
     let imageRect: CGRect
     let revealsControls: Bool
+    /// Whether a finger on the screen reaches the Mac: the keyboard is up (the typing
+    /// loupe is what the screen is for then), and until it goes the screen takes no
+    /// touches — a thumb resting on it must not move the Mac's pointer under the loupe.
+    let acceptsTouches: Bool
 
     func makeUIView(context: Context) -> Surface { Surface() }
-    func updateUIView(_ view: Surface, context: Context) { view.configure(imageRect, revealsControls: revealsControls) }
+    func updateUIView(_ view: Surface, context: Context) {
+        view.configure(imageRect, revealsControls: revealsControls, acceptsTouches: acceptsTouches)
+    }
     static func dismantleUIView(_ view: Surface, coordinator: ()) { view.cancel() }
 
     final class Surface: UIView {
@@ -24,6 +30,8 @@ struct NativeTouchSurface: UIViewRepresentable {
         private var heartbeat: Timer?
         private var waitForLift = false
         private var held = Set<UITouch>()
+        /// Set from the representable on every update; see NativeTouchSurface.acceptsTouches.
+        private var acceptsTouches = true
         /// A later finger reports where the first one is while this is a tap: the
         /// guest's pointer must not jump to it, and the two-finger tap still reads
         /// as two fingers, side by side at the spot the first planted. Travel past
@@ -45,9 +53,12 @@ struct NativeTouchSurface: UIViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError("made in code") }
 
-        func configure(_ rect: CGRect, revealsControls: Bool) {
-            if controlsTap.isEnabled != revealsControls {
-                controlsTap.isEnabled = revealsControls
+        func configure(_ rect: CGRect, revealsControls: Bool, acceptsTouches: Bool) {
+            self.acceptsTouches = acceptsTouches
+            if !acceptsTouches && !fingers.isEmpty { cancel() }
+            /* Four fingers bring the controls back only while the screen takes touches. */
+            if controlsTap.isEnabled != (revealsControls && acceptsTouches) {
+                controlsTap.isEnabled = revealsControls && acceptsTouches
             }
             if imageRect != rect {
                 cancel()
@@ -90,6 +101,7 @@ struct NativeTouchSurface: UIViewRepresentable {
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard acceptsTouches else { return }
             let direct = touches.filter { $0.type == .direct }
             held.formUnion(direct)
             guard !waitForLift, hv_native_touch_status() == 2 else { waitForLift = true; return }
@@ -104,7 +116,7 @@ struct NativeTouchSurface: UIViewRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard !waitForLift else { return }
+            guard acceptsTouches, !waitForLift else { return }
             for index in fingers.indices where touches.contains(fingers[index].touch) {
                 fingers[index].point = fingers[index].touch.location(in: self)
                 let dx = fingers[index].point.x - fingers[index].start.x
