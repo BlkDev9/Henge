@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Building a surface off the frame path no longer brings a let-go surface back
+- `HV_PVG_PRESENT_ASYNC` is off again by default (engine and Settings > Performance >
+  Engine settings): it is the surface option that kept macOS 14 in a bootloop and sent
+  macOS 27 to Recovery. The build runs on its own queue, and its insert into the `surfaces`
+  table did not check that the guest still had the mapping: an unmap that happened while
+  the surface was building only removed its pending key, and the build then inserted the
+  dead surface under the mapping id anyway. When the guest gave that id to a new surface,
+  the old surface (its pages and its size) is what drew and showed, so the GPU wrote over
+  guest pages the Mac had already freed (`devices/pvg_metal.m`).
+- Each deferral now carries a token in `surface_pending`; an unmap, or a later deferral of
+  the same id, drops it, and a build whose token is gone is dropped instead of inserted.
+  When the mapping is still the one the guest is showing, the swap is applied as the build
+  lands (`showOnLayer:`) rather than `screenChanged` doing nothing before the first frame
+  has a texture. The pool, its counters and the complaint list are locked (the build queue
+  and the worker both touch them), the build queue is drained before teardown clears the
+  tables, and the build runs in `@try` like the worker's. The surface pool and the 50 ms
+  page check are unchanged and stay on.
+- Turn `HV_PVG_PRESENT_ASYNC` on again to try it; it has not booted a Mac here.
+
 ### What is being typed shows big while the keyboard is up
 - While the on-screen keyboard is up, the corner popup that showed the zoom map now shows
   a magnified piece of the Mac's screen around its pointer instead, so the text in the

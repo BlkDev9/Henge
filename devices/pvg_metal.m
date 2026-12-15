@@ -246,7 +246,12 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     _Atomic uint64_t gpu_frames;
     dispatch_queue_t presenter;
     dispatch_queue_t buildq; /* HV_PVG_PRESENT_ASYNC: a new surface's first build, off the worker */
-    NSMutableSet<NSNumber *> *surface_pending; /* swaps deferred for it; worker only */
+    /* Swaps deferred for it, by mapping to the deferral's token: unmap or a later deferral of the same id
+       drops it, and a build whose token is gone is not inserted (worker only). */
+    NSMutableDictionary<NSNumber *, NSNumber *> *surface_pending;
+    uint64_t surface_seq; /* worker only: the last token given to a deferred build */
+    /* The pool, its counters and the complaint list: the build queue touches them too. */
+    os_unfair_lock surface_lock;
     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
     id<MTLTexture> screen_tex;
     BOOL screen_half, screen_dirty, presenter_running;
@@ -407,13 +412,15 @@ static BOOL page_check_due(HvObject *o, double *when) {
    the window's scattered pages, a thousand remaps on the worker that also draws). The build runs on a queue of
    its own and the swap is applied when it is done: the frame showing stays one frame longer, and the worker
    keeps drawing. Only plain (one-plane) surfaces defer; a planar surface's build touches tables the worker owns.
-   On unless asked: HV_PVG_PRESENT_ASYNC=0 turns it off. */
+   Off unless asked: it kept a surface the guest had unmapped while it was building, and the next surface to get
+   that mapping id drew over the dead surface's pages (macOS 14 bootlooped, macOS 27 went to Recovery). The
+   insert is cancelled now; HV_PVG_PRESENT_ASYNC=1 turns it on. */
 static int present_async_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load(&on);
     if (v < 0) {
         const char *e = getenv("HV_PVG_PRESENT_ASYNC");
-        v = !e || !*e || strcmp(e, "0") != 0;
+        v = e && *e && strcmp(e, "0") != 0;
         atomic_store(&on, v);
     }
     return v;
@@ -744,9 +751,11 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 @implementation HvReplay
 
 - (void)complain:(NSString *)what {
-    if ([complaints containsObject:what]) return;
-    [complaints addObject:what];
-    fprintf(stderr, "hengevm: pvg-metal: %s\n", what.UTF8String);
+    os_unfair_lock_lock(&surface_lock);
+    BOOL seen = [complaints containsObject:what];
+    if (!seen) [complaints addObject:what];
+    os_unfair_lock_unlock(&surface_lock);
+    if (!seen) fprintf(stderr, "hengevm: pvg-metal: %s\n", what.UTF8String);
 }
 
 /* A kernel that does nothing. Metal's deserializer aborts the whole app when a compute pipeline's function is nil, which
@@ -1609,6 +1618,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         else if (s->pages) memcpy(e->page_list, s->pages, n * sizeof *e->page_list);
         else { free(e->page_list); return; }
     }
+    os_unfair_lock_lock(&surface_lock);
     if (!surface_pool) surface_pool = [NSMutableArray new];
     [surface_pool addObject:e];
     surface_pool_bytes += e->length;
@@ -1617,6 +1627,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         surface_pool_bytes -= ((HvSurfacePoolEntry *)surface_pool[0])->length;
         [surface_pool removeObjectAtIndex:0];
     }
+    os_unfair_lock_unlock(&surface_lock);
 }
 
 /* A mapping for a new surface that is the same buffer as one the guest let go: same page list, same shape.
@@ -1624,7 +1635,9 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
    handed back while the GPU may still be reading it. */
 - (id<MTLBuffer>)takePooledSurfaceBuffer:(const uint32_t *)pages count:(uint32_t)n length:(uint64_t)length first:(uint32_t)first
                                      row:(uint64_t)row w:(uint32_t)w h:(uint32_t)h fourcc:(uint32_t)fourcc {
-    if (!surface_pool_on() || !surface_pool.count) return nil;
+    if (!surface_pool_on()) return nil;
+    id<MTLBuffer> taken = nil;
+    os_unfair_lock_lock(&surface_lock);
     for (NSUInteger k = 0; k < surface_pool.count; k++) {
         HvSurfacePoolEntry *e = surface_pool[k];
         if (e->length != length || e->npages != n || e->first != first || e->row != row || e->w != w || e->h != h ||
@@ -1634,14 +1647,15 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         /* Not handed back while the GPU may still be reading it (a buffer the guest let go of can still be in a
            command buffer committed over it at that moment). */
         if (e->fence && e->fence.status < MTLCommandBufferStatusCompleted) continue;
-        id<MTLBuffer> buffer = e->buffer;
+        taken = e->buffer;
         e->buffer = nil; /* leaves the pool with nothing to free but its own list */
         surface_pool_bytes -= e->length;
         [surface_pool removeObjectAtIndex:k];
         surface_pool_hits++;
-        return buffer;
+        break;
     }
-    return nil;
+    os_unfair_lock_unlock(&surface_lock);
+    return taken;
 }
 
 /* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes).
@@ -1705,7 +1719,10 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         surface->object = pooled;
         surface->mapping_in_buffer = YES;
         surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
-        surface_time += now_seconds() - t0, surface_setups++;
+        double dt = now_seconds() - t0;
+        os_unfair_lock_lock(&surface_lock);
+        surface_time += dt, surface_setups++;
+        os_unfair_lock_unlock(&surface_lock);
         return surface;
     }
     if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
@@ -1723,7 +1740,6 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     uint32_t first_page = pages[0] & ~1u; /* planar_want names it, so read it before anything touches the list */
     uint64_t remaps_made = 0;
     map_surface_pages(lite, base, pages, n, &remaps_made);
-    surface_remaps += remaps_made;
     /* Kept on the surface: a parked mapping is matched against a new description's page list (parkSurface). */
     surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
     pages = NULL;
@@ -1749,8 +1765,11 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         if (copy_all || !surface->mapping_in_buffer) [self newIOSurface:surface mapping:mapping];
     }
     fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
-        surface_time += now_seconds() - t0, surface_setups++;
-        return surface;
+    double dt = now_seconds() - t0;
+    os_unfair_lock_lock(&surface_lock);
+    surface_time += dt, surface_setups++, surface_remaps += remaps_made;
+    os_unfair_lock_unlock(&surface_lock);
+    return surface;
 }
 
 /* The worker-side create: builds (or takes from the pool) and owns the surfaces table. */
@@ -1762,23 +1781,34 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
 
 /* HV_PVG_PRESENT_ASYNC: build this surface on the build queue and apply the swap then. The deferral is decided
    and recorded here, on the worker, so unmap can cancel it and no one builds the same mapping twice into the
-   table; the build itself touches only its own object. */
+   table; the build itself touches only its own object. Each deferral has a token: unmap, or a later deferral of
+   the same mapping id, drops it, and a build whose token is no longer in the table is dropped instead of
+   inserted, so a surface the guest let go cannot come back under an id it has since given to another surface.
+   When the mapping is still the one the guest is showing, the swap is applied as the build lands. */
 - (void)deferSurface:(uint64_t)mapping {
-    if (!surface_pending) surface_pending = [NSMutableSet new];
+    if (!surface_pending) surface_pending = [NSMutableDictionary new];
     NSNumber *key = @(mapping);
-    if ([surface_pending containsObject:key]) return;
-    [surface_pending addObject:key];
+    if (surface_pending[key]) return;
+    NSNumber *token = @(++surface_seq);
+    surface_pending[key] = token;
+    os_unfair_lock_lock(&surface_lock);
     surface_defers++;
+    os_unfair_lock_unlock(&surface_lock);
     dispatch_async(buildq, ^{
         if (atomic_load(&stopping)) return;
         @autoreleasepool {
-            HvObject *s = [self buildSurfaceNoStore:mapping];
+            HvObject *s = nil;
+            @try {
+                s = [self buildSurfaceNoStore:mapping];
+            } @catch (NSException *x) {
+                [self complain:[NSString stringWithFormat:@"surface %llu (deferred): %@", mapping, x.reason]];
+            }
             dispatch_async(self->worker, ^{
-                [self->surface_pending removeObject:key];
-                if (!s || atomic_load(&stopping)) return;
-                if (self->surfaces[key]) return; /* the worker built it meanwhile for drawing */
-                self->surfaces[key] = s;
-                [self screenChanged];
+                BOOL current = [self->surface_pending[key] isEqual:token];
+                if (current) [self->surface_pending removeObjectForKey:key];
+                if (!current || !s || atomic_load(&stopping)) return;
+                if (!self->surfaces[key]) self->surfaces[key] = s;
+                if (self->on_screen == mapping) [self showOnLayer:mapping];
             });
         }
     });
@@ -3240,14 +3270,19 @@ typedef struct {
     if (++execs % 2000 == 0) {
         static double t0;
         if (!t0) t0 = now_seconds();
+        os_unfair_lock_lock(&surface_lock);
+        double setup_time = surface_time;
+        uint64_t setups = surface_setups, setup_remaps = surface_remaps, pool_hits = surface_pool_hits, defers = surface_defers;
+        surface_time = 0;
+        surface_setups = surface_remaps = surface_pool_hits = surface_defers = 0;
+        os_unfair_lock_unlock(&surface_lock);
         fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu, pooled %llu, deferred %llu)\n",
                 (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
                 (unsigned long long)remaps, (unsigned long long)row_handbacks, (unsigned long long)row_uploads,
                 (unsigned long long)surfaces_mapped, now_seconds() - t0, encode_time, gpu_wait_time,
-                surface_time, (unsigned long long)surface_setups, (unsigned long long)surface_remaps,
-                (unsigned long long)surface_pool_hits, (unsigned long long)surface_defers);
-        encode_time = gpu_wait_time = surface_time = 0;
-        surface_setups = surface_remaps = surface_pool_hits = surface_defers = 0;
+                setup_time, (unsigned long long)setups, (unsigned long long)setup_remaps,
+                (unsigned long long)pool_hits, (unsigned long long)defers);
+        encode_time = gpu_wait_time = 0;
     }
     return YES;
 }
@@ -3891,6 +3926,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->buildq = dispatch_queue_create("hengevm.surface-build", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
+        r->surface_lock = OS_UNFAIR_LOCK_INIT;
         r->tasks = [NSMutableDictionary new];
         r->mapped_textures = [NSMutableDictionary new];
         r->surfaces = [NSMutableDictionary new];
@@ -3927,6 +3963,9 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
     @autoreleasepool {
         HvReplay *r = CFBridgingRelease(m);
         atomic_store(&r->stopping, 1);
+        /* Let a surface build already running on its own queue finish before the worker's tables go: it reads
+           the guest's tables and queues its insert on the worker when it is done. */
+        dispatch_sync(r->buildq, ^{});
         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
         os_unfair_lock_lock(&r->screen_lock);
@@ -4094,7 +4133,7 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
             }
         }
         if (s) [r parkSurface:s]; /* HV_PVG_SURFACE_POOL: keep its buffer for the next snapshot of this size */
-        [r->surface_pending removeObject:@(mapping)]; /* a deferred build for it: its insert is skipped */
+        [r->surface_pending removeObjectForKey:@(mapping)]; /* a deferred build for it: its insert is skipped */
         [r->surfaces removeObjectForKey:@(mapping)];
         [r->mapped_textures removeObjectForKey:@(mapping)];
     });

@@ -136,8 +136,8 @@ enum EngineTuning {
                  detail: "Stage Manager makes a surface for every window snapshot it draws, and each one maps the window's scattered pages again on the worker that also draws the screen. On, a surface the Mac lets go is kept and handed back to the next snapshot of the same window at the same size; a take waits for the GPU to finish with the buffer first. Off, every snapshot maps its pages again.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_PVG_PRESENT_ASYNC", title: "Build a new surface off the frame path",
-                 detail: "The first frame of a snapshot does not stop to map the window's pages; it is built on another queue and the swap applies a frame later. Planar surfaces (video) still build on the frame path.",
-                 on: "1", off: "0", defaultOn: true),
+                 detail: "The first frame of a snapshot does not stop to map the window's pages; it is built on another queue and the swap applies a frame later. Planar surfaces (video) still build on the frame path. Off by default: on, a surface the Mac unmapped while it was being built was inserted under its mapping id anyway, and the next surface with that id drew over the dead surface's pages, which kept macOS 14 bootlooping and sent macOS 27 to Recovery. An unmap now cancels the build.",
+                 on: "1", off: "0", defaultOn: false),
         ], choices: [
             Choice(name: "HV_PVG_PAGE_CHECK_MS", title: "Check a surface's pages",
                    detail: "How often the Mac's page table behind a mapped surface or buffer is compared with the pages this host mapped. Every use is what it did before; less often costs fewer walks per frame, and lets a mapping the Mac has since moved be used until the next check. Every 50 ms by default.",
