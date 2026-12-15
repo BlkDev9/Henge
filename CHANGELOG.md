@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The JIT screen's wheel and lines show again
+- `JITStatusOverlay` showed its wash with nothing on it: the reveal was two flags a task
+  stepped through (`shown`, then `present` after a wait), and the wait was cancelled the
+  moment the view was rebuilt for its own first flag — the screen appearing — so `present`
+  was never set and the wheel and lines stayed at zero opacity. The reveal is now one
+  progress the body reads (0 hidden, 1 standing) and the opacity and content scale are the
+  animatable properties, so they run to their new values with no task to outlive
+  (`ios/Henge/Theme.swift`).
+
 ### The pill bar's window has a smallest size, and the bar sits two points lower
 - A window on an iPad (Stage Manager's, or a Mac's) could be made narrower than the
   three pills clear the page's own buttons at — the back button, the window's controls —

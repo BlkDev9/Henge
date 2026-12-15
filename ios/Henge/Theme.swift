@@ -732,55 +732,32 @@ struct StatusOverlay: View {
 /// full-screen all the while. Mounted for good and driven by `busy`, so the arrival and
 /// the leave both have a screen to play on, and a status that changes while it stands
 /// swaps by the overlay's own blur.
+///
+/// The reveal is one progress the body reads — 0 hidden, 1 standing — not two flags a
+/// task stepped through. A task's wait was cancelled the moment the view was rebuilt for
+/// its own change (the screen appearing), and the arrival stopped half way with nothing
+/// on screen. The opacity and the scale are the animatable ones, so they run from their
+/// old values to their new ones with no task to outlive.
 struct JITStatusOverlay: View {
     let busy: Bool
     let title: String
     let subtext: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// On screen at all: set as JIT becomes busy, cleared once the leave has played out,
-    /// so the hidden screen holds no wash, wheel or accessibility element.
-    @State private var shown = false
-    /// The content is in: false at the start of the arrival (scaled down, faded out) and
-    /// through the leave, true standing.
-    @State private var present = false
-
-    /// How far down the content starts and goes back to at each end.
-    private let restingScale: CGFloat = 0.9
+    /// How far the screen is in: 0 hidden, 1 standing.
+    @State private var shown: Double = 0
 
     var body: some View {
-        Group {
-            if shown {
-                StatusOverlay(title: title, subtext: subtext,
-                              contentScale: reduceMotion || present ? 1 : restingScale)
-                    .opacity(reduceMotion || present ? 1 : 0)
-                    .allowsHitTesting(busy)
-                    .accessibilityHidden(!busy)
-            }
-        }
-        .task(id: busy) { await run() }
-    }
-
-    /// The screen's own coming and going, a step at a time: on the way in the screen is
-    /// laid out at its start first (a frame, so the scale-up and fade run from there
-    /// rather than being born at their end), then the content comes up; on the way out it
-    /// scales down and fades away before the screen leaves the tree. A cancelled run —
-    /// JIT turning busy again mid-leave — leaves the screen where it stands for the next.
-    @MainActor private func run() async {
-        if busy {
-            shown = true
-            guard !reduceMotion else { present = true; return }
-            present = false
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.35)) { present = true }
-        } else {
-            guard shown else { return }
-            guard !reduceMotion else { present = false; shown = false; return }
-            withAnimation(.easeIn(duration: 0.3)) { present = false }
-            try? await Task.sleep(nanoseconds: 320_000_000)
-            guard !Task.isCancelled else { return }
-            shown = false
-        }
+        StatusOverlay(title: title, subtext: subtext,
+                      contentScale: reduceMotion ? 1 : 0.9 + 0.1 * shown)
+            .opacity(shown)
+            .allowsHitTesting(busy)
+            .accessibilityHidden(!busy)
+            // The screen's own coming and going, on its progress: arriving it eases
+            // out, leaving it eases in. Reduce Motion takes the run out and the screen
+            // is simply there, or simply gone.
+            .animation(reduceMotion ? nil : busy ? .easeOut(duration: 0.35) : .easeIn(duration: 0.3),
+                       value: shown)
+            .onChange(of: busy, initial: true) { _, on in shown = on ? 1 : 0 }
     }
 }
 
