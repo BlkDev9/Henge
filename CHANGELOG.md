@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### On iPhone, the pages fade into the pill's row instead of being cut at it
+- On iPad the pages scroll under the pill through a fade, and on iPhone the ScrollView's
+  bottom edge cut the page off at a straight line just above the pill's row — the page
+  read as missing, not as content under the controls. The iPhone now has the same edge
+  at the bottom (`bottomEdge` in `ios/Henge/HengeApp.swift`): the page's own colour at
+  80% at the very bottom, fading up to nothing, and it fades away with the page while a
+  session opens.
+
 ### The JIT screen's wheel and lines show again
 - `JITStatusOverlay` showed its wash with nothing on it: the reveal was two flags a task
   stepped through (`shown`, then `present` after a wait), and the wait was cancelled the

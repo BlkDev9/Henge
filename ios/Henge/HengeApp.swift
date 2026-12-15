@@ -104,7 +104,12 @@ struct RootView: View {
                             .padding(.top, 2)
                     }
                 } else {
+                    // The pages scroll down to the pill's row, and a page cut off at a
+                    // straight line there read as content missing, not as content under
+                    // the controls: the page's own colour fades up over the last of it —
+                    // the iPad's scroll edge, at the other end of the window.
                     pages
+                        .overlay(alignment: .bottom) { bottomEdge }
                     tabBar.padding(.bottom, 4)
                 }
             }
@@ -392,7 +397,7 @@ struct RootView: View {
     /// The scroll edge under the pill: the page's own colour runs from 80% at the very top
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
     /// the page. The gradient alone shades it; there is no blur. iPad only: the iPhone's
-    /// pill sits below the pages, over nothing.
+    /// pill sits below the pages, and its own edge is `bottomEdge`.
     ///
     /// Root chrome, independent of the pages: it sits in the root's own stack beside
     /// the pill, outside `pages` entirely, so no page scale and no page transaction
@@ -408,6 +413,22 @@ struct RootView: View {
         .ignoresSafeArea(edges: .top)
         .opacity((edgeCovered || pageHidden) ? 0 : 1)
         .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
+        .allowsHitTesting(false)
+    }
+
+    /// The scroll edge above the pill on iPhone: the page's own colour runs from 80% at
+    /// the very bottom up to nothing, so content scrolling down to the pill dissolves
+    /// into the page instead of being cut off at a straight line where the pages end.
+    /// The iPad's edge, at the other end; the gradient alone shades it, with no blur.
+    private var bottomEdge: some View {
+        LinearGradient(stops: [
+            .init(color: Desk.page.opacity(0.8), location: 0),
+            .init(color: Desk.page.opacity(0), location: 1),
+        ], startPoint: .bottom, endPoint: .top)
+        .frame(height: 96)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(pageHidden ? 0 : 1)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
         .allowsHitTesting(false)
     }
