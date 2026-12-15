@@ -26,14 +26,18 @@ import UIKit
     /// The last frame taken, so the same strip arriving again is not decoded, published or
     /// redrawn: most polls find nothing new at all.
     private var last: Data?
-    /// Whether the waiting strip has had its say this boot (once only). Deliberately not
-    /// published: setting it must not redraw the shelf that reads it as it appears.
+    /// Whether the waiting strip has had its say this boot (once only): it is set when its
+    /// three seconds are over and it has closed, never as it appears — the shelf is drawn
+    /// again while the notice is up (the keyboard's own inset as it rises, the loupe's
+    /// picture), and a flag set at the strip's first appearance took the waiting strip
+    /// away before the first frame showed it. Deliberately not published: setting it must
+    /// not redraw the shelf that reads it as it appears.
     private(set) var noticeShown = false
 
     /// A Mac session is starting: the waiting strip may show once this boot.
     func bootStarted() { noticeShown = false }
 
-    /// The waiting strip has appeared and said its piece — no more this boot.
+    /// The waiting strip has said its piece and closed — no more this boot.
     func noticeShownNow() { noticeShown = true }
 
     /// Asks the guest for the Touch Bar, or stops asking. Called by the session as it appears
@@ -147,12 +151,17 @@ struct TouchBarWaitingStrip: View {
         // would roll back up above the keyboard.
         .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .top)
         .task {
-            onShown()
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.appear) {
                 line = false
                 closed = true
+            } completion: {
+                // Marked only when the notice is over, not as it appears: while it is up
+                // the shelf is drawn again (the keyboard's inset rising, the loupe's
+                // picture), and a notice marked at its first appearance went on the next
+                // redraw, before anyone read it.
+                onShown()
             }
         }
         .accessibilityElement(children: .combine)
@@ -162,20 +171,30 @@ struct TouchBarWaitingStrip: View {
 
 /// The strip over the keyboard: watches the relay itself, so a new frame redraws only this
 /// view, and sits just above the keyboard (its `keyboard` height at the bottom of the
-/// window). With no strip yet, the waiting strip takes its place once a boot.
+/// window). With no strip yet, the waiting strip takes its place until it has had its
+/// say once a boot.
 struct TouchBarShelf: View {
     let full: CGSize
     let keyboard: CGFloat
     @ObservedObject private var relay = TouchBarRelay.shared
 
+    /// The strip's height for a window `full` across: the Touch Bar's own 2170 x 60 shape
+    /// (a strip the helper sent is sized to the frame it named), at least 26 points so its
+    /// line stays legible. The typing loupe leaves the strip its place (SessionView's
+    /// `loupeRoom`).
+    static func height(full: CGSize, strip: TouchBarRelay.Strip? = nil) -> CGFloat {
+        let width = full.width - 16
+        if let strip { return max(width * CGFloat(strip.height) / CGFloat(max(strip.width, 1)), 26) }
+        return max(width * 60 / 2170, 26)
+    }
+
     var body: some View {
         let width = full.width - 16
         if let strip = relay.strip {
-            placed(TouchBarStrip(strip: strip), width: width,
-                   height: max(width * CGFloat(strip.height) / CGFloat(max(strip.width, 1)), 26))
+            placed(TouchBarStrip(strip: strip), width: width, height: Self.height(full: full, strip: strip))
         } else if !relay.noticeShown {
             placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }), width: width,
-                   height: max(width * 60 / 2170, 26))
+                   height: Self.height(full: full))
         }
     }
 

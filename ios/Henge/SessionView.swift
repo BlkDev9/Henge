@@ -202,13 +202,15 @@ struct SessionView: View {
                     }
                 }
                 .allowsHitTesting(!veilDanger)
+                typingLoupe(layout)
                 // The Mac's Touch Bar, above the keyboard while it is up (Settings › Keyboard,
                 // off by default): the shelf watches the relay itself, so a new strip redraws
-                // only the strip.
+                // only the strip. It stands over the loupe, and the loupe gives way to its
+                // place (`loupeRoom`): the strip is what says the screen's word while it is
+                // up, the loupe what shows the screen's picture.
                 if typing && touchBarOn {
                     TouchBarShelf(full: full, keyboard: insets.bottom)
                 }
-                typingLoupe(layout)
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
                 // and the veil moved with them.
@@ -1045,16 +1047,27 @@ struct SessionView: View {
         max(200, min(full.width, full.height * aspect) * 0.5)
     }
 
+    /// The room the loupe has: the screen above the keyboard, less the Touch Bar's own
+    /// strip when the shelf is up — the loupe stands clear of the strip instead of over
+    /// it, and centres in what is left.
+    private func loupeRoom(_ layout: Layout) -> CGRect {
+        let bar = typing && touchBarOn ? TouchBarShelf.height(full: layout.touch.size) + 8 : 0
+        return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
+                      height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))
+    }
+
     /// The zoom popup's shape again, turned inside out: the map showed the whole screen
     /// small, with the zoomed view marked on it; this shows a zoomed piece large, with
     /// nothing marked — the piece is the point. It sits in the middle of the screen,
-    /// centred in the part the keyboard leaves so the whole of it stays above the
-    /// keyboard, and it goes when the keyboard goes (`.onChange(of: loupeActive)`
-    /// stops its capture, and `typing` going false takes the view with it), so the two
-    /// never stand together: zooming in hides the loupe, and the map takes the corner.
+    /// centred in the part the keyboard leaves (and the Touch Bar's strip, when the shelf
+    /// is up) so the whole of it stays above them, and it goes when the keyboard goes
+    /// (`.onChange(of: loupeActive)` stops its capture, and `typing` going false takes
+    /// the view with it), so the two never stand together: zooming in hides the loupe,
+    /// and the map takes the corner.
     @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
         if loupeActive, loupeKnown, let loupeImage {
-            let width = Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect)
+            let room = loupeRoom(layout)
+            let width = min(Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect), room.height * mac.aspect)
             let height = width / mac.aspect
             ZStack(alignment: .topLeading) {
                 Color.black
@@ -1067,8 +1080,7 @@ struct SessionView: View {
             }
             .padding(3)
             .deskGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .position(x: layout.touch.midX,
-                      y: layout.insets.top + (layout.touch.height - layout.insets.top - layout.insets.bottom) / 2)
+            .position(x: layout.touch.midX, y: room.midY)
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
             .allowsHitTesting(false)
         }
