@@ -103,6 +103,9 @@ struct SessionView: View {
     @State private var veilIn = false
     @State private var veilOut = false
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
+    /// Settings › Keyboard's Touch Bar: the Mac's own Touch Bar, streamed out of the guest
+    /// by Henge Helper and drawn over the keyboard while it is up.
+    @AppStorage(TouchBarRelay.settingKey) private var touchBarOn = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -194,6 +197,12 @@ struct SessionView: View {
                     }
                 }
                 .allowsHitTesting(!veilDanger)
+                // The Mac's Touch Bar, above the keyboard while it is up (Settings › Keyboard,
+                // off by default): the shelf watches the relay itself, so a new strip redraws
+                // only the strip.
+                if typing && touchBarOn {
+                    TouchBarShelf(full: full, keyboard: insets.bottom)
+                }
                 typingLoupe(layout)
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
@@ -266,13 +275,19 @@ struct SessionView: View {
                 shown = layout.shown
                 isPortrait = full.width <= full.height
                 AbsolutePointer.screen = display.isExternal ? nil : layout.screen
+                TouchBarRelay.shared.bootStarted()
+                TouchBarRelay.shared.setWanted(touchBarOn)
             }
             .onChange(of: full) { _ in isPortrait = full.width <= full.height }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
             .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
             .onChange(of: display.isExternal) { AbsolutePointer.screen = $0 ? nil : layout.screen }
-            .onDisappear { AbsolutePointer.screen = nil }
+            .onChange(of: touchBarOn) { TouchBarRelay.shared.setWanted($0) }
+            .onDisappear {
+                AbsolutePointer.screen = nil
+                TouchBarRelay.shared.setWanted(false)
+            }
         }
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)

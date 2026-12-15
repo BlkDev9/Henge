@@ -4,6 +4,9 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <IOSurface/IOSurface.h>
+#include <dlfcn.h>
 #if __has_include(<InputMethodKit/InputMethodKit.h>)
 #import <InputMethodKit/InputMethodKit.h>
 #define HENGE_INPUT 1
@@ -396,6 +399,138 @@ static int enableInputMethod(void) {
 }
 #endif
 
+// ---- The Touch Bar ----
+//
+// While the device's Settings › Keyboard asks for it, the Mac's own Touch Bar is streamed to
+// the device: the system keeps a simulated DFR display — the Touch Bar Xcode's window shows,
+// drawn with the Control Strip and the focused app's items — that any process can turn on and
+// read through two private interfaces: SkyLight's SLSDFRDisplayStreamCreate (a CGDisplayStream
+// of the strip) and DFRFoundation's status and event calls. What the system draws there is the
+// real Touch Bar, so every Mac model has one, hardware or not. Its frames go to the device as
+// JPEG and the device's touches come back as the DFR's own mouse events.
+
+typedef CGSize (*HGTouchBarSizeFn)(void);
+typedef void (*HGTouchBarSetStatusFn)(int);
+typedef int (*HGTouchBarStatusFn)(void);
+typedef void (*HGTouchBarPostEventFn)(NSEventType, CGPoint);
+typedef CGDisplayStreamRef (*HGTouchBarStreamFn)(int, dispatch_queue_t, CGDisplayStreamFrameAvailableHandler);
+
+static HGTouchBarSizeFn tbSize;
+static HGTouchBarStatusFn tbStatus;
+static HGTouchBarSetStatusFn tbSetStatus;
+static HGTouchBarPostEventFn tbPostEvent;
+static HGTouchBarStreamFn tbStreamCreate;
+static int tbLoadTried;
+static CGDisplayStreamRef tbStream;
+static int tbInitialStatus;
+static double tbLastFrame;
+
+static int loadTouchBar(void) {
+    if (tbStreamCreate && tbSize && tbStatus && tbSetStatus && tbPostEvent) return 1;
+    if (tbLoadTried) return 0;
+    tbLoadTried = 1;
+    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) ?:
+               dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW);
+    void *dfr = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW) ?:
+                dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/Versions/A/DFRFoundation", RTLD_NOW);
+    if (sl) tbStreamCreate = (HGTouchBarStreamFn)dlsym(sl, "SLSDFRDisplayStreamCreate");
+    if (dfr) {
+        tbSize = (HGTouchBarSizeFn)dlsym(dfr, "DFRGetScreenSize");
+        tbStatus = (HGTouchBarStatusFn)dlsym(dfr, "DFRGetStatus");
+        tbSetStatus = (HGTouchBarSetStatusFn)dlsym(dfr, "DFRSetStatus");
+        tbPostEvent = (HGTouchBarPostEventFn)dlsym(dfr, "DFRFoundationPostEventWithMouseActivity");
+    }
+    int ok = tbStreamCreate && tbSize && tbStatus && tbSetStatus && tbPostEvent;
+    if (!ok) hengeLog(@"Touch Bar: this macOS no longer offers the DFR display (SkyLight %@, DFRFoundation %@)",
+                      sl ? @"found" : @"missing", dfr ? @"found" : @"missing");
+    return ok;
+}
+
+static void sendTouchBarFrame(IOSurfaceRef surface) {
+    // Ten a second at most: the strip changes rarely, and the device draws it as it comes.
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - tbLastFrame < 0.1) return;
+    size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface);
+    if (w < 2 || h < 2 || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(IOSurfaceGetBaseAddress(surface), w, h, 8, IOSurfaceGetBytesPerRow(surface), space,
+                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGImageRef image = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+    if (ctx) CGContextRelease(ctx);
+    CGColorSpaceRelease(space);
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    if (!image) return;
+    NSMutableData *jpeg = [NSMutableData data];
+    CGImageDestinationRef out = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg, CFSTR("public.jpeg"), 1, NULL);
+    if (out) {
+        CGImageDestinationAddImage(out, image, (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality: @0.7});
+        CGImageDestinationFinalize(out);
+        CFRelease(out);
+    }
+    CGImageRelease(image);
+    if (!jpeg.length) return;
+    tbLastFrame = now;
+    int status = 0;
+    request(@"POST", [NSString stringWithFormat:@"/.henge/touchbar/frame?w=%zu&h=%zu", w, h], jpeg, &status, NULL);
+}
+
+static void touchBarStart(void) {
+    if (tbStream || !loadTouchBar()) return;
+    tbInitialStatus = tbStatus();
+    if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
+    tbLastFrame = 0;
+    dispatch_queue_t queue = dispatch_queue_create("henge.touchbar", DISPATCH_QUEUE_SERIAL);
+    tbStream = tbStreamCreate(0, queue, ^(CGDisplayStreamFrameStatus status, uint64_t time,
+                                          IOSurfaceRef surface, CGDisplayStreamUpdateRef update) {
+        (void)time; (void)update;
+        if (status == kCGDisplayStreamFrameStatusFrameComplete && surface) sendTouchBarFrame(surface);
+    });
+    if (tbStream) CGDisplayStreamStart(tbStream);
+    hengeLog(@"Touch Bar: %@", tbStream ? @"streaming" : @"no stream");
+}
+
+static void touchBarStop(void) {
+    if (!tbStream) return;
+    CGDisplayStreamStop(tbStream);
+    CFRelease(tbStream);
+    tbStream = NULL;
+    if (tbStatus && tbStatus() != tbInitialStatus) tbSetStatus(tbInitialStatus);
+    hengeLog(@"Touch Bar: stopped");
+}
+
+static void touchBarLoop(void) {
+    unsigned long seq = 0;
+    for (BOOL first = YES;;) {
+        int status = 0;
+        unsigned long now = seq;
+        // The first ask names a seq the server can never reach, so it answers at once with the
+        // switch's state and where its count stands; what came before the helper started is
+        // not news.
+        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/touchbar?since=%lu", first ? ULONG_MAX >> 1 : seq], nil, &status, &now);
+        if (!body || status != 200) {
+            // No link to the device (the Mac is early in boot, or Henge is not running): wait and ask again.
+            usleep(500000);
+            continue;
+        }
+        first = NO;
+        seq = now;
+        id message = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        if (![message isKindOfClass:NSDictionary.class]) continue;
+        BOOL on = [message[@"on"] boolValue];
+        if (on) touchBarStart(); else touchBarStop();
+        if (!tbStream || !tbPostEvent) continue;
+        CGSize size = tbSize();
+        for (id item in message[@"touches"]) {
+            if (![item isKindOfClass:NSArray.class] || [item count] != 3) continue;
+            NSArray *touch = item;
+            NSInteger phase = [touch[0] integerValue];
+            CGPoint point = CGPointMake([touch[1] doubleValue] * size.width, [touch[2] doubleValue] * size.height);
+            NSEventType type = phase <= 0 ? NSEventTypeLeftMouseDown : phase == 1 ? NSEventTypeLeftMouseDragged : NSEventTypeLeftMouseUp;
+            tbPostEvent(type, point);
+        }
+    }
+}
+
 int main(int argc, char *argv[]) {
 #ifdef HENGE_INPUT
     /* The same binary runs as Henge Input when it is launched from that bundle. Its log goes to the
@@ -459,6 +594,9 @@ int main(int argc, char *argv[]) {
         keepMounted();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
+        // The device's Touch Bar, streamed out of the Mac's own Touch Bar simulator while
+        // Settings › Keyboard asks for it (touchBarLoop above).
+        [NSThread detachNewThreadWithBlock:^{ touchBarLoop(); }];
         [application run];
     }
     return 0;

@@ -393,6 +393,7 @@ private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.quit.defaultsKey) private var quit = false
     @AppStorage(HardwareShortcutMapper.Shortcut.spotlight.defaultsKey) private var spotlight = false
     @AppStorage(KeyboardLayout.key) private var layoutRaw = KeyboardLayout.automatic.rawValue
+    @AppStorage(TouchBarRelay.settingKey) private var touchBar = false
 
     var body: some View {
         ScrollView {
@@ -411,6 +412,15 @@ private struct KeyboardSettingsView: View {
                     .font(.system(size: 16))
                     .settingsRow()
                     SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout — the on-screen keyboard, a physical keyboard, and anything Henge types for you alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
+                }
+                .deskCard()
+                DeskHeading("Touch Bar")
+                VStack(spacing: 0) {
+                    Toggle("Show the Touch Bar above the keyboard", isOn: $touchBar)
+                        .font(.system(size: 16))
+                        .settingsRow()
+                    SettingsDivider()
+                    SettingsNote("Off by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge — its Control Strip and the focused app's controls — over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
                 }
                 .deskCard()
                 DeskHeading("Shortcuts")

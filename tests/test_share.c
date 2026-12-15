@@ -146,6 +146,40 @@ int main(void) {
     check("focus let go taken", hv_share_take_keyboard_focus() == 0);
     check("bad focus refused", http("PUT", "/.henge/focus", NULL, "2", 1, NULL, 0, NULL, NULL) == 400);
 
+    /* The Touch Bar: the device's switch, the strip the helper sends, and the touches the
+       device makes, handed over by the poll. */
+    {
+        size_t fn = 0;
+        int fw = 0, fh = 0;
+        char hd[512], *bb = NULL;
+        size_t bn = 0;
+        check("touch bar off to start", hv_share_touchbar_on() == 0 && hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        hv_share_set_touchbar(1);
+        check("touch bar on", hv_share_touchbar_on() == 1);
+        check("poll answers the switch", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
+                                             strstr(bb, "\"on\":1") && strstr(hd, "X-Henge-Seq: "));
+        free(bb);
+        bb = NULL;
+        hv_share_touchbar_touch(0, 0.25, 0.5);
+        check("poll brings the touch", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
+                                            strstr(bb, "[0,0.2500,0.5000]"));
+        free(bb);
+        bb = NULL;
+        check("frame posted", http("POST", "/.henge/touchbar/frame?w=2170&h=60", NULL, "jpegdata", 8, NULL, 0, NULL, NULL) == 204);
+        void *f = hv_share_take_touchbar_frame(&fn, &fw, &fh);
+        check("frame taken as sent", f && fn == 8 && fw == 2170 && fh == 60 && !memcmp(f, "jpegdata", 8));
+        free(f);
+        check("frame taken once", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        check("bad frame refused", http("POST", "/.henge/touchbar/frame?w=0&h=60", NULL, "jpeg", 4, NULL, 0, NULL, NULL) == 400);
+        hv_share_set_touchbar(0);
+        check("touch bar off", hv_share_touchbar_on() == 0);
+        check("frame dropped when off", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        hv_share_touchbar_touch(0, 0.5, 0.5);
+        check("touch ignored while off", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
+                                              strstr(bb, "\"on\":0") && strstr(bb, "\"touches\":[]"));
+        free(bb);
+    }
+
     /* The install script: Henge Helper, started at login, and no old menu bar app. The login
        item runs the helper itself (macOS lists an item under the program it runs, so a shell
        there is an item called "sh"), and the old shell wrapper is removed. */

@@ -61,6 +61,19 @@ static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
 static char *keyboard_source; /* the Mac's input source id, as the helper reports it */
 static int keyboard_focus = -1; /* 1: a text field in the Mac has the text, 0: none has, -1: nothing new */
+/* The Touch Bar: the device's switch, the newest strip the helper sent (JPEG), and the touches
+   the device made, waiting for the helper's poll. tb_seq moves on every change the poll should
+   wake for — the switch, a touch — and each queued touch carries the seq it was given, so a
+   poll since N gets just what is new. */
+#define TB_TOUCHES 64
+static int touchbar_wanted;
+static unsigned long tb_seq;
+static struct { unsigned long seq; int phase; double x, y; } tb_touches[TB_TOUCHES];
+static int tb_touch_count;
+static void *tb_frame;
+static size_t tb_frame_len;
+static int tb_frame_w, tb_frame_h;
+static unsigned long tb_frame_seq, tb_frame_taken;
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -202,6 +215,68 @@ int hv_share_take_keyboard_focus(void) {
     keyboard_focus = -1;
     pthread_mutex_unlock(&clip_mu);
     return focused;
+}
+
+void hv_share_set_touchbar(int on) {
+    pthread_mutex_lock(&clip_mu);
+    if (!!on != touchbar_wanted) {
+        touchbar_wanted = on ? 1 : 0;
+        tb_seq++;
+        tb_touch_count = 0;
+        if (!touchbar_wanted) {
+            /* Off: no strip is left for the next time it is asked for, and the device drops
+               the picture it has. */
+            free(tb_frame);
+            tb_frame = NULL, tb_frame_len = 0, tb_frame_w = tb_frame_h = 0;
+            tb_frame_seq++;
+        }
+        pthread_cond_broadcast(&clip_cond);
+    }
+    pthread_mutex_unlock(&clip_mu);
+}
+
+int hv_share_touchbar_on(void) {
+    pthread_mutex_lock(&clip_mu);
+    int on = touchbar_wanted;
+    pthread_mutex_unlock(&clip_mu);
+    return on;
+}
+
+void hv_share_touchbar_touch(int phase, double x, double y) {
+    if (phase < 0 || phase > 2) return;
+    x = x < 0 ? 0 : x > 1 ? 1 : x;
+    y = y < 0 ? 0 : y > 1 ? 1 : y;
+    pthread_mutex_lock(&clip_mu);
+    if (touchbar_wanted) {
+        if (tb_touch_count == TB_TOUCHES) {
+            memmove(tb_touches, tb_touches + 1, sizeof tb_touches[0] * (TB_TOUCHES - 1));
+            tb_touch_count--;
+        }
+        tb_touches[tb_touch_count].seq = ++tb_seq;
+        tb_touches[tb_touch_count].phase = phase;
+        tb_touches[tb_touch_count].x = x;
+        tb_touches[tb_touch_count].y = y;
+        tb_touch_count++;
+        pthread_cond_broadcast(&clip_cond);
+    }
+    pthread_mutex_unlock(&clip_mu);
+}
+
+void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h) {
+    pthread_mutex_lock(&clip_mu);
+    void *copy = NULL;
+    if (tb_frame && tb_frame_len && tb_frame_seq != tb_frame_taken) {
+        copy = malloc(tb_frame_len);
+        if (copy) {
+            memcpy(copy, tb_frame, tb_frame_len);
+            if (n) *n = tb_frame_len;
+            if (w) *w = tb_frame_w;
+            if (h) *h = tb_frame_h;
+            tb_frame_taken = tb_frame_seq;
+        }
+    }
+    pthread_mutex_unlock(&clip_mu);
+    return copy;
 }
 
 /* ---- connections ---- */
@@ -1075,6 +1150,65 @@ static int status_get(Conn *c, Request *r) {
     return rc;
 }
 
+/* GET ?since=N: waits up to 25 s for the Touch Bar switch to change or a touch to come in,
+   then the switch's state and every touch newer than N. A `since` past anything the server
+   could have reached (the helper's first ask) is answered at once with the state alone, for
+   its seq to start from. */
+static int touchbar_get(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    unsigned long since = since_of(r);
+    pthread_mutex_lock(&clip_mu);
+    heard_from(r);
+    if (since < (1ul << 60)) wait_past(&tb_seq, since);
+    heard_from(r);
+    unsigned long seq = tb_seq;
+    Text t = {0};
+    addf(&t, "{\"on\":%d,\"touches\":[", touchbar_wanted);
+    if (seq > since) {
+        int first = 1;
+        for (int i = 0; i < tb_touch_count; i++) {
+            if (tb_touches[i].seq <= since) continue;
+            addf(&t, "%s[%d,%.4f,%.4f]", first ? "" : ",", tb_touches[i].phase, tb_touches[i].x, tb_touches[i].y);
+            first = 0;
+        }
+    }
+    addf(&t, "]}");
+    pthread_mutex_unlock(&clip_mu);
+    char headers[80];
+    snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\nContent-Type: application/json\r\n", seq);
+    int rc = respond(c, r, 200, "OK", headers, t.s, t.len);
+    free(t.s);
+    return rc;
+}
+
+/* PUT or POST ?w=W&h=H: the strip the Mac's system drew, as JPEG; the newest wins. */
+static int touchbar_frame_put(Conn *c, Request *r) {
+    int w = 0, h = 0;
+    const char *q = strstr(r->query, "w=");
+    if (q) w = atoi(q + 2);
+    q = strstr(r->query, "h=");
+    if (q) h = atoi(q + 2);
+    size_t n = 0;
+    char *body = body_small(c, r, &n);
+    if (!body) return respond_empty(c, r, 400, "Bad Request");
+    if (n == 0 || n > (4u << 20) || w < 1 || h < 1 || w > 8192 || h > 8192) {
+        free(body);
+        return respond_empty(c, r, 400, "Bad Request");
+    }
+    pthread_mutex_lock(&clip_mu);
+    free(tb_frame);
+    tb_frame = body, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h;
+    tb_frame_seq++;
+    heard_from(r);
+    pthread_mutex_unlock(&clip_mu);
+    static int logged;
+    if (logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
+        logged++;
+        fprintf(stderr, "hengevm: touch bar: frame %d x %d, %zu bytes\n", w, h, n);
+    }
+    return respond_empty(c, r, 204, "No Content");
+}
+
 /* POST: the helper asks for something the device does (HV_SHARE_*); the latest of two opposites wins. */
 static int request_post(Conn *c, Request *r, unsigned what) {
     if (body_discard(c, r) != 0) return -1;
@@ -1227,6 +1361,8 @@ static int serve_henge(Conn *c, Request *r) {
     }
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "GET")) return clipboard_get(c, r);
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);
+    if (!strcmp(what, "touchbar") && !strcmp(r->method, "GET")) return touchbar_get(c, r);
+    if (!strcmp(what, "touchbar/frame") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return touchbar_frame_put(c, r);
     if (body_discard(c, r) != 0) return -1;
     return respond_empty(c, r, 404, "Not Found");
 }

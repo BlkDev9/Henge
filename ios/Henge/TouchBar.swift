@@ -1,0 +1,188 @@
+import SwiftUI
+import UIKit
+
+/// The Mac's own Touch Bar, streamed out of the guest and drawn above the on-screen keyboard.
+/// Henge Helper turns on macOS's built-in Touch Bar simulator — the DFR display the system
+/// draws its Touch Bar into for a Mac without the hardware — and posts the strip's frames
+/// here; the touches this device makes go back to the Mac as the Touch Bar display's own
+/// clicks. What is drawn is the system's Touch Bar (the Control Strip and the focused app's
+/// items), so any Mac model has one. Settings › Keyboard holds the switch, off by default
+/// (`TouchBarRelay.settingKey`).
+@MainActor final class TouchBarRelay: ObservableObject {
+    static let shared = TouchBarRelay()
+    static let settingKey = "henge.touchBar"
+
+    /// One strip as the helper sent it: the picture, and the pixels the helper named for it.
+    struct Strip {
+        let image: UIImage
+        let width: Int
+        let height: Int
+    }
+
+    @Published private(set) var strip: Strip?
+    /// Whether the guest has been asked for the Touch Bar (a Mac runs with the switch on).
+    private var wanted = false
+    private var poller: Task<Void, Never>?
+    /// The last frame taken, so the same strip arriving again is not decoded, published or
+    /// redrawn: most polls find nothing new at all.
+    private var last: Data?
+    /// Whether the waiting strip has had its say this boot (once only). Deliberately not
+    /// published: setting it must not redraw the shelf that reads it as it appears.
+    private(set) var noticeShown = false
+
+    /// A Mac session is starting: the waiting strip may show once this boot.
+    func bootStarted() { noticeShown = false }
+
+    /// The waiting strip has appeared and said its piece — no more this boot.
+    func noticeShownNow() { noticeShown = true }
+
+    /// Asks the guest for the Touch Bar, or stops asking. Called by the session as it appears
+    /// and goes, and as the switch changes.
+    func setWanted(_ on: Bool) {
+        guard on != wanted else { return }
+        wanted = on
+        henge_share_set_touchbar(on ? 1 : 0)
+        poller?.cancel()
+        poller = nil
+        if on {
+            poller = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    guard let self, self.wanted else { return }
+                    self.take()
+                }
+            }
+        } else {
+            strip = nil
+            last = nil
+        }
+    }
+
+    /// One touch on the strip: phase 0 down, 1 drag, 2 up; x and y across it 0..1.
+    func touch(_ phase: Int32, x: Double, y: Double) {
+        henge_share_touchbar_touch(phase, x, y)
+    }
+
+    /// Draws the newest frame the guest sent, if one came since the last poll.
+    private func take() {
+        var n = 0
+        var w: Int32 = 0, h: Int32 = 0
+        guard let p = henge_share_take_touchbar_frame(&n, &w, &h) else { return }
+        let data = Data(bytes: p, count: n)
+        free(p)
+        guard data != last, let image = UIImage(data: data) else { return }
+        last = data
+        strip = Strip(image: image, width: Int(w), height: Int(h))
+    }
+}
+
+/// The Touch Bar as a picture over the keyboard: the frame the Mac drew, and a finger's
+/// touches sent back across the strip. The bar is one row, so a touch's place along it is
+/// all that is sent; the taller frame is only a touchable margin for a thumb.
+struct TouchBarStrip: View {
+    let strip: TouchBarRelay.Strip
+    @State private var touching = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            Image(uiImage: strip.image)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(CGFloat(strip.width) / CGFloat(max(strip.height, 1)), contentMode: .fit)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let x = Double(min(max(value.location.x / width, 0), 1))
+                            if touching {
+                                TouchBarRelay.shared.touch(1, x: x, y: 0.5)
+                            } else {
+                                touching = true
+                                TouchBarRelay.shared.touch(0, x: x, y: 0.5)
+                            }
+                        }
+                        .onEnded { value in
+                            let x = Double(min(max(value.location.x / width, 0), 1))
+                            TouchBarRelay.shared.touch(2, x: x, y: 0.5)
+                            touching = false
+                        }
+                )
+                .accessibilityLabel("Mac Touch Bar")
+        }
+    }
+}
+
+/// The strip's place while the guest has not sent one: black, the shape of the Touch Bar,
+/// with an info sign and the line that says what is waited for. It shows once a boot for
+/// three seconds; then the line blurs away by the page titles' own swap (`deskTitle`) and
+/// the strip closes upward out of the way, until a real strip arrives and takes its place.
+struct TouchBarWaitingStrip: View {
+    let onShown: () -> Void
+    @State private var line = true
+    @State private var closed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.black)
+            if line {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle.fill")
+                    Text("Waiting for Guest Tools in order to display a Touch Bar")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Desk.dim)
+                .padding(.horizontal, 10)
+                .transition(.deskTitle)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        // Closing upward, from its top edge: the bottom rises to meet it, the way the strip
+        // would roll back up above the keyboard.
+        .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .top)
+        .task {
+            onShown()
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : DeskMotion.appear) {
+                line = false
+                closed = true
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHidden(closed)
+    }
+}
+
+/// The strip over the keyboard: watches the relay itself, so a new frame redraws only this
+/// view, and sits just above the keyboard (its `keyboard` height at the bottom of the
+/// window). With no strip yet, the waiting strip takes its place once a boot.
+struct TouchBarShelf: View {
+    let full: CGSize
+    let keyboard: CGFloat
+    @ObservedObject private var relay = TouchBarRelay.shared
+
+    var body: some View {
+        let width = full.width - 16
+        if let strip = relay.strip {
+            placed(TouchBarStrip(strip: strip), width: width,
+                   height: max(width * CGFloat(strip.height) / CGFloat(max(strip.width, 1)), 26))
+        } else if !relay.noticeShown {
+            placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }), width: width,
+                   height: max(width * 60 / 2170, 26))
+        }
+    }
+
+    /// The strip's size, and its place just over the keyboard's top edge.
+    private func placed<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> some View {
+        content
+            .frame(width: width, height: height)
+            .position(x: full.width / 2, y: full.height - keyboard - height / 2 - 4)
+    }
+}

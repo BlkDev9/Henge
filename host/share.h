@@ -50,4 +50,13 @@ char *hv_share_take_keyboard_layout(void); /* malloc'd, or NULL if none is new: 
 void hv_share_set_keyboard_focus(int focused); /* stored; latest wins */
 int hv_share_take_keyboard_focus(void); /* 1, 0, or -1 if none is new: the report, once */
 
+/* The Mac's own Touch Bar (Settings › Keyboard, off by default): while the device asks for it,
+   the guest helper turns on macOS's built-in Touch Bar simulator, sends the strip's frames here
+   and posts the device's touches back into the Mac. The device's side: the switch, the newest
+   frame (JPEG, once, as sent) and a touch (0 down, 1 drag, 2 up; x and y across the strip 0..1). */
+void hv_share_set_touchbar(int on);
+int hv_share_touchbar_on(void);
+void hv_share_touchbar_touch(int phase, double x, double y);
+void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h); /* malloc'd JPEG, or NULL if none is new */
+
 #endif

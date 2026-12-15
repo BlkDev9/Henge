@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### With the Touch Bar on and no Guest Tools yet, the strip says so once a boot
+- The Touch Bar strip only ever drew a frame the guest helper sent, so a Mac without Henge
+  Helper (or with an old one) showed nothing at all. Now, with the switch on and no strip
+  yet, the strip's own place above the keyboard shows once a boot for three seconds: black
+  like the Touch Bar, an info sign and the grey line "Waiting for Guest Tools in order to
+  display a Touch Bar". After the three seconds the line leaves by the page titles' blur
+  swap (`deskTitle`) while the strip closes upward from its top edge; when the guest starts
+  sending a real strip it takes its place, the notice not shown again that boot
+  (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`).
+
+### The Mac's own Touch Bar, streamed by the helper over the keyboard (off by default)
+- Settings › Keyboard has a new switch, off by default: **Show the Touch Bar above the
+  keyboard**. With it on and a Mac running, Henge Helper turns on macOS's built-in Touch Bar
+  simulator — the DFR display the system draws its Touch Bar into for a Mac without the
+  hardware, the one Xcode's Touch Bar window shows — and streams the strip to Henge as JPEG
+  (`SLSDFRDisplayStreamCreate` and DFRFoundation's status and event calls, found by `dlsym`).
+  What is drawn is the system's Touch Bar: the Control Strip and the focused app's items.
+  Nothing of the hardware is emulated, so every Mac model has one, whatever it reports as.
+  The strip sits just above the on-screen keyboard while it is up, and its touches go back
+  into the Mac as the DFR display's own clicks. The Mac may ask to allow Henge Helper under
+  Privacy & Security › Accessibility, and its helper has to be the new one
+  (`tools/henge-agent.m`, `host/share.c`, `host/share.h`, `ios/Henge/TouchBar.swift`,
+  `ios/Henge/SessionView.swift`, `ios/Henge/SettingsView.swift`,
+  `ios/Henge/Native/henge-vm.h`, `ios/Henge/Native/henge-vm.c`).
+- The exchange is over the share server: `GET /.henge/touchbar?since=N` long-polls for the
+  switch and the device's touches, `POST /.henge/touchbar/frame?w=&h=` carries the strip the
+  helper encoded. `tests/test_share.c` covers the switch, the frame taken once, the touch
+  handed over by the poll and both dropped when the switch goes off: 52 checks, 0 failures.
+
 ### Translating the same block again is cheap, and the cache gets cheaper as it warms
 - A plan the spill file handed back was placed, counted, and dropped from the arena for ever: the
   next lookup of those bytes was a walk of the ring, a hash, a parse and a copy again. A spill hit now
