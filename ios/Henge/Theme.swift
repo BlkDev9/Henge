@@ -828,8 +828,26 @@ enum MacPreview {
     }
 
     static func capture(width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0 else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard henge_vm_snapshot(&pixels, Int32(width), Int32(height)) == 0 else { return nil }
+        return image(from: pixels, width: width, height: height)
+    }
+
+    /// A close-up of one part of the Mac's screen: `region` is each coordinate 0...1 of
+    /// the screen (x, y, width, height), drawn into a width x height picture. The typing
+    /// loupe reads only the piece it shows, at the size it draws it, so what is typed is
+    /// sharp instead of being cropped out of a thumbnail of the whole screen.
+    static func capture(region: CGRect, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard henge_vm_snapshot_region(&pixels, Int32(width), Int32(height),
+                                       Double(region.minX), Double(region.minY),
+                                       Double(region.width), Double(region.height)) == 0 else { return nil }
+        return image(from: pixels, width: width, height: height)
+    }
+
+    private static func image(from pixels: [UInt8], width: Int, height: Int) -> CGImage? {
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,

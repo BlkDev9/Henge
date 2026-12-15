@@ -416,7 +416,11 @@ final class HardwareMouse {
     }
 
     private func scrolled(dx: Float, dy: Float, time: TimeInterval, stopped: Bool) {
-        if !twoFingerScroll {
+        // A touch screen has no trackpad for a two-finger gesture: the pair would be read
+        // as touches (dragging the pointer), so hardware scrolling stays wheel notches,
+        // which the engine lays on the touch screen's own pointer face at the cursor.
+        let touchscreen = henge_vm_pointer_mode() == HV_POINTER_TOUCHSCREEN
+        if !twoFingerScroll || touchscreen {
             let step = wheel.move(dx: dx, dy: dy, scale: scrollScale, at: CACurrentMediaTime())
             if step.x != 0 || step.y != 0 { henge_vm_scroll_step(step.x, step.y) }
         } else if stopped {

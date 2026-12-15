@@ -1139,11 +1139,28 @@ void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
     hv_qos_input(&m);
-    /* In touch screen mode the cursor is the absolute devices': the vertical notch rides the device
-       that put the cursor there, at that place, so scrolling a mouse scrolls in place instead of
-       teleporting the cursor (xhci.c). Only a horizontal notch -- no absolute face declares one --
-       keeps the virtio mouse below. */
-    if (!dx && hv_xhci_scroll_step(board.usb, dx, dy)) return;
+    /* In touch screen mode a vertical wheel notch rides the touch screen's own absolute-mouse
+       face, at the place the guest's pointer already is (its display page), so the Mac scrolls
+       under the pointer and the pointer stays put (xhci.c). Sent to the virtio mouse instead,
+       the wheel landed under a pointer another device owned, and the touch screen's next
+       absolute report pulled the cursor back: scrolling jumped the pointer around instead of
+       scrolling in place. A horizontal notch has no face that declares one, so it keeps the
+       virtio mouse below. */
+    if (pointer_mode == HV_POINTER_TOUCHSCREEN && dy) {
+        uint32_t width = 0, height = 0;
+        hv_pvg_lite_mode(&width, &height);
+        int px = 0, py = 0;
+        if (width > 1 && height > 1 && hv_vm_pointer(&px, &py) == 0) {
+            /* Display pixels to the absolute face's 0..32767 grid, across pixel centres. */
+            int ux = (int)(((long long)px * HV_PT_UNITS + (width - 1) / 2) / (long long)(width - 1));
+            int uy = (int)(((long long)py * HV_PT_UNITS + (height - 1) / 2) / (long long)(height - 1));
+            hv_xhci_scroll_at(board.usb, ux, uy, dy);
+        } else {
+            hv_xhci_scroll_at(board.usb, HV_PT_UNITS / 2, HV_PT_UNITS / 2, dy);
+        }
+        dy = 0;
+    }
+    if (!dx && !dy) return;
     /* The pointer queue orders wheel steps with clicks. A delayed click can hold
        the queue for 50 ms; discard steps older than one wheel interval. */
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1206,4 +1223,10 @@ int hv_vm_snapshot(uint8_t *bgra, int width, int height) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg || width <= 0 || height <= 0) return -1;
     return hv_pvg_lite_snapshot(pvg, bgra, (uint32_t)width, (uint32_t)height);
+}
+
+int hv_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (!pvg || width <= 0 || height <= 0) return -1;
+    return hv_pvg_lite_snapshot_region(pvg, bgra, (uint32_t)width, (uint32_t)height, x, y, width_share, height_share);
 }

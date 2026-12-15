@@ -147,5 +147,8 @@ void hv_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped
 int hv_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */
 int hv_vm_snapshot(uint8_t *bgra, int width, int height);
+/* A close-up of part of the display: the rectangle x, y, width, height, each a share of
+   the screen (0..1), drawn into a width x height BGRA picture. 0, or -1 before anything shows. */
+int hv_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share);
 
 #endif

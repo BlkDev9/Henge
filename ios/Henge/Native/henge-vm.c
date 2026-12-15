@@ -542,6 +542,12 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
+int henge_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share) {
+    if (!lock_running()) return -1;
+    int result = hv_vm_snapshot_region(bgra, width, height, x, y, width_share, height_share);
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
     if (!lock_running()) return;
     hv_vm_touch(finger, phase, x, y, ts_ms);

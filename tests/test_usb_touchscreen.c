@@ -216,39 +216,46 @@ int main(void) {
     assert(pt->tp_rlen[(pt->tp_rtail - 1) % HV_TP_REPORTS] == HV_PT_REPORT_LEN);
     assert(contacts[0] == 0x0d && contacts[1] == 1 && contacts[4] == 3);
 
-    /* A hardware wheel in touch screen mode rides the device that owns the cursor, at that
-       cursor's place -- scrolling in place, not a wheel on the virtio mouse under a pointer
-       another device owns (which the next absolute report teleports back). Vertical only:
-       neither absolute face declares a horizontal wheel, so dx stays with the virtio mouse.
-       The face's place is the first finger's, so the finger is down and held where the cursor
-       is: at 20000, 8000, as the absolute face had it. */
+    /* A hardware wheel in touch screen mode rides the touch screen's own absolute-mouse
+       face (report 0x08) at the place the guest's pointer already has -- scrolling in
+       place, not a notch on the virtio mouse under a pointer another device owns (which
+       the next absolute report teleports back), and not a report at some other place
+       (which moved the pointer while scrolling). Works with the digitizer's contacts
+       active too: the face is declared on the same device. */
     assert(pt->native_touch);
-    hv_xhci_touch(pt, 2, 2, 0, 0, 205); /* finger 2 lifts: finger 1, placed next, is the first down */
+    hv_xhci_touch(pt, 2, 2, 0, 0, 205);
     hv_xhci_touch(pt, 1, 0, 20000, 8000, 210);
-    assert(hv_xhci_scroll_step(pt, 0, 1));
+    uint32_t before = pt->tp_rtail;
+    assert(hv_xhci_scroll_at(pt, 12345, 6789, 1));
+    assert(pt->tp_rtail == before + 1);
     face = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
     assert(pt->tp_rlen[(pt->tp_rtail - 1) % HV_TP_REPORTS] == 7);
-    assert(face[0] == 0x08 && face[2] == (20000 & 0xff) && face[4] == (8000 & 0xff));
-    assert(face[6] == 1); /* one notch up, at the finger's place */
-    assert(face[1] == 0x00);
-    assert(pt->pt_wheel == 0); /* taken by the report that carried it */
-    assert(hv_xhci_scroll_step(pt, 0, -1));
+    assert(face[0] == 0x08 && face[1] == 0x00); /* placing the pointer is not a click */
+    assert(face[2] == (12345 & 0xff) && face[3] == (12345 >> 8));
+    assert(face[4] == (6789 & 0xff) && face[5] == (6789 >> 8));
+    assert(face[6] == 1); /* one notch up, at the pointer's own place */
+    assert(pt->pt_last_x == 12345 && pt->pt_last_y == 6789);
+    assert(hv_xhci_scroll_at(pt, 12345, 6789, -1));
     face = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
     assert(face[6] == (uint8_t)-1);
-    assert(!hv_xhci_scroll_step(pt, 1, 0)); /* horizontal: no absolute face declares it */
-    assert(!hv_xhci_scroll_step(pt, 0, 0));
-    /* Without the helper the absolute pointer (port 3) owns the cursor: the notch joins its
-       latest place as the wheel byte and is sent again at that same place. */
+    /* Out-of-range places and big notches are clamped to the face's range. */
+    assert(hv_xhci_scroll_at(pt, -5, 40000, 1000));
+    face = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
+    assert(face[2] == 0 && face[3] == 0 && face[4] == 0xff && face[5] == 0x7f);
+    assert(face[6] == 127);
+    assert(!hv_xhci_scroll_at(pt, 1, 1, 0)); /* no notch */
+    /* Without the helper the same face carries the notch; it is the device that places
+       the pointer from the fingers then, and its report must not jump to a stale place. */
     hv_xhci_set_native_touch(pt, 0);
-    hv_xhci_pointer(pt, 12345, 6789);
-    assert(pt->ptr_pending && pt->ptr_report[5] == 0);
-    assert(!hv_xhci_scroll_step(pt, 1, 1)); /* dx present: caller keeps the virtio mouse */
-    assert(hv_xhci_scroll_step(pt, 0, -1));
-    assert(pt->ptr_pending && pt->ptr_report[5] == (uint8_t)-1 && pt->ptr_wheel == 0);
-    assert(pt->ptr_report[1] == (12345 & 0xff) && pt->ptr_report[3] == (6789 & 0xff));
-    /* Trackpad mode: the virtio mouse owns the cursor, so the wheel stays there as before. */
+    assert(hv_xhci_scroll_at(pt, 30000, 100, -1));
+    face = pt->tp_reports[(pt->tp_rtail - 1) % HV_TP_REPORTS];
+    assert(face[0] == 0x08 && face[2] == (30000 & 0xff) && face[4] == 100 && face[6] == (uint8_t)-1);
+    /* Trackpad mode: the virtio mouse owns the wheel, so the caller keeps it. */
     hv_xhci_set_pointer_mode(pt, HV_XHCI_POINTER_TRACKPAD);
-    assert(!hv_xhci_scroll_step(pt, 0, 1));
+    assert(!hv_xhci_scroll_at(pt, 12345, 6789, 1));
+    /* The absolute pointer (port 3) has no wheel: its report stays five bytes. */
+    hv_xhci_pointer(pt, 12345, 6789);
+    assert(pt->ptr_pending && pt->ptr_report[1] == (12345 & 0xff) && pt->ptr_report[3] == (6789 & 0xff));
 
     unsetenv("HV_USB_TOUCHSCREEN");
     HvXhci *normal = hv_xhci_create(&machine, &bus);

@@ -106,6 +106,7 @@ struct SessionView: View {
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
 
     var body: some View {
@@ -608,6 +609,11 @@ struct SessionView: View {
     /// in portrait the picture already fills the width and a loupe says nothing new.
     private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal && !isPortrait }
 
+    /// The zoom tools are the Magic Trackpad 2's. A Mac keeps the pointer it started with,
+    /// so the engine's mode is what this session's Mac is using — not the setting, which
+    /// applies the next time a Mac starts.
+    private var zoomAvailable: Bool { henge_vm_pointer_mode() == HV_POINTER_TRACKPAD }
+
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
     private var chromeMotion: Int {
@@ -762,8 +768,10 @@ struct SessionView: View {
                                 pasteTool
                             }
                             Spacer()
-                            tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
-                            Spacer()
+                            if zoomAvailable {
+                                tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
+                                Spacer()
+                            }
                             tool("info.circle", "Details") { showDetails = true }
                             Spacer()
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
@@ -920,7 +928,9 @@ struct SessionView: View {
             if UIPasteboard.general.hasStrings {
                 pasteTool
             }
-            tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+            if zoomAvailable {
+                tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+            }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
             tool("pause.fill", "Pause", tint: .white) { pauseTapped() }
@@ -1030,21 +1040,24 @@ struct SessionView: View {
         }
     }
 
-    /// The loupe's picture, kept fresh while the keyboard is up: a crop of the Mac's
-    /// screen around its pointer, snapped at the map's size and refreshed when the
-    /// guest draws a new frame or the pointer moves, so what is being typed shows as it
-    /// is typed and not a frame behind. The crop is read off one small snapshot of the
-    /// whole screen — the same 224-wide snapshot the zoom map takes — so the loupe
-    /// costs no more than the map does. Capturing off the main thread would be better
-    /// (the snapshot walks the screen texture), but the map captures on this thread
-    /// every two seconds and the loupe only while typing, on a 33 ms tick with the
-    /// capture skipped when nothing changed; a snapshot that fails (nothing drawn yet)
-    /// leaves the last picture standing rather than blanking the popup.
+    /// The loupe's picture, kept fresh while the keyboard is up: the piece of the Mac's
+    /// screen around its pointer, sampled straight from that piece of the screen at the
+    /// size the loupe draws it, and refreshed when the guest draws a new frame or the
+    /// pointer moves, so what is being typed shows as it is typed and not a frame
+    /// behind. Reading the region itself — rather than cropping the map's 224-wide
+    /// thumbnail of the whole screen, which stretched a 60-pixel crop across the popup —
+    /// is what keeps the typed text sharp. The region is the same share of the screen
+    /// the crop was, so a snapshot still costs about what the map's thumbnail does; the
+    /// loupe only runs while typing, on a 33 ms tick, and a snapshot that fails (nothing
+    /// drawn yet) leaves the last picture standing rather than blanking the popup.
     private func followTypingLoupe() async {
+        // The loupe is 220 points wide wherever it is up (landscape), drawn at the screen's
+        // own scale, so the region is sampled at that many pixels and stays sharp.
+        let width = max(1, Int((220 * displayScale).rounded()))
+        let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
-            let frames = henge_vm_gpu_frames()
             let centre = havePointer
                 ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
                                                 y: CGFloat(y) / CGFloat(mac.screen.height)))
@@ -1056,9 +1069,11 @@ struct SessionView: View {
                 if havePointer { loupeKnown = true; if centre != loupeCentre { loupeCentre = centre } }
                 // A fresh snapshot every tick keeps the typed text live instead of
                 // a frozen frame whose colours still drift with the guest.
-                if let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)),
-                   let crop = Self.loupeCrop(of: image, centre: loupeCentre) {
-                    loupeImage = crop
+                let region = CGRect(x: loupeCentre.x - Self.loupeShare.width / 2,
+                                    y: loupeCentre.y - Self.loupeShare.height / 2,
+                                    width: Self.loupeShare.width, height: Self.loupeShare.height)
+                if let image = MacPreview.capture(region: region, width: width, height: height) {
+                    loupeImage = UIImage(cgImage: image)
                 }
             }
             try? await Task.sleep(for: .milliseconds(33))
@@ -1071,19 +1086,6 @@ struct SessionView: View {
     private static func loupeCentre(for pointer: CGPoint) -> CGPoint {
         CGPoint(x: min(max(pointer.x, loupeShare.width / 2), 1 - loupeShare.width / 2),
                 y: min(max(pointer.y, loupeShare.height / 2), 1 - loupeShare.height / 2))
-    }
-
-    /// A crop of a whole-screen picture around its centre: `centre` is 0...1 of the
-    /// picture, and the crop is `loupeShare` of it. The picture's own coordinates, so
-    /// the crop tracks whatever size the snapshot was taken at.
-    private static func loupeCrop(of image: CGImage, centre: CGPoint) -> UIImage? {
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        let cw = w * loupeShare.width, ch = h * loupeShare.height
-        let rect = CGRect(x: min(max(centre.x * w - cw / 2, 0), w - cw),
-                          y: min(max(centre.y * h - ch / 2, 0), h - ch),
-                          width: cw, height: ch)
-        guard let crop = image.cropping(to: rect) else { return nil }
-        return UIImage(cgImage: crop)
     }
 
     // MARK: Status

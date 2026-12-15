@@ -3353,19 +3353,23 @@ static id cursor_image_from_bgra(const uint8_t *bits, size_t w, size_t h, size_t
     return attached;
 }
 
-/* Blends a cursor bitmap onto a w x h BGRA buffer, scaling position, hot spot, and size
-   from the display mode's pixel grid to the buffer's pixel grid. Returns 1 if drawn. */
-static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, const uint8_t *src_bgra,
-                        uint32_t cw0, uint32_t ch0, uint32_t src_stride, int hx, int hy,
-                        int *out_x0, int *out_y0, int *out_x1, int *out_y1) {
+/* Blends a cursor bitmap onto a w x h BGRA buffer showing the screen rectangle rx, ry,
+   rw, rh (each a share of the screen, 0..1), scaling position, hot spot, and size from
+   the display mode's pixel grid to the buffer's pixel grid. Returns 1 if drawn. */
+static int blend_cursor_region(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, const uint8_t *src_bgra,
+                               uint32_t cw0, uint32_t ch0, uint32_t src_stride, int hx, int hy,
+                               float rx, float ry, float rw, float rh,
+                               int *out_x0, int *out_y0, int *out_x1, int *out_y1) {
     if (!bgra || !src_bgra || !w || !h || !cw0 || !ch0 || where == 0xffffffff) return 0;
     uint32_t mw = 0, mh = 0;
     hv_pvg_lite_mode(&mw, &mh);
-    const float kx = (float)w / (float)(mw ? mw : w);
-    const float ky = (float)h / (float)(mh ? mh : h);
+    if (!mw) mw = w;
+    if (!mh) mh = h;
+    const float kx = (float)w / (rw * (float)mw);
+    const float ky = (float)h / (rh * (float)mh);
     const float scale = (float)cursor_scale();
-    int x = (int)lrintf(((float)(where & 0xffff) - (float)hx * scale) * kx);
-    int y = (int)lrintf(((float)(where >> 16) - (float)hy * scale) * ky);
+    int x = (int)lrintf(((float)(where & 0xffff) - (float)hx * scale - rx * (float)mw) * kx);
+    int y = (int)lrintf(((float)(where >> 16) - (float)hy * scale - ry * (float)mh) * ky);
     int cw = (int)lrintf((float)cw0 * scale * kx);
     int ch = (int)lrintf((float)ch0 * scale * ky);
     if (cw <= 0 || ch <= 0) return 0;
@@ -3390,6 +3394,16 @@ static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, c
     }
     if (out_x0) *out_x0 = x0, *out_y0 = y0, *out_x1 = x1, *out_y1 = y1;
     return 1;
+}
+
+/* Blends a cursor bitmap onto a w x h BGRA buffer showing the whole screen, scaling
+   position, hot spot, and size from the display mode's pixel grid to the buffer's pixel
+   grid. Returns 1 if drawn. */
+static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, const uint8_t *src_bgra,
+                        uint32_t cw0, uint32_t ch0, uint32_t src_stride, int hx, int hy,
+                        int *out_x0, int *out_y0, int *out_x1, int *out_y1) {
+    return blend_cursor_region(bgra, w, h, where, src_bgra, cw0, ch0, src_stride, hx, hy,
+                               0, 0, 1, 1, out_x0, out_y0, out_x1, out_y1);
 }
 
 /* Puts back what the pointer covered, and draws it where the shared page says it is now. */
@@ -4210,6 +4224,70 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
         if (cbuf) {
             [ctex getBytes:cbuf bytesPerRow:(NSUInteger)cw0 * 4 fromRegion:MTLRegionMake2D(0, 0, cw0, ch0) mipmapLevel:0];
             blend_cursor(bgra, w, h, where, cbuf, cw0, ch0, cw0 * 4, hx, hy, NULL, NULL, NULL, NULL);
+            free(cbuf);
+        }
+    }
+    return 0;
+}
+
+/* A crop of what the display shows: the screen rectangle rx, ry, rw, rh (each a share of
+   the screen, 0..1) drawn into a w x h BGRA picture with no padding, four samples to a
+   pixel. The typing loupe's own snapshot: it reads only the piece of the screen the
+   loupe shows, at the size the loupe draws it, so text is sharp instead of being cropped
+   out of a thumbnail of the whole screen. */
+int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h,
+                                 double rx, double ry, double rw, double rh) {
+    if (!m || !bgra || !w || !h) return -1;
+    if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw <= 0 || rh <= 0) return -1;
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rx + rw > 1) rw = 1 - rx;
+    if (ry + rh > 1) rh = 1 - ry;
+    if (rw <= 0 || rh <= 0) return -1;
+    HvReplay *r = (__bridge HvReplay *)m;
+    os_unfair_lock_lock(&r->screen_lock);
+    id<MTLTexture> tex = r->screen_tex, ctex = r->cursor_tex;
+    BOOL half = r->screen_half, shown = r->cursor_shown;
+    uint32_t W = r->screen_w, H = r->screen_h, cw0 = r->cursor_w, ch0 = r->cursor_h;
+    int hx = r->cursor_hot_x, hy = r->cursor_hot_y;
+    os_unfair_lock_unlock(&r->screen_lock);
+    id<MTLBuffer> buffer = tex.buffer;
+    if (!buffer || !W || !H || buffer.storageMode == MTLStorageModePrivate) return -1;
+    const uint8_t *base = (const uint8_t *)buffer.contents + tex.bufferOffset;
+    size_t row = tex.bufferBytesPerRow;
+    const uint8_t *lut = half ? half_to_byte() : NULL;
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *out = bgra + (size_t)y * w * 4;
+        uint64_t sy0 = (uint64_t)((ry + ((y + 0.25) / h) * rh) * H);
+        uint64_t sy1 = (uint64_t)((ry + ((y + 0.75) / h) * rh) * H);
+        const uint8_t *rows[2] = {base + (sy0 < H ? sy0 : H - 1) * row, base + (sy1 < H ? sy1 : H - 1) * row};
+        for (uint32_t x = 0; x < w; x++, out += 4) {
+            uint32_t sum[3] = {0, 0, 0};
+            uint64_t sx0 = (uint64_t)((rx + ((x + 0.25) / w) * rw) * W);
+            uint64_t sx1 = (uint64_t)((rx + ((x + 0.75) / w) * rw) * W);
+            size_t cols[2] = {sx0 < W ? sx0 : W - 1, sx1 < W ? sx1 : W - 1};
+            for (uint32_t k = 0; k < 4; k++) {
+                size_t sx = cols[k & 1];
+                const uint8_t *src = rows[k >> 1];
+                if (!half) {
+                    for (int c = 0; c < 3; c++) sum[c] += src[sx * 4 + c];
+                    continue;
+                }
+                const uint16_t *p = (const uint16_t *)(src + sx * 8);
+                for (int c = 0; c < 3; c++) sum[2 - c] += lut[p[c]];
+            }
+            for (int c = 0; c < 3; c++) out[c] = (uint8_t)((sum[c] + 2) / 4);
+            out[3] = 255;
+        }
+    }
+    const uint8_t *page = hv_pvg_lite_display_page(r->lite);
+    uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
+    if (ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {
+        uint8_t *cbuf = malloc((size_t)cw0 * ch0 * 4);
+        if (cbuf) {
+            [ctex getBytes:cbuf bytesPerRow:(NSUInteger)cw0 * 4 fromRegion:MTLRegionMake2D(0, 0, cw0, ch0) mipmapLevel:0];
+            blend_cursor_region(bgra, w, h, where, cbuf, cw0, ch0, cw0 * 4, hx, hy,
+                                (float)rx, (float)ry, (float)rw, (float)rh, NULL, NULL, NULL, NULL);
             free(cbuf);
         }
     }
