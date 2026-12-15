@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A loop's exit check is hoisted before its branch, and on by default
+- A conditional branch back (a loop's) used to test `exit_req` only inside its
+  chained exit, so each iteration took two taken branches: the guest's own, then
+  the exit's check-then-jump. Hoisting the test in front of the branch leaves the
+  guest's branch as the one taken branch, and chaining sends it straight to the
+  target block. Asked to leave, the cold path re-tests the condition and exits
+  to whichever PC the guest picks, so nothing changes semantically
+  (`core/translate.c`, `hoist_check` / `put_hoisted_check`).
+- On by default (`core/machine.c`, as the app's engine settings already showed
+  it): the knob existed but was off unless `HV_HOIST_CHECK` named it. Mac bench,
+  25 rounds, median JIT/native: `bench_loop` 1.99x -> 1.20x (JIT 0.696 -> 0.420 ms,
+  -39.7%), `bench_dispatch` 1.06x -> 0.94x (-11.7%), `bench_mem` 2.14x -> 1.93x
+  (-9.6%), `bench_calls` unchanged (no backward conditional branch).
+  `HV_HOIST_CHECK=0` turns it off, and `HV_EXIT_CHECKS` still forces a check on
+  every exit.
+- `tests/`: all 19 suites pass with it on (and `test_jit`, `test_mem`, `test_mmu`
+  with `HV_HOIST_CHECK=0`).
+
 ### The device-tree fixup waits for iBoot to finalize before moving the tree, and the length it publishes is 32 bits
 - iBoot writes `boot_args` (naming the tree) before it finalizes the tree, and its
   template still carries references into its own configuration (`syscfg/...`,
