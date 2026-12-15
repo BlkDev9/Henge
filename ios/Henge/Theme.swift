@@ -11,6 +11,9 @@ enum Desk {
     /// had — the sections and cards read grey, whatever the accent does; the text tones
     /// below keep their slight blue cast, because they are type, not surfaces.
     static let page = tone(light: (243, 243, 243), dark: (0, 0, 0))
+    /// The Details sheet's page: pitch black hides the sheet against the session, so in
+    /// dark mode it sits a hair above black and reads as a surface instead of a hole.
+    static let detailsPage = tone(light: (243, 243, 243), dark: (16, 16, 16))
     static let card = tone(light: (255, 255, 255), dark: (27, 27, 27))
     static let raised = tone(light: (231, 231, 231), dark: (42, 42, 42))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))

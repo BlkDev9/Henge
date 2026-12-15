@@ -25,6 +25,41 @@ Every change keeps its original author in the git history.
   page check are unchanged and stay on.
 - Turn `HV_PVG_PRESENT_ASYNC` on again to try it; it has not booted a Mac here.
 
+### Portrait typing keeps the picture centred, and the typing loupe stays live
+- In portrait, the Mac picture no longer sticks to the top while the keyboard is up:
+  it stays centred in the space left above the keyboard, moving up only as far as it
+  needs to avoid being covered.
+- The typing loupe stays in landscape now; in portrait the picture already fills the
+  width, so it says nothing new. In landscape it refreshes on every tick instead of a
+  frozen frame, so the text being typed shows live.
+
+### Only the tree `boot_args` names may grow, and only into zero slack
+- Every device-tree copy the pass patched could move its tail: a value too long for its slot (a short serial, a longer product name) took room from the 64 bytes behind the tree. Those copies are the ones iBoot is still building in iBootStage1, so iBoot could walk a tree whose tail had moved under it. Now only the tree `boot_args` names may grow -- the one iBoot has finished -- and a value that does not fit anywhere else is cut to a NUL-terminated prefix where the property is a string, or left as the firmware wrote it.
+- The growth measured its slack from 64 bytes into the buffer, so the first 64 bytes past a tree were never checked. It now counts from the tree's own end, so a byte that belongs to another structure stops the growth instead of being overwritten. `room_after` and `slack_after` both start at zero.
+- `HV_DT_FIXUP=0` (or `off`) turns the whole tree pass off for a boot (the log says so), so a guest that still stops with the pass off shows the fault is not in the tree. The default stays on.
+- `tests/test_dt_fixup.c` gains a check that a short slot behind a non-zero byte keeps its size and takes a cut prefix, and that the same slot grows when the slack is all zero.
+
+### The keyboard no longer drags the picture down with it, and the overlay buttons stay put
+- Opening the on-screen keyboard no longer moves the Mac picture into a row below the
+  controls, and no longer reveals the overlay buttons: they keep whatever shown or
+  hidden state they had, and stay hidden while typing, the way the portrait tool row
+  does. The picture stays centred at 0.95 of its size, with the keyboard and the
+  controls layered over it.
+- The picture's outline now follows its corners: a full screen (nothing scaled
+  down) has no outline, and a scaled or rounded one keeps its hairline.
+
+### The picture steps back less while typing, and its corners follow the device
+- With the on-screen keyboard up in landscape, the Mac picture now steps back to 0.95 of
+  its size, not 0.9 (`SessionView`'s landscape layout): it stays bigger under the
+  controls.
+- The picture keeps the rounded corners it wears upright, and they scale with it. The
+  corner is now one value in `Layout`, shared by the picture's clip, its hairline and
+  the portrait tool row's cut-out, so the three can never disagree. Edge to edge it stays
+  square, as before. Pulled in from the edge — the typing step-back, or the turn from
+  landscape to portrait — the corner is concentric with the device border: the host
+  corner (the 15 pt of the upright picture) less the pull-in past the strip the picture
+  must stay out of, at least that pull-in itself.
+
 ### What is being typed shows big while the keyboard is up
 - While the on-screen keyboard is up, the corner popup that showed the zoom map now shows
   a magnified piece of the Mac's screen around its pointer instead, so the text in the

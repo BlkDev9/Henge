@@ -35,7 +35,12 @@
    on the finished tree boot_args names, never on a copy iBoot is still
    building in iBootStage1 (the inserts move the tree's tail by about
    296 bytes, and 30814ab scoped them to the finished tree for that; the root's
-   rom, 44 bytes, follows the same rule -- see hv_dt_fixup_set_identity). All of
+   rom, 44 bytes, follows the same rule -- see hv_dt_fixup_set_identity).
+   A value too long for its slot (a short serial, a longer name) is the same
+   rule: only the finished tree may move its tail, and only into slack that is
+   all zero from the tree's own end. Every copy iBoot is still building keeps
+   its size; a string there is cut to a NUL-terminated prefix instead.
+   HV_DT_FIXUP=0 (or "off") turns the whole pass off for one boot. All of
    /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
    (the Mac's own switch; on when it is not called). Resolution, the selected
    mode and the display page are untouched either way. */
