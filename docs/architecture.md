@@ -271,6 +271,20 @@ of a 32-byte name, a size and a value (m1n1's adt.py documents it). The fixup re
 alone. The model identifier is opt-in: the app snaps it to the newest iPhone the guest
 macOS recognises, same variant, so the About artwork follows (`DeviceIdentity.swift`);
 macOS keys some hardware decisions off `hw.model`.
+The tree is only moved once iBoot has finalized it: `boot_args` can name the tree
+while its template still carries iBoot's own references into its configuration
+(`syscfg/...`, e.g. `/chosen`'s `mac-address-ethernet0`, the root's `config-number`
+and `region-info`), and iBoot then writes the resolved values into the tree.
+An insert or a grown slot moves the tree's tail under those references, so the
+resolved value lands where the property was before the move (the AppleImage4
+"non-sensical crypto hash method" panic, 2026-12-15). While a `syscfg/` reference
+is left the pass only patches values in place; the ROM (44 bytes at the root) and
+the display identity keys are inserted, and a short slot grows, once iBoot has
+resolved them and the tree has stood settled for 20 ms. The tree's length is
+`boot_args`' `deviceTreeLength`, a 32-bit field
+at +104 (with `CommandLine` at +108); after a grow it is republished there as a
+uint32, every poll while the fixup stands, so a length iBoot wrote from before the
+move is put right again.
 
 ## Sharing
 

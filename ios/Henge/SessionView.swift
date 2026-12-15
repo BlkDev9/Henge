@@ -685,14 +685,15 @@ struct SessionView: View {
         init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat) {
             self.insets = insets
             let big = full.height >= 600 // an iPad on its side, or a window on one
-            // The picture's corner. Edge to edge the picture takes the host window's own
-            // shape: clipped by the device edge it stays square, as before. Pulled in
-            // from that edge — the typing step-back, or the turn to upright — the corner
-            // comes back and stays concentric with the device border: the host corner
-            // (the 15 pt the upright picture has worn) less the pull-in beyond the
-            // strip the picture must stay out of, at least that pull-in itself, so it
-            // scales down with the shrinking picture instead of staying one flat cut.
-            let hostCorner: CGFloat = 15
+            // The picture's corner. Edge to edge the picture takes the device screen's own
+            // shape — the device's round corners exactly, as the display is the screen.
+            // Pulled in from that edge — the typing step-back, or the turn to upright — the
+            // corner comes back and stays concentric with the device border: the device's own
+            // corner (`Device.screenCornerRadius`) less the pull-in beyond the strip the
+            // picture must stay out of, at least that pull-in itself, so it scales down with
+            // the shrinking picture instead of staying one flat cut, and a keyboard opening
+            // starts the animation from the device's corners rather than a square display.
+            let hostCorner: CGFloat = Device.screenCornerRadius
             func concentric(_ pullIn: CGFloat, buffer: CGFloat) -> CGFloat {
                 let beyond = pullIn - buffer
                 if beyond <= 0 { return hostCorner }
@@ -707,7 +708,7 @@ struct SessionView: View {
                 screen = CGRect(x: x, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
-                corner = 0
+                corner = hostCorner
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
@@ -726,7 +727,7 @@ struct SessionView: View {
                 screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
-                corner = typing ? concentric((rest - height) / 2, buffer: 0) : 0
+                corner = typing ? concentric((rest - height) / 2, buffer: 0) : hostCorner
                 toolsY = 0
                 pad = .zero
                 if y - insets.top >= 54 { barY = insets.top + (y - insets.top) / 2 }
@@ -738,7 +739,7 @@ struct SessionView: View {
                 screen = CGRect(x: (full.width - width) / 2, y: (full.height - height) / 2, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
-                corner = 0
+                corner = hostCorner
                 toolsY = 0
                 pad = .zero
             } else {
@@ -1339,7 +1340,7 @@ struct SessionView: View {
                     .deskCard()
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, Desk.contentTop(pushed: true))
+                .padding(.top, Desk.sheetTop)
                 .padding(.bottom, 24)
                 .deskColumn()
             }

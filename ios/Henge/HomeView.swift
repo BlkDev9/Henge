@@ -662,13 +662,12 @@ struct HomeView: View {
             }
         }
         .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous))
-        // The same bezel the hero picture wears, at this copy's own width: the row thumbnail,
-        // the picture flying between a row and the hero, and the hero at rest all wear the one
-        // frame, and it holds its proportion as the rectangle grows and shrinks under them.
-        .previewBezel(cornerRadius: heroSize ? 18 : 5)
-        .overlay(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous)
-            .stroke(Desk.hairline, lineWidth: 0.5))
+        // The device's own corner at this picture's width, and the black band inside it: the row
+        // thumbnail, the picture flying between a row and the hero, and the hero at rest all wear
+        // the one shape, and its corner is the device's at whatever size they are drawn.
+        .clipShape(PreviewShape())
+        .previewBezel()
+        .overlay(PreviewShape().stroke(Desk.hairline, lineWidth: 0.5))
         .accessibilityHidden(true)
     }
 }
@@ -801,7 +800,9 @@ private struct MacHero: View {
             }
         }
         .padding(14)
-        .deskCard(radius: 30)
+        // The card's corner, concentric with the picture it holds: the picture's own corner
+        // plus these 14 points. The top card only; the rows keep the list's own.
+        .deskCard(radius: PreviewBezel.heroCardCorner)
     }
 
     /// One Mac's title row, as the hero draws it: name and the chevron into its settings.
@@ -833,7 +834,7 @@ private struct MacHero: View {
             // Macs' tagged glows on the flight's progress, so the light never goes out
             // while the swap runs and never jumps at its end either. The slot itself is
             // `Desk.raised` at 0.75: at half strength it read as barely there at all.
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            PreviewShape()
                 .fill(Desk.raised.opacity(0.75))
                 .aspectRatio(mac.aspect, contentMode: .fit)
                 .background {
@@ -885,12 +886,12 @@ private struct MacHero: View {
                     }
                 }
             }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(PreviewShape())
         // The device's own black bezel inside the picture's edge, the way the screen sits in
         // the device this page is on; the hairline outside it still marks the picture's rim
         // against the card.
-        .previewBezel(cornerRadius: 18)
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
+        .previewBezel()
+        .overlay(PreviewShape().stroke(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
         // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
         // than a halo round it. A screen too dark to throw light draws none: a dark halo over

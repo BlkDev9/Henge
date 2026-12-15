@@ -6,6 +6,114 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The device-tree fixup waits for iBoot to finalize before moving the tree, and the length it publishes is 32 bits
+- iBoot writes `boot_args` (naming the tree) before it finalizes the tree, and its
+  template still carries references into its own configuration (`syscfg/...`,
+  `macaddr/...,syscfg/...` — `/chosen`'s `mac-address-ethernet0`, the root's
+  `config-number` and `region-info`) that iBoot later resolves by writing into the
+  tree. The root's `rom` insert (44 bytes, added in `366ddf9`), and a slot grown for
+  a longer value, moved every byte after the root's properties (`/chosen` included)
+  under iBoot's own references: iBoot then wrote the resolved value at where the
+  property was before the move, over the bytes that had shifted there — the
+  AppleImage4 "non-sensical crypto hash method" panic (the guest's
+  `/chosen/crypto-hash-method` corrupted) and the iBootStage1 reset loop that
+  followed (`host/dt_fixup.c`). `adt_unresolved()` checks the tree for a `syscfg/`
+  reference: while one is left, the pass only patches values in place (a short slot
+  is cut, nothing is inserted and no slot grows); once iBoot has resolved them and
+  the tree has stood settled for 20 ms (its placeholder writes are done too),
+  `patch_final` grows the slot and inserts the ROM and the display identity keys.
+  The holding pass (`hv_dt_fixup_tree`) grows a slot only on a tree with none left.
+- `boot_args`' `deviceTreeLength` is a `uint32_t` at +104, with `CommandLine` right
+  behind it at +108 (XNU's `pexpert/arm64/boot.h`). `patch_final` read and wrote
+  eight bytes there: the published length was unreadable whenever `CommandLine` held
+  anything, and writing the grown length zeroed `CommandLine`'s first four
+  characters (a boot's `boot-args`). It now reads and writes the 32-bit field and
+  re-publishes the tree's length every poll while the fixup stands, so a length
+  iBoot wrote from before the move is put right again.
+- `tests/test_dt_fixup.c`: a tree with an unresolved `syscfg/` reference keeps its
+  short serial cut and gains no ROM until the reference is resolved, then the slot
+  grows and the root gains `rom`; a boot_args copy's uint32 length is republished
+  after the ROM insert while `CommandLine`'s first four bytes stay untouched.
+  `test_dt_fixup` passes (clang, all checks).
+
+### A plan that came back is kept for one turn-over, not for the whole boot
+- A plan's "came back" mark (`used`, set by a replay or a promotion) was never cleared, so after
+  the first turn-over nearly everything in the arena was marked and making room went back to
+  dropping by record order — which is the order the code cache's ring evicts by too. A field log
+  (2026-12-15, macOS 27 setup) had 819K plans evicted in 11 minutes with 48% of them replayed
+  from the spill afterwards.
+- `make_room_locked` now spends the marks in the compaction that honours them: the next
+  turn-over's first pass drops what nothing asked for since the last one, and the plans asked
+  for in that window are kept ahead of it. A mark read from the file (record byte 37) is
+  honoured by the boot's first turn-over, as before (`core/trans_cache.c`, `core/trans_cache.h`).
+- `tests/test_trans_cache.c` covers a plan that came back before a turn-over being kept through
+  it, its mark being spent there, and the plan going first in the next turn-over.
+
+### The waiting Touch Bar strip says its piece, and the loupe leaves it the room
+- With the Touch Bar on and no Guest Tools yet, the waiting strip ("Waiting for Guest Tools in
+  order to display a Touch Bar") marked itself shown the moment it first appeared — before it
+  was ever drawn — and the session drew the shelf again a frame later (the keyboard's own inset
+  rising, the loupe's picture), which took the strip away at once, so the notice never showed.
+  It is now marked shown when its three seconds are over and it has closed, so it stands over
+  the keyboard for its three seconds and closes upward once a boot
+  (`ios/Henge/TouchBar.swift`).
+- The Touch Bar shelf also stands over the typing loupe now, and the loupe centres in the room
+  left above the keyboard and the strip (`loupeRoom`), so the bigger loupe no longer covered
+  the strip's place or the waiting strip's (`ios/Henge/SessionView.swift`,
+  `ios/Henge/TouchBar.swift`).
+
+### The typing loupe is big and centred, its picture is a whole frame, and the keyboard takes no fingers
+- The keyboard's zoom popup (the typing loupe) was a 220-point tile in the screen's corner with a
+  hairline ring in its middle, and its picture flickered where the Mac's picture moved: the crop
+  read the display's memory from the CPU while the guest's GPU was drawing the next frame into
+  it, so a frame caught half drawn tore across the loupe. The loupe is now half the screen
+  across, centred in the part of the screen the keyboard leaves (so the whole of it stays above
+  the keyboard), with no ring, and its picture is drawn by the GPU on the display's own queue
+  after the frames already committed (`hv_pvg_metal_snapshot_region`), sampled with the linear
+  filter, and only taken again when the guest draws a new frame or the pointer moves
+  (`ios/Henge/SessionView.swift`, `devices/pvg_metal.m`).
+- While the keyboard was up the screen still took fingers: a touch resting on the screen moved
+  the Mac's pointer, and the loupe followed it about. The touch surface and the trackpad now
+  take no touches while typing — one already down is lifted in the guest — so the Mac ignores
+  touch until the iOS keyboard goes (`ios/Henge/NativeTouchSurface.swift`,
+  `ios/Henge/Trackpad.swift`, `ios/Henge/SessionView.swift`).
+
+### Every tab title sits a little further down alike, and the iPhone's pill floats over its pages
+- The tab pages' titles now all share `Desk.pageTop` 8 points further from the top: 40
+  below the safe area on a phone, and the pill's clearance plus 40 on an iPad, so Home,
+  Install and Settings stand at one height, slightly more distant than before
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+- The Details sheet took `Desk.contentTop(pushed: true)` for its title: on an iPad that is the
+  78 points a pushed tab page keeps under the pill, but a sheet has no pill over it, only its
+  own Done bar — so the title sat well below the bar. A sheet now takes `Desk.sheetTop`: 16
+  points below its bar on an iPad and 8 on a phone (`ios/Henge/Theme.swift`,
+  `ios/Henge/SessionView.swift`).
+- On an iPhone the tab pill sat in a row below the pages, so the thin material only blurred
+  the page's flat colour behind it and no view showed through, while on an iPad it floats
+  over the pages. It is now a bottom safe-area inset over the pages on iPhone too: content
+  scrolls beneath the pill and the material shows it through, as on iPad, while the inset
+  keeps the scroll's end clear above the pill (`ios/Henge/HengeApp.swift`).
+
+### The Mac's display wears the device's own corners, and the keyboard keeps them
+- The session's Mac view was clipped square edge to edge and only rounded by a fixed 15
+  points when pulled in — so opening the keyboard scaled the display down from a square
+  picture to a rounded one. Its corner is now `Device.screenCornerRadius` at rest — the
+  device's own round corners, exactly — and stays concentric with the device border when it
+  is pulled in or stepped back, so the keyboard's animation starts from the device's
+  corners (`ios/Henge/SessionView.swift`).
+
+### A Mac's picture wears the device's corners, inside and out, and the hero card follows
+- The preview outline rounded only its outside: the picture was clipped to a fixed 18 points and
+  the black band was stroked inside it, so the band's inner edge was nearly square. Every
+  picture — the hero, a row's thumbnail, the copy that flies between them — is now clipped to
+  `PreviewShape`, a rounded rectangle whose corner is the device screen's own scaled to the
+  picture's width (`PreviewBezel.corner(for:)`: the screen's radius over the device's shorter
+  side), so the band follows evenly on both its edges. The start's zoom begins on that same
+  corner (`BootZoom` in `ios/Henge/HengeApp.swift`).
+- The hero card's corner now matches the picture it holds: the picture's corner plus the card's
+  14 points of padding, so the two stay concentric. The top card only; the rows keep theirs
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
 ### A press on a pill rises the bar at once again
 - A still finger on a pill did not rise the bar, and then it did after about a second:
   the bar's own simultaneous gesture waited on the buttons before it heard the hand —

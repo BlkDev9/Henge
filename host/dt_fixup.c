@@ -109,6 +109,7 @@ static int grow_ok;
    insert in adt_walk): no tree Apple ships carries one, so where no slot is
    carried the finished tree gains it, and nowhere else. */
 static double property_scan_at; /* find_by_property's throttle, reset for each new machine */
+static double settled_at; /* when the final tree's last syscfg reference was seen resolved */
 
 static double now(void) {
     struct timespec ts;
@@ -938,6 +939,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     grow_final_only = 0;
     grow_ok = 0;
     property_scan_at = 0;
+    settled_at = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -1125,6 +1127,39 @@ static uint64_t slack_after(uint64_t off, uint64_t len) {
     return room;
 }
 
+/* Whether iBoot is still to finalize the tree: its template carries property values that point
+   into its own configuration ("syscfg/...", alone or beside a "macaddr/..." part: /chosen's
+   mac-address-ethernet0 and software-behavior, the root's config-number and region-info), which
+   iBoot resolves into bytes when it finalizes the tree. While one is left iBoot still walks the
+   tree and writes resolved values into it, so the tail must not move under it: an insert or a
+   grown slot would leave iBoot writing at where the property was before the move (over the
+   bytes now there -- the next property's, or /chosen's crypto-hash-method; the AppleImage4
+   "non-sensical crypto hash method" panic, 2026-12-15, and the iBootStage1 reset loop that
+   followed). So a tree is only moved once none is left. */
+static int adt_unresolved(const uint8_t *p, uint64_t avail, int depth) {
+    if (depth > 64 || avail < 8) return 0;
+    uint32_t nprop = le32(p), nchild = le32(p + 4);
+    if (nprop > 4096 || nchild > 4096) return 0;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return 0;
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return 0;
+        if (size >= 7 && memmem(p + off, size, "syscfg/", 7)) return 1;
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < nchild; i++) {
+        if (off >= avail) return 0;
+        int dummy = 0;
+        uint64_t used = adt_walk((uint8_t *)p + off, avail - off, 0, &dummy, 0, 0);
+        if (!used) return 0;
+        if (adt_unresolved(p + off, used, depth + 1)) return 1;
+        off += used;
+    }
+    return 0;
+}
+
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
@@ -1138,10 +1173,20 @@ static int patch_final(void) {
         int dummy = 0;
         uint64_t walked = adt_walk(ram + final_off, avail, 0, &dummy, 0, 0);
         if (!walked) return 0; /* not a tree at the moment */
-        /* The length boot_args publishes now (iBoot updates it at finalize too). */
-        if (have_final_len_off && final_len_off + 8 <= ram_size) {
-            uint64_t pub = 0;
-            memcpy(&pub, ram + final_len_off, 8);
+        int settled = !adt_unresolved(ram + final_off, walked, 0);
+        /* iBoot may still be writing its last placeholders after the references are gone:
+           once the tree has been settled for 20 ms (a boot_args-named tree only; a tree the
+           tests hand over settled is moved at once), its tail may move. */
+        if (!settled) settled_at = 0;
+        else if (!settled_at) settled_at = now();
+        int ready = settled && (!have_final_len_off || now() - settled_at >= 0.02);
+        /* The length boot_args publishes now (iBoot updates it at finalize too): a uint32 at
+           +104 (deviceTreeLength), with the first bytes of CommandLine right behind it at
+           +108. Reading or writing eight bytes there took CommandLine's first four
+           characters for the length's high half. */
+        if (have_final_len_off && final_len_off + 4 <= ram_size) {
+            uint32_t pub = 0;
+            memcpy(&pub, ram + final_len_off, 4);
             if (pub >= 40 && pub <= (1u << 20) && pub <= ram_size - final_off) {
                 final_pub_len = pub;
                 final_len = pub;
@@ -1155,13 +1200,21 @@ static int patch_final(void) {
         uint64_t bound = base + slack_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
         if (bound < walked) bound = walked;
-        int ch = adt_patch(ram + final_off, bound, bound, &span, 1, 1);
+        /* A tree iBoot is still finalizing is only patched in place: its references into the
+           tree would be left pointing at where a property was before the tail moved. Once its
+           references are resolved and it has stood settled for a moment, the inserts and a
+           grown slot may move the tail. */
+        int ch = adt_patch(ram + final_off, bound, bound, &span, ready, ready);
         if (ch < 0) return 0;
-        /* A grown tree is longer than the length boot_args published: publish
-           the new length there too, or the kernel copies a tree missing its tail. */
-        if (span > final_pub_len && have_final_len_off) {
-            memcpy(ram + final_len_off, &span, 8);
-            final_pub_len = span;
+        /* A grown tree is longer than the length boot_args published: publish the new length
+           there too, or the kernel copies a tree missing its tail. Checked every poll, so a
+           value iBoot wrote from before the move is put right again. */
+        if (have_final_len_off && final_len_off + 4 <= ram_size) {
+            uint32_t want = span > 0xffffffffu ? 0xffffffffu : (uint32_t)span;
+            uint32_t pub = 0;
+            memcpy(&pub, ram + final_len_off, 4);
+            memcpy(ram + final_len_off, &want, 4);
+            if (pub != want) final_pub_len = span;
         }
         if (span > final_len) final_len = span;
         final_span = span;
@@ -1191,12 +1244,15 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
            into the buffer's slack, and patch_final publishes the longer length. */
         uint64_t room = len + room_after(offset, len);
         if (room > ram_size - offset) room = ram_size - offset;
-        /* Not the finished tree yet in any sense that can grow its tail: the
-           display identity insert waits for patch_final, once `boot_args`
-           names this tree and iBootStage1 is over. */
-        /* The tree `boot_args` names, so it may move its tail: into the zero slack
-           verified from the tree's own end, and no further. */
-        int ch = adt_patch(b, room, room, &span, 0, 1);
+        /* Only a tree iBoot has finished finalizing may move its tail: while a "syscfg/"
+           reference is left, iBoot still holds its own references into the tree and a moved
+           tail leaves it writing over the wrong bytes. patch_final grows the slot and inserts
+           once those are resolved; here an unresolved tree is only patched in place, and the
+           inserts wait for patch_final (grow_final_only). */
+        int dummy = 0;
+        uint64_t measured = adt_walk(b, room, 0, &dummy, 0, 0);
+        int may_grow = measured && !adt_unresolved(b, measured, 0);
+        int ch = adt_patch(b, room, room, &span, 0, may_grow);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
         n = ch;

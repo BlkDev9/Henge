@@ -81,9 +81,11 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            // On iPad the pill floats over the pages, so a page's content passes behind it as it
-            // scrolls. The pages keep their titles clear of the pill themselves. iPhone keeps
-            // the pill in a row at the bottom.
+            // The pill floats over the pages on both, so a page's content passes behind it as
+            // it scrolls and the thin material shows the views through: at the top on iPad,
+            // at the bottom on iPhone. The pages keep their titles clear of the pill
+            // themselves on iPad; on iPhone the pill is a safe-area inset, which keeps the
+            // scroll's end clear of it.
             VStack(spacing: 0) {
                 if Device.isPad {
                     // The scroll edge and the pill are root chrome, at the root's level:
@@ -104,13 +106,18 @@ struct RootView: View {
                             .padding(.top, 2)
                     }
                 } else {
-                    // The pages scroll down to the pill's row, and a page cut off at a
-                    // straight line there read as content missing, not as content under
-                    // the controls: the page's own colour fades up over the last of it —
-                    // the iPad's scroll edge, at the other end of the window.
+                    // The page's own colour fades up over the last of the page, behind the
+                    // pill: the iPad's scroll edge, at the other end of the window.
+                    //
+                    // The pill is a safe-area inset, not a row below the pages in the
+                    // stack: it sits over the pages, so content scrolls beneath it and the
+                    // thin material lets the views show through — as on iPad — and the
+                    // inset keeps the scroll's end above the pill without a cut line.
                     pages
                         .overlay(alignment: .bottom) { bottomEdge }
-                    tabBar.padding(.bottom, 4)
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            tabBar.padding(.bottom, 4)
+                        }
                 }
             }
             // The page colour fills the window outside the blur: with the background under
@@ -344,7 +351,7 @@ struct RootView: View {
                         .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
                 }
                 .frame(width: start.width, height: start.height)
-                .modifier(BootZoom(t: zoomOut ? 1 : 0, startCorner: 18,
+                .modifier(BootZoom(t: zoomOut ? 1 : 0, startCorner: PreviewBezel.corner(for: start.width),
                                    endCorner: Device.screenCornerRadius, grow: grow))
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
@@ -399,8 +406,8 @@ struct RootView: View {
 
     /// The scroll edge under the pill: the page's own colour runs from 80% at the very top
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
-    /// the page. The gradient alone shades it; there is no blur. iPad only: the iPhone's
-    /// pill sits below the pages, and its own edge is `bottomEdge`.
+    /// the page. The gradient alone shades it; there is no blur. iPad only: on iPhone the
+    /// pill floats at the bottom, and its own edge is `bottomEdge`.
     ///
     /// Root chrome, independent of the pages: it sits in the root's own stack beside
     /// the pill, outside `pages` entirely, so no page scale and no page transaction
@@ -420,10 +427,10 @@ struct RootView: View {
         .allowsHitTesting(false)
     }
 
-    /// The scroll edge above the pill on iPhone: the page's own colour runs from 80% at
-    /// the very bottom up to nothing, so content scrolling down to the pill dissolves
-    /// into the page instead of being cut off at a straight line where the pages end.
-    /// The iPad's edge, at the other end; the gradient alone shades it, with no blur.
+    /// The scroll edge behind the pill on iPhone: the page's own colour runs from 80% at
+    /// the very bottom up to nothing, so content scrolling under the pill dissolves
+    /// into the page as it does at the iPad's edge. The iPad's edge, at the other end
+    /// of the window; the gradient alone shades it, with no blur.
     private var bottomEdge: some View {
         LinearGradient(stops: [
             .init(color: Desk.page.opacity(0.8), location: 0),

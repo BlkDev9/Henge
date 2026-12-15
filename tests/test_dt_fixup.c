@@ -1126,6 +1126,87 @@ static void test_more_than_eight_tree_copies(void) {
     free(ram);
 }
 
+/* While iBoot's own references ("syscfg/...") are still in the tree it has not finalized it:
+   the pass only patches in place (a short serial is cut, nothing grows, no rom is inserted)
+   until iBoot resolves them; then the slot grows and the root gains its rom. */
+static void test_waits_for_iboot_finalize(void) {
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42};
+    static const uint8_t stub[8] = {'C', '0', '2', 'D', '5', 'T', '2', 'M'};
+    static const uint8_t cfgreg[29] = "syscfg/CFG#/0x40,zeroes/0x40";
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x7778, mac, NULL);
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(2);
+    a_u32(0);
+    a_prop_bytes("serial-number", stub, 8);
+    a_prop_bytes("config-number", cfgreg, sizeof cfgreg);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, sizeof adt) == 1);
+    CHECK(adt[40] == 8);                         /* not grown: iBoot still holds the tree */
+    CHECK(!memcmp(adt + 44, id.serial, 7));      /* a cut prefix, in place */
+    CHECK(!memmem(adt, sizeof adt, "rom\0", 4));  /* and nothing inserted */
+    hv_dt_fixup_poll();                          /* iBoot has not resolved it yet */
+    CHECK(adt[40] == 8);
+    CHECK(!memmem(adt, sizeof adt, "rom\0", 4));
+    /* iBoot finalizes: the reference becomes its bytes. */
+    uint8_t *ref = memmem(adt, sizeof adt, "syscfg/", 7);
+    CHECK(ref != NULL);
+    if (ref) memset(ref, 0, sizeof cfgreg);
+    hv_dt_fixup_poll();                          /* now the slot grows and the rom goes in */
+    CHECK(adt[40] == (uint8_t)(strlen(id.serial) + 1));
+    CHECK(!memcmp(adt + 44, id.serial, strlen(id.serial) + 1));
+    CHECK(memmem(adt, sizeof adt, "rom\0", 4));
+    hv_dt_fixup_stop();
+}
+
+/* The length boot_args publishes is a uint32 at +104, with the first bytes of CommandLine
+   right behind it at +108: publishing a grown tree's length must not take CommandLine's
+   first four characters as the length's high half. */
+static void test_final_length_keeps_command_line(void) {
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x7779, mac, NULL);
+    uint64_t size = 4 << 20, ba = 0x8000, tree = 0x20000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(0);
+    a_prop("serial-number", "C02XXXXXXXXX\0", 13);
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    /* boot_args: revision 3, version 2, virtBase at +8, physBase at +16 (the RAM base),
+       memSize at +24, DeviceTreeP at +96 (a 0xfffffe virtual), deviceTreeLength (uint32)
+       at +104, CommandLine at +108. */
+    uint64_t virt = 0xfffffe0000000000ull, v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    uint32_t l = (uint32_t)tlen;
+    memcpy(ram + ba + 104, &l, 4);
+    memcpy(ram + ba + 108, "arg1", 4);           /* CommandLine */
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
+    hv_dt_fixup_poll(); /* find_boot_args_tree holds the tree */
+    CHECK(memcmp(ram + ba + 108, "arg1", 4) == 0);
+    hv_dt_fixup_poll(); /* first settled poll: the tree is patched in place only */
+    usleep(25000);      /* settled for a moment: iBoot's finalize is over */
+    hv_dt_fixup_poll(); /* patch_final inserts the rom and republishes the length */
+    uint32_t got = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 44));               /* the grown tree's length, uint32 */
+    CHECK(memcmp(ram + ba + 108, "arg1", 4) == 0);      /* CommandLine is untouched */
+    CHECK(ram[ba + 112] == 0);
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -1151,6 +1232,8 @@ int main(void) {
     test_adt();
     test_adt_display_identity();
     test_rom_insert_final_only();
+    test_waits_for_iboot_finalize();
+    test_final_length_keeps_command_line();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();

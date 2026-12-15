@@ -92,9 +92,10 @@ typedef struct HvTransCacheEntry {
     uint32_t plan_off;   /* into the arena; plan_len 0: metadata only, nothing to replay */
     uint32_t plan_len;
     uint8_t  ninsns;
-    /* Something asked for those bytes again: in the boot that wrote the file (record byte 37) or in
-       this one. It is what makes room keeps and what it drops first, and it crosses a boot so a warm
-       boot's first eviction does not throw away its first boot's first plans. */
+    /* Something asked for those bytes again: in the boot that wrote the file (record byte 37), or
+       in this one since the last turn-over (make_room_locked spends the marks it honoured). It is
+       what makes room keeps and what it drops first, and it crosses a boot so a warm boot's first
+       eviction does not throw away its first boot's first plans. */
     uint8_t  used;
 } HvTransCacheEntry;
 

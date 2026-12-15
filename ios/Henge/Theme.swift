@@ -39,10 +39,10 @@ enum Desk {
     static let tabPillClearance: CGFloat = 46
 
     /// Where every page's title starts: the tab pill's clearance on iPad, then the gap above
-    /// the title — 32 points, a little more than the 24 it sat at, so every title stands
-    /// further from the top. Home and Install sat closer to the pill before; all three share
-    /// this now.
-    static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 32 : 32
+    /// the title — 40 points, 8 more than the 32 it sat at, so every tab title stands a
+    /// little further from the top, on an iPad and a phone alike. The pushed pages take the
+    /// same line on iPad (`contentTop(pushed:)`).
+    static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 40 : 40
 
     /// How far a page's content starts from the top. A tab page keeps the pill's clearance
     /// here; a pushed page already sits below its bar — 16 below it on a phone, and the pill's
@@ -50,6 +50,11 @@ enum Desk {
     static func contentTop(pushed: Bool) -> CGFloat {
         pushed ? (Device.isPad ? pageTop : 16) : pageTop
     }
+
+    /// How far a sheet's page starts from its top. A sheet has no tab pill over it — its own
+    /// bar sits at its top — so its title takes a plain gap below it: 8 points on a phone and
+    /// 16 on an iPad, clear of the sheet's bar, without the pill's clearance a tab page keeps.
+    static let sheetTop: CGFloat = Device.isPad ? 16 : 8
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
@@ -1016,12 +1021,57 @@ enum PreviewBezel {
 
     /// The band's width for a picture `width` points wide.
     static func width(for width: CGFloat) -> CGFloat { width * share }
+
+    /// The corner a picture `width` points wide wears: the device screen's own corner, its share
+    /// of the face's shorter side, so the picture keeps the device's corners at any scale
+    /// instead of hugging a fixed radius that rounds the outside of a wide picture and leaves
+    /// its inside nearly square.
+    static func corner(for width: CGFloat) -> CGFloat {
+        let screen = UIScreen.main.bounds.size
+        return width * Device.screenCornerRadius / max(min(screen.width, screen.height), 1)
+    }
+
+    /// The width the hero's picture is drawn at: the page's column, 680 at most, less its
+    /// 16-point margins and the card's 14 points of padding.
+    static var heroWidth: CGFloat { min(UIScreen.main.bounds.width, 680) - 32 - 28 }
+
+    /// The corner of the hero card, concentric with the picture it holds: the picture's own
+    /// corner plus the card's padding. Only the top card takes it; the rows below keep theirs.
+    static var heroCardCorner: CGFloat { corner(for: heroWidth) + 14 }
+}
+
+/// The shape of a Mac's picture: a rounded rectangle whose corner is the device screen's at its
+/// own width (`PreviewBezel.corner(for:)`), so the hero, a row's thumbnail and the copy flying
+/// between them all wear the device's corners at their size, and the black band drawn inside
+/// follows the shape evenly, inside and out.
+struct PreviewShape: InsettableShape {
+    var inset: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        let corner = max(PreviewBezel.corner(for: rect.width) - inset, 0)
+        return RoundedRectangle(cornerRadius: corner, style: .continuous)
+            .path(in: rect.insetBy(dx: inset, dy: inset))
+    }
+
+    func inset(by amount: CGFloat) -> PreviewShape { PreviewShape(inset: inset + amount) }
 }
 
 extension View {
     /// Draws the device's black bezel just inside this picture's rounded edge: the frame the
-    /// screen sits in, over the picture's own rim. Applied after the clip, so the band stays
+    /// screen sits in, over the picture's own rim, sharing the picture's `PreviewShape` corner
+    /// so the band runs evenly on both of its edges. Applied after the clip, so the band stays
     /// inside the shape it belongs to.
+    func previewBezel() -> some View {
+        overlay {
+            GeometryReader { proxy in
+                PreviewShape()
+                    .strokeBorder(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
+            }
+        }
+    }
+
+    /// The bezel at a corner given outright, for a picture already growing to the screen's own
+    /// corner of its own accord (see `BootZoom`).
     func previewBezel(cornerRadius: CGFloat) -> some View {
         overlay {
             GeometryReader { proxy in

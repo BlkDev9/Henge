@@ -40,6 +40,11 @@
    rule: only the finished tree may move its tail, and only into slack that is
    all zero from the tree's own end. Every copy iBoot is still building keeps
    its size; a string there is cut to a NUL-terminated prefix instead.
+   "Finished" means iBoot has resolved its own references in the tree
+   (`syscfg/...`): boot_args can name the tree before iBoot finalizes it, and
+   moving the tail while one is left leaves iBoot writing its resolved value
+   over the bytes that shifted there. While one is left the pass only patches
+   in place; the inserts and a grown slot wait for iBoot to resolve them.
    HV_DT_FIXUP=0 (or "off") turns the whole pass off for one boot. All of
    /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
    (the Mac's own switch; on when it is not called). Resolution, the selected

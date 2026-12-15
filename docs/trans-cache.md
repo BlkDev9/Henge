@@ -142,11 +142,17 @@ it is the size of the code cache, and it is written as plans are dropped rather 
 a save.
 
 What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
-matters: a full cache drops the oldest plans **nothing replayed this boot**, then compacts the arena and
-builds the lookup index again, and only if that was not enough does it drop the oldest of the ones it
-did replay. It frees a quarter of the arena at a time, so this is not paid for on every plan. What a
-second boot keeps is therefore what it used, not what the first boot happened to run first -- which was
-the whole point of keeping it.
+matters: a full cache drops the oldest plans **nothing replayed since the last turn-over**, then
+compacts the arena and builds the lookup index again, and only if that was not enough does it drop
+the oldest of the ones it did replay. It frees a quarter of the arena at a time, so this is not paid
+for on every plan. The mark is spent by the compaction that honours it: a plan kept by one
+turn-over is kept by the next only if it is replayed again in between.
+
+A field log (2026-12-15, macOS 27 setup) is why: 819K plans evicted in 11 minutes with 390K of them
+(48%) replayed from the spill afterwards. The mark was set by a replay and never cleared, so after
+the first turn-over nearly every plan that had ever come back stayed marked, and the first pass had
+only what had never come back to drop from -- record order, the same order the code cache's ring
+evicts by.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
@@ -164,8 +170,9 @@ is what keeps the file to what came back.
 What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
 replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into `used`. Before
 that the loaded cache was dropped by insertion order: the eviction's first pass is "the oldest plan nothing
-replayed this boot", and at a warm boot's first eviction nothing has been replayed yet, so it threw away
-the previous boot's first plans -- which are the ones a boot runs first, so exactly the ones worth keeping.
+replayed since the last turn-over", and at a warm boot's first eviction nothing has been replayed yet, so
+it threw away the previous boot's first plans -- which are the ones a boot runs first, so exactly the
+ones worth keeping. The loaded bit is honoured by that first eviction and spent by it.
 
 Fix a file that a new emitter cannot read by deleting it: a cache from another fingerprint is refused
 whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a

@@ -183,10 +183,13 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
 
 /* Make room for one more plan of `need` bytes, with the lock held. A cache that loaded a full file
    used to stop recording on its first miss and keep that first boot's plans for ever. Instead the
-   oldest plans go: first the ones this boot has not replayed (nothing asked for those bytes here),
-   and only if that cannot free enough, the oldest of the rest. The arena is compacted in place --
-   the blobs keep their order and their contents -- and the index is built again, because it holds
-   entry numbers and arena offsets that both just moved. */
+   oldest plans go: first the ones nothing has asked for since the last turn-over, and only if that
+   cannot free enough, the oldest of the rest. The arena is compacted in place -- the blobs keep
+   their order and their contents -- and the index is built again, because it holds entry numbers
+   and arena offsets that both just moved. The marks are spent by the compaction that honoured
+   them: what came back since the last turn-over is what this one keeps, and it is asked for again
+   before the next one keeps it a second time. A mark set once and never cleared would leave
+   nothing but plans that had never come back for the first pass to drop. */
 static int make_room_locked(HvTransCache *c, size_t need) {
     if (!c->entries || !c->count) return -1;
     /* Free the new plan's bytes, and a quarter of the arena in one go: otherwise every single plan
@@ -235,6 +238,9 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     for (size_t i = 0; i < c->count; i++) {
         HvTransCacheEntry x = c->entries[i];
         if (drop[i]) { c->evicted++; continue; }
+        /* The mark is good for one turn-over: what came back since the last one is kept by this
+           one, and asked for again is kept by the next (see the comment above the function). */
+        x.used = 0;
         if (x.plan_len) {
             size_t at = align8(w);
             if (at != x.plan_off) memmove(c->arena + at, c->arena + x.plan_off, x.plan_len);
@@ -251,7 +257,9 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     c->index_size = 0;
     hv_trans_cache_index(c);
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
-       no longer cold -- recording is gated on it being under half full from now on (record_plan). */
+       no longer cold -- recording is gated on it being under half full from now on (record_plan).
+       The `used` marks were spent in the compaction above: the next turn-over's first pass drops
+       what is not asked for again between the two. */
     c->warm = 1;
     if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
     return 0;

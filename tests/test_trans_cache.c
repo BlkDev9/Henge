@@ -256,6 +256,32 @@ int main(void) {
     CHECK(hv_trans_cache_find_key(&c, extra.va, extra.pa, 2) >= 0);
     hv_trans_cache_free(&c);
 
+    /* the mark is spent by the turn-over that honoured it: a plan that came back before it is kept
+       through that one and goes first in the next unless it came back again since -- what makes room
+       keeps is what was asked for since its last turn-over, not what was asked for once */
+    CHECK(hv_trans_cache_init(&c, 64, 1024) == 0);
+    for (int i = 0; i < 64; i++) {
+        k.va = 0x30000 + (uint64_t)i * 4, k.pa = 0x40000 + (uint64_t)i * 4, k.hash = (uint64_t)i + 1;
+        if (hv_trans_cache_add_plan(&c, &k, &p) != 0) break;
+    }
+    CHECK(c.count > 1);
+    uint64_t came_va = c.entries[0].va, came_pa = c.entries[0].pa;
+    c.entries[0].used = 1;                             /* it came back before this turn-over */
+    HvTransCacheEntry came = { .va = 0xabcdef8, .pa = 0x1234568, .flags = 2, .ninsns = 5, .hash = 97 };
+    CHECK(hv_trans_cache_add_plan(&c, &came, &p) == 0); /* the arena is full: making room runs */
+    int at = hv_trans_cache_find_key(&c, came_va, came_pa, 1);
+    CHECK(at >= 0);                                    /* what came back is kept ... */
+    CHECK(c.entries[at].used == 0);                    /* ... and its mark went with the turn-over */
+    uint64_t ev0 = c.evicted;
+    for (int i = 0; i < 256 && c.evicted == ev0; i++) {
+        HvTransCacheEntry more = { .va = 0x50000 + (uint64_t)i * 4, .pa = 0x60000 + (uint64_t)i * 4,
+                                   .flags = 3, .ninsns = 5, .hash = 300 + (uint64_t)i };
+        if (hv_trans_cache_add_plan(&c, &more, &p) != 0) break;
+    }
+    CHECK(c.evicted > ev0);
+    CHECK(hv_trans_cache_find_key(&c, came_va, came_pa, 1) < 0); /* not asked for again: it goes first */
+    hv_trans_cache_free(&c);
+
     /* a dump over the file that is there replaces it whole, and leaves no temporary beside it */
     CHECK(hv_trans_cache_init(&c, 4, 1 << 12) == 0);
     c.fingerprint = 11;
