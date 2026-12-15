@@ -241,6 +241,7 @@ extension MacOSRelease {
         case 14: return "macOS Sonoma \(version)"
         case 15: return "macOS Sequoia \(version)"
         case 26: return "macOS Tahoe \(version)"
+        case 27: return "macOS Golden Gate \(version)"
         default: return "macOS \(version)"
         }
     }
@@ -311,7 +312,7 @@ struct MacOSRelease: Identifiable, Hashable, Sendable {
         MacOSRelease(id: "25G83", name: "macOS Tahoe 26.6.2",
                      url: URL(string: "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw")!,
                      bytes: 18_856 << 20),
-        MacOSRelease(id: "26B123", name: "macOS 27.2",
+        MacOSRelease(id: "26B123", name: "macOS Golden Gate 27.2",
                      url: URL(string: "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw")!,
                      bytes: 24_409 << 20),
     ]

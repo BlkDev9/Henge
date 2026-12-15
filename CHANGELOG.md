@@ -6,6 +6,42 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A press on a pill rises the bar at once again
+- A still finger on a pill did not rise the bar, and then it did after about a second:
+  the bar's own simultaneous gesture waited on the buttons before it heard the hand —
+  and with a `SpatialTapGesture` beside it, a second. Each pill's `TabPillButtonStyle`
+  now hands its press to the bar the moment it lands (the button knows it at once, as the
+  minimized rows do), so the rise no longer waits on the bar's gesture; that gesture
+  still carries drags across the bar and lifts on its own padding. The pill's symbol
+  bounce and the click reset count from the same press (`ios/Henge/HengeApp.swift`).
+
+### Every page's title stands a little further from the top
+- Every page's title (Home, Install, Settings, and the pushed pages: a Mac's settings, Engine
+  settings, Keyboard, and the session's Details) started 24 points from the top (32 below
+  the pill's clearance on iPad, 8 below the bar for a pushed page on a phone) and read
+  close to it. The gap is 32 points now (40 below the pill's clearance, 16 below the bar for
+  a pushed page on a phone), and the JIT walkthrough's pages start 16 below the sheet's top
+  instead of 8 (`ios/Henge/Theme.swift`, `ios/Henge/JIT/JITSetupView.swift`).
+
+### A tab switch's page arrives on a spring with no bounce
+- The tab switch's entrance sprang with `DeskMotion.appear`, whose bounce carried the
+  page's `scaleEffect` (0.98 → 1, anchored at the top) a few points past its own bounds —
+  the window's lower edge cut off the bottom of the incoming page for a moment. The page
+  and its title's blur (`DeskTitleBlur(active:)`) now share `DeskMotion.arrive`, a spring
+  with no bounce, so they still resolve together and nothing overshoots the page
+  (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
+### The Install screen says "Golden Gate", drops its sub-line, and settles without a bounce
+- The progress screen's first line ("macOS Sequoia 15.6.1 on this iPhone. Keep Henge
+  open.") is gone: the page's title already says "Installing", and the screen is the
+  clock, the steps and the bar (`ios/Henge/InstallView.swift`).
+- macOS 27 is Golden Gate in the list: `MacOSRelease.name(forVersion:)` names 27 versions
+  "macOS Golden Gate 27.2", and the bundled 27.2 release is renamed to match
+  (`ios/Henge/Installer.swift`).
+- The cards' settle sprang with `DeskMotion.appear`, whose bounce carried the scale past
+  the card's own size — the page clipped the overshoot for a moment, the same cut the
+  slide gave. It now settles on `DeskMotion.glide` (a plain ease-out, no overshoot).
+
 ### On iPhone, the pages fade into the pill's row instead of being cut at it
 - On iPad the pages scroll under the pill through a fade, and on iPhone the ScrollView's
   bottom edge cut the page off at a straight line just above the pill's row — the page

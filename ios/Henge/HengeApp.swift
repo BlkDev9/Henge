@@ -368,7 +368,10 @@ struct RootView: View {
     /// scrolled page scaled from its bottom shears there — the anchor furthest from the
     /// top moves the top edge most, tearing the content at the top of the screen as the
     /// view appears. Anchored at the top, the top edge stays put and the shrink runs
-    /// down the page instead, where nothing is being read.
+    /// down the page instead, where nothing is being read. The spring carries no bounce
+    /// (`DeskMotion.arrive`): a bouncy one carried the scale a few points past the
+    /// page's own bounds, and the lower part of the incoming view was cut off by the
+    /// window's edge for a moment.
     ///
     /// One motion per switch, and the top of the page is part of it from the first frame:
     /// the page's opacity and scale share the spring, and the content's own title blur
@@ -385,7 +388,7 @@ struct RootView: View {
             .scaleEffect(tab == t ? 1 : 0.98, anchor: .top)
             .allowsHitTesting(tab == t)
             .accessibilityHidden(tab != t)
-            .animation(reduceMotion ? nil : DeskMotion.appear, value: tab == t)
+            .animation(reduceMotion ? nil : DeskMotion.arrive, value: tab == t)
             .tint(Desk.accentLight)
     }
 
@@ -516,6 +519,10 @@ private struct TabPill: View {
     /// A finger is on the bar, before it has moved far enough to be a drag: the bar
     /// comes up as soon as it is touched, not only once the drag is recognised.
     @State private var touching = false
+    /// The pill a finger is on, as the pill's own button answers it: a press the button
+    /// knows at once, where the bar's own gesture waited a second on it before it heard
+    /// the hand. Nil at rest.
+    @State private var pressing: RootView.Tab?
     /// How many times a finger has landed on each pill: the pill's symbol bounces once
     /// per landing, and never again when the finger lifts.
     @State private var pressed: [RootView.Tab: Int] = [:]
@@ -634,7 +641,7 @@ private struct TabPill: View {
                     if tab == t {
                         reselect(t)
                     } else {
-                        withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = t }
+                        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { tab = t }
                     }
                 } label: {
                     // One weight for every label: a weight that stepped to semibold on the chosen
@@ -671,7 +678,7 @@ private struct TabPill: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TabPillButtonStyle(tab: t, pressing: $pressing))
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
@@ -790,7 +797,6 @@ private struct TabPill: View {
                         let landed = slot(at: value.location.x)
                         dragStartSlot = landed
                         clickTaken = false
-                        if let landed { pressed[landed, default: 0] += 1 }
                         if dragStartSlot == tab { dragAnchor = frames[tab] }
                     }
                     // A press anywhere else — another pill, the bar's own padding —
@@ -821,32 +827,24 @@ private struct TabPill: View {
                     touching = false
                 }
         )
-        .simultaneousGesture(
-            SpatialTapGesture()
-                .onEnded { value in
-                    // The same click the drag's release answers — whichever sees the lift
-                    // first takes it (`clickTaken` in `answerClick`) — then the held bar
-                    // comes back down and every state of the touch resets, however it was
-                    // let go.
-                    answerClick(at: value.location)
-                    touching = false
-                    dragTranslation = nil
-                    dragAnchor = nil
-                    dragSlot = nil
-                    dragStartSlot = nil
-                }
-        )
         // A hand on it: the bar comes up a little, the way a control under a finger does.
-        // From `touching`, set by the drag above the moment the finger lands — before
-        // any travel, and from a hold too: waiting for the drag's own recognition is
-        // why a held bar never rose. The scale sits outside everything the bar draws —
-        // the capsule and both paddings are inside it — so the background grows with
-        // the buttons under the finger instead of the labels alone.
-        .scaleEffect(touching ? 1.1 : 1)
-        .animation(reduceMotion ? nil : DeskMotion.press, value: touching)
+        // From `touching` (the bar's own gesture) or `pressing` (the pill's button, which
+        // answers the press at once — the bar's gesture waited on it before it heard the
+        // hand). The scale sits outside everything the bar draws — the capsule and both
+        // paddings are inside it — so the background grows with the buttons under the
+        // finger instead of the labels alone.
+        .scaleEffect(touching || pressing != nil ? 1.1 : 1)
+        .animation(reduceMotion ? nil : DeskMotion.press, value: touching || pressing != nil)
         // The pills' own places, for the one highlight that is drawn for all three.
         .onPreferenceChange(TabPillFramesKey.self) { places in
             if !places.isEmpty { frames = places }
+        }
+        // A pill pressed deepens its symbol once, and a new touch is a new click — both
+        // counted from the button's own press, before the bar's gesture has heard it.
+        .onChange(of: pressing) { _, down in
+            guard let down else { return }
+            pressed[down, default: 0] += 1
+            clickTaken = false
         }
     }
 
@@ -856,7 +854,7 @@ private struct TabPill: View {
     /// slab's anchor stays where the drag began, so a switch mid-drag never moves it.
     private func commitDrag() {
         guard let dragSlot, dragSlot != tab else { return }
-        withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = dragSlot }
+        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { tab = dragSlot }
     }
 
     /// The touch's click, answered by the drag's release or the tap gesture's end —
@@ -877,7 +875,7 @@ private struct TabPill: View {
         if start == tab {
             reselect(start)
         } else {
-            withAnimation(reduceMotion ? nil : DeskMotion.appear) { tab = start }
+            withAnimation(reduceMotion ? nil : DeskMotion.arrive) { tab = start }
         }
     }
 
@@ -888,6 +886,26 @@ private struct TabPill: View {
             guard let f = frames[t] else { return "\(t):?" }
             return "\(t):[\(String(format: "%.0f", f.minX))..\(String(format: "%.0f", f.maxX)) c\(String(format: "%.0f", f.midX))]"
         }.joined(separator: " ")
+    }
+}
+
+/// A pill's own press, handed to the bar: the button knows the press the moment the
+/// finger lands on it — the same immediate state the minimized rows answer with — where
+/// the bar's simultaneous gesture waited on the buttons, a second, before it heard the
+/// hand. True at touch-down, false on the lift or as the finger leaves the pill.
+private struct TabPillButtonStyle: ButtonStyle {
+    let tab: RootView.Tab
+    @Binding var pressing: RootView.Tab?
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed, initial: true) { _, down in
+                if down {
+                    pressing = tab
+                } else if pressing == tab {
+                    pressing = nil
+                }
+            }
     }
 }
 

@@ -44,9 +44,11 @@ struct InstallView: View {
                         // Each card settles into its place as the one before gives
                         // way: pressing Install fades the choosing card out and settles
                         // the install screen — with its steps — into place, a fade with a
-                        // small scale on the page's own spring, instead of the page
-                        // cutting over in one frame. The steps card is part of the
-                        // screen, so it settles with it.
+                        // small scale, instead of the page cutting over in one frame.
+                        // The steps card is part of the screen, so it settles with it.
+                        // An ease, not the shared spring: the spring's bounce carries
+                        // the scale past the card's own size, and the page clips the
+                        // overshoot — the same cut the slide gave, for a moment.
                         Group {
                             switch installer.phase {
                             case .idle:
@@ -67,7 +69,7 @@ struct InstallView: View {
                                     .transition(reduceMotion ? .opacity : .deskRise)
                             }
                         }
-                        .animation(reduceMotion ? nil : DeskMotion.appear, value: installer.phase)
+                        .animation(reduceMotion ? nil : DeskMotion.glide, value: installer.phase)
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, Desk.pageTop) // the same title height as Home and Settings
@@ -404,13 +406,6 @@ struct InstallView: View {
     }
 
     @ViewBuilder private var progress: some View {
-        Text("\(release.name) on this \(Device.name). Keep Henge open.")
-            .font(.system(size: 16))
-            .foregroundStyle(Desk.dim)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.bottom, 16)
-
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let timeLine = timeLeft ?? stepText
             VStack(alignment: .leading, spacing: 0) {

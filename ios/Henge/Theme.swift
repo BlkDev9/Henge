@@ -38,15 +38,17 @@ enum Desk {
     /// controls take. A page keeps this space clear at the top, then scrolls behind the pill.
     static let tabPillClearance: CGFloat = 46
 
-    /// Where every page's title starts: the tab pill's clearance on iPad, then the gap the
-    /// Settings page had from its Form, which was the one at the right distance. Home and
-    /// Install used to sit closer to the pill; all three use this now.
-    static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 24 : 24
+    /// Where every page's title starts: the tab pill's clearance on iPad, then the gap above
+    /// the title — 32 points, a little more than the 24 it sat at, so every title stands
+    /// further from the top. Home and Install sat closer to the pill before; all three share
+    /// this now.
+    static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 32 : 32
 
     /// How far a page's content starts from the top. A tab page keeps the pill's clearance
-    /// here; a pushed page already sits below its bar, and clears the pill on iPad.
+    /// here; a pushed page already sits below its bar — 16 below it on a phone, and the pill's
+    /// clearance on iPad, the same as a tab page.
     static func contentTop(pushed: Bool) -> CGFloat {
-        pushed ? (Device.isPad ? pageTop : 8) : pageTop
+        pushed ? (Device.isPad ? pageTop : 16) : pageTop
     }
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
@@ -467,6 +469,12 @@ struct DeskButtonStyle: ButtonStyle {
 enum DeskMotion {
     /// A change the interface made on its own, arriving once: cards, notices, the hero.
     static var appear: Animation { .spring(duration: 0.45, bounce: 0.18) }
+    /// A page arriving on a tab switch: a spring with no bounce. The shared `appear`
+    /// overshoots it — the page is the whole window, scaled from 98% anchored at the
+    /// top, and the few points its bounce carried past the page's own bounds were cut
+    /// by the window's lower edge for a moment. Still a spring, and the one the
+    /// title's blur takes (`DeskTitleBlur(active:)`), so the two resolve together.
+    static var arrive: Animation { .spring(duration: 0.42, bounce: 0) }
     /// Something answered a press or a toggle: quick, with a little give.
     static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
     /// A panel the user asked for or dismissed: the screen's own furniture moving over.
@@ -832,7 +840,7 @@ extension View {
 /// blurred, 1 clear) so a swap's words can take the same entrance partway through a
 /// flight, not only at its start.
 ///
-/// The `active:` form runs on the page's own spring (`DeskMotion.appear`), the one the
+/// The `active:` form runs on the page's own spring (`DeskMotion.arrive`), the one the
 /// page itself is scaled and faded with in `RootView.page(_:_:)` — never on a second,
 /// snappier spring of its own. Two springs on one entrance is what made a switching view
 /// jiggle between positions before standing still: the title resolving at one speed
@@ -877,7 +885,7 @@ struct DeskTitleBlur: ViewModifier {
     /// flight's own curve for a swap's progress.
     private var entrance: Animation? {
         switch form {
-        case .active: return DeskMotion.appear
+        case .active: return DeskMotion.arrive
         case .progress: return DeskMotion.switchFly
         }
     }
