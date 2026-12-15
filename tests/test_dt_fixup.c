@@ -1044,10 +1044,94 @@ static void test_growth_needs_verified_slack(void) {
     free(ram);
 }
 
+/* iBoot may rewrite the held final tree at finalize: resolving a syscfg reference
+   such as the Sonoma serial-number's grows the tree past the length boot_args
+   published when it was held. The next poll has to walk the longer tree and put
+   the identity back; with the old bound it gave up and the guest printed the
+   eight-character serial and the bytes after it, ending in "target-type". */
+static void test_final_tree_grows_at_finalize(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6164, mac, NULL);
+    uint64_t size = 4 << 20, off = 0x10000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(2);
+    a_u32(0);
+    uint8_t ref[32] = {0};
+    memcpy(ref, "syscfg/SrNm/0x20,zeroes/0x20", 28); /* the template's reference */
+    a_prop_bytes("serial-number", ref, 32);
+    a_prop("mlb-serial-number", "C0212345678901234\0", 18);
+    uint64_t len0 = apos;
+    memcpy(ram + off, adt, len0);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(off, len0) == 1); /* held before iBoot finalizes */
+    CHECK(memmem(ram + off, len0, id.serial, strlen(id.serial)));
+    /* The finalize: serial-number becomes sixty-four bytes (the serial's eight
+       characters, then set bytes, no NUL), the tail moves along, and the tree is
+       thirty-two bytes longer than boot_args published at the hold. */
+    uint64_t val = off + 44, tail = val + 32;
+    memmove(ram + tail + 32, ram + tail, len0 - (tail - off));
+    uint32_t newsize = 64;
+    memcpy(ram + off + 40, &newsize, 4);
+    memset(ram + val, 0, 64);
+    memcpy(ram + val, id.serial, 8);
+    memset(ram + val + 8, 0x9e, 24);
+    uint64_t len1 = len0 + 32;
+    hv_dt_fixup_poll();
+    CHECK(ram[val + strlen(id.serial)] == 0);
+    CHECK(memcmp(ram + val, id.serial, strlen(id.serial) + 1) == 0);
+    CHECK(!memmem(ram + val, 64, "\x9e\x9e\x9e", 3));
+    CHECK(memmem(ram + off, len1, id.mlb, strlen(id.mlb))); /* the tail is still a tree and still patched */
+    CHECK(memmem(ram + off, len1, id.serial, strlen(id.serial)));
+    hv_dt_fixup_poll(); /* a second poll keeps it */
+    CHECK(memcmp(ram + val, id.serial, strlen(id.serial) + 1) == 0);
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
+/* iBoot builds more than eight copies of the tree over a boot. Every copy the
+   scan finds has to stay tracked, or one built after the eighth is only reached
+   by the 50 ms scan and a finalize write survives to the kernel. */
+static void test_more_than_eight_tree_copies(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6165, mac, NULL);
+    uint64_t size = 4 << 20;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_tree_adt();
+    uint64_t len = apos;
+    for (int i = 0; i < 10; i++) memcpy(ram + 0x10000 + (uint64_t)i * 0x2000, adt, len);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL, NULL, NULL) == 1);
+    hv_dt_fixup_poll(); /* finds and tracks all ten copies */
+    uint64_t last = 0x10000 + 9 * 0x2000;
+    uint8_t *ser = memmem(ram + last, len, id.serial, strlen(id.serial));
+    CHECK(ser != NULL);
+    if (ser) { /* iBoot's finalize on the tenth copy */
+        memset(ser, 0, strlen(id.serial) + 1);
+        memcpy(ser, id.serial, 8);
+        memset(ser + 8, 0x9e, 3);
+    }
+    hv_dt_fixup_poll(); /* tracked copies are re-patched at once */
+    CHECK(memmem(ram + last, len, id.serial, strlen(id.serial)));
+    CHECK(!memmem(ram + last, len, "\x9e\x9e\x9e", 3));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
     test_growth_needs_verified_slack();
+    test_final_tree_grows_at_finalize();
+    test_more_than_eight_tree_copies();
     test_identity_by_serial_anchor();
     test_identity_binary_slot();
     test_identity_fdt();

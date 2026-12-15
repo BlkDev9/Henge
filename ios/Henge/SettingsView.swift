@@ -13,9 +13,8 @@ struct HardwareScrollPicker: View {
 }
 
 struct SettingsView: View {
-    /// Not private: the pushed pages (Engine settings) name their own destinations, and the
-    /// engine notes are reached from there (EngineNoteView below the notes list).
-    enum Page: Hashable { case keyboard, engine, engineNote(String) }
+    /// Not private: the pushed pages (Engine settings) name their own destinations.
+    enum Page: Hashable { case keyboard, engine }
 
     /// Whether this tab is the one on: its title blurs in and out as tabs change.
     var active: Bool = true
@@ -127,10 +126,6 @@ struct SettingsView: View {
                     switch page {
                     case .keyboard: KeyboardSettingsView()
                     case .engine: EngineSettingsView()
-                    case .engineNote(let id):
-                        if let note = EngineNote.all.first(where: { $0.id == id }) {
-                            EngineNoteView(note: note)
-                        }
                     }
                 }
                 .onChange(of: popToken) { _ in

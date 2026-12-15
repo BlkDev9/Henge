@@ -162,11 +162,12 @@ int main(void) {
     hv_trans_cache_free(&c3);
     CHECK(hv_trans_cache_dump(&c3, tmp_path()) == 0); /* an empty cache is still a file: header only */
 
-    /* A file from version 3 or 4 is refused for its version, even when every other thing the
+    /* A file from an earlier version is refused for its version, even when every other thing the
        header carries matches: 3 can hold plans written before replay stopped placing what it
-       filled (a patched branch into that run's host address), and 4 holds the exit stub's slot
-       address in its words. Both are host addresses of a run that is gone. */
-    for (int ver = 3; ver <= 4; ver++) {
+       filled (a patched branch into that run's host address), 4 holds the exit stub's slot
+       address in its words, and 5 holds a byte-at-a-time hash and no `used` bit. All are of a run
+       that is gone, or of values this build would never compute. */
+    for (int ver = 3; ver <= 5; ver++) {
         f = fopen(tmp_path(), "rb+");
         CHECK(f != NULL);
         if (f) {
@@ -268,14 +269,15 @@ int main(void) {
         CHECK(t == NULL); /* renamed away, not left */
         if (t) fclose(t);
     }
-    /* "used" is this boot's bookkeeping: it is not in the file */
+    /* "used" is the one piece of this boot's bookkeeping that goes in the file: what came back in the
+       boot that wrote it is what making room on the next one must not drop first */
     c.entries[0].used = 1;
     CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
     hv_trans_cache_free(&c);
     CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
     c3.fingerprint = 11;
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == 0);
-    CHECK(c3.count == 1 && c3.entries[0].used == 0);
+    CHECK(c3.count == 1 && c3.entries[0].used == 1);
     hv_trans_cache_free(&c3);
 
     /* reset keeps the allocation and drops the plans */
@@ -305,6 +307,26 @@ int main(void) {
         knobs[2] = 3;
         CHECK(hv_trans_cache_fingerprint(knobs, 3, "x", 1) == a);
         CHECK(hv_trans_cache_fingerprint(knobs, 3, "y", 1) != a);
+    }
+
+    /* the hash is memoized while armed, and only then: a lookup asks four places and pays one pass, and
+       a caller that reuses its buffer between calls (the fingerprint does) is never handed an old value */
+    {
+        static uint32_t bytes_a[4] = { 1, 2, 3, 4 }, bytes_b[4] = { 1, 2, 3, 5 };
+        uint64_t ha = hv_trans_cache_hash(bytes_a, sizeof bytes_a);
+        hv_trans_cache_hash_memo_arm();
+        CHECK(hv_trans_cache_hash(bytes_a, sizeof bytes_a) == ha);   /* armed: one pass, then the memo */
+        CHECK(hv_trans_cache_hash(bytes_a, sizeof bytes_a) == ha);
+        hv_trans_cache_hash_memo_reset();
+        bytes_b[0] = 9;
+        CHECK(hv_trans_cache_hash(bytes_b, sizeof bytes_b) == hv_trans_cache_hash(bytes_b, sizeof bytes_b));
+        /* the same buffer, rewritten, is not the old value: never served from the memo when disarmed */
+        uint64_t hb = hv_trans_cache_hash(bytes_b, sizeof bytes_b);
+        hv_trans_cache_hash_memo_arm();
+        CHECK(hv_trans_cache_hash(bytes_b, sizeof bytes_b) == hb);
+        bytes_b[1] = 7;
+        hv_trans_cache_hash_memo_reset();
+        CHECK(hv_trans_cache_hash(bytes_b, sizeof bytes_b) != hb);
     }
 
     /* env hook */
@@ -472,6 +494,15 @@ int main(void) {
             CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 1, sp_other, 5, &back, &n, NULL) == -1);
             CHECK(hv_trans_cache_spill_replay_content(&s, e[0].va, 3, sp_code, 5, &back, &n, NULL) == -1);
         }
+        /* the exact lookup hands back the record's own entry too, which is what promoting it needs */
+        {
+            HvTransCachePlan out;
+            HvTransCacheEntry rec;
+            CHECK(hv_trans_cache_spill_replay(&s, e[0].va, e[0].pa, 1, 0, sp_code, 5, &out, NULL, &rec) == 0);
+            CHECK(rec.va == e[0].va && rec.pa == e[0].pa && rec.flags == 1 && rec.ninsns == 5);
+            CHECK(rec.hash == e[0].hash);
+            CHECK(hv_trans_cache_spill_replay(&s, e[0].va, e[0].pa, 1, 0, sp_other, 5, &out, NULL, &rec) == -1);
+        }
         hv_trans_cache_free(&s);
         CHECK(s.spill == NULL);
         /* the next boot opens the same file and finds the plan in it */
@@ -521,6 +552,157 @@ int main(void) {
             hv_trans_cache_free(&w);
         }
         remove(spill_file);
+    }
+
+    /* a plan the spill hands back goes into the arena and is marked as one that came back: the next
+       lookup for those bytes is one index probe, and making room keeps it */
+    {
+        HvTransCache p2;
+        CHECK(hv_trans_cache_init(&p2, 4, 1 << 16) == 0);
+        HvTransCachePlan q = sample_plan();
+        static const uint32_t pc[5] = { 0x77000001, 0x77000002, 0x77000003, 0x77000004, 0x77000005 };
+        HvTransCacheEntry hit = { .va = 0x44000, .pa = 0x88000, .flags = 1, .ninsns = 5,
+                                  .hash = hv_trans_cache_hash(pc, sizeof pc) };
+        CHECK(hv_trans_cache_promote(&p2, &hit, &q) == 0);
+        CHECK(p2.count == 1 && p2.promoted == 1);
+        CHECK(p2.entries[0].used == 1);                                 /* it came back */
+        CHECK(hv_trans_cache_find_key(&p2, hit.va, hit.pa, 1) == 0);     /* the arena answers now */
+        uint32_t n = 0;
+        CHECK(hv_trans_cache_find_content(&p2, hit.va, 1, pc, 5, &n) == 0 && n == 5);
+        /* promoting the same key again is not a second copy, and not a second hit */
+        CHECK(hv_trans_cache_promote(&p2, &hit, &q) == -1);
+        CHECK(p2.count == 1 && p2.promoted == 1);
+        /* an arena that cannot hold it leaves the replay working from the spill: nothing went in */
+        HvTransCache small;
+        CHECK(hv_trans_cache_init(&small, 4, 64) == 0);
+        CHECK(hv_trans_cache_promote(&small, &hit, &q) == -1);
+        CHECK(small.count == 0 && small.promoted == 0);
+        hv_trans_cache_free(&small);
+        hv_trans_cache_free(&p2);
+    }
+
+    /* the spill promotes through the replay path: a hit there puts the plan in the arena, so the
+       second lookup of those bytes does not walk the ring again */
+    {
+        char ppath[280], pfile[288];
+        snprintf(ppath, sizeof ppath, "%shenge-trans-cache-test-promote", fixture_root());
+        snprintf(pfile, sizeof pfile, "%s.spill", ppath);
+        remove(pfile);
+        HvTransCache pr;
+        CHECK(hv_trans_cache_init(&pr, 1, 4096) == 0);
+        pr.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "promote", 5);
+        CHECK(hv_trans_cache_spill(&pr, ppath, 8) == 0);
+        HvTransCachePlan q = sample_plan();
+        static const uint32_t pcode[5] = { 0x66000001, 0x66000002, 0x66000003, 0x66000004, 0x66000005 };
+        HvTransCacheEntry a = { .va = 0x5000, .pa = 0x90000, .flags = 1, .ninsns = 5,
+                                .hash = hv_trans_cache_hash(pcode, sizeof pcode) };
+        HvTransCacheEntry b = { .va = 0x6000, .pa = 0xa0000, .flags = 1, .ninsns = 5, .hash = 0x61 };
+        CHECK(hv_trans_cache_add_plan(&pr, &a, &q) == 0);   /* the table holds one, so `a` is dropped ... */
+        CHECK(hv_trans_cache_add_plan(&pr, &b, &q) == 0);
+        CHECK(pr.evicted == 1 && pr.spill_written == 1);
+        CHECK(hv_trans_cache_find_key(&pr, a.va, a.pa, 1) < 0);
+        /* ... and the spill hands it back, which is what the replay promotes */
+        HvTransCachePlan out;
+        HvTransCacheEntry rec;
+        CHECK(hv_trans_cache_spill_replay(&pr, a.va, a.pa, 1, 0, pcode, 5, &out, NULL, &rec) == 0);
+        CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) == 0);
+        CHECK(pr.promoted == 1 && pr.entries[pr.count - 1].used == 1);
+        CHECK(hv_trans_cache_find_key(&pr, a.va, a.pa, 1) >= 0);   /* the arena answers from now on */
+        {
+            uint32_t n = 0;
+            CHECK(hv_trans_cache_find_content(&pr, a.va, 1, pcode, 5, &n) >= 0 && n == 5);
+        }
+        hv_trans_cache_free(&pr);
+        remove(pfile);
+    }
+
+    /* the content index is per page: a page's plans are one short run, whatever order they came back
+       in, and a block is still found only at its own VA */
+    {
+        HvTransCache pg;
+        CHECK(hv_trans_cache_init(&pg, 16, 1 << 16) == 0);
+        HvTransCachePlan q = sample_plan();
+        static const uint32_t w[8][5] = {
+            { 0x10000001, 1, 2, 3, 4 }, { 0x20000001, 1, 2, 3, 4 }, { 0x30000001, 1, 2, 3, 4 },
+            { 0x40000001, 1, 2, 3, 4 }, { 0x50000001, 1, 2, 3, 4 }, { 0x60000001, 1, 2, 3, 4 },
+            { 0x70000001, 1, 2, 3, 4 }, { 0x80000001, 1, 2, 3, 4 },
+        };
+        /* eight blocks of one 16 KB page, then one from the next page, then two more of the first */
+        for (int i = 0; i < 8; i++) {
+            HvTransCacheEntry x = { .va = 0x10000 + (uint64_t)i * 0x40, .pa = 0x80000 + (uint64_t)i * 0x40,
+                                    .flags = 1, .ninsns = 5, .hash = hv_trans_cache_hash(w[i], sizeof w[i]) };
+            CHECK(hv_trans_cache_add_plan(&pg, &x, &q) == 0);
+        }
+        {
+            HvTransCacheEntry other = { .va = 0x14000, .pa = 0x84000, .flags = 1, .ninsns = 5, .hash = 0x11 };
+            CHECK(hv_trans_cache_add_plan(&pg, &other, &q) == 0);
+        }
+        uint32_t n = 0;
+        for (int i = 0; i < 8; i++) {
+            uint64_t va = 0x10000 + (uint64_t)i * 0x40;
+            CHECK(hv_trans_cache_find_content(&pg, va, 1, w[i], 5, &n) == i && n == 5);
+            /* the same bytes at another VA of the same page are not those bytes' plan */
+            CHECK(hv_trans_cache_find_content(&pg, va + 4, 1, w[i], 5, &n) == -1);
+        }
+        /* and the lookup crosses the page boundary: the next page's block is in its own run */
+        CHECK(hv_trans_cache_find_content(&pg, 0x14000, 1, w[0], 5, &n) == -1); /* 16 KB page = 0x4000 */
+        hv_trans_cache_free(&pg);
+    }
+
+    /* rec[37] carries "something replayed it" across a boot, so a warm boot's first eviction does not
+       throw away what the last one proved worth keeping ... */
+    {
+        HvTransCache keep, warm;
+        CHECK(hv_trans_cache_init(&keep, 4, 1 << 12) == 0);
+        keep.fingerprint = 31;
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry k1 = { .va = 0x1000, .pa = 0x2000, .flags = 1, .ninsns = 5, .hash = 1 };
+        HvTransCacheEntry k2 = { .va = 0x2000, .pa = 0x3000, .flags = 1, .ninsns = 5, .hash = 2 };
+        CHECK(hv_trans_cache_add_plan(&keep, &k1, &q) == 0);
+        CHECK(hv_trans_cache_add_plan(&keep, &k2, &q) == 0);
+        keep.entries[0].used = 1;   /* the first one came back in that boot */
+        CHECK(hv_trans_cache_dump(&keep, tmp_path()) == 0);
+        hv_trans_cache_free(&keep);
+        CHECK(hv_trans_cache_init(&warm, 4, 1 << 12) == 0);
+        warm.fingerprint = 31;
+        CHECK(hv_trans_cache_load(&warm, tmp_path()) == 0);
+        CHECK(warm.count == 2);
+        CHECK(warm.entries[0].used == 1 && warm.entries[1].used == 0);   /* read back, not zeroed */
+        /* make room: nothing was replayed yet this boot, and the one that came back in the boot that
+           wrote the file stays while the one that did not goes */
+        warm.capacity = warm.count;   /* the file filled it, as a loaded file does */
+        HvTransCacheEntry k3 = { .va = 0x3000, .pa = 0x4000, .flags = 1, .ninsns = 5, .hash = 3 };
+        CHECK(hv_trans_cache_add_plan(&warm, &k3, &q) == 0);
+        CHECK(warm.evicted >= 1);
+        CHECK(hv_trans_cache_find_key(&warm, k1.va, k1.pa, 1) >= 0);      /* the one that came back */
+        CHECK(hv_trans_cache_find_key(&warm, k3.va, k3.pa, 1) >= 0);      /* and the new one */
+        hv_trans_cache_free(&warm);
+    }
+
+    /* ... and the arena is cold only until making room has run (or a file gives it plans), which is
+       what lets a cold boot fill it instead of stopping at half */
+    {
+        HvTransCache t;
+        CHECK(hv_trans_cache_init(&t, 2, 4096) == 0);
+        CHECK(t.warm == 0);
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry x1 = { .va = 0x1000, .pa = 0x2000, .flags = 1, .ninsns = 5, .hash = 1 };
+        CHECK(hv_trans_cache_add_plan(&t, &x1, &q) == 0);
+        CHECK(t.warm == 0);
+        CHECK(hv_trans_cache_add_plan(&t, &x1, &q) == 0);
+        CHECK(hv_trans_cache_add_plan(&t, &x1, &q) == 0);   /* the third makes room */
+        CHECK(t.warm == 1);
+        hv_trans_cache_free(&t);
+    }
+
+    /* a load makes the arena warm from the first block, as the boot that wrote the file was */
+    {
+        HvTransCache w;
+        CHECK(hv_trans_cache_init(&w, 0, 0) == 0);
+        w.fingerprint = 31;
+        CHECK(hv_trans_cache_load(&w, tmp_path()) == 0);
+        CHECK(w.warm == 1);
+        hv_trans_cache_free(&w);
     }
 
     remove(tmp_path());

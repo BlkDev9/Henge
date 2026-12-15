@@ -66,7 +66,7 @@ static _Atomic int scan_busy; /* 1 while the scan thread is inside a pass; stop(
                                  while the thread still scanned -> SIGSEGV in hv_dt_fixup_poll) */
 static int total_changed, diag, identity_logged;
 static double started, last_pass;
-static uint64_t tracked[8];
+static uint64_t tracked[64];
 static int ntracked;
 static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
@@ -79,7 +79,7 @@ static int have_final_len_off;
 /* ADTs found by the scan anchors (not boot_args): patched once is not enough, because iBoot
    writes its placeholders (the eight-character serial, the stock target-type) into the buffer
    when it finalizes the tree, after an early patch. Remembered and re-patched every pass. */
-static uint64_t tracked_adt[8], tracked_adt_span[8];
+static uint64_t tracked_adt[64], tracked_adt_span[64];
 static int ntracked_adt;
 /* A tree found by boot_args sits in a buffer whose size the firmware published, so a value too
    long for its slot can grow in place. These say which buffer a patch may grow, and by how much. */
@@ -1034,15 +1034,31 @@ static void track_adt(uint64_t off, uint64_t span) {
         if (span > tracked_adt_span[i]) tracked_adt_span[i] = span;
         return;
     }
-    if (ntracked_adt < 8) {
+    if (ntracked_adt < 64) {
         tracked_adt[ntracked_adt] = off;
         tracked_adt_span[ntracked_adt++] = span;
+        return;
     }
+    /* More copies than the table holds: forget the oldest, which iBoot has
+       already moved on from, so the copies built last stay re-patched every poll. */
+    memmove(&tracked_adt[0], &tracked_adt[1], 63 * sizeof tracked_adt[0]);
+    memmove(&tracked_adt_span[0], &tracked_adt_span[1], 63 * sizeof tracked_adt_span[0]);
+    tracked_adt[63] = off;
+    tracked_adt_span[63] = span;
 }
 
 static int in_tracked_adt(uint64_t hoff) {
     for (int i = 0; i < ntracked_adt; i++)
         if (hoff >= tracked_adt[i] && hoff < tracked_adt[i] + tracked_adt_span[i]) return 1;
+    return 0;
+}
+
+/* Whether a tree root starts exactly at this tracked copy. A later copy can
+   reuse memory inside an earlier tree's old span, so consider_adt must not
+   skip a root just because its address lies inside another tracked tree. */
+static int is_tracked_adt_start(uint64_t off) {
+    for (int i = 0; i < ntracked_adt; i++)
+        if (tracked_adt[i] == off) return 1;
     return 0;
 }
 
@@ -1064,7 +1080,7 @@ static int looks_like_adt_root(const uint8_t *b, uint64_t avail) {
    that happens to look like one. Patched and tracked like an anchored copy, so a
    value iBoot writes back is restored on the next poll. */
 static void consider_adt(uint64_t off, uint64_t avail) {
-    if (off + 16 > ram_size || in_tracked_adt(off)) return;
+    if (off + 16 > ram_size || is_tracked_adt_start(off)) return;
     if (have_final && off == final_off) return; /* the held tree has its own 1 ms re-patch */
     uint8_t *root = ram + off;
     int dummy = 0;
@@ -1113,13 +1129,32 @@ static uint64_t slack_after(uint64_t off, uint64_t len) {
 static int patch_final(void) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
-        uint64_t span = final_span;
+        /* Walk it fresh: iBoot may rewrite the tree at finalize (resolving its own
+           syscfg references, changing a property's size), leaving it longer than
+           the length seen when it was held. The old bound then fell short and the
+           walk failed, so the final tree stopped being patched at all. */
+        uint64_t avail = ram_size - final_off;
+        if (avail > (1u << 20)) avail = 1u << 20; /* a boot tree is far smaller */
+        int dummy = 0;
+        uint64_t walked = adt_walk(ram + final_off, avail, 0, &dummy, 0, 0);
+        if (!walked) return 0; /* not a tree at the moment */
+        /* The length boot_args publishes now (iBoot updates it at finalize too). */
+        if (have_final_len_off && final_len_off + 8 <= ram_size) {
+            uint64_t pub = 0;
+            memcpy(&pub, ram + final_len_off, 8);
+            if (pub >= 40 && pub <= (1u << 20) && pub <= ram_size - final_off) {
+                final_pub_len = pub;
+                final_len = pub;
+            }
+        }
+        uint64_t span = walked;
         /* Published length plus the slack a grown value (and the inserts) need:
            a slot iBoot made eight bytes wide holds the full serial only if the
            tree may grow. */
-        uint64_t base = final_len > final_span ? final_len : final_span;
+        uint64_t base = final_len > walked ? final_len : walked;
         uint64_t bound = base + slack_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
+        if (bound < walked) bound = walked;
         int ch = adt_patch(ram + final_off, bound, bound, &span, 1, 1);
         if (ch < 0) return 0;
         /* A grown tree is longer than the length boot_args published: publish
@@ -1137,7 +1172,13 @@ static int patch_final(void) {
 
 int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     if (!active) return 0;
-    if (have_final && (offset == final_off || !len)) return 1;
+    if (have_final && offset == final_off) {
+        /* boot_args names the held tree again, maybe with the length iBoot updated
+           at finalize: take the longer one so the next patch_final can walk it. */
+        if (len >= 40 && len <= (1u << 20) && offset + len <= ram_size && len > final_len) final_len = len;
+        return 1;
+    }
+    if (have_final && !len) return 1;
     if (offset + 40 > ram_size || len < 40 || len > (1u << 20) || offset + len > ram_size) return 0;
     patch_real = 1; /* boot_args names this tree: it is this machine's */
     uint8_t *b = ram + offset;
@@ -1172,7 +1213,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         else {
             int known = 0;
             for (int i = 0; i < ntracked; i++) known |= tracked[i] == offset;
-            if (!known && ntracked < 8) tracked[ntracked++] = offset;
+            if (!known && ntracked < 64) tracked[ntracked++] = offset;
         }
         if (n) {
             fprintf(stderr, "hengevm: device tree at RAM +%llx: rewrote %d string%s\n",
@@ -1209,7 +1250,7 @@ static void consider(uint64_t off, uint64_t avail) {
     patch_real = 0; /* only the stock strings: this may be another machine's tree */
     int known = 0;
     for (int i = 0; i < ntracked; i++) known |= tracked[i] == off;
-    if (!known && ntracked < 8) tracked[ntracked++] = off;
+    if (!known && ntracked < 64) tracked[ntracked++] = off;
     int n = hv_dt_fixup_blob(ram + off, avail);
     if (n) {
         fprintf(stderr, "hengevm: device tree at RAM +%llx: rewrote %d identity string%s\n",
@@ -1266,11 +1307,11 @@ static void find_boot_args_tree(void) {
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
             if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
-                if (c == 0 && !had_final) { /* the length field patch_final republishs after a grow */
-                    final_len_off = off + 104;
+                if (c == 0 && !had_final && !have_final_len_off && dt_off == final_off) {
+                    final_len_off = off + 104; /* the length field patch_final republishs after a grow */
                     have_final_len_off = 1;
                 }
-                return;
+                break; /* keep looking: iBoot may write a later boot_args naming another tree */
             }
         }
     }
@@ -1392,7 +1433,7 @@ static void find_by_property(void) {
        firmware's eight-character serial and stock target-type written in afterwards
        (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
        already tracked or held need no search, so their hits are skipped. */
-    while (pos + sizeof marker <= ram_size && hits < 64) {
+    while (pos + sizeof marker <= ram_size && hits < 4096) {
         const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
         if (!hit) break;
         uint64_t hoff = (uint64_t)(hit - ram);

@@ -1543,9 +1543,14 @@ static void print_stats(HvCpu *cpu) {
             double from_cache = RATE(cache_replays);
             double from_spill = RATE(cache_spill);
             double fresh = RATE(translations);
-            fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s, %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
+            /* Promotions are the cache's own count, not a stat: what a spill hit put back into the
+               arena this interval. RATE reads HvStats, so the difference is taken here. */
+            static uint64_t promoted_last;
+            double promoted = (double)(tc->promoted - promoted_last) / dt;
+            promoted_last = tc->promoted;
+            fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s (%.0f promoted/s), %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
                     tc->count, (double)tc->arena_len / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
-                    from_cache, from_spill, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh,
+                    from_cache, from_spill, promoted, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh,
                     (unsigned long long)tc->spill_written, (unsigned long long)tc->spill_hits);
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */

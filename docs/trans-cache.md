@@ -84,6 +84,27 @@ A full flush keeps the plans: a plan is the translation of a page's bytes, and t
 because the JIT region was emptied. Replayed blocks are re-chained to the same targets as fresh
 ones, and their exit slots are handed out again -- a slot number means nothing across a boot.
 
+## What a lookup costs
+
+A miss asks up to four places: the arena by exact `(VA, PA, flags)` key, the arena again by content
+(the same VA and bytes in whatever page they are in now), and the spill by each of those. Every one
+of them hashes the block's guest bytes, so the hash is paid once and memoized for the length of the
+lookup (`hv_trans_cache_hash_memo_arm`), and it is computed eight bytes a round rather than one --
+a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordinary block, four times
+over, before the decoder had started.
+
+The content index is per **guest page**, not per virtual address: one probe names a page's run, and
+the blocks of that page are walked in it. The guest runs a page's code in address order, so the
+block after this one is almost always in the same run, and a page the cache has nothing for says so
+in one compare. The run is bounded (`HV_TC_PAGE_PROBES`), so a page that somehow holds thousands of
+plans costs a bounded walk and then translates as usual.
+
+A plan the spill hands back is put into the arena on the way (`hv_trans_cache_promote`), marked as
+one that came back. The arena is a window of a few hundred thousand plans and the spill is a ring of
+millions; without this, a block replayed a thousand times from the file was a ring walk, a hash, a
+parse and a copy every one of those thousand times, and a session's hot set never collected anywhere
+the replay path reads first.
+
 ## Reading it
 
 A load maps the file (`MAP_PRIVATE`) instead of reading it. The plans are then a view of the file's
@@ -134,6 +155,18 @@ a cold boot still leaves a file of what it ran, and past that the room goes to b
 window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
 means "translated twice since the last turn-over", not "ever".
 
+The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
+making room has run at least once this boot. A boot with no file to start from has nothing worth
+defending, so stopping it at half full left half a 256 MB arena unused on exactly the boot whose file
+every boot after it reads; the first boot now fills, and from a file or the first turn-over the rule
+is what keeps the file to what came back.
+
+What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
+replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into `used`. Before
+that the loaded cache was dropped by insertion order: the eviction's first pass is "the oldest plan nothing
+replayed this boot", and at a warm boot's first eviction nothing has been replayed yet, so it threw away
+the previous boot's first plans -- which are the ones a boot runs first, so exactly the ones worth keeping.
+
 Fix a file that a new emitter cannot read by deleting it: a cache from another fingerprint is refused
 whole, and one whose plans do not parse is refused whole too, so a bad file costs a cold boot, never a
 wrong translation.
@@ -177,7 +210,7 @@ again without decoding them a second time.
 hengevm: trans cache: 23118 plans (18.4 MB) from /var/mobile/.../Documents/tmp.cache
 hengevm: trans cache: keeping what it drops in /var/mobile/.../Documents/tmp.cache.spill (256 MB)
 ...
-  trans cache: 24011 plans (24.0 MB of 24.0, 0 evicted), 340 from the file/s, of them 40 from the spill/s, 61%, 219 translated/s; spill: 18140 written, 12190 replayed
+  trans cache: 24011 plans (256.0 MB of 256.0, 0 evicted), 340 from the file/s, of them 40 from the spill/s (40 promoted/s), 61%, 219 translated/s; spill: 18140 written, 12190 replayed
 ...
 hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache
 ```
@@ -188,7 +221,9 @@ the arena dropped (the `evicted` count), because every dropped plan is written; 
 gate is what keeps that number at hundreds a second rather than the translation rate. A `written`
 stuck at 0 is the bug this section used to have (only replayed plans were written, and the arena
 drops a plan long before its block comes back). A zero `from the spill` share in a short boot is
-normal -- the ring has not given a block back yet.
+normal -- the ring has not given a block back yet. `promoted/s` is how many of those replays went
+back into the arena: it should track the spill hits closely, and it falling behind them means the
+arena is churning faster than the promotions can settle into it.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose
@@ -200,8 +235,10 @@ for itself on that guest.
 The format, the hash, the index, a file from another emitter, a damaged file, making room when the
 arena is full, the file being replaced whole, a mapped load whose plans still read back, plans
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
-(all of it and none of it), and the content-addressed lookup in the arena and the spill are covered
-by `tests/test_trans_cache.c`. Placement
+(all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
+guest page), a spill hit being promoted into the arena (and the same key twice not being a second
+copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, and the
+arena's turn-over gate are covered by `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
 not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the

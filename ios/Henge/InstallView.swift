@@ -23,6 +23,9 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    /// Apple's newest restore image, from its catalog (mesu.apple.com): the list ends with
+    /// it when it is not one of the builds already listed.
+    @State private var latestRelease: MacOSRelease?
     @State private var importingIPSW = false
     @State private var importError: String?
     @State private var importedRelease: MacOSRelease?
@@ -67,6 +70,9 @@ struct InstallView: View {
                     }
                 }
                 .onAppear { loadImported() }
+                // Apple's newest version, listed without anyone asking for it: the catalog
+                // names only the newest it publishes, and a failure leaves the list as it is.
+                .task { latestRelease = await MacOSRelease.newest() }
                 .task {
                     while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                         jitReady = JITBootstrap.ready
@@ -108,57 +114,74 @@ struct InstallView: View {
         let url = Installer.imageDirectory.appendingPathComponent("imported.ipsw")
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        let r = MacOSRelease(id: "imported", name: importedName, url: url, bytes: Int64(size),
-                            note: "Imported from a file on this device.")
+        // The name is read from the image itself again: an image imported before the name came
+        // from there keeps the name it was given until its manifest can be read.
+        let name = MacOSRelease.importedName(url) ?? importedName
+        importedName = name
+        let r = MacOSRelease(id: "imported", name: name, url: url, bytes: Int64(size))
         importedRelease = r
-        if release.id != r.id && !MacOSRelease.all.contains(where: { $0.id == release.id }) { release = r }
+        if release.id != r.id && !releases.contains(where: { $0.id == release.id }) { release = r }
     }
 
     // MARK: Choosing
 
+    /// The versions listed: the builds in the app, then Apple's newest from its catalog when
+    /// it is not one of them (a build already known, or the same version, is not listed
+    /// twice). Oldest first, as the list is read.
+    private var releases: [MacOSRelease] {
+        guard let latest = latestRelease,
+              !MacOSRelease.all.contains(where: { $0.id == latest.id || $0.name == latest.name }) else {
+            return MacOSRelease.all
+        }
+        return MacOSRelease.all + [latest]
+    }
+
     @ViewBuilder private var chooser: some View {
         DeskHeading("Version")
         VStack(spacing: 0) {
-            ForEach(MacOSRelease.all) { r in
+            ForEach(releases) { r in
                 HStack(spacing: 0) {
                     Button { release = r } label: { versionRow(r) }
                         .buttonStyle(.plain)
-                    if (Installer.haveImage(r) || Installer.partSize(r) != nil) && !installer.busy { // restore images are 15-25 GB: deleting one should be easy to find
-                        Button { confirmDeleteDownload = r } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(Desk.dim)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Delete the \(r.name) download")
-                        .padding(.trailing, 6)
-                    }
+                    deleteButton(r)
                 }
                     .contextMenu {
                         if Installer.haveImage(r) || Installer.partSize(r) != nil {
                             Button("Delete Download", role: .destructive) { confirmDeleteDownload = r }
                         }
                     }
-                if r.id != MacOSRelease.all.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
+                if r.id != releases.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
             }
             if let imported = importedRelease {
                 Rectangle().fill(Desk.hairline).frame(height: 0.5)
                 HStack(spacing: 0) {
                     Button { release = imported } label: { versionRow(imported) }
                         .buttonStyle(.plain)
+                    deleteButton(imported)
                 }
+                    .contextMenu {
+                        if Installer.haveImage(imported) || Installer.partSize(imported) != nil {
+                            Button("Delete Image", role: .destructive) { confirmDeleteDownload = imported }
+                        }
+                    }
             }
         }
         .deskCard()
         .id(refresh)
-        .confirmationDialog("Delete this download?", isPresented: Binding(get: { confirmDeleteDownload != nil }, set: { if !$0 { confirmDeleteDownload = nil } }),
+        .confirmationDialog(confirmDeleteDownload?.id == "imported" ? "Delete the imported image?" : "Delete this download?",
+                            isPresented: Binding(get: { confirmDeleteDownload != nil }, set: { if !$0 { confirmDeleteDownload = nil } }),
                             titleVisibility: .visible) {
-            Button("Delete Download", role: .destructive) {
+            Button(confirmDeleteDownload?.id == "imported" ? "Delete Image" : "Delete Download", role: .destructive) {
                 if let r = confirmDeleteDownload {
                     Installer.deleteImage(r)
-                    if r.id == "imported" { importedRelease = nil; importedName = "" }
+                    if r.id == "imported" {
+                        // The imported image is gone from storage: its row goes, and the selection
+                        // goes back to a release that can be downloaded again — the file the
+                        // selection would download from was the pick, which is not here to read.
+                        importedRelease = nil
+                        importedName = ""
+                        if release.id == r.id { release = MacOSRelease.recommended }
+                    }
                 }
                 refresh += 1
             }
@@ -200,7 +223,7 @@ struct InstallView: View {
                     Text("\(size) GiB").tag(size)
                 }
             }
-            .pickerStyle(.menu)
+            .pickerStyle(.segmented)
             .font(.system(size: 16))
             .padding(.horizontal, 17)
             .padding(.vertical, 10)
@@ -249,7 +272,6 @@ struct InstallView: View {
                 } else {
                     Text("\(ByteText.floored(r.bytes)) download").font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
-                Text(r.note).font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             Spacer()
             if release == r { Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Desk.accentLight) }
@@ -257,6 +279,24 @@ struct InstallView: View {
         .padding(.horizontal, 17)
         .padding(.vertical, 12)
         .contentShape(Rectangle())
+    }
+
+    /// The trash beside a version row with an image (or the part of one) on this device, built
+    /// in from a file or downloaded. Restore images are 15-25 GB, so deleting one should be
+    /// easy to find; not while the install is busy with it.
+    @ViewBuilder private func deleteButton(_ r: MacOSRelease) -> some View {
+        if (Installer.haveImage(r) || Installer.partSize(r) != nil) && !installer.busy {
+            Button { confirmDeleteDownload = r } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Desk.dim)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(r.id == "imported" ? "Delete the imported image" : "Delete the \(r.name) download")
+            .padding(.trailing, 6)
+        }
     }
 
     // MARK: Going
@@ -296,6 +336,33 @@ struct InstallView: View {
         }
     }
 
+    /// The symbol beside the big percent: the current stage's own, so the figure and the
+    /// step list below it name the same work.
+    private var stageSymbol: String {
+        switch stage {
+        case 0: return "arrow.down.circle.fill"   // Download
+        case 1: return "power.circle.fill"        // Start installer
+        case 2: return "internaldrive.fill"       // Write macOS
+        case 3: return "checkmark.shield.fill"    // Check macOS
+        default: return "flag.checkered"          // Finish
+        }
+    }
+
+    /// The mark at the end of a step's row: a tick once the step is behind, a turning
+    /// indicator while it is the stage, nothing ahead. One symbol whose name changes, so
+    /// the spinner gives way to the tick by the symbol replace rather than one view
+    /// leaving as the next arrives.
+    @ViewBuilder private func stepMark(_ i: Int) -> some View {
+        if i <= stage {
+            Image(systemName: i < stage ? "checkmark" : "progress.indicator")
+                .font(.system(size: 15, weight: i < stage ? .bold : .regular))
+                .foregroundStyle(i < stage ? Desk.good : Desk.dim)
+                .symbolEffect(.rotate, options: .repeating, isActive: i == stage && !reduceMotion)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+        }
+    }
+
     private var fraction: Double {
         if case .downloading = installer.phase {
             return installer.expected > 0 ? Double(installer.received) / Double(installer.expected) : 0
@@ -320,13 +387,27 @@ struct InstallView: View {
             .padding(.bottom, 16)
 
         TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let timeLine = timeLeft ?? stepText
             VStack(alignment: .leading, spacing: 0) {
-                Text(percentText)
-                    .font(.system(size: 66, weight: .bold))
-                    .monospacedDigit()
-                Text(timeLeft ?? stepText)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    // The stage's symbol, at the percent's own size and on its baseline.
+                    Image(systemName: stageSymbol)
+                        .font(.system(size: 66, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+                    // The figure rolls to its new value instead of cutting to it.
+                    Text(percentText)
+                        .font(.system(size: 66, weight: .bold))
+                        .monospacedDigit()
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : DeskMotion.glide, value: percentText)
+                }
+                Text(timeLine)
                     .font(.system(size: 15))
                     .foregroundStyle(Desk.dim)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : DeskMotion.glide, value: timeLine)
                     .padding(.top, 2)
                     .padding(.bottom, 16)
                 DeskBar(fraction: fraction, height: 11)
@@ -353,11 +434,7 @@ struct InstallView: View {
                         .font(.system(size: 16, weight: i == stage ? .semibold : .regular))
                         .foregroundStyle(i > stage ? Desk.faint : Desk.text)
                     Spacer()
-                    if i < stage {
-                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Desk.good)
-                    } else if i == stage {
-                        ProgressView().controlSize(.small)
-                    }
+                    stepMark(i)
                 }
                 .padding(.horizontal, 17)
                 .padding(.vertical, 13)

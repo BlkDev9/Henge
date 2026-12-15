@@ -213,6 +213,15 @@ struct HomeView: View {
                         // press; the last full-size rect, from the same place, is kept.
                         if let kept = rowFrames[id], frame.width < kept.width - 0.5 { continue }
                         rowFrames[id] = frame
+                        // A swap before its flight `flying` is set, 40 ms in: the incoming
+                        // picture leaves from the row of the Mac pressed, which the swap turns
+                        // into the hero — but the outgoing picture lands in the row just born
+                        // for *this* Mac, and the rows change places at the tap (`listLead`).
+                        // This measure is that row's, the only one there is.
+                        if var flight = flying, !flight.flying, flight.from.id == id {
+                            flight.rowTo = frame
+                            flying = flight
+                        }
                     }
                 }
                 .onChange(of: popToken) { _ in
@@ -372,9 +381,10 @@ struct HomeView: View {
                             ZStack(alignment: .topLeading) {
                                 // The landing slot: a step more present than the hero's own
                                 // backing, so a row whose picture is away flying (and the one
-                                // still waiting to land) reads as a slot, not a gap.
+                                // still waiting to land) reads as a slot, not a gap. Full
+                                // `Desk.raised`: at 0.75 it read as barely there at all.
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Desk.raised.opacity(0.75))
+                                    .fill(Desk.raised)
                                     .frame(width: 44, height: 44 / other.aspect)
                                 // The row's own picture, as it is at rest: the grey slot
                                 // behind it only shows while this Mac's picture is away
@@ -413,6 +423,10 @@ struct HomeView: View {
                     if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
                 }
             }
+            // The rows bring their own surfaces for the press (`MinimizedMacStyle`): clipped
+            // to the card's corners, the top and bottom rows round with the card instead of
+            // squaring its corners off. The hairline edge is drawn outside the clip.
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .deskCard()
         }
     }
@@ -512,10 +526,18 @@ struct HomeView: View {
         // the app's accent here — that is what the blend is for, and recording it now
         // would jump the palette to the new Mac before the flight had moved.
         _ = DeskGlow.shared.color(for: other)
+        // The hero slot the incoming picture lands in: the same slot, its height the
+        // incoming Mac's own (`other.aspect`), so the picture lands on the hero it becomes
+        // rather than on the leaving Mac's shape. The row it starts from is the pressed
+        // Mac's, and the row the outgoing picture lands in is the one born for `shown` at
+        // the tap — the stale row from the last time it was one stands in till the tap's
+        // layout measures it (see `onPreferenceChange`).
+        let heroTo = CGRect(x: hero.minX, y: hero.minY,
+                            width: hero.width, height: hero.width / other.aspect)
         let flight = SwitchFlight(
             from: shown, to: other,
-            heroFrom: hero, heroTo: hero,
-            rowFrom: row, rowTo: row,
+            heroFrom: hero, heroTo: heroTo,
+            rowFrom: row, rowTo: rowFrames[shown.id] ?? row,
             incomingImage: UIImage(contentsOfFile: MacPreview.file(for: other).path),
             outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
         flying = flight
@@ -576,21 +598,23 @@ struct HomeView: View {
         if let flight = flying {
             GeometryReader { geo in
                 let origin = geo.frame(in: .global).origin
-                let hero = flight.heroTo.offsetBy(dx: -origin.x, dy: -origin.y)
-                let row = flight.rowTo.offsetBy(dx: -origin.x, dy: -origin.y)
-                let incoming = flight.flying ? hero : row
-                let outgoing = flight.flying ? row : hero
+                let heroFrom = flight.heroFrom.offsetBy(dx: -origin.x, dy: -origin.y)
+                let heroTo = flight.heroTo.offsetBy(dx: -origin.x, dy: -origin.y)
+                let rowFrom = flight.rowFrom.offsetBy(dx: -origin.x, dy: -origin.y)
+                let rowTo = flight.rowTo.offsetBy(dx: -origin.x, dy: -origin.y)
                 ZStack(alignment: .topLeading) {
                     if !landed {
                         switchPicture(flight.from, image: flight.outgoingImage,
-                                      width: flight.flying ? row.width : hero.width,
-                                      height: flight.flying ? row.height : hero.height)
-                            .offset(x: outgoing.minX, y: outgoing.minY)
+                                      width: flight.flying ? rowTo.width : heroFrom.width,
+                                      height: flight.flying ? rowTo.height : heroFrom.height)
+                            .offset(x: flight.flying ? rowTo.minX : heroFrom.minX,
+                                    y: flight.flying ? rowTo.minY : heroFrom.minY)
                     }
                     switchPicture(flight.to, image: flight.incomingImage,
-                                  width: flight.flying ? hero.width : row.width,
-                                  height: flight.flying ? hero.height : row.height)
-                        .offset(x: incoming.minX, y: incoming.minY)
+                                  width: flight.flying ? heroTo.width : rowFrom.width,
+                                  height: flight.flying ? heroTo.height : rowFrom.height)
+                        .offset(x: flight.flying ? heroTo.minX : rowFrom.minX,
+                                y: flight.flying ? heroTo.minY : rowFrom.minY)
                 }
                 .allowsHitTesting(false)
                 // The flight's own curve, carried by the flag itself: the pictures' run
@@ -639,6 +663,10 @@ struct HomeView: View {
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous))
+        // The same bezel the hero picture wears, at this copy's own width: the row thumbnail,
+        // the picture flying between a row and the hero, and the hero at rest all wear the one
+        // frame, and it holds its proportion as the rectangle grows and shrinks under them.
+        .previewBezel(cornerRadius: heroSize ? 18 : 5)
         .overlay(RoundedRectangle(cornerRadius: heroSize ? 18 : 5, style: .continuous)
             .stroke(Desk.hairline, lineWidth: 0.5))
         .accessibilityHidden(true)
@@ -803,9 +831,10 @@ private struct MacHero: View {
             // and as the picture flies, the pictures are carried by the overlay alone):
             // at rest it is this Mac's tagged glow; mid-swap it blends between the two
             // Macs' tagged glows on the flight's progress, so the light never goes out
-            // while the swap runs and never jumps at its end either.
+            // while the swap runs and never jumps at its end either. The slot itself is
+            // `Desk.raised` at 0.75: at half strength it read as barely there at all.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Desk.raised.opacity(0.5))
+                .fill(Desk.raised.opacity(0.75))
                 .aspectRatio(mac.aspect, contentMode: .fit)
                 .background {
                     let average = previewGlow
@@ -857,6 +886,10 @@ private struct MacHero: View {
                 }
             }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        // The device's own black bezel inside the picture's edge, the way the screen sits in
+        // the device this page is on; the hairline outside it still marks the picture's rim
+        // against the card.
+        .previewBezel(cornerRadius: 18)
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
         // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
@@ -911,6 +944,13 @@ private struct MinimizedMacStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            // The press carries the row's whole cell, padding and all, not only what is
+            // drawn on it: the card behind the rows is one surface shared by all of them
+            // and cannot give way for one, so the row brings the pressed grey itself —
+            // under its words and picture, the same grey the trackpad keys take — and the
+            // drop and the shrink take the background with them. The card's corners clip
+            // it (see `others`).
+            .background(Desk.raised.opacity(configuration.isPressed ? 0.8 : 0))
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
             .animation(reduceMotion ? nil : (configuration.isPressed ? DeskMotion.pressDown : DeskMotion.pressUp),
@@ -976,14 +1016,18 @@ private struct RowSwitchFrameKey: PreferenceKey {
 
 /// One hero swap in flight: the incoming Mac's picture rising out of its row, the
 /// outgoing one's sinking back into its row. Its rectangles are the hero picture's and
-/// the row picture's as they stood at the tap.
+/// the row picture's: `heroFrom` and `rowFrom` the hero and the pressed row at the
+/// tap, `heroTo` the hero slot the incoming Mac takes (its own height), `rowTo` the
+/// row born for the outgoing Mac at the tap — measured after it (see `switchTo`).
 private struct SwitchFlight {
     let from: VirtualMac
     let to: VirtualMac
     let heroFrom: CGRect
     let heroTo: CGRect
     let rowFrom: CGRect
-    let rowTo: CGRect
+    /// The row the outgoing picture lands in: measured on the first layout after the
+    /// tap (`onPreferenceChange(RowSwitchFrameKey.self)`), before the flight starts.
+    var rowTo: CGRect
     let incomingImage: UIImage?
     let outgoingImage: UIImage?
     /// Set when the flight is actually running: a frame after it is drawn, so the flying

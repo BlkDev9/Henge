@@ -548,6 +548,9 @@ static int init_rest(HvMachine *m) {
                 int n = atoi(sv);
                 spill_mb = n <= 0 ? 0 : (size_t)n > 4096 ? 4096 : (size_t)n;
             }
+            /* HV_TRANS_PROMOTE (on unless asked): a plan the spill hands back goes into the arena
+               too, so a block replayed again is one index probe instead of a walk of the ring. */
+            m->trans_cache.promote = getenv("HV_TRANS_PROMOTE") ? atoi(getenv("HV_TRANS_PROMOTE")) != 0 : 1;
             const char *sp = hv_trans_cache_dump_env();
             if (spill_mb >= 8 && hv_trans_cache_spill(&m->trans_cache, sp, spill_mb) == 0)
                 fprintf(stderr, "hengevm: trans cache: keeping what it drops in %s.spill (%zu MB)\n", sp, spill_mb);

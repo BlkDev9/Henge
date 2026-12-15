@@ -156,7 +156,7 @@ struct SessionView: View {
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
-                bootVeil(full)
+                bootVeil(layout.screen)
                 // The portrait tool row, above the veil so the wash never greys it: the
                 // row keeps its depth by a mask instead of z-order — the screen's own
                 // rounded rect is cut out of the plate it travels over
@@ -468,7 +468,10 @@ struct SessionView: View {
     /// starting" while the CPUs work; where the guest died before it ever drew a frame,
     /// or never got under way at all, the danger sign in the wheel's place over "This mac
     /// couldn't start". Gone with the screen coming up, when the GPU's frames arrive.
-    @ViewBuilder private func bootVeil(_ full: CGSize) -> some View {
+    /// The wash is the window's; the content sits on the guest display (`screen`) and
+    /// scales with it, so turning the device or moving or shrinking the picture for the
+    /// keyboard keeps the lines the size and place the display is at.
+    @ViewBuilder private func bootVeil(_ screen: CGRect) -> some View {
         if !screenIn && !veilOut {
             // A stop the engine itself reported is the stopped Mac's card to carry — Start
             // and Close live there — so the veil stands down while that card shows, the
@@ -499,7 +502,8 @@ struct SessionView: View {
                                     // engine, throws the resume save away and closes.
                                     veilAction(Button("Close") { finish() })
                                 }
-                              ) })
+                              ) },
+                              contentFrame: screen)
                     .transition(.opacity)
             } else if (state == 2 || state == 3 || bootFailed) && !cardShows {
                 // Centred on the screen, like the starting veil: the reason itself stays
@@ -524,14 +528,16 @@ struct SessionView: View {
                                     // engine, throws the resume save away and closes.
                                     veilAction(Button("Close") { finish() })
                                 }
-                              ) })
+                              ) },
+                              contentFrame: screen)
                     .transition(.opacity)
             } else if !closing && !cardShows {
                 // Smaller and heavier than the other status lines: the title is the whole
                 // of the veil, and it should read as a statement, not a heading. It takes
                 // no touches — the Mac beneath is listening even while it boots.
                 StatusOverlay(title: "Mac is starting",
-                              titleFont: .system(size: 32, weight: .semibold))
+                              titleFont: .system(size: 32, weight: .semibold),
+                              contentFrame: screen)
                     .scaleEffect(reduceMotion || veilIn ? 1 : 0.98)
                     .opacity(reduceMotion || veilIn ? 1 : 0)
                     .transition(.opacity)

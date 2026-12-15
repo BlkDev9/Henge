@@ -116,14 +116,12 @@ struct RootView: View {
             // that subtree, and rotating mid-load (the debugger hold can run for
             // seconds) rebuilt the blurred layer in the old geometry, stranding the
             // wash and wheel half-covering the new window. At the root it
-            // re-measures with the rotation like everything else. The lines fade
-            // with the blur's own ease, in and out.
-            if jit.busy {
-                StatusOverlay(title: jit.status ?? "Enabling JIT…",
-                              subtext: "The screen may hold still while the debugger attaches.")
-                    .transition(.opacity)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: jit.busy)
-            }
+            // re-measures with the rotation like everything else. Its content scales
+            // up and down as it comes and goes, and a status that changes swaps by
+            // the titles' blur (see `JITStatusOverlay`).
+            JITStatusOverlay(busy: jit.busy,
+                             title: jit.status ?? "Enabling JIT…",
+                             subtext: "The screen may hold still while the debugger attaches.")
             bootZoomOverlay
             if let running {
                 SessionView(mac: running) { closeSession() }
@@ -289,8 +287,11 @@ struct RootView: View {
 
     /// The start's flying preview: it leaves from the hero picture's own rectangle in the
     /// window — the same picture at the same size and corner radius — and grows, without
-    /// ever changing its aspect, until it covers the screen. Its blur and the black over it
-    /// rise as it lands, so the session opens on black.
+    /// ever changing its aspect, until it covers the screen. Only the picture itself blurs
+    /// and fades to black: the device's outline rides outside both and stays a sharp black
+    /// frame around it all the way up, while the corner the picture is clipped to travels
+    /// from the hero's 18 points to the host screen's own radius, so the shape it hands
+    /// over to the session is the device's screen (`BootZoom`).
     @ViewBuilder private var bootZoomOverlay: some View {
         if let bootZoom, let zoomImage, let source = previewFrames[bootZoom.id] {
             GeometryReader { geo in
@@ -307,22 +308,28 @@ struct RootView: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: start.width, height: start.height)
-                        // The blur comes first, inside the clip: an opaque blur under it
-                        // squared the hero's rounded corners off the moment the flight
-                        // began, and the copy read as a plain rectangle leaving the card.
+                        // The blur applies to the picture alone, and sits inside the clip:
+                        // the bezel is drawn over it in `BootZoom`, outside the blur, so
+                        // the outline stays sharp while its contents dissolve. An opaque
+                        // blur under the clip also squared the hero's rounded corners off
+                        // the moment the flight began; inside it, the corner holds.
                         .blur(radius: zoomOut ? 20 : 0)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .scaleEffect(zoomOut ? grow : 1)
-                        .position(x: zoomOut ? screen.midX : start.midX,
-                                  y: zoomOut ? screen.midY : start.midY)
-                        // One motion, from the picture's place to the screen. The picture's
-                        // frame is fixed at its own size, so nothing re-lays itself out
-                        // inside the zoom.
-                        .animation(.easeInOut(duration: 0.4), value: zoomOut)
+                    // The black the picture fades into, under the bezel and clipped with
+                    // the picture: the outline is never blackened by it — it is already
+                    // black, and stays round the fading picture to the end.
                     Color.black
                         .opacity(zoomOut ? 1 : 0)
                         .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
                 }
+                .frame(width: start.width, height: start.height)
+                .modifier(BootZoom(t: zoomOut ? 1 : 0, startCorner: 18,
+                                   endCorner: Device.screenCornerRadius, grow: grow))
+                .position(x: zoomOut ? screen.midX : start.midX,
+                          y: zoomOut ? screen.midY : start.midY)
+                // One motion, from the picture's place to the screen: the position, the
+                // scale and the corner all ride this one curve. The picture's frame is
+                // fixed at its own size, so nothing re-lays itself out inside the zoom.
+                .animation(.easeInOut(duration: 0.4), value: zoomOut)
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -414,6 +421,35 @@ struct RootView: View {
     }
 }
 
+/// The start's zoom as one animatable progress `t` — 0 at the hero's place, 1 filling the
+/// screen — so the scale and the corner the picture is clipped to are driven together.
+/// The corner is laid out in the picture's own (pre-scale) points: the wanted on-screen
+/// radius at `t` is divided by the scale at `t`, so the rendered corner goes straight from
+/// the hero's 18 points to the host screen's radius. A corner set once and left to the
+/// scale would be multiplied up with it and reach the screen over-rounded. The bezel is
+/// drawn inside the same corner, at the picture's own width, so it keeps its proportion
+/// to the picture and its shape all the way up.
+private struct BootZoom: ViewModifier, Animatable {
+    var t: Double
+    let startCorner: CGFloat
+    let endCorner: CGFloat
+    let grow: CGFloat
+
+    var animatableData: Double {
+        get { t }
+        set { t = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let scale = 1 + (grow - 1) * CGFloat(t)
+        let corner = (startCorner + (endCorner - startCorner) * CGFloat(t)) / scale
+        return content
+            .previewBezel(cornerRadius: corner)
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .scaleEffect(scale)
+    }
+}
+
 /// The tab bar: three pills on the session's thin material, and one highlight under the
 /// chosen tab. A drag across the bar scrolls the selection with the finger — the highlight
 /// rides between the two pills it is over, and the tab under it becomes the tab — and the
@@ -442,6 +478,9 @@ private struct TabPill: View {
     /// A finger is on the bar, before it has moved far enough to be a drag: the bar
     /// comes up as soon as it is touched, not only once the drag is recognised.
     @State private var touching = false
+    /// How many times a finger has landed on each pill: the pill's symbol bounces once
+    /// per landing, and never again when the finger lifts.
+    @State private var pressed: [RootView.Tab: Int] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Whether the hand is driving the highlight right now.
@@ -565,6 +604,12 @@ private struct TabPill: View {
                     // pill's inner padding a different size. Colour alone says which is chosen.
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
+                            // A finger landing on the pill answers in its symbol too: the
+                            // icon bounces once, as the bar rises under the hand — once
+                            // per landing, never again on the lift, nothing under
+                            // Reduce Motion.
+                            .symbolEffect(.bounce, options: .nonRepeating,
+                                           value: reduceMotion ? 0 : pressed[t, default: 0])
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
@@ -572,7 +617,10 @@ private struct TabPill: View {
                     // was shorter than the other two and the bar's padding round it looked
                     // bigger. One height for every label makes every capsule the same size.
                     .frame(height: 20)
-                    .foregroundStyle(tab == t ? (accentLight ?? Desk.accentLight) : Desk.dim)
+                    // Every label is the dim ink: the chosen one's accent is drawn by the copy
+                    // under the highlight alone (see the overlay below), so no pill keeps its
+                    // accent once the slab has left it.
+                    .foregroundStyle(Desk.dim)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
                     // Where this pill sits, for the one highlight that is drawn for all
@@ -588,6 +636,22 @@ private struct TabPill: View {
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
+        }
+        // The bar's own padding sits inside everything the bar draws and answers: the
+        // capsule below covers the padding with the pills, and the gestures go on the
+        // capsule — so a press on the bar's own surface, off the pills, rises the bar
+        // and answers a tap as a press on a pill does, and the highlight and the pills
+        // are all measured in one space.
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+        // The thin material the session's floating controls take, so the bar reads as the same
+        // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
+        // shade goes over it in light mode, or the pill vanished into the white page. Hit
+        // testing is on, here on the whole bar: the touches this bar answers are the ones that
+        // land on it, and a bar the gestures cannot see is a bar that never answers.
+        .background {
+            Capsule().fill(.thinMaterial)
+            Capsule().fill(Desk.pillShade)
         }
         // One highlight for all three, behind the labels, sliding to the tab that was
         // chosen and riding the finger between two while the bar is dragged. Never
@@ -618,20 +682,55 @@ private struct TabPill: View {
             .transaction { $0.animation = nil }
             .allowsHitTesting(false)
         }
-        .animation(reduceMotion || dragging ? nil : DeskMotion.press, value: tab)
-        // And the labels' accent: the chosen one recolours with the swap's blend, on the
-        // flight's own curve, for the same reason the slab does above — the blend arrives
-        // once, at its end colours, so the pill needs the run; tab presses and drags keep
-        // their own motion (`value:` scopes this to blend changes alone).
-        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
-                   value: accentLight)
+        // The accent shows only through the highlight: the labels are the dim ink always,
+        // and an accent copy of each pill is drawn here, masked to the slab's own
+        // capsule — so a pill's words take the accent as the slab covers them and lose
+        // it as the slab leaves, instead of the chosen pill keeping its accent until
+        // the tab switches under it.
+        .overlay(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                ForEach(tabs, id: \.self) { t in
+                    HStack(spacing: 6) {
+                        Image(systemName: t.symbol)
+                            .symbolEffect(.bounce, options: .nonRepeating,
+                                           value: reduceMotion ? 0 : pressed[t, default: 0])
+                        Text(t.title)
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .frame(height: 20)
+                    .foregroundStyle(accentLight ?? Desk.accentLight)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 6)
+                    .offset(x: frames[t]?.minX ?? 0, y: frames[t]?.minY ?? 0)
+                    // The accent follows the swap's blend on the flight's own curve,
+                    // as the slab's colour does above.
+                    .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                               value: accentLight)
+                }
+            }
+            .mask(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    if let slab = highlightRect {
+                        Capsule()
+                            .frame(width: slab.width, height: slab.height)
+                            .offset(x: slab.minX, y: slab.minY)
+                    }
+                }
+                .transaction { $0.animation = nil }
+            }
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .contentShape(Capsule())
         .coordinateSpace(name: "tab pill")
+        .animation(reduceMotion || dragging ? nil : DeskMotion.press, value: tab)
         // A drag that starts on the highlighted pill carries the highlight with the hand,
         // and the page with it: the slot under the finger becomes the tab the moment the
         // finger reaches it, no settle to wait out. A drag that starts anywhere else —
         // another pill, the bar's own padding — scrolls nothing: the highlight stays
         // where it is, the view stays put, and only the click is answered, on the lift.
-        // The gestures sit on the padded bar, as simultaneous gestures, so the buttons
+        // The gestures sit on the padded capsule, as simultaneous gestures, so the buttons
         // inside still take their own taps while the bar hears the hand: a gesture on the
         // row alone ended at the row's edge and the finger outran it, and a plain gesture
         // over the buttons lost against their own presses, so the highlight only ever
@@ -645,8 +744,10 @@ private struct TabPill: View {
                     // highlight. The anchor is the landing's mark for the whole gesture,
                     // however the page switches underneath it.
                     if dragStartSlot == nil {
-                        dragStartSlot = slot(at: value.location.x)
+                        let landed = slot(at: value.location.x)
+                        dragStartSlot = landed
                         clickTaken = false
+                        if let landed { pressed[landed, default: 0] += 1 }
                         if dragStartSlot == tab { dragAnchor = frames[tab] }
                     }
                     // A press anywhere else — another pill, the bar's own padding —
@@ -698,18 +799,6 @@ private struct TabPill: View {
         // why a held bar never rose. The scale sits outside everything the bar draws —
         // the capsule and both paddings are inside it — so the background grows with
         // the buttons under the finger instead of the labels alone.
-        .padding(.vertical, 4)
-        .padding(.horizontal, 4)
-        // The thin material the session's floating controls take, so the bar reads as the same
-        // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
-        // shade goes over it in light mode, or the pill vanished into the white page. Hit
-        // testing is on, here on the whole bar: the touches this bar answers are the ones that
-        // land on it, and a bar the gestures cannot see is a bar that never answers.
-        .background {
-            Capsule().fill(.thinMaterial)
-            Capsule().fill(Desk.pillShade)
-        }
-        .contentShape(Capsule())
         .scaleEffect(touching ? 1.1 : 1)
         .animation(reduceMotion ? nil : DeskMotion.press, value: touching)
         // The pills' own places, for the one highlight that is drawn for all three.

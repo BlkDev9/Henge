@@ -2386,8 +2386,14 @@ static void record_plan(HvMachine *m, HvBlock *b) {
        translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). A spill file does not
        change that: it also holds a second or two of drops, and a field log (2026-12-09) recorded every plan into
        it -- 8.8M written, 5 replayed in 350 s -- because the 256 MB ring turned over in about twenty seconds
-       while a block sits in the code cache for minutes. Recording every plan would also evict the ones that came back. */
-    if (c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
+       while a block sits in the code cache for minutes. Recording every plan would also evict the ones that came back.
+
+       The gate is the cache being warm (a file gave it plans, or making room has run), not the
+       arena being half full: a boot with no file to start from has nothing worth defending, and
+       stopping it at half full left half of a 256 MB arena unused on exactly the boot whose file
+       every boot after it reads. So the first boot fills, and from a file or the first turn-over
+       the half-full rule is what keeps the file to what came back. */
+    if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
@@ -2655,12 +2661,20 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         }
     }
     /* Making room dropped it from the arena -- which the ring does to every block it takes back -- so
-       the spill file is asked before anything is decoded. A hit places the plan the block already had. */
+       the spill file is asked before anything is decoded. A hit places the plan the block already had,
+       and puts it back in the arena: the arena is a FIFO of the boot and the spill is 2 GB it consults
+       in the dark, so without this a block replayed a thousand times from the file was a walk of the
+       ring, a hash, a parse and a copy every one of those thousand times, and the hot set of a session
+       never collected anywhere the replay path reads first. */
     {
         HvTransCachePlan p;
+        HvTransCacheEntry rec;
         uint32_t ninsns = 0;
-        if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns) == 0 &&
+        if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec) == 0 &&
             use_plan(m, b, &p, ninsns, b->pa) == 0) {
+            /* The record's own entry is the key the arena has to answer under, and its hash is of the
+               same bytes: a promotion that cannot go in (already there, no room) costs nothing. */
+            if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;
@@ -2670,8 +2684,9 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         uint64_t spa = 0;
         /* The locked form here would take c->lock again under hv_translate_replay's own hold:
            the first block of a boot with a spill file never came back from it. */
-        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa) == 0 &&
+        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec) == 0 &&
             use_plan(m, b, &p, ninsns, spa) == 0) {
+            if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;
             return 0;
@@ -2683,11 +2698,16 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
 int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
     if (avail == 0 || ((!c->count || !c->arena) && !c->spill)) return 1;
+    /* The hash memo is one block's: the buffer `code` points into is this thread's, and only these
+       bytes are hashed while the replay below runs, so a value computed for the last block must not be
+       handed back -- and nothing outside a replay is served from it at all. */
+    hv_trans_cache_hash_memo_arm();
     /* The index, the entries and the arena are read together: an eviction on another CPU compacts
        the arena, and a plan read across that move would be two halves of different plans. */
     pthread_mutex_lock(&c->lock);
     int rc = replay_fill(m, b, code, avail);
     pthread_mutex_unlock(&c->lock);
+    hv_trans_cache_hash_memo_reset();
     if (rc != 0) return 1;
     Emit *e = &E;
     for (uint32_t k = 0; k < e->nsite; k++) {

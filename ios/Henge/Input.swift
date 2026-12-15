@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 
 /// Types into the Mac. Two invisible views take turns holding the keyboard: one that asks for the
-/// on-screen keyboard, with a row of the Mac's own keys above it, and one that doesn't, so that a
-/// hardware keyboard works whether or not that is open.
+/// on-screen keyboard, and one that doesn't, so that a hardware keyboard works whether or not that
+/// is open.
 struct KeyboardCatcher: UIViewRepresentable {
     @Binding var active: Bool
 
@@ -38,8 +38,8 @@ struct KeyboardCatcher: UIViewRepresentable {
         }
 
         /// iPadOS's own hide-keyboard key closes the keyboard without asking the app, which then went on
-        /// keeping the Mac small, with room for a keyboard that was gone. Stop typing as the row's button does.
-        /// A sheet taking the keyboard isn't that: it is handed back when the sheet closes.
+        /// keeping the Mac small, with room for a keyboard that was gone. Stop typing as the session's
+        /// controls do. A sheet taking the keyboard isn't that: it is handed back when the sheet closes.
         private func keyboardHid() {
             guard typing, let window, window.rootViewController?.presentedViewController == nil else { return }
             typer.onHide()
@@ -82,16 +82,17 @@ struct KeyboardCatcher: UIViewRepresentable {
 
     final class CatcherView: KeyListener, UIKeyInput {
         var onHide: () -> Void = {}
-        private lazy var row: UIHostingController<ModifierRow> = {
-            let host = UIHostingController(rootView: ModifierRow(hide: { [weak self] in self?.onHide() }))
-            host.sizingOptions = []
-            host.view.backgroundColor = .clear
-            host.view.frame = CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 56)
-            host.view.autoresizingMask = .flexibleWidth
-            return host
-        }()
 
-        override var inputAccessoryView: UIView? { row.view }
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            // Nothing of the app's and nothing of iPadOS's above the keyboard: no accessory
+            // row of the Mac's keys, and no shortcut bar either.
+            inputAssistantItem.leadingBarButtonGroups = []
+            inputAssistantItem.trailingBarButtonGroups = []
+        }
+
+        required init?(coder: NSCoder) { fatalError("made in code") }
+
         var hasText: Bool { true }
         var autocorrectionType: UITextAutocorrectionType = .no
         var autocapitalizationType: UITextAutocapitalizationType = .none
@@ -329,82 +330,5 @@ final class StickyKeys: ObservableObject {
         guard !down.isEmpty else { return }
         for code in down { henge_vm_key(code, 0) }
         down.removeAll()
-    }
-}
-
-/// The keys an on-screen keyboard doesn't have, in the slot above it.
-struct ModifierRow: View {
-    let hide: () -> Void
-    @ObservedObject private var sticky = StickyKeys.shared
-
-    var body: some View {
-        HStack(spacing: 5) {
-            HeldKey(label: "esc", code: Keys.escape)
-            HeldKey(label: "tab", code: Keys.tab)
-            modifier("⌃", Keys.control, "Control")
-            modifier("⌥", Keys.option, "Option")
-            modifier("⌘", Keys.command, "Command")
-            HeldKey(label: "←", code: Keys.left)
-            HeldKey(label: "↑", code: Keys.up)
-            HeldKey(label: "↓", code: Keys.down)
-            HeldKey(label: "→", code: Keys.right)
-            Button(action: hide) {
-                Image(systemName: "keyboard.chevron.compact.down")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Desk.text)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Desk.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            .accessibilityLabel("Hide keyboard")
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 6)
-        .frame(height: 56)
-    }
-
-    private func modifier(_ symbol: String, _ code: UInt16, _ name: String) -> some View {
-        let on = sticky.down.contains(code)
-        return Button {
-            sticky.toggle(code)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        } label: {
-            Text(symbol)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(on ? Color.white : Desk.text)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(on ? Desk.accent : Desk.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        }
-        .accessibilityLabel(name)
-    }
-}
-
-/// A key that goes down when touched and up when let go, so holding it repeats as on a Mac.
-private struct HeldKey: View {
-    let label: String
-    let code: UInt16
-    @State private var down = false
-
-    var body: some View {
-        Text(label)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Desk.text)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(down ? Desk.accent : Desk.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard !down else { return }
-                        down = true
-                        henge_vm_key(code, 1)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    }
-                    .onEnded { _ in
-                        down = false
-                        henge_vm_key(code, 0)
-                        StickyKeys.shared.releaseAll()
-                    }
-            )
-            .accessibilityLabel(label)
     }
 }

@@ -45,14 +45,12 @@ struct JITSetupFlow: View {
             .blur(radius: jit.busy ? 40 : 0)
             // The helper's connection can hold the app still for seconds while the debugger
             // attaches: the walkthrough blurs hard under a dark wash, a wheel that keeps
-            // turning and the two lines naming what is happening. They fade with the blur,
-            // in and out.
-            if jit.busy {
-                StatusOverlay(title: jit.status ?? "Enabling JIT…",
-                              subtext: "The screen may hold still while the debugger attaches.")
-                    .transition(.opacity)
-                    .animation(.easeInOut(duration: 0.35), value: jit.busy)
-            }
+            // turning and the two lines naming what is happening. The content scales up
+            // and down as it comes and goes, and a status that changes swaps by the
+            // titles' blur (see `JITStatusOverlay`).
+            JITStatusOverlay(busy: jit.busy,
+                             title: jit.status ?? "Enabling JIT…",
+                             subtext: "The screen may hold still while the debugger attaches.")
         }
         // An ease, not the shared spring: a spring overshoots a blur's radius at the end
         // of the fade, and the page behind the walkthrough bands as it settles back.

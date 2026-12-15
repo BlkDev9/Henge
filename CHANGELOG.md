@@ -6,6 +6,206 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Translating the same block again is cheap, and the cache gets cheaper as it warms
+- A plan the spill file handed back was placed, counted, and dropped from the arena for ever: the
+  next lookup of those bytes was a walk of the ring, a hash, a parse and a copy again. A spill hit now
+  goes back into the arena as well (`hv_trans_cache_promote`), marked as one that came back, so the
+  hot set of a session collects in the 256 MB the replay path reads first instead of staying scattered
+  through the ring. It is not promoted twice under one key.
+- A lookup hashes the block's guest bytes once instead of up to four times: it asks the arena and the
+  spill, each by exact key and by content, and all four hashed the same bytes. The hash is memoized for
+  the length of one lookup, armed only by the replay path (a caller that hashes, rewrites its buffer and
+  hashes again is never handed an old value), and it is computed eight bytes a round instead of one --
+  a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordinary block. The format
+  is version 6, since the hash values differ from any earlier build's.
+- The content-addressed half of the index is per guest page, not per virtual address: the guest runs a
+  page's code in address order, so the block after this one is almost always in the same one-probe run
+  (`HV_TC_PAGE_PROBES`), instead of a second unrelated walk of the table.
+- Each entry in the file keeps the one bit of the boot's bookkeeping that matters: whether anything
+  replayed it in the boot that wrote the file (record byte 37, read back into `used`). A cache loaded from
+  a file was dropped by insertion order at the warm boot's first eviction -- the first boot's first plans,
+  which are the ones a boot runs first -- because at that moment nothing had been replayed yet and the
+  half-full rule was the only thing keeping the rest.
+- The cold-boot gate that records only while the arena is under half full now applies once the arena is
+  warm, from a loaded file or from the first time making room drops anything: a boot with no file to
+  start from has nothing worth defending, and it was leaving half of a 256 MB arena unused on exactly
+  the boot every boot after it reads. The first boot fills its file; from a file or the first eviction
+  the old rule holds.
+- This does not raise the arena cap, change what compression would cost, or make the kernel's plans
+  survive another boot's slide. Covered in `tests/test_trans_cache.c`; the interval stats line now says
+  `promoted/s`.
+
+### The typing loupe is sharp, the zoom tools belong to the pad, and mouse scrolling stays in place
+- The keyboard's zoom popup (the typing loupe) cropped the zoom map's 224-wide snapshot of
+  the whole screen down to a 60-pixel piece and stretched that across the popup, so what
+  was typed was a blur. The engine now takes a snapshot of the region the loupe shows
+  (`hv_pvg_metal_snapshot_region` / `henge_vm_snapshot_region`), sampled at the size the
+  loupe draws it at the screen's own scale, so text is sharp (`devices/pvg_metal.m`,
+  `ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+- The zoom tools in the session's controls are offered only while the session's Mac has
+  the Magic Trackpad 2 pointer; a touch-screen Mac hides them, since the zoom follows the
+  trackpad's pointer (`ios/Henge/SessionView.swift`).
+- Scrolling with a physical mouse while The Mac's Pointer is Touch screen sent its wheel
+  to a device that did not own the cursor (the port-3 pointer, or the touch screen face at
+  a stale or centre place), which made the pointer jump around instead of scrolling where
+  it was. A vertical wheel notch now rides the touch screen's own absolute-mouse face
+  (`hv_xhci_scroll_at`) at the place the guest's pointer already has — read from its
+  display page — so the Mac scrolls under the pointer and the pointer stays put; the
+  "Two-finger gesture" hardware scrolling mode falls back to wheel notches on a touch
+  screen too, since its finger pairs would be read as touches (`devices/xhci.c`,
+  `host/vm.c`, `ios/Henge/Hardware.swift`).
+
+### The row of keys above the keyboard is gone
+- The session's on-screen keyboard carried a row of the Mac's own keys above it — esc, tab,
+  ⌃, ⌥, ⌘, the four arrows and a hide-keyboard button — as its input accessory, beside
+  iPadOS's own shortcut bar. Both are gone: nothing of Henge's sits above the keyboard now.
+  iPadOS's hide key still stops the typing, and the session's controls still do too
+  (`ios/Henge/Input.swift`).
+
+### "Mac is starting" and the error veil scale with the guest display
+- The session's boot and error veils were laid out against the whole window, so turning
+  the device or opening the keyboard left them at the wrong size and, with the keyboard
+  up in portrait, behind it — the guest picture moves up and is drawn with the same
+  content fixed at the window's middle. `StatusOverlay` now takes the guest display's
+  rectangle (`contentFrame` in `ios/Henge/Theme.swift`) and centres the wheel, the sign,
+  the lines and the buttons on it, scaled by the display's width against the window's;
+  `bootVeil` in `ios/Henge/SessionView.swift` passes `layout.screen`, which follows every
+  layout change — rotation, the keyboard's step back, the zoom.
+
+### The start's zoom keeps the device's outline sharp and lands on the screen's own corners
+- Starting a Mac blurred and blacked out the whole flying preview, bezel and all, and the
+  corner was a fixed 18 points that the scale multiplied up. Now only the picture (the Mac's
+  screen) blurs and fades to black; the bezel sits over it, outside the blur, and stays a
+  sharp outline around the fading picture all the way up. The scale and the clip corner are
+  one animatable progress (`BootZoom`): the corner travels from the hero's 18 points to the
+  host screen's own radius (`Device.screenCornerRadius`, read from the screen), laid out in
+  the picture's pre-scale points so the rendered corner is exact, so the zoom ends exactly
+  on the device's screen silhouette (`ios/Henge/HengeApp.swift`, `ios/Henge/Hardware.swift`).
+
+### The pill bar rises anywhere on it, its accent shows only under the highlight, and its icons bounce
+- A press on the bar's own surface — its padding, off the pills — neither rose the bar
+  nor answered a tap: the gestures sat on the unpadded row, inside the padding and the
+  capsule, so the bar's own surface was outside what they could see. The paddings now sit
+  inside the capsule, the gestures and the `Capsule()` content shape cover the whole
+  padded bar, and the pills, the highlight and the drag are measured in that one space.
+- The chosen pill's accent stayed on its words until the tab switched, wherever the
+  highlight was: the labels are now always dim ink, and an accent copy of each pill is
+  drawn over them masked to the highlight's own capsule — so the words take the accent
+  as the slab covers them and lose it as the slab leaves. The slab's colour rides the
+  swap's blend as before. (`ios/Henge/HengeApp.swift`, `TabPill`.)
+- A finger landing on a pill now bounces that pill's symbol once (`symbolEffect`), the
+  same answer the bar's rise gives, and nothing under Reduce Motion.
+
+### Install versions are name and size only, and engine knobs say their purpose and carry an undo
+- The Install list's version rows carried a description under each version that said what the
+  device runs measured (test data, not what the row is for): the rows now show the name and
+  the download's size only, and `MacOSRelease` no longer carries a note
+  (`ios/Henge/InstallView.swift`, `ios/Henge/Installer.swift`).
+- Engine settings' Notes card is gone, with the two notes it listed (`EngineNote`,
+  `EngineNoteView` and the page pushed for them): every knob's description now says only
+  what the knob does, with no measurements or history in it. A knob that is not at its
+  default shows an undo button left of its switch or picker, which puts that knob back to
+  the engine's default (`ios/Henge/EngineSettingsView.swift`,
+  `ios/Henge/EngineTuning.swift`, `ios/Henge/SettingsView.swift`).
+
+### The Install list ends with Apple's newest, read from its catalog
+- The versions offered were only the builds in the app, so a version Apple published after a
+  build (27.3, 26C62) was not listed until another app update. The Install page now asks
+  Apple's catalog (`mesu.apple.com`, `com_apple_macOSIPSW.xml`) for the newest restore
+  image a virtual Mac takes (`VirtualMac2,1`), and lists its version, build and URL after
+  the builds in the app — with the image's size from its own Content-Length (a HEAD
+  request), so the space check and the progress bar know it before any of it is downloaded.
+  A build already listed, or the same version, is not shown twice; a catalog that cannot
+  be reached leaves the list as it was; and the hardcoded 27.2 no longer calls itself the
+  newest (`ios/Henge/Installer.swift`, `ios/Henge/InstallView.swift`).
+
+### A minimized Mac's press covers its whole cell, background included
+- The pressed row's feedback — its shrink and its drop — carried only what was drawn on
+  it (the picture, the words, the chevron), while the white card behind every row stood
+  still: the press read as the content floating off the card. The row now brings the
+  pressed grey itself — `Desk.raised` at 0.8, under its words and picture, the grey the
+  trackpad keys take — over its whole cell, padding and all, so the shrink and the drop
+  take the background with them. The rows' card is clipped to its corners so the top and
+  bottom rows round with it (`ios/Henge/HomeView.swift`).
+
+### Progress bars glide, the install figures roll, and the JIT screen scales in and out
+- `DeskBar` now eases its fill to a new fraction (0.3 s ease-out, none under Reduce Motion),
+  so the Install, Storage and backup bars glide instead of jumping. On the Install page the
+  big percent and the step/time line under it roll to their new value, the current stage's
+  own symbol sits to the left of the percent at the percent's own size, and the Steps list's
+  spinner and tick are one symbol whose name changes, so they swap by the symbol replace.
+  The disk size on the new-Mac card is a segmented row like the Resolution picker
+  (`ios/Henge/Theme.swift`, `ios/Henge/InstallView.swift`).
+- The JIT screen (`JITStatusOverlay`): its content — the wheel and the lines — scales up as
+  it arrives and back down as it leaves, while the wash only fades so it stays full-screen
+  the whole time; a status that changes as the work moves on, "Waiting for the helper to
+  attach…" included, swaps by the page titles' blur (`DeskTitleBlur`) instead of cutting
+  (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/JIT/JITSetupView.swift`).
+
+### An imported IPSW can be deleted, with the same trash as a download
+- The imported image's row in the Install list had no trash beside it, so the file (15-25 GB
+  in `Restore images`) could only be removed by deleting Henge or reaching it in Files. The
+  row carries the same trash as a downloaded version now, and Delete Image in its menu: it
+  removes `imported.ipsw` (and any part of one) from storage and forgets the name. An image
+  deleted while it was the chosen version hands the selection back to the recommended one, so
+  the Install button does not try to download it from the picked file that is no longer there
+  (`ios/Henge/InstallView.swift`).
+
+### The swapped picture lands in its own row, and the placeholder greys read as slots
+- A swap's outgoing picture (the hero's) landed in the row of the Mac pressed — the row
+  the swap turns into the hero — rather than in the row born for it at the tap: the
+  rows change places at the tap (`listLead`). `SwitchFlight` now carries the four rects
+  it means — `heroFrom`, `heroTo`, `rowFrom`, `rowTo` — and `rowTo` takes the born
+  row's own measure from the tap's layout (`RowSwitchFrameKey`), before the flight
+  starts 40 ms in. The hero slot the incoming picture lands in takes the incoming Mac's
+  own height (`other.aspect`), not the leaving Mac's shape. The press scale still
+  never feeds a target (the width check keeps the full-size rect)
+  (`ios/Henge/HomeView.swift`).
+- Both empty preview slots — the hero's and the row's — read stronger: `Desk.raised`
+  at 0.75 and full strength where they were 0.5 and 0.75, which was barely visible
+  (`ios/Henge/HomeView.swift`).
+
+### The Home preview wears the device's own black bezel
+- The hero picture of the Mac sat on the card with only the hairline edge round it. It now
+  carries a black bezel inside its rim, as the screen of the device this page is on does:
+  three per cent of the picture's width on an iPad and two on an iPhone, so the tablet's
+  border reads heavier than the phone's, as the hardware's does. The band is measured by the
+  picture's own width, so the hero, a row thumbnail and the picture flying between them wear
+  the same frame, and the start's flying copy carries it too and blurs with it
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
+### An imported IPSW is named by the macOS version it carries
+- The Install list called an imported image by its file name ("UniversalMac_15.6.1_24G90_Restore"),
+  not what it holds. The row now reads the macOS name for the version in the image's own
+  manifest ("macOS Sequoia 15.6.1", as the downloaded images are named), and the note
+  carries its build ("Imported from a file on this device (build 24G90)"). The version and
+  build come from the image's Restore.plist, or its BuildManifest.plist where that is not
+  there, read in the app: the zip's directory gives the entry (zip64's sizes and offset
+  included, for a file past 4 GB), its bytes are unpacked with the system's zlib, and the
+  plist is the one the restore will read. A manifest that cannot be read keeps the file's
+  name (`ios/Henge/Installer.swift`, `ios/Henge/InstallView.swift`).
+
+### A tree iBoot grows at finalize keeps being patched, and every copy stays tracked
+- The held final tree was walked with the length `boot_args` published when it was
+  held plus the zero slack after it. iBoot finalizes the tree later, and resolving one
+  of its syscfg references can make it longer (Sonoma's `serial-number` goes from a
+  29-byte reference to 64 bytes of serial area). The bytes past the old length are
+  tree data then, so `slack_after` counted no slack, the walk with the old bound failed,
+  and `patch_final` returned 0 on every poll after that: the eight-character serial and
+  the bytes behind it, ending in `target-type`, are what the kernel took.
+  `patch_final` now walks the tree fresh (1 MB window), follows the length field
+  `boot_args` carries now, and counts growth slack from the tree's real end
+  (`host/dt_fixup.c`).
+- Every `boot_args` copy is scanned each pass, not only the first that parses, so a
+  later `boot_args` naming another tree is patched and tracked too. Up to 64 ADT and
+  FDT copies are tracked (was 8), the oldest dropped when full; a new ADT root inside
+  an older tracked copy's span is no longer skipped, and the property anchor's 64-hit
+  cap is raised to 4096.
+- `tests/test_dt_fixup.c`: a held tree whose `serial-number` is rewritten from 32 to
+  64 bytes at finalize, longer than `boot_args` published, is walked and repaired on
+  the next poll; ten tree copies are tracked and the tenth is repaired right after its
+  finalize write. `test_dt_fixup` passes.
+
 ### Building a surface off the frame path no longer brings a let-go surface back
 - `HV_PVG_PRESENT_ASYNC` is off again by default (engine and Settings > Performance >
   Engine settings): it is the surface option that kept macOS 14 in a bootloop and sent

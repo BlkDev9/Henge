@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import UIKit
 
@@ -58,9 +59,10 @@ extension MacOSRelease {
             throw failure("The image could not be kept: \(error.localizedDescription).")
         }
         HengeLog.log("install", "imported \(url.lastPathComponent), \(copied) bytes")
-        return MacOSRelease(id: "imported", name: url.deletingPathExtension().lastPathComponent,
-                            url: url, bytes: Int64(copied),
-                            note: "Imported from a file on this device.")
+        // What the list calls it: the macOS name for the version its manifest carries, not
+        // the file's own name (an image whose manifest cannot be read keeps that name).
+        return MacOSRelease(id: "imported", name: importedName(dest) ?? url.deletingPathExtension().lastPathComponent,
+                            url: url, bytes: Int64(copied))
     }
 
     /// What is wrong with a restore image's zip, or nil when its directory is where its end record
@@ -84,7 +86,29 @@ extension MacOSRelease {
         guard (try? h.seek(toOffset: UInt64(size - window))) != nil,
               let tail = try? h.read(upToCount: Int(window)), tail.count >= 22 else { return "it could not be read" }
         let bytes = [UInt8](tail)
-        let base = size - Int64(bytes.count)
+        var missing: String?
+        guard let directory = zipDirectory(h, bytes, size - Int64(bytes.count), missing: &missing) else { return missing }
+        guard let head = read(h, at: directory.offset, count: 4), [UInt8](head) == centralMagic else {
+            return "its directory is not at byte \(directory.offset), where its end record says it is"
+        }
+        guard let first = read(h, at: 0, count: 4), [UInt8](first) == localMagic else {
+            return "it does not begin with a zip's first file"
+        }
+        // A zip of something else is the other way a pick fails: a restore image has
+        // BuildManifest.plist at its root. The names are read from the directory just walked.
+        if let entries = zipEntries(h, at: directory.offset, length: directory.length),
+           entries["BuildManifest.plist"] == nil && entries["Restore.plist"] == nil {
+            return "it is a zip, but not a restore image: it has no BuildManifest.plist"
+        }
+        return nil
+    }
+
+    /// Where a zip's central directory is, from its end record in the last 66,000 bytes: its
+    /// offset and length, or nil. A candidate whose directory does not end where its record
+    /// starts is passed over for an earlier one — a compressed block can hold the record's four
+    /// bytes — and `missing` says what is wrong when no candidate holds.
+    private static func zipDirectory(_ h: FileHandle, _ bytes: [UInt8], _ base: Int64,
+                                     missing: inout String?) -> (offset: Int64, length: Int64)? {
         var sawRecord = false
         // Backwards from the last place a 22-byte end record can start, as a reader scans for it.
         for at in stride(from: bytes.count - 22, through: 0, by: -1) {
@@ -103,42 +127,130 @@ extension MacOSRelease {
                 directoryOffset = zOffset
             }
             guard directoryOffset + directoryLength == trailer else { continue }
-            guard let head = read(h, at: directoryOffset, count: 4), [UInt8](head) == centralMagic else {
-                return "its directory is not at byte \(directoryOffset), where its end record says it is"
-            }
-            guard let first = read(h, at: 0, count: 4), [UInt8](first) == localMagic else {
-                return "it does not begin with a zip's first file"
-            }
-            // A zip of something else is the other way a pick fails: a restore image has
-            // BuildManifest.plist at its root. The names are read from the directory just walked.
-            if let names = zipNames(h, at: directoryOffset, length: directoryLength),
-               !names.contains("BuildManifest.plist") && !names.contains("Restore.plist") {
-                return "it is a zip, but not a restore image: it has no BuildManifest.plist"
-            }
-            return nil
+            return (directoryOffset, directoryLength)
         }
-        return sawRecord
+        missing = sawRecord
             ? "its end record names a directory that does not end where the record starts, so the file did not arrive whole"
             : "no zip end record is in its last 66,000 bytes, so the file is short or is not a zip"
+        return nil
     }
 
-    /// The names in a central directory, when the whole of it parses; nil when it does not, so a
-    /// directory this does not understand is not mistaken for a zip without a manifest.
-    private static func zipNames(_ h: FileHandle, at: Int64, length: Int64) -> Set<String>? {
+    /// One entry in a zip's central directory: how its bytes are packed (0 as they are, 8
+    /// deflated), how big they are packed and whole, and where its own header starts.
+    private struct ZipEntry {
+        let method: Int
+        let packed: Int64
+        let whole: Int64
+        let header: Int64
+    }
+
+    /// The entries in a central directory, by name, when the whole of it parses; nil when it
+    /// does not, so a directory this does not understand is not mistaken for a zip without a
+    /// manifest.
+    private static func zipEntries(_ h: FileHandle, at: Int64, length: Int64) -> [String: ZipEntry]? {
         guard length > 0, length <= 8 << 20, let data = read(h, at: at, count: Int(length)) else { return nil }
         let dir = [UInt8](data)
-        var names: Set<String> = []
+        var entries: [String: ZipEntry] = [:]
         var p = 0
         while p + 46 <= dir.count {
             guard has(dir, p, centralMagic),
+                  let method = le(dir, p + 10, 2), let packed = le(dir, p + 20, 4), let whole = le(dir, p + 24, 4),
                   let nameLength = le(dir, p + 28, 2), let extraLength = le(dir, p + 30, 2),
-                  let commentLength = le(dir, p + 32, 2), p + 46 + Int(nameLength) <= dir.count else { return nil }
+                  let commentLength = le(dir, p + 32, 2), let header = le(dir, p + 42, 4),
+                  p + 46 + Int(nameLength) + Int(extraLength) <= dir.count else { return nil }
             let name = String(decoding: dir[(p + 46)..<(p + 46 + Int(nameLength))], as: UTF8.self)
-            names.insert(name)
+            // zip64 puts the fields that do not fit in the standard header (a size or an offset
+            // past 4 GB) in an extra field of its own, in that order and only where the
+            // standard field is all ones: the whole size, the packed size, then the offset.
+            var packedSize = packed, wholeSize = whole, headerAt = header
+            var e = p + 46 + Int(nameLength)
+            let extraEnd = e + Int(extraLength)
+            while e + 4 <= extraEnd {
+                guard let id = le(dir, e, 2), let size = le(dir, e + 2, 2), e + 4 + Int(size) <= extraEnd else { break }
+                if id == 1 {
+                    var q = e + 4
+                    if whole == 0xffff_ffff, q + 8 <= extraEnd, let v = le(dir, q, 8) { wholeSize = v; q += 8 }
+                    if packed == 0xffff_ffff, q + 8 <= extraEnd, let v = le(dir, q, 8) { packedSize = v; q += 8 }
+                    if header == 0xffff_ffff, q + 8 <= extraEnd, let v = le(dir, q, 8) { headerAt = v }
+                }
+                e += 4 + Int(size)
+            }
+            entries[name] = ZipEntry(method: Int(method), packed: packedSize, whole: wholeSize, header: headerAt)
             p += 46 + Int(nameLength) + Int(extraLength) + Int(commentLength)
             if p > dir.count { return nil }
         }
-        return p == dir.count && !names.isEmpty ? names : nil
+        return p == dir.count && !entries.isEmpty ? entries : nil
+    }
+
+    /// One member's bytes, unpacked: nil when the entry is packed in another way (only stored
+    /// and deflated are, as libzip writes them), is larger than 64 MB, or is not all there.
+    private static func zipMember(_ h: FileHandle, _ entry: ZipEntry) -> Data? {
+        guard entry.method == 0 || entry.method == 8,
+              entry.packed > 0, entry.packed <= 64 << 20, entry.whole > 0, entry.whole <= 64 << 20 else { return nil }
+        // The local header's name and extra fields can differ in length from the directory's:
+        // the bytes start after the local ones.
+        guard let local = read(h, at: entry.header, count: 30), local.count == 30 else { return nil }
+        let head = [UInt8](local)
+        guard has(head, 0, localMagic), let nameLength = le(head, 26, 2), let extraLength = le(head, 28, 2) else { return nil }
+        guard let packed = read(h, at: entry.header + 30 + nameLength + extraLength, count: Int(entry.packed)),
+              Int64(packed.count) == entry.packed else { return nil }
+        if entry.method == 0 { return packed }
+        var whole = [UInt8](repeating: 0, count: Int(entry.whole))
+        let got = packed.withUnsafeBytes { (source: UnsafeRawBufferPointer) -> Int in
+            guard let start = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_decode_buffer(&whole, whole.count, start, packed.count, nil, COMPRESSION_ZLIB)
+        }
+        return Int64(got) == entry.whole ? Data(whole) : nil
+    }
+
+    /// The macOS version and build a restore image carries, from its Restore.plist (or its
+    /// BuildManifest.plist, when that is not there): ("15.6.1", "24G90"), or nil when neither
+    /// can be read. The image is read here, without the restore library's help: the zip's own
+    /// directory names the entry, and its bytes are unpacked with the system's zlib.
+    static func manifest(_ file: URL) -> (version: String, build: String)? {
+        guard let h = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd() else { return nil }
+        let size = Int64(clamping: end)
+        guard size >= 22 else { return nil }
+        let window = min(size, 66_000)
+        guard (try? h.seek(toOffset: UInt64(size - window))) != nil,
+              let tail = try? h.read(upToCount: Int(window)), tail.count >= 22 else { return nil }
+        let bytes = [UInt8](tail)
+        var missing: String?
+        guard let directory = zipDirectory(h, bytes, size - Int64(bytes.count), missing: &missing),
+              let entries = zipEntries(h, at: directory.offset, length: directory.length) else { return nil }
+        for name in ["Restore.plist", "BuildManifest.plist"] {
+            guard let entry = entries[name], let data = zipMember(h, entry),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                  let dict = plist as? [String: Any],
+                  let version = dict["ProductVersion"] as? String, !version.isEmpty,
+                  let build = dict["ProductBuildVersion"] as? String, !build.isEmpty else { continue }
+            return (version, build)
+        }
+        return nil
+    }
+
+    /// What the Install list calls a macOS version, as the released images are named
+    /// ("macOS Sequoia 15.6.1"), or its version alone for one this does not know the
+    /// name of ("macOS 15.7").
+    static func name(forVersion version: String) -> String {
+        switch Int(version.split(separator: ".").first ?? "") ?? 0 {
+        case 12: return "macOS Monterey \(version)"
+        case 13: return "macOS Ventura \(version)"
+        case 14: return "macOS Sonoma \(version)"
+        case 15: return "macOS Sequoia \(version)"
+        case 26: return "macOS Tahoe \(version)"
+        default: return "macOS \(version)"
+        }
+    }
+
+    /// What the Install list calls an image brought in from a file: the macOS name for the
+    /// version in its manifest, as the released images are named ("macOS Sequoia 15.6.1"). Nil
+    /// when the manifest cannot be read: the list keeps the file's own name.
+    static func importedName(_ file: URL) -> String? {
+        guard let found = manifest(file) else { return nil }
+        return name(forVersion: found.version)
     }
 
     private static let endMagic: [UInt8] = [0x50, 0x4b, 0x05, 0x06]      // end of central directory
@@ -177,35 +289,75 @@ struct MacOSRelease: Identifiable, Hashable, Sendable {
     let name: String
     let url: URL
     let bytes: Int64
-    let note: String
     /// Room the new Mac takes once installed and set up, with a margin for its first updates and caches
     /// (installed and set up on the Mac in phone mode: Sonoma 21 GB, Ventura 19 GB).
     var macBytes: Int64 = 24 << 30
 
-    /// The builds offered, oldest first. Apple's catalog (mesu.apple.com) only lists the newest;
-    /// these are the same images from Apple's CDN, and Apple still signs them for virtual Macs.
+    /// The builds offered out of the box, oldest first: the same images from Apple's CDN, and
+    /// Apple still signs them for virtual Macs. Apple's catalog (mesu.apple.com) lists only
+    /// the newest, which the Install list adds from it when it is not one of these.
     static let all: [MacOSRelease] = [
         /* macOS Monterey 12.6 (21G115, 2022FallFCS/fullrestores/012-40537/0EC7C669-13E9-49FB-BD64-9EECC1D174B2) installs and boots,
            but its GPU driver (protocol 0x1f) never starts WindowServer's GPU work under Henge yet: not offered until it does. */
         MacOSRelease(id: "22G120", name: "macOS Ventura 13.6",
                      url: URL(string: "https://updates.cdn-apple.com/2023FallFCS/fullrestores/042-55833/C0830847-A2F8-458F-B680-967991820931/UniversalMac_13.6_22G120_Restore.ipsw")!,
-                     bytes: 12_297 << 20, note: "The smallest download (and about 35 GB in all), for devices short on storage.", macBytes: 23 << 30),
+                     bytes: 12_297 << 20, macBytes: 23 << 30),
         MacOSRelease(id: "23G93", name: "macOS Sonoma 14.6.1",
                      url: URL(string: "https://updates.cdn-apple.com/2024SummerFCS/fullrestores/062-52859/932E0A8F-6644-4759-82DA-F8FA8DEA806A/UniversalMac_14.6.1_23G93_Restore.ipsw")!,
-                     bytes: 14_106 << 20, note: "A smaller download than Sequoia (and about 40 GB in all).", macBytes: 26 << 30),
+                     bytes: 14_106 << 20, macBytes: 26 << 30),
         MacOSRelease(id: "24G90", name: "macOS Sequoia 15.6.1",
                      url: URL(string: "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw")!,
-                     bytes: 16_035 << 20, note: "Recommended: the version Henge is tested with."),
+                     bytes: 16_035 << 20),
         MacOSRelease(id: "25G83", name: "macOS Tahoe 26.6.2",
                      url: URL(string: "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw")!,
-                     bytes: 18_856 << 20, note: "Installs and runs on iPhone. Its first setup is slow: creating the account can take 10 minutes."),
+                     bytes: 18_856 << 20),
         MacOSRelease(id: "26B123", name: "macOS 27.2",
                      url: URL(string: "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw")!,
-                     bytes: 24_409 << 20, note: "The newest. Installs and runs on iPhone, but it's the slowest here."),
+                     bytes: 24_409 << 20),
     ]
 
     /// Selected in the Install tab when nothing is downloaded yet: the one Henge is tested with most.
     static let recommended = all.first { $0.id == "24G90" } ?? all[0]
+
+    /// Apple's catalog of the restore images a virtual Mac installs from (mesu.apple.com,
+    /// com_apple_macOSIPSW): it lists only the newest Apple publishes, per product, and the
+    /// list below is the builds already known by build.
+    static let catalog = URL(string: "https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml")!
+
+    /// The newest restore image Apple's catalog lists for a virtual Mac (VirtualMac2,1): its
+    /// version, build and URL from the catalog's Restore entry, and its size from the image's
+    /// own Content-Length (a HEAD request: the catalog has none). Nil when the catalog or the
+    /// image cannot be reached, or the catalog names no restore.
+    static func newest() async -> MacOSRelease? {
+        guard let (data, _) = try? await URLSession.shared.data(from: catalog),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let root = plist as? [String: Any],
+              let byVersion = root["MobileDeviceSoftwareVersionsByVersion"] as? [String: Any],
+              let first = byVersion["1"] as? [String: Any],
+              let devices = first["MobileDeviceSoftwareVersions"] as? [String: Any],
+              let virtualMac = devices["VirtualMac2,1"] as? [String: Any] else { return nil }
+        // The catalog's builds, and the newest of them: Apple lists one now, but the version
+        // decides, not the order the catalog happens to give them in.
+        var latest: (version: String, build: String, url: URL)?
+        for build in virtualMac.values.compactMap({ $0 as? [String: Any] }) {
+            guard let restore = build["Restore"] as? [String: Any],
+                  let version = restore["ProductVersion"] as? String, !version.isEmpty,
+                  let number = restore["BuildVersion"] as? String, !number.isEmpty,
+                  let link = restore["FirmwareURL"] as? String, let url = URL(string: link) else { continue }
+            if let current = latest, current.version.localizedStandardCompare(version) != .orderedAscending { continue }
+            latest = (version, number, url)
+        }
+        guard let found = latest else { return nil }
+        // The size the image reports for itself: what the space check and the progress bar
+        // read before any of it is downloaded.
+        var head = URLRequest(url: found.url)
+        head.httpMethod = "HEAD"
+        guard let (_, response) = try? await URLSession.shared.data(for: head),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.expectedContentLength > 0 else { return nil }
+        return MacOSRelease(id: found.build, name: name(forVersion: found.version), url: found.url,
+                            bytes: http.expectedContentLength)
+    }
 }
 
 /// Downloads a restore image and installs it on a new virtual Mac, on the

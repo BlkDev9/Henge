@@ -477,6 +477,9 @@ enum DeskMotion {
     static var pressDown: Animation { .spring(duration: 0.3, bounce: 0.08) }
     /// Letting it go: the same give, shorter.
     static var pressUp: Animation { .spring(duration: 0.2, bounce: 0.14) }
+    /// A figure or a bar moving to its next value: a short ease-out, no bounce. It is
+    /// going to a known place, and many of them arrive one after another.
+    static var glide: Animation { .easeOut(duration: 0.3) }
     /// One Mac handing the hero to another: the incoming Mac's picture flies from its row
     /// up into the hero slot while the outgoing one sinks back into the row it now owns.
     /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
@@ -615,10 +618,27 @@ struct StatusOverlay: View {
     /// something to do about what happened (share the log, close) passes them here, so
     /// they centre with the lines they belong to instead of being positioned apart.
     var buttons: () -> AnyView = { AnyView(EmptyView()) }
+    /// How far the content has come in: 1 at rest. The wash is uniform and never scales,
+    /// so it stays full-screen while what rides on it — the wheel or the sign, the lines,
+    /// the buttons — comes up from below full size (see `JITStatusOverlay`).
+    var contentScale: CGFloat = 1
+    /// The guest display's rectangle in the overlay's own space, when the content belongs
+    /// to the guest device rather than to the window (a session's boot and error veils):
+    /// the content centres in it and scales by its width against the window's, so turning
+    /// the device, or moving or shrinking the display for the keyboard, carries the
+    /// content with it at the size the display is drawn. Nil: the window's middle, at
+    /// `contentScale`.
+    var contentFrame: CGRect? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
+            // Where the stack sits and how big: on the guest display when the caller named
+            // one, the window's middle otherwise.
+            let scale = contentScale * (contentFrame.map { $0.width / max(geo.size.width, 1) } ?? 1)
+            let dx = contentFrame.map { $0.midX - geo.size.width / 2 } ?? 0
+            let dy = (contentFrame.map { $0.midY - geo.size.height / 2 } ?? 0) - lift
             // Sized to the window *now*, not to whatever the proposed size was when
             // this view was laid out: a rotation mid-load hands the overlay a new
             // window, and a wash sized by the old proposal is stranded covering half
@@ -639,10 +659,19 @@ struct StatusOverlay: View {
                         ActivityWheel()
                     }
                     VStack(spacing: 9) {
-                        Text(title)
-                            .font(titleFont)
-                            .foregroundStyle(Desk.text)
-                            .multilineTextAlignment(.center)
+                        // A status that changes as the work moves on ("Waiting for the
+                        // helper to attach…" once the helper has started) swaps the way a
+                        // page's title does when its tab comes in: the old line blurs out
+                        // while the new one blurs in, on the same spring, never a cut.
+                        ZStack {
+                            Text(title)
+                                .font(titleFont)
+                                .foregroundStyle(Desk.text)
+                                .multilineTextAlignment(.center)
+                                .id(title)
+                                .transition(.deskTitle)
+                        }
+                        .animation(reduceMotion ? nil : DeskMotion.appear, value: title)
                         if let subtext {
                             Text(subtext)
                                 .font(.system(size: 17))
@@ -656,7 +685,12 @@ struct StatusOverlay: View {
                 }
                 .padding(.horizontal, 40)
                 .frame(width: geo.size.width, height: geo.size.height)
-                .offset(y: -lift)
+                // About the frame's centre first — the stack is centred in it — then
+                // moved onto its mark: scaling before the move keeps size and place
+                // apart, so a display the keyboard has moved up is not also pulled about
+                // the window's middle.
+                .scaleEffect(scale)
+                .offset(x: dx, y: dy)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -664,6 +698,64 @@ struct StatusOverlay: View {
         // The wash covers the status bar and home-indicator strips too: kept in the safe
         // area, it left those strips at the page's own black while the rest was dimmed.
         .ignoresSafeArea()
+    }
+}
+
+/// The JIT screen while JIT is being turned on: `StatusOverlay` over the blurred page,
+/// with its content — the wheel and the two lines — scaling up as it arrives and back
+/// down and away as it leaves. The wash itself never scales: it only fades, so it stays
+/// full-screen all the while. Mounted for good and driven by `busy`, so the arrival and
+/// the leave both have a screen to play on, and a status that changes while it stands
+/// swaps by the overlay's own blur.
+struct JITStatusOverlay: View {
+    let busy: Bool
+    let title: String
+    let subtext: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// On screen at all: set as JIT becomes busy, cleared once the leave has played out,
+    /// so the hidden screen holds no wash, wheel or accessibility element.
+    @State private var shown = false
+    /// The content is in: false at the start of the arrival (scaled down, faded out) and
+    /// through the leave, true standing.
+    @State private var present = false
+
+    /// How far down the content starts and goes back to at each end.
+    private let restingScale: CGFloat = 0.9
+
+    var body: some View {
+        Group {
+            if shown {
+                StatusOverlay(title: title, subtext: subtext,
+                              contentScale: reduceMotion || present ? 1 : restingScale)
+                    .opacity(reduceMotion || present ? 1 : 0)
+                    .allowsHitTesting(busy)
+                    .accessibilityHidden(!busy)
+            }
+        }
+        .task(id: busy) { await run() }
+    }
+
+    /// The screen's own coming and going, a step at a time: on the way in the screen is
+    /// laid out at its start first (a frame, so the scale-up and fade run from there
+    /// rather than being born at their end), then the content comes up; on the way out it
+    /// scales down and fades away before the screen leaves the tree. A cancelled run —
+    /// JIT turning busy again mid-leave — leaves the screen where it stands for the next.
+    @MainActor private func run() async {
+        if busy {
+            shown = true
+            guard !reduceMotion else { present = true; return }
+            present = false
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) { present = true }
+        } else {
+            guard shown else { return }
+            guard !reduceMotion else { present = false; shown = false; return }
+            withAnimation(.easeIn(duration: 0.3)) { present = false }
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            shown = false
+        }
     }
 }
 
@@ -796,10 +888,12 @@ extension View {
     func deskTitleBlur(progress: Double) -> some View { modifier(DeskTitleBlur(progress: progress)) }
 }
 
-/// A row of a card.
+/// A row of a card. Its fill glides to a new fraction rather than jumping to it; Reduce
+/// Motion takes the glide out and the bar simply shows the new value.
 struct DeskBar: View {
     let fraction: Double
     var height: CGFloat = 8
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
@@ -808,6 +902,10 @@ struct DeskBar: View {
             }
         }
         .frame(height: height)
+        // Keyed on the fraction, never on the width it is drawn at: a rotation re-measures
+        // the bar with the fraction unchanged, and the bar must follow the new geometry at
+        // once instead of sliding to it.
+        .animation(reduceMotion ? nil : DeskMotion.glide, value: fraction)
     }
 }
 
@@ -894,6 +992,33 @@ enum MacPreview {
         }
         guard n > 0 else { return nil }
         return Color(red: Double(r) / Double(n * 255), green: Double(g) / Double(n * 255), blue: Double(b) / Double(n * 255))
+    }
+}
+
+/// The black frame round a Mac's picture, worn as the user's own device wears it: a tablet's
+/// black border is a heavier share of its face than a phone's, so the picture reads as the
+/// screen of the device it sits on rather than a rectangle floating on the page. Measured
+/// against the picture's own width, so it holds its proportion wherever the picture is drawn —
+/// the hero, a row's thumbnail, the copy that flies between them.
+enum PreviewBezel {
+    /// The share of the picture's width the black band takes, on this device.
+    static var share: CGFloat { Device.isPad ? 0.030 : 0.020 }
+
+    /// The band's width for a picture `width` points wide.
+    static func width(for width: CGFloat) -> CGFloat { width * share }
+}
+
+extension View {
+    /// Draws the device's black bezel just inside this picture's rounded edge: the frame the
+    /// screen sits in, over the picture's own rim. Applied after the clip, so the band stays
+    /// inside the shape it belongs to.
+    func previewBezel(cornerRadius: CGFloat) -> some View {
+        overlay {
+            GeometryReader { proxy in
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
+            }
+        }
     }
 }
 
