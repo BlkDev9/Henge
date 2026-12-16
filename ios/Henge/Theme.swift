@@ -424,6 +424,16 @@ extension View {
         background(Desk.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
     }
+
+    /// A card on the page whose top corners stand a radius apart from its bottom ones: the
+    /// hero's top follows the picture it holds and stays concentric with it, and its bottom
+    /// keeps the list card's own radius.
+    func deskCard(top: CGFloat, bottom: CGFloat = 22) -> some View {
+        let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                           bottomTrailingRadius: bottom, topTrailingRadius: top,
+                                           style: .continuous)
+        return background(Desk.card, in: shape).overlay(shape.stroke(Desk.hairline, lineWidth: 0.5))
+    }
 }
 
 /// The one action a screen is for.
@@ -1064,8 +1074,19 @@ extension View {
     func previewBezel() -> some View {
         overlay {
             GeometryReader { proxy in
-                PreviewShape()
-                    .strokeBorder(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
+                let band = PreviewBezel.width(for: proxy.size.width)
+                // The corner from the picture's own width — the display's corner, scaled to
+                // the picture — plus the band, so the bezel's outer edge stays concentric
+                // with the display it frames. Taken from the expanded rect instead, the
+                // radius was scaled to the bezel's outer edge and came out under-rounded.
+                let corner = PreviewBezel.corner(for: proxy.size.width) + band
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .strokeBorder(Color.black, lineWidth: band)
+                    // Outside the picture's edge, not inside it: a band stroked inside the clip
+                    // covered the picture's rim, so the preview was cut off by its own outline.
+                    // Held a band outside, the picture keeps its whole face and the black frame
+                    // sits round it, as the device's bezel sits round its screen.
+                    .padding(-band)
             }
         }
     }

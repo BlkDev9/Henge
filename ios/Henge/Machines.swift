@@ -357,6 +357,31 @@ final class Machines: ObservableObject {
         }
     }
 
+    /// Clears the failed-boot record in a shut-down Mac's NVRAM (hv_aux_clear_boot_failure): iBoot
+    /// keeps the failed boots there and, after several, offers to reinstall macOS instead of booting
+    /// it. Everything else in the Mac's NVRAM stays. `done` says whether a record was cleared.
+    func clearFailedBoots(_ mac: VirtualMac, done: @escaping (Bool) -> Void) {
+        guard growing == nil, exporting == nil, importing == nil else { return }
+        guard [0, 2].contains(henge_vm_state()) else { lastError = "Shut the Mac down first."; return done(false) }
+        lastError = nil
+        Task {
+            // A saved Mac resumes with the NVRAM it had: it would write the record back.
+            InstantResume.discard(for: mac)
+            let path = mac.aux.path
+            let problem = await Task.detached { () -> String? in
+                var err = [CChar](repeating: 0, count: 256)
+                return hv_aux_clear_boot_failure(path, &err, 256) == 0 ? nil : String(cString: err)
+            }.value
+            if let problem {
+                lastError = problem
+                HengeLog.log("machines", "clearing \(mac.name)'s failed boot failed: \(problem)")
+                return done(false)
+            }
+            HengeLog.log("machines", "cleared \(mac.name)'s failed-boot record")
+            done(true)
+        }
+    }
+
     /// Makes a folder "Bring in a Mac" can read back (the same files tools/export_ios.sh writes),
     /// in Documents/Exports, which the Files app can reach. Deleting Henge deletes that folder too,
     /// so it has to be moved out of Henge before a reinstall that replaces the app's data.

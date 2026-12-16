@@ -6,6 +6,78 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The zoom tool stays gone on a touch screen Mac while it closes
+- `zoomAvailable` read the engine's pointer mode on every body evaluation. A Mac started
+  with the touch screen has no zoom tools, but as it closed the engine stopped answering
+  for its mode and the read fell back to the trackpad — so the zoom button came back into
+  the row for a moment on its way out. The mode is now read once, the first time the Mac
+  runs, and kept for the session (`zoomMode` in `ios/Henge/SessionView.swift`).
+
+### The portrait Mac stays centred, its tools space and hide like the pill's
+- With the keyboard up, the upright display always moved off centre and sat wherever the
+  space above the keyboard left it. It now stays centred unless the keyboard and its bar
+  would cover it — only then does it move up, to 8 points below the top safe edge, the same
+  distance its sides keep (`ios/Henge/SessionView.swift`).
+- The upright tools were spread across the width with even spacers. They now use the
+  floating pill's spacing (`layout.touch.width < 440 ? 0 : 4`), a tight group under the Mac.
+- Hiding the tools for the keyboard removed them from the tree, which drew them where they
+  were — below a display that had already moved up — so they vanished instead of going
+  behind it. They stay mounted and slide up 84 points behind the display, where the plate's
+  cut-out hides them, and slide back down when the keyboard closes.
+
+### A Mac that iBoot offers to reinstall after failed boots starts normally again
+- After several failed boots in a row iBoot keeps the failure in the Mac's NVRAM and
+  offers to reinstall macOS instead of booting it. A virtual Mac has no SMC (where
+  real Apple Silicon keeps its boot-failure counter), so the record is in the
+  guest's NVRAM inside `auxiliary.bin`: Apple's v3 variable store ("3VVN",
+  `IONVRAMV3Handler.cpp`) after Virtualization.framework's 16 KB header, two banks
+  of 64 KB each. *Clear damaged installation error* under a Mac's Manage card
+  (`hv_aux_clear_boot_failure()` in `host/diskgrow.c`, declared in
+  `host/hvsparse.h`; `ios/Henge/Machines.swift`, `ios/Henge/MacSettingsView.swift`)
+  marks the active records whose name holds both "boot" and "fail" (`boot-failure`,
+  `boot-failure-reason`, …) deleted — state 0x7F to 0x7C
+  (`VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION`), as the kernel deletes
+  one — in every bank of the store. Nothing else in the NVRAM changes: `boot-args`,
+  the boot volume and the rest stay, so no NVRAM reset is needed. The Mac must be
+  shut down, and a saved Mac (instant resume) is dropped so the resumed RAM cannot
+  write the record back. With no failed-boot record (or no store) it says so and
+  changes nothing (`tests/test_aux_nvram.c`).
+
+### The bezel's corner is scaled from the display's, not from the bezel's outer edge
+- The pictures' corner radii were already `Device.screenCornerRadius` — `_displayCornerRadius`,
+  the display's own — scaled against the display's bounds (`PreviewBezel.corner(for:)`). But the
+  black band, stroked on a rect expanded a band on every side, took its own corner from that
+  wider rect: the radius was scaled to the bezel's outer edge and came out under-rounded
+  against the display's. The band now takes the picture's corner plus its width, concentric
+  with the display it frames (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
+### The start's zoom fills the screen seamlessly, the app's colour shows behind it, and the close runs it backwards
+- The zoom's bezel was stroked inside the picture's clip and rode the scale all the way up, so
+  the screen was filled with the bezel included and the picture was cut by it. The band is now
+  outside the picture's edge and fades as the picture grows — there at the hero, gone by the
+  time the picture fills the screen.
+- The backdrop under the zoom was pure black, with no contrast against the black bezel: it is
+  `Desk.card` now, so the app's own surface keeps a hint of its colour round the bezel.
+- Closing a session now runs the start's zoom backwards: the Mac's saved picture takes the
+  screen's place under the session, the session fades out over it, the picture shrinks back
+  into the hero's slot while the page fades back in, and the session clears — no preview or
+  Reduce Motion simply lets the session go, with the page always coming back
+  (`ios/Henge/HengeApp.swift`).
+
+### The corner radius is read once, the bezel sits outside the picture, and the hero card rounds only at its top
+- `Device.screenCornerRadius` was read afresh every time and only answered while the app's
+  scene was in front: with Control Centre open, or any other scene in front, it fell back to
+  the device kind's usual radius and every corner went back to it. It is now decided once, on
+  the first read the screen answers (or the first window scene), and kept for the launch
+  (`ios/Henge/Hardware.swift`).
+- The black bezel was stroked *inside* the picture's clip, so the band covered the picture's
+  rim and the preview was cut off by its own outline. The band is now held a width outside
+  the picture's edge (`padding(-band)` in `previewBezel`, `ios/Henge/Theme.swift`): the
+  picture keeps its whole face and the frame sits round it.
+- The hero card took the new corner on all four corners. Its top only now follows the picture
+  (`deskCard(top:bottom:)` with `UnevenRoundedRectangle`); its bottom keeps the list card's
+  own 30 points (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
 ### A loop's exit check is hoisted before its branch, and on by default
 - A conditional branch back (a loop's) used to test `exit_req` only inside its
   chained exit, so each iteration took two taken branches: the guest's own, then

@@ -62,6 +62,11 @@ struct SessionView: View {
     /// pressed the button: only that one goes away by itself when the field lets go.
     @State private var typingFromFocus = false
     @State private var zoomed = false
+    /// The zoom tools as this Mac started with them: nil until it has run once. A Mac
+    /// keeps the pointer it started with, and the engine stops answering for it as the Mac
+    /// closes — read afresh then, the mode fell back to the default and the zoom tool
+    /// came back into the row for a moment on its way out.
+    @State private var zoomMode: Bool?
     @State private var showDetails = false
     @State private var controlsHidden = false
     @State private var showRevealHint = false
@@ -641,10 +646,11 @@ struct SessionView: View {
     /// in portrait the picture already fills the width and a loupe says nothing new.
     private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal && !isPortrait }
 
-    /// The zoom tools are the Magic Trackpad 2's. A Mac keeps the pointer it started with,
-    /// so the engine's mode is what this session's Mac is using — not the setting, which
-    /// applies the next time a Mac starts.
-    private var zoomAvailable: Bool { henge_vm_pointer_mode() == HV_POINTER_TRACKPAD }
+    /// The zoom tools are the Magic Trackpad 2's. A Mac keeps the pointer it started with, so
+    /// `zoomMode` — the engine's mode read while the Mac runs, once — is what this session's
+    /// Mac is using: not the setting, which applies the next time a Mac starts, and not a read
+    /// as the Mac closes, when the engine falls back to the default.
+    private var zoomAvailable: Bool { zoomMode ?? (henge_vm_pointer_mode() == HV_POINTER_TRACKPAD) }
 
     /// The session's chrome flags as one tag, so the panels' shared spring has one value to watch.
     /// (The body's modifier chain is at the edge of what the type checker solves; one trigger keeps it under.)
@@ -745,12 +751,14 @@ struct SessionView: View {
             } else {
                 let width = full.width - 16
                 let height = width / aspect
-                // Upright, the screen sits in the middle of the window. While the keyboard
-                // is up it stays centred in the space left above it, so it moves up to
-                // avoid being covered but does not stick to the top.
-                let y = typing
-                    ? insets.top + max((full.height - insets.top - insets.bottom - height) / 2, 0)
-                    : (full.height - height) / 2
+                // Upright, the screen sits in the middle of the window — and stays there
+                // unless the keyboard and the bar above it would cover it: only then does
+                // it move up, to 8 points below the top safe edge, the same distance its
+                // sides keep. Moving it whenever the keyboard showed moved it off centre
+                // even when nothing covered it.
+                let rest = (full.height - height) / 2
+                let covered = typing && rest + height > full.height - insets.bottom
+                let y = covered ? insets.top + 8 : rest
                 screen = CGRect(x: 8, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
@@ -780,42 +788,38 @@ struct SessionView: View {
                 // session's shared spring hands down — the two fire on the same flag,
                 // and between them the hide arrived with no animation at all.
                 Group {
-                    if !typing && !controlsHidden {
+                    if !controlsHidden {
                         // Paste is the system's PasteButton, which hides itself when
-                        // there is nothing pasteable to offer — and a hidden item
-                        // between Spacers is a hole, not a gap: the tools either side
-                        // of it stand one slot apart from each other while every other
-                        // pair is evenly spaced. So it is only in the row while it can
-                        // be used: with nothing to paste, the row rebuilds without it
-                        // (and without its two Spacers), and the remaining five tools
-                        // space evenly across the width again. Checked here, on the
+                        // there is nothing pasteable to offer. Checked here, on the
                         // main actor: `UIPasteboard.general.hasStrings` is the same
                         // question PasteButton answers about a String payload.
                         let pasteAvailable = UIPasteboard.general.hasStrings
-                        HStack {
+                        // The spacing is the floating pill's own: a tight group under the
+                        // Mac, not a strip spread across the width.
+                        HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
                             tool("eye.slash", "Hide controls") { hideControls() }
-                            Spacer()
                             tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
-                            if pasteAvailable {
-                                Spacer()
-                                pasteTool
-                            }
-                            Spacer()
+                            if pasteAvailable { pasteTool }
                             if zoomAvailable {
                                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
-                                Spacer()
                             }
                             tool("info.circle", "Details") { showDetails = true }
-                            Spacer()
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
                         }
                         .padding(.horizontal, 22)
-                        // A little narrower than the pad: the six tools stand closer
-                        // to one another, so the row reads as one group under the Mac
-                        // rather than a strip across the width.
+                        // A little narrower than the pad: the tools stand together as one
+                        // group under the Mac.
                         .frame(width: layout.pad.width - 26, height: 54)
                         // No capsule behind the row: upright, the tools sit on the
                         // page itself.
+                        // Up behind the display while the keyboard is up: the same 84 points
+                        // that put the whole row inside the display's rect, where the plate's
+                        // cut-out hides it — the hide four fingers give the row, while the
+                        // keyboard is up. Mounted while typing rather than taken out: a
+                        // removal kept the row at its old place, below a display that had
+                        // already moved up, so it slid nowhere near behind it and simply
+                        // vanished.
+                        .offset(y: typing ? -84 : 0)
                         // Out from *behind* the display, in both directions — below
                         // in depth, not just below on screen. The `.toolsRise`
                         // transition (Theme) rides the row's own bounds, and starts it
@@ -831,11 +835,7 @@ struct SessionView: View {
                         // merely faded. Hiding is the same transition played backwards
                         // (removing a view runs its insertion transition in reverse):
                         // it sinks back up behind the screen and shrinks into the edge
-                        // it came from. The old form — drawn over the screen, offset
-                        // down from above, anchored at the top — dropped the row in
-                        // from over the guest picture, and hiding it dropped it back
-                        // over the screen instead of away under it. Reduce Motion just
-                        // fades.
+                        // it came from. Reduce Motion just fades.
                         .transition(reduceMotion ? .opacity : .toolsRise)
                     }
                 }
@@ -1503,6 +1503,7 @@ struct SessionView: View {
         var tick = 0
         while !Task.isCancelled {
             state = henge_vm_state()
+            if state == 1, zoomMode == nil { zoomMode = henge_vm_pointer_mode() == HV_POINTER_TRACKPAD }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue

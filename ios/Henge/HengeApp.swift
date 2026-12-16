@@ -253,20 +253,39 @@ struct RootView: View {
         Binding(get: { pushed[t] ?? false }, set: { pushed[t] = $0 })
     }
 
-    /// Closes the session: the blur-out runs first, and the view leaves once it is gone.
-    /// Left to a removal transition, the close froze halfway whenever another update landed
-    /// during it (the glow a closing Mac records, for one) — state and a timer end at the end.
-    /// The page fades back in behind the fading session, from the start's fade-out.
+    /// Closes the session: the start's zoom run backwards. The Mac's saved picture takes
+    /// the screen's place under the session (unseen while the session still covers it), the
+    /// session fades out over it, and the picture shrinks back down into the hero's slot
+    /// while the page behind fades back in — then the session clears. A close with no
+    /// preview, or with Reduce Motion, simply lets the session go.
     private func closeSession() {
-        guard running != nil, !sessionDown else { return }
-        guard !reduceMotion else { running = nil; return }
-        withAnimation(DeskMotion.swap) { sessionDown = true }
+        guard let mac = running, !sessionDown else { return }
+        guard !reduceMotion, previewFrames[mac.id] != nil,
+              let picture = UIImage(contentsOfFile: MacPreview.file(for: mac).path) else {
+            running = nil
+            // The page comes back as the session goes, even when there was no preview to
+            // fly: a close that left `pageHidden` set hid every page behind it.
+            withAnimation(reduceMotion ? nil : DeskMotion.swap) { pageHidden = false }
+            return
+        }
+        // Under the session, which still covers the screen: unseen until it fades.
+        zoomImage = picture
+        bootZoom = mac
+        zoomOut = true
+        withAnimation(.easeIn(duration: 0.18)) { sessionDown = true }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 560_000_000)
-            guard sessionDown else { return }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard bootZoom?.id == mac.id, sessionDown else { return }
+            withAnimation(.easeInOut(duration: 0.4)) {
+                zoomOut = false
+                pageHidden = false
+            }
+            try? await Task.sleep(nanoseconds: 440_000_000)
+            guard bootZoom?.id == mac.id else { return }
             running = nil
             sessionDown = false
-            withAnimation(DeskMotion.swap) { pageHidden = false }
+            bootZoom = nil
+            zoomOut = false
         }
     }
 
@@ -345,8 +364,10 @@ struct RootView: View {
                         .blur(radius: zoomOut ? 20 : 0)
                     // The black the picture fades into, under the bezel and clipped with
                     // the picture: the outline is never blackened by it — it is already
-                    // black, and stays round the fading picture to the end.
-                    Color.black
+                    // black, and stays round the fading picture to the end. A shade, not
+                    // pure black: the app's own card keeps a hint of its colour so the
+                    // bezel still reads against it.
+                    Desk.card
                         .opacity(zoomOut ? 1 : 0)
                         .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
                 }
@@ -473,10 +494,11 @@ struct RootView: View {
 /// screen — so the scale and the corner the picture is clipped to are driven together.
 /// The corner is laid out in the picture's own (pre-scale) points: the wanted on-screen
 /// radius at `t` is divided by the scale at `t`, so the rendered corner goes straight from
-/// the hero's 18 points to the host screen's radius. A corner set once and left to the
-/// scale would be multiplied up with it and reach the screen over-rounded. The bezel is
-/// drawn inside the same corner, at the picture's own width, so it keeps its proportion
-/// to the picture and its shape all the way up.
+/// the hero's corner to the host screen's radius — the start's zoom, and the close's, run
+/// backwards (`t` 1 → 0). A corner set once and left to the scale would be multiplied up
+/// with it and reach the screen over-rounded. The bezel is drawn outside the same corner, at
+/// the picture's own width, and fades as `t` grows: there at the hero, gone by the time the
+/// picture fills the screen, so the screen is filled seamlessly rather than including it.
 private struct BootZoom: ViewModifier, Animatable {
     var t: Double
     let startCorner: CGFloat
@@ -492,7 +514,20 @@ private struct BootZoom: ViewModifier, Animatable {
         let scale = 1 + (grow - 1) * CGFloat(t)
         let corner = (startCorner + (endCorner - startCorner) * CGFloat(t)) / scale
         return content
-            .previewBezel(cornerRadius: corner)
+            .overlay {
+                GeometryReader { proxy in
+                    let band = PreviewBezel.width(for: proxy.size.width)
+                    RoundedRectangle(cornerRadius: corner + band, style: .continuous)
+                        .strokeBorder(Color.black, lineWidth: band)
+                        // Outside the picture's edge, as the hero's bezel is drawn: a band
+                        // stroked inside the clip cut the picture's rim. Fading as the
+                        // picture grows: the bezel is there at the hero and gone by the
+                        // time the picture fills the screen, so the screen is filled
+                        // seamlessly rather than including the bezel.
+                        .padding(-band)
+                        .opacity(1 - CGFloat(t))
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .scaleEffect(scale)
     }

@@ -126,3 +126,120 @@ done:
     return rc;
 #undef FAIL
 }
+
+/* The NVRAM store in auxiliary storage: Apple's v3 variable store ("3VVN", iokit/Kernel/IONVRAMV3Handler.cpp).
+   A bank is a 24-byte store header -- "3VVN", its size, its generation, a state, flags, version 1, a
+   reserved byte, and the sizes of the system and common regions -- and then records: a 36-byte header
+   (start id 0x55AA, state, a reserved byte, attributes, the name and data sizes, a GUID and the data's
+   CRC), the name (its NUL included) and the data. A record in use has state 0x7F; marking one deleted
+   sets 0x7C (VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION), as the kernel does; 0xFD is a
+   deleted record, 0xFE one deleted in transition, 0xFB one whose CRC failed. The banks are written in
+   turn (two in a Mac, the one with the newer generation in use), the first after the 16 KB header
+   Virtualization.framework keeps for itself. */
+#define AUX_HEAD 16384u
+#define STORE_HEAD 24u
+#define RECORD_HEAD 36u
+#define RECORD_START 0x55AAu
+#define RECORD_ACTIVE 0x7Fu
+#define RECORD_DELETING 0x7Cu
+#define BANK_MIN 0x1000u
+#define BANK_MAX 0x100000u
+#define STORE_BANKS 8
+#define SCAN_STEP (1u << 20)
+
+/* The bank size a store header gives, if it is one (valid_store_header and unserializeImage's checks). */
+static uint32_t bank_size(const uint8_t *h, uint64_t left) {
+    if (left < STORE_HEAD || memcmp(h, "3VVN", 4) || h[14] != 1) return 0;
+    uint32_t size = get32(h + 4), sys = get32(h + 16), common = get32(h + 20);
+    if (size < BANK_MIN || size > BANK_MAX || size > left) return 0;
+    if (sys > size || common < STORE_HEAD || common > size - sys) return 0;
+    return size;
+}
+
+/* Erased (0xFF) or zeroed (0x00): a bank nothing has been written to, or the end of a bank's records. */
+static int blank(const uint8_t *p, size_t n) {
+    size_t ff = 0, zero = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == 0xFF) ff++;
+        if (p[i] == 0x00) zero++;
+    }
+    return ff == n || zero == n;
+}
+
+static int fold(int c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
+
+/* Whether a record's name (nameSize bytes, its NUL included) holds word, in any case. */
+static int holds(const uint8_t *name, uint32_t name_size, const char *word) {
+    uint32_t n = name_size, w = (uint32_t)strlen(word);
+    for (uint32_t i = 0; i < name_size; i++) if (!name[i]) { n = i; break; }
+    for (uint32_t i = 0; i + w <= n; i++) {
+        uint32_t k = 0;
+        while (k < w && fold(name[i + k]) == word[k]) k++;
+        if (k == w) return 1;
+    }
+    return 0;
+}
+
+int hv_aux_clear_boot_failure(const char *path, char *err, unsigned long errlen) {
+#define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto done; } while (0)
+    int fd = open(path, O_RDWR), rc = -1, cleared = 0;
+    struct stat st;
+    uint8_t *chunk = NULL, *bank = NULL;
+    if (fd < 0 || fstat(fd, &st) != 0) FAIL("The auxiliary storage could not be opened: %s", strerror(errno));
+    uint64_t file_size = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    uint64_t base = 0;
+    uint32_t size = 0;
+    /* The store starts after the 16 KB header Virtualization.framework keeps for itself. */
+    if ((chunk = malloc(SCAN_STEP))) {
+        for (uint64_t at = AUX_HEAD; !size && at + STORE_HEAD <= file_size; ) {
+            size_t want = file_size - at < SCAN_STEP ? (size_t)(file_size - at) : SCAN_STEP;
+            if (pread(fd, chunk, want, (off_t)at) != (ssize_t)want) FAIL("The auxiliary storage could not be read: %s", strerror(errno));
+            for (size_t i = 0; i + STORE_HEAD <= want; i++) {
+                uint32_t s;
+                if (chunk[i] != '3' || memcmp(chunk + i, "3VVN", 4)) continue;
+                if ((s = bank_size(chunk + i, file_size - (at + i)))) { base = at + i; size = s; break; }
+            }
+            at += want - (STORE_HEAD - 1); /* the next read overlaps this one's last bytes */
+        }
+    }
+    if (!size) FAIL("This Mac's auxiliary storage has no NVRAM store (3VVN); nothing was changed.");
+    if (!(bank = malloc(size))) FAIL("Not enough memory to read the NVRAM store.");
+    for (unsigned k = 0; k < STORE_BANKS; k++) {
+        uint64_t b = base + (uint64_t)k * size;
+        if (b + STORE_HEAD > file_size) break;
+        uint8_t h[STORE_HEAD];
+        if (pread(fd, h, STORE_HEAD, (off_t)b) != STORE_HEAD) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+        if (k && bank_size(h, file_size - b) != size) {
+            if (blank(h, STORE_HEAD)) continue; /* another bank, erased or zeroed */
+            break;
+        }
+        if (pread(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+        int changed = 0;
+        for (uint32_t at = STORE_HEAD; at + RECORD_HEAD < size; ) {
+            uint8_t *r = bank + at;
+            uint16_t start;
+            memcpy(&start, r, 2);
+            if (blank(r, RECORD_HEAD)) break; /* erased or zeroed: the end of the records */
+            if (start != RECORD_START) { at += RECORD_HEAD; continue; } /* as the kernel skips one */
+            uint32_t name_size = get32(r + 8), data_size = get32(r + 12);
+            if (!name_size || name_size > size - at - RECORD_HEAD || data_size > size - at - RECORD_HEAD - name_size) break;
+            uint8_t *name = r + RECORD_HEAD;
+            if (r[2] == RECORD_ACTIVE && holds(name, name_size, "boot") && holds(name, name_size, "fail")) {
+                r[2] = RECORD_DELETING;
+                changed++;
+            }
+            at += RECORD_HEAD + name_size + data_size;
+        }
+        cleared += changed;
+        if (changed && pwrite(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be written: %s", strerror(errno));
+    }
+    if (!cleared) FAIL("No failed-boot record is in this Mac's NVRAM; nothing was changed.");
+    if (fsync(fd) != 0) FAIL("The NVRAM store could not be written: %s", strerror(errno));
+    rc = 0;
+done:
+    free(bank);
+    free(chunk);
+    if (fd >= 0) close(fd);
+    return rc;
+#undef FAIL
+}

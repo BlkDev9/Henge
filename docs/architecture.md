@@ -318,3 +318,29 @@ restore OS asks for its keys itself; the host only fetches the URL it names).
 - iOS: tools/build_ios_restore.sh builds the same stack (with libplist,
   libimobiledevice, libtatsu, libzip, mbedtls for compiling only) and
   host/curl_shim.m puts libcurl's easy API on NSURLSession.
+
+## Clearing the failed-boot record
+
+After several failed boots in a row iBoot keeps the failure in the Mac's NVRAM and
+offers to reinstall macOS instead of booting it. A virtual Mac has no SMC (where
+real Apple Silicon counts boot failures), so the record is in the guest's NVRAM
+inside `auxiliary.bin`: Apple's v3 variable store ("3VVN",
+`iokit/Kernel/IONVRAMV3Handler.cpp`) somewhere after the 16 KB header
+Virtualization.framework keeps for itself. A bank of the store (two, 64 KB each;
+the one in use is the one with the newer generation) starts with a 24-byte header
+(`"3VVN"`, size, generation, state, flags, version 1, reserved, and the system
+and common regions' sizes), then records: a 36-byte header (start id 0x55AA, state,
+reserved, attributes, name and data sizes, GUID, CRC over the data), the name (NUL
+included) and the data. A record in use has state 0x7F; marking one deleted sets
+0x7C (`VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION`), as the kernel does,
+so readers skip it. 0xFD is deleted, 0xFE deleted in transition, 0xFB a record
+whose CRC failed.
+
+*Clear damaged installation error* in a Mac's settings (Manage) calls
+`hv_aux_clear_boot_failure()` (`host/diskgrow.c`) with the Mac shut down. It scans
+`auxiliary.bin` from 16 KB on for the store, and in every bank of it marks active
+records whose name holds both "boot" and "fail" (in any case) deleted. Nothing
+else in the store, or in the file, changes: `boot-args` and the rest of the NVRAM
+stay, and a Mac with no failed-boot record (or no store) says so and changes
+nothing (`tests/test_aux_nvram.c`). A saved Mac (instant resume) is dropped first:
+it would resume with the NVRAM it had and could write the record back.

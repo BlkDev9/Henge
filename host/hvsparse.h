@@ -21,6 +21,14 @@ int hv_sparse_verify(const char *src, void (*progress)(uint64_t done, uint64_t t
    partition table, which is the last thing it does. */
 int hv_disk_grow(const char *path, uint64_t new_size, char *err, unsigned long errlen);
 
+/* Clear the failed-boot record from a Mac's NVRAM (the "3VVN" variable store in auxiliary storage,
+   after its 16 KB header): iBoot counts failed boots there and, after several, offers to reinstall
+   macOS instead of booting it. Active records whose name holds both "boot" and "fail" are marked
+   deleted (0x7C, VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION), in every bank of the
+   store; nothing else is changed. The image must not be in use. Returns 0 if a record was cleared,
+   or -1 with the reason in err, also when there was none. */
+int hv_aux_clear_boot_failure(const char *path, char *err, unsigned long errlen);
+
 /* Pack src (a sparse raw image) into dst. Returns 0 or -1. */
 int hv_sparse_pack(const char *src, const char *dst);
 /* The same; progress(position, size, opaque) may be NULL. */

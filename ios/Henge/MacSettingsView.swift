@@ -6,6 +6,8 @@ struct MacSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
+    @State private var confirmClear = false
+    @State private var cleared = false
     @State private var movingExport = false
     // 3, not 4: with the Mac at 5 CPUs every CPU thread ran only 33% of the interval on an M4
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
@@ -56,6 +58,11 @@ struct MacSettingsView: View {
             }
         } message: {
             Text("Its disk is removed from this \(Device.name).")
+        }
+        .confirmationDialog("Clear damaged installation error?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear damaged installation error") { machines.clearFailedBoots(mac) { cleared = $0 } }
+        } message: {
+            Text("The failed-boot record in the Mac's NVRAM is removed, so iBoot boots macOS again instead of offering to reinstall it. Everything else in its NVRAM stays (boot-args, the boot volume and the rest). The Mac must be shut down; a saved Mac (instant resume) is dropped.")
         }
     }
 
@@ -240,6 +247,14 @@ struct MacSettingsView: View {
                 }
                 .padding(17)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            divider
+            row("Clear damaged installation error", symbol: nil, tint: Desk.accentLight) { confirmClear = true }
+            if cleared {
+                divider
+                Text("Cleared. The next time this Mac starts, iBoot boots macOS instead of offering to reinstall it.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    .padding(17).frame(maxWidth: .infinity, alignment: .leading)
             }
             divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }

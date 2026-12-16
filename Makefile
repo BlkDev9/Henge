@@ -15,7 +15,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
           $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
           $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
-          $(B)/test_trans_cache $(B)/test_legacy_vmm
+          $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -174,6 +174,9 @@ $(B)/test_platform: tests/test_platform.c devices/platform.c devices/platform.h 
 # Metadata-only translation cache dump/replay (no JIT bytes, no machine needed).
 $(B)/test_trans_cache: tests/test_trans_cache.c core/trans_cache.c core/trans_cache.h | $(B)
 	$(CC) $(CFLAGS) tests/test_trans_cache.c core/trans_cache.c -o $@
+# The failed-boot record in a Mac's NVRAM (auxiliary.bin's "3VVN" store), on a crafted image (no machine needed).
+$(B)/test_aux_nvram: tests/test_aux_nvram.c host/diskgrow.c host/hvsparse.h | $(B)
+	$(CC) $(CFLAGS) tests/test_aux_nvram.c host/diskgrow.c -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 

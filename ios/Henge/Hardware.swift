@@ -10,16 +10,18 @@ enum Device {
     /// The host screen's own corner radius: what the window is clipped by at the display's
     /// edge, and what the start's zoom ends on so the picture's corner lands exactly on the
     /// screen's (`BootZoom` in HengeApp). UIKit keeps the value out of public API; the
-    /// screen's own is read when it answers, and the usual radius of the device kind stands
-    /// in otherwise. A display with square corners answers 0 and keeps them square.
-    static var screenCornerRadius: CGFloat {
-        let screen = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first(where: { $0.activationState == .foregroundActive })?.screen
+    /// screen's own is read once and kept for the launch — the display answers only while
+    /// its scene is active, and reading it again with the app out of focus (Control Centre
+    /// open) fell back to the device kind's usual radius, so every corner went back to it
+    /// each time focus left. The usual radius stands in when the screen never answers. A
+    /// display with square corners answers 0 and keeps them square.
+    static let screenCornerRadius: CGFloat = {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let screen = (scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first)?.screen
         if let screen, screen.responds(to: NSSelectorFromString("_displayCornerRadius")),
            let corner = screen.value(forKey: "_displayCornerRadius") as? CGFloat { return corner }
         return isPad ? 18 : 55
-    }
+    }()
 
     /// A Mac's screen that fills this device on its side: 1920 wide, as tall as the shape asks. iPads and
     /// squarer phones (iPhone Duo, about 1.46:1) would get bars above and below at 16:9. Phones wider
