@@ -167,8 +167,9 @@ int henge_vm_pointer(int *x, int *y);
 /* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */
 int henge_vm_snapshot(uint8_t *bgra, int width, int height);
 /* A close-up of part of the display: the rectangle x, y, width, height, each a share of
-   the screen (0..1), drawn into a width x height BGRA picture. 0, or -1 before anything shows. */
-int henge_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share);
+   the screen (0..1), drawn into a width x height BGRA picture. with_cursor 0 leaves the
+   pointer out of the picture. 0, or -1 before anything shows. */
+int henge_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share, int with_cursor);
 
 /* The boot framebuffer (Apple logo and progress bar), 32-bit BGRA, or -1 if
    the kernel has not got that far. A successful call returns an owned copy;

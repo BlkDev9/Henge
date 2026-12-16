@@ -229,11 +229,10 @@ enum EngineTuning {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
-        // Translated code kept between boots (docs/trans-cache.md): each start replays what the last
-        // one translated instead of decoding it again, and the engine writes it out while the Mac
-        // runs, so a killed app keeps it too. It was opt-in offline and never on inside the app, so
-        // this is what turns it on. henge-env.txt still wins last: an empty HV_TRANS_CACHE= turns it off.
-        env["HV_TRANS_CACHE"] = docs.appendingPathComponent("tmp.cache").path
+        // Translated code kept between boots (docs/trans-cache.md) is set per Mac, by
+        // setTransCache(for:) before each Mac starts (SessionView.run and the installer):
+        // one shared file would make two guests' plans evict each other. apply() leaves
+        // HV_TRANS_CACHE alone, so the typed lines and henge-env.txt keep the last word here too.
         let extra = lines(d.string(forKey: extraKey) ?? "", docs: docs)
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */
@@ -266,5 +265,34 @@ enum EngineTuning {
                 .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
         }
         return out
+    }
+
+    /// The translation cache is each Mac's own: `Documents/caches/<machine id>.cache`, with what
+    /// making room drops beside it at the same name plus `.spill` (the engine derives that from the
+    /// path). Two guests then keep their warm caches however often the other runs in between;
+    /// before, the one shared `tmp.cache` made the last guest's plans evict the earlier one's.
+    /// Called before each Mac starts (SessionView.run and the installer), after apply(), and only
+    /// when neither the typed lines nor henge-env.txt have claimed the variable.
+    static func setTransCache(for id: UUID) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if getenv("HV_TRANS_CACHE") != nil { return } // the typed lines or the file already chose
+        let dir = docs.appendingPathComponent("caches", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent(id.uuidString + ".cache")
+        // One-time adoption of the one shared cache the releases before per-machine ones wrote:
+        // the first Mac started takes it over. A plan is replayed only for the guest bytes it was
+        // made from, so another Mac's plans in here cost room, never correctness.
+        let legacy = docs.appendingPathComponent("tmp.cache")
+        if !FileManager.default.fileExists(atPath: path.path), FileManager.default.fileExists(atPath: legacy.path) {
+            try? FileManager.default.moveItem(at: legacy, to: path)
+            let legacySpill = docs.appendingPathComponent("tmp.cache.spill")
+            if FileManager.default.fileExists(atPath: legacySpill.path) {
+                try? FileManager.default.moveItem(at: legacySpill,
+                                                  to: dir.appendingPathComponent(id.uuidString + ".cache.spill"))
+            }
+            HengeLog.log("tuning", "the shared translation cache became this Mac's: \(path.lastPathComponent)")
+        }
+        setenv("HV_TRANS_CACHE", path.path, 1)
+        HengeLog.log("tuning", "HV_TRANS_CACHE=\(path.path)")
     }
 }

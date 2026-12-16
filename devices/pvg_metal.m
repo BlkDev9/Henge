@@ -1804,6 +1804,26 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     dispatch_async(buildq, ^{
         if (atomic_load(&stopping)) return;
         @autoreleasepool {
+            /* The plane count is read again at build time: the deferral decided from the
+               descriptor as the swap saw it, and a slot the guest had not finished writing
+               (its driver names a surface before it writes the description) or has since
+               rewritten can turn a plain surface planar in between. A planar build touches
+               tables only the worker touches (newIOSurface's planar, planar_uses and
+               planar_hashes, unlocked), so it builds on the worker instead: the token still
+               says whether this deferral is the live one, so the surface cannot come back
+               under an id the guest has since let go. */
+            const uint8_t *d = hv_pvg_lite_surface(lite, (uint32_t)mapping);
+            uint8_t planes = d ? d[0x3e] : 0;
+            if (planes >= 2) {
+                dispatch_async(self->worker, ^{
+                    BOOL current = [self->surface_pending[key] isEqual:token];
+                    if (current) [self->surface_pending removeObjectForKey:key];
+                    if (!current || atomic_load(&stopping)) return;
+                    if (!self->surfaces[key]) self->surfaces[key] = [self newSurface:mapping];
+                    if (self->on_screen == mapping) [self showOnLayer:mapping];
+                });
+                return;
+            }
             HvObject *s = nil;
             @try {
                 s = [self buildSurfaceNoStore:mapping];
@@ -4273,7 +4293,7 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
    into the loupe's pixels instead of picking at them. -1 where there is no screen, or the
    screen is not prepared to be drawn yet: the loupe then keeps the picture it has. */
 int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h,
-                                 double rx, double ry, double rw, double rh) {
+                                 double rx, double ry, double rw, double rh, int with_cursor) {
     if (!m || !bgra || !w || !h) return -1;
     if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw <= 0 || rh <= 0) return -1;
     if (rx < 0) { rw += rx; rx = 0; }
@@ -4324,7 +4344,10 @@ int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint3
     [dst getBytes:bgra bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
     const uint8_t *page = hv_pvg_lite_display_page(r->lite);
     uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
-    if (ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {
+    /* The keyboard's loupe asks for the screen alone (with_cursor 0): its piece of text
+       reads better without the pointer parked in it, and the app has nowhere to say
+       "hide it" to the guest. */
+    if (with_cursor && ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {
         uint8_t *cbuf = malloc((size_t)cw0 * ch0 * 4);
         if (cbuf) {
             [ctex getBytes:cbuf bytesPerRow:(NSUInteger)cw0 * 4 fromRegion:MTLRegionMake2D(0, 0, cw0, ch0) mipmapLevel:0];

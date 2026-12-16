@@ -43,6 +43,7 @@ typedef struct HvVirtio {
     uint8_t config[256];
     uint32_t config_len;
     void (*notify)(struct HvVirtio *v, int q);
+    void (*config_read)(struct HvVirtio *v, uint32_t off, unsigned size, uint64_t val); /* debug: what the driver read */
     void (*config_write)(struct HvVirtio *v, uint32_t off, uint64_t val, unsigned size);
     void *dev;
 } HvVirtio;

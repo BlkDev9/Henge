@@ -545,9 +545,9 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
-int henge_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share) {
+int henge_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share, int with_cursor) {
     if (!lock_running()) return -1;
-    int result = hv_vm_snapshot_region(bgra, width, height, x, y, width_share, height_share);
+    int result = hv_vm_snapshot_region(bgra, width, height, x, y, width_share, height_share, with_cursor);
     pthread_rwlock_unlock(&api_lock);
     return result;
 }

@@ -1,0 +1,365 @@
+#include "vtdec_decode.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+/* The parameter sets kept for a stream: H.264's SPS and PPS, HEVC's VPS, SPS and PPS. */
+enum { PS_SPS, PS_PPS, PS_VPS, PS_MAX, PS_BYTES = 1024 };
+
+typedef struct {
+    uint8_t data[PS_MAX][PS_BYTES];
+    uint32_t len[PS_MAX];
+    uint8_t have; /* bit PS_SPS, PS_PPS, PS_VPS: set */
+} PsSet;
+
+typedef struct {
+    PsSet ps;                     /* the sets the session was made from */
+    CMVideoFormatDescriptionRef fd;
+    VTDecompressionSessionRef session;
+} VtStream;
+
+struct HvVtdecDecode {
+    VtStream s[2];                /* HV_VTDEC_H264, HV_VTDEC_HEVC */
+};
+
+static int fail(char *err, size_t errlen, const char *fmt, ...) {
+    if (err && errlen) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err, errlen, fmt, ap);
+        va_end(ap);
+    }
+    return -1;
+}
+
+int hv_vtdec_hardware(void) {
+    static int hw = -1;
+    if (hw < 0) {
+        hw = 0;
+        if (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) hw |= 1 << HV_VTDEC_H264;
+        if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) hw |= 1 << HV_VTDEC_HEVC;
+    }
+    return hw;
+}
+
+/* The next NAL unit of an Annex B stream: its first byte and its length, with the start code
+   (00 00 01, or 00 00 00 01), and the trailing zero bytes, left out. Returns 0 at the end. */
+static int next_nal(const uint8_t *au, size_t len, size_t *at, size_t *start, size_t *size) {
+    size_t i = *at;
+    for (;;) {
+        while (i + 3 <= len && !(au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1)) i++;
+        if (i + 3 > len) {
+            *at = len;
+            return 0;
+        }
+        size_t s = i + 3, j = s;
+        while (j + 3 <= len && !(au[j] == 0 && au[j + 1] == 0 && au[j + 2] == 1)) j++;
+        size_t end = j + 3 <= len ? j : len;
+        int more = j + 3 <= len;
+        if (more && end > s && au[end - 1] == 0) end--; /* the leading zero of a 00 00 00 01 start code */
+        while (end > s && au[end - 1] == 0) end--;     /* trailing_zero_8bits */
+        *at = more ? j : len;                          /* the next start code (00 00 01 at j) */
+        if (end > s) {
+            *start = s;
+            *size = end - s;
+            return 1;
+        }
+        i = *at; /* an empty NAL (two start codes together): skip it */
+        if (!more) return 0;
+    }
+}
+
+static int ps_slot(int codec, int type) {
+    if (codec == HV_VTDEC_H264) return type == 7 ? PS_SPS : type == 8 ? PS_PPS : -1;
+    return type == 32 ? PS_VPS : type == 33 ? PS_SPS : type == 34 ? PS_PPS : -1;
+}
+
+static int ps_same(const PsSet *a, const PsSet *b) {
+    for (int i = 0; i < PS_MAX; i++)
+        if (a->len[i] != b->len[i] || (a->len[i] && memcmp(a->data[i], b->data[i], a->len[i]))) return 0;
+    return 1;
+}
+
+static void drop_stream(VtStream *s) {
+    if (s->session) {
+        VTDecompressionSessionInvalidate(s->session);
+        CFRelease(s->session);
+        s->session = NULL;
+    }
+    if (s->fd) {
+        CFRelease(s->fd);
+        s->fd = NULL;
+    }
+    memset(&s->ps, 0, sizeof s->ps);
+}
+
+/* One frame the decoder's output callback fills in, waited for on its condition variable. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int done;
+    OSStatus status;
+    CVImageBufferRef image;
+} DecodeWait;
+
+static void decoded(void *refcon, void *source, OSStatus status, VTDecodeInfoFlags info, CVImageBufferRef image,
+                    CMTime pts, CMTime dur) {
+    (void)refcon, (void)info, (void)pts, (void)dur;
+    DecodeWait *w = source;
+    pthread_mutex_lock(&w->mu);
+    w->status = status;
+    if (status == noErr && image) w->image = CVPixelBufferRetain(image);
+    w->done = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+/* Makes the format description and the decoder session from ps, requiring the hardware
+   decoder: a stream the host has none for fails here rather than decoding in software. */
+static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size_t errlen) {
+    const char *name = codec == HV_VTDEC_H264 ? "H.264" : "HEVC";
+    drop_stream(s);
+    const uint8_t *ptrs[3];
+    size_t sizes[3];
+    int n = 0;
+    /* HEVC's sets go in order VPS, SPS, PPS; H.264's SPS, PPS. */
+    static const int order_h264[2] = {PS_SPS, PS_PPS};
+    static const int order_hevc[3] = {PS_VPS, PS_SPS, PS_PPS};
+    const int *order = codec == HV_VTDEC_H264 ? order_h264 : order_hevc;
+    int count = codec == HV_VTDEC_H264 ? 2 : 3;
+    for (int i = 0; i < count; i++) {
+        int k = order[i];
+        if (!(ps->have & (1u << k))) return fail(err, errlen, "incomplete %s parameter sets", name);
+        ptrs[n] = ps->data[k];
+        sizes[n] = ps->len[k];
+        n++;
+    }
+    OSStatus st;
+    if (codec == HV_VTDEC_H264)
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, n, ptrs, sizes, 4, &s->fd);
+    else
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, n, ptrs, sizes, 4, NULL, &s->fd);
+    if (st != noErr) {
+        s->fd = NULL;
+        return fail(err, errlen, "%s format description failed (%d)", name, (int)st);
+    }
+    CFMutableDictionaryRef spec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    int32_t format = kCVPixelFormatType_32BGRA;
+    CFNumberRef format_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &format);
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    if (!spec || !format_number || !attrs) {
+        if (spec) CFRelease(spec);
+        if (format_number) CFRelease(format_number);
+        if (attrs) CFRelease(attrs);
+        CFRelease(s->fd);
+        s->fd = NULL;
+        return fail(err, errlen, "out of memory");
+    }
+    CFDictionarySetValue(spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+    CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, format_number);
+    VTDecompressionOutputCallbackRecord record = {decoded, NULL};
+    st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fd, spec, attrs, &record, &s->session);
+    CFRelease(attrs);
+    CFRelease(format_number);
+    CFRelease(spec);
+    if (st != noErr) {
+        s->session = NULL;
+        CFRelease(s->fd);
+        s->fd = NULL;
+        if (st == kVTCouldNotFindVideoDecoderErr)
+            return fail(err, errlen, "no hardware %s decoder on this host (%d)", name, (int)st);
+        return fail(err, errlen, "%s decoder session failed (%d)", name, (int)st);
+    }
+    s->ps = *ps;
+    return 0;
+}
+
+HvVtdecDecode *hv_vtdec_decode_new(void) {
+    return calloc(1, sizeof(HvVtdecDecode));
+}
+
+void hv_vtdec_decode_free(HvVtdecDecode *d) {
+    if (!d) return;
+    drop_stream(&d->s[HV_VTDEC_H264]);
+    drop_stream(&d->s[HV_VTDEC_HEVC]);
+    free(d);
+}
+
+int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t len, uint8_t *out,
+                          uint32_t width, uint32_t height, size_t row_bytes, char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    if (!d) return fail(err, errlen, "no decoder engine");
+    if (codec != HV_VTDEC_H264 && codec != HV_VTDEC_HEVC) return fail(err, errlen, "unknown codec %d", codec);
+    if (!au || !len) return fail(err, errlen, "empty access unit");
+    if (!out) return fail(err, errlen, "no output buffer");
+    if ((uint64_t)row_bytes < (uint64_t)width * 4)
+        return fail(err, errlen, "a row of %zu bytes is shorter than %u BGRA pixels", row_bytes, width);
+    if (width > 16384 || height > 16384) return fail(err, errlen, "picture %ux%u is too big", width, height);
+
+    /* Split the access unit into its parameter sets and its NAL units for the sample buffer
+       (each length-prefixed with 4 bytes, as the format description says). */
+    uint8_t *avcc = malloc(len * 2 + 16);
+    if (!avcc) return fail(err, errlen, "out of memory");
+    size_t navcc = 0, npic = 0, at = 0, start = 0, size = 0;
+    PsSet now;
+    memset(&now, 0, sizeof now);
+    while (next_nal(au, len, &at, &start, &size)) {
+        const uint8_t *p = au + start;
+        if (size < (size_t)(codec == HV_VTDEC_H264 ? 1 : 2)) continue;
+        int type = codec == HV_VTDEC_H264 ? (p[0] & 0x1f) : ((p[0] >> 1) & 0x3f);
+        int slot = ps_slot(codec, type);
+        if (slot >= 0) {
+            if (size > PS_BYTES) {
+                free(avcc);
+                return fail(err, errlen, "parameter set of %zu bytes is too big", size);
+            }
+            memcpy(now.data[slot], p, size);
+            now.len[slot] = (uint32_t)size;
+            now.have |= (uint8_t)(1u << slot);
+            continue;
+        }
+        if (navcc + 4 + size > len * 2 + 16) break; /* not reached: a NAL is shorter than its bytes */
+        avcc[navcc++] = (uint8_t)(size >> 24);
+        avcc[navcc++] = (uint8_t)(size >> 16);
+        avcc[navcc++] = (uint8_t)(size >> 8);
+        avcc[navcc++] = (uint8_t)size;
+        memcpy(avcc + navcc, p, size);
+        navcc += size;
+        npic++;
+    }
+    if (!npic) {
+        free(avcc);
+        return fail(err, errlen, "no picture in the access unit (parameter sets only)");
+    }
+
+    VtStream *s = &d->s[codec];
+    uint8_t needed = codec == HV_VTDEC_H264 ? (uint8_t)(1u << PS_SPS | 1u << PS_PPS) : 0x7;
+    if ((now.have & needed) == needed) {
+        PsSet merged = s->ps;
+        for (int i = 0; i < PS_MAX; i++)
+            if (now.have & (1u << i)) {
+                memcpy(merged.data[i], now.data[i], now.len[i]);
+                merged.len[i] = now.len[i];
+                merged.have |= (uint8_t)(1u << i);
+            }
+        if (!s->session || !ps_same(&merged, &s->ps)) {
+            int r = make_session(s, codec, &merged, err, errlen);
+            if (r != 0) {
+                free(avcc);
+                return r;
+            }
+        }
+    } else if (now.have) {
+        free(avcc);
+        return fail(err, errlen, "the access unit's parameter sets are incomplete");
+    } else if (!s->session) {
+        free(avcc);
+        return fail(err, errlen, "no parameter sets before the picture");
+    }
+
+    CMBlockBufferRef bb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, navcc, kCFAllocatorDefault, NULL, 0, navcc,
+                                                     kCMBlockBufferAssureMemoryNowFlag, &bb);
+    if (st == noErr) st = CMBlockBufferReplaceDataBytes(avcc, bb, 0, navcc);
+    free(avcc);
+    if (st != noErr) {
+        if (bb) CFRelease(bb);
+        return fail(err, errlen, "sample buffer's block failed (%d)", (int)st);
+    }
+    CMSampleBufferRef sample = NULL;
+    size_t sample_size = navcc;
+    st = CMSampleBufferCreate(kCFAllocatorDefault, bb, true, NULL, NULL, s->fd, 1, 0, NULL, 1, &sample_size, &sample);
+    CFRelease(bb);
+    if (st != noErr) {
+        if (sample) CFRelease(sample);
+        return fail(err, errlen, "sample buffer failed (%d)", (int)st);
+    }
+
+    DecodeWait w;
+    memset(&w, 0, sizeof w);
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.cv, NULL);
+    VTDecodeInfoFlags info = 0;
+    st = VTDecompressionSessionDecodeFrame(s->session, sample, 0, &w, &info);
+    CFRelease(sample);
+    if (st != noErr) {
+        pthread_cond_destroy(&w.cv);
+        pthread_mutex_destroy(&w.mu);
+        return fail(err, errlen, "decoding failed (%d)", (int)st);
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec until = {tv.tv_sec + 5, (long)tv.tv_usec * 1000};
+    pthread_mutex_lock(&w.mu);
+    while (!w.done) {
+        if (pthread_cond_timedwait(&w.cv, &w.mu, &until) == ETIMEDOUT) break;
+    }
+    int done = w.done;
+    OSStatus status = w.status;
+    CVImageBufferRef pb = w.image;
+    w.image = NULL;
+    pthread_mutex_unlock(&w.mu);
+    if (!done) {
+        /* The decoder stalled: finish what it still holds and drop the session, so nothing comes
+           back into w after it goes. */
+        VTDecompressionSessionWaitForAsynchronousFrames(s->session);
+        VTDecompressionSessionInvalidate(s->session);
+        CFRelease(s->session);
+        s->session = NULL;
+        pthread_mutex_lock(&w.mu);
+        CVImageBufferRef late = w.image;
+        w.image = NULL;
+        pthread_mutex_unlock(&w.mu);
+        if (late) CVPixelBufferRelease(late);
+        pthread_cond_destroy(&w.cv);
+        pthread_mutex_destroy(&w.mu);
+        return fail(err, errlen, "no picture from the decoder after 5 s");
+    }
+    pthread_cond_destroy(&w.cv);
+    pthread_mutex_destroy(&w.mu);
+    if (status != noErr || !pb) {
+        if (pb) CVPixelBufferRelease(pb);
+        return fail(err, errlen, "decoder returned %d", (int)status);
+    }
+
+    if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {
+        unsigned f = (unsigned)CVPixelBufferGetPixelFormatType(pb);
+        CVPixelBufferRelease(pb);
+        return fail(err, errlen, "picture is not BGRA (0x%x)", f);
+    }
+    size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
+    if (pw != width || ph != height) {
+        CVPixelBufferRelease(pb);
+        return fail(err, errlen, "picture is %zux%zu, not %ux%u", pw, ph, width, height);
+    }
+    CVReturn kr = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (kr != kCVReturnSuccess) {
+        CVPixelBufferRelease(pb);
+        return fail(err, errlen, "locking the picture failed (%d)", (int)kr);
+    }
+    const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    if (!src) {
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(pb);
+        return fail(err, errlen, "the picture has no base address");
+    }
+    for (uint32_t y = 0; y < height; y++)
+        memcpy(out + (size_t)y * row_bytes, src + (size_t)y * stride, (size_t)width * 4);
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(pb);
+    return 0;
+}

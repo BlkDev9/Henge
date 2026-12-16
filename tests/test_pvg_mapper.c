@@ -44,7 +44,7 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {}
 void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {}
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m) { return 0; }
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *p, uint32_t w, uint32_t h) { return -1; }
-int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *p, uint32_t w, uint32_t h, double x, double y, double rw, double rh) { return -1; }
+int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *p, uint32_t w, uint32_t h, double x, double y, double rw, double rh, int with_cursor) { return -1; }
 int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **p, uint32_t *w, uint32_t *h) { return -1; }
 size_t hv_pvg_metal_display_state(HvPvgMetal *m, void *out, size_t cap) { return 0; }
 void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {}

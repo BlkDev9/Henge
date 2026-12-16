@@ -7,17 +7,18 @@
 
 /* See platform.h. One identity per machine, not five that can disagree: the serial is the one
    devices/serial.c derives (and that the config region hands the firmware), the model, product
-   name and chip are one of Apple's desktop profiles picked from the same ECID, and the board
-   serial, UUID, model number and MAC follow from that ECID too.
+   name and chip are the identity the machine reports -- Mac17,13 unless it is changed -- and the
+   board serial, UUID, model number and MAC follow from the ECID too.
 
    Only the shape is Apple's, and the shape is now a Mac Apple actually shipped: a 2021-or-later
-   ten-character serial on an iMac21,1 / Mac13,1 / Macmini9,1 with the board serial and part
-   number that go with it. Those three are what the ECID picks from. The identity picker can also
-   choose one of the MacBooks (the M5 generation, the A18 Pro Neo, the 2026 14-inch PROLED XDR
-   M5 Pro, and the M2 generation); those profiles are used only when chosen, and their model,
-   product name and chip follow the choice. A guest checks the serial's characters and the
-   board serial's check character; nothing here tries to make a serial that decodes to its model,
-   and Apple's randomized serials do not either. */
+   ten-character serial with the board serial and part number that go with the model. An
+   unchanged Mac reports Mac17,13, the 2026 14-inch PROLED XDR M5 Pro: the notched machine the
+   display identity (the tall menu bar, the Dynamic Island) reads, and the one the macOS 27
+   guest's identity work boots with. The desktops it used to pick from (iMac21,1 / Mac13,1 /
+   Macmini9,1) and the other MacBooks stay choosable in the identity picker -- hv_platform_model
+   finds every profile -- they are just not what the ECID names any more. A guest checks the
+   serial's characters and the board serial's check character; nothing here tries to make a
+   serial that decodes to its model, and Apple's randomized serials do not either. */
 
 static uint64_t mix(uint64_t x) {
     /* splitmix64's finaliser: neighbouring ECIDs must not give neighbouring identities, and an
@@ -37,9 +38,11 @@ static size_t serial_value(char c) {
     return 0;
 }
 
-/* The Macs a Henge Mac can credibly claim to be: models macOS recognises, desktops only (see
-   above), each with the product name and chip its System Information shows. A profile is picked
-   from the ECID, so a machine keeps the same Mac across boots; the identifiers fit the firmware's
+/* The Macs a Henge Mac can credibly claim to be: models macOS recognises, the desktops the
+   ECID used to pick from, each with the product name and chip its System Information shows.
+   None of them is picked any more -- an unchanged Mac reports Mac17,13 (see above) -- but
+   every profile here stays choosable in the identity picker. A profile is matched by model
+   name, so a machine keeps the same Mac across boots; the identifiers fit the firmware's
    thirteen-character model slot, and the product names are Apple's own however long they are
    (see the note above chosen_profiles). */
 typedef struct {
@@ -137,7 +140,12 @@ static void copy_slot(char *dst, size_t n, const char *src) {
 
 void hv_platform_from_ecid(HvPlatformId *out, uint64_t ecid, const uint8_t mac[6], const char *serial_override) {
     memset(out, 0, sizeof *out);
-    const MacProfile *p = &profiles[mix(ecid ^ 0x70726f66ull) % (sizeof profiles / sizeof profiles[0])]; /* "prof" */
+    /* Mac17,13, looked up by name so a reordering of the chosen profiles cannot move it.
+       The serial, board serial, model number, UUID and ROM below still come from the ECID:
+       the machine keeps one identity, its model is just named now instead of picked. */
+    const MacProfile *p = &profiles[0];
+    for (size_t i = 0; i < sizeof chosen_profiles / sizeof chosen_profiles[0]; i++)
+        if (!strcmp(chosen_profiles[i].model, "Mac17,13")) p = &chosen_profiles[i];
     copy_slot(out->model, sizeof out->model, p->model);
     copy_slot(out->product_name, sizeof out->product_name, p->product_name);
     copy_slot(out->soc_name, sizeof out->soc_name, p->soc_name);

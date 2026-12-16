@@ -569,8 +569,8 @@ int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t h
 }
 
 int hv_pvg_lite_snapshot_region(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height,
-                                double x, double y, double width_share, double height_share) {
-    return p && p->metal ? hv_pvg_metal_snapshot_region(p->metal, bgra, width, height, x, y, width_share, height_share) : -1;
+                                double x, double y, double width_share, double height_share, int with_cursor) {
+    return p && p->metal ? hv_pvg_metal_snapshot_region(p->metal, bgra, width, height, x, y, width_share, height_share, with_cursor) : -1;
 }
 
 int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height) {

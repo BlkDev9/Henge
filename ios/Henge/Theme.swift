@@ -413,12 +413,22 @@ extension View {
 
     /// A card on the page whose top corners stand a radius apart from its bottom ones: the
     /// hero's top follows the picture it holds and stays concentric with it, and its bottom
-    /// keeps the list card's own radius.
-    func deskCard(top: CGFloat, bottom: CGFloat = 22) -> some View {
-        let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
-                                           bottomTrailingRadius: bottom, topTrailingRadius: top,
-                                           style: .continuous)
-        return background(Desk.card, in: shape).overlay(shape.stroke(Desk.hairline, lineWidth: 0.5))
+    /// keeps the list card's own radius. The top radius is read off the card's own width as
+    /// it is laid out — the picture sits `topInset` inside the card, so the card's corner is
+    /// the picture's own plus that inset. Decided in the body instead (`heroCardCorner`, off
+    /// the window's bounds), a Stage Manager window resized left the card at its old radius
+    /// while the picture inside re-laid out to the new width, and the two stopped matching.
+    func deskCard(topInset: CGFloat, bottom: CGFloat = 22) -> some View {
+        background {
+            GeometryReader { proxy in
+                let top = max(PreviewBezel.corner(for: proxy.size.width - topInset * 2) + topInset, bottom)
+                let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                                   bottomTrailingRadius: bottom, topTrailingRadius: top,
+                                                   style: .continuous)
+                shape.fill(Desk.card)
+                    .overlay(shape.stroke(Desk.hairline, lineWidth: 0.5))
+            }
+        }
     }
 }
 
@@ -946,13 +956,15 @@ enum MacPreview {
     /// A close-up of one part of the Mac's screen: `region` is each coordinate 0...1 of
     /// the screen (x, y, width, height), drawn into a width x height picture. The typing
     /// loupe reads only the piece it shows, at the size it draws it, so what is typed is
-    /// sharp instead of being cropped out of a thumbnail of the whole screen.
-    static func capture(region: CGRect, width: Int, height: Int) -> CGImage? {
+    /// sharp instead of being cropped out of a thumbnail of the whole screen — and asks
+    /// for the screen alone, the guest's pointer left out of the piece.
+    static func capture(region: CGRect, width: Int, height: Int, withCursor: Bool = true) -> CGImage? {
         guard width > 0, height > 0 else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard henge_vm_snapshot_region(&pixels, Int32(width), Int32(height),
                                        Double(region.minX), Double(region.minY),
-                                       Double(region.width), Double(region.height)) == 0 else { return nil }
+                                       Double(region.width), Double(region.height),
+                                       withCursor ? 1 : 0) == 0 else { return nil }
         return image(from: pixels, width: width, height: height)
     }
 
@@ -1036,23 +1048,19 @@ enum PreviewBezel {
     }
 
     /// The corner a picture `width` points wide wears at its outer edge: the device's own
-    /// bezel is inside the frame, so the outer corner is the screen's own corner at the inner
-    /// width plus the band round it — concentric with the screen inside, and with the hero
-    /// card's corner beyond.
+    /// bezel is inside the frame, so the outer corner is the screen's own corner at the
+    /// inner width plus the band round it — concentric with the screen inside, and with the
+    /// hero card's corner beyond. The screen is measured against the device's width on its
+    /// side — the Mac's picture is the screen landscape, so its width maps to the device's
+    /// long side, not the short one it sat on before, which rounded every corner too much.
+    /// Both the corner and the size it scales against are decided once at the launch
+    /// (`Device.displaySize`): a Stage Manager window resized took the bounds, and the
+    /// corner with them.
     static func corner(for width: CGFloat) -> CGFloat {
-        let screen = UIScreen.main.bounds.size
-        let scale = Device.screenCornerRadius / max(min(screen.width, screen.height), 1)
+        let scale = Device.screenCornerRadius / max(max(Device.displaySize.width, Device.displaySize.height), 1)
         let band = self.width(for: width)
         return max((width - 2 * band) * scale + band, band)
     }
-
-    /// The width the hero's picture is drawn at: the page's column, 680 at most, less its
-    /// 16-point margins and the card's 14 points of padding.
-    static var heroWidth: CGFloat { min(UIScreen.main.bounds.width, 680) - 32 - 28 }
-
-    /// The corner of the hero card, concentric with the picture it holds: the picture's own
-    /// corner plus the card's padding. Only the top card takes it; the rows below keep theirs.
-    static var heroCardCorner: CGFloat { corner(for: heroWidth) + 14 }
 }
 
 /// The shape of a Mac's picture: a rounded rectangle whose corner is the device screen's at its

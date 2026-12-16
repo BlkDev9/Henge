@@ -357,6 +357,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, ram_size, b->ram_fd);
         hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
     }
+    /* HV_VTDEC: the video decoder's device (106b:1a03), for the guest's VideoToolbox to find. */
+    if (hv_knob[HV_K_VTDEC]) b->vtdec = hv_vtdec_create(m, b->pcie);
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */
     if (cfg->run_installer1 || cfg->run_installer2) {
         b->vusb = hv_virtio_usb_create(m, b->pcie);
@@ -407,6 +409,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     }
     if (b->snd) { free(b->snd->ring); free(b->snd); }
     free(b->balloon);
+    hv_vtdec_destroy(b->vtdec);
     if (b->keyboard) { pthread_mutex_destroy(&b->keyboard->mu); free(b->keyboard); }
     if (b->mouse) { pthread_mutex_destroy(&b->mouse->mu); free(b->mouse); }
     if (b->usb) { pthread_mutex_destroy(&b->usb->mu); free(b->usb); }

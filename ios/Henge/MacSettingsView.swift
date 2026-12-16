@@ -130,7 +130,7 @@ struct MacSettingsView: View {
             DeskHeading("About This Mac")
             VStack(alignment: .leading, spacing: 12) {
                 Picker("Model", selection: identityChoice) {
-                    Text("This \(Device.name)").tag(Self.deviceIdentity)
+                    Text(Self.deviceRow).tag(Self.deviceIdentity)
                     ForEach(MachineIdentity.models) { Text($0.label).tag($0.identifier) }
                 }
                 // Full width, like the Screen pickers beside it: a menu picker otherwise
@@ -334,6 +334,15 @@ struct MacSettingsView: View {
     /// used to be.
     private static let deviceIdentity = "device"
 
+    /// The picker's first row, with the chip the device has when the identity table knows it —
+    /// without its make, as the model rows read — so every row of the list names its machine's
+    /// chip the same way, model or device.
+    private static var deviceRow: String {
+        guard let chip = Device.chipName else { return "This \(Device.name)" }
+        let short = chip.hasPrefix("Apple ") ? String(chip.dropFirst("Apple ".count)) : chip
+        return "This \(Device.name) (\(short))"
+    }
+
     /// The identity picker: the device Henge runs on, or one of the models in MachineIdentity. A Mac with
     /// no model chosen reports the device's own identity, as the picker's first entry says.
     private var identityChoice: Binding<String> {
@@ -356,7 +365,7 @@ struct MacSettingsView: View {
     private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
     /// What the card says: short, and what the choices do.
     private var identitySummary: String {
-        "This \(Device.name) reports its own name and chip. A model reports that Mac. Set before the first start."
+        "This \(Device.name) reports its own name and chip. A model reports that Mac and the chip it ships with. Set before the first start."
     }
 
     /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three

@@ -6,6 +6,236 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Each Mac keeps its own translation cache
+- The persistent translation cache was one file for every machine (`Documents/tmp.cache`), so
+  switching guests made the new one's plans evict the previous one's from a cache that was warm —
+  the next boot of the first Mac translated everything again. Now `EngineTuning.setTransCache` sets
+  `HV_TRANS_CACHE` to `Documents/caches/<machine id>.cache` before each Mac starts (SessionView.run
+  and the installer; the installer now runs `apply()` too, which it skipped), the engine keeps the
+  spill beside it at the same name plus `.spill` as it did, and deleting a machine deletes its cache
+  files with it (`ios/Henge/EngineTuning.swift`, `ios/Henge/SessionView.swift`,
+  `ios/Henge/Installer.swift`, `ios/Henge/Machines.swift`). The first Mac started adopts the old
+  shared `tmp.cache` (and its spill) once, since a plan is replayed only for the guest bytes it was
+  made from; the typed engine settings and `henge-env.txt` keep the last word on the variable.
+
+### The Mac's CPU threads ask for the user-interactive class, and the class is a setting
+- The guest's CPU threads ran at user initiated on iOS, and the only way to ask for user
+  interactive was a line in `Documents/henge-env.txt` (`HV_QOS=ui`): with more Mac CPUs than
+  this device has performance cores, a lower class is what lets iOS park one of the guest's
+  CPUs on an efficiency core, and the env file is gone. The iOS default is user interactive
+  now (`host/vm.c`, `HV_QOS`), and Settings > Performance > Engine settings has "The Mac's
+  CPU threads' class" (user interactive / user initiated / system default) in Host and
+  measuring, applied like every choice on each Mac start; `henge-env.txt` still wins. The
+  Mac tool keeps the system default. The gain over user initiated is not measured here; a
+  paired `HV_STATS=10` run at 3 and 4 vCPUs is the A/B that would say.
+
+### Video decoding, behind `HV_VTDEC` (off): the device macOS looks for, and the host's decoder
+- macOS 27 decodes its full-screen backgrounds (HEVC) and other video in software in a VM:
+  VideoToolbox finds no hardware decoder, since the Mac has no paravirtual video decoder
+  device. An arm64 guest's path is Apple's paravirtualization: `VideoToolboxParavirtualizationSupport`
+  looks for the IOKit service `AppleVideoToolboxParavirtualizationDriver` (the guest's
+  `AppleVideoToolboxParavirtualization.kext`) and runs its sessions as `vtpv` messages to the
+  host; that kext binds only to Apple's PCI device `106b:1a03`, a virtio device like its
+  virtio-blk `106b:1a00` and virtio-USB `106b:1a01`, whose queues, device config and message
+  framing are not documented yet. `HV_VTDEC` (Engine settings › Video, off) makes
+  `devices/vtdec.c` present that device as a probe: `HV_VTDEC_LOG` logs every device config
+  read and write, each notification and the first bytes of each element offered, and the
+  probe completes them with nothing written and raises its interrupt, so the guest's own
+  driver says what it expects (`HV_VTDEC_QUEUES`, `HV_VTDEC_FEATURES` and `HV_VTDEC_CONFIG`
+  change what the device offers, for the research). The host's decoder engine
+  (`devices/vtdec_decode.c`) takes a stream's H.264 or HEVC parameter sets and Annex B
+  access units, requires the hardware decoder
+  (`kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`) and returns the
+  picture as BGRA; `tests/test_vtdec.c` encodes a frame with VideoToolbox on the host and
+  decodes it back in both codecs, and skips where the host has no hardware H.264 decoder or
+  its VideoToolbox's services cannot start (as on this build Mac, where the encoder's and the
+  decoder's sessions fail to open), so the round trip waits for a Mac with them.
+  `tests/test_devices.c` now also checks the probe device (with the knob on). Until the transport
+  is known the knob does not decode for the Mac yet.
+
+### The session goes before the page behind it comes back, so its insets do not move the page
+- The session hides the status bar and the system overlays, which holds the window's safe
+  areas down for its whole life — and the hidden page behind laid out to the smaller insets.
+  Letting the session go at the fade's end restored the insets in front of the user, and the
+  page behind jumped down as it re-laid (its title back under the status bar, everything
+  below it with it). The session now goes at the mark where its fade has already ended,
+  under the zoom's picture, which covers the screen: the insets come back while the page is
+  still invisible, and it fades in already re-laid (`ios/Henge/HengeApp.swift`).
+
+### The shut-down question is answered where it is asked
+- Pressing Shut down opened a confirmation dialog at the screen's bottom, a window away
+  from the button that was pressed — most of a screen off when the pill rides the top in
+  landscape. The question is a card now, anchored to the pressed button: its top edge
+  starts just below the Shut down tool (above it when there is no room under — the pill
+  sits at a screen's bottom edge upright), clamped to the window's edge, wearing the
+  session's own glass with Pause Instead and Shut Down on one line, and a tap anywhere
+  else dismisses it. It hangs from either row's button — the upright row under the Mac and
+  the floating pill both report where theirs sits; when the rows leave (the controls hid,
+  the keyboard came up) the question goes with them. The force dialog keeps the bottom —
+  it is the shutdown wait's verdict, with no pressed button to hang from
+  (`ios/Henge/SessionView.swift`).
+
+### The deferred surface build checks what the descriptor says now, not what the swap saw
+- `HV_PVG_PRESENT_ASYNC` defers a surface's first build to a queue of its own, deciding plain-
+  versus-planar from the descriptor as the swap saw it. The build re-reads the descriptor at build
+  time, and the deferral never re-checked: a slot the guest had not finished writing at swap time
+  (its driver names a surface before it writes the description) or has since rewritten can turn a
+  plain surface planar in between, and a planar build then ran on the build queue — where it
+  mutates `planar`, `planar_uses` and `planar_hashes`, tables only the worker touches and no lock
+  guards. The build queue now reads the plane count again before it builds, and hands a planar
+  surface to the worker, keeping the deferral's token so the surface still cannot come back under
+  an id the guest has let go (`devices/pvg_metal.m`). How far this reaches towards the guest's
+  `opendirectoryd` panic with the knob on is not known; the knob stays off by default until a run
+  of a build with this says otherwise.
+
+### The spill file gives its pages back, so pausing and saving stop climbing the memory limit
+- The trans cache's spill is a mapped file written through the mapping, and the app sizes it in
+  gigabytes (`HV_TRANS_CACHE_SPILL_MB=2048`). Dirty pages of a mapping are exactly what iOS's
+  memory limit counts, and `spill_sync` only ever did `MS_ASYNC`, so the footprint climbed for as
+  long as the session dropped plans -- pausing (which saves, and reads everything) is where it
+  showed: the app's RAM usage filled until iOS killed it. Now once what has been written since the
+  last release passes a threshold (64 MB, `HV_SPILL_RELEASE_MB` changes it, 0 releases on every
+  batch), the range is written out with `MS_SYNC` and given back with `MADV_DONTNEED`; the next
+  hit of one of those plans faults it in from the file again. Only the record region is released --
+  the directory is hit on every add and find (`core/trans_cache.c`).
+- `tests/test_trans_cache.c` passes with `HV_SPILL_RELEASE_MB=0`, which runs the release (and the
+  fault-back-in read) on every batch.
+
+### The machine settings' model list names each model's chip
+- The About This Mac picker listed every model by name and identifier only, so choosing a
+  Mac meant knowing which chip went with it. Each model in the list now carries the chip it
+  ships with in the one parenthetical, without repeating its make — "MacBook Pro 14-inch
+  (M5 Pro, Mac17,13)", the first row "This iPad (M4)" — the same SoC names the engine
+  writes into the guest's tree. The card's summary says a model reports the Mac and its
+  chip (`ios/Henge/Machines.swift`, `ios/Henge/MacSettingsView.swift`).
+
+### The Mac is a Mac17,13, the loop's exit check is hoisted again, and the Touch Bar is on
+- An unchanged Mac used to report one of three desktops the ECID picked from. It reports
+  Mac17,13 now — the 2026 14-inch PROLED XDR M5 Pro, the notched machine the display identity
+  (the tall menu bar, the Dynamic Island) reads, and the one the macOS 27 guest's identity
+  work boots with. The serial, board serial, model number, UUID and MAC still come from the
+  ECID, so a machine keeps its identity; only its model is named now instead of picked. The
+  desktops and the other MacBooks stay choosable in the identity picker
+  (`devices/platform.c`, `tests/test_platform.c`).
+- A loop's conditional branch back tests the exit request before it again: the hoist knob
+  (`HV_HOIST_CHECK`) is on by default, so chaining takes the guest's branch straight to the
+  target block — one taken branch an iteration instead of two (Mac bench 2026-12-11: a
+  two-instruction chained loop 2.02x → 1.12x JIT/native, a jump-table loop 1.09x → 0.96x,
+  nothing else moved). It had been off for a day after a macOS 27 boot panic was reported
+  with it on; the knob's description had also drifted to describe a page-end check, which is
+  not what it does, and says what it does now (`core/machine.c`,
+  `ios/Henge/EngineTuning.swift`).
+- The Touch Bar switch is on by default: the Mac's own Touch Bar streams above the on-screen
+  keyboard unless it is turned off — the setting keeps its stored value for anyone who
+  already chose (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`,
+  `ios/Henge/SettingsView.swift`).
+
+### The pill keeps no Pause button, and slides out when hidden
+- The session's floating pill carried its own Pause button beside Shut down, while pausing
+  is offered only under the Shut down dialog ("Pause Instead") — a tap of that button
+  stopped the Mac at once with no question asked. The Pause button is gone from the pill;
+  pausing stays under Shut down (`ios/Henge/SessionView.swift`).
+- Pressing Hide controls took the floating pill away in one frame, while the four-finger
+  reveal slid it in: the pill's transition sat inside its `.position`, and a removal there
+  went with no animation at all. The transition is applied outermost on the positioned pill
+  now (as the cards and the portrait row's are), so hiding plays the move back out as the
+  rise plays it in (`ios/Henge/SessionView.swift`).
+
+### A page's settle can no longer bare the window's edge at the bottom
+- The tab pages' settle scale (98% up to full, anchored at the top) lifted the page's
+  whole bottom edge with it — background included — so for the spring a strip of
+  whatever sits behind the pages showed at the window's bottom, reading as a cut-off
+  bottom in a shade that belongs to neither page. Each page now carries its own
+  full-bleed base under the scaling content and outside the scale: the page's colour
+  runs to the window's edge at every moment of the settle, the content above it is all
+  that moves, and the base fades with the page exactly as the page's own background
+  always did, so the crossfade reads as it did — only with its bottom edge rendered
+  (`ios/Henge/HengeApp.swift`).
+
+### The install screen's figure names its phase, answers the hand, and its wheel never stops
+- The icon beside the big percent was the stage's alone, so the rounds the restore repeats —
+  writing and checking several times over, and the firmware, system files and last wait the
+  Finish stage holds — all wore one icon per stage. It follows the restore's own step now:
+  firmware, system files and the wait each have theirs, and every round of writing and
+  checking shows its own as it goes (`ios/Henge/InstallView.swift`).
+- The figure's symbol takes the pill icons' touch: it lifts and holds while the finger is
+  down and bounces once at the lift, aesthetic only — a gesture and not a button, so the
+  baseline with the percent stays put (`ios/Henge/InstallView.swift`).
+- The steps list's turning wheel spun by the rotate effect's repeating, which stopped
+  between every turn — a waiting wheel that keeps stopping reads as stuck. The turn is the
+  view's own now, driven by the timeline, and it breathes: normal speed for two seconds,
+  slowed (never stopped) for two more, back to normal, over and over. Each period turns
+  exactly twice, so the loop's own seam is invisible (`ios/Henge/InstallView.swift`).
+
+### The pill icons ride halfway with the finger and bounce once at the lift
+- A pill's icon bounced the moment the finger landed, and kept playing after the finger was
+  already gone — the animation never ended with the hand. Now the icon lifts and holds
+  while the finger is down (a symbol effect cannot be scrubbed by the hand, so the halfway
+  pose is the icon's own lift), and the bounce plays once at the lift: one animation per
+  press, ending as the finger leaves (`ios/Henge/HengeApp.swift`).
+
+### The hero card's corner follows its own width again when the window resizes
+- The hero card's top corner was decided in the body (`heroCardCorner`, off the window's
+  bounds), so a Stage Manager window resized re-laid the picture inside out to the new
+  width while the card kept the radius from the last body pass — the card's corner stopped
+  being concentric with the picture's bezel. The card's top radius is read off its own
+  drawn width as it lays out now (`deskCard(topInset:)`: the picture's corner plus the
+  card's padding), so the two move together at any size
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`). `heroWidth` and
+  `heroCardCorner` are gone — nothing decides the hero's radius outside the card itself.
+
+### The keyboard's loupe holds its place, loses the pointer and the glass
+- While text was typed the guest hides its cursor and parks it at the screen's corner, and
+  the loupe followed that parked word — the picture jumped off to 0, 0, away from the field
+  being typed in. The loupe now reads its centre once, where the pointer was when the
+  keyboard came up, and stands still there for as long as the keyboard stays; between
+  keyboards it keeps the centre at the pointer's place, so the next one opens where the
+  pointer is (`ios/Henge/SessionView.swift`).
+- The engine draws the guest's pointer into a region snapshot (`hv_pvg_metal_snapshot_region`),
+  and the app has nowhere to say "hide it" to the guest, so the arrow sat in the loupe's
+  piece of text. The region call takes a `with_cursor` flag now (through
+  `henge_vm_snapshot_region` → `hv_vm_snapshot_region` → `hv_pvg_lite_snapshot_region` →
+  `hv_pvg_metal_snapshot_region`), 0 leaves the pointer out, and the loupe reads it that way
+  (`ios/Henge/Native/henge-vm.h`, `host/vm.h`, `devices/pvg_lite.h`, `devices/pvg_metal.m`,
+  `ios/Henge/Theme.swift`).
+- The loupe was a piece of glass around a picture: the thin material behind it and its
+  padding are gone, and it wears the guest display's own outline instead — the same faint
+  rim the screen itself has. It is a little smaller (0.42 of the screen across, was half)
+  and is anchored to the bottom of the room the keyboard leaves, just above it, instead of
+  floating mid-screen (`ios/Henge/SessionView.swift`).
+
+### The display's rim stands down while the Mac fills the device
+- The faint outline marking the display's edge drew whenever the display had rounded
+  corners, including while the display filled the device screen — a line just inside the
+  device's own edge, visible while the Mac sat idle. The layout now records whether the
+  display is flush with the device's edges on every side (`Layout.fullBleed`) and the rim
+  stands down there; a display pulled in from an edge (the upright window, the typing
+  step-back, an iPad's insets) keeps it (`ios/Henge/SessionView.swift`).
+
+### The preview's corner scale is decided once, from the display's own size
+- The corner scale read `UIScreen.main.bounds` every time, and under Stage Manager those
+  bounds are the window's, not the display's — resizing the window took the preview's corner
+  radius with it. The scale now measures against `Device.displaySize`, the display's fixed
+  coordinate space read once at the launch beside the corner radius itself
+  (`ios/Henge/Hardware.swift`, `ios/Henge/Theme.swift`).
+
+### The zoom lands on the session's black, and flies a beat quicker
+- The zoom's last state was the app's page: the flying preview dissolved into a wash of
+  `Desk.page`, and with the zoom landed but the session not yet open the screen sat on that
+  page colour for a beat — the preview visibly gone, the app's background showing. The
+  picture dissolves into the session's own black now (`Color.black` under the clip, timed
+  to finish as the flight lands), so what the zoom leaves on screen is already the session
+  it hands over to (`ios/Henge/HengeApp.swift`).
+- The flight itself is quicker: 0.4 to 0.32 seconds, out and back (the close rides the same
+  curve), with the waits that bookend it scaled to the new run
+  (`ios/Henge/HengeApp.swift`).
+
+### The preview's corners match the device's corner at the picture's own scale
+- A preview's corner was scaled against the device's short side, but the Mac's picture is
+  the screen on its side, so its width maps to the device's long side — the corner came out
+  over rounded at every size. `PreviewBezel.corner(for:)` scales against the long side now
+  (`ios/Henge/Theme.swift`).
+
 ### The waiting Touch Bar strip stands as tall as the Touch Bar itself
 - The waiting strip ("Waiting for Guest Tools in order to display a Touch Bar") took its
   height from a hard-coded 2170 x 60 guess at the Mac's DFR, so where the guest's Touch Bar
@@ -104,8 +334,9 @@ Every change keeps its original author in the git history.
 - `Desk.page` was pitch black in dark mode, so the black bezel had no surface to read against.
   It is now (16, 16, 16) in dark mode — the same shade as the Details sheet's page — at all
   times (`ios/Henge/Theme.swift`).
-- The zoom's backdrop was `Desk.card` (27), a grey of its own; it is the app's page now, so the
-  bezel contrasts against the app's background and nothing else (`ios/Henge/HengeApp.swift`).
+- The zoom's backdrop was `Desk.card` (27), a grey of its own; it is the session's black
+  now, so the picture hands over to the session and nothing stands between them
+  (`ios/Henge/HengeApp.swift`).
 - The session's own backdrop was `Desk.page` in portrait, which would have put that grey layer
   round the Mac upright: it is pitch black in every layout now
   (`ios/Henge/SessionView.swift`).
@@ -647,7 +878,16 @@ Every change keeps its original author in the git history.
   and the worker both touch them), the build queue is drained before teardown clears the
   tables, and the build runs in `@try` like the worker's. The surface pool and the 50 ms
   page check are unchanged and stay on.
-- Turn `HV_PVG_PRESENT_ASYNC` on again to try it; it has not booted a Mac here.
+- Turn `HV_PVG_PRESENT_ASYNC=1` on to try it; it still has not booted a Mac here. A second
+  run (0.3.5 (101) 67c39121f99e, macOS 27.3, iPad16,3, 2026-12-16) crashed the guest 71 s
+  into the session, right as the first surfaces were built and drawn with the knob on:
+  the same deterministic `opendirectoryd` kernel data abort through
+  `IOCryptoAcceleratorFamily`/`AppleS8000AES` as the earlier run's panic (same pc and
+  fault address), 2 bytes past a 128-byte `kalloc.type.var2.128` element. The guest
+  restarted and a second boot was stopped by hand before it answered the question. How
+  the knob reaches that panic is not known — the token check above holds the specific
+  insert race it was written for — so the knob stays off by default and a fix is not
+  attempted without a profile of the crashing window.
 
 ### Portrait typing keeps the picture centred, and the typing loupe stays live
 - In portrait, the Mac picture no longer sticks to the top while the keyboard is up:

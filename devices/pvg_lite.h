@@ -30,12 +30,13 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite);
 void hv_pvg_metal_destroy(HvPvgMetal *m);
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t channel, uint32_t *command, uint32_t length);
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t width, uint32_t height);
-/* A crop: the screen rectangle x, y, width, height (each a share of the screen, 0..1). */
+/* A crop: the screen rectangle x, y, width, height (each a share of the screen, 0..1).
+   with_cursor 0 leaves the pointer out of the picture (the keyboard's loupe reads it that way). */
 int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t width, uint32_t height,
-                                 double x, double y, double width_share, double height_share);
+                                 double x, double y, double width_share, double height_share, int with_cursor);
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height);
 int hv_pvg_lite_snapshot_region(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height,
-                                double x, double y, double width_share, double height_share);
+                                double x, double y, double width_share, double height_share, int with_cursor);
 int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **pixels, uint32_t *width, uint32_t *height);
 int hv_pvg_lite_task_read(HvPvgLite *p, uint32_t task, uint64_t offset, void *to, uint32_t length);
 uint32_t hv_pvg_lite_task_page(HvPvgLite *p, uint32_t task, uint64_t offset);

@@ -6,11 +6,14 @@ import UIKit
 /// draws its Touch Bar into for a Mac without the hardware — and posts the strip's frames
 /// here; the touches this device makes go back to the Mac as the Touch Bar display's own
 /// clicks. What is drawn is the system's Touch Bar (the Control Strip and the focused app's
-/// items), so any Mac model has one. Settings › Keyboard holds the switch, off by default
+/// items), so any Mac model has one. Settings › Keyboard holds the switch, on by default
 /// (`TouchBarRelay.settingKey`).
 @MainActor final class TouchBarRelay: ObservableObject {
     static let shared = TouchBarRelay()
     static let settingKey = "henge.touchBar"
+    /// What the switch shows before anyone has touched it: on — the bar is the keyboard's
+    /// own strip, and a Mac without it reads as missing something.
+    static let defaultOn = true
 
     /// One strip as the helper sent it: the picture, and the pixels the helper named for it.
     struct Strip {

@@ -45,11 +45,12 @@ static void test_shape(void) {
     CHECK(strlen(id.model_number) == 11);
     CHECK(id.model_number[0] == 'Z');
     CHECK(apple_chars(id.model_number, 11));
-    /* A Mac Apple shipped: a desktop profile, with the name and chip that go with it. */
-    static const char *const models[] = {"iMac21,1", "Mac13,1", "Macmini9,1"};
-    int known = 0;
-    for (size_t i = 0; i < sizeof models / sizeof models[0]; i++) known |= !strcmp(id.model, models[i]);
-    CHECK(known);
+    /* A Mac Apple shipped: the model an unchanged Mac reports (Mac17,13), with the name
+       and chip that go with it. The desktops stay choosable, but they are not the pick. */
+    CHECK(!strcmp(id.model, "Mac17,13"));
+    CHECK(!strcmp(id.product_name, "MacBook Pro 14-inch"));
+    CHECK(!strcmp(id.soc_name, "Apple M5 Pro"));
+    CHECK(!strcmp(id.board_id, "K114sAP"));
     CHECK(id.product_name[0] && id.soc_name[0]);
     /* The board serial follows the serial, as OpenCore's does: same plant, same next two. */
     CHECK(memcmp(id.mlb, id.serial, 5) == 0);

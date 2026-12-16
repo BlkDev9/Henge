@@ -20,6 +20,20 @@ struct BootFailure {
     }
 }
 
+/// Where the session's Shut down button is, in window coordinates, from whichever tool row
+/// shows it: the shut-down prompt hangs its card from the one that was pressed.
+private struct StopAnchorKey: PreferenceKey {
+    static let defaultValue: CGRect? = nil
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) { value = value ?? nextValue() }
+}
+
+/// How tall the shut-down prompt drew: whether the card fits below the pressed button
+/// decides where it starts, and the button at a screen's bottom edge leaves no room.
+private struct StopPromptHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
 /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
 /// A keyboard, trackpad or mouse attached to an iPad works throughout.
@@ -78,6 +92,11 @@ struct SessionView: View {
     @AppStorage("henge.tips.stillWallpaperShown") private var stillWallpaperTipShown = false
     @State private var showWallpaperTip = false
     @State private var confirmStop = false
+    /// Where the Shut down button that was pressed sits (window coordinates), and how tall
+    /// the prompt's card last drew: the prompt hangs from that button instead of rising at
+    /// the screen's bottom the way a confirmation dialog does.
+    @State private var stopAnchor: CGRect?
+    @State private var stopPromptHeight: CGFloat = 0
     @State private var shuttingDown = false
     @State private var shutdownTask: Task<Void, Never>?
     @State private var confirmForce = false
@@ -92,6 +111,11 @@ struct SessionView: View {
     @State private var loupeCentre = CGPoint(x: 0.5, y: 0.5) // where the typing loupe looks, 0...1 of the Mac's screen
     @State private var loupeImage: UIImage?
     @State private var loupeKnown = false // the Mac has reported a pointer once, so the loupe has somewhere true to look
+    /// Where the loupe opened: its centre read once, when the keyboard came up and the
+    /// pointer still had its place, and held while the keyboard stays. While text is typed
+    /// the guest parks its hidden cursor at the screen's corner, and following that word
+    /// dragged the picture off to 0, 0; the loupe stands still instead.
+    @State private var loupeHome: CGPoint?
     @State private var loupeFollowing: Task<Void, Never>?
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
@@ -113,7 +137,7 @@ struct SessionView: View {
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     /// Settings › Keyboard's Touch Bar: the Mac's own Touch Bar, streamed out of the guest
     /// by Henge Helper and drawn over the keyboard while it is up.
-    @AppStorage(TouchBarRelay.settingKey) private var touchBarOn = false
+    @AppStorage(TouchBarRelay.settingKey) private var touchBarOn = TouchBarRelay.defaultOn
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -165,7 +189,11 @@ struct SessionView: View {
                     .frame(width: layout.screen.width, height: layout.screen.height)
                     .clipShape(RoundedRectangle(cornerRadius: layout.corner, style: .continuous))
                     .overlay {
-                        if layout.corner > 0 {
+                        // The faint rim marking the display's edge — the same one the
+                        // keyboard's loupe wears. Not on a display that fills the device:
+                        // its edge is the device's own there, and the rim would draw a
+                        // line just inside it while the Mac sits idle.
+                        if layout.corner > 0, !layout.fullBleed {
                             RoundedRectangle(cornerRadius: layout.corner, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
                         }
                     }
@@ -246,6 +274,7 @@ struct SessionView: View {
                     shuttingDownCard(full)
                         .transition(.opacity)
                 }
+                stopPrompt(layout)
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -316,12 +345,9 @@ struct SessionView: View {
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
-        .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
-            Button("Pause Instead") { pauseTapped() }
-            Button("Shut Down") { shutDown() }
-        } message: {
-            Text("macOS will shut down and save its own state, so the next start is clean. Henge asks before it turns the Mac off by force. Pausing saves the Mac as it is, to pick up where you left off.")
-        }
+        // The shut-down question is answered where it is asked (stopPrompt, anchored to the
+        // pressed button); the force question has no pressed button of its own — it is the
+        // wait's verdict — so it stays a dialog at the screen's bottom.
         .confirmationDialog("The Mac did not shut down", isPresented: $confirmForce, titleVisibility: .visible) {
             Button("Force Shut Down", role: .destructive) { forceShutDown() }
             Button("Cancel", role: .cancel) { cancelShutDown() }
@@ -344,6 +370,7 @@ struct SessionView: View {
         }
         .onChange(of: loupeActive) { active in
             loupeFollowing?.cancel()
+            if !active { loupeHome = nil } // the next keyboard opens where its pointer is, not where this one did
             loupeFollowing = active ? Task { await followTypingLoupe() } : nil
         }
         .onChange(of: display.isExternal) { _, external in
@@ -382,6 +409,19 @@ struct SessionView: View {
         .onChange(of: confirmStop) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
+        // The prompt hangs from the pressed button; when that button leaves the window (the
+        // controls hid, or the keyboard came up) the question goes with it, so confirmStop
+        // can never sit set under a card that is not there.
+        .onChange(of: stopAnchor) { anchor in
+            if anchor == nil && confirmStop {
+                withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+            }
+        }
+        .onChange(of: typing) { up in
+            if up && confirmStop { confirmStop = false }
+        }
+        .onPreferenceChange(StopAnchorKey.self) { stopAnchor = $0 }
+        .onPreferenceChange(StopPromptHeightKey.self) { if $0 > 0 { stopPromptHeight = $0 } }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             HardwareMouse.shared.start()
@@ -691,6 +731,11 @@ struct SessionView: View {
         let pad: CGRect
         let insets: EdgeInsets
         var barY: CGFloat?    // where the controls go in the space beside the screen, if it has room for them
+        /// The display flush with the device's own edges on every side: there the faint
+        /// rim that marks its edge would only draw a line inside the device's edge, and
+        /// stands down. A display pulled in from an edge (the upright window, the typing
+        /// step-back, an iPad's insets) keeps it.
+        let fullBleed: Bool
 
         var shown: CGSize {
             CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
@@ -776,6 +821,10 @@ struct SessionView: View {
                 let bottom = full.height - insets.bottom - (typing ? 8 : 0)
                 pad = CGRect(x: 8, y: top, width: width, height: max(bottom - top, 60))
             }
+            // A half point of slack: the arithmetic above is exact, and only a real
+            // pull-in from an edge should leave the rim showing.
+            fullBleed = screen.minX <= 0.5 && screen.minY <= 0.5
+                && screen.maxX >= full.width - 0.5 && screen.maxY >= full.height - 0.5
         }
     }
 
@@ -814,6 +863,10 @@ struct SessionView: View {
                             tool("info.circle", "Details") { showDetails = true }
                             Rectangle().fill(Desk.hairline).frame(width: 1, height: 22).padding(.horizontal, 4)
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+                                // Where the pressed button is, for the prompt to hang from.
+                                .background(GeometryReader { g in
+                                    Color.clear.preference(key: StopAnchorKey.self, value: g.frame(in: .global))
+                                })
                         }
                         .padding(.horizontal, 22)
                         // A little narrower than the pad: the tools stand together as one
@@ -935,6 +988,9 @@ struct SessionView: View {
         withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
             controlsHidden = true
             typing = false
+            // The question hangs from the pressed button; hiding the rows takes it away
+            // with them, so it is answered as gone rather than left set with no anchor.
+            confirmStop = false
         }
         guard revealHintsShown < 3 else { return }
         revealHintsShown += 1
@@ -979,6 +1035,10 @@ struct SessionView: View {
             // where the Mac is stopped by hand, and the pill keeps the tools used while it
             // runs.
             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+                // Where the pressed button is, for the prompt to hang from.
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: StopAnchorKey.self, value: g.frame(in: .global))
+                })
         }
         .padding(.horizontal, 8)
         .frame(height: 50)
@@ -1053,11 +1113,11 @@ struct SessionView: View {
     /// after the pointer stays in the picture.
     private static let loupeShare = CGSize(width: 0.28, height: 0.28)
 
-    /// The loupe's width: half the screen across (or as much of its height as the
-    /// loupe's shape fits), a lot bigger than the 220 points it was, and the same in the
-    /// loupe and in its capture.
+    /// The loupe's width: a bit under half the screen across (or as much of its height as
+    /// the loupe's shape fits), big enough to read what is typed, small enough to leave
+    /// the Mac's own picture room around it, and the same in the loupe and in its capture.
     private static func loupeWidth(full: CGSize, aspect: CGFloat) -> CGFloat {
-        max(200, min(full.width, full.height * aspect) * 0.5)
+        max(200, min(full.width, full.height * aspect) * 0.42)
     }
 
     /// The room the loupe has: the screen above the keyboard, less the Touch Bar's own
@@ -1073,12 +1133,13 @@ struct SessionView: View {
 
     /// The zoom popup's shape again, turned inside out: the map showed the whole screen
     /// small, with the zoomed view marked on it; this shows a zoomed piece large, with
-    /// nothing marked — the piece is the point. It sits in the middle of the screen,
-    /// centred in the part the keyboard leaves (and the Touch Bar's strip, when the shelf
-    /// is up) so the whole of it stays above them, and it goes when the keyboard goes
+    /// nothing marked — the piece is the point. It sits just above the keyboard (and the
+    /// Touch Bar's strip, when the shelf is up), anchored to the bottom of the room they
+    /// leave so it never hides under them, and it goes when the keyboard goes
     /// (`.onChange(of: loupeActive)` stops its capture, and `typing` going false takes
     /// the view with it), so the two never stand together: zooming in hides the loupe,
-    /// and the map takes the corner.
+    /// and the map takes the corner. It wears the guest display's own outline — the same
+    /// faint rim the screen itself has — instead of a panel of glass around it.
     @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
         if loupeActive, loupeKnown, let loupeImage {
             let room = loupeRoom(layout)
@@ -1090,25 +1151,25 @@ struct SessionView: View {
             }
             .frame(width: width, height: height)
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            // The guest display's outline: the same faint rim, no thicker here than there.
             .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.35), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
             }
-            .padding(3)
-            .deskGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .position(x: layout.touch.midX, y: room.midY)
+            .position(x: layout.touch.midX, y: room.maxY - height / 2 - 10)
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
             .allowsHitTesting(false)
         }
     }
 
     /// The loupe's picture, kept fresh while the keyboard is up: the piece of the Mac's
-    /// screen around its pointer, drawn straight from that piece of the screen at the
+    /// screen where the loupe opened, drawn straight from that piece of the screen at the
     /// size the loupe draws it, so what is being typed shows as it is typed and stays
-    /// sharp. The picture is taken again when the guest has drawn a new frame or the
-    /// pointer has moved — a still screen costs nothing — and the GPU draws it
+    /// sharp. The picture is taken again when the guest has drawn a new frame — a still
+    /// screen costs nothing — and the GPU draws it
     /// (`hv_pvg_metal_snapshot_region`), so a frame is never caught half drawn: that
     /// tearing was the flicker the loupe showed on the surfaces that move. The region
-    /// is the same share of the screen the crop was; the loupe only runs while typing,
+    /// is the same share of the screen the crop was, with the guest's pointer left out of
+    /// it (the engine's `with_cursor` 0); the loupe only runs while typing,
     /// on a 33 ms tick, and a snapshot that fails (nothing drawn yet) leaves the last
     /// picture standing rather than blanking the popup.
     private func followTypingLoupe() async {
@@ -1117,7 +1178,7 @@ struct SessionView: View {
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
-            let centre = havePointer
+            let pointerPlace = havePointer
                 ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
                                                 y: CGFloat(y) / CGFloat(mac.screen.height)))
                 : loupeCentre
@@ -1125,28 +1186,37 @@ struct SessionView: View {
                 // The loupe must be visible while typing even before the Mac has
                 // reported a pointer; it then looks at the middle of the screen.
                 if !loupeKnown { loupeKnown = true }
-                let moved = havePointer && centre != loupeCentre
-                if havePointer { loupeKnown = true; if moved { loupeCentre = centre } }
+                // It stands still where it opened: the pointer's place read once, in the
+                // first ticks while the guest still shows its cursor, and held while the
+                // keyboard stays up. Typed text hides the cursor and the guest parks it
+                // at the screen's corner — following that word dragged the picture to
+                // 0, 0, away from the field being typed in.
+                let centre = loupeHome ?? pointerPlace
+                if loupeHome == nil { loupeHome = centre }
                 let drawn = henge_vm_gpu_frames()
-                if !havePicture || moved || drawn != frames {
+                if !havePicture || drawn != frames {
                     frames = drawn
                     // The loupe is drawn at the screen's own scale, so the region is
                     // sampled at that many pixels and stays sharp.
                     let width = max(1, Int((Self.loupeWidth(full: fullSize, aspect: mac.aspect) * displayScale).rounded()))
                     let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
-                    let region = CGRect(x: loupeCentre.x - Self.loupeShare.width / 2,
-                                        y: loupeCentre.y - Self.loupeShare.height / 2,
+                    let region = CGRect(x: centre.x - Self.loupeShare.width / 2,
+                                        y: centre.y - Self.loupeShare.height / 2,
                                         width: Self.loupeShare.width, height: Self.loupeShare.height)
                     // Off the main thread: the crop waits for the GPU's frame, and the
                     // keyboard must not wait with it.
                     let image = await Task.detached(priority: .userInitiated) {
-                        MacPreview.capture(region: region, width: width, height: height)
+                        MacPreview.capture(region: region, width: width, height: height, withCursor: false)
                     }.value
                     if let image {
                         loupeImage = UIImage(cgImage: image)
                         havePicture = true
                     }
                 }
+            } else {
+                // Between keyboards: keep the centre at the pointer's place, so the next
+                // loupe opens looking at what the pointer is over.
+                if havePointer { loupeKnown = true; loupeCentre = pointerPlace }
             }
             try? await Task.sleep(for: .milliseconds(33))
         }
@@ -1431,6 +1501,7 @@ struct SessionView: View {
         MdnsBridge.shared.start()
         MacPointer.apply()
         EngineTuning.apply()
+        EngineTuning.setTransCache(for: mac.id)
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM
         henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
@@ -1605,7 +1676,9 @@ struct SessionView: View {
         // Still starting: macOS has no apps to close and does not answer its power button
         // yet, so the press ends the Mac at once, with no question to answer.
         if !screenIn { finish(); return }
-        if state == 1 { confirmStop = true } else { close() }
+        if state == 1 {
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = true }
+        } else { close() }
     }
 
     /// Asks macOS to shut down with its virtual power button. macOS closes its apps and flushes
@@ -1617,7 +1690,9 @@ struct SessionView: View {
         guard state == 1, screenIn else { finish(); return }
         typing = false
         showDetails = false
-        confirmStop = false
+        // The prompt's own dismissal (the answer's button wrapped it); the same spring here
+        // for the paths that reach the state without the card up.
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
         zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
@@ -1689,7 +1764,8 @@ struct SessionView: View {
         pausing = true
         typing = false
         showDetails = false
-        confirmStop = false
+        // The prompt's own dismissal, as in shutDown.
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
         zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
@@ -1772,6 +1848,81 @@ struct SessionView: View {
         .frame(width: full.width, height: full.height)
         .transition(.opacity)
         .accessibilityIdentifier("shutting-down-mac")
+    }
+
+    /// The shut-down question, where it was asked: a card whose top edge starts just below
+    /// the pressed Shut down button — above it when there is no room under (the pill sits
+    /// at a screen's bottom edge upright) — where the confirmation dialog rose at the
+    /// screen's bottom, a window away from the hand that pressed it. A tap anywhere else
+    /// answers nothing: the question stays until it is answered or dismissed.
+    ///
+    /// The card is measured (`StopPromptHeightKey`) once it has drawn, so the under-the-
+    /// button test is right from the second opening on; a first opening assumes below, the
+    /// safe answer while nothing has been measured yet, and the entrance's fade covers the
+    /// single frame the measurement arrives in.
+    @ViewBuilder private func stopPrompt(_ layout: Layout) -> some View {
+        if confirmStop, let anchor = stopAnchor {
+            let width = min(layout.touch.width - 32, 320)
+            let belowTop = anchor.maxY + 10
+            let room = layout.touch.height - layout.insets.bottom - 8
+            let fitsBelow = stopPromptHeight <= 0 || belowTop + stopPromptHeight <= room
+            let top = fitsBelow ? belowTop : anchor.minY - 10 - stopPromptHeight
+            let left = min(max(anchor.midX - width / 2, layout.insets.leading + 12),
+                           layout.touch.width - layout.insets.trailing - width - 12)
+            ZStack(alignment: .topLeading) {
+                // The dim is what takes the taps that would have gone to the session (or
+                // to the pill's other tools) while the question is up — the way the
+                // confirmation dialog's shade did.
+                Color.black.opacity(0.25)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+                    }
+                    .transition(.opacity)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Shut down \(mac.name)?")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("macOS will shut down and save its own state, so the next start is clean. Henge asks before it turns the Mac off by force. Pausing saves the Mac as it is, to pick up where you left off.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Desk.dim)
+                    HStack(spacing: 10) {
+                        promptAction("Pause Instead", tint: .white, fill: .white.opacity(0.16)) { pauseTapped() }
+                        promptAction("Shut Down", tint: .white, fill: Desk.bad) { shutDown() }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(16)
+                .frame(width: width, alignment: .leading)
+                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
+                })
+                .offset(x: left, y: top)
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
+            }
+            .zIndex(2) // over the Touch Bar's shelf, whose own zIndex lifts it above the rows
+            .animation(reduceMotion ? nil : DeskMotion.panel, value: confirmStop)
+        }
+    }
+
+    /// One of the prompt's two equal buttons: the veil's capsule chrome, full width so the
+    /// pair splits the card evenly, the answer's own colour on the fill.
+    private func promptAction(_ label: String, tint: Color, fill: Color, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+            action()
+        } label: {
+            Text(label)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(fill, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("stop-prompt-\(label)")
     }
 
     private func finish() {

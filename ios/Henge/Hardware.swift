@@ -23,6 +23,18 @@ enum Device {
         return isPad ? 18 : 55
     }()
 
+    /// The device's full display in points, decided once at the launch beside the corner
+    /// radius: a window in Stage Manager is only its own share of the display, and resizing
+    /// it took the preview's corner scale with it, since the scale measured the picture
+    /// against the window's bounds. The screen's fixed coordinate space is the display's
+    /// own, whatever the window, Stage Manager and the orientation do to the bounds.
+    static let displaySize: CGSize = {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let screen = (scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first)?.screen
+            ?? UIScreen.main
+        return screen.fixedCoordinateSpace.bounds.size
+    }()
+
     /// A Mac's screen that fills this device on its side: 1920 wide, as tall as the shape asks. iPads and
     /// squarer phones (iPhone Duo, about 1.46:1) would get bars above and below at 16:9. Phones wider
     /// than 16:9 come out at 1920×1080, as before.

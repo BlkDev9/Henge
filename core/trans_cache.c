@@ -56,6 +56,7 @@ struct HvTransSpill {
     uint64_t slots;               /* a power of two */
     uint64_t at;                  /* where the next record goes */
     uint64_t sync_lo, sync_hi;    /* the record range written since the last msync */
+    uint64_t dirty;               /* written since the pages were last given back: the app's memory limit counts them */
     uint32_t stamp;
     int fd;
 };
@@ -497,14 +498,36 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
 
 /* Start the writeback of what this batch added. The header's page goes too: it names where the ring
    is, so a reopen after a kill does not append over records that are still named by their slots.
-   MS_ASYNC: this returns before the flash does, which is what a translation path needs. */
+   MS_ASYNC: this returns before the flash does, which is what a translation path needs.
+
+   Dirty pages of the mapping are what the app's memory limit counts (phys_footprint), and the app
+   sizes the spill in gigabytes: without giving them back the process's footprint climbs for the
+   whole session until iOS kills it, pausing and saving among the casualties. So once what has been
+   written since the last release is past the threshold, the range is written out (MS_SYNC -- the
+   readback must never see a torn record) and the pages are given back with MADV_DONTNEED; the next
+   hit of one faults it in from the file again. The records are written far more often than they are
+   read, and only the record region is given back: the directory is hit on every add and find.
+   HV_SPILL_RELEASE_MB=0 releases on every batch, which is how the tests read the path back. */
+static uint64_t spill_release_bytes(void) {
+    static int mb = -2;
+    if (mb == -2) mb = getenv("HV_SPILL_RELEASE_MB") ? atoi(getenv("HV_SPILL_RELEASE_MB")) : 64;
+    return (uint64_t)mb << 20;
+}
+
 static void spill_sync(HvTransCache *c) {
     struct HvTransSpill *s = c->spill;
     if (!s) return;
     msync(s->base, SPILL_HEADER, MS_ASYNC);
     if (s->sync_hi > s->sync_lo) {
         uintptr_t from = (uintptr_t)(s->base + s->sync_lo) & ~(uintptr_t)(SPILL_HEADER - 1);
-        msync((void *)from, (size_t)(s->base + s->sync_hi - (unsigned char *)from), MS_ASYNC);
+        size_t len = (size_t)(s->base + s->sync_hi - (unsigned char *)from);
+        msync((void *)from, len, MS_ASYNC);
+        s->dirty += len;
+        if (s->dirty >= spill_release_bytes() && (uint64_t)from >= s->base + s->data_off) {
+            msync((void *)from, len, MS_SYNC);
+            madvise((void *)from, len, MADV_DONTNEED);
+            s->dirty = 0;
+        }
         s->sync_lo = s->sync_hi = 0;
     }
 }

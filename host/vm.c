@@ -701,13 +701,16 @@ void hv_vm_prepare_cpu_thread(void) {
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
-/* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on. */
+/* iOS parks lower-class threads on efficiency cores readily, and with more vCPUs than
+   performance cores one of the guest's CPUs would land there: the class is what keeps every
+   CPU thread on the big cores (user interactive, the default since 2026-12-16; user initiated
+   before, which an env file had to raise). */
 void hv_vm_cpu_qos(void) {
     hv_vm_prepare_cpu_thread();
     /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
     const char *q = getenv("HV_QOS");
 #if TARGET_OS_IPHONE
-    qos_class_t c = QOS_CLASS_USER_INITIATED;
+    qos_class_t c = QOS_CLASS_USER_INTERACTIVE;
 #else
     qos_class_t c = QOS_CLASS_DEFAULT;
 #endif
@@ -1225,8 +1228,8 @@ int hv_vm_snapshot(uint8_t *bgra, int width, int height) {
     return hv_pvg_lite_snapshot(pvg, bgra, (uint32_t)width, (uint32_t)height);
 }
 
-int hv_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share) {
+int hv_vm_snapshot_region(uint8_t *bgra, int width, int height, double x, double y, double width_share, double height_share, int with_cursor) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg || width <= 0 || height <= 0) return -1;
-    return hv_pvg_lite_snapshot_region(pvg, bgra, (uint32_t)width, (uint32_t)height, x, y, width_share, height_share);
+    return hv_pvg_lite_snapshot_region(pvg, bgra, (uint32_t)width, (uint32_t)height, x, y, width_share, height_share, with_cursor);
 }

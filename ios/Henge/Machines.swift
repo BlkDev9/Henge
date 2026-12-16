@@ -472,6 +472,11 @@ final class Machines: ObservableObject {
 
     func delete(_ id: UUID) {
         try? FileManager.default.removeItem(at: Self.directory(for: id))
+        // Its translation cache too (EngineTuning.setTransCache): two files in Documents/caches.
+        let caches = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("caches", isDirectory: true)
+        try? FileManager.default.removeItem(at: caches.appendingPathComponent(id.uuidString + ".cache"))
+        try? FileManager.default.removeItem(at: caches.appendingPathComponent(id.uuidString + ".cache.spill"))
         all.removeAll { $0.id == id }
         save()
     }

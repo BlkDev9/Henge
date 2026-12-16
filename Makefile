@@ -1,21 +1,26 @@
 # Light build: one clang call per file, no parallel jobs needed.
 CC = clang
-CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
+# -mcpu=apple-a14: the app's floor is A14/M1 (JIT and entitlements), and the ISA is the
+# same Apple v8.5 core family from there on. Schedules the engine's own C code (refills,
+# helpers, slow memop) for the big Apple cores; the JIT'd guest code is emitted, not compiled.
+CFLAGS = -std=c11 -Wall -Wextra -O3 -g -mcpu=apple-a14 -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/amx.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
        $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o $(B)/trans_cache.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_surface.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/serial.o $(B)/platform.o $(B)/bdif.o $(B)/pcie.o \
-      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
+      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o \
+      $(B)/vtdec.o $(B)/vtdec_decode.o
 ENGINE = $(CORE) $(HOST)
-METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
+METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers \
+             -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
           $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
           $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
-          $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram
+          $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram $(B)/test_vtdec
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -87,7 +92,7 @@ $(B)/share.o: host/share.c host/share.h host/native_touch.h
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/kwindow_probe.o $(B)/native_touch.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/kwindow_probe.o $(B)/native_touch.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
-	    -framework AppKit -framework QuartzCore -o $@
+	    -framework AppKit -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
 
 # mmu.c: no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
 $(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
@@ -177,6 +182,9 @@ $(B)/test_trans_cache: tests/test_trans_cache.c core/trans_cache.c core/trans_ca
 # The failed-boot record in a Mac's NVRAM (auxiliary.bin's "3VVN" store), on a crafted image (no machine needed).
 $(B)/test_aux_nvram: tests/test_aux_nvram.c host/diskgrow.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tests/test_aux_nvram.c host/diskgrow.c -o $@
+# The host's hardware video decoder (VideoToolbox): a frame encoded here, decoded back through the engine.
+$(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h | $(B)
+	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
@@ -211,7 +219,7 @@ IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/dep
 # ios/compat/include (the app targets get the same path from ios/project.yml). The engine's C is fine
 # either way; tl/'s Objective-C and devices/pvg_metal.m are not.
 IOS_COMPAT = -I$(CURDIR)/ios/compat/include
-IOS_CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp $(IOS_COMPAT)
+IOS_CFLAGS = -std=c11 -Wall -Wextra -O3 -g -mcpu=apple-a14 -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp $(IOS_COMPAT)
 IB ?= $(if $(filter iphonesimulator,$(IOS_SDK_NAME)),build/ios-sim,build/ios)
 IOS_STUBS ?= 0
 IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/legacy_vmm.c host/legacy_vmm_policy.c host/snapshot.c host/dt_fixup.c host/net_wait.c host/dns_proxy.c host/share.c host/native_touch.c host/audio_mac.c host/hvsparse.c host/diskgrow.c host/usb_host.c \

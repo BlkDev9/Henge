@@ -393,7 +393,7 @@ private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.quit.defaultsKey) private var quit = false
     @AppStorage(HardwareShortcutMapper.Shortcut.spotlight.defaultsKey) private var spotlight = false
     @AppStorage(KeyboardLayout.key) private var layoutRaw = KeyboardLayout.automatic.rawValue
-    @AppStorage(TouchBarRelay.settingKey) private var touchBar = false
+    @AppStorage(TouchBarRelay.settingKey) private var touchBar = TouchBarRelay.defaultOn
 
     var body: some View {
         ScrollView {
@@ -420,7 +420,7 @@ private struct KeyboardSettingsView: View {
                         .font(.system(size: 16))
                         .settingsRow()
                     SettingsDivider()
-                    SettingsNote("Off by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge — its Control Strip and the focused app's controls — over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
+                    SettingsNote("On by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge — its Control Strip and the focused app's controls — over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
                 }
                 .deskCard()
                 DeskHeading("Shortcuts")

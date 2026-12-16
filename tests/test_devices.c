@@ -873,6 +873,39 @@ static void test_virtio_balloon(void) {
     check("anonymous: madvise did not fail", a->failed, 0);
 }
 
+/* The video decoder's device (HV_VTDEC): Apple's PCI ID (106b:1a03), a virtio device whose
+   probe logs what the driver reads and writes, and completes the elements offered to it with no
+   bytes written, raising its interrupt. */
+static void test_virtio_vtdec(void) {
+    int slot = (int)find_slot(0x106b, 0x1a03, 0);
+    check("video decoder enumerated (HV_VTDEC)", slot >= 0 && slot < 32, 1);
+    if (slot < 0 || slot >= 32 || !board.vtdec) return;
+    HvVtdec *d = board.vtdec;
+    uint64_t bar = VMAPPLE_PCIE_MMIO + 0x600000;
+    uint64_t ring = VMAPPLE_MEM + 0x1c00000;
+    uint64_t buf = VMAPPLE_MEM + 0x1e00000;
+    setup_virtio(slot, bar, ring);
+    check("vtdec config starts zero", rd32(bar + 0x2000), 0);
+    check("vtdec counted the config read", d->reads, 1);
+    check("vtdec keeps a config write", (wr32(bar + 0x2000 + 8, 7), rd32(bar + 0x2000 + 8)), 7);
+    check("vtdec counted the config write", d->writes, 1);
+    for (int i = 0; i < 32; i++) ram(buf)[i] = (uint8_t)(0x40 + i);
+    put_desc(ring, 0, buf, 32, 0, 0);
+    offer(ring, 0);
+    rd8(bar + 0x1000);
+    wr16(bar + 0x3000, 0);
+    check("vtdec probe takes the message", used_idx(ring), 1);
+    check("vtdec probe writes nothing back", rd32(ring + 0x2000 + 8), 0);
+    check("vtdec probe raises its interrupt", rd8(bar + 0x1000) & 1, 1);
+    check("vtdec probe counts the notify", d->notifies, 1);
+    /* a buffer the driver offers as writable (host -> guest) is taken and left alone too */
+    put_desc(ring, 1, buf + 0x1000, 64, 2, 0);
+    offer(ring, 1);
+    wr16(bar + 0x3000, 0);
+    check("vtdec probe takes a writable buffer", used_idx(ring), 2);
+    check("vtdec probe leaves it untouched", ram(buf + 0x1000)[0], 0);
+}
+
 /* FIPS-197 appendix C.1: AES-128, key 000102..0f, plaintext 00112233..ff. */
 static void test_aes(void) {
     const uint64_t fifo = VMAPPLE_AES_1 + 0x200, src = VMAPPLE_MEM + 0x500000, dst = src + 0x100;
@@ -1159,6 +1192,7 @@ int main(void) {
     char ram_path[1024];
     snprintf(ram_path, sizeof ram_path, "%s/hv-test-ram", work_dir());
     setenv("HV_BALLOON", "0", 1);
+    hv_knob[HV_K_VTDEC] = 1; /* the video decoder's device (the knob is read at hv_machine_init) */
     setenv("HV_RAM_FILE", ram_path, 1);
     setenv("HV_RAM_NO_LEDGER", "1", 1);
     setenv("HV_RAM_NO_PREFAULT", "1", 1);
@@ -1175,6 +1209,7 @@ int main(void) {
     test_virtio_net();
     test_mouse_report();
     test_virtio_balloon();
+    test_virtio_vtdec();
     test_aes();
     test_qos_policy();
     /* MSI frame: valid type register, doorbell pends the INTID */

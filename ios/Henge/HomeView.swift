@@ -823,9 +823,11 @@ private struct MacHero: View {
             }
         }
         .padding(14)
-        // The card's top corner, concentric with the picture it holds: the picture's own corner
-        // plus these 14 points. Only the top; its bottom keeps the list card's own radius.
-        .deskCard(top: PreviewBezel.heroCardCorner, bottom: 30)
+        // The card's top corner, concentric with the picture it holds: read off the card's own
+        // width as it lays out (`deskCard(topInset:)`), the picture's own corner plus the 14
+        // points of padding — so a window resized under Stage Manager keeps the two matched.
+        // Only the top; its bottom keeps the list card's own radius.
+        .deskCard(topInset: 14, bottom: 30)
     }
 
     /// One Mac's title row, as the hero draws it: name and the chevron into its settings.

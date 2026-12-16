@@ -190,6 +190,53 @@ display identity switch on (in the app's machine settings, on by default;
 `HvVmConfig.omit_display_identity` / `hv_dt_fixup_set_display_identity()`). Resolution, the
 selected mode and the display page are untouched.
 
+## Video
+
+macOS 27 plays its full-screen backgrounds (HEVC) and other video in software in a VM:
+VideoToolbox finds no hardware decoder and decodes on the CPU. An arm64 guest has Apple's
+paravirtual path for video instead, and Henge has no device for it yet.
+
+`VideoToolboxParavirtualizationSupport.framework` (private, in macOS and iOS) is the guest's
+side of that path. It looks for the IOKit service `AppleVideoToolboxParavirtualizationDriver`
+— the guest kext `/System/Library/Extensions/AppleVideoToolboxParavirtualization.kext`, which
+binds only to Apple's PCI device `106b:1a03` — and opens its user client, whose five selectors
+are (reversed in reims-vgpu's `reims-vgpu-video` docs): 0 sizes the message buffer (at most
+10 MiB) and returns its capacity and the user addresses of the message buffer and of the
+host-message queue (an IOSharedDataQueue the kext maps into the process); 1 and 2 register and
+deregister a 16-byte session UUID; 3 sends the buffer's first `length` bytes, lending the
+host the IOSurfaces of up to five IDs, and returns the host's status; 4 moves host messages
+kept while the queue was full into the queue. Where that service opens, the guest's
+VideoToolbox counts itself as running in a guest: it asks the host for its decoders and
+encoders (`decs`, `dcap`, `encs`), registers each as `paravirtualized:<ID>`, and runs every
+H.264, HEVC (or VP9) decode session as `vtpv` messages to the host (`+dec`, `dsta`, `Dbuf`,
+`dfrm`, `Demt`, `dfin`, `-dec`, `-uui`, `Bye!`, `rels`), property lists carrying format
+descriptions and sample buffers (`reims-vgpu-video`'s `paravirt` module is an open
+implementation of the host's side). Apple's VMs carry those messages over a virtio device of
+their own: like Apple's virtio-blk (`106b:1a00`) and virtio-USB (`106b:1a01`), it takes
+virtio device type 0 and the driver matches its PCI ID alone. Its queues, its device config
+and how a message lies in a queue are not documented yet.
+
+`HV_VTDEC` (Engine settings › Video, off) adds the device as a probe (`devices/vtdec.c`): a
+virtio device at `106b:1a03` with 256 bytes of device config (zeros unless
+`HV_VTDEC_CONFIG="offset=value,..."`), 2 queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits
+(`HV_VTDEC_FEATURES`) and the video class (`0x040000`). `HV_VTDEC_LOG` (or the machine's log
+level 2) logs every device config read and write, every queue notification, and each element
+offered: its segments and the first bytes it holds. The probe completes every element with
+no bytes written and raises its interrupt, so the guest's own driver says what it expects of
+the transport, and the queues keep going.
+
+`devices/vtdec_decode.c` is the host's decoder engine, ready for the message layer: it takes
+a stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access
+unit (start codes 00 00 01, parameter sets ahead of the picture), makes one
+`VTDecompressionSession` per stream with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`
+so a host without the hardware decoder fails instead of decoding in software, decodes
+synchronously and copies the picture out as 8-bit BGRA. `tests/test_vtdec.c` encodes a frame
+with VideoToolbox's encoder on the host, builds its Annex B access unit, and decodes it back
+through the engine in both codecs, checking the picture's two halves; a host with no hardware
+H.264 decoder, or whose VideoToolbox services cannot start (as on the build Mac used here,
+where both the encoder's and the decoder's sessions fail to open), skips it. Until the transport
+is known the knob does not decode for the Mac yet.
+
 ## The trackpad
 
 The device's screen is the Mac's trackpad. It is presented to the guest as a

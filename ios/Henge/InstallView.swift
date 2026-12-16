@@ -23,6 +23,11 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    /// The figure's symbol under a finger: it lifts and holds while the finger is down
+    /// (the pill icons' press, on a symbol that does no work), and the lift's end plays
+    /// its bounce. Aesthetic only.
+    @State private var symbolDown = false
+    @State private var symbolLifts = 0
     /// Apple's newest restore image, from its catalog (mesu.apple.com): the list ends with
     /// it when it is not one of the builds already listed.
     @State private var latestRelease: MacOSRelease?
@@ -356,32 +361,60 @@ struct InstallView: View {
         }
     }
 
-    /// The symbol beside the big percent: the current stage's own, so the figure and the
-    /// step list below it name the same work.
+    /// The symbol beside the big percent: the work being done right now, not only the stage
+    /// it sits in. The restore goes back and forth over writing and checking for several
+    /// rounds, and the Finish stage holds the firmware, the system files and the last wait
+    /// as its own phases — each with its own icon, where one stage icon named them all. The
+    /// steps list below keeps its five names; the figure's icon follows the phase in them.
     private var stageSymbol: String {
-        switch stage {
-        case 0: return "arrow.down.circle.fill"   // Download
-        case 1: return "power.circle.fill"        // Start installer
-        case 2: return "internaldrive.fill"       // Write macOS
-        case 3: return "checkmark.shield.fill"    // Check macOS
-        default: return "flag.checkered"          // Finish
+        switch installer.phase {
+        case .downloading: return "arrow.down.circle.fill"
+        case .preparing: return "power.circle.fill"
+        default:
+            switch installer.step {
+            case 0, 1: return "power.circle.fill"    // Start installer
+            case 2: return "internaldrive.fill"      // Write macOS
+            case 3: return "checkmark.shield.fill"   // Check macOS
+            case 4: return "cpu.fill"                // Installing firmware
+            case 6, 7: return "shippingbox.fill"     // Installing system files
+            default: return "flag.checkered"         // Finish
+            }
         }
+    }
+
+    /// The waiting wheel's angle after `t` seconds of turning: the plain spin's own speed
+    /// (a turn in 1.4) for two seconds, slowed to about two fifths — moving, never stopped —
+    /// for the two after, then back to normal, over and over. Each four-second period turns
+    /// exactly twice, so the seam where one loop hands to the next is invisible.
+    private static func wheelAngle(_ t: TimeInterval) -> Double {
+        let fast = 360 / 1.4
+        let slow = 360 - fast
+        let u = max(t, 0).truncatingRemainder(dividingBy: 4)
+        let turned = u < 2 ? u * fast : 2 * fast + (u - 2) * slow
+        return turned.truncatingRemainder(dividingBy: 360)
     }
 
     /// The mark at the end of a step's row: a tick once the step is behind, a turning
     /// indicator while it is the stage, nothing ahead. On iOS 18 and later it is one symbol
     /// whose name changes, so the spinner gives way to the tick by the symbol replace rather
-    /// than one view leaving as the next arrives, and turns by the rotate effect. iOS 17 has
-    /// neither (rotate is iOS 18's), so there it is the tick and the wheel as they were.
+    /// than one view leaving as the next arrives. The turn is the view's own, driven by the
+    /// timeline: it breathes — normal speed for two seconds, slowed (never stopped) for two
+    /// more, back to normal, over and over — where the rotate effect's repeating kept
+    /// stopping between turns and a flat repeatForever ran like a metronome. iOS 17 has
+    /// neither, so there it is the tick and the system's own spinner as they were.
     @ViewBuilder private func stepMark(_ i: Int) -> some View {
         if #available(iOS 18.0, *) {
             if i <= stage {
-                Image(systemName: i < stage ? "checkmark" : "progress.indicator")
-                    .font(.system(size: 15, weight: i < stage ? .bold : .regular))
-                    .foregroundStyle(i < stage ? Desk.good : Desk.dim)
-                    .symbolEffect(.rotate, options: .repeating, isActive: i == stage && !reduceMotion)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                    .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+                                        paused: i != stage || reduceMotion)) { wheel in
+                    Image(systemName: i < stage ? "checkmark" : "progress.indicator")
+                        .font(.system(size: 15, weight: i < stage ? .bold : .regular))
+                        .foregroundStyle(i < stage ? Desk.good : Desk.dim)
+                        .rotationEffect(.degrees(i < stage || reduceMotion ? 0
+                                                 : Self.wheelAngle(wheel.date.timeIntervalSinceNow)))
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+                }
             }
         } else if i < stage {
             Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Desk.good)
@@ -411,11 +444,27 @@ struct InstallView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     // The stage's symbol, at the percent's own size and on its baseline.
+                    // The pill icons' touch, on this figure's own symbol: it lifts and
+                    // holds while the finger is down, and bounces once at the lift —
+                    // purely for the feel of it, the icon does nothing else. A gesture
+                    // and not a button, so the baseline with the percent stays put.
                     Image(systemName: stageSymbol)
                         .font(.system(size: 66, weight: .semibold))
                         .foregroundStyle(Desk.accentLight)
+                        .offset(y: symbolDown ? -4 : 0)
+                        .animation(reduceMotion ? nil : DeskMotion.press, value: symbolDown)
+                        .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? 0 : symbolLifts)
                         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                        .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
+                        .animation(reduceMotion ? nil : DeskMotion.press, value: stageSymbol)
+                        .onLongPressGesture(minimumDuration: .infinity, pressing: { down in
+                            guard !reduceMotion else { return }
+                            if down {
+                                symbolDown = true
+                            } else {
+                                symbolDown = false
+                                symbolLifts += 1
+                            }
+                        }, perform: {})
                     // The figure rolls to its new value instead of cutting to it.
                     Text(percentText)
                         .font(.system(size: 66, weight: .bold))

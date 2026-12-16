@@ -7,9 +7,15 @@ Mac it waits for a path, because there is no one directory a bench's cache belon
 
 ## Turning it on
 
-In the app nothing needs doing: `ios/Henge/EngineTuning.swift` sets `HV_TRANS_CACHE` to
-`Documents/tmp.cache` on every start. A line in `henge-env.txt` still comes last, and an empty value
-turns it off:
+In the app nothing needs doing, and the cache is each Mac's own: `EngineTuning.setTransCache`
+(SessionView.run and the installer, after `apply()`) sets `HV_TRANS_CACHE` to
+`Documents/caches/<machine id>.cache` before that Mac starts, and what making room drops is kept
+beside it at the same name plus `.spill`. Two guests then keep their warm caches however often the
+other runs in between — the one shared `tmp.cache` the releases before per-machine ones used made
+the last guest's plans evict the earlier one's. A machine's cache files go with it when the machine
+is deleted. A line in `henge-env.txt` still comes last (it is read after every choice in `apply()`,
+and `setTransCache` leaves the variable alone when it is already set), and an empty value turns it
+off:
 
 ```
 HV_TRANS_CACHE=
