@@ -144,18 +144,22 @@ Every change keeps its original author in the git history.
 - **Off, again.** `aabd75f` made it the default on the strength of the Mac bench
   (25 rounds, median JIT/native: `bench_loop` 1.99x -> 1.20x, `bench_dispatch`
   1.06x -> 0.94x, `bench_mem` 2.14x -> 1.93x, `bench_calls` unchanged) and of
-  `make test` -- but the knob had been off since it was written, so that was the
-  first time the translated loop shape ran outside the test programs, and macOS
+  `make test` -- but the knob had been off since `c3de8d6` wrote it, so that was
+  the first time the hoisted loop shape ran outside the test programs, and macOS
   27 panics in the guest during boot with it on (27 boots again with
   `HV_HOIST_CHECK=0`; all 19 test suites pass either way, so what the tests
   cover is not what a boot runs). `core/machine.c` defaults it to 0 and the
-  app's switch shows it off, so nothing sets it back on by accident -- the app
-  writes every knob it shows on every apply, which is how it was reaching the
-  engine as `1` even before the C default changed.
+  app's switch shows it off. The app is what matters here: it writes every knob
+  it shows on every apply, so `defaultOn` in `EngineTuning` is what a Mac start
+  really gets, and the C default only decides the tests and the command line.
+  Both say off now, so nothing sets it back on by accident.
 - Turning it back on needs the panic understood first: a `HV_HOIST_CHECK=1` boot
   with the guest's panic text (the pvpanic dump names the faulting guest PC) says
   whether it is the loop's own re-entry or something the hoisted cold path left
-  behind.
+  behind. The reading to start from: the hoisted test replaces the exit's own,
+  so the two places that no longer test `exit_req` are the block's fall-through
+  exit and the exit to the branch target, and the re-test in the cold path is a
+  second copy of a branch that already ran in the hot part.
 
 ### The device-tree fixup waits for iBoot to finalize before moving the tree, and the length it publishes is 32 bits
 - iBoot writes `boot_args` (naming the tree) before it finalizes the tree, and its
