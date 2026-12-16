@@ -16,7 +16,12 @@ DECLARE_PROGRAM(pstate_bits);
 DECLARE_PROGRAM(pac);
 DECLARE_PROGRAM(hop);
 DECLARE_PROGRAM(xpage);
+DECLARE_PROGRAM(hoistkick);
 extern const char jit_programs_begin[], jit_programs_finish[];
+
+/* run_jit's setup: x0 names the CPU the run will use, for the store the
+   hoistkick program makes into exit_req. */
+static void hv_self_name(HvCpu *cpu) { cpu->x[0] = (uint64_t)(uintptr_t)cpu; }
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(arith),   TEST_PROGRAM(loop),   TEST_PROGRAM(condbr),
@@ -350,6 +355,38 @@ int main(void) {
         }
     }
     failed += test_chain_stubs(&m, sp);
+    /* The hoisted loop exit's asked side (HV_HOIST_CHECK): the guest sets
+       exit_req itself, mid-block, before its backward branch, so the JIT runs
+       the hoisted check's cold path (re-test, then out at the branch's target
+       or fall-through) while the native run just writes the word. The two runs
+       see different HvCpu addresses in x0, which the program zeroes at the end.
+       The CPU under test is guest RAM for the store to reach. */
+    {
+        static const TestProgram hk = TEST_PROGRAM(hoistkick);
+        static HvCpu init, native, *jit;
+        static HvCpu *ncpu;
+        jit = aligned_alloc(_Alignof(HvCpu), sizeof(HvCpu));
+        ncpu = aligned_alloc(_Alignof(HvCpu), sizeof(HvCpu));
+        if (!jit || !ncpu) return 1;
+        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit, sizeof(HvCpu), jit, 0);
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 77, sp);
+        /* Native: x0 names the native run's CPU, so the store lands somewhere harmless. */
+        memset(ncpu, 0, sizeof *ncpu);
+        *ncpu = init;
+        ncpu->x[0] = (uint64_t)(uintptr_t)ncpu;
+        hv_native_run(ncpu, hk.native);
+        int bad = run_jit(&m, &hk, &init, jit, hv_self_name);
+        if (!bad) {
+            jit->x[0] = ncpu->x[0]; /* the runs' only intended difference */
+            bad = compare_cpus("hoistkick", ncpu, jit);
+        }
+        if (bad) printf("  hoistkick: the asked cold side went wrong\n");
+        printf("%-12s       : %s\n", "hoistkick", bad ? "FAIL" : "ok");
+        failed += bad != 0;
+        free(jit);
+        free(ncpu);
+    }
     /* PAC: compare against the inputs, with canonical pointers in the registers. */
     {
         static HvCpu init, jit;

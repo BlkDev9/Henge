@@ -20,6 +20,10 @@ import UIKit
     }
 
     @Published private(set) var strip: Strip?
+    /// The last strip ever taken, kept after `strip` goes: its shape is what the guest's
+    /// Touch Bar really is, so the waiting strip stands as tall as the bar before the
+    /// first frame of a boot arrives (a Mac's DFR is not always the 2170 x 60 guess).
+    private(set) var lastStrip: Strip?
     /// Whether the guest has been asked for the Touch Bar (a Mac runs with the switch on).
     private var wanted = false
     private var poller: Task<Void, Never>?
@@ -27,7 +31,7 @@ import UIKit
     /// redrawn: most polls find nothing new at all.
     private var last: Data?
     /// Whether the waiting strip has had its say this boot (once only): it is set when its
-    /// three seconds are over and it has closed, never as it appears — the shelf is drawn
+    /// five seconds are over and it has closed, never as it appears — the shelf is drawn
     /// again while the notice is up (the keyboard's own inset as it rises, the loupe's
     /// picture), and a flag set at the strip's first appearance took the waiting strip
     /// away before the first frame showed it. Deliberately not published: setting it must
@@ -76,7 +80,9 @@ import UIKit
         free(p)
         guard data != last, let image = UIImage(data: data) else { return }
         last = data
-        strip = Strip(image: image, width: Int(w), height: Int(h))
+        let strip = Strip(image: image, width: Int(w), height: Int(h))
+        lastStrip = strip
+        self.strip = strip
     }
 }
 
@@ -121,8 +127,8 @@ struct TouchBarStrip: View {
 
 /// The strip's place while the guest has not sent one: black, the shape of the Touch Bar,
 /// with an info sign and the line that says what is waited for. It shows once a boot for
-/// three seconds; then the line blurs away by the page titles' own swap (`deskTitle`) and
-/// the strip closes upward out of the way, until a real strip arrives and takes its place.
+/// five seconds; then the line blurs away by the page titles' own swap (`deskTitle`) and
+/// the strip closes downward out of the way, until a real strip arrives and takes its place.
 struct TouchBarWaitingStrip: View {
     let onShown: () -> Void
     @State private var line = true
@@ -147,11 +153,11 @@ struct TouchBarWaitingStrip: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        // Closing upward, from its top edge: the bottom rises to meet it, the way the strip
-        // would roll back up above the keyboard.
-        .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .top)
+        // Closing downward, from its top edge: the top drops to meet the bottom, the way the
+        // strip would sink back behind the keyboard.
+        .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .bottom)
         .task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.appear) {
                 line = false
@@ -178,11 +184,11 @@ struct TouchBarShelf: View {
     let keyboard: CGFloat
     @ObservedObject private var relay = TouchBarRelay.shared
 
-    /// The strip's height for a window `full` across: the Touch Bar's own 2170 x 60 shape
-    /// (a strip the helper sent is sized to the frame it named), at least 26 points so its
-    /// line stays legible. The typing loupe leaves the strip its place (SessionView's
-    /// `loupeRoom`).
-    static func height(full: CGSize, strip: TouchBarRelay.Strip? = nil) -> CGFloat {
+    /// The strip's height for a window `full` across: the Touch Bar's own shape — a strip the
+    /// helper sent is sized to the frame it named, the waiting strip takes the last one seen
+    /// (a Mac's DFR need not be 2170 x 60) — at least 26 points so its line stays legible.
+    /// The typing loupe leaves the strip its place (SessionView's `loupeRoom`).
+    static func height(full: CGSize, strip: TouchBarRelay.Strip?) -> CGFloat {
         let width = full.width - 16
         if let strip { return max(width * CGFloat(strip.height) / CGFloat(max(strip.width, 1)), 26) }
         return max(width * 60 / 2170, 26)
@@ -194,7 +200,7 @@ struct TouchBarShelf: View {
             placed(TouchBarStrip(strip: strip), width: width, height: Self.height(full: full, strip: strip))
         } else if !relay.noticeShown {
             placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }), width: width,
-                   height: Self.height(full: full))
+                   height: Self.height(full: full, strip: relay.strip ?? relay.lastStrip))
         }
     }
 

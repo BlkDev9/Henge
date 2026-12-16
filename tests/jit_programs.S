@@ -294,6 +294,22 @@ _xpage_back:
     mov x30, x9
 END xpage
 
+// A loop whose body asks the engine to leave (exit_req) before its backward
+// branch, every iteration: HV_HOIST_CHECK moves that branch's exit_req test to
+// the hoisted one, and this is the only thing that runs its asked cold side.
+// x0 names the HvCpu to poke (test_jit.c sets it per run); the store goes to
+// its exit_req field (0x3c0). The count in x2 ends the loop, and x0 is zeroed
+// so the two runs' different pointers never reach the comparison.
+PROGRAM hoistkick
+    mov x2, #30
+    mov w4, #1
+1:  subs x2, x2, #1
+    str w4, [x0, #960]
+    b.ne 1b
+    mov x0, #0
+    mov x4, #0
+END hoistkick
+
     .p2align 14
 _xpage_far_fn:
     add x0, x0, #7

@@ -1061,7 +1061,9 @@ struct SessionView: View {
     /// strip when the shelf is up — the loupe stands clear of the strip instead of over
     /// it, and centres in what is left.
     private func loupeRoom(_ layout: Layout) -> CGRect {
-        let bar = typing && touchBarOn ? TouchBarShelf.height(full: layout.touch.size) + 8 : 0
+        let relay = TouchBarRelay.shared
+        let bar = typing && touchBarOn
+            ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + 8 : 0
         return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
                       height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))
     }

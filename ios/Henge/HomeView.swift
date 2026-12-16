@@ -218,7 +218,7 @@ struct HomeView: View {
                         // This measure is that row's, the only one there is.
                         if var flight = flying, !flight.flying, flight.from.id == id {
                             flight.rowTo = CGRect(x: frame.minX, y: frame.minY,
-                                                  width: 44, height: 44 / flight.from.aspect)
+                                                  width: 44, height: PreviewBezel.height(for: 44, aspect: flight.from.aspect))
                             flying = flight
                         }
                     }
@@ -384,7 +384,7 @@ struct HomeView: View {
                                 // `Desk.raised`: at 0.75 it read as barely there at all.
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .fill(Desk.raised)
-                                    .frame(width: 44, height: 44 / other.aspect)
+                                    .frame(width: 44, height: PreviewBezel.height(for: 44, aspect: other.aspect))
                                 // The row's own picture, as it is at rest: the grey slot
                                 // behind it only shows while this Mac's picture is away
                                 // flying (see `rowPicture`).
@@ -411,7 +411,8 @@ struct HomeView: View {
                         .padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(MinimizedMacStyle())
+                    .buttonStyle(MinimizedMacStyle(top: other.id == rest.first?.id,
+                                               bottom: other.id == rest.last?.id))
                     // No transition on the row. A transition covers the row's whole
                     // subtree, so the `deskTitle` one that sat here blurred the row's
                     // *picture* along with its words — and a picture is exactly what a
@@ -419,17 +420,13 @@ struct HomeView: View {
                     // driven by the flight's progress and animated on the flight's own
                     // curve by the modifier), which is the only part of a row that should
                     // move; the picture, the slot and the chevron simply arrive.
-                    if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
+                    // Each row brings its own card surface and outline (`MinimizedMacStyle`),
+                    // so the whole row — corner radius and hairline with it — gives way under
+                    // the hand instead of standing on a card that cannot; the shapes meet at
+                    // their square edges between rows, and the outer corners round the top and
+                    // bottom rows.
                 }
             }
-            // The rows bring their own card surface (`MinimizedMacStyle`), so the whole row
-            // shrinks under the hand instead of standing on a card that cannot give way for
-            // one row: clipped to the card's corners, the top and bottom rows round with the
-            // card instead of squaring its corners off. The hairline edge is drawn outside
-            // the clip and no background sits behind the rows — each row brings `Desk.card`
-            // itself, together with its pressed grey.
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         }
     }
 
@@ -492,12 +489,12 @@ struct HomeView: View {
     /// empty for the while. At rest it is simply the Mac's saved picture, as it always was.
     @ViewBuilder private func rowPicture(_ mac: VirtualMac) -> some View {
         if let flight = flying, flight.from.id == mac.id {
-            if landed { switchPicture(mac, image: flight.outgoingImage, width: 44, height: 44 / mac.aspect) }
+            if landed { switchPicture(mac, image: flight.outgoingImage, width: 44, height: PreviewBezel.height(for: 44, aspect: mac.aspect)) }
         } else if let flight = flying, flight.to.id == mac.id {
-            if !flight.flying { switchPicture(mac, image: flight.incomingImage, width: 44, height: 44 / mac.aspect) }
+            if !flight.flying { switchPicture(mac, image: flight.incomingImage, width: 44, height: PreviewBezel.height(for: 44, aspect: mac.aspect)) }
         } else {
             switchPicture(mac, image: UIImage(contentsOfFile: MacPreview.file(for: mac).path),
-                          width: 44, height: 44 / mac.aspect)
+                          width: 44, height: PreviewBezel.height(for: 44, aspect: mac.aspect))
         }
     }
 
@@ -536,7 +533,7 @@ struct HomeView: View {
         // the pressed Mac's, and the row the outgoing picture lands in is the one born for
         // `shown` at the tap — measured again before the flight runs, below.
         let heroTo = CGRect(x: hero.minX, y: hero.minY,
-                            width: hero.width, height: hero.width / other.aspect)
+                            width: hero.width, height: PreviewBezel.height(for: hero.width, aspect: other.aspect))
         let flight = SwitchFlight(
             from: shown, to: other,
             heroFrom: hero, heroTo: heroTo,
@@ -565,10 +562,10 @@ struct HomeView: View {
             // still runs once, to these targets.
             if let settled = rowFrames[shown.id] {
                 flying?.rowTo = CGRect(x: settled.minX, y: settled.minY,
-                                       width: 44, height: 44 / shown.aspect)
+                                       width: 44, height: PreviewBezel.height(for: 44, aspect: shown.aspect))
             }
             flying?.heroTo = CGRect(x: hero.minX, y: hero.minY,
-                                    width: hero.width, height: hero.width / other.aspect)
+                                    width: hero.width, height: PreviewBezel.height(for: hero.width, aspect: other.aspect))
             withAnimation(DeskMotion.switchFly) {
                 flying?.flying = true
                 flying?.swapProgress = 1
@@ -664,26 +661,36 @@ struct HomeView: View {
             .transition(.identity)
     }
 
-    /// A Mac's picture at a size, with the row's own corners or the hero's, as it flies.
+    /// A Mac's picture at a size, with the row's own corners or the hero's, as it flies: the
+    /// picture is the screen inside the frame's bezel, scaled to the inner size and clipped
+    /// to the inner corner — its whole face kept inside the thick bezel, the hairline round
+    /// the outer edge, and the frame's own outline and corner the device's.
     private func switchPicture(_ mac: VirtualMac, image: UIImage?, width: CGFloat, height: CGFloat) -> some View {
         let heroSize = width > 100
+        let band = PreviewBezel.width(for: width)
+        let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
         return ZStack {
-            Desk.raised.opacity(0.5)
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: heroSize ? 46 : 15, weight: .light))
-                    .foregroundStyle(Desk.faint)
+            Color.black
+            ZStack {
+                Desk.raised.opacity(0.5)
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .font(.system(size: heroSize ? 46 : 15, weight: .light))
+                        .foregroundStyle(Desk.faint)
+                }
             }
+            .frame(width: width - 2 * band, height: height - 2 * band)
+            .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
         }
         .frame(width: width, height: height)
-        // The device's own corner at this picture's width, and the black band inside it: the row
+        // The device's own corner at this frame's width, and the black band inside it: the row
         // thumbnail, the picture flying between a row and the hero, and the hero at rest all wear
         // the one shape, and its corner is the device's at whatever size they are drawn.
         .clipShape(PreviewShape())
         .previewBezel()
-        .overlay(PreviewShape().stroke(Desk.hairline, lineWidth: 0.5))
+        .overlay(PreviewShape().strokeBorder(Desk.hairline, lineWidth: 0.5))
         .accessibilityHidden(true)
     }
 }
@@ -852,7 +859,7 @@ private struct MacHero: View {
             // `Desk.raised` at 0.75: at half strength it read as barely there at all.
             PreviewShape()
                 .fill(Desk.raised.opacity(0.75))
-                .aspectRatio(mac.aspect, contentMode: .fit)
+                .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
                 .background {
                     let average = previewGlow
                     if !DeskGlow.throwsNoLight(average) {
@@ -889,25 +896,35 @@ private struct MacHero: View {
         // the Mac's shape fills this slot, and left to size the hero it pushed the card past
         // the section when the old shape overflowed the new one.
         return Color.clear
-            .aspectRatio(mac.aspect, contentMode: .fit)
+            .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
             .overlay {
-                ZStack {
-                    Desk.raised.opacity(0.5)
-                    if let image {
-                        Image(uiImage: image).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: "macwindow.on.rectangle")
-                            .font(.system(size: 46, weight: .light))
-                            .foregroundStyle(Desk.faint)
+                GeometryReader { proxy in
+                    let width = proxy.size.width, height = proxy.size.height
+                    let band = PreviewBezel.width(for: width)
+                    let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
+                    ZStack {
+                        Color.black
+                        ZStack {
+                            Desk.raised.opacity(0.5)
+                            if let image {
+                                Image(uiImage: image).resizable().scaledToFill()
+                            } else {
+                                Image(systemName: "macwindow.on.rectangle")
+                                    .font(.system(size: 46, weight: .light))
+                                    .foregroundStyle(Desk.faint)
+                            }
+                        }
+                        .frame(width: width - 2 * band, height: height - 2 * band)
+                        .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
                     }
                 }
             }
         .clipShape(PreviewShape())
-        // The device's own black bezel inside the picture's edge, the way the screen sits in
-        // the device this page is on; the hairline outside it still marks the picture's rim
-        // against the card.
+        // The device's own black bezel inside the frame, the way the screen sits in the
+        // device this page is on; the hairline round the outer edge still marks the frame's
+        // rim against the card, never through the bezel's middle.
         .previewBezel()
-        .overlay(PreviewShape().stroke(Desk.hairline, lineWidth: 0.5))
+        .overlay(PreviewShape().strokeBorder(Desk.hairline, lineWidth: 0.5))
         // The screen's own light, in the last frame's average colour: a yellow wallpaper casts
         // yellow light. Wider spread, quieter, so it reads as the room lit by the screen rather
         // than a halo round it. A screen too dark to throw light draws none: a dark halo over
@@ -958,19 +975,32 @@ private struct MacHero: View {
 /// Another Mac in the list under the finger: the whole row gives way for as long as it is
 /// held, and lets go with the same move, shorter, as its card rises into the hero.
 private struct MinimizedMacStyle: ButtonStyle {
+    /// Whether this row is the top or the bottom of the list: its share of the card's corner
+    /// radius (22) follows it under the hand, while the joins between rows stay square, so
+    /// the rows still read as one card at rest. A single row takes both, so all four corners
+    /// and the hairline round them give way with it.
+    var top = false
+    var bottom = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            // The whole row gives way under the hand: its resting card surface, the
-            // pressed grey over it, and its picture, words and chevron. The row brings
-            // its own card surface (`Desk.card`) rather than sharing the card behind
-            // every row — that one surface cannot give way for one row, and left the
-            // original card standing behind the shrunken row. Its own background goes
-            // with the scale and the drop, so the whole minimized Mac shrinks as one
-            // cell; the clip on the rows rounds the first and last with the card (see
-            // `others`), and the hairline edge is drawn outside the clip.
-            .background(Desk.card)
-            .background(Desk.raised.opacity(configuration.isPressed ? 0.8 : 0))
+        let shape = UnevenRoundedRectangle(topLeadingRadius: top ? 22 : 0,
+                                           bottomLeadingRadius: bottom ? 22 : 0,
+                                           bottomTrailingRadius: bottom ? 22 : 0,
+                                           topTrailingRadius: top ? 22 : 0,
+                                           style: .continuous)
+        return configuration.label
+            // The whole minimized Mac gives way under the hand: its card surface, the
+            // pressed grey over it, its hairline edge and corner radius, and its picture,
+            // words and chevron. Each row brings its own share of the card — the outer
+            // corners and the outline included — rather than a shared surface that cannot
+            // give way for one row and leaves the original standing behind the shrunken
+            // slab. The pressed grey sits between the card and the hairline, so the outline
+            // follows the shrunk cell's edge as the card does.
+            .background {
+                shape.fill(Desk.card)
+                    .overlay { shape.fill(Desk.raised.opacity(configuration.isPressed ? 0.8 : 0)) }
+                    .overlay { shape.stroke(Desk.hairline, lineWidth: 0.5) }
+            }
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
             .animation(reduceMotion ? nil : (configuration.isPressed ? DeskMotion.pressDown : DeskMotion.pressUp),

@@ -170,7 +170,12 @@ struct RootView: View {
         // No animation here on `running`: the session's opening and closing are driven by
         // state (startMac, closeSession), and an animation on the whole stack would also
         // crossfade the black the start's preview ends on.
-        .background(WindowStyle(style: running != nil ? .dark : appearance.style))
+        // Dark only while a Mac's session is up and no zoom covers the page: the window's
+        // style turns dynamic colours dark with it, and the page behind a closing session
+        // would turn dark in light mode until the session cleared. While the zoom runs
+        // (`bootZoom`), the page behind stays the appearance's own, and the session inside
+        // keeps its dark environment either way.
+        .background(WindowStyle(style: running != nil && bootZoom == nil ? .dark : appearance.style))
         .onPreferenceChange(DeskAccentBlendKey.self) { blend in
             accentBlend = blend
         }
@@ -365,35 +370,52 @@ struct RootView: View {
                 // window's safe areas put the overlay's edges.
                 let start = source.offsetBy(dx: -origin.x, dy: -origin.y)
                 let screen = CGRect(origin: .zero, size: geo.size)
-                // However far the picture must grow for both the screen's width and its
-                // height to be covered.
-                let grow = max(screen.width / start.width, screen.height / start.height)
+                // The outer frame's bezel: the picture is the screen inside it, so the
+                // bezel is round the whole frame and the screen inside keeps its own
+                // aspect. The screen fills the device at the end of the zoom, so the
+                // frame grows enough for the *screen* to cover the display — the bezel
+                // then rides off the display's edges, held all the way through the zoom
+                // rather than faded away in the middle of it.
+                let band = PreviewBezel.width(for: start.width)
+                let innerWidth = start.width - 2 * band
+                let innerHeight = start.height - 2 * band
+                let innerCorner = max(PreviewBezel.corner(for: start.width) - band, 0)
+                let grow = max(screen.width / innerWidth, screen.height / innerHeight)
                 ZStack {
-                    Image(uiImage: zoomImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: start.width, height: start.height)
-                        // The blur applies to the picture alone, and sits inside the clip:
-                        // the bezel is drawn over it in `BootZoom`, outside the blur, so
-                        // the outline stays sharp while its contents dissolve. In light mode
-                        // there is none: a blurred dark screen under the fading wash read
-                        // as a grey smudge on the white page, where the white background
-                        // already sets the black bezel off. An opaque blur under the clip
-                        // also squared the hero's rounded corners off the moment the flight
-                        // began; inside it, the corner holds.
-                        .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
-                    // The app's own background the picture fades into, under the bezel and
-                    // clipped with the picture: the outline is never blackened by it — it is
-                    // already black, and stays round the fading picture to the end. The app's
-                    // page, not a separate grey: in dark mode its own shade (16) sets the
-                    // black bezel off, and in light mode the pale page already does.
-                    Desk.page
-                        .opacity(zoomOut ? 1 : 0)
-                        .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
+                    Color.black
+                    ZStack {
+                        Image(uiImage: zoomImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: innerWidth, height: innerHeight)
+                            // The blur applies to the picture alone, and sits inside the clip:
+                            // the bezel is held by the frame outside the blur, so the outline
+                            // stays sharp while its contents dissolve. In light mode there is
+                            // none: a blurred dark screen under the fading wash read as a grey
+                            // smudge on the white page, where the white background already
+                            // sets the black bezel off. An opaque blur under the clip also
+                            // squared the hero's rounded corners off the moment the flight
+                            // began; inside it, the corner holds.
+                            .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
+                        // The app's own background the picture fades into, under the bezel
+                        // and clipped with the screen: the outline is never blackened by
+                        // it — it is already black, and stays round the fading picture to
+                        // the end. The app's page, not a separate grey: in dark mode its
+                        // own shade (16) sets the black bezel off, and in light mode the
+                        // pale page already does.
+                        Desk.page
+                            .opacity(zoomOut ? 1 : 0)
+                            .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
+                    }
+                    .frame(width: innerWidth, height: innerHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
+                    RoundedRectangle(cornerRadius: PreviewBezel.corner(for: start.width), style: .continuous)
+                        .strokeBorder(Desk.hairline, lineWidth: 0.5)
                 }
                 .frame(width: start.width, height: start.height)
-                .modifier(BootZoom(t: zoomOut ? 1 : 0, startCorner: PreviewBezel.corner(for: start.width),
-                                   endCorner: Device.screenCornerRadius, grow: grow))
+                .modifier(BootZoom(t: zoomOut ? 1 : 0,
+                                   endCorner: Device.screenCornerRadius,
+                                   band: band, innerCorner: innerCorner, grow: grow))
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
@@ -510,19 +532,20 @@ struct RootView: View {
     }
 }
 
-/// The start's zoom as one animatable progress `t` — 0 at the hero's place, 1 filling the
-/// screen — so the scale and the corner the picture is clipped to are driven together.
-/// The corner is laid out in the picture's own (pre-scale) points: the wanted on-screen
-/// radius at `t` is divided by the scale at `t`, so the rendered corner goes straight from
-/// the hero's corner to the host screen's radius — the start's zoom, and the close's, run
-/// backwards (`t` 1 → 0). A corner set once and left to the scale would be multiplied up
-/// with it and reach the screen over-rounded. The bezel is drawn outside the same corner, at
-/// the picture's own width, and fades as `t` grows: there at the hero, gone by the time the
-/// picture fills the screen, so the screen is filled seamlessly rather than including it.
+/// The start's zoom as one animatable progress `t` — 0 at the hero's place, 1 with the
+/// screen filling the display — so the scale and the corner the frame is clipped to are
+/// driven together. The corner is laid out in the frame's own (pre-scale) points: the wanted
+/// on-screen screen corner at `t` is divided by the scale at `t`, then the bezel's band is
+/// added outside it, so the rendered outer corner goes from the hero frame's own to the
+/// display's screen corner plus the bezel that has ridden off its edge. The zoom runs
+/// backwards on a close too (`t` 1 → 0). The bezel stays part of the frame all the way: a
+/// fade would empty it mid-flight, and the screen's own growth carries it off the display
+/// instead.
 private struct BootZoom: ViewModifier, Animatable {
     var t: Double
-    let startCorner: CGFloat
     let endCorner: CGFloat
+    let band: CGFloat
+    let innerCorner: CGFloat
     let grow: CGFloat
 
     var animatableData: Double {
@@ -532,21 +555,9 @@ private struct BootZoom: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         let scale = 1 + (grow - 1) * CGFloat(t)
-        let corner = (startCorner + (endCorner - startCorner) * CGFloat(t)) / scale
+        let inner = innerCorner + (endCorner - innerCorner) * CGFloat(t)
+        let corner = inner / scale + band
         return content
-            .overlay {
-                GeometryReader { proxy in
-                    let band = PreviewBezel.width(for: proxy.size.width)
-                    RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .stroke(Color.black, lineWidth: band)
-                        // Half in the picture's rim and half out, as the hero's bezel is drawn,
-                        // centred on its corner so the outer edge stays concentric. It holds
-                        // through the zoom and fades only in its last quarter: fading from the
-                        // start emptied the bezel while the picture was still small, and the
-                        // thread of black was gone long before the screen was filled.
-                        .opacity(t > 0.75 ? (1 - t) / 0.25 : 1)
-                }
-            }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .scaleEffect(scale)
     }

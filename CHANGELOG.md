@@ -6,6 +6,55 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The waiting Touch Bar strip stands as tall as the Touch Bar itself
+- The waiting strip ("Waiting for Guest Tools in order to display a Touch Bar") took its
+  height from a hard-coded 2170 x 60 guess at the Mac's DFR, so where the guest's Touch Bar
+  frame was taller it stood shorter than the bar that would replace it, and the shelf jumped
+  as the real strip took its place. It now stands at the shape of the last strip the guest
+  sent (`TouchBarRelay.lastStrip`, kept after the strip goes), falling back to the 2170 x 60
+  guess only before a frame has ever been seen (`ios/Henge/TouchBar.swift`, and the typing
+  loupe's room in `ios/Henge/SessionView.swift` takes the same shape).
+
+### The waiting Touch Bar strip stands longer, and closes down behind the keyboard
+- The waiting strip ("Waiting for Guest Tools in order to display a Touch Bar") stood for
+  three seconds — too short to read its line — and it closed upward: its top edge held
+  and the bottom rose to meet it, the way the strip would roll back up above the
+  keyboard. It stands for five seconds now and closes downward — the bottom edge held
+  and the top dropping to meet it — so the strip sinks back behind the keyboard
+  (`ios/Henge/TouchBar.swift`).
+
+### The minimized row shrinks with its outline and corners, the bezel sits inside its frame, and the page stays light while a Mac opens or closes
+- The pressed minimized row's shrink still left its outline and corner radius behind: each row's
+  own surface was a plain rectangle, with the card's rounded corners and hairline drawn outside
+  the button, standing still. Only the top and bottom rows took the outer corners (through the
+  list's clip), and the outline was one shared stroke round the list. Each row now draws its own
+  share of the card — `UnevenRoundedRectangle` with the 22-point corner on the outer corners a
+  row owns (both on a single row), square at the joins, with the pressed grey between the card
+  and a hairline stroke — inside `MinimizedMacStyle`, so the whole minimized row shrinks with
+  its outline and corners included, and the rows' separators and the outer clip are gone
+  (`ios/Henge/HomeView.swift`).
+- The black bezel was stroked centred on the picture's rim, so half of it covered the preview's
+  edge and the hairline stroke at that rim ran through the middle of the band; the preview
+  itself was still the full frame's size, and the part outside the frame ate the title's
+  spacing. The bezel sits inside the frame now (`PreviewBezel.share` unchanged):
+  `PreviewBezel.outerAspect(for:)` and `height(for:aspect:)` make the outer frame the screen
+  plus the band on every side, the preview is scaled to the inner size and clipped to the inner
+  corner (concentric with the outer, `corner(for:)` now the outer corner), and the hairline is
+  a `strokeBorder` at the outer edge. The row's picture slot and the swap's row and hero targets
+  take the new outer height, so the row title keeps its 8 points from the bezel's outer edge
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+- The start's zoom faded the bezel away in its last quarter, so it disappeared while the
+  picture was still scaling; the close played that backwards. The zoom now scales the frame for
+  the *screen inside* to cover the display (`BootZoom` takes the band, inner corner and inner
+  size's growth): the bezel stays at full strength through the whole zoom and is carried off
+  the display's edges by the screen's own growth at the end, and the frame keeps the inner
+  screen's corner concentric all the way (`ios/Henge/HengeApp.swift`).
+- In light mode the page behind a closing session turned dark until the session cleared: the
+  window's style was forced dark whenever a Mac ran, and the dynamic `Desk.page` followed it
+  while the page faded back in under the shrinking picture. The window stays the appearance's
+  own while a zoom is up (`bootZoom != nil`) and turns dark only while a full session is up, so
+  the page stays light through the close (`ios/Henge/HengeApp.swift`).
+
 ### A swap across Mac shapes lands where the new hero is, and the whole minimized row shrinks on press
 - Swapping a 16:9 Mac for one fitted to this screen (or back) broke the flight: the hero card
   took the incoming Mac's shape only as the flight started, 40 ms after the tap, inside the
@@ -210,8 +259,8 @@ Every change keeps its original author in the git history.
   order to display a Touch Bar") marked itself shown the moment it first appeared — before it
   was ever drawn — and the session drew the shelf again a frame later (the keyboard's own inset
   rising, the loupe's picture), which took the strip away at once, so the notice never showed.
-  It is now marked shown when its three seconds are over and it has closed, so it stands over
-  the keyboard for its three seconds and closes upward once a boot
+  It is now marked shown when its five seconds are over and it has closed, so it stands over
+  the keyboard for its five seconds and closes downward once a boot
   (`ios/Henge/TouchBar.swift`).
 - The Touch Bar shelf also stands over the typing loupe now, and the loupe centres in the room
   left above the keyboard and the strip (`loupeRoom`), so the bigger loupe no longer covered
@@ -355,10 +404,10 @@ Every change keeps its original author in the git history.
 ### With the Touch Bar on and no Guest Tools yet, the strip says so once a boot
 - The Touch Bar strip only ever drew a frame the guest helper sent, so a Mac without Henge
   Helper (or with an old one) showed nothing at all. Now, with the switch on and no strip
-  yet, the strip's own place above the keyboard shows once a boot for three seconds: black
+  yet, the strip's own place above the keyboard shows once a boot for five seconds: black
   like the Touch Bar, an info sign and the grey line "Waiting for Guest Tools in order to
-  display a Touch Bar". After the three seconds the line leaves by the page titles' blur
-  swap (`deskTitle`) while the strip closes upward from its top edge; when the guest starts
+  display a Touch Bar". After the five seconds the line leaves by the page titles' blur
+  swap (`deskTitle`) while the strip closes downward from its top edge; when the guest starts
   sending a real strip it takes its place, the notice not shown again that boot
   (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`).
 

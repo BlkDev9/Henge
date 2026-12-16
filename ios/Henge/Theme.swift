@@ -1019,13 +1019,31 @@ enum PreviewBezel {
     /// The band's width for a picture `width` points wide.
     static func width(for width: CGFloat) -> CGFloat { width * share }
 
-    /// The corner a picture `width` points wide wears: the device screen's own corner, its share
-    /// of the face's shorter side, so the picture keeps the device's corners at any scale
-    /// instead of hugging a fixed radius that rounds the outside of a wide picture and leaves
-    /// its inside nearly square.
+    /// The shape the outer frame takes for a screen of `aspect`: the bezel sits inside the
+    /// frame, so the frame is the screen less its band plus the band above and below — the
+    /// screen's own shape, not a wider one. The hero, a row's thumbnail and the copy flying
+    /// between them all keep it, so the preview inside stays the screen's own aspect.
+    static func outerAspect(for aspect: CGFloat) -> CGFloat {
+        let s = share
+        return aspect / (1 - 2 * s + 2 * s * aspect)
+    }
+
+    /// The frame's height for a picture `width` points wide showing a screen of `aspect`: the
+    /// screen's height across the width the band leaves inside, plus the band above and below.
+    static func height(for width: CGFloat, aspect: CGFloat) -> CGFloat {
+        let band = self.width(for: width)
+        return (width - 2 * band) / aspect + 2 * band
+    }
+
+    /// The corner a picture `width` points wide wears at its outer edge: the device's own
+    /// bezel is inside the frame, so the outer corner is the screen's own corner at the inner
+    /// width plus the band round it — concentric with the screen inside, and with the hero
+    /// card's corner beyond.
     static func corner(for width: CGFloat) -> CGFloat {
         let screen = UIScreen.main.bounds.size
-        return width * Device.screenCornerRadius / max(min(screen.width, screen.height), 1)
+        let scale = Device.screenCornerRadius / max(min(screen.width, screen.height), 1)
+        let band = self.width(for: width)
+        return max((width - 2 * band) * scale + band, band)
     }
 
     /// The width the hero's picture is drawn at: the page's column, 680 at most, less its
@@ -1054,19 +1072,15 @@ struct PreviewShape: InsettableShape {
 }
 
 extension View {
-    /// Draws the device's black bezel just inside this picture's rounded edge: the frame the
-    /// screen sits in, over the picture's own rim, sharing the picture's `PreviewShape` corner
-    /// so the band runs evenly on both of its edges. Applied after the clip, so the band stays
-    /// inside the shape it belongs to.
+    /// Draws the device's black bezel inside this picture's outer edge: the frame the screen
+    /// sits in, its outside the picture's rim and its inside on the screen's rim, sharing
+    /// `PreviewShape` so the band runs evenly on both edges. The picture inside is drawn at
+    /// the inner size and clipped to the inner corner by its own view (`MacPreviewFrame`).
     func previewBezel() -> some View {
         overlay {
             GeometryReader { proxy in
-                // Half the band inside the picture's rim, half in the card's padding: the
-                // bezel counts on both sides of the picture's edge, and centred on the
-                // picture's own shape its outer edge is concentric — the picture's corner
-                // plus half the band, the band's width going evenly in and out.
                 PreviewShape()
-                    .stroke(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
+                    .strokeBorder(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
             }
         }
     }
