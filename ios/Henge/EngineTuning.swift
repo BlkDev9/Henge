@@ -73,9 +73,9 @@ enum EngineTuning {
             Knob(name: "HV_MOVIMM", title: "Build constants in registers",
                  detail: "Builds constants in registers instead of loading them from the literal pool.",
                  on: "1", off: "0", defaultOn: false),
-            Knob(name: "HV_HOIST_CHECK", title: "Hoist the page-end check",
-                 detail: "Checks the page end once at the block's start instead of after every access.",
-                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_HOIST_CHECK", title: "Hoist the loop's exit check",
+                 detail: "A loop's conditional branch back tests the exit request in the hot part instead of its exit check, so chaining takes the guest's branch straight to the target block: one taken branch an iteration instead of two.",
+                 on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
                  on: "1", off: "0", defaultOn: false),
@@ -167,6 +167,20 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_PREDSTAT", title: "Send every memory access through the helper",
                  detail: "Sends every memory access through the helper, for instrumentation; it makes the guest far slower.",
+                 on: "1", off: "0", defaultOn: false),
+        ], choices: [
+            Choice(name: "HV_QOS", title: "The Mac's CPU threads' class",
+                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets it park one on an efficiency core when there are more Mac CPUs than the device has. The engine's iOS default is user interactive; Documents/henge-env.txt still wins.",
+                   defaultValue: "ui",
+                   options: [
+                       Choice.Option(label: "User interactive", value: "ui"),
+                       Choice.Option(label: "User initiated", value: "init"),
+                       Choice.Option(label: "System default", value: "default"),
+                   ]),
+        ]),
+        KnobSection(title: "Video", knobs: [
+            Knob(name: "HV_VTDEC", title: "Present the video decoder device",
+                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03). While the transport is unknown this is a probe: it answers the driver's reads with nothing and logs them (HV_VTDEC_LOG), so its requests say what the decoder has to serve. It does not decode video for the Mac yet.",
                  on: "1", off: "0", defaultOn: false),
         ]),
     ]
