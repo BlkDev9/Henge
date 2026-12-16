@@ -75,7 +75,7 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_HOIST_CHECK", title: "Hoist a loop's exit check",
                  detail: "A conditional branch back tests exit_req before it, so chaining takes the guest's branch straight to the target block instead of through the exit's own check.",
-                 on: "1", off: "0", defaultOn: true),
+                 on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
                  on: "1", off: "0", defaultOn: false),

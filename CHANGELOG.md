@@ -6,6 +6,57 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Installing screen's title keeps its breath above the progress card
+- The page title sat glued to the progress card in the installing screen: the card stood
+  directly under `DeskTitle` with no gap, where the finished and failed cards keep 8 points
+  under it. The progress card now takes the same 8 points above (`ios/Henge/InstallView.swift`).
+
+### The accent blends as light, so blue to yellow no longer passes through green
+- The accent mixed by hue, walking the short way round the wheel from one Mac's glow to the
+  next's: blue to yellow came out green halfway through the swap — a colour on neither screen,
+  worst in dark mode, where the accents are brightest. And a grey screen names no hue, so its
+  accent answered hue 0 (red) and the blend set out from that red. `Desk.blend`, `blendGlow`
+  mix the channels as light now (`mixed`), one lerp per channel, so any two accents cross
+  through the neutral between them wherever they sit on the wheel, and the glow behind the
+  hero does the same (`ios/Henge/Theme.swift`).
+- The light accent's saturation was the dark one's 0.64 in a blend, so in light mode the blend
+  ended paler than `Desk.accentLight` at rest and the accent changed a second time as it
+  landed. The light form's saturation is 0.9 now (`accentLightHSB`), the same as the rest
+  accent's own, so the landing changes nothing.
+
+### The home page's small settle is kept for the start only, so the close does not jiggle its scroll
+- The pages scaled from 0.96 (anchored at the bottom) as the session closed, and that scale
+  moved the hero's slot under the shrinking picture — so the picture landed a hair off it, and
+  the page's own scroll rode the scale for a jiggle in the middle of the animation. The page's
+  settle now has its own flag (`pageScaled`): set with `pageHidden` as a start's preview flies
+  out, released without animation as a close begins — while the page is still hidden — so the
+  close fades in at full size, and the start still settles smaller
+  (`ios/Henge/HengeApp.swift`).
+
+### The app's page is a dark grey at all times, the zoom borrows it, and the session keeps black
+- `Desk.page` was pitch black in dark mode, so the black bezel had no surface to read against.
+  It is now (16, 16, 16) in dark mode — the same shade as the Details sheet's page — at all
+  times (`ios/Henge/Theme.swift`).
+- The zoom's backdrop was `Desk.card` (27), a grey of its own; it is the app's page now, so the
+  bezel contrasts against the app's background and nothing else (`ios/Henge/HengeApp.swift`).
+- The session's own backdrop was `Desk.page` in portrait, which would have put that grey layer
+  round the Mac upright: it is pitch black in every layout now
+  (`ios/Henge/SessionView.swift`).
+
+### The mini device's bezel, the portrait tool row, and the zoom's bezel and blur
+- The bezel band is a little wider (`PreviewBezel.share`: 0.038 on iPad, 0.026 on iPhone),
+  so the mini device reads as the device it frames, and it is stroked centred — half inside the
+  picture's rim, half in the card's padding — with the outer edge concentric (the picture's
+  corner plus half the band). The start's bezel (`BootZoom`) is the same centred stroke, holds
+  through the zoom and fades only in its last quarter instead of emptying from the start.
+- In light mode the zoom's picture no longer blurs into a grey smudge on the white page: the
+  blur now applies in dark mode only, where the dark backdrop needs it
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- The portrait tool row is spaced wider (10 points) and takes the floating pill's divider before
+  Shut down (`ios/Henge/SessionView.swift`).
+- The Touch Bar shelf takes `zIndex(1)`, so it stays above the tool buttons while both cross the
+  window as the keyboard opens.
+
 ### The zoom tool stays gone on a touch screen Mac while it closes
 - `zoomAvailable` read the engine's pointer mode on every body evaluation. A Mac started
   with the touch screen has no zoom tools, but as it closed the engine stopped answering
@@ -29,19 +80,23 @@ Every change keeps its original author in the git history.
 - After several failed boots in a row iBoot keeps the failure in the Mac's NVRAM and
   offers to reinstall macOS instead of booting it. A virtual Mac has no SMC (where
   real Apple Silicon keeps its boot-failure counter), so the record is in the
-  guest's NVRAM inside `auxiliary.bin`: Apple's v3 variable store ("3VVN",
-  `IONVRAMV3Handler.cpp`) after Virtualization.framework's 16 KB header, two banks
-  of 64 KB each. *Clear damaged installation error* under a Mac's Manage card
-  (`hv_aux_clear_boot_failure()` in `host/diskgrow.c`, declared in
-  `host/hvsparse.h`; `ios/Henge/Machines.swift`, `ios/Henge/MacSettingsView.swift`)
-  marks the active records whose name holds both "boot" and "fail" (`boot-failure`,
-  `boot-failure-reason`, …) deleted — state 0x7F to 0x7C
+  guest's NVRAM inside `auxiliary.bin`, after Virtualization.framework's 16 KB
+  header. The Mac's NVRAM is Apple's CHRP NVRAM ("nvram" or "2nvram", the one Apple
+  Silicon Macs use; `IONVRAMCHRPHandler.cpp`, two 16 KB banks) or the v3 variable
+  store ("3VVN", `IONVRAMV3Handler.cpp`, two 64 KB banks); both are looked for.
+  *Clear Errors* under a Mac's Manage card (`hv_aux_clear_boot_failure()` in
+  `host/diskgrow.c`, declared in `host/hvsparse.h`; `ios/Henge/Machines.swift`,
+  `ios/Henge/MacSettingsView.swift`) clears the entries whose name holds both
+  "boot" and "fail" (`boot-failure`, `boot-failure-reason`, …) in every bank: in
+  CHRP NVRAM they are removed, the partitions compacted and zero-filled and
+  adler32 recounted (the generation stays, so the bank in use stays the same); in
+  the v3 store the active records are marked deleted, state 0x7F to 0x7C
   (`VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION`), as the kernel deletes
-  one — in every bank of the store. Nothing else in the NVRAM changes: `boot-args`,
-  the boot volume and the rest stay, so no NVRAM reset is needed. The Mac must be
-  shut down, and a saved Mac (instant resume) is dropped so the resumed RAM cannot
-  write the record back. With no failed-boot record (or no store) it says so and
-  changes nothing (`tests/test_aux_nvram.c`).
+  one. Nothing else in the NVRAM changes: `boot-args`, the boot volume and the
+  rest stay, so no NVRAM reset is needed. The Mac must be shut down, and a saved
+  Mac (instant resume) is dropped so the resumed RAM cannot write the record back.
+  With no failed-boot record (or no store it knows) it says so and changes
+  nothing (`tests/test_aux_nvram.c`).
 
 ### The bezel's corner is scaled from the display's, not from the bezel's outer edge
 - The pictures' corner radii were already `Device.screenCornerRadius` — `_displayCornerRadius`,
@@ -78,23 +133,29 @@ Every change keeps its original author in the git history.
   (`deskCard(top:bottom:)` with `UnevenRoundedRectangle`); its bottom keeps the list card's
   own 30 points (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
 
-### A loop's exit check is hoisted before its branch, and on by default
+### A loop's exit check is hoisted before its branch, off by default (a macOS 27 boot panics with it on)
 - A conditional branch back (a loop's) used to test `exit_req` only inside its
   chained exit, so each iteration took two taken branches: the guest's own, then
   the exit's check-then-jump. Hoisting the test in front of the branch leaves the
   guest's branch as the one taken branch, and chaining sends it straight to the
   target block. Asked to leave, the cold path re-tests the condition and exits
-  to whichever PC the guest picks, so nothing changes semantically
-  (`core/translate.c`, `hoist_check` / `put_hoisted_check`).
-- On by default (`core/machine.c`, as the app's engine settings already showed
-  it): the knob existed but was off unless `HV_HOIST_CHECK` named it. Mac bench,
-  25 rounds, median JIT/native: `bench_loop` 1.99x -> 1.20x (JIT 0.696 -> 0.420 ms,
-  -39.7%), `bench_dispatch` 1.06x -> 0.94x (-11.7%), `bench_mem` 2.14x -> 1.93x
-  (-9.6%), `bench_calls` unchanged (no backward conditional branch).
-  `HV_HOIST_CHECK=0` turns it off, and `HV_EXIT_CHECKS` still forces a check on
-  every exit.
-- `tests/`: all 19 suites pass with it on (and `test_jit`, `test_mem`, `test_mmu`
-  with `HV_HOIST_CHECK=0`).
+  to whichever PC the guest picks (`core/translate.c`, `hoist_check` /
+  `put_hoisted_check`; the knob and the code came from `c3de8d6`, off).
+- **Off, again.** `aabd75f` made it the default on the strength of the Mac bench
+  (25 rounds, median JIT/native: `bench_loop` 1.99x -> 1.20x, `bench_dispatch`
+  1.06x -> 0.94x, `bench_mem` 2.14x -> 1.93x, `bench_calls` unchanged) and of
+  `make test` -- but the knob had been off since it was written, so that was the
+  first time the translated loop shape ran outside the test programs, and macOS
+  27 panics in the guest during boot with it on (27 boots again with
+  `HV_HOIST_CHECK=0`; all 19 test suites pass either way, so what the tests
+  cover is not what a boot runs). `core/machine.c` defaults it to 0 and the
+  app's switch shows it off, so nothing sets it back on by accident -- the app
+  writes every knob it shows on every apply, which is how it was reaching the
+  engine as `1` even before the C default changed.
+- Turning it back on needs the panic understood first: a `HV_HOIST_CHECK=1` boot
+  with the guest's panic text (the pvpanic dump names the faulting guest PC) says
+  whether it is the loop's own re-entry or something the hoisted cold path left
+  behind.
 
 ### The device-tree fixup waits for iBoot to finalize before moving the tree, and the length it publishes is 32 bits
 - iBoot writes `boot_args` (naming the tree) before it finalizes the tree, and its
