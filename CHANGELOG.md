@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A swap across Mac shapes lands where the new hero is, and the whole minimized row shrinks on press
+- Swapping a 16:9 Mac for one fitted to this screen (or back) broke the flight: the hero card
+  took the incoming Mac's shape only as the flight started, 40 ms after the tap, inside the
+  flight's own animation — so the page and the rows below it changed height mid-flight, the
+  outgoing picture landed on a slot still measured against the old shape, the hero's size and
+  the minimized row's place only settled at the landing, and everything jumped into place on
+  the frame the flight was cleared. The card now takes the incoming Mac's shape on the tap
+  frame itself (`mac`), so the page and the rows settle before the flight runs; the flight's
+  landing rectangles are read again just before it starts (`rowTo` from the settled row,
+  `heroTo` at the incoming Mac's aspect in `switchTo`), and the words still wait for the
+  pictures to cover them (`heroWords`) (`ios/Henge/HomeView.swift`).
+- A pressed minimized row scaled down its picture, words and pressed grey, but the card's
+  surface behind every row was one shared background and stood still — so the original card
+  was left showing round the shrunken row instead of the whole row giving way. Each row now
+  brings its own `Desk.card` surface inside `MinimizedMacStyle`, with the pressed grey over
+  it, so the entire minimized row shrinks and dims together; the rows' clip still rounds the
+  first and last with the card, and the hairline edge is drawn outside it (`ios/Henge/HomeView.swift`).
+
 ### The Installing screen's title keeps its breath above the progress card
 - The page title sat glued to the progress card in the installing screen: the card stood
   directly under `DeskTitle` with no gap, where the finished and failed cards keep 8 points
@@ -133,33 +151,16 @@ Every change keeps its original author in the git history.
   (`deskCard(top:bottom:)` with `UnevenRoundedRectangle`); its bottom keeps the list card's
   own 30 points (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
 
-### A loop's exit check is hoisted before its branch, off by default (a macOS 27 boot panics with it on)
-- A conditional branch back (a loop's) used to test `exit_req` only inside its
-  chained exit, so each iteration took two taken branches: the guest's own, then
-  the exit's check-then-jump. Hoisting the test in front of the branch leaves the
-  guest's branch as the one taken branch, and chaining sends it straight to the
-  target block. Asked to leave, the cold path re-tests the condition and exits
-  to whichever PC the guest picks (`core/translate.c`, `hoist_check` /
-  `put_hoisted_check`; the knob and the code came from `c3de8d6`, off).
-- **Off, again.** `aabd75f` made it the default on the strength of the Mac bench
-  (25 rounds, median JIT/native: `bench_loop` 1.99x -> 1.20x, `bench_dispatch`
-  1.06x -> 0.94x, `bench_mem` 2.14x -> 1.93x, `bench_calls` unchanged) and of
-  `make test` -- but the knob had been off since `c3de8d6` wrote it, so that was
-  the first time the hoisted loop shape ran outside the test programs, and macOS
-  27 panics in the guest during boot with it on (27 boots again with
-  `HV_HOIST_CHECK=0`; all 19 test suites pass either way, so what the tests
-  cover is not what a boot runs). `core/machine.c` defaults it to 0 and the
-  app's switch shows it off. The app is what matters here: it writes every knob
-  it shows on every apply, so `defaultOn` in `EngineTuning` is what a Mac start
-  really gets, and the C default only decides the tests and the command line.
-  Both say off now, so nothing sets it back on by accident.
-- Turning it back on needs the panic understood first: a `HV_HOIST_CHECK=1` boot
-  with the guest's panic text (the pvpanic dump names the faulting guest PC) says
-  whether it is the loop's own re-entry or something the hoisted cold path left
-  behind. The reading to start from: the hoisted test replaces the exit's own,
-  so the two places that no longer test `exit_req` are the block's fall-through
-  exit and the exit to the branch target, and the re-test in the cold path is a
-  second copy of a branch that already ran in the hot part.
+### The hoist check's default-on commit (`bd3376d`) is reverted
+- `bd3376d` is reverted: `core/machine.c` sets `HV_HOIST_CHECK` only from the
+  environment again, and the app's switch is back to the words it had before
+  (`ios/Henge/EngineTuning.swift`). Its `defaultOn` stays false (`8f9e492`):
+  the app writes every knob it shows on every apply, so that is what a Mac
+  start gets, and the knob is off there. The hoisting code was not part of
+  `bd3376d` and stays in `core/translate.c`, off (`c3de8d6`).
+- A macOS 27 boot with the knob on still panics in the guest, unexplained:
+  `HV_HOIST_CHECK=1` is not a supported setting for a 27 boot until the
+  guest's panic says whether the hoisted test or its cold path is at fault.
 
 ### The device-tree fixup waits for iBoot to finalize before moving the tree, and the length it publishes is 32 bits
 - iBoot writes `boot_args` (naming the tree) before it finalizes the tree, and its

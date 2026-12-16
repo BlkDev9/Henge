@@ -5,14 +5,16 @@ import UIKit
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
 /// a running Mac's session is always dark. The accent follows the screen's light: see DeskGlow.
 enum Desk {
-    /// Pitch black in the dark appearance, so the Mac's screen is the brightest thing on the
-    /// page by far (the light appearance keeps its pale page: black there would hide the text).
-    /// The page, card and raised tones are neutral greys at the lightnesses they always
-    /// had — the sections and cards read grey, whatever the accent does; the text tones
-    /// below keep their slight blue cast, because they are type, not surfaces.
-    static let page = tone(light: (243, 243, 243), dark: (0, 0, 0))
-    /// The Details sheet's page: pitch black hides the sheet against the session, so in
-    /// dark mode it sits a hair above black and reads as a surface instead of a hole.
+    /// The app's page: in dark mode its own shade of grey, the same as the Details sheet's
+    /// (16), at all times — so the black bezel round a Mac's picture reads against the
+    /// page's surface rather than dissolving into pitch black (the light appearance keeps
+    /// its pale page: black there would hide the text). The page, card and raised tones are
+    /// neutral greys at the lightnesses they always had — the sections and cards read grey,
+    /// whatever the accent does; the text tones below keep their slight blue cast, because
+    /// they are type, not surfaces.
+    static let page = tone(light: (243, 243, 243), dark: (16, 16, 16))
+    /// The Details sheet's page: the app's own shade of grey, so the sheet reads as a surface
+    /// rather than a hole over the session's pitch black.
     static let detailsPage = tone(light: (243, 243, 243), dark: (16, 16, 16))
     static let card = tone(light: (255, 255, 255), dark: (27, 27, 27))
     static let raised = tone(light: (231, 231, 231), dark: (42, 42, 42))
@@ -216,10 +218,11 @@ extension Desk {
     /// Which accent a swap blends between, in the two forms the Desk draws it.
     enum AccentKind { case accent, accentLight }
 
-    /// The blend itself: the hue travels the short way round the wheel from one Mac's
-    /// glow to the other's, so the accent changes *during* a swap instead of snapping at
-    /// its end. Saturation and brightness plainly lerp; a monochrome end (a grey screen)
-    /// desaturates partway, like the theme does at rest.
+    /// The blend itself: the accent mixes as light — every channel lerps from one Mac's glow
+    /// to the other's — so it changes *during* a swap instead of snapping at its end, and
+    /// passes through the neutral between the two. The hue walked the short way round the
+    /// wheel once: blue to yellow came out green halfway, a colour on neither screen, worst
+    /// in dark mode where the accents are brightest.
     ///
     /// `accentLight` blends in the appearance the page is actually in, not in a solved
     /// colour: its ends are dynamic colours (dark 1.0 / light 0.52 brightness), and
@@ -235,27 +238,15 @@ extension Desk {
     static func blend(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
         switch kind {
         case .accent:
-            return blendHSB(from, to, t: t, kind: kind)
+            return Color(uiColor: mixed(rgba(accent(from: from, light: false)),
+                                       rgba(accent(from: to, light: false)), t: t))
         case .accentLight:
             return Color(UIColor { style in
                 // Resolve both ends in this trait, then blend: the one place the
                 // light/dark split is applied, once, instead of twice (at the ends
                 // and again when the blend's own colour is read).
-                func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
-                    let ui = UIColor(color).resolvedColor(with: style)
-                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-                    ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-                    return (h, s, b, a)
-                }
-                let a = components(accentLightHSB(from, style: style))
-                let b = components(accentLightHSB(to, style: style))
-                var dh = b.hue - a.hue
-                if dh > 0.5 { dh -= 1 }
-                if dh < -0.5 { dh += 1 }
-                return UIColor(hue: a.hue + dh * CGFloat(t),
-                               saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
-                               brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
-                               alpha: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+                return mixed(rgba(accentLightHSB(from, style: style), style: style),
+                             rgba(accentLightHSB(to, style: style), style: style), t: t)
             })
         }
     }
@@ -264,51 +255,46 @@ extension Desk {
     /// light value's own saturation and brightness in each appearance, returned as a
     /// dynamic colour whose two forms are those numbers — so a blend can resolve
     /// both ends in one trait and lerp like numbers, instead of easing between
-    /// two already-solved colours.
+    /// two already-solved colours. The light form's saturation is the rest accent's own
+    /// (0.9): 0.64 here was the dark value's, so in light mode the blend ended paler
+    /// than the rest and the accent changed again as it landed.
     private static func accentLightHSB(_ glow: Color, style: UITraitCollection) -> Color {
         let parts = DeskGlow.parts(in: glow)
         let dark = style.userInterfaceStyle == .dark
         if parts.saturation < 0.12 {
             return Color(hue: 0, saturation: 0, brightness: dark ? 0.92 : 0.45)
         }
-        return Color(hue: parts.hue, saturation: 0.64, brightness: dark ? 1.0 : 0.52)
+        return Color(hue: parts.hue, saturation: dark ? 0.64 : 0.9, brightness: dark ? 1.0 : 0.52)
     }
 
-    private static func blendHSB(_ from: Color, _ to: Color, t: Double, kind: AccentKind) -> Color {
-        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
-            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-            return (h, s, b, a)
-        }
-        let a = components(accent(from: from, light: kind == .accentLight))
-        let b = components(accent(from: to, light: kind == .accentLight))
-        var dh = b.hue - a.hue
-        if dh > 0.5 { dh -= 1 }
-        if dh < -0.5 { dh += 1 }
-        let hue = a.hue + dh * CGFloat(t)
-        let sat = a.sat + (b.sat - a.sat) * CGFloat(t)
-        let bright = a.bright + (b.bright - a.bright) * CGFloat(t)
-        return Color(hue: hue, saturation: sat, brightness: bright, opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+    /// One colour's channels, resolved in the trait given when there is one.
+    private static func rgba(_ color: Color,
+                             style: UITraitCollection? = nil) -> (red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {
+        let ui = style.map { UIColor(color).resolvedColor(with: $0) } ?? UIColor(color)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b, a)
+    }
+
+    /// Two colours mixed as light: every channel lerps, so the blend crosses through the
+    /// neutral between them. The hue walked the short way round the wheel instead, and blue
+    /// to yellow came out green halfway — a colour on neither screen, worst in dark mode,
+    /// where the accents are brightest.
+    private static func mixed(_ a: (red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat),
+                             _ b: (red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat),
+                             t: Double) -> UIColor {
+        let u = CGFloat(t)
+        return UIColor(red: a.red + (b.red - a.red) * u,
+                       green: a.green + (b.green - a.green) * u,
+                       blue: a.blue + (b.blue - a.blue) * u,
+                       alpha: a.alpha + (b.alpha - a.alpha) * u)
     }
 
     /// One Mac's glow blending toward another's, raw colour to raw colour (no accent
-    /// derivation): the light behind the hero slot while its picture flies. The hue
-    /// travels the short way round, like `blend`; at either end it is exactly that
-    /// Mac's glow.
+    /// derivation): the light behind the hero slot while its picture flies. Mixed as light,
+    /// like `blend`; at either end it is exactly that Mac's glow.
     static func blendGlow(_ from: Color, _ to: Color, t: Double) -> Color {
-        func components(_ color: Color) -> (hue: CGFloat, sat: CGFloat, bright: CGFloat, alpha: CGFloat) {
-            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-            UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-            return (h, s, b, a)
-        }
-        let a = components(from), b = components(to)
-        var dh = b.hue - a.hue
-        if dh > 0.5 { dh -= 1 }
-        if dh < -0.5 { dh += 1 }
-        return Color(hue: a.hue + dh * CGFloat(t),
-                     saturation: a.sat + (b.sat - a.sat) * CGFloat(t),
-                     brightness: a.bright + (b.bright - a.bright) * CGFloat(t),
-                     opacity: a.alpha + (b.alpha - a.alpha) * CGFloat(t))
+        Color(uiColor: mixed(rgba(from), rgba(to), t: t))
     }
 }
 
@@ -1026,8 +1012,9 @@ enum MacPreview {
 /// against the picture's own width, so it holds its proportion wherever the picture is drawn —
 /// the hero, a row's thumbnail, the copy that flies between them.
 enum PreviewBezel {
-    /// The share of the picture's width the black band takes, on this device.
-    static var share: CGFloat { Device.isPad ? 0.030 : 0.020 }
+    /// The share of the picture's width the black band takes, on this device. A little wider
+    /// than it was: the mini device reads as the device it frames, not a hairline round it.
+    static var share: CGFloat { Device.isPad ? 0.038 : 0.026 }
 
     /// The band's width for a picture `width` points wide.
     static func width(for width: CGFloat) -> CGFloat { width * share }
@@ -1074,19 +1061,12 @@ extension View {
     func previewBezel() -> some View {
         overlay {
             GeometryReader { proxy in
-                let band = PreviewBezel.width(for: proxy.size.width)
-                // The corner from the picture's own width — the display's corner, scaled to
-                // the picture — plus the band, so the bezel's outer edge stays concentric
-                // with the display it frames. Taken from the expanded rect instead, the
-                // radius was scaled to the bezel's outer edge and came out under-rounded.
-                let corner = PreviewBezel.corner(for: proxy.size.width) + band
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .strokeBorder(Color.black, lineWidth: band)
-                    // Outside the picture's edge, not inside it: a band stroked inside the clip
-                    // covered the picture's rim, so the preview was cut off by its own outline.
-                    // Held a band outside, the picture keeps its whole face and the black frame
-                    // sits round it, as the device's bezel sits round its screen.
-                    .padding(-band)
+                // Half the band inside the picture's rim, half in the card's padding: the
+                // bezel counts on both sides of the picture's edge, and centred on the
+                // picture's own shape its outer edge is concentric — the picture's corner
+                // plus half the band, the band's width going evenly in and out.
+                PreviewShape()
+                    .stroke(Color.black, lineWidth: PreviewBezel.width(for: proxy.size.width))
             }
         }
     }

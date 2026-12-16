@@ -127,33 +127,153 @@ done:
 #undef FAIL
 }
 
-/* The NVRAM store in auxiliary storage: Apple's v3 variable store ("3VVN", iokit/Kernel/IONVRAMV3Handler.cpp).
-   A bank is a 24-byte store header -- "3VVN", its size, its generation, a state, flags, version 1, a
-   reserved byte, and the sizes of the system and common regions -- and then records: a 36-byte header
-   (start id 0x55AA, state, a reserved byte, attributes, the name and data sizes, a GUID and the data's
-   CRC), the name (its NUL included) and the data. A record in use has state 0x7F; marking one deleted
-   sets 0x7C (VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION), as the kernel does; 0xFD is a
-   deleted record, 0xFE one deleted in transition, 0xFB one whose CRC failed. The banks are written in
-   turn (two in a Mac, the one with the newer generation in use), the first after the 16 KB header
-   Virtualization.framework keeps for itself. */
+/* The NVRAM store in auxiliary storage. XNU reads either Apple's v3 variable store ("3VVN",
+   iokit/Kernel/IONVRAMV3Handler.cpp) or Apple's CHRP NVRAM ("nvram" or "2nvram", the one Apple Silicon
+   Macs use; iokit/Kernel/IONVRAMCHRPHandler.cpp).
+
+   V3: a bank is a 24-byte store header -- "3VVN", its size, its generation, a state, flags, version
+   1, a reserved byte, and the sizes of the system and common regions -- and then records: a 36-byte
+   header (start id 0x55AA, state, a reserved byte, attributes, the name and data sizes, a GUID and
+   the data's CRC), the name (its NUL included) and the data. A record in use has state 0x7F; marking
+   one deleted sets 0x7C (VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION), as the kernel does;
+   0xFD is a deleted record, 0xFE one deleted in transition, 0xFB one whose CRC failed.
+
+   CHRP: a bank is a 32-byte header -- a CHRP header (signature, checksum, length in 16-byte blocks,
+   the name), then adler32 (of the bank from the generation field on), the generation and 8 bytes of
+   padding -- then partitions, each a CHRP header (length in 16-byte blocks) named "common"/"system"
+   ("2common"/"2system" in v2), whose entries are "name=data" ended by a NUL. Deleting one compacts
+   the partition and zero-fills the rest, then adler32 is recounted. The generation stays as it is:
+   the bank with the newer one is the one iBoot and the kernel read.
+
+   The banks are written in turn (two of them), the first after the 16 KB header Virtualization.framework
+   keeps for itself. */
 #define AUX_HEAD 16384u
 #define STORE_HEAD 24u
 #define RECORD_HEAD 36u
 #define RECORD_START 0x55AAu
 #define RECORD_ACTIVE 0x7Fu
 #define RECORD_DELETING 0x7Cu
-#define BANK_MIN 0x1000u
+#define V3_BANK_MIN 0x1000u
 #define BANK_MAX 0x100000u
 #define STORE_BANKS 8
 #define SCAN_STEP (1u << 20)
+#define WINDOW 32u /* the longest header a store starts with: v3's 24 bytes, CHRP's 32 */
 
-/* The bank size a store header gives, if it is one (valid_store_header and unserializeImage's checks). */
-static uint32_t bank_size(const uint8_t *h, uint64_t left) {
+static uint16_t get16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+/* The bank size a v3 store header gives, if it is one (valid_store_header and unserializeImage's checks). */
+static uint32_t v3_bank_size(const uint8_t *h, uint64_t left) {
     if (left < STORE_HEAD || memcmp(h, "3VVN", 4) || h[14] != 1) return 0;
     uint32_t size = get32(h + 4), sys = get32(h + 16), common = get32(h + 20);
-    if (size < BANK_MIN || size > BANK_MAX || size > left) return 0;
+    if (size < V3_BANK_MIN || size > BANK_MAX || size > left) return 0;
     if (sys > size || common < STORE_HEAD || common > size - sys) return 0;
     return size;
+}
+
+/* A CHRP header's checksum: an 8-bit sum with end-around carry of the signature, length and name,
+   skipping the checksum byte (IONVRAMCHRPHandler.cpp's chrp_checksum). */
+static int chrp_checksum(const uint8_t *h) {
+    uint32_t sum = h[0];
+    for (int i = 2; i < 16; i++) sum += h[i];
+    while (sum > 0xFF) sum = (sum & 0xFF) + (sum >> 8);
+    return (int)(sum & 0xFF);
+}
+
+/* A CHRP bank header's name ("nvram" v1, "2nvram" v2); the kernel compares its letters only. */
+static int chrp_name(const uint8_t *name, int v2) {
+    return !memcmp(name, v2 ? "2nvram" : "nvram", v2 ? 6 : 5);
+}
+
+/* A partition's name ("common" or "system", with a 2 in front in v2), zero padded to 12 bytes, as
+   the kernel compares it. */
+static int chrp_part_name(const uint8_t *name, int v2, int system) {
+    uint8_t want[12] = {0};
+    const char *p = v2 ? (system ? "2system" : "2common") : (system ? "system" : "common");
+    memcpy(want, p, strlen(p));
+    return !memcmp(name, want, 12);
+}
+
+/* Adler-32 (zlib's): the CHRP bank's check over the bank from its generation field on. */
+static uint32_t adler32_le(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    while (n) {
+        size_t k = n < 5552 ? n : 5552;
+        n -= k;
+        while (k--) { a += *p++; b += a; }
+        a %= 65521u;
+        b %= 65521u;
+    }
+    return (b << 16) | a;
+}
+
+/* The bank size a CHRP NVRAM bank gives, if bank (room bytes at most) is one: its header is "nvram"
+   or "2nvram" with its CHRP checksum, its partitions run from offset 32 on (common and/or system
+   among them), and adler32 matches from offset 20 on. The partitions' end is the bank size; a size
+   rounded up to a power of two is tried too, for a bank padded after its last partition. */
+static uint32_t chrp_bank_size(const uint8_t *bank, uint32_t room, int v2) {
+    if (room < WINDOW || !chrp_name(bank + 4, v2) || chrp_checksum(bank) != bank[1]) return 0;
+    uint64_t at = WINDOW, end = 0;
+    int found = 0;
+    while (at + 16 <= room) {
+        const uint8_t *h = bank + at;
+        uint32_t blocks = get16(h + 2);
+        uint64_t psize = (uint64_t)blocks * 16;
+        if (h[0] != 0x70 || !blocks || psize < 16 || at + psize > room) break; /* a partition starts with 0x70, not a bank */
+        if (chrp_part_name(h + 4, v2, 0) || chrp_part_name(h + 4, v2, 1)) found++;
+        at += psize;
+        end = at;
+    }
+    if (!found || end < WINDOW + 16 || end > BANK_MAX) return 0;
+    static const uint32_t round[] = {0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000};
+    for (unsigned i = 0; i <= sizeof round / sizeof *round; i++) {
+        uint32_t s = i ? round[i - 1] : (uint32_t)end;
+        if (s < end || s > room || s > BANK_MAX) continue;
+        if (adler32_le(bank + 20, s - 20) == get32(bank + 16)) return s;
+    }
+    return 0;
+}
+
+/* Clears a CHRP bank: in its common and system partitions, an entry whose name holds "boot" and
+   "fail" is dropped and the entries after it move left, the rest of the partition is zeroed, and
+   the bank's adler32 is recounted. Returns how many entries were dropped. */
+static int holds(const uint8_t *name, uint32_t name_size, const char *word);
+static int chrp_clear(uint8_t *bank, uint32_t size, int v2) {
+    int cleared = 0, modified = 0;
+    uint64_t at = WINDOW;
+    while (at + 16 <= size) {
+        uint8_t *h = bank + at;
+        uint32_t blocks = get16(h + 2);
+        uint64_t psize = (uint64_t)blocks * 16;
+        if (h[0] != 0x70 || !blocks || psize < 16 || at + psize > size) break;
+        if (chrp_part_name(h + 4, v2, 0) || chrp_part_name(h + 4, v2, 1)) {
+            uint8_t *data = h + 16;
+            uint32_t room = (uint32_t)psize - 16, read = 0, write = 0;
+            while (read < room) {
+                uint32_t eq = read, end;
+                if (!data[read]) break; /* zeroed: the end of the entries */
+                while (eq < room && data[eq] != '=') eq++;
+                if (eq >= room) break;
+                end = eq + 1;
+                while (end < room && data[end]) end++;
+                if (end >= room) break;
+                end++;
+                if (holds(data + read, eq - read, "boot") && holds(data + read, eq - read, "fail")) {
+                    cleared++; /* dropped: what follows moves left */
+                } else {
+                    if (write != read) memmove(data + write, data + read, end - read);
+                    write += end - read;
+                }
+                read = end;
+            }
+            if (read > write) {
+                memset(data + write, 0, room - write);
+                modified = 1;
+            }
+        }
+        at += psize;
+    }
+    if (modified) put32(bank + 16, adler32_le(bank + 20, (size_t)size - 20));
+    return cleared;
 }
 
 /* Erased (0xFF) or zeroed (0x00): a bank nothing has been written to, or the end of a bank's records. */
@@ -182,53 +302,75 @@ static int holds(const uint8_t *name, uint32_t name_size, const char *word) {
 
 int hv_aux_clear_boot_failure(const char *path, char *err, unsigned long errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto done; } while (0)
-    int fd = open(path, O_RDWR), rc = -1, cleared = 0;
+    int fd = open(path, O_RDWR), rc = -1, cleared = 0, kind = 0, v2 = 0;
     struct stat st;
     uint8_t *chunk = NULL, *bank = NULL;
     if (fd < 0 || fstat(fd, &st) != 0) FAIL("The auxiliary storage could not be opened: %s", strerror(errno));
     uint64_t file_size = st.st_size > 0 ? (uint64_t)st.st_size : 0;
     uint64_t base = 0;
     uint32_t size = 0;
+    if (!(chunk = malloc(SCAN_STEP)) || !(bank = malloc(BANK_MAX))) FAIL("Not enough memory to read the NVRAM store.");
     /* The store starts after the 16 KB header Virtualization.framework keeps for itself. */
-    if ((chunk = malloc(SCAN_STEP))) {
-        for (uint64_t at = AUX_HEAD; !size && at + STORE_HEAD <= file_size; ) {
-            size_t want = file_size - at < SCAN_STEP ? (size_t)(file_size - at) : SCAN_STEP;
-            if (pread(fd, chunk, want, (off_t)at) != (ssize_t)want) FAIL("The auxiliary storage could not be read: %s", strerror(errno));
-            for (size_t i = 0; i + STORE_HEAD <= want; i++) {
-                uint32_t s;
-                if (chunk[i] != '3' || memcmp(chunk + i, "3VVN", 4)) continue;
-                if ((s = bank_size(chunk + i, file_size - (at + i)))) { base = at + i; size = s; break; }
+    for (uint64_t at = AUX_HEAD; !kind && at + WINDOW <= file_size; ) {
+        size_t want = file_size - at < SCAN_STEP ? (size_t)(file_size - at) : SCAN_STEP;
+        if (pread(fd, chunk, want, (off_t)at) != (ssize_t)want) FAIL("The auxiliary storage could not be read: %s", strerror(errno));
+        for (size_t i = 0; i + WINDOW <= want; i++) {
+            uint64_t p = at + i;
+            uint32_t s;
+            if (chunk[i] == '3' && !memcmp(chunk + i, "3VVN", 4) && (s = v3_bank_size(chunk + i, file_size - p))) {
+                base = p; size = s; kind = 1;
+                break;
             }
-            at += want - (STORE_HEAD - 1); /* the next read overlaps this one's last bytes */
+            if (!memcmp(chunk + i + 4, "2nvram", 6) || !memcmp(chunk + i + 4, "nvram", 5)) {
+                size_t room = file_size - p < BANK_MAX ? (size_t)(file_size - p) : BANK_MAX;
+                v2 = chunk[i + 4] == '2';
+                if (chrp_checksum(chunk + i) == chunk[i + 1] && pread(fd, bank, room, (off_t)p) == (ssize_t)room &&
+                    (s = chrp_bank_size(bank, (uint32_t)room, v2))) {
+                    base = p; size = s; kind = 2;
+                    break;
+                }
+            }
         }
+        at += want - (WINDOW - 1); /* the next read overlaps this one's last bytes */
     }
-    if (!size) FAIL("This Mac's auxiliary storage has no NVRAM store (3VVN); nothing was changed.");
-    if (!(bank = malloc(size))) FAIL("Not enough memory to read the NVRAM store.");
+    if (!kind) FAIL("This Mac's auxiliary storage has no NVRAM store (neither 3VVN nor 2nvram); nothing was changed.");
     for (unsigned k = 0; k < STORE_BANKS; k++) {
         uint64_t b = base + (uint64_t)k * size;
-        if (b + STORE_HEAD > file_size) break;
-        uint8_t h[STORE_HEAD];
-        if (pread(fd, h, STORE_HEAD, (off_t)b) != STORE_HEAD) FAIL("The NVRAM store could not be read: %s", strerror(errno));
-        if (k && bank_size(h, file_size - b) != size) {
-            if (blank(h, STORE_HEAD)) continue; /* another bank, erased or zeroed */
-            break;
-        }
-        if (pread(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+        uint8_t h[WINDOW];
         int changed = 0;
-        for (uint32_t at = STORE_HEAD; at + RECORD_HEAD < size; ) {
-            uint8_t *r = bank + at;
-            uint16_t start;
-            memcpy(&start, r, 2);
-            if (blank(r, RECORD_HEAD)) break; /* erased or zeroed: the end of the records */
-            if (start != RECORD_START) { at += RECORD_HEAD; continue; } /* as the kernel skips one */
-            uint32_t name_size = get32(r + 8), data_size = get32(r + 12);
-            if (!name_size || name_size > size - at - RECORD_HEAD || data_size > size - at - RECORD_HEAD - name_size) break;
-            uint8_t *name = r + RECORD_HEAD;
-            if (r[2] == RECORD_ACTIVE && holds(name, name_size, "boot") && holds(name, name_size, "fail")) {
-                r[2] = RECORD_DELETING;
-                changed++;
+        if (b + size > file_size) break;
+        if (pread(fd, h, WINDOW, (off_t)b) != WINDOW) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+        if (kind == 1) {
+            if (k && v3_bank_size(h, file_size - b) != size) {
+                if (blank(h, STORE_HEAD)) continue; /* another bank, erased or zeroed */
+                break;
             }
-            at += RECORD_HEAD + name_size + data_size;
+            if (pread(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+            for (uint32_t at = STORE_HEAD; at + RECORD_HEAD < size; ) {
+                uint8_t *r = bank + at;
+                uint16_t start;
+                memcpy(&start, r, 2);
+                if (blank(r, RECORD_HEAD)) break; /* erased or zeroed: the end of the records */
+                if (start != RECORD_START) { at += RECORD_HEAD; continue; } /* as the kernel skips one */
+                uint32_t name_size = get32(r + 8), data_size = get32(r + 12);
+                if (!name_size || name_size > size - at - RECORD_HEAD || data_size > size - at - RECORD_HEAD - name_size) break;
+                uint8_t *name = r + RECORD_HEAD;
+                if (r[2] == RECORD_ACTIVE && holds(name, name_size, "boot") && holds(name, name_size, "fail")) {
+                    r[2] = RECORD_DELETING;
+                    changed++;
+                }
+                at += RECORD_HEAD + name_size + data_size;
+            }
+        } else {
+            if (k) {
+                if (!chrp_name(h + 4, v2) || chrp_checksum(h) != h[1]) {
+                    if (blank(h, WINDOW)) continue; /* another bank, erased or zeroed */
+                    break;
+                }
+            }
+            if (pread(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be read: %s", strerror(errno));
+            if (chrp_bank_size(bank, size, v2) != size) break; /* not a bank of this store */
+            changed = chrp_clear(bank, size, v2);
         }
         cleared += changed;
         if (changed && pwrite(fd, bank, size, (off_t)b) != (ssize_t)size) FAIL("The NVRAM store could not be written: %s", strerror(errno));

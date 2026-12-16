@@ -60,6 +60,12 @@ struct RootView: View {
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
     @State private var pageHidden = false
+    /// The page settles a little smaller as a start's preview flies out over it, and is
+    /// released in the same frame as a close begins — no animation: snapping back to full
+    /// size while the page is still hidden cannot be seen, and the page then fades back
+    /// at full size. Held on the close too, the scale animated the page's own scroll up
+    /// under the shrinking picture — a jiggle in the middle of the animation.
+    @State private var pageScaled = false
     @State private var zoomImage: UIImage?
     /// Where each hero picture sits in the window, in global points: the start's flying
     /// copy leaves from exactly that rectangle, corner radius and all.
@@ -78,6 +84,7 @@ struct RootView: View {
     @State private var accentBlend: DeskAccentBlend?
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
@@ -237,15 +244,13 @@ struct RootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // While a start's preview flies to the screen the page behind it fades out and
-        // settles a little smaller, the way an app opening takes its launcher with it. The
-        // blur is what is gone: it moved the picture the copy has just left. The page comes
-        // back as the session closes over it. Anchored at the bottom, on the line the
-        // closing session settles on: at the default centre anchor the page's bottom edge
-        // rode up for the whole fade on both journeys, so the bottom of the interface
-        // appeared late coming back and vanished early going out — the old tab-switch
-        // defect, on the start and the close alike.
+        // settles a little smaller (`pageScaled`), the way an app opening takes its
+        // launcher with it. The page comes back as the session closes over it — at full
+        // size, released without animation while the page is still hidden: a scale animated
+        // on the close moved the hero's slot under the shrinking picture, so the picture
+        // landed a hair off it, and the page's own scroll rode the scale for a jiggle.
         .opacity(pageHidden ? 0 : 1)
-        .scaleEffect(pageHidden ? 0.96 : 1, anchor: .bottom)
+        .scaleEffect(pageScaled ? 0.96 : 1, anchor: .bottom)
     }
 
     /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
@@ -264,7 +269,9 @@ struct RootView: View {
               let picture = UIImage(contentsOfFile: MacPreview.file(for: mac).path) else {
             running = nil
             // The page comes back as the session goes, even when there was no preview to
-            // fly: a close that left `pageHidden` set hid every page behind it.
+            // fly: a close that left `pageHidden` set hid every page behind it. Its size
+            // is released here too, without animation, while the page is still hidden.
+            pageScaled = false
             withAnimation(reduceMotion ? nil : DeskMotion.swap) { pageHidden = false }
             return
         }
@@ -276,6 +283,9 @@ struct RootView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard bootZoom?.id == mac.id, sessionDown else { return }
+            // Released without animation while the page is still hidden: snapping back to
+            // full size there cannot be seen, and the fade below runs at full size.
+            pageScaled = false
             withAnimation(.easeInOut(duration: 0.4)) {
                 zoomOut = false
                 pageHidden = false
@@ -308,14 +318,21 @@ struct RootView: View {
             // through the close ahead of the page.
             withAnimation(reduceMotion ? nil : DeskMotion.swap) {
                 running = mac
-                if !reduceMotion { pageHidden = true }
+                if !reduceMotion {
+                    pageHidden = true
+                    pageScaled = true
+                }
             }
             return
         }
         // The copy takes the hero's place in the same frame it is asked for; the page fades
-        // under it over the flight's own run, so the two are one movement.
+        // and settles a little smaller under it over the flight's own run, so the two are one
+        // movement.
         bootZoom = mac
-        withAnimation(.easeInOut(duration: 0.4).delay(0.12)) { pageHidden = true }
+        withAnimation(.easeInOut(duration: 0.4).delay(0.12)) {
+            pageHidden = true
+            pageScaled = true
+        }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
@@ -358,16 +375,19 @@ struct RootView: View {
                         .frame(width: start.width, height: start.height)
                         // The blur applies to the picture alone, and sits inside the clip:
                         // the bezel is drawn over it in `BootZoom`, outside the blur, so
-                        // the outline stays sharp while its contents dissolve. An opaque
-                        // blur under the clip also squared the hero's rounded corners off
-                        // the moment the flight began; inside it, the corner holds.
-                        .blur(radius: zoomOut ? 20 : 0)
-                    // The black the picture fades into, under the bezel and clipped with
-                    // the picture: the outline is never blackened by it — it is already
-                    // black, and stays round the fading picture to the end. A shade, not
-                    // pure black: the app's own card keeps a hint of its colour so the
-                    // bezel still reads against it.
-                    Desk.card
+                        // the outline stays sharp while its contents dissolve. In light mode
+                        // there is none: a blurred dark screen under the fading wash read
+                        // as a grey smudge on the white page, where the white background
+                        // already sets the black bezel off. An opaque blur under the clip
+                        // also squared the hero's rounded corners off the moment the flight
+                        // began; inside it, the corner holds.
+                        .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
+                    // The app's own background the picture fades into, under the bezel and
+                    // clipped with the picture: the outline is never blackened by it — it is
+                    // already black, and stays round the fading picture to the end. The app's
+                    // page, not a separate grey: in dark mode its own shade (16) sets the
+                    // black bezel off, and in light mode the pale page already does.
+                    Desk.page
                         .opacity(zoomOut ? 1 : 0)
                         .animation(.easeIn(duration: 0.22).delay(0.12), value: zoomOut)
                 }
@@ -517,15 +537,14 @@ private struct BootZoom: ViewModifier, Animatable {
             .overlay {
                 GeometryReader { proxy in
                     let band = PreviewBezel.width(for: proxy.size.width)
-                    RoundedRectangle(cornerRadius: corner + band, style: .continuous)
-                        .strokeBorder(Color.black, lineWidth: band)
-                        // Outside the picture's edge, as the hero's bezel is drawn: a band
-                        // stroked inside the clip cut the picture's rim. Fading as the
-                        // picture grows: the bezel is there at the hero and gone by the
-                        // time the picture fills the screen, so the screen is filled
-                        // seamlessly rather than including the bezel.
-                        .padding(-band)
-                        .opacity(1 - CGFloat(t))
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .stroke(Color.black, lineWidth: band)
+                        // Half in the picture's rim and half out, as the hero's bezel is drawn,
+                        // centred on its corner so the outer edge stays concentric. It holds
+                        // through the zoom and fades only in its last quarter: fading from the
+                        // start emptied the bezel while the picture was still small, and the
+                        // thread of black was gone long before the screen was filled.
+                        .opacity(t > 0.75 ? (1 - t) / 0.25 : 1)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))

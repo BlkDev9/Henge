@@ -59,10 +59,10 @@ struct MacSettingsView: View {
         } message: {
             Text("Its disk is removed from this \(Device.name).")
         }
-        .confirmationDialog("Clear damaged installation error?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Clear damaged installation error") { machines.clearFailedBoots(mac) { cleared = $0 } }
+        .confirmationDialog("Clear Errors?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear Errors") { machines.clearFailedBoots(mac) { cleared = $0 } }
         } message: {
-            Text("The failed-boot record in the Mac's NVRAM is removed, so iBoot boots macOS again instead of offering to reinstall it. Everything else in its NVRAM stays (boot-args, the boot volume and the rest). The Mac must be shut down; a saved Mac (instant resume) is dropped.")
+            Text("Use this when this Mac won't start: after several failed boots (or a damaged installation) iBoot offers to reinstall macOS instead of booting it. It clears the failed-boot record in the Mac's NVRAM, so the next start boots macOS normally. Nothing else in its NVRAM changes (boot-args, the boot volume and the rest stay). Shut the Mac down first; a saved Mac (instant resume) is dropped.")
         }
     }
 
@@ -249,7 +249,7 @@ struct MacSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             divider
-            row("Clear damaged installation error", symbol: nil, tint: Desk.accentLight) { confirmClear = true }
+            row("Clear Errors", symbol: nil, tint: Desk.accentLight) { confirmClear = true }
             if cleared {
                 divider
                 Text("Cleared. The next time this Mac starts, iBoot boots macOS instead of offering to reinstall it.")

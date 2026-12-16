@@ -437,6 +437,9 @@ struct InstallView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .deskCard(radius: 30)
         }
+        // The gap the finished and failed cards keep under the page's title: the
+        // Installing card had none, so the title sat glued to it.
+        .padding(.top, 8)
         .onChange(of: stage) { value in
             stageSeen = value
             stageStarted = Date()

@@ -56,14 +56,12 @@ struct HomeView: View {
     @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
 
-    /// The Mac on show: the one picked, or the one used last — except for the few frames
-    /// between the tap and the flight's start, where the hero keeps reading the leaving
-    /// Mac (the rows change places on the tap frame already, see `listLead`).
+    /// The Mac on show: the one picked, or the one used last. The card takes the incoming
+    /// Mac on the tap frame itself — its words wait for the pictures to cover them
+    /// (`heroWords`), but its slot takes the incoming Mac's shape at once, so the page and
+    /// the rows below it settle at their new height before the flight's rectangles are
+    /// measured (the flight starts 40 ms later), and nothing changes shape mid-flight.
     private var mac: VirtualMac? {
-        if let flight = flying, !flight.flying,
-           let leaving = machines.all.first(where: { $0.id == flight.from.id }) {
-            return leaving
-        }
         if let chosen, let mac = machines.all.first(where: { $0.id == chosen }) { return mac }
         return machines.all.max { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }
     }
@@ -219,7 +217,8 @@ struct HomeView: View {
                         // for *this* Mac, and the rows change places at the tap (`listLead`).
                         // This measure is that row's, the only one there is.
                         if var flight = flying, !flight.flying, flight.from.id == id {
-                            flight.rowTo = frame
+                            flight.rowTo = CGRect(x: frame.minX, y: frame.minY,
+                                                  width: 44, height: 44 / flight.from.aspect)
                             flying = flight
                         }
                     }
@@ -423,11 +422,14 @@ struct HomeView: View {
                     if other.id != rest.last?.id { Rectangle().fill(Desk.hairline).frame(height: 0.5) }
                 }
             }
-            // The rows bring their own surfaces for the press (`MinimizedMacStyle`): clipped
-            // to the card's corners, the top and bottom rows round with the card instead of
-            // squaring its corners off. The hairline edge is drawn outside the clip.
+            // The rows bring their own card surface (`MinimizedMacStyle`), so the whole row
+            // shrinks under the hand instead of standing on a card that cannot give way for
+            // one row: clipped to the card's corners, the top and bottom rows round with the
+            // card instead of squaring its corners off. The hairline edge is drawn outside
+            // the clip and no background sits behind the rows — each row brings `Desk.card`
+            // itself, together with its pressed grey.
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .deskCard()
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
         }
     }
 
@@ -528,10 +530,11 @@ struct HomeView: View {
         _ = DeskGlow.shared.color(for: other)
         // The hero slot the incoming picture lands in: the same slot, its height the
         // incoming Mac's own (`other.aspect`), so the picture lands on the hero it becomes
-        // rather than on the leaving Mac's shape. The row it starts from is the pressed
-        // Mac's, and the row the outgoing picture lands in is the one born for `shown` at
-        // the tap — the stale row from the last time it was one stands in till the tap's
-        // layout measures it (see `onPreferenceChange`).
+        // rather than on the leaving Mac's shape. The card already takes that shape on this
+        // tap frame (`mac`), and the rows below it change places too, so the page settles at
+        // its new height before the flight runs. The row the incoming picture starts from is
+        // the pressed Mac's, and the row the outgoing picture lands in is the one born for
+        // `shown` at the tap — measured again before the flight runs, below.
         let heroTo = CGRect(x: hero.minX, y: hero.minY,
                             width: hero.width, height: hero.width / other.aspect)
         let flight = SwitchFlight(
@@ -553,6 +556,19 @@ struct HomeView: View {
             // frames the settled page needs, then fly.
             try? await Task.sleep(nanoseconds: 40_000_000)
             guard flying?.to.id == other.id else { return }
+            // The page and its rows settled at the incoming Mac's shape on the tap frame:
+            // read the row born for the leaving Mac as it is drawn now, and the hero slot
+            // at the incoming Mac's own height, so the pictures fly to the places they will
+            // land on — the tap's own measures were taken against the leaving Mac's shape,
+            // and a swap across two shapes would land them a page away, only to jump when
+            // the flight cleared. Set before the flight's flag flips, so the animation
+            // still runs once, to these targets.
+            if let settled = rowFrames[shown.id] {
+                flying?.rowTo = CGRect(x: settled.minX, y: settled.minY,
+                                       width: 44, height: 44 / shown.aspect)
+            }
+            flying?.heroTo = CGRect(x: hero.minX, y: hero.minY,
+                                    width: hero.width, height: hero.width / other.aspect)
             withAnimation(DeskMotion.switchFly) {
                 flying?.flying = true
                 flying?.swapProgress = 1
@@ -629,10 +645,10 @@ struct HomeView: View {
         }
     }
 
-    /// What the hero reads while a swap is in flight: the card takes the incoming Mac as
-    /// the flight starts, but its words stay the leaving Mac's (`heroWords`) until the
-    /// flying pictures are over them, then cut over unseen. No fade, and never before
-    /// or after that cover.
+    /// What the hero reads while a swap is in flight: the card takes the incoming Mac on
+    /// the tap frame, so its shape and the rows below it settle before the flight runs,
+    /// but its words stay the leaving Mac's (`heroWords`) until the flying pictures are
+    /// over them, then cut over unseen. No fade, and never before or after that cover.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
         MacHero(mac: mac, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
@@ -642,8 +658,8 @@ struct HomeView: View {
                 words: heroWords,
                 swapFlight: flying)
             // A card per Mac, with an identity transition: the one taking the hero is
-            // drawn already as the hero, so the card is in place the moment the flight
-            // starts, and only its words wait for the pictures to cover them.
+            // drawn already as the hero, so the card is in place on the tap frame, and
+            // only its words wait for the pictures to cover them.
             .id(mac.id)
             .transition(.identity)
     }
@@ -945,12 +961,15 @@ private struct MinimizedMacStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            // The press carries the row's whole cell, padding and all, not only what is
-            // drawn on it: the card behind the rows is one surface shared by all of them
-            // and cannot give way for one, so the row brings the pressed grey itself —
-            // under its words and picture, the same grey the trackpad keys take — and the
-            // drop and the shrink take the background with them. The card's corners clip
-            // it (see `others`).
+            // The whole row gives way under the hand: its resting card surface, the
+            // pressed grey over it, and its picture, words and chevron. The row brings
+            // its own card surface (`Desk.card`) rather than sharing the card behind
+            // every row — that one surface cannot give way for one row, and left the
+            // original card standing behind the shrunken row. Its own background goes
+            // with the scale and the drop, so the whole minimized Mac shrinks as one
+            // cell; the clip on the rows rounds the first and last with the card (see
+            // `others`), and the hairline edge is drawn outside the clip.
+            .background(Desk.card)
             .background(Desk.raised.opacity(configuration.isPressed ? 0.8 : 0))
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
@@ -1024,7 +1043,11 @@ private struct SwitchFlight {
     let from: VirtualMac
     let to: VirtualMac
     let heroFrom: CGRect
-    let heroTo: CGRect
+    /// The hero slot the flight lands in: the incoming Mac's own height (`switchTo`), so the
+    /// picture lands on the hero it becomes rather than on the leaving Mac's shape. Held rather
+    /// than constant: the slot is measured again on the settled layout before the flight runs,
+    /// so a swap across two screen shapes still lands where the new hero is drawn.
+    var heroTo: CGRect
     let rowFrom: CGRect
     /// The row the outgoing picture lands in: measured on the first layout after the
     /// tap (`onPreferenceChange(RowSwitchFrameKey.self)`), before the flight starts.

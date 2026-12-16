@@ -324,23 +324,35 @@ restore OS asks for its keys itself; the host only fetches the URL it names).
 After several failed boots in a row iBoot keeps the failure in the Mac's NVRAM and
 offers to reinstall macOS instead of booting it. A virtual Mac has no SMC (where
 real Apple Silicon counts boot failures), so the record is in the guest's NVRAM
-inside `auxiliary.bin`: Apple's v3 variable store ("3VVN",
-`iokit/Kernel/IONVRAMV3Handler.cpp`) somewhere after the 16 KB header
-Virtualization.framework keeps for itself. A bank of the store (two, 64 KB each;
-the one in use is the one with the newer generation) starts with a 24-byte header
-(`"3VVN"`, size, generation, state, flags, version 1, reserved, and the system
-and common regions' sizes), then records: a 36-byte header (start id 0x55AA, state,
-reserved, attributes, name and data sizes, GUID, CRC over the data), the name (NUL
-included) and the data. A record in use has state 0x7F; marking one deleted sets
-0x7C (`VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION`), as the kernel does,
-so readers skip it. 0xFD is deleted, 0xFE deleted in transition, 0xFB a record
-whose CRC failed.
+inside `auxiliary.bin`, somewhere after the 16 KB header Virtualization.framework
+keeps for itself. XNU reads either Apple's CHRP NVRAM (`iokit/Kernel/IONVRAMCHRPHandler.cpp`,
+which Apple Silicon Macs use) or the v3 variable store (`iokit/Kernel/IONVRAMV3Handler.cpp`),
+and `hv_aux_clear_boot_failure()` looks for both.
 
-*Clear damaged installation error* in a Mac's settings (Manage) calls
-`hv_aux_clear_boot_failure()` (`host/diskgrow.c`) with the Mac shut down. It scans
-`auxiliary.bin` from 16 KB on for the store, and in every bank of it marks active
-records whose name holds both "boot" and "fail" (in any case) deleted. Nothing
-else in the store, or in the file, changes: `boot-args` and the rest of the NVRAM
-stay, and a Mac with no failed-boot record (or no store) says so and changes
-nothing (`tests/test_aux_nvram.c`). A saved Mac (instant resume) is dropped first:
-it would resume with the NVRAM it had and could write the record back.
+A CHRP bank (16 KB; "nvram" v1 or "2nvram" v2) starts with a 32-byte header: a
+16-byte CHRP header (signature 0x5A, an 8-bit checksum, the length in 16-byte blocks,
+the name), then adler32 of the bank from the generation field (offset 20) on, the
+generation and 8 bytes of padding. Partitions follow from offset 32, each a CHRP
+header (signature 0x70, checksum, length) named "common"/"system"
+("2common"/"2system" in v2), and their entries are `name=data` ended by a NUL.
+Deleting an entry compacts the partition and zero-fills the rest; adler32 is
+recounted. The generation stays as it is, so the bank with the newer one (the one
+iBoot and the kernel read) stays the same.
+
+A v3 bank (64 KB) starts with a 24-byte header (`"3VVN"`, size, generation, state,
+flags, version 1, reserved, and the system and common regions' sizes), then records:
+a 36-byte header (start id 0x55AA, state, reserved, attributes, name and data
+sizes, GUID, CRC over the data), the name (NUL included) and the data. A record in
+use has state 0x7F; marking one deleted sets 0x7C (`VAR_ADDED & VAR_DELETED &
+VAR_IN_DELETED_TRANSITION`), as the kernel does, so readers skip it. 0xFD is
+deleted, 0xFE deleted in transition, 0xFB a record whose CRC failed.
+
+*Clear Errors* in a Mac's settings (Manage) calls `hv_aux_clear_boot_failure()`
+(`host/diskgrow.c`) with the Mac shut down. It scans `auxiliary.bin` from 16 KB on
+for either store, and in every bank of it clears the entries whose name holds both
+"boot" and "fail" (in any case). Nothing else in the store, or in the file,
+changes: `boot-args` and the rest of the NVRAM stay, and a Mac with no failed-boot
+record (or no store it knows: the message says "neither 3VVN nor 2nvram") says so
+and changes nothing (`tests/test_aux_nvram.c`). A saved Mac (instant resume) is
+dropped first: it would resume with the NVRAM it had and could write the record
+back.

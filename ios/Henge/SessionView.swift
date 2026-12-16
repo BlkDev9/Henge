@@ -132,7 +132,10 @@ struct SessionView: View {
             // on the trackpad drawn over it.
             let veilDanger = bootFailure != nil || bootFailed || state == 2 || state == 3
             ZStack(alignment: .topLeading) {
-                (landscape || zoomed ? Color.black : Desk.page)
+                // Pitch black in every layout — upright too: the session is the screen, and
+                // the app's page (16 in dark mode) would read as a grey layer round it in
+                // portrait.
+                Color.black
                 // One view in every layout: it holds the layer the engine draws into. The
                 // boot's veil draws just above the display and *below* the input layer and
                 // the cards — its wash must not sit over the session's own controls, which
@@ -215,6 +218,11 @@ struct SessionView: View {
                 // up, the loupe what shows the screen's picture.
                 if typing && touchBarOn {
                     TouchBarShelf(full: full, keyboard: insets.bottom)
+                        // Above every row, the tool buttons included, while both cross the
+                        // window: the row rises behind the display as the keyboard opens,
+                        // and the strip stands at the keyboard's edge — the strip stays on
+                        // top of it all.
+                        .zIndex(1)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
@@ -794,9 +802,9 @@ struct SessionView: View {
                         // main actor: `UIPasteboard.general.hasStrings` is the same
                         // question PasteButton answers about a String payload.
                         let pasteAvailable = UIPasteboard.general.hasStrings
-                        // The spacing is the floating pill's own: a tight group under the
-                        // Mac, not a strip spread across the width.
-                        HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
+                        // The spacing is the floating pill's own — with its divider — only a
+                        // little wider: a spaced group under the Mac, not a tight strip.
+                        HStack(spacing: 10) {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
                             if pasteAvailable { pasteTool }
@@ -804,6 +812,7 @@ struct SessionView: View {
                                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
                             }
                             tool("info.circle", "Details") { showDetails = true }
+                            Rectangle().fill(Desk.hairline).frame(width: 1, height: 22).padding(.horizontal, 4)
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
                         }
                         .padding(.horizontal, 22)
