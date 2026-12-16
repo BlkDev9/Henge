@@ -975,21 +975,24 @@ struct SessionView: View {
             }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
-            tool("pause.fill", "Pause", tint: .white) { pauseTapped() }
+            // No Pause button here: pausing is under the Shut down dialog's "Pause Instead",
+            // where the Mac is stopped by hand, and the pill keeps the tools used while it
+            // runs.
             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
         }
         .padding(.horizontal, 8)
         .frame(height: 50)
         .deskGlass(in: Capsule())
-        .transition(reduceMotion ? .opacity : .move(edge: landscape ? .top : .bottom).combined(with: .opacity))
-        if controlsHidden || typing {
-            EmptyView()
-        } else if let barY = layout.barY {
-            pill.position(x: layout.touch.midX, y: barY)
-        } else if landscape || typing {
-            pill.position(x: layout.touch.midX, y: top + 25)
-        } else {
-            pill.position(x: layout.touch.midX, y: layout.touch.height - layout.insets.bottom - 34)
+        // Where the pill sits: beside the Mac when there is room, at the top while
+        // landscape, and at the bottom upright.
+        let y = layout.barY ?? (landscape ? top + 25 : layout.touch.height - layout.insets.bottom - 34)
+        // The transition sits on the positioned pill — the conditional's own view: inside
+        // `.position` the hide took the pill away with no animation at all, while the rise
+        // slid it in. Outermost, the hide plays the move back out as the rise plays it in.
+        if !controlsHidden && !typing {
+            pill
+                .position(x: layout.touch.midX, y: y)
+                .transition(reduceMotion ? .opacity : .move(edge: landscape ? .top : .bottom).combined(with: .opacity))
         }
         if zoomed { zoomMap(layout) }
     }
