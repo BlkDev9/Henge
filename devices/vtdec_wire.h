@@ -37,11 +37,16 @@
 #define VT_K_MEP VT_FOURCC(',', 'm', 'e', 'p')
 #define VT_K_ERR VT_FOURCC(',', 'e', 'r', 'r')
 #define VT_K_HIN VT_FOURCC(',', 'h', 'i', 'n')
+#define VT_K_CAN VT_FOURCC(',', 'c', 'a', 'n')
+#define VT_K_FDS VT_FOURCC(',', 'f', 'd', 's')
+#define VT_K_SBF VT_FOURCC(',', 's', 'b', 'f')
 
 /* Value types. */
 #define VT_T_U32 VT_FOURCC('=', 'u', '3', '2')
 #define VT_T_S32 VT_FOURCC('=', 's', '3', '2')
 #define VT_T_PLS VT_FOURCC('=', 'p', 'l', 's')
+#define VT_T_FDS VT_FOURCC('=', 'f', 'd', 's')
+#define VT_T_SBF VT_FOURCC('=', 's', 'b', 'f')
 
 /* Message types the guest sends. */
 #define VT_T_DECS VT_FOURCC('d', 'e', 'c', 's')
@@ -60,6 +65,33 @@
 #define VT_T_DMEP VT_FOURCC('-', 'm', 'e', 'p')
 #define VT_T_DUUI VT_FOURCC('-', 'u', 'u', 'i')
 
+/* session-level message types the guest sends after +dec (reims-vgpu's paravirt decoder) */
+#define VT_T_DSET VT_FOURCC('d', 's', 'e', 't')
+#define VT_T_DCOP VT_FOURCC('d', 'c', 'o', 'p')
+#define VT_T_DSUP VT_FOURCC('d', 's', 'u', 'p')
+#define VT_T_DCAN VT_FOURCC('d', 'c', 'a', 'n')
+#define VT_T_DFIN VT_FOURCC('d', 'f', 'i', 'n')
+#define VT_T_DMUL VT_FOURCC('d', 'm', 'u', 'l')
+#define VT_T_DSAV VT_FOURCC('d', 's', 'a', 'v')
+#define VT_T_DSTS VT_FOURCC('d', 's', 't', 's')
+#define VT_T_DTIL VT_FOURCC('d', 't', 'i', 'l')
+#define VT_T_DINV VT_FOURCC('d', 'i', 'n', 'v')
+#define VT_T_DSTA VT_FOURCC('d', 's', 't', 'a')
+#define VT_T_DFRM VT_FOURCC('d', 'f', 'r', 'm')
+#define VT_T_DBUF VT_FOURCC('D', 'b', 'u', 'f')
+#define VT_T_DEMT VT_FOURCC('D', 'e', 'm', 't')
+#define VT_T_DFUB VT_FOURCC('D', 'f', 'u', 'b')
+#define VT_K_REQ  VT_FOURCC(',', 'r', 'e', 'q')
+#define VT_T_DINV VT_FOURCC('d', 'i', 'n', 'v')
+#define VT_T_DSUP VT_FOURCC('d', 's', 'u', 'p')
+#define VT_T_DCOP VT_FOURCC('d', 'c', 'o', 'p')
+#define VT_T_DCAN VT_FOURCC('d', 'c', 'a', 'n')
+#define VT_T_DFIN VT_FOURCC('d', 'f', 'i', 'n')
+#define VT_T_DMUL VT_FOURCC('d', 'm', 'u', 'l')
+#define VT_T_DSAV VT_FOURCC('d', 's', 'a', 'v')
+#define VT_T_DSTS VT_FOURCC('d', 's', 't', 's')
+#define VT_T_DTIL VT_FOURCC('d', 't', 'i', 'l')
+
 /* The statuses (the synchronous value of the guest's send, and a reply's ,err). Apple's. */
 #define HV_VTDEC_NO_ERROR 0
 #define HV_VTDEC_PARAMETER (-12902)
@@ -69,6 +101,9 @@
 #define HV_VTDEC_MOTION_ESTIMATION_PROCESSOR_NOT_FOUND (-19350)
 #define HV_VTDEC_MALFORMED_MESSAGE (-19093)
 #define HV_VTDEC_SESSION_NOT_FOUND (-19094)
+#define HV_VTDEC_UNIMPLEMENTED (-12782)
+#define HV_VTDEC_NO_DECODER (311)
+#define HV_VTDEC_VIDEO_DECODER_BAD_DATA (-12909)
 #define HV_VTDEC_UNSUPPORTED_GUEST (-19960)
 
 typedef struct HvVtdecMsg {

@@ -48,12 +48,16 @@ typedef struct HvVtdec {
      void *decode; /* HvVtdecDecode *, kept as void * so the header needs no include */
      /* sessions the guest has opened, by 16-byte UUID */
 #define HV_VTDEC_MAX_SESSIONS 64
-     struct { int used; uint8_t uuid[16]; int codec; } sessions[HV_VTDEC_MAX_SESSIONS];
+     struct { int used; uint8_t uuid[16]; int codec; int started; uint32_t width, height;
+              int pending; /* 0 idle, 1 awaiting Dbuf reply */ uint32_t req_id;
+              uint8_t buf_uuid[16]; uint32_t surface; } sessions[HV_VTDEC_MAX_SESSIONS];
  } HvVtdec;
 
 /* The device on bus, when HV_VTDEC is on (the knob is read: hv_knob[HV_K_VTDEC]); NULL when
    the bus is full or memory ran out. */
 HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus);
 void hv_vtdec_destroy(HvVtdec *d);
+/* send a host-initiated message to the guest on queue 1; returns 1 if sent now */
+int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len);
 
 #endif

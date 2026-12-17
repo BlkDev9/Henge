@@ -234,6 +234,15 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     return d;
 }
 
+int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len) {
+    if (!d) return 0;
+    int raised = 0;
+    int r = deliver_reply(d, msg, len, d->log);
+    if (r) { d->delivered++; raised = 1; }
+    if (raised) hv_virtio_interrupt(&d->vio);
+    return r;
+}
+
 void hv_vtdec_destroy(HvVtdec *d) {
     if (!d) return;
     free(d->pend);
