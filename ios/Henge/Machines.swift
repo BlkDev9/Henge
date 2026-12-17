@@ -42,6 +42,10 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var serial: String?
     /// The model identifier it reports ("Mac13,1"), chosen in its settings. nil: the ECID's own.
     var model: String?
+    /// Apple Account compatibility (SoftwareIdentity): a macserial-coherent identity generated
+    /// for this Mac at install. nil for ordinary Macs. Set once, never replaced; a Mac with one
+    /// keeps the identity it was installed with, and saving/restoring RAM is unavailable.
+    var softwareIdentity: SoftwareIdentity?
     /// Retina is the panel's own pixels at this device's shape, on an iPad or an iPhone, or a
     /// 16:9 screen at twice 1920 × 1080. Both are a choice now, on every device.
     var isRetina: Bool { retinaWide == true || (retina ?? false) }
@@ -159,6 +163,7 @@ private struct MachineFile: Codable {
     var seed: UInt64?
     var ramMB: Int?
     var soundEnabled: Bool?
+    var softwareIdentity: SoftwareIdentity?
 }
 
 @MainActor
@@ -228,6 +233,8 @@ final class Machines: ObservableObject {
                 let diskBytes = (try? fm.attributesOfItem(atPath: item.appendingPathComponent("disk.img").path)[.size] as? NSNumber)?.int64Value ?? 0
                 var mac = VirtualMac(id: id, name: info.name ?? "Mac", ecid: info.ecid, seed: info.seed ?? 0,
                                      ramMB: info.ramMB ?? Device.suggestedRAMGB * 1024, diskBytes: diskBytes)
+                guard info.softwareIdentity?.isValid != false else { continue } // a damaged identity is not listed
+                mac.softwareIdentity = info.softwareIdentity
                 let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 mac.osName = os.isEmpty ? nil : os
                 (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
@@ -276,10 +283,15 @@ final class Machines: ObservableObject {
         do {
             let data = try Data(contentsOf: folder.appendingPathComponent("machine.json"))
             let info = try JSONDecoder().decode(MachineFile.self, from: data)
+            guard info.softwareIdentity?.isValid != false else { throw message("This Mac's software identity is invalid.") }
+            if let identity = info.softwareIdentity, all.contains(where: { $0.softwareIdentity?.id == identity.id }) {
+                throw message("A Mac with this software identity is already listed. Use that Mac, or create a new Mac.")
+            }
             let missing = Self.required.filter { !FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             guard missing.isEmpty, Self.hasDisk(folder) else { throw message("The folder is missing \((missing + (Self.hasDisk(folder) ? [] : ["disk.img"])).joined(separator: ", ")).") }
             var mac = VirtualMac(name: info.name ?? folder.lastPathComponent, ecid: info.ecid, seed: info.seed ?? 0,
                                  ramMB: info.ramMB ?? 2048, diskBytes: 0, soundEnabled: info.soundEnabled)
+            mac.softwareIdentity = info.softwareIdentity
             importing = mac.name
             unpacked = 0
             let dest = mac.directory
@@ -424,7 +436,8 @@ final class Machines: ObservableObject {
         do {
             try fm.copyItem(at: mac.rom, to: partial.appendingPathComponent("AVPBooter.vmapple2.bin"))
             try fm.copyItem(at: mac.aux, to: partial.appendingPathComponent("auxiliary.bin"))
-            let info: [String: Any] = ["name": mac.name, "ecid": mac.ecid, "seed": mac.seed, "ramMB": mac.ramMB, "soundEnabled": mac.soundEnabled ?? true]
+            var info: [String: Any] = ["name": mac.name, "ecid": mac.ecid, "seed": mac.seed, "ramMB": mac.ramMB, "soundEnabled": mac.soundEnabled ?? true]
+            if let identity = mac.softwareIdentity { info["softwareIdentity"] = identity.manifest }
             try JSONSerialization.data(withJSONObject: info).write(to: partial.appendingPathComponent("machine.json"))
             let source = mac.disk.path, target = partial.appendingPathComponent(Self.packedDisk).path
             let ok = await Task.detached { () -> Bool in

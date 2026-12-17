@@ -74,6 +74,7 @@ static void *tb_frame;
 static size_t tb_frame_len;
 static int tb_frame_w, tb_frame_h;
 static unsigned long tb_frame_seq, tb_frame_taken;
+static unsigned tb_frames_logged; /* reset when the device asks for the bar: a boot's own first lines */
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -223,6 +224,7 @@ void hv_share_set_touchbar(int on) {
         touchbar_wanted = on ? 1 : 0;
         tb_seq++;
         tb_touch_count = 0;
+        if (touchbar_wanted) tb_frames_logged = 0; /* each ask is a boot: its first frames get their lines */
         if (!touchbar_wanted) {
             /* Off: no strip is left for the next time it is asked for, and the device drops
                the picture it has. */
@@ -1201,9 +1203,8 @@ static int touchbar_frame_put(Conn *c, Request *r) {
     tb_frame_seq++;
     heard_from(r);
     pthread_mutex_unlock(&clip_mu);
-    static int logged;
-    if (logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
-        logged++;
+    if (tb_frames_logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
+        tb_frames_logged++;
         fprintf(stderr, "hengevm: touch bar: frame %d x %d, %zu bytes\n", w, h, n);
     }
     return respond_empty(c, r, 204, "No Content");

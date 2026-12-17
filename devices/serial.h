@@ -9,5 +9,7 @@
    ECIDs give unrelated strings, so no two machines share an identity. `out` is 32 bytes, the size
    of the config region's field (devices/cfg.c), and is NUL-terminated at 12. */
 void hv_serial_from_ecid(char out[32], uint64_t ecid);
+/* 1 if the seventeen-character board serial carries the classic checksum (SoftwareIdentity). */
+int hv_legacy_mlb_valid(const char *mlb);
 
 #endif

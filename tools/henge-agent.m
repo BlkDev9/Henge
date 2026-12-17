@@ -469,6 +469,8 @@ static void sendTouchBarFrame(IOSurfaceRef surface) {
     }
     CGImageRelease(image);
     if (!jpeg.length) return;
+    if (tbLastFrame == 0) // the log's one line that says the Mac did draw and send a strip
+        hengeLog(@"Touch Bar: first frame %zux%zu, %lu bytes", w, h, (unsigned long)jpeg.length);
     tbLastFrame = now;
     int status = 0;
     request(@"POST", [NSString stringWithFormat:@"/.henge/touchbar/frame?w=%zu&h=%zu", w, h], jpeg, &status, NULL);

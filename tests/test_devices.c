@@ -873,9 +873,19 @@ static void test_virtio_balloon(void) {
     check("anonymous: madvise did not fail", a->failed, 0);
 }
 
-/* The video decoder's device (HV_VTDEC): Apple's PCI ID (106b:1a03), a virtio device whose
-   probe logs what the driver reads and writes, and completes the elements offered to it with no
-   bytes written, raising its interrupt. */
+/* big-endian helpers of the vtpv wire (devices/vtdec_wire.c), for the request built below */
+static void be32_bytes(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+
+static uint32_t be32_val(const char *s) {
+    return (uint32_t)(uint8_t)s[0] << 24 | (uint32_t)(uint8_t)s[1] << 16 | (uint32_t)(uint8_t)s[2] << 8 |
+           (uint32_t)(uint8_t)s[3];
+}
+
+/* The video decoder's device (HV_VTDEC): Apple's PCI ID (106b:1a03), a virtio device that answers
+   the guest's vtpv messages (the status in the element's writable slot, the reply built for
+   queue 1's receive buffers), and raises its interrupt. */
 static void test_virtio_vtdec(void) {
     int slot = (int)find_slot(0x106b, 0x1a03, 0);
     check("video decoder enumerated (HV_VTDEC)", slot >= 0 && slot < 32, 1);
@@ -894,16 +904,38 @@ static void test_virtio_vtdec(void) {
     offer(ring, 0);
     rd8(bar + 0x1000);
     wr16(bar + 0x3000, 0);
-    check("vtdec probe takes the message", used_idx(ring), 1);
-    check("vtdec probe writes nothing back", rd32(ring + 0x2000 + 8), 0);
-    check("vtdec probe raises its interrupt", rd8(bar + 0x1000) & 1, 1);
-    check("vtdec probe counts the notify", d->notifies, 1);
-    /* a buffer the driver offers as writable (host -> guest) is taken and left alone too */
+    check("vtdec takes the message", used_idx(ring), 1);
+    check("vtdec writes nothing back without a status slot", rd32(ring + 0x2000 + 8), 0);
+    check("vtdec raises its interrupt", rd8(bar + 0x1000) & 1, 1);
+    check("vtdec counts the notify", d->notifies, 1);
+    check("vtdec answers malformed with no slot", d->refused, 1);
+    /* an unreadable message with a status slot: the status (-19093, malformed) written into it */
     put_desc(ring, 1, buf + 0x1000, 64, 2, 0);
     offer(ring, 1);
     wr16(bar + 0x3000, 0);
-    check("vtdec probe takes a writable buffer", used_idx(ring), 2);
-    check("vtdec probe leaves it untouched", ram(buf + 0x1000)[0], 0);
+    check("vtdec takes a writable buffer", used_idx(ring), 2);
+    check("vtdec writes the malformed status", ram(buf + 0x1000)[0], 0xff);
+    check("vtdec's status is big-endian", ram(buf + 0x1000)[2], 0xb5);
+    check("vtdec's status value", ram(buf + 0x1000)[3], 0x6b);
+    /* a decs request: the message (header + ,ver) read, the status written, the reply built and
+       waiting for a receive buffer of queue 1 */
+    uint8_t *msg = ram(buf + 0x2000);
+    be32_bytes(msg, 48), memcpy(msg + 4, "vtpv", 4), memcpy(msg + 8, "decs", 4);
+    be32_bytes(msg + 12, 1);
+    memset(msg + 16, 0x27, 16);
+    for (int i = 0; i < 8; i++) msg[32 + i] = (uint8_t)(100 >> (8 * (7 - i)));
+    be32_bytes(msg + 48, 20), memcpy(msg + 52, "para", 4), be32_bytes(msg + 56, be32_val(",ver"));
+    memcpy(msg + 60, "=u32", 4), be32_bytes(msg + 64, 6);
+    put_desc(ring, 2, buf + 0x2000, 68, 1, 3);
+    put_desc(ring, 3, buf + 0x2100, 4, 2, 0);
+    offer(ring, 2);
+    wr16(bar + 0x3000, 0);
+    check("vtdec answers decs", used_idx(ring), 3);
+    check("vtdec answers decs with a status", rd32(ring + 0x2000 + 4 + 8 * 2 + 4), 4);
+    check("vtdec's decs status is no error", rd32(buf + 0x2100), 0);
+    check("vtdec answered one request", d->answered, 1);
+    check("vtdec built the decs reply", d->replies, 1);
+    check("vtdec's reply waits for a receive buffer", d->delivered, 0);
 }
 
 /* FIPS-197 appendix C.1: AES-128, key 000102..0f, plaintext 00112233..ff. */

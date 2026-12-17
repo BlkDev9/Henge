@@ -16,7 +16,7 @@ struct EngineSettingsView: View {
             VStack(spacing: 0) {
                 DeskSubtitle("Engine settings")
                 ForEach(EngineTuning.knobSections) { section in
-                    DeskHeading(section.title)
+                    DeskHeading(section.title, symbol: section.symbol)
                     VStack(spacing: 0) {
                         ForEach(Array(section.knobs.enumerated()), id: \.element.name) { index, knob in
                             if index > 0 { SettingsDivider() }
@@ -30,7 +30,7 @@ struct EngineSettingsView: View {
                     }
                     .deskCard()
                 }
-                DeskHeading("Reset")
+                DeskHeading("Reset", symbol: "arrow.counterclockwise")
                 VStack(spacing: 0) {
                     Button("Back to the engine's defaults", role: .destructive) {
                         EngineTuning.resetKnobs()

@@ -229,7 +229,7 @@ struct MacAppRunView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(17).deskCard()
 
-                DeskHeading("About")
+                DeskHeading("About", symbol: "info.circle")
                 VStack(alignment: .leading, spacing: 6) {
                     if !app.identifier.isEmpty { LabeledContent("Identifier", value: app.identifier) }
                     LabeledContent("Code", value: [app.arm64 ? "Apple silicon" : nil, app.intel ? "Intel" : nil].compactMap { $0 }.joined(separator: " and "))
@@ -243,7 +243,7 @@ struct MacAppRunView: View {
                     Text("Programs run inside Henge, one per launch. After one has run, quit Henge and open it again to run another or to start a Mac.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
                     if result != nil || !output.isEmpty {
-                        DeskHeading("Output")
+                        DeskHeading("Output", symbol: "terminal")
                         VStack(alignment: .leading, spacing: 8) {
                             Text(output.isEmpty ? "(nothing printed)" : output)
                                 .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)

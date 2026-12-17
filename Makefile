@@ -11,7 +11,7 @@ CORE = $(B)/classify.o $(B)/amx.o $(B)/operands.o $(B)/translate.o $(B)/dispatch
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_surface.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/serial.o $(B)/platform.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o \
-      $(B)/vtdec.o $(B)/vtdec_decode.o
+      $(B)/vtdec.o $(B)/vtdec_wire.o $(B)/vtdec_plist.o $(B)/vtdec_decode.o
 ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers \
              -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
@@ -182,9 +182,12 @@ $(B)/test_trans_cache: tests/test_trans_cache.c core/trans_cache.c core/trans_ca
 # The failed-boot record in a Mac's NVRAM (auxiliary.bin's "3VVN" store), on a crafted image (no machine needed).
 $(B)/test_aux_nvram: tests/test_aux_nvram.c host/diskgrow.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tests/test_aux_nvram.c host/diskgrow.c -o $@
-# The host's hardware video decoder (VideoToolbox): a frame encoded here, decoded back through the engine.
-$(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h | $(B)
-	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@
+# The host's hardware video decoder (VideoToolbox): a frame encoded here, decoded back through the
+# engine; the vtpv wire (the answers, the reply writer and the binary property lists).
+$(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h devices/vtdec_wire.c \
+                 devices/vtdec_plist.c devices/vtdec.h devices/vtdec_wire.h devices/vtdec_plist.h | $(B)
+	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_wire.c devices/vtdec_plist.c \
+	      -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
@@ -408,6 +411,9 @@ test-scroll: $(B)/test_scroll_fingers
 # Session-owned display routing, independent of JIT, Metal and a connected monitor.
 $(B)/test_display_targets: ios/Henge/DisplayTargetSelection.swift tests/test_display_targets.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
+# Apple Account compatibility's profile: the generator's rules, persistence, and the env hand-off.
+$(B)/test_software_identity: ios/Henge/SoftwareIdentity.swift tests/test_software_identity.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
 
 # The router's hand-off to the engine, with the engine call recorded instead of made.
 $(B)/test_display_router: ios/Henge/DisplayRouter.swift ios/Henge/DisplayTargetSelection.swift tests/test_display_router.swift tests/display_engine_stub.h | $(B)
@@ -432,6 +438,10 @@ test-display-routing: $(B)/test_display_targets $(B)/test_display_router $(B)/te
 	$(B)/test_legacy_external_display
 	$(B)/test_scene_manifest ios/Henge/Info.plist ios/Henge/ExternalDisplaySceneDelegate.swift
 .PHONY: test-display-routing
+
+test-software-identity: $(B)/test_software_identity
+	$(B)/test_software_identity
+.PHONY: test-software-identity
 
 # What the JIT setup tells the user and when it retries by itself, for each kind of network path and helper error.
 $(B)/test_jit_advice: ios/Henge/JIT/JITNetworkAdvice.swift tests/test_jit_advice.swift | $(B)

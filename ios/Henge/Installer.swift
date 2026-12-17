@@ -294,6 +294,10 @@ struct MacOSRelease: Identifiable, Hashable, Sendable {
     /// (installed and set up on the Mac in phone mode: Sonoma 21 GB, Ventura 19 GB).
     var macBytes: Int64 = 24 << 30
 
+    /// Only the restore builds whose kernels the account compatibility has verified handler
+    /// profiles and login tests for (24G90, 25G83, 26B123). Other builds keep the true answer.
+    var supportsSoftwareCompatibility: Bool { ["24G90", "25G83", "26B123"].contains(id) }
+
     /// The builds offered out of the box, oldest first: the same images from Apple's CDN, and
     /// Apple still signs them for virtual Macs. Apple's catalog (mesu.apple.com) lists only
     /// the newest, which the Install list adds from it when it is not one of these.
@@ -433,10 +437,15 @@ final class Installer: NSObject, ObservableObject {
         grace = .invalid
     }
 
-    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskGiB: Int) {
+    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskGiB: Int,
+               softwareCompatibility: Bool = false) {
         guard !busy else { return }
         guard Self.supportedDiskGiB.contains(diskGiB) else {
             phase = .failed("Unsupported disk size. Choose 64, 128, 256 or 512 GiB.")
+            return
+        }
+        guard !softwareCompatibility || release.supportsSoftwareCompatibility else {
+            phase = .failed("Apple Account compatibility has not been verified for this macOS build.")
             return
         }
         phase = .checking
@@ -455,7 +464,8 @@ final class Installer: NSObject, ObservableObject {
                 let ipsw = try await download(release)
                 try checkImage(ipsw, release.name)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskGiB: diskGiB)
+                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskGiB: diskGiB,
+                                      identity: softwareCompatibility ? SoftwareIdentity.make() : nil)
                 mac.osName = release.name
                 made = mac
                 phase = .installing
@@ -533,12 +543,14 @@ final class Installer: NSObject, ObservableObject {
 
     // MARK: The new machine
 
-    private func prepare(name: String, ramMB: Int, rom: URL, diskGiB: Int) throws -> VirtualMac {
+    private func prepare(name: String, ramMB: Int, rom: URL, diskGiB: Int,
+                         identity: SoftwareIdentity? = nil) throws -> VirtualMac {
         guard Self.supportedDiskGiB.contains(diskGiB) else { throw message("Unsupported disk size.") }
         let capacity = Int64(diskGiB) << 30
         // A new machine identity, as VZMacMachineIdentifier makes one: a random ECID.
         let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
         var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: capacity)
+        mac.softwareIdentity = identity
         (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         let fm = FileManager.default
         try fm.createDirectory(at: mac.directory, withIntermediateDirectories: true)
@@ -553,9 +565,10 @@ final class Installer: NSObject, ObservableObject {
         let diskSize = try fm.attributesOfItem(atPath: mac.disk.path)[.size] as? NSNumber
         guard diskSize?.int64Value == capacity else { throw message("Could not create the selected disk size.") }
         guard henge_make_aux(mac.aux.path) == 0 else { throw message("Cannot create the auxiliary storage.") }
-        let info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
+        var info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
+        if let identity { info["softwareIdentity"] = identity.manifest }
         try JSONSerialization.data(withJSONObject: info).write(to: mac.directory.appendingPathComponent("machine.json"))
-        HengeLog.log("install", "new machine \(name): ECID \(ecid), \(diskGiB) GiB sparse disk")
+        HengeLog.log("install", "new machine \(name): ECID \(ecid), \(diskGiB) GiB sparse disk\(identity != nil ? ", a software identity" : "")")
         return mac
     }
 
@@ -573,6 +586,7 @@ final class Installer: NSObject, ObservableObject {
         setenv("HV_WRITE_CACHE", "0", 1) // the ~15 GB the restore writes goes straight to storage (host/disk.c); this process runs no other Mac
         EngineTuning.apply()
         EngineTuning.setTransCache(for: mac.id) // the install boot's translations warm this Mac's own cache
+        guard SoftwareIdentity.prepare(mac.softwareIdentity) else { throw message("This Mac's software identity is invalid.") }
         let work = mac.directory.appendingPathComponent("restore", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var buffer = [CChar](repeating: 0, count: 256)

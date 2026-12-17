@@ -408,7 +408,6 @@ extension View {
     /// A card on the page.
     func deskCard(radius: CGFloat = 22) -> some View {
         background(Desk.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
     }
 
     /// A card on the page whose top corners stand a radius apart from its bottom ones: the
@@ -426,7 +425,6 @@ extension View {
                                                    bottomTrailingRadius: bottom, topTrailingRadius: top,
                                                    style: .continuous)
                 shape.fill(Desk.card)
-                    .overlay(shape.stroke(Desk.hairline, lineWidth: 0.5))
             }
         }
     }
@@ -780,18 +778,31 @@ struct JITStatusOverlay: View {
     }
 }
 
-/// Labelled the way the page's other headings are.
+/// Labelled the way the page's other headings are. A block's heading carries the block's
+/// own symbol at its left, so a page of cards reads as a list of named things rather than
+/// bare captions.
 struct DeskHeading: View {
     let title: String
-    init(_ title: String) { self.title = title }
+    let symbol: String?
+    init(_ title: String, symbol: String? = nil) {
+        self.title = title
+        self.symbol = symbol
+    }
     var body: some View {
-        Text(title)
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(Desk.dim)
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 6) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Desk.dim)
+            }
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Desk.dim)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 18)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1146,7 +1157,6 @@ extension View {
     /// high: a card raised above the others (a result, an outcome).
     func hengeCard(high: Bool = false) -> some View {
         background(high ? Desk.raised : Desk.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Desk.hairline, lineWidth: 1))
     }
 }
 

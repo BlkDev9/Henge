@@ -28,3 +28,19 @@ void hv_serial_from_ecid(char out[32], uint64_t ecid) {
     }
     out[10] = 0;
 }
+
+/* The classic board serial's check character, as macserial's FORMAT.md gives it: each of the
+   seventeen characters weighs its alphabet value by 1 or 3 alternating, and the sum must come out
+   divisible by 34. This is what says a SoftwareIdentity board serial is whole. */
+int hv_legacy_mlb_valid(const char *mlb) {
+    static const char alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"; /* no I, no O */
+    if (!mlb || !mlb[0]) return 0;
+    if (strlen(mlb) != 17) return 0;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 17; i++) {
+        const char *p = strchr(alphabet, mlb[i]);
+        if (!p || !mlb[i]) return 0;
+        sum += (unsigned)(p - alphabet) * (i & 1 ? 3 : 1);
+    }
+    return sum % 34 == 0;
+}

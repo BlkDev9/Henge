@@ -49,6 +49,8 @@ static int wc_gate_on;
 /* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
    be made, and has to know before it reaches the thread's definition below. */
 static int refresh_started;
+/* This Mac carries an opted-in software identity (Apple Account compatibility). */
+static int legacy_identity;
 static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
 static int machine_created, signals_installed;
 static uint64_t boot_args_offset;
@@ -419,8 +421,20 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
        ECID. The NIC reports the same address the ROM does, so the two cannot disagree. */
     uint8_t mac[6];
     hv_platform_mac_from_ecid(c->ecid, mac);
+    /* Apple Account compatibility (HvVmConfig.legacy_identity): the profile's own identity instead
+       of the ECID's -- a macserial-coherent twelve-character serial, the board serial that goes
+       with it, and the profile's ROM MAC, which the NIC's three others spread from. The model is
+       the one that serial decodes to (Macmini8,1), and target-type keeps the firmware's own: the
+       identity Apple checks is the serial and board serial, not the virtual board. */
+    if (c->mac_address) memcpy(mac, c->mac_address, 6);
     HvPlatformId id;
     hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    if (c->legacy_identity) {
+        hv_platform_model(&id, "Macmini8,1");
+        if (c->mlb && *c->mlb) snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+        id.board_id[0] = 0;
+        snprintf(id.serial, sizeof id.serial, "%s", c->serial);
+    }
     /* The model chosen in About This Mac is the machine's identity for the config region and the
        device tree, not only a name in the settings: the profile supplies the product name and the
        chip, and the DT walk rewrites the tree's model and product-name with them. Before this the
@@ -430,6 +444,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
     if (c->soc_name && *c->soc_name)
         snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+    legacy_identity = c->legacy_identity != 0;
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
                        .model = id.model, .soc_name = id.soc_name};
@@ -569,7 +584,10 @@ void hv_vm_destroy(void) {
     machine_created = 0;
     hv_wc_gate_set(0); /* the next boot starts with the walk cache's gate shut */
     wc_gate_on = 0;
+    legacy_identity = 0;
 }
+
+int hv_vm_legacy_identity(void) { return legacy_identity; }
 
 static int any_cpu_active(void) {
     for (int i = 0; i < ncpus; i++)

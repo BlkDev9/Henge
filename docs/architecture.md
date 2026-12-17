@@ -213,17 +213,39 @@ H.264, HEVC (or VP9) decode session as `vtpv` messages to the host (`+dec`, `dst
 descriptions and sample buffers (`reims-vgpu-video`'s `paravirt` module is an open
 implementation of the host's side). Apple's VMs carry those messages over a virtio device of
 their own: like Apple's virtio-blk (`106b:1a00`) and virtio-USB (`106b:1a01`), it takes
-virtio device type 0 and the driver matches its PCI ID alone. Its queues, its device config
-and how a message lies in a queue are not documented yet.
+virtio device type 0 and the driver matches its PCI ID alone. The transport is in the probe's
+log of the guest's own driver: queue 0 carries the requests, one element per message — the
+readable segments are the message's bytes (the `vtpv` protocol's 48-byte header atom, then its
+parameter atoms, all big-endian) and one writable segment of 4 bytes takes the synchronous
+status the driver's send returns. The replies go back as messages of their own on queue 1,
+written into receive buffers the guest offers there without kicking, so the host reads that
+queue whenever it has something to send. Nothing of the device config the driver reads has
+been seen.
 
-`HV_VTDEC` (Engine settings › Video, off) adds the device as a probe (`devices/vtdec.c`): a
-virtio device at `106b:1a03` with 256 bytes of device config (zeros unless
+`devices/vtdec_wire.c` reads the guest's messages and builds the replies (`devices/vtdec_plist.c`
+writes the binary property lists the `=pls` parameters carry). `hv_vtdec_answer` answers what
+the host answers today: `decs` with the decoder list, `dcap` with the codec's capabilities or
+NULL, `encs` and `meps` with no encoders and no processors, `+dec`, `+enc` and `+mep` refused
+in their replies' `,err` (the decoder's, encoder's and motion-estimation's errors, with the
+protocol version and the host's info), `jcap`, `jdec` and `jenc` with no JPEG hardware, and
+every close (`-all`, `-dec`, `-enc`, `-mep`, `-uui`) with the status alone; a message for a
+session there is none of is answered session-not-found. The status (0 or the OSStatus) goes
+in the element's 4-byte slot, big-endian (`HV_VTDEC_LE` writes it little-endian, for the run
+that pins the slot's byte order down); a reply a receive buffer does not take yet waits in
+the device until the guest offers one. With the list empty the guest's VideoToolbox learns
+there are no decoders here and keeps its software path — but its driver stops the
+create-destroy retry storm the silent device left it in. `HV_VTDEC_PROBE=1` makes the device
+a probe again: it logs what arrives and answers nothing.
+
+`HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device
+at `106b:1a03` with 256 bytes of device config (zeros unless
 `HV_VTDEC_CONFIG="offset=value,..."`), 2 queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits
 (`HV_VTDEC_FEATURES`) and the video class (`0x040000`). `HV_VTDEC_LOG` (or the machine's log
-level 2) logs every device config read and write, every queue notification, and each element
-offered: its segments and the first bytes it holds. The probe completes every element with
-no bytes written and raises its interrupt, so the guest's own driver says what it expects of
-the transport, and the queues keep going.
+level 2) logs every device config read and write, every queue notification, each element
+offered, each message with the status and reply it got, and each reply's delivery, the first
+1000 lines. `HV_VTDEC_LIST` makes `decs` and `dcap` name the decoders the host decodes
+(H.264's and HEVC's profiles and levels), though their sessions do not open yet: the guest's
+creates are refused with the list on as they are without it.
 
 `devices/vtdec_decode.c` is the host's decoder engine, ready for the message layer: it takes
 a stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access
@@ -234,8 +256,9 @@ synchronously and copies the picture out as 8-bit BGRA. `tests/test_vtdec.c` enc
 with VideoToolbox's encoder on the host, builds its Annex B access unit, and decodes it back
 through the engine in both codecs, checking the picture's two halves; a host with no hardware
 H.264 decoder, or whose VideoToolbox services cannot start (as on the build Mac used here,
-where both the encoder's and the decoder's sessions fail to open), skips it. Until the transport
-is known the knob does not decode for the Mac yet.
+where both the encoder's and the decoder's sessions fail to open), skips it. The message
+layer that hands it the guest's access units is the next part: the answers refuse every
+create until it is in.
 
 ## The trackpad
 

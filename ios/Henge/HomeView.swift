@@ -369,7 +369,7 @@ struct HomeView: View {
             // section heading in the app, which stands in a zero-spacing stack: the
             // page's section stack is zero-spacing too, and the gaps between the
             // hero, the tiles and this section are each view's own bottom padding.
-            DeskHeading("Other Macs")
+            DeskHeading("Other Macs", symbol: "laptopcomputer.and.iphone")
             VStack(spacing: 0) {
                 ForEach(rest) { other in
                     Button { switchTo(other) } label: {
@@ -1000,16 +1000,14 @@ private struct MinimizedMacStyle: ButtonStyle {
                                            style: .continuous)
         return configuration.label
             // The whole minimized Mac gives way under the hand: its card surface, the
-            // pressed grey over it, its hairline edge and corner radius, and its picture,
-            // words and chevron. Each row brings its own share of the card — the outer
-            // corners and the outline included — rather than a shared surface that cannot
-            // give way for one row and leaves the original standing behind the shrunken
-            // slab. The pressed grey sits between the card and the hairline, so the outline
-            // follows the shrunk cell's edge as the card does.
+            // pressed grey over it, and its picture, words and chevron. Each row brings
+            // its own share of the card — the outer corners included — rather than a
+            // shared surface that cannot give way for one row and leaves the original
+            // standing behind the shrunken slab. The pressed grey sits over the card, so
+            // both follow the shrunk cell's edge.
             .background {
                 shape.fill(Desk.card)
                     .overlay { shape.fill(Desk.raised.opacity(configuration.isPressed ? 0.8 : 0)) }
-                    .overlay { shape.stroke(Desk.hairline, lineWidth: 0.5) }
             }
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)

@@ -419,15 +419,16 @@ static BOOL page_check_due(HvObject *o, double *when) {
    the window's scattered pages, a thousand remaps on the worker that also draws). The build runs on a queue of
    its own and the swap is applied when it is done: the frame showing stays one frame longer, and the worker
    keeps drawing. Only plain (one-plane) surfaces defer; a planar surface's build touches tables the worker owns.
-   Off unless asked: it kept a surface the guest had unmapped while it was building, and the next surface to get
-   that mapping id drew over the dead surface's pages (macOS 14 bootlooped, macOS 27 went to Recovery). The
-   insert is cancelled now; HV_PVG_PRESENT_ASYNC=1 turns it on. */
+   It used to be off unless asked: its build once inserted a surface the guest had unmapped while it was
+   building, and the next surface to get that mapping id drew over the dead surface's pages (macOS 14
+   bootlooped, macOS 27 went to Recovery). The insert is cancelled now and the build re-reads the descriptor it
+   builds from; on is the default, and HV_PVG_PRESENT_ASYNC=0 turns it off. */
 static int present_async_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load(&on);
     if (v < 0) {
         const char *e = getenv("HV_PVG_PRESENT_ASYNC");
-        v = e && *e && strcmp(e, "0") != 0;
+        v = !(e && strcmp(e, "0") == 0);
         atomic_store(&on, v);
     }
     return v;

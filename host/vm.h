@@ -25,8 +25,20 @@ typedef struct HvVmConfig {
        soc_name go through the config region; product_name and model_id are fixed
        up in the device tree while iBoot runs, which hardcodes them (dt_fixup.c).
        model_id changes hw.model: experimental. Not applied to installer boots. */
+    /* What the guest says it is (NULL: the vmapple defaults). serial, model and
+       soc_name go through the config region; product_name and model_id are fixed
+       up in the device tree while iBoot runs, which hardcodes them (dt_fixup.c).
+       model_id changes hw.model: experimental. Not applied to installer boots. */
     const char *serial, *model, *soc_name;
     const char *product_name, *model_id;
+    /* Apple Account compatibility (SoftwareIdentity, chosen at install): a
+       macserial-coherent identity generated for this one Mac. The serial
+       replaces the ECID's, the board serial replaces the derived one, and the
+       MAC becomes the ROM's and the NIC's, spread across the boot devices.
+       Saving/restoring RAM is refused for these Macs (cold boot instead). */
+    const char *mlb;
+    const uint8_t *mac_address;
+    int legacy_identity;
     /* Omit the /product display identity (host/dt_fixup.c: the tall menu bar /
        island keys) written for a model with its own notched panel. Off by
        default, so a caller that does not set it keeps the display identity;
@@ -104,6 +116,9 @@ void hv_vm_flush_disks(void);
 void hv_vm_trans_cache_save(void);
 /* The disk and auxiliary storage files as they are now (inode, size, last change): a saved machine resumes only onto these. */
 int hv_vm_disk_identity(char *out, size_t n);
+/* This Mac carries an opted-in software identity (Apple Account compatibility): saving/restoring
+   RAM is refused for it, since the guest must not outlive its process. */
+int hv_vm_legacy_identity(void);
 const char *hv_vm_reason_name(int reason);
 
 /* Input from the host UI, any thread. Keys are Linux input codes (KEY_A = 30). */

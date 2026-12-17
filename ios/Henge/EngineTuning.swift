@@ -38,6 +38,8 @@ enum EngineTuning {
 
     struct KnobSection: Identifiable {
         let title: String
+        /// The section heading's symbol, as every block heading in the app carries one.
+        let symbol: String
         let knobs: [Knob]
         var choices: [Choice] = []
         var id: String { title }
@@ -66,7 +68,7 @@ enum EngineTuning {
     /// accesses, idle spin, disk flush are there; HV_K1-K3 are experiment hooks for the tests;
     /// HV_JIT_SEGMENTS takes a count, not an on/off).
     static let knobSections: [KnobSection] = [
-        KnobSection(title: "Translation", knobs: [
+        KnobSection(title: "Translation", symbol: "curlybraces", knobs: [
             Knob(name: "HV_TLBT", title: "Table-major TLB",
                  detail: "Each TLB table's entries sit together, so a lookup's cache line holds neighbouring pages instead of one page's four tables.",
                  on: "1", off: "0", defaultOn: true),
@@ -80,7 +82,7 @@ enum EngineTuning {
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
                  on: "1", off: "0", defaultOn: false),
         ]),
-        KnobSection(title: "Memory and TLB", knobs: [
+        KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
                  detail: "A TLB miss asks a per-CPU cache of the page-table walks it already did, instead of walking the guest's tables again.",
                  on: "1", off: "0", defaultOn: true),
@@ -103,7 +105,7 @@ enum EngineTuning {
                  detail: "Skips the TLBI VMALLE1 xnu sends after a process switch, so a process's TLB entries and cached walks stay across the switch.",
                  on: "1", off: "0", defaultOn: true),
         ]),
-        KnobSection(title: "Code cache", knobs: [
+        KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
             // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,
             // or the switch that replaced the text field would be the one setting it cannot make.
             Knob(name: "HV_REVIVE", title: "Put back a block whose instructions did not change",
@@ -119,7 +121,7 @@ enum EngineTuning {
                  detail: "Caps the code cache at 512 MB instead of using as much of the JIT region as there is.",
                  on: "512", off: "0", defaultOn: false),
         ]),
-        KnobSection(title: "Translation cache", knobs: [], choices: [
+        KnobSection(title: "Translation cache", symbol: "externaldrive", knobs: [], choices: [
             Choice(name: "HV_TRANS_CACHE_SPILL_MB", title: "Spill size",
                    detail: "Keeps the persistent translation cache's dropped plans in a spill file beside it, mapped from disk, to be placed again later instead of decoded a second time.",
                    defaultValue: "2048",
@@ -138,13 +140,13 @@ enum EngineTuning {
                        Choice.Option(label: "On", value: "1"),
                    ]),
         ]),
-        KnobSection(title: "Surfaces", knobs: [
+        KnobSection(title: "Surfaces", symbol: "square.on.square", knobs: [
             Knob(name: "HV_PVG_SURFACE_POOL", title: "Reuse a window's surface",
                  detail: "Keeps a surface the Mac lets go and hands it back to the next snapshot of the same window at the same size, instead of mapping its pages again; a take waits for the GPU to finish with the buffer first.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_PVG_PRESENT_ASYNC", title: "Build a new surface off the frame path",
                  detail: "A snapshot's first frame is built on another queue, so it does not stop to map the window's pages; the swap applies a frame later. Planar surfaces (video) still build on the frame path.",
-                 on: "1", off: "0", defaultOn: false),
+                 on: "1", off: "0", defaultOn: true),
         ], choices: [
             Choice(name: "HV_PVG_PAGE_CHECK_MS", title: "Check a surface's pages",
                    detail: "How often the Mac's page table behind a mapped surface or buffer is compared with the pages this host mapped: less often costs fewer walks per frame, and lets a mapping the Mac has since moved keep being used until the next check.",
@@ -156,12 +158,12 @@ enum EngineTuning {
                        Choice.Option(label: "Every 50 ms", value: "50"),
                    ]),
         ]),
-        KnobSection(title: "Power", knobs: [
+        KnobSection(title: "Power", symbol: "leaf", knobs: [
             Knob(name: "HV_EFFICIENCY", title: "Slow the CPUs down when the Mac is idle",
                  detail: "Runs the CPU threads at the background class after a few seconds without input while the guest is lightly loaded: cooler, and slower to start the next work. HV_EFFICIENCY_HOLD_MS and _UP/_DOWN tune it.",
                  on: "background", off: "off", defaultOn: false),
         ]),
-        KnobSection(title: "Host and measuring", knobs: [
+        KnobSection(title: "Host and measuring", symbol: "network", knobs: [
             Knob(name: "HV_DNS_PROXY", title: "Answer DNS through the host",
                  detail: "The guest's resolver asks the host's, which knows what the NAT answered.",
                  on: "1", off: "0", defaultOn: true),
@@ -178,12 +180,12 @@ enum EngineTuning {
                        Choice.Option(label: "System default", value: "default"),
                    ]),
         ]),
-        KnobSection(title: "Video", knobs: [
+        KnobSection(title: "Video", symbol: "video", knobs: [
             Knob(name: "HV_VTDEC", title: "Present the video decoder device",
-                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03). While the transport is unknown this is a probe: it answers the driver's reads with nothing and logs them (HV_VTDEC_LOG), so its requests say what the decoder has to serve. It does not decode video for the Mac yet.",
-                 on: "1", off: "0", defaultOn: false),
+                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03) and answers its protocol: the driver's asks are answered the truth — no decoders here yet, so the Mac keeps decoding in software, but its driver stops retrying every ask in a loop. The decodes themselves are still to come.",
+                 on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_VTDEC_LOG", title: "Log the video decoder device",
-                 detail: "With Present the video decoder device: logs the driver's every read and write of the decoder device's registers, every virtio queue notification, and the segments and first bytes of every element the driver sends, so the log shows what the transport has to serve. Off, the device stays quiet.",
+                 detail: "With Present the video decoder device: logs the driver's every read and write of the decoder device's registers, every queue notification, each message with the answer it got, and whether the answer reached the driver, the first 1000 lines. Off, the device stays quiet.",
                  on: "1", off: "0", defaultOn: false),
         ]),
     ]

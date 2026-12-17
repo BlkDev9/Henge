@@ -147,7 +147,7 @@ struct SettingsView: View {
     // MARK: The cards
 
     @ViewBuilder private var jitSection: some View {
-        DeskHeading("JIT")
+        DeskHeading("JIT", symbol: "hare")
         VStack(spacing: 0) {
             SettingsValueRow(title: "Status", value: JITBootstrap.ready ? "On" : "Off")
             SettingsDivider()
@@ -177,7 +177,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var memorySection: some View {
-        DeskHeading("Memory")
+        DeskHeading("Memory", symbol: "memorychip")
         VStack(spacing: 0) {
             SettingsValueRow(title: "Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
             SettingsDivider()
@@ -202,7 +202,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var pointerSection: some View {
-        DeskHeading("The Mac's Pointer")
+        DeskHeading("The Mac's Pointer", symbol: "cursorarrow.rays")
         VStack(spacing: 0) {
             Picker("Mac sees", selection: $macPointer) {
                 Text("Magic Trackpad 2").tag(MacPointer.trackpad)
@@ -223,7 +223,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var mouseSection: some View {
-        DeskHeading("Mouse and Trackpad")
+        DeskHeading("Mouse and Trackpad", symbol: "computermouse")
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 SettingsRowTitle("Pointer speed")
@@ -256,7 +256,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var trackpadSection: some View {
-        DeskHeading("Trackpad")
+        DeskHeading("Trackpad", symbol: "hand.point.up.left")
         VStack(spacing: 0) {
             Picker("Input mode", selection: $inputMode) {
                 Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
@@ -287,7 +287,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var performanceSection: some View {
-        DeskHeading("Performance")
+        DeskHeading("Performance", symbol: "gauge")
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 SettingsRowTitle("Mac refresh rate")
@@ -339,7 +339,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var resumeSection: some View {
-        DeskHeading("Instant Resume")
+        DeskHeading("Instant Resume", symbol: "clock.arrow.circlepath")
         VStack(spacing: 0) {
             Toggle("Resume where you left off", isOn: $instantResume)
                 .font(.system(size: 16))
@@ -350,7 +350,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var appearanceSection: some View {
-        DeskHeading("Appearance")
+        DeskHeading("Appearance", symbol: "circle.lefthalf.filled")
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 SettingsRowTitle("Appearance")
@@ -403,7 +403,7 @@ private struct KeyboardSettingsView: View {
                 // the heading's own 18 above and 12 below, standing in this zero-spacing
                 // stack — the same as every section heading in the app. Without it the
                 // title sat glued to the card under it.
-                DeskHeading("Layout")
+                DeskHeading("Layout", symbol: "keyboard")
                 VStack(spacing: 0) {
                     Picker("Keyboard layout", selection: $layoutRaw) {
                         ForEach(KeyboardLayout.allCases) { Text($0.title).tag($0.rawValue) }
@@ -411,19 +411,19 @@ private struct KeyboardSettingsView: View {
                     .pickerStyle(.menu)
                     .font(.system(size: 16))
                     .settingsRow()
-                    SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout — the on-screen keyboard, a physical keyboard, and anything Henge types for you alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
+                    SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout, the on-screen keyboard, a physical keyboard, and anything Henge types for you alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
                 }
                 .deskCard()
-                DeskHeading("Touch Bar")
+                DeskHeading("Touch Bar", symbol: "slider.horizontal.3")
                 VStack(spacing: 0) {
                     Toggle("Show the Touch Bar above the keyboard", isOn: $touchBar)
                         .font(.system(size: 16))
                         .settingsRow()
                     SettingsDivider()
-                    SettingsNote("On by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge — its Control Strip and the focused app's controls — over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
+                    SettingsNote("On by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge, its Control Strip and the focused app's controls, over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
                 }
                 .deskCard()
-                DeskHeading("Shortcuts")
+                DeskHeading("Shortcuts", symbol: "command")
                 VStack(spacing: 0) {
                     Toggle("Control-Tab to switch apps", isOn: $appSwitcher)
                         .font(.system(size: 16))

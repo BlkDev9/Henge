@@ -438,8 +438,10 @@ static int init_rest(HvMachine *m) {
     /* As in knobs_init, for the tests and --phone paths, which reach the translator through here. */
     hv_knob[HV_K_SMCFINE] = getenv("HV_SMC_FINE") ? atoi(getenv("HV_SMC_FINE")) : 2048;
     hv_knob[HV_K_REVIVE] = getenv("HV_REVIVE") ? atoi(getenv("HV_REVIVE")) : 0;
-    /* HV_VTDEC: the video decoder's device (devices/vtdec.c), off unless asked. */
-    hv_knob[HV_K_VTDEC] = getenv("HV_VTDEC") ? atoi(getenv("HV_VTDEC")) : 0;
+    /* HV_VTDEC: the video decoder's device (devices/vtdec.c). Until the transport is known the device
+        is a probe -- it answers the driver with nothing and logs only under HV_VTDEC_LOG -- so on is
+        the default and costs nothing a guest can see. */
+    hv_knob[HV_K_VTDEC] = getenv("HV_VTDEC") ? atoi(getenv("HV_VTDEC")) : 1;
     /* HV_TLB_FLUSH_ALL=1: a whole-TLB flush clears all four tables instead of the entries logged as filled (issue #75
        measured the logged clear ~2.4-2.9 s slower over a cold boot on a Mac; off until a device A/B says the same). */
     if (getenv("HV_TLB_FLUSH_ALL")) hv_knob[HV_K_FLUSHALL] = atoi(getenv("HV_TLB_FLUSH_ALL"));

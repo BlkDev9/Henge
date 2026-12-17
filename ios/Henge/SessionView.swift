@@ -124,6 +124,8 @@ struct SessionView: View {
     @State private var loupeShown = false
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
+    @State private var softwareIdentityRequested = false
+    @State private var softwareIdentityActive = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
     /// the guest died before it ever drew, or never got under way at all — gone, together
     /// with the screen coming up, when the GPU draws its first frames. The opening itself
@@ -1329,11 +1331,26 @@ struct SessionView: View {
         }
     }
 
+    /// The phase heading's symbol, as every block heading carries one: the Mac up or on
+    /// its way up is the power switch, one that never got there is the crossed circle.
+    private var phaseSymbol: String {
+        switch state {
+        case 1: return userCode ? "laptopcomputer" : "power"
+        case 0, 3: return "power"
+        default: return "xmark.circle"
+        }
+    }
+
     private func refreshDetails() {
         cpusOn = henge_vm_cpus_on()
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
+        if mac.softwareIdentity != nil {
+            let status = henge_vm_software_identity_status()
+            softwareIdentityRequested = status >= 1
+            softwareIdentityActive = status == 2
+        }
         log = HengeLog.recentLines(30)
     }
 
@@ -1361,7 +1378,7 @@ struct SessionView: View {
                 VStack(spacing: 0) {
                     DeskSubtitle("Details")
 
-                    DeskHeading(phase)
+                    DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {
                         SettingsValueRow(title: "CPUs on", value: cpusOnText)
                         SettingsDivider()
@@ -1375,7 +1392,7 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Display")
+                    DeskHeading("Display", symbol: "display")
                     VStack(spacing: 0) {
                         Toggle("Color matching", isOn: $matchScreenColors)
                             .font(.system(size: 16))
@@ -1396,7 +1413,7 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Pointer")
+                    DeskHeading("Pointer", symbol: "cursorarrow.rays")
                     VStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 6) {
                             SettingsRowTitle("Pointer size")
@@ -1435,7 +1452,15 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Sharing")
+                    DeskHeading("Sharing", symbol: "square.and.arrow.up")
+                    if mac.softwareIdentity != nil {
+                        VStack(spacing: 0) {
+                            SettingsValueRow(title: "Apple Account compatibility",
+                                             value: softwareIdentityActive ? "Active" : softwareIdentityRequested ? "Waiting for the guest's handler" : "Off")
+                            SettingsNote("This Mac reports its own macserial identity for Apple's account, activation and cloud services. Sign in from macOS System Settings. iMessage and FaceTime are not supported yet, and closing Henge means a cold boot.")
+                        }
+                        .deskCard()
+                    }
                     VStack(spacing: 0) {
                         SettingsValueRow(title: "Helper", value: helperRunning ? "On" : "Not set up")
                         SettingsDivider()
@@ -1467,7 +1492,7 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Apple Account")
+                    DeskHeading("Apple Account", symbol: "person.crop.circle")
                     VStack(spacing: 0) {
                         Button("Fix Apple Sign-In") {
                             typeDetailsCommand(Sharing.fixSignInCommand)
@@ -1480,7 +1505,7 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Recent Log")
+                    DeskHeading("Recent Log", symbol: "doc.plaintext")
                     VStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 2) {
                             if log.isEmpty {
@@ -1578,6 +1603,10 @@ struct SessionView: View {
         MacPointer.apply()
         EngineTuning.apply()
         EngineTuning.setTransCache(for: mac.id)
+        guard SoftwareIdentity.prepare(mac.softwareIdentity) else {
+            error = "This Mac's software identity is invalid."
+            return
+        }
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM
         henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
@@ -1907,8 +1936,8 @@ struct SessionView: View {
                    spun here for ever with nowhere to tap. Force -- and the way back out, for a
                    guest an app is holding up ("Safari is stopping shutdown") -- are on the card
                    itself, at once. The pair is the shut-down prompt's own buttons: equal pills
-                   whose corners run concentric with the card's -- the card's 22 under its 16 of
-                   padding is 6 -- instead of the system's bordered pills, a shape of their own. */
+                   whose corners run concentric with the card's -- the card's 28 under its 16 of
+                   padding is 12 -- instead of the system's bordered pills, a shape of their own. */
                 HStack(spacing: 10) {
                     promptAction("Cancel", tint: .white, fill: .white.opacity(0.16)) { cancelShutDown() }
                     promptAction("Force", tint: .white, fill: Desk.bad) { confirmForce = true }
@@ -1917,7 +1946,7 @@ struct SessionView: View {
             .foregroundStyle(.white)
             .padding(16)
             .frame(maxWidth: 340)
-            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         }
         .frame(width: full.width, height: full.height)
         .transition(.opacity)
@@ -1968,7 +1997,10 @@ struct SessionView: View {
                 }
                 .padding(16)
                 .frame(width: width, alignment: .leading)
-                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                // The card's radius is a step above the page cards': its pills are the card's
+                // radius under its 16 of padding, and at 22 under 16 they read as squares —
+                // 28 gives the answers 12.
+                .deskGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .background(GeometryReader { g in
                     Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
                 })
@@ -1981,7 +2013,7 @@ struct SessionView: View {
     }
 
     /// One of the prompt's two equal buttons, in the veil's button chrome: the fill's corners
-    /// run concentric with the card's — the card's 22 under the card's 16 of padding is 6,
+    /// run concentric with the card's — the card's 28 under the card's 16 of padding is 12,
     /// the same arithmetic `DeskButtonStyle(corner:)` gives the page's own buttons — full
     /// width so the pair splits the card evenly, the answer's own colour on the fill.
     private func promptAction(_ label: String, tint: Color, fill: Color, action: @escaping () -> Void) -> some View {
@@ -1994,8 +2026,8 @@ struct SessionView: View {
                 .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
-                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }

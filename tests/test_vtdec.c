@@ -4,6 +4,8 @@
    the engine decodes it with the host's hardware decoder required (so the round trip only
    passes where that decoder ran). Needs a host with one; where there is none it is skipped. */
 #include "vtdec_decode.h"
+#include "vtdec_plist.h"
+#include "vtdec_wire.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -22,6 +24,225 @@ static int failures;
 
 #define W 256
 #define H 128
+
+/* devices/vtdec_wire.c: the answers to the guest's vtpv messages, and the reply writer and the
+   binary property lists they are built of. */
+
+static uint32_t be32get(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
+}
+
+static uint64_t be64get(const uint8_t *p) {
+    return (uint64_t)be32get(p) << 32 | be32get(p + 4);
+}
+
+static void be32set(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+
+/* A request: the 48-byte header (UUID 0x11..), then the parameters. */
+static void put_header(uint8_t *b, uint32_t *n, const char *type, uint32_t flags, uint64_t reply_id) {
+    uint8_t *h = b + *n;
+    be32set(h, 48);
+    memcpy(h + 4, "vtpv", 4);
+    memcpy(h + 8, type, 4);
+    be32set(h + 12, flags);
+    memset(h + 16, 0x11, 16);
+    for (int i = 0; i < 8; i++) h[32 + i] = (uint8_t)(reply_id >> (8 * (7 - i)));
+    memset(h + 40, 0, 8);
+    *n += 48;
+}
+
+static void put_param(uint8_t *b, uint32_t *n, uint32_t key, const char *type, uint32_t val) {
+    uint8_t *a = b + *n;
+    be32set(a, 20);
+    memcpy(a + 4, "para", 4);
+    be32set(a + 8, key);
+    memcpy(a + 12, type, 4);
+    be32set(a + 16, val);
+    *n += 20;
+}
+
+#define K_VER be32key(",ver")
+#define K_COD be32key(",cod")
+#define K_DEC be32key(",dec")
+#define K_DCA be32key(",dca")
+#define K_ENC be32key(",enc")
+#define K_MEP be32key(",mep")
+#define K_ERR be32key(",err")
+#define K_HIN be32key(",hin")
+
+static uint32_t be32key(const char *s) {
+    return be32get((const uint8_t *)s);
+}
+
+static void check_wire(void) {
+    HvVtdec d;
+    memset(&d, 0, sizeof d);
+    int32_t st;
+    uint8_t out[4096];
+    uint32_t rlen;
+
+    /* decs: the empty decoder list while no sessions open, the protocol version, and a reply
+       that carries the request's type, UUID, reply identifier and the reply-to-guest flag */
+    uint8_t req[96];
+    uint32_t n = 0;
+    put_header(req, &n, "decs", 1, 100);
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(st == 0);
+    CHECK(be32get(out) == 48 && memcmp(out + 4, "vtpv", 4) == 0);
+    CHECK(memcmp(out + 8, "decs", 4) == 0 && be32get(out + 12) == 4);
+    CHECK(out[16] == 0x11 && out[31] == 0x11 && be64get(out + 32) == 100);
+    HvVtdecMsg m;
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen));
+    uint32_t ver;
+    CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
+    const uint8_t *pls;
+    uint32_t plen;
+    CHECK(hv_vtdec_msg_plist(&m, K_DEC, &pls, &plen) == 1);
+    CHECK(plen == 42 && memcmp(pls, "bplist00", 8) == 0); /* an empty array */
+
+    /* with HV_VTDEC_LIST the list names the host's decoders */
+    d.advertise = 1;
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen) && hv_vtdec_msg_plist(&m, K_DEC, &pls, &plen) == 1);
+    CHECK(plen > 100 && memcmp(pls, "bplist00", 8) == 0);
+    CHECK(memmem(pls, plen, "CMClassImplementationID", 23) && memmem(pls, plen, "avc1", 4));
+    d.advertise = 0;
+
+    /* dcap: NULL for a codec whose capabilities are not given (an empty =pls), the capabilities
+       with HV_VTDEC_LIST */
+    n = 0;
+    put_header(req, &n, "dcap", 1, 101);
+    put_param(req, &n, K_COD, "=s32", be32key("avc1"));
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(st == 0);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen) && hv_vtdec_msg_plist(&m, K_DCA, &pls, &plen) == 1);
+    CHECK(plen == 0);
+    d.advertise = 1;
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen) && hv_vtdec_msg_plist(&m, K_DCA, &pls, &plen) == 1);
+    CHECK(plen > 100 && memmem(pls, plen, "VTIsHDRAllowedOnDevice", 22) &&
+          memmem(pls, plen, "VTIsHardwareAccelerated", 23));
+    d.advertise = 0;
+
+    /* encs: no encoders, then the version */
+    n = 0;
+    put_header(req, &n, "encs", 1, 102);
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen));
+    CHECK(hv_vtdec_msg_plist(&m, K_ENC, &pls, &plen) == 1 && plen == 42);
+    CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
+
+    /* meps: a protocol 6 guest is told there is no processor, an older one is refused with no
+       reply */
+    n = 0;
+    put_header(req, &n, "meps", 1, 103);
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen));
+    CHECK(hv_vtdec_msg_plist(&m, K_MEP, &pls, &plen) == 1 && plen == 42);
+    n = 0;
+    put_header(req, &n, "meps", 1, 103);
+    put_param(req, &n, K_VER, "=u32", 5);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == -19960);
+
+    /* +dec: refused in its reply's ,err, with the version and the host's info */
+    n = 0;
+    put_header(req, &n, "+dec", 1, 104);
+    put_param(req, &n, K_COD, "=s32", be32key("avc1"));
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(st == 0);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen));
+    int32_t err;
+    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -12906);
+    CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
+    CHECK(hv_vtdec_msg_plist(&m, K_HIN, &pls, &plen) == 1 && plen >= 40);
+    /* a create with no codec type is malformed, with no reply */
+    n = 0;
+    put_header(req, &n, "+dec", 1, 104);
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == -19093);
+
+    /* +enc is refused with the encoder's error, +mep with the motion-estimation one */
+    n = 0;
+    put_header(req, &n, "+enc", 1, 105);
+    put_param(req, &n, K_COD, "=s32", be32key("avc1"));
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen) && hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -12908);
+    n = 0;
+    put_header(req, &n, "+mep", 1, 106);
+    put_param(req, &n, K_VER, "=u32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen) && hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -19350);
+
+    /* a JPEG request is answered with no JPEG hardware, and ,err alone */
+    n = 0;
+    put_header(req, &n, "jcap", 1, 107);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 1);
+    CHECK(hv_vtdec_msg_parse(&m, out, rlen));
+    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -16994);
+    CHECK(m.p_len == 20); /* no version, no host info */
+
+    /* a close: the status alone, no reply */
+    n = 0;
+    put_header(req, &n, "-uui", 0, 0);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == 0);
+    n = 0;
+    put_header(req, &n, "-all", 0, 0);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == 0);
+
+    /* a session's message: no session was ever opened */
+    n = 0;
+    put_header(req, &n, "dfrm", 1, 108);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == -19094);
+
+    /* no vtpv header, and a ,ver of the wrong value type: malformed */
+    memset(req, 0, 48);
+    CHECK(hv_vtdec_answer(&d, req, 48, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == -19093);
+    n = 0;
+    put_header(req, &n, "decs", 1, 100);
+    put_param(req, &n, K_VER, "=s32", 6);
+    CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
+    CHECK(st == -19093);
+
+    /* the property list writer's bytes, against the reference encoder's (reims-vgpu's plist.rs):
+       {a: true, n: 400, l: [-1, "x"]} */
+    const HvPVal *l_items[2] = {hv_p_int(-1), hv_p_str("x")};
+    HvPVal *l = hv_p_arr(l_items, 2);
+    HvPEntry top[3] = {{"a", hv_p_bool(1)}, {"n", hv_p_int(400)}, {"l", l}};
+    HvPVal *v = hv_p_dict(top, 3);
+    static const uint8_t want[] = {
+        'b', 'p', 'l', 'i', 's', 't', '0', '0',
+        0xd3, 1, 2, 3, 4, 5, 6,
+        0x51, 'a', 0x51, 'n', 0x51, 'l',
+        0x09, 0x11, 0x01, 0x90,
+        0xa2, 7, 8,
+        0x13, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x51, 'x',
+        8, 15, 17, 19, 21, 22, 25, 28, 37,
+        0, 0, 0, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 0, 0, 0, 9,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 39,
+    };
+    uint8_t got[sizeof want];
+    uint32_t g = hv_p_encode(v, got, sizeof got);
+    CHECK(g == sizeof want && memcmp(got, want, g) == 0);
+    CHECK(hv_p_encode(v, got, sizeof want - 1) == 0); /* it does not fit */
+    hv_p_free(v);
+}
 
 /* One frame the encoder's callback hands back, waited for on its condition variable. */
 typedef struct {
@@ -342,6 +563,7 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    check_wire();
     check_parse();
     int hw = hv_vtdec_hardware();
     printf("vtdec: host hardware decoders: H.264 %s, HEVC %s\n", hw & (1 << HV_VTDEC_H264) ? "yes" : "no",

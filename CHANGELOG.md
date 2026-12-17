@@ -6,6 +6,92 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Apple Account compatibility: a macserial identity for a new Mac
+- Signing in to an Apple Account failed with `icloud_device_not_supported`: the account servers
+  check the device before any service, and the guest reported a Mac17,13 whose ECID-derived
+  serial decodes to nothing. The account-compatibility work this tree already carries (the
+  version-independent VMM hook) is the last layer; this adds the identity under it, ported from
+  liukaixiang817/Henge's codex/icloud-macos15-26-27 (7fbc865), whose 27.2 runs completed
+  password/MFA sign-in, iCloud Drive round-trips and Store downloads with it.
+- Install macOS offers **Apple Account compatibility (experimental)** for the three verified
+  builds (15.6.1, 26.6.2, 27.2). On, the new Mac gets a `SoftwareIdentity`: a macserial-decodable
+  12-character serial (`C07…JYVX`, Mac mini (2018)), a board serial with the classic checksum, and
+  a ROM MAC on Apple's public `00:16:cb` OUI. The identity is chosen once at install, persisted in
+  the machine manifest and export/import, and refused if damaged; a second import of the same
+  identity is refused. `devices/platform.c` reports it in place of the ECID's, the config region
+  spreads the ROM across the four boot devices as before, and target-type keeps the firmware's own
+  (the identity Apple checks is the serial and board serial). `hv_vm_create` carries it
+  (`legacy_identity`), `hv_snapshot_save` refuses it (closing Henge means a cold boot), and
+  `hv_legacy_mlb_valid` (devices/serial.c) checks the board checksum at the native bridge.
+- Instant Resume is unavailable for these Macs (`InstantResume` guards), the session's Details
+  sheet shows whether the guest's handler has been seen, and the install toggle only lists for the
+  verified builds. The identity never reads the host's identifiers or carries credentials.
+- `make test-software-identity` runs the generator's checks (6,021 of them: validity, persistence,
+  export/import, env hand-off, and refusals).
+
+### The video decoder's device answers its driver
+- The log of a run with `HV_VTDEC` on said what the guest's driver sends and what it waits
+  for: a `decs` or a `jcap`, and a create, one after another, each with a fresh session UUID
+  and answered by nothing — the driver destroyed each ask and tried again, dozens of times,
+  while the Mac decoded its backgrounds in software. The transport is in the log too: queue 0
+  carries one element per message (the message's bytes, then a 4-byte writable slot), and the
+  4-byte slot is the synchronous status the driver's send returns; the replies go back as
+  messages of their own, which Apple's host writes into receive buffers the guest offers on
+  queue 1 without kicking. `devices/vtdec.c` answers now: the status in the slot, the reply on
+  queue 1, one that waits there while the guest has offered no receive buffer. The messages
+  are the `vtpv` protocol of reims-vgpu's `reims-vgpu-video`; `devices/vtdec_wire.c` parses
+  and builds them and `devices/vtdec_plist.c` writes the binary property lists their `=pls`
+  parameters carry. The answers say the truth of this milestone: no decoders (`decs` empty,
+  `dcap` NULL, no encoders, no motion estimation, no JPEG hardware, every create refused in
+  its `,err`), so the guest's VideoToolbox keeps its software path but stops its retry storm.
+  `HV_VTDEC_PROBE=1` keeps the old log-only device, `HV_VTDEC_LE` writes the status slot
+  little-endian for the run that pins its byte order down, and `HV_VTDEC_LIST` lists the
+  decoders the host decodes (H.264 and HEVC, whose sessions still do not open). The log with
+  `HV_VTDEC_LOG=1` now shows each message with its answer and each reply's delivery: a run
+  where `decs` is asked once instead of in a storm, and the wallpaper still decodes on the
+  CPU, is the milestone's check. `tests/test_vtdec.c` checks the answers and the reply writer
+  byte for byte against reims-vgpu's reference writer, and `tests/test_devices.c` checks the
+  device (the status in the element's slot, the reply built and waiting for a receive buffer)
+  (`devices/vtdec.c`, `devices/vtdec.h`, `devices/vtdec_wire.c`, `devices/vtdec_plist.c`,
+  `tests/test_vtdec.c`, `tests/test_devices.c`, `ios/Henge/EngineTuning.swift`).
+
+### No dash interrupts the app's own words
+- Three descriptions still reached for an em dash to tack a clause on: the Face ID note in
+  a Mac's settings, and the keyboard layout and Touch Bar notes in Settings. Their clauses
+  are commas now, so every line the app shows reads in one breath
+  (`ios/Henge/MacSettingsView.swift`, `ios/Henge/SettingsView.swift`).
+
+### Present-async and the video decoder's probe are on by default
+- `HV_PVG_PRESENT_ASYNC` (a new surface's first build off the frame path) and `HV_VTDEC`
+  (the video decoder device's PCI probe) are on by default, in the engine and in Engine
+  settings alike — the app writes every knob it shows on every apply, and the engine's own
+  defaults now match, so a Mac run without the app's switches gets the same engine. The
+  present-async knob was off since its build kept a surface the guest had let go (macOS 14
+  bootlooped, macOS 27 went to Recovery); the insert is cancelled and the build re-reads
+  the descriptor it builds from now, and the AES trace settled that the accelerator is not
+  what stalled the runs that tried it — `HV_PVG_PRESENT_ASYNC=0` turns it off again if a
+  boot still goes wrong (`ios/Henge/EngineTuning.swift`, `core/machine.c`,
+  `devices/pvg_metal.m`).
+
+### Every block's heading carries its symbol
+- The small headers above each card were bare captions. They carry an SF Symbol at their
+  left now, the block's own: memorychip above Memory, cpu above Processors, laptopcomputer
+  above About This Mac, gauge above Performance, command above Shortcuts and so on — every
+  DeskHeading on the Home, Install, machine settings, app settings, Keyboard, Engine
+  settings, Mac app and Details screens, the Details sheet's state line by what the Mac is
+  doing, and each Engine settings section by the block it holds
+  (`ios/Henge/Theme.swift` and the pages listed).
+
+### The cards wear no outline
+- Every container in the app's UI drew a hairline round itself: the cards on the pages
+  (`deskCard`, the hero's uneven one and the JIT screens' `hengeCard`), the minimized Macs'
+  rows, and the JIT setup screen's close disc — the stroke sat on the card's edge over the
+  fill, everywhere the same half point. The outlines are gone: a card reads as a surface by
+  its shade against the page, and the pressed grey and corner radius it keeps are the only
+  edge the hand sees. What is not a card keeps its line — the row dividers, the device
+  frame's rim round the Mac previews, the guest display's own edge
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/JIT/JITSetupView.swift`).
+
 ### A chained exit can no longer be written into a page that was rewritten, and three ways to corrupt one are closed
 - The app died with SIGILL inside its own code cache (`signal 4 in translated code`, build 0.3.5 (101)
   b7c489854ad6, macOS 27.3, iPad16,3): twice, both times at a `bl`/`B` of a `BLR`'s return-address path
@@ -56,11 +142,12 @@ Every change keeps its original author in the git history.
 - Both shutdown popups wore free capsules for their answers, their rounding their own while
   the card's corners curved past them. The buttons in the anchored shut-down prompt and in
   the shutting-down card's Cancel and Force take the card's geometry now: the corner is the
-  card's 22 under the card's 16 of padding — 6, concentric, the same arithmetic
+  card's radius under the card's 16 of padding — concentric, the same arithmetic
   `DeskButtonStyle(corner:)` gives the page's own buttons — and the shutting-down card's
   pair is the prompt's own chrome (equal pills, the answer's colour on the fill) where the
-  system's bordered buttons stood, so the two popups read as one shape
-  (`ios/Henge/SessionView.swift`).
+  system's bordered buttons stood, so the two popups read as one shape. The two cards'
+  radius stands a step above the page cards' (28) for it: at 22 the pills' concentric 6
+  read as squares — 28 gives the answers 12 (`ios/Henge/SessionView.swift`).
 
 ### The AES trace says the accelerator is not what stalls macOS 27, and process names are readable again
 - A full `HENGEVM_AES_LOG=1` run (0.3.5 (101) 23fdba4e6cba, macOS 27.3, iPad16,3) settles the

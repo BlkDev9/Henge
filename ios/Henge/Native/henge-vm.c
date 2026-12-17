@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #include "dispatch.h"
 #include "henge-ios-jit.h"
@@ -18,6 +19,7 @@
 #include "dns_proxy.h"
 #include "vm.h"
 #include "vmapple.h" /* hv_vmapple_lock_events: the guest's console-lock count */
+#include "serial.h" /* hv_legacy_mlb_valid: the software identity's board serial */
 #include "install.h"
 #include "snapshot.h"
 #include "scroll_trace.h"
@@ -214,6 +216,32 @@ int henge_vm_continue(void) {
     return r;
 }
 
+/* Apple Account compatibility's per-session identity (SoftwareIdentity), through the
+   environment the boot API reads. A profile names a twelve-character macserial serial,
+   a board serial with the classic checksum, and a MAC that is a locally administered
+   one (the older profile shape) or Apple's public 00:16:cb OUI (the current one). */
+static int software_config(HvVmConfig *config, uint8_t bytes[6], char *err, size_t errlen) {
+    const char *mode = getenv("HV_SOFTWARE_IDENTITY");
+    if (!mode || strcmp(mode, "1")) return 0;
+    const char *mac = getenv("HV_SOFTWARE_MAC"), *serial = getenv("HV_SOFTWARE_SERIAL");
+    const char *mlb = getenv("HV_SOFTWARE_MLB");
+    if (!mac || strlen(mac) != 17 || !serial || strlen(serial) != 12 ||
+        strspn(serial, "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ") != 12 || !hv_legacy_mlb_valid(mlb)) goto invalid;
+    for (int i = 0; i < 6; i++) {
+        unsigned value;
+        if (!isxdigit((unsigned char)mac[3*i]) || !isxdigit((unsigned char)mac[3*i+1]) ||
+            (i < 5 && mac[3*i+2] != ':') || sscanf(mac+3*i, "%2x", &value) != 1) goto invalid;
+        bytes[i] = (uint8_t)value;
+    }
+    if ((bytes[0] & 3) != 2 && !(bytes[0] == 0 && bytes[1] == 0x16 && bytes[2] == 0xcb)) goto invalid;
+    config->serial = serial; config->mac_address = bytes; config->legacy_identity = 1;
+    config->mlb = mlb;
+    return 0;
+invalid:
+    snprintf(err, errlen, "This Mac's software identity is invalid.");
+    return -1;
+}
+
 static int boot_or_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                           int cpus, const char *resume, const char *ident, char *err, size_t errlen) {
     { extern void hv_prof_ios_start(void); hv_prof_ios_start(); }
@@ -232,6 +260,8 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                                    : identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+    uint8_t software_mac[6];
+    if (software_config(&c, software_mac, err, errlen)) return failed_start();
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
             jit->size >> 20);
     hv_vm_set_pointer_mode(desired_pointer_mode);
@@ -247,6 +277,18 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     }
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
     return started(err, errlen);
+}
+
+/* 0 off or not running, 1 the identity is on but the guest's handler has not been seen,
+   2 the handler is in use: the compatibility is doing its job this session. */
+int henge_vm_software_identity_status(void) {
+    if (state != 1 && state != 4) return 0;
+    pthread_rwlock_rdlock(&api_lock);
+    if (state != 1 && state != 4) { pthread_rwlock_unlock(&api_lock); return 0; }
+    HvMachine *m = hv_vm_machine();
+    int status = m->compat_match ? (__atomic_load_n(&m->compat_pc, __ATOMIC_ACQUIRE) ? 2 : 1) : 0;
+    pthread_rwlock_unlock(&api_lock);
+    return status;
 }
 
 static volatile int install_step = -1;
@@ -274,6 +316,8 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .installer = 1, .no_sound = 1, .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+    uint8_t software_mac[6];
+    if (software_config(&c, software_mac, err, errlen)) return failed_start();
     fprintf(stderr, "henge: installing %s with %d CPUs, %llu MB RAM\n", ipsw, cpus, (unsigned long long)ram_mb);
     hv_vm_set_pointer_mode(desired_pointer_mode);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();

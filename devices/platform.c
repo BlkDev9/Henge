@@ -58,6 +58,10 @@ static const MacProfile profiles[] = {
     {"iMac21,1", "iMac", "Apple M1", "J456ap", 1, 4480, 2520, 644, 362, 0, 0},
     {"Mac13,1", "Mac Studio", "Apple M1 Max", "J375cap", 0, 0, 0, 0, 0, 0, 0},
     {"Macmini9,1", "Mac mini", "Apple M1", "J274ap", 0, 0, 0, 0, 0, 0, 0},
+    /* Apple Account compatibility's identity model (SoftwareIdentity): the profile its
+       macserial serial decodes to. The chip is what the picker shows; the board identifier
+       is deliberately not written into the tree for these Macs (vm.c leaves target-type). */
+    {"Macmini8,1", "Mac mini (2018)", "Apple M1", "J140Kap", 0, 0, 0, 0, 0, 0, 0},
 };
 
 /* A model the user can choose in About This Mac, beyond the three the ECID picks from: the M5

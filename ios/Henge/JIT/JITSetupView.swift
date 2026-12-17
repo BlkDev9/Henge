@@ -477,7 +477,6 @@ struct JITSetupFlow: View {
                     .foregroundStyle(Theme.text)
                     .frame(width: 34, height: 34)
                     .background(.thinMaterial, in: Circle())
-                    .overlay(Circle().stroke(Desk.hairline, lineWidth: 0.5))
             }
             .buttonStyle(DeskToolButtonStyle())
             .padding(.trailing, 18)

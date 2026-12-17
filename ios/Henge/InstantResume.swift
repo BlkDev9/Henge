@@ -34,6 +34,7 @@ enum InstantResume {
     /// A saved Mac resumes with its original hardware: its CPUs and sound card as they were, even if the next boot
     /// would use other settings.
     static func saved(for mac: VirtualMac, ramMB: UInt64, cpus: Int, preferredSound: Bool) -> (at: Date, sound: Bool, cpus: Int, id: String)? {
+        guard mac.softwareIdentity == nil else { return nil } // a software-identity Mac always cold-boots
         guard hasSave(for: mac) else { return nil }
         for n in [cpus] + (1...8).filter({ $0 != cpus }) {
             for sound in [preferredSound, !preferredSound] where !sound || getenv("HV_NO_SOUND") == nil {
@@ -48,7 +49,7 @@ enum InstantResume {
     }
 
     /// Whether a file is there at all (the Home screen's hint; the start checks it properly).
-    static func hasSave(for mac: VirtualMac) -> Bool { FileManager.default.fileExists(atPath: file(for: mac).path) }
+    static func hasSave(for mac: VirtualMac) -> Bool { mac.softwareIdentity == nil && FileManager.default.fileExists(atPath: file(for: mac).path) }
 
     /// When the file there was written, for the Home screen.
     static func savedAt(for mac: VirtualMac) -> Date? {
@@ -73,7 +74,7 @@ enum InstantResume {
 
     /// Henge is in the background: write the paused Mac out, in case iOS closes Henge. It stays paused.
     static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool) {
-        guard enabled, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
+        guard enabled, mac.softwareIdentity == nil, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
         let path = file(for: mac).path, id = ident(for: mac, ramMB: ramMB, cpus: cpus, sound: sound)
         let time = BackgroundTime("Henge save")
         queue.async {

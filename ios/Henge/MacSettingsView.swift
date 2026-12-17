@@ -30,7 +30,7 @@ struct MacSettingsView: View {
                 screenSection
                 unlockSection
                 storageSection
-                DeskHeading("Manage")
+                DeskHeading("Manage", symbol: "wrench.and.screwdriver")
                 manage
             }
             .padding(.horizontal, 16)
@@ -76,7 +76,7 @@ struct MacSettingsView: View {
     /// its own expression; the layout is unchanged (every section is a zero-spacing VStack, as the cards were).
     private var nameSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Name")
+            DeskHeading("Name", symbol: "tag")
             TextField("Name", text: $mac.name)
                 .font(.system(size: 16))
                 .submitLabel(.done)
@@ -90,7 +90,7 @@ struct MacSettingsView: View {
     /// The Memory card.
     private var memorySection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Memory")
+            DeskHeading("Memory", symbol: "memorychip")
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
@@ -115,7 +115,7 @@ struct MacSettingsView: View {
     /// vertical padding made the whole thing cramped beside the other cards.
     private var processorsSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Processors")
+            DeskHeading("Processors", symbol: "cpu")
             VStack(alignment: .leading, spacing: 12) {
                 Text("\(cpus) CPUs").font(.system(size: 26, weight: .bold))
                 Stepper("Processors", value: $cpus, in: 1...6)
@@ -131,7 +131,7 @@ struct MacSettingsView: View {
     /// The About This Mac card: the model and the name it reports, and new serials for it.
     private var aboutSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("About This Mac")
+            DeskHeading("About This Mac", symbol: "laptopcomputer")
             VStack(alignment: .leading, spacing: 12) {
                 Picker("Model", selection: identityChoice) {
                     Text(Self.deviceRow).tag(Self.deviceIdentity)
@@ -162,7 +162,7 @@ struct MacSettingsView: View {
     /// The Screen card.
     private var screenSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Screen")
+            DeskHeading("Screen", symbol: "display")
             VStack(alignment: .leading, spacing: 12) {
                 Picker("Shape", selection: aspectChoice) {
                     Text("This device").tag("device")
@@ -194,7 +194,7 @@ struct MacSettingsView: View {
     /// says so, since a field edited and left without Done keeps the old one.
     private var unlockSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Unlock")
+            DeskHeading("Unlock", symbol: "lock.open")
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: $biometricUnlock) {
                     Text("Unlock with Face ID or Touch ID").font(.system(size: 16))
@@ -205,7 +205,7 @@ struct MacSettingsView: View {
                     .onSubmit { GuestPassword.save(guestPassword, for: mac.id) }
                 Text(guestPassword.isEmpty
                      ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Done to save; clear the field and tap Done to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
-                     : "Saved. It is typed when the Mac shows its login screen — after Face ID or Touch ID. It is also typed when the Mac locks later, which unlocks it the same way.")
+                     : "Saved. It is typed when the Mac shows its login screen, after Face ID or Touch ID. It is also typed when the Mac locks later, which unlocks it the same way.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)
@@ -216,7 +216,7 @@ struct MacSettingsView: View {
     /// The Storage card.
     private var storageSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Storage")
+            DeskHeading("Storage", symbol: "internaldrive")
             VStack(spacing: 11) {
                 HStack {
                     Text("\(ByteText.floored(mac.bytesUsed)) used").font(.system(size: 16))
