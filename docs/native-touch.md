@@ -16,11 +16,10 @@ unavailable.
 1. Install a Henge build containing native-touch support.
 2. Focus Terminal in the guest. In Henge's Details panel, choose **Touch input →
    Type the Helper Update Command** (or **Sharing → Type the Set Up Command** on a
-   Mac that was never set up), then press Return. One command installs Henge
-   Helper, the touch companion and the LaunchAgent, so there is nothing else to run.
-3. Allow **Local Network** for **Henge Helper** when macOS asks. This is
-   the ordinary permission for the shared folder, clipboard and touch connection. Henge Helper
-   is required for native touch to work on macOS 27 guests.
+   Mac that was never set up), then press Return. One command installs the sharing
+   agent, the touch companion and the LaunchAgent, so there is nothing else to run.
+3. Allow **Local Network** for **Henge Sharing Agent** when macOS asks. This is
+   the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
 
 The setting is saved. No Accessibility permission is asked for: the companion
@@ -32,7 +31,7 @@ seconds; a failed setup is retried three times, and then the state stays put.
 ## Starting by itself
 
 The set up command is needed once per Mac. It points the LaunchAgent `com.henge.agent` at
-the helper itself — `Henge Helper.app/Contents/MacOS/henge-agent` when that bundle
+the helper itself — `Henge Sharing Agent.app/Contents/MacOS/henge-agent` when that bundle
 verifies, `~/Library/Application Support/Henge/henge-agent` otherwise — with `RunAtLoad`,
 and `KeepAlive` set to restart it when it exits non-zero. launchd runs it at every login,
 and macOS lists it in System Settings › General › Login Items under its own name.
@@ -63,25 +62,25 @@ then finds the lock free (or another live holder, and tries again after
 `ThrottleInterval`).
 
 The item belongs to the app, not only to the job: the set up command registers
-`Henge Helper.app` with LaunchServices, and the plist names the bundle in
-`AssociatedBundleIdentifiers` (`dev.henge.helper`). macOS keeps a login item's approval
+`Henge Sharing Agent.app` with LaunchServices, and the plist names the bundle in
+`AssociatedBundleIdentifiers` (`dev.henge.sharing-agent`). macOS keeps a login item's approval
 against the app an item belongs to, so a job whose program was only a loose file in
 `~/Library/Application Support/Henge` was a nameless background item: Login Items showed it,
 and launchd started nothing at the next login.
 
-The touch helper has no login item of its own: Henge Helper starts it and feeds it, so
+The touch helper has no login item of its own: the sharing helper starts it and feeds it, so
 one item starts both.
 
 A helper update replaces the bundle's contents without changing its path, so the login item
-keeps pointing at a file that exists. The command also removes the old menu bar app of the same name that an earlier build
-installed, and its login item: Henge Helper is the only helper
+keeps pointing at a file that exists. The command also removes Henge Helper, the menu bar
+app an earlier build installed, and its login item: the sharing agent is the only helper
 that pumps the clipboard now, and that app's job would keep a second one alive.
 
 ## When it does not connect
 
 Details › Touch input names the last state, and Henge's log carries every change as a
 `native touch:` line with the helper's epoch. If it says the touch helper did not
-respond, Henge Helper is running but its companion is not: run the helper command
+respond, the sharing agent is running but its companion is not: run the helper command
 again from Sharing, which enables the LaunchAgent as well as bootstrapping it — macOS keeps
 a disabled override for a label across logins, and then the helper never starts with
 the system even though loading its plist by hand works (allow Henge under System
@@ -119,7 +118,7 @@ finger whose sender stops is the USB device's own watchdog's case anyway: after
 three seconds without a report or the companion's keepalive it lifts the
 contact, so a stalled helper or sender cannot leave a contact held.
 The helper update command itself now ends
-by saying whether the companion is running, and Henge Helper logs when it cannot
+by saying whether the companion is running, and the sharing agent logs when it cannot
 find it.
 
 Those lines also go to `~/Library/Application Support/Henge/helper.log` (cut at 256 KB),
@@ -217,16 +216,16 @@ model without a screen), which puts the display back on the external answer.
 
 The installer delivers two normally signed, unentitled bundles:
 
-- **Henge Helper.app** owns the existing private connection to Henge at
+- **Henge Sharing Agent.app** owns the existing private connection to Henge at
   `10.0.2.4`, clipboard synchronization and the shared folder mount. Its bundle
   declares the Local Network purpose so macOS can present a recognizable prompt.
 - **Henge Touch Agent.app** observes USB publication and encodes contact reports.
   It owns one keep-alive HTTP/1.1 connection to Henge at `10.0.2.4:80`, exactly as
-  Henge Helper does, and has no listening socket. Henge Helper only
+  the sharing agent does, and has no listening socket. The sharing helper only
   launches it and restarts it when it exits; it no longer forwards anything for it.
   The companion's bundle declares the Local Network purpose, so macOS asks once.
 
-A third bundle, **Henge Input.app**, holds the same binary as Henge Helper,
+A third bundle, **Henge Input.app**, holds the same binary as Henge Sharing Agent,
 run as an input method. macOS tells an input method when a text field takes the text
 and when it lets go (`activateServer:` and `deactivateServer:`), which no other part
 of the Mac may learn without Accessibility permission; the method passes every key on
@@ -246,7 +245,7 @@ works.
 
 All the bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before
-replacing helpers and keeps a previously installed Henge Helper bundle as a fallback
+replacing helpers and keeps a previously installed sharing bundle as a fallback
 if an update fails.
 
 The host validates command epochs, contact IDs and coordinates. USB reports carry
