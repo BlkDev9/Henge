@@ -41,6 +41,7 @@ typedef struct HvVtdec {
     int status_le; /* HV_VTDEC_LE: the 4-byte status slot little-endian, not big-endian */
     int advertise; /* HV_VTDEC_LIST: decs and dcap name the decoders the host decodes */
     uint8_t *pend; /* a reply waiting for a receive buffer of queue 1 */
+    uint64_t next_req_id; /* counter for host-initiated requests */
     uint32_t pend_len, pend_cap;
     int said_rx; /* the no-receive-buffers line said once */
          uint64_t answered, refused, replies, delivered;
@@ -50,7 +51,8 @@ typedef struct HvVtdec {
 #define HV_VTDEC_MAX_SESSIONS 64
      struct { int used; uint8_t uuid[16]; int codec; int started; uint32_t width, height;
               int pending; /* 0 idle, 1 awaiting Dbuf reply */ uint32_t req_id;
-              uint8_t buf_uuid[16]; uint32_t surface; } sessions[HV_VTDEC_MAX_SESSIONS];
+              uint8_t buf_uuid[16]; int has_buf; uint8_t *sbf; uint32_t sbf_len;
+              int64_t frame_id; uint32_t info_flags; int async; uint32_t surface; } sessions[HV_VTDEC_MAX_SESSIONS];
  } HvVtdec;
 
 /* The device on bus, when HV_VTDEC is on (the knob is read: hv_knob[HV_K_VTDEC]); NULL when

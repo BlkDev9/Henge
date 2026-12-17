@@ -109,7 +109,17 @@ static void handle_request(HvVtdec *d, int q, const HvVirtqElem *e, int log, int
     int32_t status = HV_VTDEC_NO_ERROR;
     uint8_t reply[16384];
     uint32_t rlen = 0;
-    int has_reply = hv_vtdec_answer(d, msg, len, readable > len, &status, reply, sizeof reply, &rlen);
+    int has_reply = 0;
+    HvVtdecMsg parsed;
+    int is_reply = hv_vtdec_msg_parse(&parsed, msg, len) && (parsed.flags & VT_FLAG_REPLY_TO_HOST);
+    if (is_reply) {
+        int handled = hv_vtdec_handle_host_reply(d, &parsed, &status);
+        (void)handled;
+        has_reply = 0;
+        rlen = 0;
+    } else {
+        has_reply = hv_vtdec_answer(d, msg, len, readable > len, &status, reply, sizeof reply, &rlen);
+    }
     if (status) d->refused++;
     else d->answered++;
     /* the synchronous status in the element's 4-byte writable slot (big-endian, HV_VTDEC_LE
@@ -246,6 +256,7 @@ int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len) {
 void hv_vtdec_destroy(HvVtdec *d) {
     if (!d) return;
     free(d->pend);
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) free(d->sessions[i].sbf);
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);
 }

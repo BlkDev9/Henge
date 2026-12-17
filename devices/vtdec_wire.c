@@ -30,6 +30,17 @@ static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
             d->sessions[i].used = 1;
             memcpy(d->sessions[i].uuid, uuid, 16);
             d->sessions[i].codec = codec;
+            d->sessions[i].started = 0;
+            d->sessions[i].width = 0;
+            d->sessions[i].height = 0;
+            d->sessions[i].pending = 0;
+            d->sessions[i].req_id = 0;
+            d->sessions[i].has_buf = 0;
+            d->sessions[i].sbf = NULL;
+            d->sessions[i].sbf_len = 0;
+            d->sessions[i].frame_id = 0;
+            d->sessions[i].info_flags = 0;
+            d->sessions[i].async = 0;
             return 0;
         }
     }
@@ -39,12 +50,22 @@ static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
 static void session_remove(HvVtdec *d, const uint8_t *uuid) {
     if (!d) return;
     int i = session_find(d, uuid);
-    if (i >= 0) d->sessions[i].used = 0;
+    if (i >= 0) {
+        free(d->sessions[i].sbf);
+        d->sessions[i].sbf = NULL;
+        d->sessions[i].sbf_len = 0;
+        d->sessions[i].used = 0;
+    }
 }
 
 static void session_remove_all(HvVtdec *d) {
     if (!d) return;
-    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) d->sessions[i].used = 0;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
+        free(d->sessions[i].sbf);
+        d->sessions[i].sbf = NULL;
+        d->sessions[i].sbf_len = 0;
+        d->sessions[i].used = 0;
+    }
 }
 
 int hv_vtdec_msg_parse(HvVtdecMsg *m, const uint8_t *b, uint32_t len) {
@@ -107,6 +128,26 @@ int hv_vtdec_msg_s32(const HvVtdecMsg *m, uint32_t key, int32_t *out) {
 
 int hv_vtdec_msg_plist(const HvVtdecMsg *m, uint32_t key, const uint8_t **bytes, uint32_t *len) {
     return find_param(m, key, VT_T_PLS, bytes, len);
+}
+
+int hv_vtdec_msg_s64(const HvVtdecMsg *m, uint32_t key, int64_t *out) {
+    const uint8_t *p;
+    uint32_t n;
+    int r = find_param(m, key, VT_T_S64, &p, &n);
+    if (r != 1) return r;
+    if (n != 8) return -1;
+    *out = (int64_t)be64(p);
+    return 1;
+}
+
+int hv_vtdec_msg_uuid(const HvVtdecMsg *m, uint32_t key, uint8_t *out) {
+    const uint8_t *p;
+    uint32_t n;
+    int r = find_param(m, key, VT_T_UUI, &p, &n);
+    if (r != 1) return r;
+    if (n != 16) return -1;
+    memcpy(out, p, 16);
+    return 1;
 }
 
 /* The reply writer. */
@@ -175,6 +216,17 @@ void hv_vtdec_reply_plist(HvVtdecReply *r, uint32_t key, const HvPVal *v) {
 
 uint32_t hv_vtdec_reply_end(HvVtdecReply *r) {
     return r->err ? 0 : r->len;
+}
+
+void hv_vtdec_reply_s64(HvVtdecReply *r, uint32_t key, int64_t val) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((uint64_t)val >> (8 * (7 - i)));
+    param_atom(r, key, VT_T_S64, b, 8);
+}
+
+void hv_vtdec_reply_uuid(HvVtdecReply *r, uint32_t key, const uint8_t *uuid) {
+    static const uint8_t zero_uuid[16] = {0};
+    param_atom(r, key, VT_T_UUI, uuid ? uuid : zero_uuid, 16);
 }
 
 /* The answers. The decoder list holds what hv_vtdec_hardware() decodes, in the keys and shapes
@@ -621,7 +673,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
             *out_len = built(&r, status);
             return *out_len != 0;
         }
-        /* find ,sbf (sample buffer) payload and treat it as the access unit bytes */
+        /* find ,sbf (sample buffer) payload */
         const uint8_t *sbf = NULL;
         uint32_t sbf_len = 0;
         uint32_t at = 0;
@@ -636,22 +688,49 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
             }
             at += size;
         }
-        int32_t errcode = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
-        if (sbf && sbf_len) {
-            uint8_t *buf = malloc((size_t)d->sessions[si].width * d->sessions[si].height * 4);
-            if (buf) {
-                char e[256] = "";
-                int codec = d->sessions[si].codec == HV_VTDEC_HEVC ? HV_VTDEC_HEVC : HV_VTDEC_H264;
-                int r = hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, codec, sbf, sbf_len,
-                                             buf, d->sessions[si].width, d->sessions[si].height,
-                                             (size_t)d->sessions[si].width * 4, e, sizeof e);
-                free(buf);
-                if (r == 0) errcode = HV_VTDEC_NO_ERROR;
-            }
+        if (!sbf || !sbf_len) {
+            HvVtdecReply r;
+            hv_vtdec_reply_begin(&r, &m, out, cap);
+            hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_VIDEO_DECODER_BAD_DATA);
+            *out_len = built(&r, status);
+            return *out_len != 0;
         }
+        /* read ,frm and ,dfl */
+        int64_t frm = 0;
+        (void)hv_vtdec_msg_s64(&m, VT_K_FRM, &frm);
+        uint32_t dfl = 0;
+        (void)hv_vtdec_msg_u32(&m, VT_K_DFL, &dfl);
+        int async = (dfl & 1) ? 1 : 0;
+        /* store sbf copy */
+        uint8_t *copy = malloc(sbf_len);
+        if (!copy) {
+            HvVtdecReply r;
+            hv_vtdec_reply_begin(&r, &m, out, cap);
+            hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_PARAMETER);
+            *out_len = built(&r, status);
+            return *out_len != 0;
+        }
+        memcpy(copy, sbf, sbf_len);
+        d->sessions[si].sbf = copy;
+        d->sessions[si].sbf_len = sbf_len;
+        d->sessions[si].frame_id = frm;
+        d->sessions[si].info_flags = async ? 1u : 0u; /* VTDecodeInfo_Asynchronous */
+        d->sessions[si].async = async;
+        d->sessions[si].has_buf = 0;
+        d->sessions[si].pending = 1;
+        d->sessions[si].req_id = (uint32_t)(++d->next_req_id);
+        if (d->next_req_id == 0) d->next_req_id = 1;
+        uint64_t req_id = d->sessions[si].req_id;
+        /* send Dbuf host-initiated */
+        uint8_t dbuf[256];
+        uint32_t dbuf_len = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, d->sessions[si].uuid, req_id,
+                                                frm);
+        if (dbuf_len) hv_vtdec_send(d, dbuf, dbuf_len);
+        /* reply to dfrm */
         HvVtdecReply r2;
         hv_vtdec_reply_begin(&r2, &m, out, cap);
-        hv_vtdec_reply_s32(&r2, VT_K_ERR, errcode);
+        hv_vtdec_reply_s32(&r2, VT_K_ERR, HV_VTDEC_NO_ERROR);
+        hv_vtdec_reply_u32(&r2, VT_K_INF, d->sessions[si].info_flags);
         *out_len = built(&r2, status);
         return *out_len != 0;
     }
@@ -674,4 +753,181 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         *status = HV_VTDEC_SESSION_NOT_FOUND;
         return 0;
     }
+}
+
+/* --- host-initiated message builders --- */
+
+static void be32put(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+
+static void be64put(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * (7 - i)));
+}
+
+static uint32_t build_header(uint8_t *buf, uint32_t cap, const char *type, uint32_t flags,
+                             const uint8_t *uuid, uint64_t reply_id) {
+    if (cap < VT_HEADER_SIZE) return 0;
+    be32put(buf, VT_HEADER_SIZE);
+    memcpy(buf + 4, "vtpv", 4);
+    memcpy(buf + 8, type, 4);
+    be32put(buf + 12, flags);
+    memcpy(buf + 16, uuid, 16);
+    be64put(buf + 32, reply_id);
+    memset(buf + 40, 0, 8);
+    return VT_HEADER_SIZE;
+}
+
+static uint32_t append_param_s64(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, int64_t val) {
+    if (at + 24 > cap) return 0;
+    be32put(buf + at, 24);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_S64);
+    be64put(buf + at + 16, (uint64_t)val);
+    return 24;
+}
+
+static uint32_t append_param_s32(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, int32_t val) {
+    if (at + 20 > cap) return 0;
+    be32put(buf + at, 20);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_S32);
+    be32put(buf + at + 16, (uint32_t)val);
+    return 20;
+}
+
+static uint32_t append_param_u32(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, uint32_t val) {
+    if (at + 20 > cap) return 0;
+    be32put(buf + at, 20);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_U32);
+    be32put(buf + at + 16, val);
+    return 20;
+}
+
+static uint32_t append_param_uuid(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, const uint8_t *uuid) {
+    if (at + 32 > cap) return 0;
+    be32put(buf + at, 32);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_UUI);
+    memcpy(buf + at + 16, uuid, 16);
+    return 32;
+}
+
+uint32_t hv_vtdec_build_dbuf(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req_id,
+                             int64_t frame) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "Dbuf", VT_FLAG_HOST_EXPECTS_REPLY, session_uuid, req_id);
+    if (!at) return 0;
+    uint32_t n = append_param_s64(buf, cap, at, VT_K_FRM, frame);
+    if (!n) return 0;
+    return at + n;
+}
+
+uint32_t hv_vtdec_build_demt(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req_id,
+                             int64_t frame, int32_t status, uint32_t info, const uint8_t *buf_uuid,
+                             int has_buf_uuid) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "Demt", VT_FLAG_HOST_EXPECTS_REPLY, session_uuid, req_id);
+    if (!at) return 0;
+    uint32_t n = append_param_s64(buf, cap, at, VT_K_FRM, frame);
+    if (!n) return 0; at += n;
+    n = append_param_s32(buf, cap, at, VT_K_ERR, status);
+    if (!n) return 0; at += n;
+    n = append_param_u32(buf, cap, at, VT_K_INF, info);
+    if (!n) return 0; at += n;
+    if (has_buf_uuid && buf_uuid) {
+        n = append_param_uuid(buf, cap, at, VT_K_UUI, buf_uuid);
+        if (!n) return 0; at += n;
+    }
+    return at;
+}
+
+uint32_t hv_vtdec_build_dfub(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
+                             const uint8_t *buf_uuid) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "Dfub", 0, session_uuid, 0);
+    if (!at) return 0;
+    uint32_t n = append_param_uuid(buf, cap, at, VT_K_UUI, buf_uuid);
+    if (!n) return 0;
+    return at + n;
+}
+
+int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status) {
+    *status = HV_VTDEC_NO_ERROR;
+    if (!d || !m) return 0;
+    uint32_t t = (uint32_t)m->type[0] << 24 | (uint32_t)m->type[1] << 16 |
+                 (uint32_t)m->type[2] << 8 | (uint32_t)m->type[3];
+    int si = session_find(d, m->uuid);
+    if (si < 0) return 0;
+    if (t == VT_T_DBUF) {
+        /* guest reply to our Dbuf request */
+        if (!d->sessions[si].pending) return 1;
+        if (d->sessions[si].req_id != (uint32_t)m->reply_id) return 1;
+        int32_t err = 0;
+        int got_err = hv_vtdec_msg_s32(m, VT_K_ERR, &err);
+        uint8_t buf_uuid[16];
+        int got_uuid = hv_vtdec_msg_uuid(m, VT_K_UUI, buf_uuid);
+        int has_buf = (got_err == 1 && err == 0 && got_uuid == 1);
+        if (has_buf) {
+            memcpy(d->sessions[si].buf_uuid, buf_uuid, 16);
+            d->sessions[si].has_buf = 1;
+        }
+        /* decode if buffer lent and sbf present */
+        int decode_ok = 0;
+        int32_t dec_err = HV_VTDEC_NO_ERROR;
+        if (has_buf && d->sessions[si].sbf && d->sessions[si].sbf_len) {
+            uint8_t *outbuf = malloc((size_t)d->sessions[si].width * d->sessions[si].height * 4);
+            if (outbuf) {
+                char e[256] = "";
+                int codec = d->sessions[si].codec == HV_VTDEC_HEVC ? HV_VTDEC_HEVC : HV_VTDEC_H264;
+                int r = hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, codec,
+                                             d->sessions[si].sbf, d->sessions[si].sbf_len,
+                                             outbuf, d->sessions[si].width, d->sessions[si].height,
+                                             (size_t)d->sessions[si].width * 4, e, sizeof e);
+                free(outbuf);
+                if (r == 0) decode_ok = 1;
+                else dec_err = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
+            } else {
+                dec_err = HV_VTDEC_PARAMETER;
+            }
+        } else if (has_buf) {
+            dec_err = HV_VTDEC_NO_DECODER;
+        } else {
+            dec_err = (got_err == 1) ? err : HV_VTDEC_PARAMETER;
+        }
+        int64_t frame = d->sessions[si].frame_id;
+        uint32_t info = d->sessions[si].info_flags;
+        /* send Demt */
+        uint64_t demt_req = ++d->next_req_id;
+        if (d->next_req_id == 0) d->next_req_id = 1;
+        uint8_t demt[512];
+        uint32_t demt_len = hv_vtdec_build_demt(demt, sizeof demt, d->sessions[si].uuid, demt_req,
+                                                frame, decode_ok ? HV_VTDEC_NO_ERROR : dec_err,
+                                                info, d->sessions[si].buf_uuid, decode_ok && has_buf);
+        if (demt_len) hv_vtdec_send(d, demt, demt_len);
+        /* if not landed and buffer lent, free unused */
+        if (!decode_ok && has_buf) {
+            uint8_t dfub[256];
+            uint32_t dfub_len = hv_vtdec_build_dfub(dfub, sizeof dfub, d->sessions[si].uuid,
+                                                     d->sessions[si].buf_uuid);
+            if (dfub_len) hv_vtdec_send(d, dfub, dfub_len);
+        }
+        /* clear pending */
+        free(d->sessions[si].sbf);
+        d->sessions[si].sbf = NULL;
+        d->sessions[si].sbf_len = 0;
+        d->sessions[si].pending = 0;
+        d->sessions[si].has_buf = 0;
+        return 1;
+    }
+    if (t == VT_T_DEMT) {
+        /* guest ack to our Demt; nothing to do */
+        return 1;
+    }
+    return 0;
 }
