@@ -143,6 +143,12 @@ static void vtdec_notify(HvVirtio *v, int q) {
     if (log) fprintf(stderr, "vtdec: queue %d notified\n", q);
     int raised = 0;
     flush_pending(d, log, &raised); /* replies waiting for queue 1's buffers */
+    if (q != 0) {
+        /* queue 1 carries the guest's receive buffers, not requests: taking them here (as
+           requests) completes them with a bogus status, and the guest's driver spins forever. */
+        if (raised) hv_virtio_interrupt(v);
+        return;
+    }
     HvVirtqElem e;
     int n, done = 0;
     while ((n = hv_virtq_pop(v, q, &e)) != 0) {

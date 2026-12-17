@@ -369,7 +369,7 @@ struct HomeView: View {
             // section heading in the app, which stands in a zero-spacing stack: the
             // page's section stack is zero-spacing too, and the gaps between the
             // hero, the tiles and this section are each view's own bottom padding.
-            DeskHeading("Other Macs", symbol: "laptopcomputer.and.iphone")
+            DeskHeading("Other Macs", symbol: "laptopcomputer")
             VStack(spacing: 0) {
                 ForEach(rest) { other in
                     Button { switchTo(other) } label: {

@@ -218,9 +218,10 @@ log of the guest's own driver: queue 0 carries the requests, one element per mes
 readable segments are the message's bytes (the `vtpv` protocol's 48-byte header atom, then its
 parameter atoms, all big-endian) and one writable segment of 4 bytes takes the synchronous
 status the driver's send returns. The replies go back as messages of their own on queue 1,
-written into receive buffers the guest offers there without kicking, so the host reads that
-queue whenever it has something to send. Nothing of the device config the driver reads has
-been seen.
+written into receive buffers the guest offers there (it may post them without kicking, or
+kick queue 1 when it adds more), so the host reads that queue whenever it has something to
+send and never treats its elements as requests. Nothing of the device config the driver reads
+has been seen.
 
 `devices/vtdec_wire.c` reads the guest's messages and builds the replies (`devices/vtdec_plist.c`
 writes the binary property lists the `=pls` parameters carry). `hv_vtdec_answer` answers what
