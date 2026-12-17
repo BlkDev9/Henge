@@ -22,6 +22,27 @@ Every change keeps its original author in the git history.
   (`host/share.c`, `tools/henge-agent.m`). A new input-source identifier joins the list only at
   the next login, so the first set up after this change waits for one log out and back in.
 
+### Face ID / Touch ID unlock asks when the login window is up, not after the first key press
+- The unlock waited for a process sample that names `loginwindow`. A sample only sees a
+  process while a CPU runs it, and `loginwindow` sleeps at the login screen, so the sample
+  only caught it when typing woke it: the Face ID prompt then came after the user had already
+  begun typing the password. The engine now watches for `SecurityAgent`, the login-window
+  process that holds the password field, and finds it in the guest's process list while it
+  sleeps: `core/proc_scan.c` walks XNU's `allproc` list in both directions from the last
+  process a running-CPU sample read (every proc is linked through its first field), reading
+  the name pair at whatever offset that kernel keeps it. `core/machine.c` runs the walk every 250 ms until the login screen latch
+  is set; a running sample that names `SecurityAgent` still sets it at once. The latch is
+  now `login_screen_seen` (`henge_vm_login_screen_seen`).
+- The session now waits for the Mac's picture and Henge's active state before asking for
+  Face ID instead of dropping the latch when the engine reports it before the first frame
+  (`ios/Henge/SessionView.swift`). A Mac restored from an instant-resume file is past its
+  boot, so its resident login-window processes do not ask at the desktop (`host/snapshot.c`).
+- `tests/test_proc_scan.c` (new) builds and passes with gcc on a fake process list: a
+  sleeping SecurityAgent is found from an older process at two name offsets, a list without
+  it ends at its head, and malformed links stop the walk. The engine and app were not built
+  here (no macOS toolchain or Xcode) and no guest was booted, so the timing on a real Mac
+  still needs a Sonoma or macOS 27 boot.
+
 ### Face ID / Touch ID unlock now fires at the login screen, from the guest's own loginwindow
 - The biometric unlock waited on a lock event the console scanner reads from the guest's
   serial line (`gIOScreenLockState/3`), and the kernels of macOS 15.6.1 and 27.2.1 never

@@ -215,7 +215,8 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     }
     d->probe = getenv("HV_VTDEC_PROBE") != NULL;      /* the first device: logs, answers nothing */
     d->status_le = getenv("HV_VTDEC_LE") != NULL;     /* research: the status slot's byte order */
-    d->advertise = getenv("HV_VTDEC_LIST") != NULL;   /* research: list the decoders (no sessions yet) */
+    const char *lv = getenv("HV_VTDEC_LIST");
+    d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
     d->log = getenv("HV_VTDEC_LOG") != NULL || (m && m->log >= 2);
     int slot = hv_pcie_attach(bus, &d->vio.pci);
     if (slot < 0) {
