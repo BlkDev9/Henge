@@ -69,7 +69,6 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
-    @State private var isPortrait = false
     /// The window's size (the `full` the layout is built from), kept for the typing loupe's
     /// capture, which runs its own way and has no layout beside it.
     @State private var fullSize = CGSize.zero
@@ -330,15 +329,11 @@ struct SessionView: View {
             .onAppear {
                 shown = layout.shown
                 fullSize = full
-                isPortrait = full.width <= full.height
                 AbsolutePointer.screen = display.isExternal ? nil : layout.screen
                 TouchBarRelay.shared.bootStarted()
                 TouchBarRelay.shared.setWanted(touchBarOn)
             }
-            .onChange(of: full) { _ in
-                fullSize = full
-                isPortrait = full.width <= full.height
-            }
+            .onChange(of: full) { _ in fullSize = full }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
             .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
@@ -762,9 +757,10 @@ struct SessionView: View {
 
     /// The typing loupe is up: the keyboard is up, the screen is not already zoomed in
     /// (there the whole screen is big, and a loupe would say nothing new), the Mac is
-    /// running and its screen is the one on this device. It stays in landscape only:
-    /// in portrait the picture already fills the width and a loupe says nothing new.
-    private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal && !isPortrait }
+    /// running and its screen is the one on this device. The view adds the landscape
+    /// check from the current layout, so a rotation never leaves an old orientation
+    /// behind: in portrait the picture already fills the width and a loupe says nothing new.
+    private var loupeActive: Bool { typing && !zoomed && state == 1 && !display.isExternal }
 
     /// The zoom tools are the Magic Trackpad 2's. A Mac keeps the pointer it started with, so
     /// `zoomMode` — the engine's mode read while the Mac runs, once — is what this session's
@@ -1231,7 +1227,9 @@ struct SessionView: View {
     /// and the map takes the corner. It wears the guest display's own outline — the same
     /// faint rim the screen itself has — instead of a panel of glass around it.
     @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
-        if loupeShown, loupeKnown, let loupeImage {
+        // Landscape is the only layout whose whole screen fills the device without zoom;
+        // checking the layout directly keeps the loupe out of portrait after any rotation.
+        if loupeShown, layout.fillsPhone, loupeKnown, let loupeImage {
             let room = loupeRoom(layout)
             let width = min(Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect), room.height * mac.aspect)
             let height = width / mac.aspect
@@ -1652,6 +1650,7 @@ struct SessionView: View {
         }
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
+        var resumed = false
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
         if InstantResume.hasSave(for: mac) {
             if let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
@@ -1663,6 +1662,7 @@ struct SessionView: View {
                 rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(saved.cpus),
                                      InstantResume.file(for: mac).path, saved.id, &buffer, buffer.count)
                 if rc == 0 {
+                    resumed = true
                     HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
                 } else {
                     notResumed = String(cString: buffer)
@@ -1705,12 +1705,20 @@ struct SessionView: View {
         var lastSwaps = henge_vm_display_swaps()
         var lastRefreshes = henge_vm_display_refreshes()
         var tick = 0
+        var placedPointer = false
         while !Task.isCancelled {
             state = henge_vm_state()
             if state == 1, zoomMode == nil { zoomMode = henge_vm_pointer_mode() == HV_POINTER_TRACKPAD }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
+            }
+            // A cold boot starts with the Mac's pointer at the bottom centre, where the
+            // login password field sits, so the typing loupe opens on that field.
+            if state == 1, !resumed, !placedPointer {
+                henge_vm_pointer_at(0.5, 1.0)
+                placedPointer = true
+                HengeLog.log("session", "pointer at bottom centre for the login field")
             }
             userCode = userCode || henge_vm_guest_el0() != 0
             let now = Date(), blocks = henge_vm_blocks()

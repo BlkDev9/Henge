@@ -1116,8 +1116,11 @@ Every change keeps its original author in the git history.
   it stays centred in the space left above the keyboard, moving up only as far as it
   needs to avoid being covered.
 - The typing loupe stays in landscape now; in portrait the picture already fills the
-  width, so it says nothing new. In landscape it refreshes on every tick instead of a
-  frozen frame, so the text being typed shows live.
+  width, so it says nothing new. Its visibility now reads the current layout, so a Mac
+  started in portrait shows the loupe only after the turn to landscape. In landscape it
+  refreshes on every tick instead of a frozen frame, so the text being typed shows live.
+- A cold boot puts the Mac's pointer at the bottom centre, where the login password
+  field sits, so the typing loupe opens on that field.
 
 ### Only the tree `boot_args` names may grow, and only into zero slack
 - Every device-tree copy the pass patched could move its tail: a value too long for its slot (a short serial, a longer product name) took room from the 64 bytes behind the tree. Those copies are the ones iBoot is still building in iBootStage1, so iBoot could walk a tree whose tail had moved under it. Now only the tree `boot_args` names may grow -- the one iBoot has finished -- and a value that does not fit anywhere else is cut to a NUL-terminated prefix where the property is a string, or left as the firmware wrote it.
