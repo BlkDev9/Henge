@@ -17,6 +17,7 @@
 #include "net_slirp.h"
 #include "dns_proxy.h"
 #include "vm.h"
+#include "vmapple.h" /* hv_vmapple_lock_events: the guest's console-lock count */
 #include "install.h"
 #include "snapshot.h"
 #include "scroll_trace.h"
@@ -460,6 +461,14 @@ int henge_vm_guest_el0(void) {
         if (!hv_vm_cpu(i)->off && hv_vm_cpu(i)->el == 0) { found = 1; break; }
     pthread_rwlock_unlock(&api_lock);
     return found;
+}
+/* How many times the guest's console locked — the login screen (vmapple.c's console
+   scanner watches the guest's own serial line). 0 while no Mac runs. */
+unsigned henge_vm_lock_events(void) {
+    if (!lock_running()) return 0;
+    unsigned n = hv_vmapple_lock_events();
+    pthread_rwlock_unlock(&api_lock);
+    return n;
 }
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {

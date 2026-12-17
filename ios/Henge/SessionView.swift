@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 
 /// A boot that failed before it ever drew, and what the user can do about it. `.retry`
@@ -442,6 +443,7 @@ struct SessionView: View {
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
         .task(id: bootAttempt) { await watchFrames() }
+        .task(id: bootAttempt) { await watchBiometricUnlock() }
         .task { await Sharing.bridge() }
         .task {
             defer { nativeTouch.stop() }
@@ -680,6 +682,53 @@ struct SessionView: View {
         try? await Task.sleep(nanoseconds: 220_000_000)
         guard !Task.isCancelled else { return }
         withAnimation(.easeInOut(duration: 0.5)) { screenIn = true }
+    }
+
+    /// The Mac's login screen, told by its own console: xnu prints the lock state to the
+    /// serial console when the login screen (or a later lock) shows, and the engine counts
+    /// those (henge_vm_lock_events, vmapple.c). The Unlock setting stores the password in
+    /// this device's Keychain (GuestPassword); here a lock event asks for Face ID or Touch
+    /// ID and, once it passes, types the password into the password box the login screen
+    /// keeps the focus in, and presses Return. The count is per boot, so a fresh boot asks
+    /// again; the small delay lets loginwindow put the password box up before anything is
+    /// typed. Without the setting, nothing watches for anything.
+    @State private var lockEventsSeen: UInt32 = 0
+
+    private func watchBiometricUnlock() async {
+        lockEventsSeen = 0
+        while !Task.isCancelled {
+            let events = henge_vm_lock_events()
+            if events > lockEventsSeen {
+                lockEventsSeen = events
+                await biometricUnlock()
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
+    private func biometricUnlock() async {
+        guard UserDefaults.standard.bool(forKey: "henge.biometricUnlock"),
+              let password = GuestPassword.load(for: mac.id), !password.isEmpty,
+              state == 1, screenIn, !closing, scenePhase == .active else { return }
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            HengeLog.log("input", "biometric unlock: biometrics are not available: \(error?.localizedDescription ?? "no reason given")")
+            return
+        }
+        HengeLog.log("input", "biometric unlock: \(mac.name) reached its login screen")
+        do {
+            let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                      localizedReason: "Unlock \(mac.name)")
+            guard ok, !Task.isCancelled, state == 1, !closing else { return }
+            HengeLog.log("input", "biometric unlock: typing the password into the login screen")
+            await Keys.typeSlowly(password)
+            Keys.type("\n")
+        } catch {
+            HengeLog.log("input", "biometric unlock: \(error.localizedDescription)")
+        }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.

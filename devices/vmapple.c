@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,42 @@
 #include "timer.h"
 
 #define ROM_SIZE 0x00100000ull
+
+/* The guest's console says when the screen locked: macOS's login screen is a
+   locked console session, and xnu's IOConsoleUsers prints gIOScreenLockState/3
+   to the serial console for it (the same line a real Mac's serial log shows).
+   That is the one signal the host has that the Mac reached its login screen,
+   and what the app's biometric unlock waits for (hv_vmapple_lock_events,
+   ios/Henge/Native/henge-vm.c). Counted with a gap, not per line: a long lock
+   can repeat the line, and one unlock attempt must ask once. */
+static _Atomic unsigned lock_events;
+static double last_lock_event;
+
+static void console_output(void *opaque, uint8_t c) {
+    static char line[256];
+    static size_t n;
+    (void)opaque;
+    fputc(c, stdout);
+    if (c == '\n') {
+        fflush(stdout);
+        line[n] = 0;
+        n = 0;
+        if (strstr(line, "gIOScreenLockState/3")) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = (double)ts.tv_sec + ts.tv_nsec / 1e9;
+            if (now - last_lock_event > 30) {
+                last_lock_event = now;
+                fprintf(stderr, "hengevm: the guest's console locked (the login screen), event %u\n",
+                        atomic_fetch_add(&lock_events, 1) + 1);
+            }
+        }
+        return;
+    }
+    if (c == '\r') return;
+    if (n + 1 < sizeof line) line[n++] = (char)c;
+    else n = 0; /* an overlong line carries no marker; start over */
+}
 
 /* pvpanic (MMIO): reads give the events supported, as QEMU's default
    (panicked, crash loaded); a write reports one. */
@@ -326,6 +363,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
     hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");
     b->uart = hv_pl011_create(m, b->gic, VMAPPLE_UART, 32 + VMAPPLE_IRQ_UART);
+    b->uart->output = console_output; /* the log keeps every line; the scanner watches for the login screen */
     b->rtc = hv_pl031_create(m, b->gic, VMAPPLE_RTC, 32 + VMAPPLE_IRQ_RTC);
     b->gpio = hv_pl061_create(m, b->gic, VMAPPLE_GPIO, 32 + VMAPPLE_IRQ_GPIO);
     b->bdif = hv_bdif_create(m, VMAPPLE_BDOOR, root, aux);
@@ -396,6 +434,8 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
 }
 
 void hv_vmapple_destroy(HvVmapple *b) {
+    atomic_store(&lock_events, 0); /* the next boot counts its own login screens */
+    last_lock_event = 0;
     if (b->prefault_started) pthread_join(b->prefault_thread, NULL);
     /* Device workers and GPU completions can still touch RAM and the GIC. */
     hv_virtio_blk_destroy(b->root_blk);
@@ -429,4 +469,8 @@ void hv_vmapple_destroy(HvVmapple *b) {
     if (b->ram_fd >= 0) close(b->ram_fd);
     memset(b, 0, sizeof *b);
     b->ram_fd = -1;
+}
+
+unsigned hv_vmapple_lock_events(void) {
+    return atomic_load(&lock_events);
 }

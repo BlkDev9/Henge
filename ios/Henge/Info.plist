@@ -63,6 +63,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Henge can use the volume buttons as the trackpad's mouse buttons. Receiving those presses needs the camera active; no video is recorded, saved or shown.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Henge uses Face ID or Touch ID to unlock the Mac: after it succeeds, the Mac's stored password is typed into the Mac's own login screen.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Henge uses the local network to pair with this iPhone for JIT without a computer, and to pass the Mac's Bonjour traffic (printers, AirPlay and other devices it discovers) to the network.</string>
 	<key>UIApplicationSceneManifest</key>

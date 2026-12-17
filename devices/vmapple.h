@@ -96,6 +96,9 @@ void hv_vmapple_destroy(HvVmapple *b);
 /* The guest ran XNU's TRAP_DEBUGGER (0xe7ffdeff): it panicked or called Debugger(). Prints the
    panic text once per machine, so the reason is in the log without a reboot. */
 void hv_vmapple_debugger_trap(HvVmapple *b);
+/* How many times the guest's console locked — the login screen (or a later lock) — since the
+   machine was created (vmapple.c's console scanner). The app's biometric unlock watches it. */
+unsigned hv_vmapple_lock_events(void);
 uint8_t *hv_vmapple_avp_regs(void *avp);
 
 #endif

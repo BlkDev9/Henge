@@ -79,6 +79,9 @@ void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_m
 uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
 int henge_vm_cpus_on(void);                /* CPUs the guest has started */
 int henge_vm_guest_el0(void);              /* any CPU running user code right now */
+/* How many times the guest's console locked — the login screen, macOS says so on the
+   serial console (vmapple.c). The session's biometric unlock watches it. */
+unsigned henge_vm_lock_events(void);
 
 /* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */
 /* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent and audio_tool may be NULL.

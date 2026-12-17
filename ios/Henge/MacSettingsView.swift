@@ -13,6 +13,8 @@ struct MacSettingsView: View {
     // iPad (henge.log, 2026-11-30: `cpu thread ran 33%`, kick all 795/s, TLBI posts 1.5K/s), and
     // 3 was markedly quicker in use.  The host keeps a core for translating and drawing.
     @AppStorage("henge.cpus") private var cpus = 3
+    @AppStorage("henge.biometricUnlock") private var biometricUnlock = false
+    @State private var guestPassword = ""
     @State private var growTo: Int?
     @State private var grew = false
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -26,6 +28,7 @@ struct MacSettingsView: View {
                 processorsSection
                 aboutSection
                 screenSection
+                unlockSection
                 storageSection
                 DeskHeading("Manage")
                 manage
@@ -37,6 +40,7 @@ struct MacSettingsView: View {
         }
         .background(Desk.page)
         .deskClearBar()
+        .onAppear { guestPassword = GuestPassword.load(for: mac.id) ?? "" }
         .onDisappear(perform: save)
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
@@ -177,6 +181,31 @@ struct MacSettingsView: View {
                 Text(displayIdentityReport)
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 Text(screenSummary)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// The Unlock card: the Mac's password, for the biometric unlock at its login screen.
+    /// The password lives in this device's Keychain (GuestPassword), never in UserDefaults;
+    /// the toggle only remembers that the feature is on. Saved on submit (Done) — the note
+    /// says so, since a field edited and left without Done keeps the old one.
+    private var unlockSection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Unlock")
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $biometricUnlock) {
+                    Text("Unlock with Face ID or Touch ID").font(.system(size: 16))
+                }
+                SecureField("The Mac's password", text: $guestPassword)
+                    .font(.system(size: 16))
+                    .submitLabel(.done)
+                    .onSubmit { GuestPassword.save(guestPassword, for: mac.id) }
+                Text(guestPassword.isEmpty
+                     ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Done to save; clear the field and tap Done to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
+                     : "Saved. It is typed when the Mac shows its login screen — after Face ID or Touch ID. It is also typed when the Mac locks later, which unlocks it the same way.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)
