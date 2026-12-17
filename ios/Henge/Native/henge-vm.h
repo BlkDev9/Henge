@@ -85,8 +85,8 @@ int henge_vm_guest_el0(void);              /* any CPU running user code right no
 /* How many times the guest's console locked — the login screen, macOS says so on the
    serial console (vmapple.c). The session's biometric unlock watches it. */
 unsigned henge_vm_lock_events(void);
-/* 1 since this Mac's boot, its process samples named the guest's loginwindow: the login
-   screen is up. The biometric unlock's version-independent trigger. */
+/* 1 since this Mac's boot, its process samples named the guest's loginwindow: it starts
+   just before the login window shows. The biometric unlock's version-independent trigger. */
 int henge_vm_loginwindow_seen(void);
 
 /* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */

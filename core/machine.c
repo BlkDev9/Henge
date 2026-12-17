@@ -299,9 +299,11 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
         /* Only where the name read right: the offsets fit this kernel. */
         if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
             qos = hv_guest_qos(policy, base_pri);
-        /* The guest's loginwindow only runs while the login screen (or a later lock screen) is
-           up: the one version-independent sign of it (the console's gIOScreenLockState line the
-           biometric unlock first watched does not exist in these kernels' text at all). */
+        /* The guest's loginwindow is launched late in boot, just before the login window
+           shows, and stays resident for the session (it owns logout, Force Quit and the lock
+           screen): the first sample naming it is the login screen coming up. That is the one
+           version-independent sign of it — the console's gIOScreenLockState line the biometric
+           unlock first watched is not in these kernels' text at all. */
         if (!strncmp(name, "loginwindow", sizeof "loginwindow" - 1))
             __atomic_store_n(&cpu->m->loginwindow_seen, 1, __ATOMIC_RELAXED);
     }

@@ -516,10 +516,11 @@ unsigned henge_vm_lock_events(void) {
     return n;
 }
 /* 1 since this Mac's boot, one of the per-second process samples named the guest's
-   loginwindow: the login screen (or a later lock screen) is up. This is the
-   version-independent sign — the console's gIOScreenLockState line the console scanner
-   first watched is absent from these kernels' text entirely (verified against the
-   15.6.1 and 27.2.1 vma2 kernelcaches), so the scanner alone never fires on them. */
+   loginwindow: it is launched just before the login window shows, so the login screen is
+   coming up. This is the version-independent sign — the console's gIOScreenLockState line
+   the console scanner first watched is absent from these kernels' text entirely (verified
+   against the 15.6.1 and 27.2.1 vma2 kernelcaches), so the scanner alone never fires on
+   them. Latched once per boot, cleared with the machine. */
 int henge_vm_loginwindow_seen(void) {
     if (!lock_running()) return 0;
     int seen = hv_vm_machine()->loginwindow_seen;

@@ -352,10 +352,11 @@ struct RootView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The flight's own curve at the source: the zoom's scale and corner are
-            // Animatable modifiers, and their data only interpolates when the change
-            // carries an animation — a bare set from a task resumption left the flight
-            // travelling without acceleration and snapping home.
+            // The flight's own curve, carried by the flip itself: the zoom's position,
+            // scale and corners ride this transaction, and the animatable modifiers that
+            // draw the scale and corners carry the same curve on their own changes too
+            // (`BootZoom`, `BootZoomScreenCorner`) — a bare set left the start's travel
+            // with no acceleration, and the close snapped home.
             withAnimation(.easeInOut(duration: 0.32)) { zoomOut = true }
             // The zoom's own run (320): the flight is landed, the black it blurs into is
             // fully on screen, and the session can open under it unseen.
@@ -607,6 +608,11 @@ private struct BootZoom: ViewModifier, Animatable {
             }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .scaleEffect(scale)
+            // The flight's own curve, on the modifiers that draw it: the scale and the
+            // corner are this modifier's animatable data, and the change is animated here
+            // too, so the flight eases whichever way the state flip arrives — an update
+            // without a transaction cannot leave it travelling straight and snapping home.
+            .animation(.easeInOut(duration: 0.32), value: t == 1)
     }
 }
 
@@ -628,6 +634,9 @@ private struct BootZoomScreenCorner: ViewModifier, Animatable {
         content
             .clipShape(RoundedRectangle(cornerRadius: startCorner + (endCorner - startCorner) * CGFloat(t),
                                         style: .continuous))
+            // The same curve the frame's own clip rides (`BootZoom`), attached to the
+            // clip it draws, so the screen's corner eases with the rest of the flight.
+            .animation(.easeInOut(duration: 0.32), value: t == 1)
     }
 }
 

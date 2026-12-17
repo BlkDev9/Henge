@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Face ID / Touch ID unlock now fires at the login screen, from the guest's own loginwindow
+- The biometric unlock waited on a lock event the console scanner reads from the guest's
+  serial line (`gIOScreenLockState/3`), and the kernels of macOS 15.6.1 and 27.2.1 never
+  print that line (it is absent from their kernelcaches), so the prompt never came up. The
+  engine now latches the guest's own `loginwindow` process: it is launched late in boot,
+  just before the login window shows, and the per-second process sampler (`proc_sample`,
+  `core/machine.c`) sets `loginwindow_seen` the first time a sample names it. The session
+  polls both signs (`henge_vm_lock_events` and the new `henge_vm_loginwindow_seen`) every
+  500 ms, marks both together so one login screen asks only once, and keeps the console
+  scanner as the sign for the kernels that do print it. The latch is per boot (the machine
+  is zeroed when it is made), so a fresh boot asks again (`core/machine.c`, `core/machine.h`,
+  `ios/Henge/Native/henge-vm.c`, `ios/Henge/Native/henge-vm.h`, `ios/Henge/SessionView.swift`).
+
+### The start's zoom and the close ease on their own curve, never snapping home
+- The start's preview flew without acceleration and the close travelled straight and
+  snapped into the hero's slot. The start set `zoomOut` with a bare state write from its
+  task, so the flight's scale and travelling corners — the animatable data of `BootZoom`
+  and `BootZoomScreenCorner` — had no animation to interpolate on, and the close, which
+  already ran inside `withAnimation`, leaned on the same chain's `.animation(_:value:)`
+  alone. The start now flips `zoomOut` inside `withAnimation(.easeInOut(duration: 0.32))`,
+  and both animatable modifiers attach that ease-in-out curve to the scale and corners
+  they draw (`value: t == 1`), so position, scale and corners ride one eased flight out
+  and back in whichever way the state change arrives (`ios/Henge/HengeApp.swift`).
+
 ### The pill icons answer the hand with a scale, and the highlight lerps home on the lift
 - The pill icons' bounce is gone: a finger on a pill scales its symbol up a step, and the
   finger leaving brings it back to size — the press's own answer, nothing playing on its

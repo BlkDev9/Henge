@@ -693,22 +693,36 @@ struct SessionView: View {
         withAnimation(.easeInOut(duration: 0.5)) { screenIn = true }
     }
 
-    /// The Mac's login screen, told by its own console: xnu prints the lock state to the
-    /// serial console when the login screen (or a later lock) shows, and the engine counts
-    /// those (henge_vm_lock_events, vmapple.c). The Unlock setting stores the password in
-    /// this device's Keychain (GuestPassword); here a lock event asks for Face ID or Touch
-    /// ID and, once it passes, types the password into the password box the login screen
-    /// keeps the focus in, and presses Return. The count is per boot, so a fresh boot asks
-    /// again; the small delay lets loginwindow put the password box up before anything is
-    /// typed. Without the setting, nothing watches for anything.
+    /// The Mac's login screen, told two ways. Its own console: xnu prints the lock state
+    /// to the serial console when the login screen (or a later lock) shows, and the engine
+    /// counts those (henge_vm_lock_events, vmapple.c) — but the kernels from macOS 15 on
+    /// no longer print that line, so the count never moves there. Its own process samples:
+    /// the guest's `loginwindow` is launched late in boot, just before the login window
+    /// shows, and stays resident for the session — the first per-second sample that names
+    /// it is the login screen coming up (henge_vm_loginwindow_seen, machine.c), latched once
+    /// per boot, and that is the sign those kernels give. The Unlock setting stores the
+    /// password in this device's Keychain (GuestPassword); either sign asks for Face ID or
+    /// Touch ID and, once it passes, types the password into the password box the login
+    /// screen keeps the focus in, and presses Return. Both are per boot, so a fresh boot
+    /// asks again; the small delay lets loginwindow put the password box up before anything
+    /// is typed. Without the setting, nothing watches for anything.
     @State private var lockEventsSeen: UInt32 = 0
+    /// The process latch has already asked this boot: a later sample that still names
+    /// `loginwindow` must not ask a second time.
+    @State private var loginwindowAsked = false
 
     private func watchBiometricUnlock() async {
         lockEventsSeen = 0
+        loginwindowAsked = false
         while !Task.isCancelled {
             let events = henge_vm_lock_events()
-            if events > lockEventsSeen {
+            let login = henge_vm_loginwindow_seen() == 1
+            // Either sign is the one login screen: both are marked together, so the console
+            // event and the latch never ask twice for the same screen. A later lock's own
+            // console event still counts again after that.
+            if events > lockEventsSeen || (login && !loginwindowAsked) {
                 lockEventsSeen = events
+                loginwindowAsked = true
                 await biometricUnlock()
             }
             try? await Task.sleep(for: .milliseconds(500))

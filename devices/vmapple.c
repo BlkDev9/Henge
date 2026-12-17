@@ -25,10 +25,12 @@
 /* The guest's console says when the screen locked: macOS's login screen is a
    locked console session, and xnu's IOConsoleUsers prints gIOScreenLockState/3
    to the serial console for it (the same line a real Mac's serial log shows).
-   That is the one signal the host has that the Mac reached its login screen,
-   and what the app's biometric unlock waits for (hv_vmapple_lock_events,
-   ios/Henge/Native/henge-vm.c). Counted with a gap, not per line: a long lock
-   can repeat the line, and one unlock attempt must ask once. */
+   That is what the app's biometric unlock first waited for (hv_vmapple_lock_events,
+   ios/Henge/Native/henge-vm.c). Recent kernels (macOS 15 on) no longer print the
+   line, so there the guest's own loginwindow process latch is the trigger
+   (henge_vm_loginwindow_seen, core/machine.c) and this scanner stays as a second
+   sign for the kernels that do print it. Counted with a gap, not per line: a long
+   lock can repeat the line, and one unlock attempt must ask once. */
 static _Atomic unsigned lock_events;
 static double last_lock_event;
 
