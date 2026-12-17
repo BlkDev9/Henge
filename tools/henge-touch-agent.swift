@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import Darwin
 
-/* The companion is started by Henge Helper, so NSLog alone can leave no trace a
+/* The companion is started by the sharing helper, so NSLog alone can leave no trace a
    person can read. The same directory the helper writes helper.log in is used here, and
    each line is flushed before the next. */
 private let helperLogPath = (NSHomeDirectory() as NSString)
@@ -80,7 +80,7 @@ private enum TouchAgent {
     @MainActor private static func run() async {
         let parent = CommandLine.arguments.dropFirst().first.flatMap(Int32.init) ?? getppid()
         diagnostic("started (parent \(parent))")
-        guard CommandLine.arguments.contains("--stdio") else { diagnostic("update Henge Helper"); return }
+        guard CommandLine.arguments.contains("--stdio") else { diagnostic("update the Henge sharing helper"); return }
         let connection = GuestConnection()
         await connection.start()
         let url = URL(string: "http://10.0.2.4/.henge/native-touch")!

@@ -2,7 +2,6 @@
 
 #include <pthread.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "machine.h"
@@ -13,12 +12,8 @@
    CSET at the end of its shape taken from the kernel's own hw.optional.hv. Apple's account,
    activation and cloud daemons read it and take the virtual-machine path; every other caller reads
    it too and must keep the true answer, so the replacement is made only for the process names in
-   legacy_vmm_policy.c, inside this one instruction.
-
-   Two facts come from the guest itself, not from a table of kernels, so the answer survives a macOS
-   update: the handler is recognised by its 26-instruction shape and by the "vmm-present" string its
-   own ADRP/ADD pair names, and the caller by the process name fields found in its proc_t (the offset
-   of those fields moves between releases, so it is scanned for once and remembered).
+   legacy_vmm_policy.c, inside this one instruction, and only on the three kernels whose exact
+   Darwin version and handler shape are in the table below.
 
    Nothing is patched on disk, in the kernel's files, in SIP, in the boot policy or in any Apple
    private flag: the guest's memory is not written either. The translator emits a helper at that one
@@ -43,17 +38,36 @@ static int read_kernel(HvCpu *c, uint64_t va, void *out, size_t n) {
     return va >> 40 == 0xfffffe && read_virtual(c, va, out, n, 1);
 }
 
-/* As much of a kernel buffer as its pages allow: the end of a proc_t may sit in a page that is not
-   mapped for reading, and the part before it is still worth having. */
-static size_t read_kernel_up_to(HvCpu *c, uint64_t va, void *out, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        size_t part = 0x4000 - ((va + i) & 0x3fff);
-        if (part > n - i) part = n - i;
-        if (!read_kernel(c, va + i, (uint8_t *)out + i, part)) break;
-        i += part;
+typedef struct {
+    const char *release, *version;
+    uint64_t version_delta; /* from a PC in the handler back to the Darwin version string */
+    uint32_t proc_comm;     /* proc's command_t field, measured on that kernel */
+} LegacyKernel;
+
+static const LegacyKernel kernels[] = {
+    {"macOS 15.6.1 (24G90)",
+     "Darwin Kernel Version 24.6.0: Mon Jul 14 11:30:18 PDT 2025; root:xnu-11417.140.69~1/RELEASE_ARM64_VMAPPLE",
+     0x138e9c3, 0x5cc},
+    {"macOS 26.6.2 (25G83)",
+     "Darwin Kernel Version 25.6.0: Fri Jul 31 19:16:43 PDT 2026; root:xnu-12377.161.14~5/RELEASE_ARM64_VMAPPLE",
+     0x325715f, 0x5cc},
+    {"macOS 27.2 (26B123)",
+     "Darwin Kernel Version 27.2.0: Wed Oct 14 23:44:09 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_VMAPPLE",
+     0x354895f, 0x5bc},
+};
+
+/* The kernel a candidate handler belongs to: the exact Darwin version string sits a fixed distance
+   before it in that kernel's own text, and nothing else is accepted. */
+static const LegacyKernel *verified_kernel(HvCpu *c, uint64_t va) {
+    char observed[128];
+    for (size_t i = 0; i < sizeof kernels / sizeof *kernels; i++) {
+        const LegacyKernel *k = &kernels[i];
+        size_t n = strlen(k->version) + 1;
+        if (va >= k->version_delta && n <= sizeof observed && read_kernel(c, va - k->version_delta, observed, n) &&
+            !memcmp(observed, k->version, n))
+            return k;
     }
-    return i;
+    return NULL;
 }
 
 /* One line per process the policy answers for, so a field log shows what it reached. */
@@ -61,111 +75,31 @@ static pthread_mutex_t scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static char scope_names[64][33];
 static unsigned scope_count;
 
-static void log_scope(const char *caller, unsigned result) {
-    pthread_mutex_lock(&scope_lock);
-    unsigned i = 0;
-    for (; i < scope_count; i++)
-        if (!strcmp(caller, scope_names[i])) break;
-    if (i == scope_count && i < sizeof scope_names / sizeof *scope_names) {
-        memcpy(scope_names[scope_count++], caller, strlen(caller) + 1);
-        fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u\n", caller, result);
-    }
-    pthread_mutex_unlock(&scope_lock);
-}
-
 /* The instruction: CSET w8, ne after CMP w8, #0. Every other register, flag, memory and SYSCTL_OUT
    effect stays as it was, including callers the policy does not route. */
 static void legacy_apply(HvCpu *c) {
     unsigned result = (c->nzcv & (1u << 30)) == 0;
     uint64_t proc = 0;
+    uint8_t fields[HV_LEGACY_PROC_COMM + 17 + 33];
     size_t comm = __atomic_load_n(&c->m->compat_proc_comm, __ATOMIC_ACQUIRE);
-    /* x19 holds this call's process in the measured handlers. Read it as a pointer and check the
-       result is a kernel address too, so a handler that keeps something else in x19 on another
-       release simply keeps the truthful answer instead of scanning the wrong buffer. */
-    if (c->el != 1 || !read_kernel(c, c->x[19], &proc, sizeof proc) ||
-        (proc >> 40) != 0xfffffe || !proc) {
-        c->x[8] = result;
-        return;
-    }
-    uint8_t fields[HV_LEGACY_PROC_SCAN];
-    size_t want = comm && comm + 17 + 33 <= sizeof fields ? comm + 17 + 33 : sizeof fields;
-    size_t got = read_kernel_up_to(c, proc, fields, want);
-    if (comm) {
+    if (c->el == 1 && comm && read_kernel(c, c->x[19], &proc, sizeof proc) && proc &&
+        read_kernel(c, proc, fields, sizeof fields)) {
+        const char *name = NULL;
+        if (hv_legacy_vmm_process_at(fields, sizeof fields, comm, &name)) result = 0;
         char caller[33];
-        if (hv_legacy_vmm_process_name_at(fields, got, comm, caller)) {
-            /* The offset is known and this process really carries its name there. */
-            const char *name = NULL;
-            if (hv_legacy_vmm_process_at(fields, got, comm, &name)) result = 0;
-            log_scope(caller, result);
-            c->x[8] = result;
-            return;
-        }
-        if (got < comm + 17 + 33) { /* the fields ran off the readable part: keep the truth */
-            c->x[8] = result;
-            return;
-        }
-        /* The cached offset does not fit this process. It was taken from a first caller whose
-           buffer was not the proc_t the hook expects (or from a stale scan), and keeping it
-           would misroute every later caller, akd included. Forget it and look again below. */
-        __atomic_store_n(&c->m->compat_proc_comm, 0, __ATOMIC_RELEASE);
-        if (got < sizeof fields) {
-            got = read_kernel_up_to(c, proc, fields, sizeof fields);
-            if (got < comm + 17 + 33 && got < sizeof fields) { /* nothing more to scan */
-                /* fall through with what was read; the scan below refuses short buffers */
+        if (hv_legacy_vmm_process_name_at(fields, sizeof fields, comm, caller)) {
+            pthread_mutex_lock(&scope_lock);
+            unsigned i = 0;
+            for (; i < scope_count; i++)
+                if (!strcmp(caller, scope_names[i])) break;
+            if (i == scope_count && i < sizeof scope_names / sizeof *scope_names) {
+                memcpy(scope_names[scope_count++], caller, strlen(caller) + 1);
+                fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u\n", caller, result);
             }
-        }
-    }
-    /* No trusted offset yet: find the name fields in this caller's own proc_t and keep the offset
-       for every later call. The pair check inside the scan is what makes an offset believable. */
-    {
-        size_t found = hv_legacy_vmm_find_offset(fields, got);
-        if (found) {
-            __atomic_store_n(&c->m->compat_proc_comm, found, __ATOMIC_RELEASE);
-            result = 0;
-            char caller[33];
-            if (hv_legacy_vmm_process_name_at(fields, got, found, caller)) log_scope(caller, result);
+            pthread_mutex_unlock(&scope_lock);
         }
     }
     c->x[8] = result;
-}
-
-/* The address an ADRP/ADD pair at `at` builds, resolved only if it names the vmm-present key. */
-static int names_vmm_present(HvCpu *c, const uint8_t *code, size_t at, uint64_t base) {
-    uint32_t adrp, add;
-    memcpy(&adrp, code + at, 4);
-    memcpy(&add, code + at + 4, 4);
-    if ((adrp & 0x9f00001f) != 0x90000000 || (add & 0xffc003ff) != 0x91000000) return 0;
-    int64_t imm = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3);
-    if (imm & (1 << 20)) imm -= 1 << 21;
-    uint64_t key = ((base + at) & ~0xfffull) + imm * 4096 + (add >> 10 & 0xfff);
-    char text[12];
-    return read_kernel(c, key, text, sizeof text) && !memcmp(text, "vmm-present", 12);
-}
-
-/* A later kernel may reshape the handler around the answer. Two facts still name it: the answer
-   instruction follows CMP w8, #0, and an ADRP/ADD pair in the same window builds the vmm-present
-   key. Used only when the exact shape above does not match, so a reshaped release keeps the hook. */
-static int relaxed_handler(HvCpu *c, uint64_t va) {
-    uint8_t code[104];
-    if (!read_kernel(c, va, code, sizeof code)) return 0;
-    uint32_t before;
-    memcpy(&before, code + 52, 4);
-    if (before != 0x7100011f) return 0; /* CMP w8, #0 */
-    for (size_t at = 0; at + 8 <= 56; at += 4) {
-        if (!names_vmm_present(c, code, at, va)) continue;
-        /* The pair must be the last thing built into x0 before the answer: if another ADRP x0
-           follows it, the vmm-present key belongs to earlier code in the window (for example the
-           tail of the sysctl registration above this handler), not to this CSET, and this site is
-           not the handler. */
-        int shadowed = 0;
-        for (size_t later = at + 8; later < 56; later += 4) {
-            uint32_t op;
-            memcpy(&op, code + later, 4);
-            if ((op & 0x9f00001fu) == 0x90000000u) { shadowed = 1; break; } /* ADRP x0 */
-        }
-        if (!shadowed) return 1;
-    }
-    return 0;
 }
 
 int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
@@ -176,14 +110,24 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
     uint64_t known = __atomic_load_n(&m->compat_pc, __ATOMIC_ACQUIRE);
     if (known) return known == pc;
     if (pc >> 40 != 0xfffffe || pc < 56) return 0;
-    uint64_t va = pc - 56;
     uint8_t code[104];
-    int strict = read_kernel(cpu, va, code, sizeof code) && hv_legacy_vmm_match(code, sizeof code) &&
-                 names_vmm_present(cpu, code, 28, va);
-    if (!strict && !relaxed_handler(cpu, va)) return 0;
+    uint64_t va = pc - 56;
+    if (!read_kernel(cpu, va, code, sizeof code) || !hv_legacy_vmm_match(code, sizeof code)) return 0;
+    const LegacyKernel *kernel = verified_kernel(cpu, va);
+    if (!kernel) return 0;
+    /* The handler's ADRP/ADD pair names "vmm-present"; resolve it and check the text. */
+    uint32_t adrp, add;
+    memcpy(&adrp, code + 28, 4);
+    memcpy(&add, code + 32, 4);
+    int64_t imm = ((adrp >> 5 & 0x7ffff) << 2) | (adrp >> 29 & 3);
+    if (imm & (1 << 20)) imm -= 1 << 21;
+    uint64_t key = ((va + 28) & ~0xfffull) + imm * 4096 + (add >> 10 & 0xfff);
+    char text[12];
+    if (!read_kernel(cpu, key, text, sizeof text) || memcmp(text, "vmm-present", 12)) return 0;
+    __atomic_store_n(&m->compat_proc_comm, kernel->proc_comm, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
-        fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use (handler at %llx)\n",
-                (unsigned long long)pc);
+        fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use for %s\n",
+                kernel->release);
     return 1;
 }
 
@@ -191,17 +135,6 @@ void hv_legacy_vmm_configure(HvMachine *m) {
     if (!m) return;
     scope_count = 0;
     __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
-    /* HV_LEGACY_VMM=0 leaves the guest's answer untouched (the matcher stays NULL, so the
-       translator never emits the helper). This is the one-knob test for a guest that stops
-       with the hook on: the same build boots with the hook off, and the log says which ran. */
-    const char *off = getenv("HV_LEGACY_VMM");
-    if (off && (!strcmp(off, "0") || !strcmp(off, "off"))) {
-        m->compat_match = NULL;
-        m->compat_apply = NULL;
-        __atomic_store_n(&m->compat_pc, 0, __ATOMIC_RELEASE);
-        fprintf(stderr, "hengevm: account compatibility: off (HV_LEGACY_VMM=0)\n");
-        return;
-    }
     m->compat_match = hv_legacy_vmm_handle;
     m->compat_apply = legacy_apply;
 }

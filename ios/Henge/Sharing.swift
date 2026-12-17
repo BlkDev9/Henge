@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import Darwin
 
 /// What a running Mac shares with this device: the Shared folder in Files, the clipboard, and this device's status.
-/// Inside the Mac, Henge Helper (tools/henge-agent.m) mounts the folder, follows the clipboard and supervises
+/// Inside the Mac, the sharing helper (tools/henge-agent.m) mounts the folder, follows the clipboard and supervises
 /// the optional native-touch companion (host/share.c).
 enum Sharing {
     static var folder: URL {

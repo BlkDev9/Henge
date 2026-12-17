@@ -217,7 +217,7 @@ struct SettingsView: View {
             Toggle("Native touch", isOn: $nativeTouch)
                 .font(.system(size: 16))
                 .settingsRow()
-            SettingsNote("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once Henge Helper is installed on the Mac. Henge Helper is required for native touch to work on macOS 27 guests. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
+            SettingsNote("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once the Mac's sharing helper is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
         }
         .deskCard()
     }

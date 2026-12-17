@@ -138,7 +138,7 @@ targets:
         basedOnDependencyAnalysis: false
     postBuildScripts:
       - name: Bundle the Mac helper
-        # What runs inside macOS: Henge Helper (tools/henge-agent.m), which also supervises the touch companion.
+        # What runs inside macOS: the sharing helper (tools/henge-agent.m), which also supervises the touch companion.
         script: |
           set -e
           DST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"

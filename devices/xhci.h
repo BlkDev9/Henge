@@ -27,7 +27,7 @@
 #define HV_TP_SENSOR_X 8134
 #define HV_TP_SENSOR_Y 5206
 /* USB touchscreen on port 4, after the keyboard, trackpad and pointer. The
-   Henge Helper binds its display identity before attachment;
+   sharing helper binds its display identity before attachment;
    HV_USB_TOUCHSCREEN=0 disables this optional device. */
 #define HV_TS_FINGERS 5
 #define HV_TS_REPORT_LEN 32

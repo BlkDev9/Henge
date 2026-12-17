@@ -3,10 +3,9 @@
 #include <string.h>
 
 /* From liukaixiang817/Henge's codex/icloud-macos15-26-27 (7fbc865), measured on Apple's ARM64_VMAPPLE
-   restore kernels. The handler's instruction shape and the vmm-present key string resolved from that
-   code are both required, so another kernel, another build of a release, or an unrelated sysctl
-   handler is left alone. No kernel version is named: the shape is the same one XNU uses for the
-   `vmm-present` sysctl on every macOS Henge runs, so the answer follows a guest across upgrades. */
+   restore kernels. The handler's instruction shape AND the kernel's exact Darwin version are both
+   required, and the vmm-present key string is resolved from the code itself, so a different kernel,
+   a different build of these releases, or an unrelated sysctl handler is left alone. */
 
 int hv_legacy_vmm_match(const uint8_t *code, size_t size) {
     static const uint32_t shape[] = {
@@ -28,12 +27,11 @@ int hv_legacy_vmm_match(const uint8_t *code, size_t size) {
     return 1;
 }
 
-/* proc's adjacent command_t[17] and proc_name_t[33] fields at off. The offset differs between kernels
-   (0x5cc on macOS 15 and 26, 0x5bc on 27.2, and anything on the next release), so it is not checked
-   against a table: the pair itself is checked, and only a name the policy routes is accepted.
+/* proc's adjacent command_t[17] and proc_name_t[33] fields at the measured kernel profile's offset.
    Unknown layouts and processes are refused, and the caller keeps the truthful answer. */
 int hv_legacy_vmm_process_name_at(const uint8_t *proc, size_t size, size_t off, char name[33]) {
-    if (!proc || !name || off < 1 || off > size || size - off < 17u + 33u) return 0;
+    if (off != 0x5ccu && off != 0x5bcu) return 0; /* measured layouts only */
+    if (!proc || !name || size < off + 17 + 33) return 0;
     const uint8_t *full = proc + off + 17, *end = memchr(full, 0, 33);
     if (!end || end == full) return 0;
     size_t n = (size_t)(end - full), short_n = n < 16 ? n : 16;
@@ -74,17 +72,5 @@ int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const
             if (name) *name = names[i];
             return 1;
         }
-    return 0;
-}
-
-size_t hv_legacy_vmm_find_offset(const uint8_t *proc, size_t size) {
-    if (!proc || size < 1u + 17u + 33u) return 0;
-    /* The fields are two strings, so the full name's first byte tells most positions apart at once;
-       only a name the policy routes stops the scan. The pair check then confirms the offset. */
-    for (size_t off = 1; off <= size - 17u - 33u; off++) {
-        unsigned char ch = proc[off + 17];
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) continue;
-        if (hv_legacy_vmm_process_at(proc, size, off, NULL)) return off;
-    }
     return 0;
 }
