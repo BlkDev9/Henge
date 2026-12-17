@@ -28,10 +28,9 @@
    offered and every answer, the first 1000 lines. HV_VTDEC_PROBE=1 makes it a probe again: it
    logs what arrives and answers nothing. HV_VTDEC_QUEUES (1-4, default 2) sets how many queues
    the device offers, HV_VTDEC_FEATURES (default 0) the virtio feature bits it offers, and
-   HV_VTDEC_CONFIG ("offset=value,...") its device config words. HV_VTDEC_LE writes the 4-byte
-   status slot little-endian (the protocol's other integers are big-endian; the log says whether
+   HV_VTDEC_CONFIG ("offset=value,...") its device config words.    HV_VTDEC_LE writes the 4-byte status slot little-endian (the protocol's other integers are big-endian; the log says whether
    the guest took the answer). HV_VTDEC_LIST makes decs and dcap name the decoders the host
-   decodes, though their sessions do not open yet. The host's hardware decoder is
+   decodes, though their sessions do not open yet; it is on by default (HV_VTDEC_LIST=0 turns it off). The host's hardware decoder is
    devices/vtdec_decode.c (tests/test_vtdec.c). */
 
 typedef struct HvVtdec {

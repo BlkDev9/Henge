@@ -85,6 +85,7 @@ static void check_wire(void) {
 
     /* decs: the empty decoder list while no sessions open, the protocol version, and a reply
        that carries the request's type, UUID, reply identifier and the reply-to-guest flag */
+    d.advertise = 0;
     uint8_t req[96];
     uint32_t n = 0;
     put_header(req, &n, "decs", 1, 100);
