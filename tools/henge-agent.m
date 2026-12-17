@@ -548,13 +548,13 @@ int main(int argc, char *argv[]) {
     (void)argv;
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
-        // Before anything that needs a session, and before the log line below says it started.
-        waitForSession();
-        NSApplication *application = NSApplication.sharedApplication;
-        [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        [application finishLaunching];
-        // The optional companion binds USB touch to the display and encodes
-        // contact lifecycles. Old guests keep the original Henge Helper.
+        // The optional companion binds USB touch to the display and encodes contact
+        // lifecycles. Old guests keep the original Henge Helper. It is started before
+        // the session wait below on purpose: AppKit, the pasteboard and the shared
+        // folder's mount need a window server session, but the companion only needs
+        // IOKit and the display's UUID, and it does its own brief session wait -- so
+        // the touch mapping does not trail the helper's AppKit by up to twenty
+        // seconds at every login.
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
         helperDirectory = directory;
@@ -583,6 +583,11 @@ int main(int argc, char *argv[]) {
             // companion is not installed yet: an update can add it while this helper runs.
             [NSThread detachNewThreadWithBlock:^{ superviseTouchCompanion(companion, directory); }];
         }
+        // Before anything that needs a session, and before the log line below says it started.
+        waitForSession();
+        NSApplication *application = NSApplication.sharedApplication;
+        [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [application finishLaunching];
         // The clipboard and the shared folder are this helper's. It is the only one that runs:
         // the menu bar app the fork added was taken out, so nothing else writes back what it just set.
         lastChange = NSPasteboard.generalPasteboard.changeCount;

@@ -46,9 +46,28 @@ private struct Command: Decodable {
 /// Runs only inside the guest. No listening socket and no changes to OS security policy.
 @main
 private enum TouchAgent {
+    /// The sharing helper starts this companion before its own session wait, so touch
+    /// does not trail the helper's AppKit at login. But AppKit — which the USB
+    /// publication loop and the display query need — is not usable before there is a
+    /// window server session: the same wait the helper does, briefly, said once.
+    @MainActor private static func waitForSession() {
+        for _ in 0..<20 {
+            let session = CGSessionCopyCurrentDictionary() as NSDictionary?
+            // The session dictionary's keys are CoreGraphics C constants the helper
+            // reads through Carbon; here their literal spellings are the same keys.
+            if session?["kCGSSessionOnConsoleKey"] as? Bool == true
+                || session?["kCGSessionLoginDoneKey"] as? Bool == true {
+                return
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        diagnostic("no desktop session after 20 s; going on anyway")
+    }
+
     @MainActor static func main() {
         // USB publication callbacks need the main CFRunLoop as well as the
         // main actor used by contact handling.
+        waitForSession()
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         Task { @MainActor in

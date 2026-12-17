@@ -37,6 +37,12 @@ verifies, `~/Library/Application Support/Henge/henge-agent` otherwise — with `
 and `KeepAlive` set to restart it when it exits non-zero. launchd runs it at every login,
 and macOS lists it in System Settings › General › Login Items under its own name.
 
+The touch companion is launched before the helper's session wait: the helper's
+AppKit, pasteboard and shared folder's mount need a window server session (up to
+twenty seconds of one at login), but the companion only needs IOKit and the
+display's UUID, and it does its own brief session wait before AppKit. The touch
+mapping therefore does not trail the helper's AppKit by that long at every login.
+
 It used to run a shell (`start-helper.sh`) that waited for the desktop and started the
 helper in a loop, and that put an item called **sh** in that list instead: macOS names a
 background item after the program it runs, and "Not running in background" was then the
