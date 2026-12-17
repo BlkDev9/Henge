@@ -1604,7 +1604,7 @@ struct SessionView: View {
         EngineTuning.apply()
         EngineTuning.setTransCache(for: mac.id)
         guard SoftwareIdentity.prepare(mac.softwareIdentity) else {
-            error = "This Mac's software identity is invalid."
+            HengeLog.log("session", "This Mac's software identity is invalid.")
             return
         }
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))

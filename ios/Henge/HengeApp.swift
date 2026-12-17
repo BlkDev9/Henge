@@ -352,7 +352,11 @@ struct RootView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
-            zoomOut = true
+            // The flight's own curve at the source: the zoom's scale and corner are
+            // Animatable modifiers, and their data only interpolates when the change
+            // carries an animation — a bare set from a task resumption left the flight
+            // travelling without acceleration and snapping home.
+            withAnimation(.easeInOut(duration: 0.32)) { zoomOut = true }
             // The zoom's own run (320): the flight is landed, the black it blurs into is
             // fully on screen, and the session can open under it unseen.
             try? await Task.sleep(nanoseconds: 440_000_000)
@@ -423,9 +427,14 @@ struct RootView: View {
                             .animation(.easeIn(duration: 0.2).delay(0.12), value: zoomOut)
                     }
                     .frame(width: innerWidth, height: innerHeight)
-                    .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
-                    RoundedRectangle(cornerRadius: PreviewBezel.corner(for: start.width), style: .continuous)
-                        .strokeBorder(Desk.hairline, lineWidth: 0.5)
+                    // The screen inside the bezel is clipped to the same travelling corner
+                    // the frame is (`BootZoomScreenCorner`): at rest the hero's own, at the
+                    // end the host screen's, so the picture's corners grow with the zoom
+                    // instead of holding the hero's while the frame around them travels.
+                    .modifier(BootZoomScreenCorner(t: zoomOut ? 1 : 0,
+                                                   startCorner: innerCorner,
+                                                   endCorner: Device.screenCornerRadius))
+                    .animation(.easeInOut(duration: 0.32), value: zoomOut)
                 }
                 .frame(width: start.width, height: start.height)
                 .modifier(BootZoom(t: zoomOut ? 1 : 0,
@@ -563,7 +572,8 @@ struct RootView: View {
 
 /// The start's zoom as one animatable progress `t` — 0 at the hero's place, 1 with the
 /// screen filling the display — so the scale and the corner the frame is clipped to are
-/// driven together. The corner is laid out in the frame's own (pre-scale) points: the wanted
+/// driven together, and the frame's bezel hairline rides the same travelling corner. The
+/// corner is laid out in the frame's own (pre-scale) points: the wanted
 /// on-screen screen corner at `t` is divided by the scale at `t`, then the bezel's band is
 /// added outside it, so the rendered outer corner goes from the hero frame's own to the
 /// display's screen corner plus the bezel that has ridden off its edge. The zoom runs
@@ -587,8 +597,37 @@ private struct BootZoom: ViewModifier, Animatable {
         let inner = innerCorner + (endCorner - innerCorner) * CGFloat(t)
         let corner = inner / scale + band
         return content
+            // The bezel's own hairline rides the travelling corner with the clip: it sat on
+            // a shape fixed at the hero's corner once, and the travelling clip cut its
+            // corners away as the zoom grew. The stroke is thinned by the scale, so the
+            // hairline it renders stays a hairline while the frame grows.
+            .overlay {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .strokeBorder(Desk.hairline, lineWidth: max(0.5 / scale, 0.25))
+            }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .scaleEffect(scale)
+    }
+}
+
+/// The screen inside the flying frame, clipped to the same corner the frame travels
+/// (`BootZoom`): the screen's own corner as the hero had it at rest, the host screen's at
+/// the end, on the same one curve the frame's scale and corner ride. A clip fixed at the
+/// hero's corner was what held the picture square while the frame around it grew.
+private struct BootZoomScreenCorner: ViewModifier, Animatable {
+    var t: Double
+    let startCorner: CGFloat
+    let endCorner: CGFloat
+
+    var animatableData: Double {
+        get { t }
+        set { t = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .clipShape(RoundedRectangle(cornerRadius: startCorner + (endCorner - startCorner) * CGFloat(t),
+                                        style: .continuous))
     }
 }
 
@@ -611,6 +650,11 @@ private struct TabPill: View {
     var accentLight: Color? = nil
     /// Where each pill sits, in the bar's own space, and how far across it a finger is.
     @State private var frames: [RootView.Tab: CGRect] = [:]
+    /// The slab as it is drawn: the hand's own rect while it is down, set at each move
+    /// unanimated (`dragging` gates the slab's animation off), and on the lift it lerps
+    /// home to the chosen pill's rect on the panel spring — never the snap the release
+    /// gave when the riding rect simply fell away.
+    @State private var slab: CGRect?
     /// How far the finger has travelled since it landed, in the bar's own space — and the
     /// only thing that moves the highlight: it rides this from where it stood when the
     /// finger came down, so landing on a pill away from the chosen one does not teleport
@@ -624,10 +668,6 @@ private struct TabPill: View {
     /// knows at once, where the bar's own gesture waited a second on it before it heard
     /// the hand. Nil at rest.
     @State private var pressing: RootView.Tab?
-    /// How many times a press on each pill has ended: the pill's symbol bounces once at the
-    /// lift — the animation ends as the finger leaves — and not while the finger held, where
-    /// the icon only rode halfway up.
-    @State private var pressed: [RootView.Tab: Int] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Whether the hand is driving the highlight right now.
@@ -680,7 +720,8 @@ private struct TabPill: View {
         return tabs[min(max(Int(fraction.rounded()), 0), tabs.count - 1)]
     }
 
-    /// The highlight's rectangle: the slab you see, offset by exactly how far the finger
+    /// The highlight's rectangle — the rect handed to the drawn slab (`slab`) at each move
+    /// of the hand, and its target at rest: offset by exactly how far the finger
     /// has travelled and no further, and sized for the pill the finger is over. It starts
     /// from the anchor pill's own rectangle shifted by the drag's translation — position
     /// one-to-one with the hand at every point of the drag, so it can never outrun it —
@@ -744,6 +785,9 @@ private struct TabPill: View {
                         reselect(t)
                     } else {
                         withAnimation(reduceMotion ? nil : DeskMotion.arrive) { tab = t }
+                        // The slab lerps to the pill it was chosen for; its own
+                        // animation modifier carries it there.
+                        slab = frames[t]
                     }
                 } label: {
                     // One weight for every label: a weight that stepped to semibold on the chosen
@@ -751,16 +795,10 @@ private struct TabPill: View {
                     // pill's inner padding a different size. Colour alone says which is chosen.
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                            // A finger on the pill carries its symbol halfway: the icon
-                            // lifts and holds while the hand is down, and at the lift the
-                            // bounce plays once — the animation ends as the finger leaves,
-                            // once per press, nothing under Reduce Motion. A symbol effect
-                            // cannot be scrubbed by the hand, so the hold is the icon's own
-                            // lift and the bounce is what completes it.
-                            .offset(y: !reduceMotion && pressing == t ? -2 : 0)
+                            // A finger on the pill lifts its symbol a step; the finger
+                            // leaves, the symbol comes back down. Nothing more.
+                            .scaleEffect(pressing == t ? 1.12 : 1)
                             .animation(reduceMotion ? nil : DeskMotion.press, value: pressing == t)
-                            .symbolEffect(.bounce, options: .nonRepeating,
-                                           value: reduceMotion ? 0 : pressed[t, default: 0])
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
@@ -801,19 +839,19 @@ private struct TabPill: View {
         // and an implicit animation on the tab would leave it trailing behind the hand.
         // It is drawn for a frame it has not landed on yet too: `tab` changes mid-drag
         // before the highlight's own state catches up, and it must not wait for that.
-        // The slab carries no transaction of its own: the only thing that may move it is
-        // the hand, at the hand's own speed.
+        // The slab is state (`slab`): the hand sets it at each move, and the lift lerps
+        // it home to the chosen pill's rect — the release never snaps it back.
         //
         // Drawn first, from the padded bar: a background applied later sits further
         // back, and the material below is applied after this — behind the slab it would
         // have covered, the highlight was never seen at all.
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
-                if let slab = highlightRect {
+                if let drawn = slab {
                     Capsule()
                         .fill((accentLight ?? Desk.accentLight).opacity(0.14))
-                        .frame(width: slab.width, height: slab.height)
-                        .offset(x: slab.minX, y: slab.minY)
+                        .frame(width: drawn.width, height: drawn.height)
+                        .offset(x: drawn.minX, y: drawn.minY)
                         // Its colour rides the swap's blend: the blend arrives as the
                         // flight's final colours in one shot — a body read, not an
                         // animatable attribute — so without a run of its own the slab
@@ -823,6 +861,11 @@ private struct TabPill: View {
                         // hand alone, as the nil transaction above already insists.
                         .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
                                    value: accentLight)
+                        // Its place rides the hand while the hand is down, and lerps
+                        // home on the lift, on the panel spring — the same gate as the
+                        // colour's, and past the same nil transaction.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                   value: slab)
                 }
             }
             .transaction { $0.animation = nil }
@@ -848,13 +891,10 @@ private struct TabPill: View {
                 ForEach(tabs, id: \.self) { t in
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                            // The accent copy rides the same half-lift and the same
-                            // bounce at the lift, or the two copies would come apart
-                            // over the slab.
-                            .offset(y: !reduceMotion && pressing == t ? -2 : 0)
+                            // The accent copy rides the same lift, or the two copies
+                            // would come apart over the slab.
+                            .scaleEffect(pressing == t ? 1.12 : 1)
                             .animation(reduceMotion ? nil : DeskMotion.press, value: pressing == t)
-                            .symbolEffect(.bounce, options: .nonRepeating,
-                                           value: reduceMotion ? 0 : pressed[t, default: 0])
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
@@ -871,10 +911,14 @@ private struct TabPill: View {
             }
             .mask(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
-                    if let slab = highlightRect {
+                    if let drawn = slab {
                         Capsule()
-                            .frame(width: slab.width, height: slab.height)
-                            .offset(x: slab.minX, y: slab.minY)
+                            .frame(width: drawn.width, height: drawn.height)
+                            .offset(x: drawn.minX, y: drawn.minY)
+                            // The mask rides the slab's own lerp, or the accent copy
+                            // would leak outside it while the slab travelled home.
+                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                       value: slab)
                     }
                 }
                 .transaction { $0.animation = nil }
@@ -915,6 +959,9 @@ private struct TabPill: View {
                     // view stays put, and only the click is answered, on the lift.
                     guard dragAnchor != nil else { return }
                     dragTranslation = value.translation.width
+                    // The slab rides the hand at the hand's own speed: set at each move,
+                    // and the slab's animation is gated off while the finger is down.
+                    slab = highlightRect
                     // A press is not a choice. The bar only rises under a still finger —
                     // the highlight, the labels and the page stay exactly where they were;
                     // the slot under the hand commits only once it has carried the finger
@@ -935,6 +982,10 @@ private struct TabPill: View {
                     dragSlot = nil
                     dragStartSlot = nil
                     touching = false
+                    // The finger is gone: the slab lerps home to the chosen pill's rect
+                    // from wherever the hand left it, on the slab's own spring — the
+                    // release never snaps it back.
+                    slab = frames[tab]
                 }
         )
         // A hand on it: the bar comes up a little, the way a control under a finger does.
@@ -947,17 +998,18 @@ private struct TabPill: View {
         .animation(reduceMotion ? nil : DeskMotion.press, value: touching || pressing != nil)
         // The pills' own places, for the one highlight that is drawn for all three.
         .onPreferenceChange(TabPillFramesKey.self) { places in
-            if !places.isEmpty { frames = places }
-        }
-        // A press ends at the lift, and there its symbol's bounce plays once — counted from
-        // the button's own press ending, before the bar's gesture has heard it. The press
-        // itself only readies the click: the icon rode halfway and held, it did not bounce.
-        .onChange(of: pressing) { was, down in
-            if let down {
-                clickTaken = false
-            } else if let up = was, !reduceMotion {
-                pressed[up, default: 0] += 1
+            if !places.isEmpty {
+                frames = places
+                // At rest the slab follows the pills' own places as they are measured
+                // again (a resize, a rotation); the hand's slab is not disturbed.
+                if !dragging { slab = highlightRect }
             }
+        }
+        // A press readies the click only: the icon answers the hand by its own scale,
+        // and the bar's press does the rest.
+        .onChange(of: pressing) { _, down in
+            guard let down else { return }
+            clickTaken = false
         }
     }
 

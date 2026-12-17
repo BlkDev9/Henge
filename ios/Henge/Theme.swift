@@ -1075,10 +1075,16 @@ enum PreviewBezel {
     /// Both the corner and the size it scales against are decided once at the launch
     /// (`Device.displaySize`): a Stage Manager window resized took the bounds, and the
     /// corner with them.
+    ///
+    /// Small pictures get a floor: the device's proportion is 1.3 % of the long side, so a
+    /// 44-point row thumbnail came out with a corner under two points outside and half a
+    /// point inside, which read as a square. Fourteen percent of the width, six points at
+    /// most, keeps a thumbnail clearly rounded; by the hero's size the proportion is past
+    /// it and the floor never speaks.
     static func corner(for width: CGFloat) -> CGFloat {
         let scale = Device.screenCornerRadius / max(max(Device.displaySize.width, Device.displaySize.height), 1)
         let band = self.width(for: width)
-        return max((width - 2 * band) * scale + band, band)
+        return max((width - 2 * band) * scale + band, min(width * 0.14, 6))
     }
 }
 

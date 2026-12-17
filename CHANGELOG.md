@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The pill icons answer the hand with a scale, and the highlight lerps home on the lift
+- The pill icons' bounce is gone: a finger on a pill scales its symbol up a step, and the
+  finger leaving brings it back to size — the press's own answer, nothing playing on its
+  own afterwards (`ios/Henge/HengeApp.swift`).
+- The highlight snapped back to the chosen pill the moment a drag's finger lifted, wherever
+  the hand had left it. The slab is drawn from its own rect now: the hand sets it at each
+  move (unanimated, as the finger's own position), and on the lift it lerps home to the
+  chosen pill's rect on the panel spring — a tap's slab travels to its new pill the same
+  way, and the accent copy's mask rides the same lerp so nothing leaks outside the slab
+  (`ios/Henge/HengeApp.swift`).
+
+### The start's flying preview grows its corners with itself
+- The flying preview's frame carried a clip whose corner travelled from the hero's to the
+  host screen's, but the picture inside the bezel and the bezel's own hairline were both
+  clipped to shapes fixed at the hero's corner — through the flight the corner read as
+  standing still, never matching the iPad's as the frame grew. The picture's clip and the
+  hairline ride the same travelling corner now (the screen's clip by its own modifier on
+  the zoom's one curve; the hairline drawn by the zoom on the clip's edge, thinned by the
+  scale so it stays a hairline), and the travelling clip no longer cuts the hairline's
+  corners away mid-flight (`ios/Henge/HengeApp.swift`).
+
+### A small Mac's preview wears a corner a thumbnail can read
+- The preview frame's corner is the device's own as a share of its width, and at a
+  minimized row's 44 points that share was under two points outside and half a point
+  inside — the thumbnail read as a square with a sliver of bezel. A floor keeps small
+  frames rounded: 14 % of the width, six points at most, and the hero and every larger
+  frame are past it, so their corners stay the device's proportion
+  (`ios/Henge/Theme.swift`).
+
 ### Apple Account compatibility: a macserial identity for a new Mac
 - Signing in to an Apple Account failed with `icloud_device_not_supported`: the account servers
   check the device before any service, and the guest reported a Mac17,13 whose ECID-derived
@@ -342,13 +371,6 @@ Every change keeps its original author in the git history.
   view's own now, driven by the timeline, and it breathes: normal speed for two seconds,
   slowed (never stopped) for two more, back to normal, over and over. Each period turns
   exactly twice, so the loop's own seam is invisible (`ios/Henge/InstallView.swift`).
-
-### The pill icons ride halfway with the finger and bounce once at the lift
-- A pill's icon bounced the moment the finger landed, and kept playing after the finger was
-  already gone — the animation never ended with the hand. Now the icon lifts and holds
-  while the finger is down (a symbol effect cannot be scrubbed by the hand, so the halfway
-  pose is the icon's own lift), and the bounce plays once at the lift: one animation per
-  press, ending as the finger leaves (`ios/Henge/HengeApp.swift`).
 
 ### The hero card's corner follows its own width again when the window resizes
 - The hero card's top corner was decided in the body (`heroCardCorner`, off the window's

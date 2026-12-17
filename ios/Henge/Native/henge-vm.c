@@ -20,6 +20,7 @@
 #include "vm.h"
 #include "vmapple.h" /* hv_vmapple_lock_events: the guest's console-lock count */
 #include "serial.h" /* hv_legacy_mlb_valid: the software identity's board serial */
+#include "machine.h" /* loginwindow_seen: the login screen's process latch */
 #include "install.h"
 #include "snapshot.h"
 #include "scroll_trace.h"
@@ -513,6 +514,17 @@ unsigned henge_vm_lock_events(void) {
     unsigned n = hv_vmapple_lock_events();
     pthread_rwlock_unlock(&api_lock);
     return n;
+}
+/* 1 since this Mac's boot, one of the per-second process samples named the guest's
+   loginwindow: the login screen (or a later lock screen) is up. This is the
+   version-independent sign — the console's gIOScreenLockState line the console scanner
+   first watched is absent from these kernels' text entirely (verified against the
+   15.6.1 and 27.2.1 vma2 kernelcaches), so the scanner alone never fires on them. */
+int henge_vm_loginwindow_seen(void) {
+    if (!lock_running()) return 0;
+    int seen = hv_vm_machine()->loginwindow_seen;
+    pthread_rwlock_unlock(&api_lock);
+    return seen;
 }
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
