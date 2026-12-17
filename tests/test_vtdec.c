@@ -152,7 +152,7 @@ static void check_wire(void) {
     CHECK(hv_vtdec_answer(&d, req, n, 0, &st, out, sizeof out, &rlen) == 0);
     CHECK(st == -19960);
 
-    /* +dec: refused in its reply's ,err, with the version and the host's info */
+    /* +dec: accepted in its reply's ,err (0), with the version and the host's info */
     n = 0;
     put_header(req, &n, "+dec", 1, 104);
     put_param(req, &n, K_COD, "=s32", be32key("avc1"));
@@ -161,7 +161,7 @@ static void check_wire(void) {
     CHECK(st == 0);
     CHECK(hv_vtdec_msg_parse(&m, out, rlen));
     int32_t err;
-    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -12906);
+    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == 0);
     CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
     CHECK(hv_vtdec_msg_plist(&m, K_HIN, &pls, &plen) == 1 && plen >= 40);
     /* a create with no codec type is malformed, with no reply */

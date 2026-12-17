@@ -217,6 +217,7 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     d->status_le = getenv("HV_VTDEC_LE") != NULL;     /* research: the status slot's byte order */
     const char *lv = getenv("HV_VTDEC_LIST");
     d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
+    d->decode = hv_vtdec_decode_new();
     d->log = getenv("HV_VTDEC_LOG") != NULL || (m && m->log >= 2);
     int slot = hv_pcie_attach(bus, &d->vio.pci);
     if (slot < 0) {
@@ -236,5 +237,6 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
 void hv_vtdec_destroy(HvVtdec *d) {
     if (!d) return;
     free(d->pend);
+    hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);
 }

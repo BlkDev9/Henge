@@ -43,8 +43,13 @@ typedef struct HvVtdec {
     uint8_t *pend; /* a reply waiting for a receive buffer of queue 1 */
     uint32_t pend_len, pend_cap;
     int said_rx; /* the no-receive-buffers line said once */
-    uint64_t answered, refused, replies, delivered;
-} HvVtdec;
+         uint64_t answered, refused, replies, delivered;
+     /* host decoder engine, one for both codecs (devices/vtdec_decode.c) */
+     void *decode; /* HvVtdecDecode *, kept as void * so the header needs no include */
+     /* sessions the guest has opened, by 16-byte UUID */
+#define HV_VTDEC_MAX_SESSIONS 64
+     struct { int used; uint8_t uuid[16]; int codec; } sessions[HV_VTDEC_MAX_SESSIONS];
+ } HvVtdec;
 
 /* The device on bus, when HV_VTDEC is on (the knob is read: hv_knob[HV_K_VTDEC]); NULL when
    the bus is full or memory ran out. */

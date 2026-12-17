@@ -14,6 +14,39 @@ static uint64_t be64(const uint8_t *p) {
     return (uint64_t)be32(p) << 32 | be32(p + 4);
 }
 
+/* --- sessions, keyed by the 16-byte UUID the guest names them with --- */
+static int session_find(HvVtdec *d, const uint8_t *uuid) {
+    if (!d) return -1;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++)
+        if (d->sessions[i].used && memcmp(d->sessions[i].uuid, uuid, 16) == 0) return i;
+    return -1;
+}
+
+static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
+    if (!d) return -1;
+    if (session_find(d, uuid) >= 0) return 0;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
+        if (!d->sessions[i].used) {
+            d->sessions[i].used = 1;
+            memcpy(d->sessions[i].uuid, uuid, 16);
+            d->sessions[i].codec = codec;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void session_remove(HvVtdec *d, const uint8_t *uuid) {
+    if (!d) return;
+    int i = session_find(d, uuid);
+    if (i >= 0) d->sessions[i].used = 0;
+}
+
+static void session_remove_all(HvVtdec *d) {
+    if (!d) return;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) d->sessions[i].used = 0;
+}
+
 int hv_vtdec_msg_parse(HvVtdecMsg *m, const uint8_t *b, uint32_t len) {
     memset(m, 0, sizeof *m);
     uint32_t at = 0;
@@ -427,8 +460,12 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return answer_dcap(d, &m, status, out, cap, out_len);
     case VT_T_MEPS:
         return answer_meps(&m, status, out, cap, out_len);
-    case VT_T_PDEC:
-        return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_DECODER, 1, status, out, cap, out_len);
+    case VT_T_PDEC: {
+        int32_t cod = 0;
+        (void)hv_vtdec_msg_s32(&m, VT_K_COD, &cod);
+        (void)session_add(d, m.uuid, cod);
+        return answer_create(&m, HV_VTDEC_NO_ERROR, 1, status, out, cap, out_len);
+    }
     case VT_T_PENC:
         return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_ENCODER, 1, status, out, cap, out_len);
     case VT_T_PMEP:
@@ -439,11 +476,20 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
     case VT_T_JENC:
         return answer_jpeg(&m, status, out, cap, out_len);
     case VT_T_DALL:
+        session_remove_all(d);
+        /* a close: no session to close, the status alone answers */
+        *status = HV_VTDEC_NO_ERROR;
+        return 0;
     case VT_T_DDEC:
+        session_remove(d, m.uuid);
+        *status = HV_VTDEC_NO_ERROR;
+        return 0;
     case VT_T_DENC:
     case VT_T_DMEP:
+        *status = HV_VTDEC_NO_ERROR;
+        return 0;
     case VT_T_DUUI:
-        /* a close: no session to close, the status alone answers */
+        session_remove(d, m.uuid);
         *status = HV_VTDEC_NO_ERROR;
         return 0;
     default:
