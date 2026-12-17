@@ -398,7 +398,7 @@ typedef struct HvMachine {
     int (*compat_match)(HvCpu *cpu, uint64_t pc);
     void (*compat_apply)(HvCpu *cpu);
     uint64_t compat_pc;          /* the verified handler site, 0 until seen */
-    uint32_t compat_proc_comm;   /* the kernel profile's proc command offset, 0 until verified */
+    uint32_t compat_proc_comm;   /* proc's command_t offset, found in the guest, 0 until a routed caller */
 
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
@@ -416,7 +416,9 @@ typedef struct HvMachine {
     uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
     uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
     uint32_t proc_gen;        /* the same for the CPUs' procs */
-    int loginwindow_seen;     /* a sampler named the guest's loginwindow since this boot: the login screen coming up (latched) */
+    int login_screen_seen;    /* the login screen is up: SecurityAgent sampled or found on the process list since this boot (latched) */
+    uint64_t proc_sample_ptr; /* the last proc_t a running-CPU sample read: the process-list walk's start (a live process) */
+    uint64_t proc_walk_at;    /* mach_absolute_time of the last process-list walk (kept 250 ms apart) */
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */

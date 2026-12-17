@@ -60,7 +60,7 @@ enum Sharing {
     /// second; the keyboard button still does both by hand. No report arrives while Henge Input is
     /// not the Mac's input source, and nothing breaks then.
     static let keyboardFocus = Notification.Name("henge.sharing.keyboardFocus") /* userInfo["text"]: Bool */
-    @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
+    @MainActor static var controlsHidden = true /* as the session shows them, for the helper's menu */
 
     /// The layout the guest's own input source belongs to, as the helper reports it
     /// (`/.henge/keyboard`): what Automatic translates through. Nil until the helper has
