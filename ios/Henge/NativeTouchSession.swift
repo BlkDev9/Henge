@@ -65,7 +65,7 @@ final class NativeTouchSession {
             if attempted { stop() }
             wasActive = true
             status = 1
-            logStatus(status, "Henge Helper is not connected on the Mac")
+            logStatus(status, "the Mac's sharing helper is not connected")
             return
         }
         if let retryAfter {
@@ -114,7 +114,7 @@ final class NativeTouchSession {
     private static func describe(_ status: Int32) -> String {
         switch status {
         case 0: return "off"
-        case 1: return "waiting for Henge Helper on the Mac"
+        case 1: return "waiting for the Mac's helper"
         case 2: return "ready"
         case 3: return "the Mac is older than 27.2"
         case 4: return "Accessibility is not allowed in the Mac"

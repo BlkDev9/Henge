@@ -55,7 +55,7 @@ MUXD_SRC = $(wildcard third_party/usbmuxd/src/*.c)
 IDR_SRC = $(wildcard third_party/idevicerestore/src/*.c)
 RESTORE_OBJ = $(patsubst third_party/%.c,$(RB)/%.o,$(IRECV_SRC) $(MUXD_SRC) $(IDR_SRC))
 
-# Henge Helper: the helper that runs inside macOS on a virtual Mac (share.c serves it to the guest).
+# The helper that runs inside macOS on a virtual Mac (share.c serves it to the guest).
 $(B)/henge-agent: tools/henge-agent.m
 	@mkdir -p $(B)
 	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=12.0 -fobjc-arc -Wall -Wextra -O3 -framework AppKit -framework Carbon -framework IOKit -framework InputMethodKit -framework CoreGraphics -framework ImageIO -framework IOSurface $< -o $@
@@ -70,7 +70,7 @@ $(B)/henge-touch-agent: tools/henge-touch-agent.swift tools/native-touch/*.swift
 # Repackage on each invocation so changed signing settings cannot reuse an old profile.
 .PHONY: native-touch-package-force
 $(B)/henge-touch-agent.tar.gz: $(B)/henge-touch-agent $(B)/henge-agent tools/package_native_touch.py native-touch-package-force
-	python3 tools/package_native_touch.py --binary $< --helper-binary $(B)/henge-agent --output $@
+	python3 tools/package_native_touch.py --binary $< --sharing-binary $(B)/henge-agent --output $@
 
 $(B)/native_touch.o: host/native_touch.c host/native_touch.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@

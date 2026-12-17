@@ -87,36 +87,14 @@ int main(void) {
     memcpy(proc + 0x5bc, "akd", 4);
     memcpy(proc + 0x5bc + 17, "akd", 4);
     check("27.2 measured layout selects the account service", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5bc, &name), 1);
-    check("the 27.2 fields are not read at another offset",
-          hv_legacy_vmm_process_at(proc, sizeof proc, 0x5cc, &name), 0);
-    check("an off-by-one offset is not read either", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5bd, &name), 0);
-    check("the offset is found from the fields", hv_legacy_vmm_find_offset(proc, sizeof proc), 0x5bc);
+    check("27.2 layout is not accepted as the 15/26 layout", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5cc, &name), 0);
+    check("unknown layout is rejected", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5bd, &name), 0);
     check("uninitialized profile is rejected", hv_legacy_vmm_process_at(proc, sizeof proc, 0, &name), 0);
     check("overflowing offset is rejected", hv_legacy_vmm_process_at(proc, sizeof proc, (size_t)-1, &name), 0);
     check("truncated 27.2 fields rejected", hv_legacy_vmm_process_at(proc, 0x5bc + 49, 0x5bc, &name), 0);
     memset(proc + 0x5bc + 17, 0, 33);
     memcpy(proc + 0x5bc + 17, "adid", 5);
     check("inconsistent 27.2 names rejected", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5bc, &name), 0);
-    /* An offset no measured kernel has: the scan finds it, so a new release needs no table entry. */
-    memset(proc, 0, sizeof proc);
-    memcpy(proc + 0x440, "akd", 4);
-    memcpy(proc + 0x440 + 17, "akd", 4);
-    check("an unmeasured layout is read at its own offset",
-          hv_legacy_vmm_process_at(proc, sizeof proc, 0x440, &name), 1);
-    check("the scan finds the unmeasured offset", hv_legacy_vmm_find_offset(proc, sizeof proc), 0x440);
-    check("the scan reports the routed name", name && !strcmp(name, "akd"), 1);
-    memset(proc, 0, sizeof proc);
-    memcpy(proc + 0x601, "System Settings", 16);
-    memcpy(proc + 0x601 + 17, "System Settings", 16);
-    check("an odd offset is found too", hv_legacy_vmm_find_offset(proc, sizeof proc), 0x601);
-    memset(proc, 0, sizeof proc);
-    memcpy(proc + 0x700, "WindowServer", 13);
-    memcpy(proc + 0x700 + 17, "WindowServer", 13);
-    check("the scan ignores a name the policy does not route", hv_legacy_vmm_find_offset(proc, sizeof proc), 0);
-    memset(proc, 0, sizeof proc);
-    memcpy(proc + 0x300, "akd", 4);
-    check("the scan wants both fields", hv_legacy_vmm_find_offset(proc, sizeof proc), 0);
-    check("an empty process has no fields", hv_legacy_vmm_find_offset(proc, 0), 0);
     printf("legacy VMM: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

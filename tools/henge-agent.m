@@ -60,7 +60,7 @@ static void hengeLog(NSString *format, ...) {
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"Henge Helper: %@", message);
+    NSLog(@"Henge sharing: %@", message);
     if (!helperDirectory) return;
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *path = [helperDirectory stringByAppendingPathComponent:@"helper.log"];
@@ -104,7 +104,7 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         int error = errno;
         if (atomic_exchange(&lastConnectionError, error) != error)
-            NSLog(@"Henge Helper connection failed: %d (%s)", error, strerror(error));
+            NSLog(@"Henge sharing connection failed: %d (%s)", error, strerror(error));
         close(fd);
         return nil;
     }
@@ -328,11 +328,17 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
 /* macOS tells an input method when a text field takes the text and when it lets go — that is
    what activateServer: and deactivateServer: are — and nothing else on the Mac may learn it
    without Accessibility permission, which a background helper cannot be given by itself. So the
-   same binary is installed twice: as Henge Helper above, and as Henge Input, an input
+   same binary is installed twice: as the sharing helper above, and as Henge Input, an input
    method in ~/Library/Input Methods. In that bundle it reports the focus changes to Henge, which
    opens its on-screen keyboard, and passes every key on untouched. It only reports while it is
    the Mac's input source, and secure fields never reach it. */
 #ifdef HENGE_INPUT
+/* The bundle id must contain "inputmethod" or the input-source picker filters it out silently;
+   the connection name must be "<bundle id>_Connection" or imklaunchagent refuses to start it. */
+#define HENGE_INPUT_BUNDLE @"dev.henge.inputmethod"
+#define HENGE_INPUT_MODE @"dev.henge.inputmethod.Latin"
+#define HENGE_INPUT_CONNECTION @"dev.henge.inputmethod_Connection"
+
 static _Atomic int focusReported = -1;
 static void reportKeyboardFocus(BOOL focused) {
     int now = focused ? 1 : 0;
@@ -365,13 +371,38 @@ static void reportKeyboardFocus(BOOL focused) {
 }
 @end
 
+/* Make Henge Input the current source. macOS adds a new third-party source to the enabled list
+   only at the next login, so the set up command cannot select it in the session it installed
+   into; calling this once after login is what turns the auto keyboard on without a trip to the
+   input menu. */
+static BOOL selectHengeInput(void) {
+    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, false));
+    if (!sources.count) return NO;
+    TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
+    TISEnableInputSource(input);
+    return TISSelectInputSource(input) == noErr;
+}
+
 static int runInputMethod(void) {
+    /* One input method per Mac: the installer runs it from a LaunchAgent so its IMK service is
+       there even when imklaunchagent refuses an ad-hoc signed bundle, and a copy the system
+       starts on demand has nothing to add. */
+    int lock = open([[helperDirectory stringByAppendingPathComponent:@"henge-input.lock"] fileSystemRepresentation],
+                    O_CREAT | O_RDWR, 0644);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) return 0;
     static IMKServer *server;
-    server = [[IMKServer alloc] initWithName:@"HengeInput_Connection" bundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
+    server = [[IMKServer alloc] initWithName:HENGE_INPUT_CONNECTION bundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
     if (!server) {
         hengeLog(@"could not start the input method server");
         return 1;
     }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (selectHengeInput()) break;
+            sleep(1);
+        }
+    });
     [NSApplication sharedApplication];
     [NSApp run];
     return 0;
@@ -379,23 +410,44 @@ static int runInputMethod(void) {
 
 /* `Henge Input.app/Contents/MacOS/henge-input --enable`, run by the set up command. macOS only
    offers an input method once it is registered with the input source list, enabled, and selected:
-   without the last step the Mac keeps typing through its own layout, and no focus ever arrives. */
+   without the last step the Mac keeps typing through its own layout, and no focus ever arrives.
+   TISEnableInputSource is a no-op for third-party sources on macOS 15 and later; the menu bar and
+   System Settings read the enabled list from com.apple.inputsources, so the method's mode and
+   parent are written there, keeping every entry already present. */
 static int enableInputMethod(void) {
     CFURLRef url = CFURLCreateWithFileSystemPath(NULL, (__bridge CFStringRef)NSBundle.mainBundle.bundlePath,
                                                  kCFURLPOSIXPathStyle, true);
     if (!url) return 1;
     OSStatus registered = TISRegisterInputSource(url);
     CFRelease(url);
-    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: @"dev.henge.input"};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, false));
-    BOOL selected = NO;
+    CFStringRef domain = CFSTR("com.apple.inputsources");
+    CFArrayRef stored = CFPreferencesCopyValue(CFSTR("AppleEnabledThirdPartyInputSources"), domain,
+                                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    NSMutableArray *enabled = stored ? [CFBridgingRelease(stored) mutableCopy] : [NSMutableArray array];
+    NSArray *entries = @[
+        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"Input Mode": HENGE_INPUT_MODE, @"InputSourceKind": @"Input Mode"},
+        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"InputSourceKind": @"Keyboard Input Method"},
+    ];
+    BOOL added = NO;
+    for (NSDictionary *entry in entries) {
+        if ([enabled containsObject:entry]) continue;
+        [enabled addObject:entry];
+        added = YES;
+    }
+    if (added) {
+        CFPreferencesSetValue(CFSTR("AppleEnabledThirdPartyInputSources"), (__bridge CFPropertyListRef)enabled,
+                              domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
     for (id source in sources) {
         TISInputSourceRef input = (__bridge TISInputSourceRef)source;
         TISEnableInputSource(input);
-        if (TISSelectInputSource(input) == noErr) selected = YES;
     }
-    if (!sources.count) fprintf(stderr, "Henge Input did not register (%d).\n", (int)registered);
-    return selected ? 0 : 1;
+    (void)selectHengeInput();
+    if (registered != noErr) fprintf(stderr, "Henge Input did not register (%d).\n", (int)registered);
+    return registered == noErr ? 0 : 1;
 }
 #endif
 
@@ -536,8 +588,8 @@ static void touchBarLoop(void) {
 int main(int argc, char *argv[]) {
 #ifdef HENGE_INPUT
     /* The same binary runs as Henge Input when it is launched from that bundle. Its log goes to the
-       Henge Helper's, so a focus report that never arrives has one place to look. */
-    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.henge.input"]) {
+       sharing helper's, so a focus report that never arrives has one place to look. */
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:HENGE_INPUT_BUNDLE]) {
         @autoreleasepool {
             signal(SIGPIPE, SIG_IGN);
             helperDirectory = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Henge"];
@@ -551,7 +603,7 @@ int main(int argc, char *argv[]) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         // The optional companion binds USB touch to the display and encodes contact
-        // lifecycles. Old guests keep the original Henge Helper. It is started before
+        // lifecycles. Old guests keep the original sharing helper. It is started before
         // the session wait below on purpose: AppKit, the pasteboard and the shared
         // folder's mount need a window server session, but the companion only needs
         // IOKit and the display's UUID, and it does its own brief session wait -- so
