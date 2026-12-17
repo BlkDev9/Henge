@@ -231,9 +231,18 @@ run as an input method. macOS tells an input method when a text field takes the 
 and when it lets go (`activateServer:` and `deactivateServer:`), which no other part
 of the Mac may learn without Accessibility permission; the method passes every key on
 untouched and reports the change to Henge at `/.henge/focus`, and Henge opens its
-on-screen keyboard to match. The installer copies it to `~/Library/Input Methods` and
-runs it with `--enable` to register and select it. It reports only while it is the
-Mac's input source; if the Mac refuses it, the keyboard button still works.
+on-screen keyboard to match. Its id is `dev.henge.inputmethod` (the picker skips any
+bundle id without `inputmethod`), its connection is `dev.henge.inputmethod_Connection`,
+and its single mode is `dev.henge.inputmethod.Latin`. The installer copies it to
+`~/Library/Input Methods`, runs it with `--enable` to register it and add its two
+entries to the enabled third-party list in `com.apple.inputsources` (TISEnableInputSource
+is a no-op for third-party methods on macOS 15 and later), clears the input-source
+caches, and runs it from a login LaunchAgent (`dev.henge.inputmethod`) so its IMK
+service is there even when imklaunchagent will not start an ad-hoc signed bundle; the
+method selects itself once after login. A new bundle id joins the list only at the
+next login, so the first set up asks for one log out and back in. It reports only
+while it is the Mac's input source; if the Mac refuses it, the keyboard button still
+works.
 
 All the bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before

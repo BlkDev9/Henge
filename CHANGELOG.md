@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Henge Input appears as a Mac input source, so the keyboard opens when a text field takes focus
+- The Mac's input-source picker skips a bundle whose identifier does not contain `inputmethod`,
+  and imklaunchagent refuses a connection name that is not `<bundle id>_Connection`: Henge Input
+  was `dev.henge.input` with `HengeInput_Connection`, so it never showed in System Settings and no
+  focus report ever arrived. It is now `dev.henge.inputmethod` with a `Latin` mode, the four
+  controller keys macOS 26 requires, and a background-only Info.plist (`tools/package_native_touch.py`,
+  `tools/henge-agent.m`).
+- The set up command now adds the mode and its parent to the enabled third-party list in
+  `com.apple.inputsources` (`AppleEnabledThirdPartyInputSources`), because `TISEnableInputSource`
+  is a no-op for third-party sources on macOS 15 and later and the picker hides ad-hoc signed
+  bundles on macOS 26/27. It also clears the input-source caches and runs Henge Input from a
+  login LaunchAgent (`dev.henge.inputmethod`) so its IMK service is there even when
+  imklaunchagent refuses an ad-hoc signed bundle; the method selects itself once after login
+  (`host/share.c`, `tools/henge-agent.m`). A new input-source identifier joins the list only at
+  the next login, so the first set up after this change waits for one log out and back in.
+
 ### Face ID / Touch ID unlock now fires at the login screen, from the guest's own loginwindow
 - The biometric unlock waited on a lock event the console scanner reads from the guest's
   serial line (`gIOScreenLockState/3`), and the kernels of macOS 15.6.1 and 27.2.1 never

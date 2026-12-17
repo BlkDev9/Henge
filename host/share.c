@@ -839,19 +839,51 @@ static const char install_script[] =
     "  fi\n"
     "else echo \"Touch helper update failed; keeping the previous helper.\"; fi\n"
     "rm -rf \"$T\"\n"
-    /* An input method opens the device's keyboard when a Mac text field takes the text. It lives
-       where macOS reads input methods from, and it is selected there: one that is installed but
-       not selected never sees a text field, so the keyboard would never open on its own. Nothing
-       else depends on it: if the Mac refuses it, the keyboard button still does the same. */
+    /* An input method opens the device's keyboard when a Mac text field takes the text. macOS
+       lists a third-party input method only when its bundle id contains "inputmethod", its
+       connection name is "<bundle id>_Connection", and its entries are in the enabled list in
+       com.apple.inputsources -- TISEnableInputSource is a no-op for them on macOS 15 and later.
+       The input method writes those entries itself (--enable); the cache clears make the input
+       menu and Keyboard settings read the list again. A new bundle id joins the list only at the
+       next login, so the message asks for one log out if the keyboard does not open by itself.
+       The LaunchAgent keeps the input method running because imklaunchagent may refuse an
+       ad-hoc signed bundle; it publishes the IMK service itself and selects Henge Input once
+       after login. Nothing else depends on it: if the Mac refuses it, the keyboard button still
+       does the same. */
     "IM=\"$HOME/Library/Input Methods\"\n"
     "if [ -d \"$D/Henge Input.app\" ] && codesign --verify --strict \"$D/Henge Input.app\" 2>/dev/null; then\n"
+    "  launchctl bootout \"gui/$(id -u)/dev.henge.inputmethod\" 2>/dev/null || true\n"
+    "  pkill -f \"$IM/Henge Input.app/Contents/MacOS/henge-input\" 2>/dev/null || true\n"
     "  mkdir -p \"$IM\"\n"
     "  rm -rf \"$IM/Henge Input.app\"\n"
     "  cp -R \"$D/Henge Input.app\" \"$IM/Henge Input.app\"\n"
-    "  if \"$IM/Henge Input.app/Contents/MacOS/henge-input\" --enable; then\n"
-    "    echo \"Henge Input is the Mac's input source: the keyboard opens when a text field takes focus.\"\n"
+    "  RC=0\n"
+    "  \"$IM/Henge Input.app/Contents/MacOS/henge-input\" --enable || RC=$?\n"
+    "  CACHE=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)\n"
+    "  if [ -n \"$CACHE\" ]; then\n"
+    "    rm -f \"$CACHE\"com.apple.IntlDataCache.le* \"$CACHE\"com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>/dev/null\n"
+    "  fi\n"
+    "  killall TextInputMenuAgent 2>/dev/null || true\n"
+    "  pkill -KILL -x CursorUIViewService 2>/dev/null || true\n"
+    "  pkill -KILL -x TextInputSwitcher 2>/dev/null || true\n"
+    "  IL=\"$HOME/Library/LaunchAgents/dev.henge.inputmethod.plist\"\n"
+    "  cat > \"$IL\" <<EOF\n"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\"><dict>\n"
+    "<key>Label</key><string>dev.henge.inputmethod</string>\n"
+    "<key>ProgramArguments</key><array><string>$IM/Henge Input.app/Contents/MacOS/henge-input</string></array>\n"
+    "<key>RunAtLoad</key><true/>\n"
+    "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+    "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
+    "<key>ProcessType</key><string>Interactive</string>\n"
+    "</dict></plist>\n"
+    "EOF\n"
+    "  launchctl bootstrap \"gui/$(id -u)\" \"$IL\" 2>/dev/null || launchctl load -w \"$IL\" 2>/dev/null || true\n"
+    "  if [ \"$RC\" = 0 ]; then\n"
+    "    echo \"Henge Input is installed. If the keyboard does not open by itself, log out and back in once.\"\n"
     "  else\n"
-    "    echo 'Henge Input is installed but not selected: pick it in the input menu at the top of the screen.'\n"
+    "    echo \"Henge Input is installed but not registered: the keyboard button still works.\"\n"
     "  fi\n"
     "fi\n"
     "rm -f \"$W\"\n"

@@ -81,6 +81,11 @@ def package(args):
             # Henge Input: the same binary, run from an input method bundle. macOS tells an
             # input method when a text field takes the text, which is the one way to know it
             # without Accessibility permission; it passes every key on untouched.
+            # macOS lists a third-party input method only when its bundle id contains
+            # "inputmethod" (the picker filters the rest out before reading Info.plist), and
+            # imklaunchagent requires the connection name to be "<bundle id>_Connection".
+            # macOS 26 also refuses to start a method that lacks the delegate, data source and
+            # session controller keys, so all four point at the controller.
             input_app = root / 'Henge Input.app'
             input_contents = input_app / 'Contents'
             input_executable = input_contents / 'MacOS' / 'henge-input'
@@ -88,18 +93,41 @@ def package(args):
             shutil.copy2(args.sharing_binary, input_executable)
             input_executable.chmod(0o755)
             (input_contents / 'Info.plist').write_bytes(plistlib.dumps({
-                'CFBundleIdentifier': 'dev.henge.input',
+                'CFBundleIdentifier': 'dev.henge.inputmethod',
                 'CFBundleExecutable': input_executable.name,
                 'CFBundleName': 'Henge Input',
+                'CFBundleDisplayName': 'Henge Input',
                 'CFBundlePackageType': 'APPL',
+                'CFBundleInfoDictionaryVersion': '6.0',
+                'CFBundleDevelopmentRegion': 'en',
                 'CFBundleVersion': '1',
                 'CFBundleShortVersionString': '1.0',
                 'LSMinimumSystemVersion': '12.0',
-                'LSUIElement': True,
-                'InputMethodConnectionName': 'HengeInput_Connection',
+                'LSBackgroundOnly': True,
+                'NSPrincipalClass': 'NSApplication',
+                'InputMethodType': 'Keyboard',
+                'InputMethodConnectionName': 'dev.henge.inputmethod_Connection',
                 'InputMethodServerControllerClass': 'HengeInputController',
-                'tsInputMethodCharacterRepertoireKey': ['Latn'],
+                'InputMethodServerDelegateClass': 'HengeInputController',
+                'InputMethodServerDataSourceClass': 'HengeInputController',
+                'InputMethodSessionController': 'HengeInputController',
+                'TISInputSourceID': 'dev.henge.inputmethod',
                 'TISIntendedLanguage': 'en',
+                'tsInputMethodCharacterRepertoireKey': ['Latn'],
+                'ComponentInputModeDict': {
+                    'tsInputModeListKey': {
+                        'dev.henge.inputmethod.Latin': {
+                            'TISInputSourceID': 'dev.henge.inputmethod.Latin',
+                            'TISIntendedLanguage': 'en',
+                            'tsInputModeCharacterRepertoireKey': ['Latn'],
+                            'tsInputModeDefaultStateKey': True,
+                            'tsInputModeIsVisibleKey': True,
+                            'tsInputModePrimaryInScriptKey': True,
+                            'tsInputModeScriptKey': 'smUnicodeScript',
+                        },
+                    },
+                    'tsVisibleInputModeOrderedArrayKey': ['dev.henge.inputmethod.Latin'],
+                },
                 'NSHumanReadableCopyright': 'Henge contributors',
             }))
             sign(input_app)

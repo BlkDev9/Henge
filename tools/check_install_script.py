@@ -57,11 +57,17 @@ assert 'cat > "$W"' not in text, 'the wrapper script is written again'
 assert 'ps -o ppid=' in text and 'login item' in text
 # Henge Input, the input method that opens the device's keyboard when a Mac text field takes the
 # text: it goes where macOS reads input methods from, and it is selected there, or it never sees a
-# text field. It must be the same binary, from the same archive.
+# text field. It must be the same binary, from the same archive. The installer clears the
+# input-source caches and keeps Henge Input running from a LaunchAgent, because macOS 26/27 hide
+# or refuse to start an ad-hoc signed input method unless a login agent publishes its service.
 assert '"$HOME/Library/Input Methods"' in text
 assert 'cp -R "$D/Henge Input.app" "$IM/Henge Input.app"' in text
 assert 'henge-input" --enable' in text
 assert 'mv "$T/Henge Input.app" "$D/Henge Input.app"' in text
+assert 'dev.henge.inputmethod' in text
+assert 'com.apple.IntlDataCache.le' in text
+assert '<key>Label</key><string>dev.henge.inputmethod</string>' in text
+assert 'launchctl bootstrap "gui/$(id -u)" "$IL"' in text
 # The old menu bar app, also called Henge Helper, from an earlier build is taken out rather than
 # written: Henge Helper (in Application Support) has to be the only clipboard pump, and that app's
 # login item would keep a second one alive. It must not get a plist of its own again.
