@@ -1028,13 +1028,21 @@ enum PreviewBezel {
     /// than it was: the mini device reads as the device it frames, not a hairline round it.
     static var share: CGFloat { Device.isPad ? 0.038 : 0.026 }
 
-    /// The band's width for a picture `width` points wide.
-    static func width(for width: CGFloat) -> CGFloat { width * share }
+    /// The band's width for a picture `width` points wide: the share's measure, a pixel
+    /// under it, so the frame reads as the screen's border rather than a slab. The pixel is
+    /// absolute, so the band gives up a hair of its proportion on small pictures — floored
+    /// at a point, so a row's thumbnail keeps a visible line.
+    static func width(for width: CGFloat) -> CGFloat {
+        max(width * share - 1 / max(UIScreen.main.scale, 1), 1)
+    }
 
     /// The shape the outer frame takes for a screen of `aspect`: the bezel sits inside the
     /// frame, so the frame is the screen less its band plus the band above and below — the
     /// screen's own shape, not a wider one. The hero, a row's thumbnail and the copy flying
-    /// between them all keep it, so the preview inside stays the screen's own aspect.
+    /// between them all keep it, so the preview inside stays the screen's own aspect. It is
+    /// the share's own proportion, and the band is a pixel under it (`width(for:)`), so a
+    /// slot sized by this and a frame sized by `height(for:)` sit under a point apart —
+    /// under the drawing, nowhere.
     static func outerAspect(for aspect: CGFloat) -> CGFloat {
         let s = share
         return aspect / (1 - 2 * s + 2 * s * aspect)

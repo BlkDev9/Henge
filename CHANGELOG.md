@@ -6,6 +6,39 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The AES trace says the accelerator is not what stalls macOS 27, and process names are readable again
+- A full `HENGEVM_AES_LOG=1` run (0.3.5 (101) 23fdba4e6cba, macOS 27.3, iPad16,3) settles the
+  question the trace was taken for: AES1 is used heavily and answers every command. The log shows
+  built-in key selection (`key select 1`, `3`), IV setup, 16-, 32- and 4096-byte DATA jobs in CBC and
+  ECB, and completion flags — with no `unknown command`, no `DMA outside RAM`, no `mode not
+  modelled` and no `cipher failed` anywhere in the run, across both boots. `aes2`'s register page
+  still answers zero and logs its writes, as upstream QEMU's does, and the guest does not wait on it:
+  the boot that reached Setup Assistant kept issuing AES1 work throughout. So the engine is a
+  supported, working accelerator here, not a stub the guest times out against, and the account step
+  is not slow for want of it.
+- Process sampling named almost nothing on this kernel: every `--stats` line showed `?` at 96–99%,
+  with `guest processes running by QoS: not read 96–99%`. `proc_sample` read `p_name` at 24G90's
+  `+0x5dd` only, so a guest that moved the field made every process anonymous, exactly when knowing
+  which daemon was burning a core mattered most. The two other offsets measured in the field
+  (`+0x5cd`, `+0x5dc`, and `+0x5cc`/`+0x5bc` from macOS 15, 26 and 27.2) are now tried in turn and
+  the one that reads as a name is kept for the session, announced once in the log
+  (`hengevm: process names: p_name is at +…`). `HV_PROC_OFFS` still pins the offsets and turns the
+  second guess off (`core/machine.c`).
+- `tests/test_mmu` builds and passes (271 checks, 0 failures) with the change; `core/machine.c`
+  compiles clean. No guest was booted here.
+
+### The swap's flying bezel keeps the frame's own band, and every band is a pixel lighter
+- During a swap the flying pictures' band and inner corner were worked out from the flight's
+  *target* width — a value that jumps when the flight's flag flips — while the frame itself
+  animated: the outgoing picture carried the hero's full band while its frame was still most
+  of the way home to the row, and the bezel read far thicker than idle over the flight's
+  first frames. Both are read off the frame's animated size now, the way the bezel's own
+  stroke already was, so the band holds its proportion through the whole flight
+  (`ios/Henge/HomeView.swift`).
+- The black band is generally a pixel thinner than its share (`PreviewBezel.width(for:)`),
+  floored at a point so a row's thumbnail keeps a visible line
+  (`ios/Henge/Theme.swift`).
+
 ### Each Mac keeps its own translation cache
 - The persistent translation cache was one file for every machine (`Documents/tmp.cache`), so
   switching guests made the new one's plans evict the previous one's from a cache that was warm —

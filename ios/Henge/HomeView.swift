@@ -667,22 +667,30 @@ struct HomeView: View {
     /// the outer edge, and the frame's own outline and corner the device's.
     private func switchPicture(_ mac: VirtualMac, image: UIImage?, width: CGFloat, height: CGFloat) -> some View {
         let heroSize = width > 100
-        let band = PreviewBezel.width(for: width)
-        let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
         return ZStack {
             Color.black
-            ZStack {
-                Desk.raised.opacity(0.5)
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFill()
-                } else {
-                    Image(systemName: "macwindow.on.rectangle")
-                        .font(.system(size: heroSize ? 46 : 15, weight: .light))
-                        .foregroundStyle(Desk.faint)
+            // The band and the inner corner read off the frame's *animated* size, as the
+            // bezel's own stroke does: the flight's rects animate, and a band worked out
+            // from the target width alone had the outgoing picture carry the hero's full
+            // band while its frame was still most of the way home to the row — the bezel
+            // read far thicker than idle over the flight's first frames.
+            GeometryReader { geo in
+                let band = PreviewBezel.width(for: geo.size.width)
+                let innerCorner = max(PreviewBezel.corner(for: geo.size.width) - band, 0)
+                ZStack {
+                    Desk.raised.opacity(0.5)
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .font(.system(size: heroSize ? 46 : 15, weight: .light))
+                            .foregroundStyle(Desk.faint)
+                    }
                 }
+                .frame(width: max(geo.size.width - 2 * band, 0), height: max(geo.size.height - 2 * band, 0))
+                .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(width: width - 2 * band, height: height - 2 * band)
-            .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
         }
         .frame(width: width, height: height)
         // The device's own corner at this frame's width, and the black band inside it: the row

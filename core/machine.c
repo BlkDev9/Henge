@@ -205,9 +205,9 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
    active (one asleep in WFI is not: the samples are the CPUs' running time), for --stats and the efficiency cores.
    xnu keeps the current thread in TPIDR_EL1; from it thread->t_tro->tro_proc->p_name. HV_PROC_OFFS=t_tro,tro_proc,
    p_name: the offsets, macOS 15.6.1 (24G90) by default (current_thread_ro, current_proc and proc_selfname there). A
-   name that is not plain text counts as "?": other versions need their own offsets, and their QoS is not read.
-   HV_THREAD_QOS_OFFS=effective_policy,base_pri: the thread's fields thread_get_ipc_propagate_attr reads (24G90:
-   0x4b0, 0x1e6). */
+   name that is not plain text counts as "?": a kernel that moved p_name is tried at the other measured offset, and
+   one that moved it somewhere else has no name and no QoS read. HV_THREAD_QOS_OFFS=effective_policy,base_pri: the
+   thread's fields thread_get_ipc_propagate_attr reads (24G90: 0x4b0, 0x1e6). */
 int hv_guest_qos(uint32_t effective_policy, int base_pri) {
     int qos = (int)(effective_policy >> 14 & 7); /* thep_qos */
     if (qos) return qos;
@@ -232,15 +232,30 @@ static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
     return 0;
 }
 
+/* The name at proc + off, if what is there reads as one. p_name is a NUL-terminated C string of up to 17
+   bytes (the pair hv_legacy_vmm_process_name_at checks is command_t then proc_name_t, 17 bytes apart). */
+static int proc_name_at(HvCpu *cpu, uint64_t proc, uint64_t off, char name[24]) {
+    char raw[24];
+    if (read_kva(cpu, proc + off, raw, sizeof raw - 1)) return 0;
+    raw[sizeof raw - 1] = 0;
+    int ok = raw[0] != 0;
+    for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
+    if (!ok) return 0;
+    memcpy(name, raw, sizeof raw);
+    return 1;
+}
+
 /* w: the time since the last sampling round (ticks), which this sample stands for. */
 static void proc_sample(HvCpu *cpu, uint64_t w) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
     static uint64_t offs[5];
-    static int got;
+    static uint64_t named_with_other; /* the alternate p_name offset this kernel needed, once reported */
+    static int got, fixed;
     if (!got) {
         offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd, offs[3] = 0x4b0, offs[4] = 0x1e6;
         const char *e = getenv("HV_PROC_OFFS");
+        fixed = e != NULL; /* the offsets were given: used as they are, with no second guess */
         if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&offs[0], (long long *)&offs[1], (long long *)&offs[2]);
         if ((e = getenv("HV_THREAD_QOS_OFFS"))) sscanf(e, "%lli,%lli", (long long *)&offs[3], (long long *)&offs[4]);
         got = 1;
@@ -263,12 +278,21 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
         proc = 1;
     } else if (cpu->sctlr_el1 & 1 && thread >> 48 == 0xffff && !read_kva(cpu, thread + offs[0], &tro, 8) && tro >> 48 == 0xffff &&
         !read_kva(cpu, tro + offs[1], &proc, 8) && proc >> 48 == 0xffff) {
-        char raw[24];
-        if (!read_kva(cpu, proc + offs[2], raw, sizeof raw - 1)) {
-            raw[sizeof raw - 1] = 0;
-            int ok = raw[0] != 0;
-            for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
-            if (ok) memcpy(name, raw, sizeof name);
+        if (!proc_name_at(cpu, proc, offs[2], name) && !fixed) {
+            /* Nothing readable at the 24G90 offset. p_name sits at another place on a later kernel; the two
+               measured ones are tried in turn, and whichever reads as a name is kept for the session, so the
+               per-sample cost stays one read. A kernel that moved it further still names every process "?" --
+               this only widens which releases are named, it does not guess past a wrong read. */
+            static const uint64_t other[] = {0x5cd, 0x5dc, 0x5cc, 0x5bc, 0x5bd};
+            for (size_t i = 0; i < sizeof other / sizeof *other; i++) {
+                if (other[i] == offs[2]) continue;
+                if (!proc_name_at(cpu, proc, other[i], name)) continue;
+                if (!__atomic_exchange_n(&named_with_other, other[i], __ATOMIC_ACQ_REL))
+                    fprintf(stderr, "hengevm: process names: p_name is at +%llx on this kernel, not +%llx\n",
+                            (unsigned long long)other[i], (unsigned long long)offs[2]);
+                offs[2] = other[i];
+                break;
+            }
         }
         uint32_t policy;
         int16_t base_pri;
