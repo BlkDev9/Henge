@@ -20,7 +20,7 @@
 #include "vm.h"
 #include "vmapple.h" /* hv_vmapple_lock_events: the guest's console-lock count */
 #include "serial.h" /* hv_legacy_mlb_valid: the software identity's board serial */
-#include "machine.h" /* loginwindow_seen: the login screen's process latch */
+#include "machine.h" /* login_screen_seen: the login screen's process latch */
 #include "install.h"
 #include "snapshot.h"
 #include "scroll_trace.h"
@@ -515,15 +515,13 @@ unsigned henge_vm_lock_events(void) {
     pthread_rwlock_unlock(&api_lock);
     return n;
 }
-/* 1 since this Mac's boot, one of the per-second process samples named the guest's
-   loginwindow: it is launched just before the login window shows, so the login screen is
-   coming up. This is the version-independent sign — the console's gIOScreenLockState line
-   the console scanner first watched is absent from these kernels' text entirely (verified
-   against the 15.6.1 and 27.2.1 vma2 kernelcaches), so the scanner alone never fires on
-   them. Latched once per boot, cleared with the machine. */
-int henge_vm_loginwindow_seen(void) {
+/* 1 since this Mac's boot, the login screen has been seen: SecurityAgent, whose window
+   holds the login password field, was named by a process sample or found on the guest's
+   process list (core/machine.c, core/proc_scan.c). Latched once per boot, cleared with
+   the machine; set when a saved Mac resumes, which is past its boot. */
+int henge_vm_login_screen_seen(void) {
     if (!lock_running()) return 0;
-    int seen = hv_vm_machine()->loginwindow_seen;
+    int seen = hv_vm_machine()->login_screen_seen;
     pthread_rwlock_unlock(&api_lock);
     return seen;
 }

@@ -777,6 +777,11 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         c->cntvoff = m->cntvoff;
     }
     hv_gicv3_update(b->gic);
+    /* A resumed Mac is past its boot: its resident login-window processes are not a new
+       login screen and must not ask for Face ID at the desktop. */
+    m->login_screen_seen = 1;
+    m->proc_sample_ptr = 0;
+    m->proc_walk_at = 0;
     if (b->snd) hv_virtio_snd_resume(b->snd);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     fprintf(stderr, "hengevm: snapshot: restored a Mac saved %lld s ago, in %.2f s (reading RAM %.2f s, decompressing %.2f s alongside)\n",

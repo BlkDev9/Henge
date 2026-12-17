@@ -83,7 +83,7 @@ struct SessionView: View {
     /// came back into the row for a moment on its way out.
     @State private var zoomMode: Bool?
     @State private var showDetails = false
-    @State private var controlsHidden = false
+    @State private var controlsHidden = true
     @State private var showRevealHint = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
@@ -693,36 +693,36 @@ struct SessionView: View {
         withAnimation(.easeInOut(duration: 0.5)) { screenIn = true }
     }
 
-    /// The Mac's login screen, told two ways. Its own console: xnu prints the lock state
-    /// to the serial console when the login screen (or a later lock) shows, and the engine
-    /// counts those (henge_vm_lock_events, vmapple.c) — but the kernels from macOS 15 on
-    /// no longer print that line, so the count never moves there. Its own process samples:
-    /// the guest's `loginwindow` is launched late in boot, just before the login window
-    /// shows, and stays resident for the session — the first per-second sample that names
-    /// it is the login screen coming up (henge_vm_loginwindow_seen, machine.c), latched once
-    /// per boot, and that is the sign those kernels give. The Unlock setting stores the
-    /// password in this device's Keychain (GuestPassword); either sign asks for Face ID or
-    /// Touch ID and, once it passes, types the password into the password box the login
-    /// screen keeps the focus in, and presses Return. Both are per boot, so a fresh boot
-    /// asks again; the small delay lets loginwindow put the password box up before anything
-    /// is typed. Without the setting, nothing watches for anything.
+    /// The Mac's login screen, told by the login window's own password process: the guest's
+    /// `SecurityAgent` (Authorization Services' login-window agent) holds the password
+    /// field. The engine latches it once per boot (henge_vm_login_screen_seen, machine.c):
+    /// a process sample that names it, or the walk of the guest's process list that finds
+    /// it while it sleeps (proc_scan.c) — a sample alone caught it only when a key press
+    /// woke it, after the user had begun typing. Its console's lock state is kept as a
+    /// second sign for kernels that print it (henge_vm_lock_events, vmapple.c) — the kernels
+    /// from macOS 15 on do not. The Unlock setting stores the password in this device's
+    /// Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it passes,
+    /// types the password into the password box the login screen keeps the focus in, and
+    /// presses Return. Both are per boot, so a fresh boot asks again; the small delay lets
+    /// the login screen put the password box up before anything is typed. Without the
+    /// setting, nothing watches for anything.
     @State private var lockEventsSeen: UInt32 = 0
-    /// The process latch has already asked this boot: a later sample that still names
-    /// `loginwindow` must not ask a second time.
-    @State private var loginwindowAsked = false
+    /// The login-screen latch has already asked this boot: a later sample or walk must
+    /// not ask a second time.
+    @State private var loginScreenAsked = false
 
     private func watchBiometricUnlock() async {
         lockEventsSeen = 0
-        loginwindowAsked = false
+        loginScreenAsked = false
         while !Task.isCancelled {
             let events = henge_vm_lock_events()
-            let login = henge_vm_loginwindow_seen() == 1
+            let login = henge_vm_login_screen_seen() == 1
             // Either sign is the one login screen: both are marked together, so the console
             // event and the latch never ask twice for the same screen. A later lock's own
             // console event still counts again after that.
-            if events > lockEventsSeen || (login && !loginwindowAsked) {
+            if events > lockEventsSeen || (login && !loginScreenAsked) {
                 lockEventsSeen = events
-                loginwindowAsked = true
+                loginScreenAsked = true
                 await biometricUnlock()
             }
             try? await Task.sleep(for: .milliseconds(500))
@@ -732,7 +732,13 @@ struct SessionView: View {
     private func biometricUnlock() async {
         guard UserDefaults.standard.bool(forKey: "henge.biometricUnlock"),
               let password = GuestPassword.load(for: mac.id), !password.isEmpty,
-              state == 1, screenIn, !closing, scenePhase == .active else { return }
+              !closing else { return }
+        // The latch can be set before the Mac's first frame is on screen, or while Henge
+        // is away: wait for the session to be visible and active instead of dropping it.
+        while !Task.isCancelled, !closing, state == 1, !(screenIn && scenePhase == .active) {
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
         try? await Task.sleep(for: .milliseconds(1500))
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
         let context = LAContext()

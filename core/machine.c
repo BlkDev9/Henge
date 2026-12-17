@@ -13,6 +13,7 @@
 
 #include "amx.h"
 #include "mmu.h"
+#include "proc_scan.h"
 #include "sysreg.h"
 #include "translate.h" /* hv_branch_retarget, for the exits HV_REVIVE unchains; HV_MAX_BLOCK_INSNS, for the cache's fingerprint */
 
@@ -232,6 +233,20 @@ static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
     return 0;
 }
 
+/* The guest's kernel memory for the process-list walk (proc_scan.c): up to n bytes from va,
+   stopping at the first page that is not mapped. */
+static size_t proc_mem_read(void *ctx, uint64_t va, void *out, size_t n) {
+    HvCpu *cpu = ctx;
+    size_t got = 0;
+    while (got < n) {
+        size_t part = 0x4000 - (size_t)((va + got) & 0x3fff);
+        if (part > n - got) part = n - got;
+        if (read_kva(cpu, va + got, (uint8_t *)out + got, part)) break;
+        got += part;
+    }
+    return got;
+}
+
 /* The name at proc + off, if what is there reads as one. p_name is a NUL-terminated C string of up to 17
    bytes (the pair hv_legacy_vmm_process_name_at checks is command_t then proc_name_t, 17 bytes apart). */
 static int proc_name_at(HvCpu *cpu, uint64_t proc, uint64_t off, char name[24]) {
@@ -299,14 +314,19 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
         /* Only where the name read right: the offsets fit this kernel. */
         if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
             qos = hv_guest_qos(policy, base_pri);
-        /* The guest's loginwindow is launched late in boot, just before the login window
-           shows, and stays resident for the session (it owns logout, Force Quit and the lock
-           screen): the first sample naming it is the login screen coming up. That is the one
-           version-independent sign of it — the console's gIOScreenLockState line the biometric
-           unlock first watched is not in these kernels' text at all. */
-        if (!strncmp(name, "loginwindow", sizeof "loginwindow" - 1))
-            __atomic_store_n(&cpu->m->loginwindow_seen, 1, __ATOMIC_RELAXED);
+        /* The login screen's password field is SecurityAgent's window (Authorization
+           Services' login-window agent), so a sample naming it is the login screen up.
+           It sleeps between key presses and can be missed while it runs, so
+           hv_proc_sample_all also finds it on the process list (proc_scan.c). */
+        if (!strncmp(name, "SecurityAgent", sizeof "SecurityAgent" - 1) &&
+            !__atomic_exchange_n(&cpu->m->login_screen_seen, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "hengevm: process samples named SecurityAgent: the login screen is up\n");
     }
+    /* The last proc_t read while it ran: a live process for the process-list walk to
+       start from (proc_scan.c). Kept fresh, so a process that exits before the next walk
+       is never the only start. */
+    if (proc && (proc >> 40) == 0xfffffe)
+        __atomic_store_n(&cpu->m->proc_sample_ptr, proc, __ATOMIC_RELAXED);
     if (!idle) { /* only the kicker writes these */
         HvQos *q = &cpu->m->qos;
         uint64_t *c = &q->qos_n[qos];
@@ -351,6 +371,25 @@ void hv_proc_sample_all(HvMachine *m) {
     q->sampled_at = now;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i], w);
+    /* The process list is checked for the login screen's SecurityAgent until it is seen:
+       a running-CPU sample only catches a process while a CPU runs it, and the login
+       window's agent sleeps at the login screen, so the sample alone catches it only when
+       a key press wakes it — after the user has begun typing. Every 250 ms. */
+    if (!__atomic_load_n(&m->login_screen_seen, __ATOMIC_RELAXED) &&
+        (!m->proc_walk_at || now - m->proc_walk_at >= 6000000ull)) {
+        m->proc_walk_at = now;
+        uint64_t start = __atomic_load_n(&m->proc_sample_ptr, __ATOMIC_RELAXED);
+        HvCpu *c = NULL;
+        for (int i = 0; i < m->ncpus && !c; i++)
+            if (m->cpus[i] && m->cpus[i]->pc_state && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED))
+                c = m->cpus[i];
+        if (!c && start)
+            for (int i = 0; i < m->ncpus && !c; i++)
+                if (m->cpus[i] && m->cpus[i]->pc_state) c = m->cpus[i];
+        if (start && c && hv_proc_list_has("SecurityAgent", start, proc_mem_read, c) &&
+            !__atomic_exchange_n(&m->login_screen_seen, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "hengevm: the guest's process list has SecurityAgent: the login screen is up\n");
+    }
     if (!q->win_start) q->win_start = now;
     if (now - q->win_start >= 24000000) { /* a second: publish its busiest foreground thread, start the next */
         uint64_t top = 0;
