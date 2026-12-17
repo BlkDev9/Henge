@@ -173,5 +173,7 @@ uint32_t hv_vtdec_build_dfub(uint8_t *buf, uint32_t cap, const uint8_t *session_
 
 /* handle a guest reply to a host-initiated request; 1 if handled */
 int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status);
+/* find a session by UUID; -1 if none */
+int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid);
 
 #endif

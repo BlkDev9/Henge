@@ -113,6 +113,18 @@ static void handle_request(HvVtdec *d, int q, const HvVirtqElem *e, int log, int
     HvVtdecMsg parsed;
     int is_reply = hv_vtdec_msg_parse(&parsed, msg, len) && (parsed.flags & VT_FLAG_REPLY_TO_HOST);
     if (is_reply) {
+        /* capture lent surface memory from writable segments (everything but the 4-byte status slot) */
+        int si = hv_vtdec_session_find(d, parsed.uuid);
+        if (si >= 0) {
+            d->sessions[si].nsurf = 0;
+            for (int i = 0; i < e->nseg && d->sessions[si].nsurf < HV_VTDEC_MAX_SURF; i++) {
+                if (e->seg[i].write && e->seg[i].len > 4) {
+                    d->sessions[si].surf_pa[d->sessions[si].nsurf] = e->seg[i].addr;
+                    d->sessions[si].surf_len[d->sessions[si].nsurf] = e->seg[i].len;
+                    d->sessions[si].nsurf++;
+                }
+            }
+        }
         int handled = hv_vtdec_handle_host_reply(d, &parsed, &status);
         (void)handled;
         has_reply = 0;

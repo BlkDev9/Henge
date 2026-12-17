@@ -52,7 +52,10 @@ typedef struct HvVtdec {
      struct { int used; uint8_t uuid[16]; int codec; int started; uint32_t width, height;
               int pending; /* 0 idle, 1 awaiting Dbuf reply */ uint32_t req_id;
               uint8_t buf_uuid[16]; int has_buf; uint8_t *sbf; uint32_t sbf_len;
-              int64_t frame_id; uint32_t info_flags; int async; uint32_t surface; } sessions[HV_VTDEC_MAX_SESSIONS];
+              int64_t frame_id; uint32_t info_flags; int async; uint32_t surface;
+              /* lent surface memory from the Dbuf reply's writable segments */
+#define HV_VTDEC_MAX_SURF 8
+              uint64_t surf_pa[HV_VTDEC_MAX_SURF]; uint32_t surf_len[HV_VTDEC_MAX_SURF]; int nsurf; } sessions[HV_VTDEC_MAX_SESSIONS];
  } HvVtdec;
 
 /* The device on bus, when HV_VTDEC is on (the knob is read: hv_knob[HV_K_VTDEC]); NULL when

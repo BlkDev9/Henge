@@ -15,7 +15,7 @@ static uint64_t be64(const uint8_t *p) {
 }
 
 /* --- sessions, keyed by the 16-byte UUID the guest names them with --- */
-static int session_find(HvVtdec *d, const uint8_t *uuid) {
+int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
     if (!d) return -1;
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++)
         if (d->sessions[i].used && memcmp(d->sessions[i].uuid, uuid, 16) == 0) return i;
@@ -24,7 +24,7 @@ static int session_find(HvVtdec *d, const uint8_t *uuid) {
 
 static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
     if (!d) return -1;
-    if (session_find(d, uuid) >= 0) return 0;
+    if (hv_vtdec_session_find(d, uuid) >= 0) return 0;
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
         if (!d->sessions[i].used) {
             d->sessions[i].used = 1;
@@ -41,6 +41,7 @@ static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
             d->sessions[i].frame_id = 0;
             d->sessions[i].info_flags = 0;
             d->sessions[i].async = 0;
+            d->sessions[i].nsurf = 0;
             return 0;
         }
     }
@@ -49,7 +50,7 @@ static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
 
 static void session_remove(HvVtdec *d, const uint8_t *uuid) {
     if (!d) return;
-    int i = session_find(d, uuid);
+    int i = hv_vtdec_session_find(d, uuid);
     if (i >= 0) {
         free(d->sessions[i].sbf);
         d->sessions[i].sbf = NULL;
@@ -549,7 +550,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
        lending is not implemented), so a frame is answered no-decoder and the tiles and the
        unsupported requests are answered unimplemented. */
     case VT_T_DSTA: {
-        int si = session_find(d, m.uuid);
+        int si = hv_vtdec_session_find(d, m.uuid);
         if (si < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
@@ -593,7 +594,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DINV: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -605,7 +606,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DFIN: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -616,7 +617,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DSET: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -627,7 +628,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DCOP: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -638,7 +639,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DSUP: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -649,7 +650,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DCAN: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -661,7 +662,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return *out_len != 0;
     }
     case VT_T_DFRM: {
-        int si = session_find(d, m.uuid);
+        int si = hv_vtdec_session_find(d, m.uuid);
         if (si < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
@@ -738,7 +739,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
     case VT_T_DSAV:
     case VT_T_DSTS:
     case VT_T_DTIL: {
-        if (session_find(d, m.uuid) < 0) {
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
@@ -862,7 +863,7 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
     if (!d || !m) return 0;
     uint32_t t = (uint32_t)m->type[0] << 24 | (uint32_t)m->type[1] << 16 |
                  (uint32_t)m->type[2] << 8 | (uint32_t)m->type[3];
-    int si = session_find(d, m->uuid);
+    int si = hv_vtdec_session_find(d, m->uuid);
     if (si < 0) return 0;
     if (t == VT_T_DBUF) {
         /* guest reply to our Dbuf request */
@@ -881,7 +882,16 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         int decode_ok = 0;
         int32_t dec_err = HV_VTDEC_NO_ERROR;
         if (has_buf && d->sessions[si].sbf && d->sessions[si].sbf_len) {
-            uint8_t *outbuf = malloc((size_t)d->sessions[si].width * d->sessions[si].height * 4);
+            size_t bytes = (size_t)d->sessions[si].width * d->sessions[si].height * 4;
+            uint8_t *outbuf = NULL;
+            int free_buf = 0;
+            if (d->sessions[si].nsurf > 0 && d->sessions[si].surf_len[0] >= bytes) {
+                outbuf = hv_phys_ptr(d->vio.m, d->sessions[si].surf_pa[0], d->sessions[si].surf_len[0]);
+            }
+            if (!outbuf) {
+                outbuf = malloc(bytes);
+                free_buf = 1;
+            }
             if (outbuf) {
                 char e[256] = "";
                 int codec = d->sessions[si].codec == HV_VTDEC_HEVC ? HV_VTDEC_HEVC : HV_VTDEC_H264;
@@ -889,7 +899,7 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                                              d->sessions[si].sbf, d->sessions[si].sbf_len,
                                              outbuf, d->sessions[si].width, d->sessions[si].height,
                                              (size_t)d->sessions[si].width * 4, e, sizeof e);
-                free(outbuf);
+                if (free_buf) free(outbuf);
                 if (r == 0) decode_ok = 1;
                 else dec_err = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
             } else {
