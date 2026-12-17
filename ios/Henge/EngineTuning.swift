@@ -182,6 +182,9 @@ enum EngineTuning {
             Knob(name: "HV_VTDEC", title: "Present the video decoder device",
                  detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03). While the transport is unknown this is a probe: it answers the driver's reads with nothing and logs them (HV_VTDEC_LOG), so its requests say what the decoder has to serve. It does not decode video for the Mac yet.",
                  on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_VTDEC_LOG", title: "Log the video decoder device",
+                 detail: "With Present the video decoder device: logs the driver's every read and write of the decoder device's registers, every virtio queue notification, and the segments and first bytes of every element the driver sends, so the log shows what the transport has to serve. Off, the device stays quiet.",
+                 on: "1", off: "0", defaultOn: false),
         ]),
     ]
 

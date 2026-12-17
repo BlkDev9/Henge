@@ -6,6 +6,62 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A chained exit can no longer be written into a page that was rewritten, and three ways to corrupt one are closed
+- The app died with SIGILL inside its own code cache (`signal 4 in translated code`, build 0.3.5 (101)
+  b7c489854ad6, macOS 27.3, iPad16,3): twice, both times at a `bl`/`B` of a `BLR`'s return-address path
+  (`word 14000020`, 0x80 past the site), with `full flushes 0, evictions 0` and a `chain slot` still holding
+  the address — so a chained `B` had been rewritten to an address that is not a block entry, and nothing had
+  ever taken code back to do it. Three holes in the chaining path can do that; all three are closed.
+- Placement chained a same-page exit to a block it found by (VA, PA, flags, gen) without asking whether that
+  page still held what its blocks were made from. A guest write during the translation bumps `page_gen` and
+  drops the page's blocks, but they stay in the hash under the old gen, so the lookup handed one back and the
+  `B` was patched straight into a stale body — after the invalidation that would have unchained it, and with
+  nothing on the page's list, because `commit_slots` is told `fresh = 0` for exactly this case. Nothing could
+  ever undo it: the stale body then either runs instructions the page no longer holds, or is put back by
+  `lookup()` under a new generation, and the `B` lands in the middle of a block. The early chain now happens
+  only while the page still backs it, and each target is checked the same way before it is chained to
+  (`core/translate.c`).
+- `hv_translate_commit_slots` put a slot on the page's list whenever `slots[idx]` was non-zero, including an
+  exit this placement never chained (its `B` still went through the stub, or had been chained later by the
+  dispatcher). `hv_invalidate_code` takes a listed slot back to its stub, so it wrote over a `B` that pointed
+  somewhere else entirely. Now only a slot this placement really patched is listed; `chain()` lists the rest
+  on whichever page they chain into, which is where the undo belongs (`core/translate.c`).
+- `hv_invalidate_code`'s unchain computed the stub offset without checking that a stub was recorded:
+  `hv_slot_enc(NULL)` is 0, so a listed slot whose `slot_stub` was still 0 wrote `0 - site`, taken as a 26-bit
+  branch offset, into live code. Both ends are checked now, as evict's unchain already did (`core/machine.c`).
+- `hv_slot_enc` checks that a pointer is inside the code cache and says so, once, if not, instead of
+  truncating it to the low 32 bits for `hv_slot_dec` to dereference anywhere (`core/machine.h`).
+- `build/test_mmu` 271 checks, `build/test_jit` (12 programs × 2 seeds; the ring run still 0 full flushes),
+  `build/test_trans_cache`, `build/test_classify` 43 cases, `build/test_devices` 489 checks and
+  `build/test_exc` 100 checks all pass, and every touched file compiles clean. No guest was booted here:
+  whether these are the whole of the SIGILL needs a login on the device, and `HV_REVIVE=0` stays the
+  one-knob test that says whether the revive path is where it came from.
+
+### The typing loupe breathes less, leaves with the keyboard, and the landscape pill slides behind the Mac
+- The loupe showed a quarter of the Mac's screen; the zoom ran away with the line being
+  typed. The piece is just under a third across now — the loupe's own size is unchanged, so
+  the magnification is simply lower (`ios/Henge/SessionView.swift`).
+- Closing the keyboard took the loupe away with the typing flag, in one frame. It is mounted
+  and dismissed animated now (`loupeShown`): its own small scale and fade play as the
+  keyboard slides away under it, its first picture rides the same transition in, and the
+  Touch Bar strip's place is held while it goes so its last frames do not drop a step
+  (`ios/Henge/SessionView.swift`).
+- Hiding the controls in landscape made the floating pill vanish in an instant instead of
+  playing its bring-up backwards. It stays mounted now: hiding runs the rise in reverse —
+  the pill climbs back up out of the edge it rose from, by the same travel, on the rise's
+  own curve — and the keyboard's closing and the reveal run the same motion; while it is
+  gone the pill answers nothing (`ios/Henge/SessionView.swift`).
+
+### The shutdown popups' pills run concentric with their cards
+- Both shutdown popups wore free capsules for their answers, their rounding their own while
+  the card's corners curved past them. The buttons in the anchored shut-down prompt and in
+  the shutting-down card's Cancel and Force take the card's geometry now: the corner is the
+  card's 22 under the card's 16 of padding — 6, concentric, the same arithmetic
+  `DeskButtonStyle(corner:)` gives the page's own buttons — and the shutting-down card's
+  pair is the prompt's own chrome (equal pills, the answer's colour on the fill) where the
+  system's bordered buttons stood, so the two popups read as one shape
+  (`ios/Henge/SessionView.swift`).
+
 ### The AES trace says the accelerator is not what stalls macOS 27, and process names are readable again
 - A full `HENGEVM_AES_LOG=1` run (0.3.5 (101) 23fdba4e6cba, macOS 27.3, iPad16,3) settles the
   question the trace was taken for: AES1 is used heavily and answers every command. The log shows

@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "cpu.h"
 #include "jit_region.h"
@@ -550,8 +551,19 @@ static inline uint32_t hv_jit_seg_of(const HvMachine *m, const uint32_t *p) {
     return seg < HV_JIT_MAX_SEGS ? (uint32_t)seg : 0u;
 }
 
+/* A pointer in the code cache as a 32-bit slot word: the region offset plus one, 0 for none. hv_slot_dec gives the
+   pointer back with no bounds check, so a value that is not in the region would be dereferenced wherever the low 32
+   bits fall -- hv_invalidate_code and evict's unchain both write through what this hands them. The region is under
+   4 GiB by construction (3 << 20 blocks of at most 96 words); a pointer outside it is a bug at the place that set the
+   slot, so it is caught there (and in a debug build it stops) instead of at the write. */
 static inline uint32_t hv_slot_enc(const HvMachine *m, const uint32_t *p) {
-    return p ? (uint32_t)(p - m->jit.base) + 1u : 0u;
+    if (!p) return 0u;
+    if (p < m->jit.base || (uint64_t)(p - m->jit.base) >= (uint64_t)m->jit.capacity) {
+        fprintf(stderr, "hengevm: slot pointer %p is outside the code cache (rx %p, %llu words)\n", (const void *)p,
+                (const void *)m->jit.base, (unsigned long long)m->jit.capacity);
+        return 0u;
+    }
+    return (uint32_t)(p - m->jit.base) + 1u;
 }
 
 static inline uint32_t *hv_slot_dec(const HvMachine *m, uint32_t enc) {

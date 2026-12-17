@@ -2452,8 +2452,17 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
-       the dispatcher to do it. As chain() does for the rest. */
-    for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
+       the dispatcher to do it. As chain() does for the rest.
+
+       Only while the page still holds what it held when this block read it: a guest write during the translation
+       bumps page_gen and drops every block of the page, but the blocks dropped are still in the hash with the old gen,
+       so hv_block_find below would hand one back and this would patch a B into a body whose page has since been
+       rewritten -- after the invalidation that would have unchained it, and with nothing recorded on the page's list
+       (commit_slots gets `fresh` = 0 for exactly this case), so nothing would ever undo it. The stale body either
+       runs instructions the page no longer holds or is put back by lookup() under a new generation, and the B then
+       leads into the middle of a block. The same condition is what makes the exits below listable. */
+    int page_current = b->ram && __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_SEQ_CST) == b->gen;
+    for (uint32_t k = 0; k < e->nsite && !m->trace && page_current; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
         if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
@@ -2463,8 +2472,11 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Only to this CPU's own blocks: one another CPU just wrote must be
-               entered through an isb first (the dispatcher, a light lookup). */
-            if (tb && tb->maker == b->maker) code = tb->code;
+               entered through an isb first (the dispatcher, a light lookup). And only to a block its own page still
+               backs, though that is page_current's job here: the check is kept per target because a block that is
+               stale for any other reason is exactly what must not be chained to. */
+            if (tb && tb->maker == b->maker && tb->ram && __atomic_load_n(&tb->ram->page_gen[tb->pg], __ATOMIC_SEQ_CST) == tb->gen)
+                code = tb->code;
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;
@@ -2540,9 +2552,14 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
         uint32_t idx = e->site[k].slot;
         m->seg_slots[seg][m->seg_slots_len[seg]++] = idx;
         if (m->slots[idx]) {
-            uint32_t tseg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
-            hv_slot_target_insert(m, tseg, idx, e->site[k].patched);
-            if (ram && !m->slot_xa[idx]) {
+            uint32_t target_seg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
+            hv_slot_target_insert(m, target_seg, idx, e->site[k].patched);
+            /* Listed only when this slot's own B really was rewritten to a block by this placement: hv_invalidate_code
+               takes a listed slot back to its stub, which is where an unpatched exit already goes, so writing that
+               would only be a no-op -- except over a B that the dispatcher chained later, on an exit that is
+               unpatched now precisely because its page was written before it was ever chained. Such a slot is listed
+               by chain() on whichever page it then chains into, and is not this page's to undo. */
+            if (ram && e->site[k].patched && !m->slot_xa[idx]) {
                 m->slot_xpa[idx] = (ram->pa + (pg << HV_TLB_PAGE_BITS)) | 1;
                 hv_slot_xlist_insert(m, ram, pg, idx);
             }

@@ -118,6 +118,10 @@ struct SessionView: View {
     /// dragged the picture off to 0, 0; the loupe stands still instead.
     @State private var loupeHome: CGPoint?
     @State private var loupeFollowing: Task<Void, Never>?
+    /// The loupe mounted: it is set and cleared animated, so its own transition — the
+    /// small scale and the fade — plays when the keyboard closes instead of the view
+    /// popping out with the typing flag.
+    @State private var loupeShown = false
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
@@ -373,6 +377,9 @@ struct SessionView: View {
             loupeFollowing?.cancel()
             if !active { loupeHome = nil } // the next keyboard opens where its pointer is, not where this one did
             loupeFollowing = active ? Task { await followTypingLoupe() } : nil
+            // In and out animated, so the close plays the loupe's own transition while the
+            // keyboard slides away under it, instead of the view popping out with the flag.
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeShown = active }
         }
         .onChange(of: display.isExternal) { _, external in
             if external { nativeTouch.stop() }
@@ -1095,13 +1102,28 @@ struct SessionView: View {
         // Where the pill sits: beside the Mac when there is room, at the top while
         // landscape, and at the bottom upright.
         let y = layout.barY ?? (landscape ? top + 25 : layout.touch.height - layout.insets.bottom - 34)
-        // The transition sits on the positioned pill — the conditional's own view: inside
-        // `.position` the hide took the pill away with no animation at all, while the rise
-        // slid it in. Outermost, the hide plays the move back out as the rise plays it in.
-        if !controlsHidden && !typing {
+        let gone = controlsHidden || typing
+        if landscape {
+            // The hide is the bring-up run backwards: the pill climbs back up out of the
+            // edge it rose from — the same travel the rise's move gives it, the rise's own
+            // curve with it — and mounted rather than removed, so no removal can cut the
+            // motion short the way the instant disappear did. Gone, it answers nothing.
             pill
                 .position(x: layout.touch.midX, y: y)
-                .transition(reduceMotion ? .opacity : .move(edge: landscape ? .top : .bottom).combined(with: .opacity))
+                .offset(y: gone ? -50 : 0)
+                .opacity(gone ? 0 : 1)
+                .allowsHitTesting(!gone)
+                .accessibilityHidden(gone)
+                .animation(reduceMotion ? nil : DeskMotion.toolsRise, value: gone)
+        } else {
+            // The transition sits on the positioned pill — the conditional's own view: inside
+            // `.position` the hide took the pill away with no animation at all, while the rise
+            // slid it in. Outermost, the hide plays the move back out as the rise plays it in.
+            if !controlsHidden && !typing {
+                pill
+                    .position(x: layout.touch.midX, y: y)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
         }
         if zoomed { zoomMap(layout) }
     }
@@ -1158,9 +1180,10 @@ struct SessionView: View {
     // MARK: The typing loupe
 
     /// The piece of the Mac's screen the loupe shows, as a share of the whole screen:
-    /// about a quarter across, so what is typed reads big, and the text before and
-    /// after the pointer stays in the picture.
-    private static let loupeShare = CGSize(width: 0.28, height: 0.28)
+    /// just under a third across — less magnification than the quarter it was, so the
+    /// line being typed reads big without the zoom running away with it, and the text
+    /// before and after the pointer stays in the picture.
+    private static let loupeShare = CGSize(width: 0.32, height: 0.32)
 
     /// The loupe's width: a bit under half the screen across (or as much of its height as
     /// the loupe's shape fits), big enough to read what is typed, small enough to leave
@@ -1174,7 +1197,9 @@ struct SessionView: View {
     /// it, and centres in what is left.
     private func loupeRoom(_ layout: Layout) -> CGRect {
         let relay = TouchBarRelay.shared
-        let bar = typing && touchBarOn
+        // The strip's place held while the loupe fades out with the keyboard (`loupeShown`),
+        // so its last frames do not drop the strip's height in one step.
+        let bar = (typing || loupeShown) && touchBarOn
             ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + 8 : 0
         return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
                       height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))
@@ -1190,7 +1215,7 @@ struct SessionView: View {
     /// and the map takes the corner. It wears the guest display's own outline — the same
     /// faint rim the screen itself has — instead of a panel of glass around it.
     @ViewBuilder private func typingLoupe(_ layout: Layout) -> some View {
-        if loupeActive, loupeKnown, let loupeImage {
+        if loupeShown, loupeKnown, let loupeImage {
             let room = loupeRoom(layout)
             let width = min(Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect), room.height * mac.aspect)
             let height = width / mac.aspect
@@ -1258,7 +1283,9 @@ struct SessionView: View {
                         MacPreview.capture(region: region, width: width, height: height, withCursor: false)
                     }.value
                     if let image {
-                        loupeImage = UIImage(cgImage: image)
+                        // Animated, so the loupe's first picture rides its own transition
+                        // in — a later frame is a swap the Image makes with no motion.
+                        withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeImage = UIImage(cgImage: image) }
                         havePicture = true
                     }
                 }
@@ -1879,20 +1906,18 @@ struct SessionView: View {
                    covers the screen), so a guest that never finishes -- panicked on the way out, say --
                    spun here for ever with nowhere to tap. Force -- and the way back out, for a
                    guest an app is holding up ("Safari is stopping shutdown") -- are on the card
-                   itself, at once. */
-                HStack(spacing: 12) {
-                    Button("Cancel") { cancelShutDown() }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                    Button("Force", role: .destructive) { confirmForce = true }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
+                   itself, at once. The pair is the shut-down prompt's own buttons: equal pills
+                   whose corners run concentric with the card's -- the card's 22 under its 16 of
+                   padding is 6 -- instead of the system's bordered pills, a shape of their own. */
+                HStack(spacing: 10) {
+                    promptAction("Cancel", tint: .white, fill: .white.opacity(0.16)) { cancelShutDown() }
+                    promptAction("Force", tint: .white, fill: Desk.bad) { confirmForce = true }
                 }
             }
             .foregroundStyle(.white)
-            .padding(24)
+            .padding(16)
             .frame(maxWidth: 340)
-            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22))
+            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
         .frame(width: full.width, height: full.height)
         .transition(.opacity)
@@ -1955,8 +1980,10 @@ struct SessionView: View {
         }
     }
 
-    /// One of the prompt's two equal buttons: the veil's capsule chrome, full width so the
-    /// pair splits the card evenly, the answer's own colour on the fill.
+    /// One of the prompt's two equal buttons, in the veil's button chrome: the fill's corners
+    /// run concentric with the card's — the card's 22 under the card's 16 of padding is 6,
+    /// the same arithmetic `DeskButtonStyle(corner:)` gives the page's own buttons — full
+    /// width so the pair splits the card evenly, the answer's own colour on the fill.
     private func promptAction(_ label: String, tint: Color, fill: Color, action: @escaping () -> Void) -> some View {
         Button {
             withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
@@ -1967,11 +1994,10 @@ struct SessionView: View {
                 .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
-                .background(fill, in: Capsule())
-                .contentShape(Capsule())
+                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("stop-prompt-\(label)")
     }
 
     private func finish() {
