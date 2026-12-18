@@ -994,6 +994,60 @@ static void test_virtio_vtdec(void) {
         /* a frame with no session gives no reply: the slot carries the status alone */
         check("the joined message's status is session-not-found",
               (int32_t)be32_val((const char *)ram(buf + 0xa000)), -19094);
+
+        /* a message larger than 64 KiB in one element: a 4K frame's sample buffer arrives in
+           many readable segments (here 13 × 16384). It is read whole; no session of that UUID,
+           so session-not-found, not malformed. */
+        {
+            const uint32_t body = 200000;
+            uint32_t total = 48 + 24 + 20 + 16 + body; /* header, ,frm, ,dfl, ,sbf */
+            uint8_t *big = ram(buf + 0x30000);
+            memset(big, 0, total);
+            be32_bytes(big + 0, 48), memcpy(big + 4, "vtpv", 4), memcpy(big + 8, "dfrm", 4);
+            be32_bytes(big + 12, 1);
+            memset(big + 16, 0x77, 16);
+            for (int i = 0; i < 8; i++) big[32 + i] = (uint8_t)(900 >> (8 * (7 - i)));
+            be32_bytes(big + 48, 24), memcpy(big + 52, "para", 4), be32_bytes(big + 56, be32_val(",frm"));
+            memcpy(big + 60, "=s64", 4), be32_bytes(big + 64, 0), be32_bytes(big + 68, 1);
+            be32_bytes(big + 72, 20), memcpy(big + 76, "para", 4), be32_bytes(big + 80, be32_val(",dfl"));
+            memcpy(big + 84, "=u32", 4), be32_bytes(big + 88, 0);
+            be32_bytes(big + 92, 16 + body), memcpy(big + 96, "para", 4);
+            be32_bytes(big + 100, be32_val(",sbf")), memcpy(big + 104, "=sbf", 4);
+            for (int i = 0; i < 16; i++) be32_bytes(big + 128 + i, 999); /* noise the decoder won't read */
+            for (int i = 0; i < 12; i++)
+                put_desc(ring, 2 + i, buf + 0x30000 + (uint32_t)i * 16384, 16384, 1, (uint16_t)(3 + i));
+            /* the last readable chains to a 4-byte status slot (the queue's size is 16) */
+            put_desc(ring, 14, buf + 0x30000 + 12 * 16384, total - 12 * 16384, 1, 15);
+            put_desc(ring, 15, buf + 0x60000, 4, 2, 0);
+            offer(ring, 2);
+            wr16(bar + 0x3000, 0);
+            check("vtdec read the whole 200 KB message", (int32_t)be32_val((const char *)ram(buf + 0x60000)),
+                  -19094);
+            check("vtdec refused it as session-not-found", d->refused, 4);
+        }
+        /* the guest's Dbuf answer begins with a 48-byte "subs" atom before the header; it is
+           skipped, the reply read, and with no session of that UUID nothing is done with it */
+        {
+            uint8_t *a = ram(buf + 0x70000);
+            memset(a, 0, 160);
+            be32_bytes(a, 48), memcpy(a + 4, "subs", 4);
+            be32_bytes(a + 8, 0), be32_bytes(a + 12, 562); /* the first word, 562 */
+            be32_bytes(a + 48, 48), memcpy(a + 52, "vtpv", 4), memcpy(a + 56, "Dbuf", 4);
+            be32_bytes(a + 60, 8); /* REPLY_TO_HOST */
+            memset(a + 64, 0x88, 16);
+            for (int i = 0; i < 8; i++) a[80 + i] = (uint8_t)(901 >> (8 * (7 - i)));
+            be32_bytes(a + 96, 20), memcpy(a + 100, "para", 4), be32_bytes(a + 104, be32_val(",err"));
+            memcpy(a + 108, "=s32", 4), be32_bytes(a + 112, 0);
+            be32_bytes(a + 116, 32), memcpy(a + 120, "para", 4), be32_bytes(a + 124, be32_val(",uui"));
+            memcpy(a + 128, "=uui", 4), memset(a + 132, 0x99, 16);
+            put_desc(ring, 2, buf + 0x70000, 148, 0, 0);
+            put_desc(ring, 3, buf + 0x71000, 4, 2, 0);
+            offer(ring, 2);
+            wr16(bar + 0x3000, 0);
+            check("vtdec skipped the subs atom and read the answer", d->answered, 2);
+            check("vtdec took the answer's status as no error",
+                  (int32_t)be32_val((const char *)ram(buf + 0x71000)), 0);
+        }
     }
 }
 

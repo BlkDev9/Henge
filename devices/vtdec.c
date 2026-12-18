@@ -15,6 +15,9 @@
 
 /* A fragmented message's ceiling: past it the fragments are dropped, not accumulated. */
 #define HV_VTDEC_FRAG_MAX (8u << 20)
+/* A message's ceiling: a frame's sample buffer arrives in many readable segments (a 4K HEVC
+   frame is several hundred KiB), so a message is read whole up to this; past it, it is cut. */
+#define HV_VTDEC_MSG_MAX (16u << 20)
 /* How many bytes of a parameter a trace line shows, and of a message's head. */
 #define HV_VTDEC_HEX 256
 
@@ -77,9 +80,30 @@ static void param_line(void *ctx, uint32_t key, uint32_t type, const uint8_t *pa
     } else
         fprintf(stderr, "vtdec:   %s %s %u bytes\n", k, t, len);
     if (len && (type == VT_T_FDS || type == VT_T_SBF || type == VT_T_PLS || type == VT_T_DAT ||
-                type == VT_T_UIP))
+                type == VT_T_UIP || type == VT_T_UUI || type == VT_T_TIM))
         hexline(payload, len, k);
     (void)verbose;
+}
+
+/* A leading atom of kind `kind` before the vtpv header: its payload and length, or 0 and NULL.
+   The guest's Dbuf answer begins with a 48-byte "subs" atom (what names the lent surface): the
+   header, then its payload. */
+static uint32_t leading_atom(const uint8_t *b, uint32_t len, const char *kind,
+                              const uint8_t **payload) {
+    *payload = NULL;
+    uint32_t at = 0;
+    while (len - at >= 8) {
+        uint32_t size = (uint32_t)b[at] << 24 | (uint32_t)b[at + 1] << 16 | (uint32_t)b[at + 2] << 8 |
+                        (uint32_t)b[at + 3];
+        if (size < 8 || size > len - at) return 0;
+        if (!memcmp(b + at + 4, "vtpv", 4)) return 0; /* the header: nothing after it is leading */
+        if (!memcmp(b + at + 4, kind, 4)) {
+            *payload = b + at + 8;
+            return size - 8;
+        }
+        at += size;
+    }
+    return 0;
 }
 
 /* --- the outbox: messages waiting for a receive buffer of queue 1 --- */
@@ -246,6 +270,21 @@ static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg
                 parsed.uuid[3], parsed.uuid[4], parsed.uuid[5]);
         int verbose = d->trace;
         hv_vtdec_msg_walk(&parsed, param_line, &verbose);
+        /* the leading atoms before the header: the "subs" atom a Dbuf answer begins with names
+           the lent surface, so it is logged whole, with its first word read both ways */
+        const uint8_t *subs = NULL;
+        uint32_t subs_len = leading_atom(msg, len, "subs", &subs);
+        if (subs_len) {
+            fprintf(stderr, "vtdec:   subs %u bytes\n", subs_len);
+            hexline(subs, subs_len, "subs");
+            if (subs_len >= 8) {
+                uint64_t be = 0, le = 0;
+                for (int i = 0; i < 8; i++) be = be << 8 | subs[i];
+                for (int i = 7; i >= 0; i--) le = le << 8 | subs[i];
+                fprintf(stderr, "vtdec:   subs first word: big-endian %llu, little-endian %llu\n",
+                        (unsigned long long)be, (unsigned long long)le);
+            }
+        }
     }
     if (is_reply) {
         /* the guest's answer to a request of ours (Dbuf, Demt): never a reply of its own */
@@ -306,12 +345,28 @@ static uint32_t after_header(const uint8_t *b, uint32_t len) {
    is completed at once with no error, as its own dequeue expects. */
 static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
     HvVirtio *v = &d->vio;
-    uint8_t head[65536];
-    uint32_t len = hv_virtq_read(v, e, 0, head, sizeof head);
+    /* A message is held whole in the element's readable segments: a frame's sample buffer
+       arrives in many of them (a 4K HEVC frame is hundreds of KiB). Read all of it, up to
+       HV_VTDEC_MSG_MAX; anything beyond is cut and said so. */
+    uint32_t need = hv_virtq_readable(e);
+    uint32_t cap = need < HV_VTDEC_MSG_MAX ? need : HV_VTDEC_MSG_MAX;
+    if (!cap) cap = 1;
+    uint8_t *head = malloc(cap);
+    if (!head) {
+        /* out of memory: answered malformed, completed with nothing */
+        static const uint8_t nothing[4] = {0};
+        handle_message(d, e, q, nothing, 0, log);
+        return;
+    }
+    uint32_t len = hv_virtq_read(v, e, 0, head, cap);
+    if (log && need > cap)
+        fprintf(stderr, "vtdec: q%d head %u: a message of %u bytes, only %u read (HV_VTDEC_MSG_MAX)\n",
+                q, e->head, need, len);
     HvVtdecMsg m;
     if (!hv_vtdec_msg_parse(&m, head, len)) {
         /* not a message at all: answered malformed in the slot, completed with nothing */
         handle_message(d, e, q, head, len, log);
+        free(head);
         return;
     }
     int more = (m.flags & VT_FLAG_MORE_FRAGMENTS) != 0;
@@ -324,9 +379,9 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
             if (log) fprintf(stderr, "vtdec: a fragmented message past %u bytes: dropped\n", HV_VTDEC_FRAG_MAX);
         } else if (add) {
             if (d->frag_len + add > d->frag_cap) {
-                uint32_t cap = d->frag_len + add + 65536;
-                uint8_t *p = realloc(d->frag, cap);
-                if (p) d->frag = p, d->frag_cap = cap;
+                uint32_t grow = d->frag_len + add + 65536;
+                uint8_t *p = realloc(d->frag, grow);
+                if (p) d->frag = p, d->frag_cap = grow;
             }
             if (d->frag && d->frag_len + add <= d->frag_cap) {
                 memcpy(d->frag + d->frag_len, head + skip, add);
@@ -343,6 +398,7 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
         hv_virtq_push(v, q, e, written);
         if (log) fprintf(stderr, "vtdec: q%d: fragment of %u bytes (%u of its parameters kept, %u so far), more to come\n",
                          q, len, add, d->frag_len);
+        free(head);
         return;
     }
     if (partial) {
@@ -359,9 +415,11 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
             handle_message(d, e, q, head, len, log);
         }
         d->frag_len = 0;
+        free(head);
         return;
     }
     handle_message(d, e, q, head, len, log);
+    free(head);
 }
 
 /* Logs every element's segments and the message it carries: the trace view of a request. */
