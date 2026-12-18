@@ -716,9 +716,10 @@ struct SessionView: View {
     /// kernels from macOS 15 on do not. The Unlock setting stores the password in this
     /// device's Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it
     /// passes, types the password into the password box the login screen keeps the focus
-    /// in, and presses Return. Both are per boot, so a fresh boot asks again; the small
-    /// delay lets the login screen put the password box up before anything is typed.
-    /// Without the setting, nothing watches for anything.
+    /// in, and presses Return. Both are per boot, so a fresh boot asks again. The Face ID
+    /// prompt is a system sheet — Henge goes inactive under it and the session pauses the
+    /// Mac (InstantResume), so the typing waits for the Mac to run on as the sheet
+    /// closes. Without the setting, nothing watches for anything.
     @State private var lockEventsSeen: UInt32 = 0
     /// The login-screen latch has already asked this boot: a later sample or walk must
     /// not ask a second time.
@@ -774,7 +775,6 @@ struct SessionView: View {
                 waited += 0.25
             }
         }
-        try? await Task.sleep(for: .milliseconds(1500))
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
         let context = LAContext()
         var error: NSError?
@@ -786,7 +786,17 @@ struct SessionView: View {
         do {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                       localizedReason: "Unlock \(mac.name)")
-            guard ok, !Task.isCancelled, state == 1, !closing else { return }
+            guard ok, !Task.isCancelled, !closing else { return }
+            // Face ID's prompt is a system sheet: Henge goes inactive under it and the
+            // session pauses the Mac (`InstantResume.pause`), then runs it on as the sheet
+            // closes (`cameBack`). Wait for the Mac to run again — typed into a paused
+            // Mac, the password went nowhere.
+            var back = 0.0
+            while !Task.isCancelled, !closing, back < 10, scenePhase != .active || state != 1 {
+                try? await Task.sleep(for: .milliseconds(100))
+                back += 0.1
+            }
+            guard !Task.isCancelled, state == 1, !closing else { return }
             HengeLog.log("input", "biometric unlock: typing the password into the login screen")
             await Keys.typeSlowly(password)
             Keys.type("\n")

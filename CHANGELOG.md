@@ -83,6 +83,12 @@ Every change keeps its original author in the git history.
   whose screen the app cannot read still asks.
 - A latch on `loginwindow` was tried instead and came too late: that process only shows
   after signing in by hand, so `loginwindow` stays out of the engine.
+- The 1.5 s settle after the picture is gone: the lit share already ends at the login
+  window, and the Face ID prompt came up a little late behind it.
+- The password is typed again after Face ID succeeds: the prompt is a system sheet, so
+  Henge goes inactive under it and the session pauses the Mac (`InstantResume.pause`);
+  the ask still checked `state == 1` afterwards and dropped the typing. It now waits for
+  the Mac to run on as the sheet closes (`cameBack`), then types (`ios/Henge/SessionView.swift`).
 
 ### A tab switch changes the page at zero: the page leaving fades to nothing, then the next arrives
 - A tab switch crossfaded the two pages: the leaving page and the arriving one were both in
