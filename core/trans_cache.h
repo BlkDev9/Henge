@@ -28,7 +28,7 @@
    emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 6u
+#define HV_TRANS_CACHE_VERSION 7u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -40,9 +40,11 @@
    entry's `used` bit (rec[37]) being written and read, and hv_trans_cache_hash hashing eight bytes
    a round instead of one: a version 5 file's hashes are values this build would never compute, and
    replaying one would refuse every plan (a cache that is silently empty is worse than one that is
-   made again). hv_translate_emitter_stamp (core/translate.c) is part of the fingerprint as well, so
+   made again). Version 7 is the bump that follows the TLB moving in HvCpu (the timer registers
+   take the space before it, core/cpu.h): a version 6 plan's TLB offsets (put_tlb_slot) name the
+   old layout. hv_translate_emitter_stamp (core/translate.c) is part of the fingerprint as well, so
    a change to the emitter refuses the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-6"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-7"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container. */
 #define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */

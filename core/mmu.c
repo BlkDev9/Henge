@@ -360,8 +360,10 @@ int hv_wc_on;
 int hv_wc_gate;
 void hv_wc_gate_set(int on) { hv_wc_gate = on != 0; }
 
-/* One lookup, without its window: the walk cache, else the tables (and an insert into the cache
-   when the walk succeeded). hv_mmu_walk and walk_fill put it inside theirs. */
+/* One lookup: the walk cache, else the tables (and an insert into the cache when the walk
+   succeeded). Only a walk that reads the tables and inserts opens the window; a walk the cache
+   answers inserts nothing and fills nothing, so it has no window to open (and no atomics on its
+   path). walk_fill brackets the lookup and the TLB fill in its own; windows nest (walk_depth). */
 static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     if (hv_wc_on && (hv_wc_gate || cpu->wc_armed) && cpu->m && (cpu->sctlr_el1 & 1)) {
         const HvWalkCacheEntry *e = wc_find(cpu, va, acc);
@@ -370,8 +372,10 @@ static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *o
             wc_hit(cpu, e, wc_va(cpu, va, acc), acc, el, out);
             return;
         }
+        walk_begin(cpu, va);
         walk_page_tables(cpu, va, acc, el, out);
         if (!out->fsc) wc_insert(cpu, va, acc, out);
+        walk_end(cpu);
         return;
     }
     walk_page_tables(cpu, va, acc, el, out);
@@ -382,13 +386,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
        dependent descriptor reads (each one looking its address up in m->ram). What the walk
        reads of the registers is in the key, so a change to them misses by itself; only the page
        tables need the drops above. */
-    if (hv_wc_on && (hv_wc_gate || cpu->wc_armed) && cpu->m && (cpu->sctlr_el1 & 1)) {
-        walk_begin(cpu, va);
-        walk_lookup(cpu, va, acc, el, out);
-        walk_end(cpu);
-        return;
-    }
-    walk_page_tables(cpu, va, acc, el, out);
+    walk_lookup(cpu, va, acc, el, out);
 }
 
 int hv_tlb_tmajor;
@@ -429,6 +427,8 @@ static void ijc_clear(HvCpu *cpu, int kernel) {
 static int current_asid(HvCpu *cpu) {
     return (cpu->tcr_el1 >> 22) & 1 ? -1 : (int)(cpu->ttbr0_el1 >> 48);
 }
+
+int hv_tlb_current_asid(HvCpu *cpu) { return current_asid(cpu); }
 
 /* ---- the (user id, page) set ---- */
 
@@ -1122,8 +1122,9 @@ static void walk_end(HvCpu *cpu) {
 /* The TLB-miss paths' one window: the lookup and, when it mapped, the fill. The window has to
    span the fill: a remote TLBI (hv_tlbi_drop_remote_va) reads walk_seq to know no fill from the
    old tables raced its drop, and the fill's install is what that is about — a window that closed
-   between the walk and the fill would let a stale install survive the drop. Callers that do not
-   fill take hv_mmu_walk's own window instead, so no walk is bracketed twice. */
+   between the walk and the fill would let a stale install survive the drop. A caller that does
+   not fill opens its window in walk_lookup, only where the walk reads the tables; the windows
+   nest (walk_depth), so no walk is bracketed twice. */
 static void walk_fill(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     walk_begin(cpu, va);
     walk_lookup(cpu, va, acc, el, out);

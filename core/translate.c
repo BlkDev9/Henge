@@ -1166,9 +1166,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
+    /* Writeback forms change their base, and the retry recomputes it, so those and vector forms
+       go straight to the helper. RMW forms (atomics, CAS, the CAS behind an exclusive) keep a
+       fixed base and access, so a refill retries them like a plain load or store. */
+    int can_refill = !vec_kind && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
@@ -1488,7 +1489,8 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     }
     if (!imm_form && reg == SR(3, 0, 1, 0, 0)) {
-        /* SCTLR_EL1 writes usually only flip PAC enables (EnIA/IB/DA/DB); only M/WXN/E0E/EE need the helper. */
+        /* SCTLR_EL1 writes usually only flip PAC enables (EnIA/IB/DA/DB); only M/DZE/WXN/E0E/EE/UCI
+           need the helper (the block flags and the TLB depend on them). */
         int rt = insn & 0x1f;
         uint32_t used = (rt < 31 && !is_stolen(rt)) ? (1u << rt) : 0;
         uint8_t s[3];
@@ -1504,8 +1506,8 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0x927af800u | (uint32_t)V << 5 | V);             /* and V, V, #~0x20 */
         put(e, LDR_X(C, 28, HV_CPU_SCTLR_EL1));
         put(e, 0xca000000u | (uint32_t)V << 16 | (uint32_t)C << 5 | C); /* eor C, C, V */
-        put(e, 0xd2800020u | M);                                /* movz M, #1 */
-        put(e, 0xf2a06100u | M);                                /* movk M, #0x0308, lsl #16 */
+        put(e, 0xd2880020u | M);                                /* movz M, #0x4001: M, DZE */
+        put(e, 0xf2a0e100u | M);                                /* movk M, #0x0708, lsl #16: WXN, E0E, EE, UCI */
         put(e, 0x8a000000u | (uint32_t)M << 16 | (uint32_t)C << 5 | C); /* and C, C, M */
         put(e, CBNZ_X(C));
         put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn, .nrestore = 3, .restore = {V, C, M}});
@@ -1594,10 +1596,66 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
    helper when they are off. */
 #define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull
 #define COMMPAGE_TIMEBASE_TYPE   0xfffffc090ull
-static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) {
+static int counter_type(void) {
     static int type = -1;
     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
-    if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
+    return type;
+}
+
+/* The host's counter into r (r is neither x6 nor x7; x6 is the literal's pointer). 0 when the
+   commpage names no counter (type 0: the kernel's own path). */
+static int put_counter(Emit *e, int r) {
+    int type = counter_type();
+    if (type == 0) return 0;
+    if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
+    put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
+    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+    put(e, LDR_X(6, 6, 0));
+    put(e, ADD_LSL(r, r, 6, 0));
+    return 1;
+}
+
+/* MRS of the generic timer's registers at EL1, the arithmetic read_reg does (sysreg.c): the
+   control's ISTATUS (bit 2) is set when enabled and now >= cval, TVAL is cval - now (32 bits),
+   and CVAL is the compare value itself. The host's counter is read inline (put_counter). */
+static int translate_timer_read(Emit *e, uint32_t reg, int rt) {
+    if (rt == 31) return 1;
+    int r = is_stolen(rt) ? 15 : rt; /* r is neither x6 nor x7 */
+    if (!put_counter(e, r)) return 0;
+    int physical = reg == SR(3, 3, 14, 2, 0) || reg == SR(3, 3, 14, 2, 1) || reg == SR(3, 3, 14, 2, 2);
+    int ctl = reg == SR(3, 3, 14, 3, 1) || reg == SR(3, 3, 14, 2, 1);
+    int tval = reg == SR(3, 3, 14, 3, 0) || reg == SR(3, 3, 14, 2, 0);
+    if (tval) {
+        put(e, LDR_X(6, 28, physical ? HV_CPU_CNTP_CVAL : HV_CPU_CNTV_CVAL));
+        put(e, SUB_X(r, 6, r));                                    /* cval - now */
+        if (!physical) {
+            put(e, LDR_X(7, 28, HV_CPU_CNTVOFF));
+            put(e, ADD_LSL(r, r, 7, 0));                           /* + cntvoff: cval - CNTVCT */
+        }
+        put(e, UBFM_X(r, r, 0, 31));                               /* the 32-bit write zero-extends */
+    } else if (ctl) {
+        if (!physical) {
+            put(e, LDR_X(7, 28, HV_CPU_CNTVOFF));
+            put(e, SUB_X(r, r, 7));                                   /* the virtual counter */
+        }
+        put(e, LDR_X(6, 28, physical ? HV_CPU_CNTP_CTL : HV_CPU_CNTV_CTL));
+        put(e, UBFM_X(6, 6, 0, 1));                                /* ctl & 3 */
+        put(e, LDR_X(7, 28, physical ? HV_CPU_CNTP_CVAL : HV_CPU_CNTV_CVAL));
+        put(e, 0xeb000000u | 7u << 16 | (uint32_t)r << 5 | 31u);      /* subs xzr, now, cval */
+        put(e, 0x9a9f37e0u | 7);                                    /* cset x7, hs */
+        put(e, 0x8a000000u | 6u << 16 | 7u << 5 | 7);                 /* and x7, x7, x6: enabled too */
+        put(e, UBFM_X(7, 7, 62, 61));                               /* lsl x7, x7, #2 */
+        put(e, 0xaa000000u | 7u << 16 | 6u << 5 | 6);                 /* orr x6, x6, x7 */
+        put(e, MOV_X(r, 6));
+    } else {
+        put(e, LDR_X(r, 28, physical ? HV_CPU_CNTP_CVAL : HV_CPU_CNTV_CVAL));
+    }
+    if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
+    return 1;
+}
+
+static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) {
+    if (counter_type() == 0) return 0; /* the kernel's own path: leave it to the helper */
     int rt = insn & 0x1f;
     if (rt == 31) return 1;
     if (!(e->flags & HV_BLOCK_EL1)) {
@@ -1608,11 +1666,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     uint32_t slow = e->nool - 1;
     int el0 = !(e->flags & HV_BLOCK_EL1);
     int r = is_stolen(rt) ? 15 : rt;
-    if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
-    put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
-    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
-    put(e, LDR_X(6, 6, 0));
-    put(e, ADD_LSL(r, r, 6, 0));
+    put_counter(e, r);
     if (!physical) {
         put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
         put(e, SUB_X(r, r, 6));
@@ -1635,6 +1689,13 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     case SR(3, 3, 14, 0, 5): /* CNTPCTSS_EL0 */
         if (!read) return 0;
         return translate_counter(e, insn, pc, reg == SR(3, 3, 14, 0, 1) || reg == SR(3, 3, 14, 0, 5));
+    case SR(3, 3, 14, 3, 0): /* CNTV_TVAL_EL0 */
+    case SR(3, 3, 14, 3, 1): /* CNTV_CTL_EL0 */
+    case SR(3, 3, 14, 2, 0): /* CNTP_TVAL_EL0 */
+    case SR(3, 3, 14, 2, 1): /* CNTP_CTL_EL0 */
+    case SR(3, 3, 14, 2, 2): /* CNTP_CVAL_EL0 */
+        if (!read || !el1) return 0; /* writes and EL0 leave them to the helper */
+        return translate_timer_read(e, reg, rt);
     case SR(3, 3, 4, 2, 0): /* NZCV */
         put_native_sysreg(e, insn, read);
         return 1;
@@ -1952,12 +2013,16 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
            those still go to the helper. */
         int dc_zva = op1 == 3 && crm == 4 && op2 == 1;
         int at = crm == 8 || crm == 9;
-        if (crn == 7 && crm != 1 && crm != 5 && !dc_zva && !at) return 0;
-        if (dc_zva && !e->slow_mem && host_zva_is_64()) {
+        /* At EL0, DC ZVA needs SCTLR_EL1.DZE and the other cache maintenance needs UCI: when
+           either is off, the helper raises the undefined instruction the guest takes. */
+        int zva_ok = (e->flags & HV_BLOCK_EL1) || (e->flags & HV_BLOCK_DZE);
+        int cm_ok = (e->flags & HV_BLOCK_EL1) || (e->flags & HV_BLOCK_UCI);
+        if (crn == 7 && cm_ok && crm != 1 && crm != 5 && !dc_zva && !at) return 0;
+        if (dc_zva && zva_ok && !e->slow_mem && host_zva_is_64()) {
             translate_dc_zva(e, insn, pc);
             return 0;
         }
-        if (crn == 7 && op1 == 3 && crm == 5 && op2 == 1 && !hv_ic_ivau_drops()) return 0; /* IC IVAU: nothing to do, see there */
+        if (crn == 7 && cm_ok && op1 == 3 && crm == 5 && op2 == 1 && !hv_ic_ivau_drops()) return 0; /* IC IVAU: nothing to do, see there */
         if (crn == 7 && op1 == 3 && crm == 5 && op2 == 1 && (e->flags & HV_BLOCK_EL1) && !e->slow_mem && e->m->main_ram) {
             translate_ic_ivau(e, insn, pc);
             return 0;
@@ -1992,14 +2057,14 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     }
     case HV_INSN_WAIT:
-        if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1) put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET */
-        else { /* WFE: waiting for another CPU; the helper waits for the monitored word, then the block goes on */
-            put_helper(e, pc, insn, HV_OP_WFE);
-            if (e->no_ijc) put_exit(e, pc + 4);
-            else put_branch_exit(e, pc + 4, 0); /* checks exit_req: the wait may have ended for a request */
+        if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1) {
+            put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET: the helper always leaves the block */
             return 1;
         }
-        put_exit(e, pc + 4);
+        /* WFE: waiting for another CPU; the helper waits for the monitored word, then the block goes on */
+        put_helper(e, pc, insn, HV_OP_WFE);
+        if (e->no_ijc) put_exit(e, pc + 4);
+        else put_branch_exit(e, pc + 4, 0); /* checks exit_req: the wait may have ended for a request */
         return 1;
     case HV_INSN_EXCEPTION:
         put_helper(e, pc, insn, HV_OP_EXCEPTION);
@@ -2109,8 +2174,9 @@ static int group_op(const HvMemOp *op) {
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
+    if (e->nogroup) return; /* no group is consulted: gid is not read */
     memset(e->gid, -1, sizeof e->gid);
-    if (e->nogroup || e->slow_mem) return;
+    if (e->slow_mem) return;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
@@ -2396,6 +2462,11 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
+    /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
+       verified handler site, decided per boot from the guest's code and policy) chose it, and a
+       replay does not ask again. */
+    for (uint32_t k = 0; k + 1 < e->npool; k++)
+        if ((e->pool[k + 1] >> 32) == HV_OP_COMPAT) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
     uint64_t values[HV_TRANS_CACHE_MAX_POOL];
     for (uint32_t k = 0; k < e->npool; k++) {

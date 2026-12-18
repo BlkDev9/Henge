@@ -641,6 +641,8 @@ static uint32_t block_flags(HvCpu *cpu) {
     if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
+    if ((cpu->sctlr_el1 >> 14) & 1) flags |= HV_BLOCK_DZE;
+    if ((cpu->sctlr_el1 >> 26) & 1) flags |= HV_BLOCK_UCI;
     return flags;
 }
 
