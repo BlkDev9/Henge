@@ -222,6 +222,8 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
     if (!avcc) return fail(err, errlen, "out of memory");
     size_t navcc = 0, npic = 0, at = 0, start = 0, size = 0;
     int first_type = -1;
+    const uint8_t *first = NULL; /* the first NAL unit of the picture: its bytes, for the log */
+    size_t first_len = 0;
     PsSet now;
     memset(&now, 0, sizeof now);
     while (next_nal(au, len, &at, &start, &size)) {
@@ -246,7 +248,11 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         avcc[navcc++] = (uint8_t)size;
         memcpy(avcc + navcc, p, size);
         navcc += size;
-        if (first_type < 0) first_type = type; /* what the frame is: 19/20/21 an IDR, 1 a P frame */
+        if (first_type < 0) {
+            first_type = type; /* what the frame is: 19/20/21 an IDR, 1 a P frame */
+            first = p;
+            first_len = size;
+        }
         npic++;
     }
     if (!npic) {
@@ -341,10 +347,23 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
     pthread_mutex_destroy(&w.mu);
     if (status != noErr || !pb) {
         if (pb) CVPixelBufferRelease(pb);
-        /* the sample's NAL count and its first NAL's type: 19/20/21 an IDR frame, 1 a P frame
-           (a P frame with no reference of its own is kVTVideoDecoderReferenceMissingErr) */
-        return fail(err, errlen, "decoder returned %d (%zu NAL units, the first type %d)", (int)status, npic,
-                    first_type);
+        /* the sample's NAL count, its first NAL's type and the first bytes of that NAL: 19/20/21
+           an IDR frame, 1 a P frame (a P frame with no reference of its own is
+           kVTVideoDecoderReferenceMissingErr); the bytes say what the slice names — a bad
+           picture names a PPS or a size the format description's parameter sets do not have.
+           HEVC also says the NAL header's TemporalId and the sub-layers its SPS names: a
+           TSA picture of a sub-layer past them is what the wallpaper's failed frames are. */
+        char head[3 * 8 + 1];
+        size_t n = first_len < 8 ? first_len : 8, at = 0;
+        for (size_t i = 0; i < n; i++)
+            at += (size_t)snprintf(head + at, sizeof head - at, i ? " %02x" : "%02x", first[i]);
+        char tid[80] = "";
+        if (codec == HV_VTDEC_HEVC && first_len >= 2 && (s->ps.have & (1u << PS_SPS)) &&
+            s->ps.len[PS_SPS] >= 3)
+            snprintf(tid, sizeof tid, "; its TemporalId %d, of the SPS's %u sub-layers",
+                     (int)(first[1] & 7) - 1, (unsigned)((s->ps.data[PS_SPS][2] >> 1) & 7) + 1);
+        return fail(err, errlen, "decoder returned %d (%zu NAL units, the first type %d, its first bytes %s%s)",
+                    (int)status, npic, first_type, n ? head : "-", tid);
     }
 
     if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {

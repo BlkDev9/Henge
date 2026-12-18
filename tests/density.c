@@ -90,6 +90,9 @@ int main(int argc, char **argv) {
            (unsigned long long)insns, (double)insns / blocks, (unsigned long long)failed);
     printf("host words per guest instruction: hot %.2f  cold %.2f  pool %.2f  total %.2f\n", hot / insns, cold / insns,
            pool / insns, (hot + cold + pool) / insns);
+    printf("out-of-line words per guest instruction: exit stubs %.2f  sysreg %.2f  TLB-miss slow paths %.2f  groups %.2f\n",
+           (double)t->words_ool_kind[0] / insns, (double)t->words_ool_kind[1] / insns,
+           (double)t->words_ool_kind[2] / insns, (double)t->words_ool_kind[4] / insns);
     printf("%-11s %9s %6s %10s\n", "kind", "insns", "share", "hot w/insn");
     for (int k = 0; k < 16; k++)
         if (t->kind_insns[k])

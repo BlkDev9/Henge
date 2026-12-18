@@ -313,6 +313,12 @@ static NSUInteger pixel_bytes(MTLPixelFormat f) {
     case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
     case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
     case MTLPixelFormatBGR10A2Unorm: return 4;
+    /* The extended-range formats (macOS 27's EDR surfaces): 554/555 are 32 bits (three 10-bit channels), 552/553
+       64 bits (four 10-bit channels). Unknown here (0) meant their row alignment was never checked, Metal refused
+       the linear texture with nil and every plane fell to the host copy ("format 552 on plane 0 cannot sit on its
+       pages"). */
+    case MTLPixelFormatBGR10_XR: case MTLPixelFormatBGR10_XR_sRGB: return 4;
+    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB: return 8;
     case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
     case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float: return 8;
     case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float: return 16;
@@ -367,6 +373,42 @@ static BOOL linear_rows_aligned(id<MTLDevice> device, MTLTextureDescriptor *t, u
    they have none). */
 static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
     return linear_rows_fit(t, offset, row, length) && linear_rows_aligned(device, t, offset, row);
+}
+
+/* A private texture whose rows are a copy of the guest's own bytes: the layout page:toGuest: copies by is kept in
+   tex_layout, and rows_from names the buffer the rows came from (see makeLinearTexture and makeMappedTexture).
+   Used where the guest's row stride is not one this host's Metal takes for a linear texture (linear_rows_aligned):
+   the rows travel in before the GPU reads them and back out when the guest asks for what it drew, as a heap's or a
+   private texture's bytes already do. That is cheaper than a host IOSurface copy, which is rewritten whole every
+   time the guest's pixels change (sync_iosurface) and read back as "a texture with no memory behind it". */
+static BOOL rows_private_copy(id<MTLDevice> device, HvObject *o, MTLTextureDescriptor *t, id<MTLBuffer> from,
+                              uint64_t off, uint64_t row, NSUInteger length, NSHashTable *copied, uint64_t writes) {
+    if (!device || !o || !t || !from || !length || t.sampleCount > 1 || t.mipmapLevelCount > 1 ||
+        t.textureType != MTLTextureType2D || t.depth > 1 || !linear_rows_whole(t, off, row, length))
+        return NO;
+    MTLTextureDescriptor *m = [t copy];
+    m.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:m];
+    if (!tex) return NO;
+    uint8_t *layout = calloc(1, 36);
+    if (!layout) return NO;
+    uint32_t tw = (uint32_t)m.width, th = (uint32_t)m.height, one = 1;
+    o->object = tex;
+    o->tex_mips = 1, o->tex_slices = 1, o->tex_base = 0, o->tex_stride = 0, o->tex_block_h = 0;
+    o->tex_layout = layout;
+    memcpy(layout, &off, 8);                     /* first row in the buffer */
+    memcpy(layout + 0x10, &row, 8);              /* the guest's row stride */
+    memcpy(layout + 0x18, &tw, 4);
+    memcpy(layout + 0x1c, &th, 4);
+    memcpy(layout + 0x20, &one, 4);              /* one image */
+    o->rows_from = from;
+    o->length = length;
+    o->guest_backed = YES;
+    o->host_valid = NO;
+    o->copied_rows = YES;
+    o->rows_written = writes;
+    [copied addObject:o];
+    return YES;
 }
 
 static double now_seconds(void) {
@@ -1913,6 +1955,19 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
             if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: %lux%lu format %lu on plane %u, on its pages at %llu, rows of %llu\n",
                                     h.mapping, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, plane,
                                     (unsigned long long)at_plane, (unsigned long long)surface->plane_row[plane]);
+            if (!plane) mapped_textures[@(h.mapping)] = o->object;
+            return;
+        }
+        /* The plane's rows fit the surface's pages but not this host's row alignment (linear_rows_aligned: the guest
+           lays them on its 16-byte alignment): a private texture of the plane's own, with the rows copied in and out
+           around the GPU's work (rows_private_copy, page:toGuest:) instead of a host IOSurface copied whole on every
+           change (newIOSurface, sync_iosurface). */
+        if (plane_bytes(surface, plane) && rows_private_copy(device, o, t, pages, at_plane, surface->plane_row[plane],
+                                                             pages.length, copied, guest_writes)) {
+            static int told_plane;
+            if (told_plane++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: surface %llu: format %lu on plane %u, row %llu: rows on the guest's alignment, so a private copy\n",
+                        h.mapping, (unsigned long)t.pixelFormat, plane, (unsigned long long)surface->plane_row[plane]);
             if (!plane) mapped_textures[@(h.mapping)] = o->object;
             return;
         }

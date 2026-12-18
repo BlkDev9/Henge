@@ -6,6 +6,202 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The code-cache ring keeps the segments the guest is running, and a replayed block chains again
+- The ring took back the oldest segment outright (`hv_jit_evict_next`), so the scheduler's hot blocks,
+  translated at boot, came round and out every lap while they still ran: a macOS 27 boot fills the
+  1.5 GB region in about three minutes, and what was translated first was evicted first, hot or not.
+  The ring now takes back the least recently used segment kept. `hv_jit_use` marks the segment of a
+  block the guest entered (`HvJitRegion.seg_used` is the `evict_seq` it was last run at): the
+  dispatcher samples its own entries one in 32 (`HvPerCpu.use_mark`), and `fast_resume` and
+  `ijc_resolve` mark every block they enter without it. What runs in a segment while the writer is
+  still filling it does not keep it (`seg_map` maps each ring slot to its physical segment,
+  `fill_seg` is the one being filled), so a cold segment that was filled and nothing ran in since
+  stays the coldest. When the oldest slot's segment is in use, the coldest kept segment trades
+  slots with it (`seg_map`): the writer fills the cold one now and the hot one comes round again
+  later. All used alike (or never used), the oldest is taken back as before, so FIFO is the
+  fallback (`host/jit_region.c`, `host/jit_region.h`, `core/dispatch.c`, `core/mmu.c`). The stats
+  line gains `%llu moved` beside `rushed` (`HvJitRegion.evict_moved`), the count of evictions that
+  took a colder segment than the oldest.
+- A block placed from the cache had no exit chained again: `henge.log` (2026-12-18, macOS 27) showed
+  `entries 17.92M/s: chain fill 100%` and `ijc fills 17916K/s`, every entry of the scheduler's blocks
+  a dispatcher round trip. A replayed plan's sites carry no cross-page addend (nothing in the file is
+  a host address), and the slot they are handed was another exit's before: after a flush the slot
+  arrays are not cleared (`hv_flush_blocks` restarts `nslots` at 0), and `evict_drain` kept
+  `slot_xa`. `chain()`'s addend check (`host - page != xa`) almost never matched, so every exit of a
+  replayed block went to its stub and the dispatcher for ever. `hv_translate_place` now gives each
+  site its slot's addend again (0 when the target is in the block's own page, else `cross_addend`
+  looked up now), `evict_drain` clears `slot_xa` when it frees a slot, and `hv_translate_replay`
+  clears the slots it takes (`m->slots`, `slot_tseg`, `slot_xpa`), which a flush can leave stale
+  (`core/translate.c`, `core/dispatch.c`). `cross_addend` takes `(m, flags, target)`, so the emitter
+  and placement share it.
+- Flat plans (`HV_K2`) were never recorded at all: `plan_counts_ok` required `pool_at <= ncold`, and
+  a flat plan keeps its pool inside its hot words (`ncold` 0), so `hv_trans_cache_add_plan` refused
+  every one and the cache stayed empty with the knob on. It now allows `pool_at <= flat ? nhot :
+  ncold` (`core/trans_cache.c`).
+- The hoisted loop exit's asked path (`put_hoisted_check`: `exit_req` was set) wrote two full exits
+  to the dispatcher out of line, 11 words and 2 pool literals, per backward conditional branch. It
+  now re-tests the condition with one branch and jumps to the two exits the block already has (the
+  fall-through exit at `pc + 4` and the out-of-line taken one, whose slow code checks `exit_req`
+  itself and leaves with the target it holds), 3 words: 8 words and 2 pool literals fewer per
+  backward conditional branch. `put_branch_exit` records where its slow code starts (`Emit.exit_at`,
+  `exit_at_cold`), `put_ool` carries the asked path's B to patch (`Ool.ask`), and `ask_jump` links
+  it (`core/translate.c`). With superblocks on the block goes on past the branch and nothing leaves
+  at `pc + 4`, so that case still writes the exit to the dispatcher there.
+  `HV_TRANS_CACHE_VERSION` is 8 (`henge-trans-8`), so a version 7 file is made again with the
+  smaller shape (`core/trans_cache.h`).
+- `build/density` now prints the out-of-line words by kind (`exit stubs`, `sysreg`, `TLB-miss slow
+  paths`, `groups`): on the build Mac `/bin/ls` is 11.38 -> 11.22 words per guest instruction and
+  `/usr/lib/dyld` 11.76 -> 11.66 with the smaller asked path. That is 1.4% and 0.9% less emitted
+  code, not a change that holds the scheduler's hot set by itself: the inline TLB check and the
+  per-memory-access slow paths (with their `HvHelperInfo`) are most of what is left, after the exit
+  stubs.
+- `tests/test_jit.c`: `test_evict_uses` (the coldest segment is taken back, the ring slots swap, the
+  writer is handed the cold segment's memory, the fill segment is not marked) and
+  `test_replayed_chain` (the loop program's plans are recorded, the JIT region flushed, a stale
+  addend left in the slots, the block replayed, and its exits chain again -- it fails with the
+  placement's addend loop removed). Verified on the build Mac: `make build/test_jit build/test_mem
+  build/test_mmu build/test_exc build/test_trans_cache build/test_classify build/test_operands
+  build/test_jit_region build/test_devices build/test_shutdown build/test_proc_scan
+  build/test_platform build/test_dt_fixup build/test_legacy_vmm build/density build/pvg_metal.o`
+  and every one passed (`test_jit` 0 failures, also under `HV_K2`, `HV_SUPERBLOCKS`,
+  `HV_HOIST_CHECK=0`, `HV_REVIVE`, `HV_JIT_SPLIT` and `HV_GROUPS`; `test_devices` 520 checks,
+  `test_mmu` 271, `test_exc` 100). Not run on a device: the next `henge.log`'s `moved` count,
+  `chained/s` and `chain fill %` are what say whether the swaps happen and whether a replayed
+  block's exits chain.
+
+### The tall menu bar follows every notched model, and the display's corners are the device's
+- The taller menu bar and Dynamic Island worked on a Mac17,13 identity only: macOS finds the
+  cut-out in the panel description its own DisplayID names, and `hv_platform_model_display_id`
+  published an ID for Mac17,13 (`0xa06e`), Mac17,3 and Mac14,2 (`0xa052`) only -- every
+  other model (the 14- and 16-inch Pros, the 15-inch Airs) had none, so its panel description
+  was never matched. Every notched model now publishes its panel's ID, the 14-inch panels the
+  higher of a pair: `0xa04e`/`0xa04d` for the 14- and 16-inch PROLED XDR panels
+  (Mac14,5/14,9 and Mac14,6/14,10), `0xa052`/`0xa051` for the 13.6- and 15-inch Liquid
+  Retina ones (Mac14,2/Mac17,3 and Mac14,15/Mac17,4), `0xa06e` for Mac17,13; the Neo, the
+  13-inch Pro and the desktops keep none (`devices/platform.c`, `tests/test_platform.c`).
+- `/product`'s `artwork-device-subtype` is the value the model's real tree names: the
+  panel's native height, except the 13.6-inch Airs' `1665` (Mac14,2 and Mac17,3 -- a pixel
+  past their panels' 1664), not the panel's `1664`
+  (`hv_platform_model_artwork` in `devices/platform.c`, `host/dt_fixup.c`,
+  `tests/test_dt_fixup.c`). The other display identity values were checked against the real
+  trees in the macOS 27.2 restore image (DeviceTree.j413ap/j714sap/j714cap/j716sap/
+  j716cap/j813ap/j815ap): `partially-occluded-display = 1`, `artwork-scale-factor = 2`,
+  and `front-cam-offset-from-center` is the same 20-byte blob on every tree that carries
+  it.
+- The display's corner radius is now the device's own screen corner: the set up command
+  writes the host's `Device.screenCornerRadius` (points) into every Mac tree's
+  `/chosen/display-corner-radius` (a u32, 0 on Apple's own trees: square corners) and the
+  iPhone-shaped `/product/display-corner-radius` (`{radius, 1}`), so the guest's display
+  corners match the device the Mac is shown in
+  (`hv_dt_fixup_set_display_corner` in `host/dt_fixup.c`/`host/dt_fixup.h`,
+  `henge_vm_set_display_corner` in `ios/Henge/Native/henge-vm.c`/`.h`,
+  `SessionView.swift`; `HvVmConfig.display_corner` in `host/vm.h`/`host/vm.c`). The
+  corner radius is independent of the per-Mac display identity switch.
+- `tests/test_dt_fixup.c` covers the per-model display identity values (the 14-inch
+  Pro's 1964 and the 13.6-inch Air's 1665 among them), the corner rewrite and its
+  one-shot reset; `tests/test_platform.c` covers each panel's DisplayID and artwork
+  value. Verified on the build Mac: `make build/test_dt_fixup build/test_platform
+  build/test_pvg_mapper` and all three pass, and the iOS Swift typechecks with the
+  iphonesimulator SDK. Not booted in a guest: the next macOS boot is what shows the
+  tall bar for a 14-inch Pro (or Air) identity and the rounded screen corners.
+
+### The video decoder's frames the guest sends ahead wait in order, and a failed frame says its slice
+- The guest's VideoToolbox answers each `dfrm` before the frame is done, so it may send the next
+  frame while the one before still waits for its buffer (`Dbuf`): the device kept one sample
+  buffer and one frame per session, and the newer `dfrm` overwrote the one in flight (so the
+  frame whose buffer was lent was decoded in the newer frame's name: a P frame as the first
+  picture of its session fails with `kVTVideoDecoderBadDataErr`, and every frame after it does
+  too). Each session now keeps the frames behind the one whose buffer is out, in order, 8 of them,
+  asks for the next buffer once the frame before it is answered, and fails a frame past them at
+  once (`Demt` with `kVTVideoDecoderBadDataErr`, no buffer). `tests/test_vtdec.c` checks two
+  frames sent ahead: one `Dbuf`, then the second frame's own request after the first frame's
+  answer, in its own frame's name (`devices/vtdec.h`, `devices/vtdec_wire.c`).
+- The 1 MB log of the video decoder device (`HV_VTDEC_LOG`) with the guest's 4K HEVC wallpaper
+  (macOS 27 guest) showed the host's
+  hardware decoder decode its first frame — the IDR, 307,489 bytes of access unit, 82,116 of
+  82,123 sampled pixels lit — and fail every frame after it with -12909
+  (`kVTVideoDecoderBadDataErr`, 1 NAL unit, the first type 3: a TSA picture), and the two
+  smaller HEVC streams (400x258, 512x512) fail from their first frame. What the slice names was
+  not in the log: a failed decode now says the first picture NAL's first bytes (8 of them, hex),
+  so the next log says whether the picture names a PPS or a size the format description's
+  parameter sets do not have (`devices/vtdec_decode.c`, `docs/architecture.md`).
+- The re-pasted log's HEVC wallpaper stream names 5 temporal sub-layers in its SPS
+  (`sps_max_sub_layers_minus1` 4, `temporal_id_nesting_flag` 0) and 5 in its `hvcC`, yet its
+  TSA pictures carry TemporalId 5 (`06 06`, `nuh_temporal_id_plus1` 6; its other TSA pictures
+  carry TemporalId 3, `06 04`) — a sub-layer the SPS does not name — and every frame the log
+  shows failing is a TSA picture (1 NAL unit, the first type 3). The device now puts a HEVC NAL
+  unit whose TemporalId is past the record SPS's sub-layers at the highest it names (TID 4), and
+  a failed decode says the NAL header's TemporalId and the SPS's sub-layer count. Not yet seen
+  on the iPad: the next log says whether the clamp is what the hardware decoder refused
+  (`devices/vtdec_wire.c`, `devices/vtdec_decode.c`, `tests/test_vtdec.c`, `docs/architecture.md`).
+  `test_vtdec` checks the clamp (all pass on the build Mac), `test_devices` passes (520
+  checks), and the iOS arm64 objects of the three files compile.
+- `test_vtdec` (all pass on the build Mac, whose VideoToolbox encoder cannot open, so the
+  hardware round trip is skipped there) and `test_devices` (520 checks) pass; the iOS arm64
+  objects of the three files compile. Not run on the iPad: the next log's failed frames are what
+  say whether frames sent ahead were the failure.
+
+### A Mac's start and close fade without a blur, and the zoom runs faster on eases
+- The start and close blurred the picture into black in dark mode and blurred the session as it
+  came and went: the zoom's picture carried a 20-point blur, and the session's swap transition
+  (`MacSwapBlur`) a 16-point one — each smeared the picture in its last frames rather than
+  fading it. Both are plain fades now (`MacSwapFade`, no blur), and the whole flight is slicker
+  and faster on eases: the zoom 0.5 s → 0.32 s, the page's fade 0.12 s later → 0.08 s, the wash
+  0.25 s → 0.18 s, and the bounce is `.easeOut` (0.12 s give, 0.22 s rise) instead of springs
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### The SMBIOS identity is shown in the Mac's settings as text fields that take an edit
+- The identity the guest is given — its serial, board serial (MLB), model number, UUID and MAC,
+  generated from the machine identifier (or the software identity, when one is stored) — was only
+  ever printed to the log: the Mac's settings could not show the generated values and had no way to
+  set one by hand except the serial. The About This Mac card now carries a Machine Identity card
+  with a text field for each: it shows the value the Mac will report (the change, or the generated
+  identity) and takes an edit cut to the engine's own slot — serial 12, board serial 17, model
+  number 11, UUID 36, MAC 17 — and Revert clears every change (`ios/Henge/MacSettingsView.swift`,
+  `ios/Henge/Machines.swift`).
+- `devices/platform.c` (`hv_platform_generated`), `host/vm.c` (`parse_uuid`, the identity
+  overrides in `hv_vm_create`), `ios/Henge/Native/henge-vm.c` (`henge_vm_machine_identity` reads
+  the generated identity, `henge_vm_set_machine_identity` takes the changes).
+- `test_platform`, `test_devices` (520 checks) and `test_trans_cache` pass, and the Swift files
+  parse. No guest was booted here.
+
+### An eviction no longer holds the translation lock, and stops are bounded
+- The code cache's ring run on the phone (`henge.log`, 2026-12-18, macOS 27) showed the translation
+  lock waited on for 27.9% of a CPU while an eviction walked, and one visit of an eviction took
+  183.8 ms. The eviction's unchain held `tr_mu` across every 2 ms slice, so every publishing CPU
+  waited for the walk's cache misses; and a hurried eviction (the writer out of room) dropped the
+  deadline and finished the rest of the segment's chains in one stop. Now the visit's own lock is
+  `HvMachine.evict_mu` (the scan, the bucket and the prefetch run without the translation lock),
+  `evict_unchain` takes `tr_mu` only per slot for its stores and branch rewrites, re-checking the
+  slot's tag under it so a concurrent chain or invalidation leaves the newer chain alone, the alien
+  bitmap and tag updates are atomic, and a hurry drops only the gaps (the visits still slice, 2 ms
+  each). An eviction in flight (`evict_state` 1) no longer asks for stop_the_world, and a
+  translation that finds no room while it runs returns without decoding the block again
+  (`core/dispatch.c`, `core/machine.h`, `core/machine.c`). `tests/test_jit.c`'s sliced and
+  one-visit evictions must still leave the same tables.
+- Not run on a device: `make build/test_jit build/test_mmu build/test_exc build/test_mem
+  build/test_trans_cache` on the build Mac is the check here; the next `henge.log`'s `evictions`
+  and `translation lock` lines are what say whether the waits are gone.
+
+### The spill keeps the plans the arena's gate skips, and the XR formats sit on their pages
+- A plan `record_plan` did not put in the warm arena (the gate keeps half-full room for blocks that
+  came back) was written nowhere, so a block the code cache took back was decoded again. It is
+  appended to the spill directly now (`hv_trans_cache_spill_put`, under the cache's lock, built in
+  a thread-local buffer, synced every 256 records), so the spill's `written` count follows the
+  gate's skips as well as the arena's evictions (`core/trans_cache.c`, `core/trans_cache.h`,
+  `core/translate.c`). `tests/test_trans_cache.c` checks a plan put there that the arena never
+  held, the replay that finds it and the no-spill miss.
+- `pixel_bytes` did not know Metal's extended-range formats `BGRA10_XR`/`BGRA10_XR_sRGB` (552/553,
+  64 bits) and `BGR10_XR`/`BGR10_XR_sRGB` (554/555, 32 bits), the formats macOS 27's EDR surfaces
+  use: their row alignment was never checked, Metal returned nil for the linear view, and every
+  multi-plane surface plane fell to the host IOSurface copy ("surface N: format 5xx on plane 0 cannot
+  sit on its pages; host copy"). The planar path now also tries a private texture over the rows
+  (`rows_private_copy`: `tex_layout`, `rows_from` and `page:toGuest:`), as a one-plane surface on
+  guest-aligned rows already did, so the rows travel in and out around the GPU's work instead of
+  the host copy being rewritten on every change (`devices/pvg_metal.m`). Not run on a device:
+  `make build/pvg_metal.o` on the build Mac compiles it; the next log's `pvg-metal` lines are
+  what say whether the host copies are gone.
+
 ### Guest Tools is an app login item, not a background item, and its LaunchAgent is gone
 - General › Login Items listed Guest Tools as a background item (in App Background Activity,
   as an item from an unidentified developer), not as an app that opens at login: it ran from

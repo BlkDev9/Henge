@@ -1207,6 +1207,106 @@ static void test_final_length_keeps_command_line(void) {
     free(ram);
 }
 
+/* The display identity values follow the model's real tree: the 14-inch Pro's
+   artwork-device-subtype is 1964 (not the 13.6-inch Air's 1665), the Air's 1665, and a
+   model whose panel has no cut-out (the 13-inch Pro's Touch Bar panel) gains none. */
+static void test_display_identity_values(void) {
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro (14-inch, 2023)", "Mac14,9", "Apple M2 Pro", "J414sap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    const uint8_t *in = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 1964);
+    in = memmem(adt, sizeof adt, "partially-occluded-display", 26);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 1);
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    in = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 1665);
+    in = memmem(adt, sizeof adt, "partially-occluded-display", 26);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 1);
+    build_adt();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro (13-inch, M2, 2022)", "Mac14,7", "Apple M2", "J493ap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
+    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
+}
+
+/* A tree with the display's corner slots: /chosen's display-corner-radius (a u32, as every
+   Mac tree carries it, 0 on Apple's own trees) and the iPhone-shaped /product key (two
+   words: the radius and 1). */
+static void build_adt_corner(void) {
+    static const uint8_t old[8] = {55, 0, 0, 0, 1, 0, 0, 0};
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);                       /* root: model */
+    a_u32(2);                       /* two children: product and chosen */
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(3);                       /* product: name, product-name, the display corner */
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    a_prop("display-corner-radius", (const char *)old, 8);
+    a_u32(2);                       /* chosen: its name, the display corner */
+    a_u32(0);
+    a_prop("name", "chosen\0", 7);
+    a_prop_u32("display-corner-radius", 0);
+}
+
+/* The display's corner radius: the host device's screen corner (in points) goes where the
+   tree carries the slot -- /chosen's display-corner-radius, and the iPhone-shaped /product
+   key. The set up takes the device's own screen radius before the start; a start with no
+   call writes 0, as Apple's own trees do. */
+static void test_display_corner(void) {
+    static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x43};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x777a, mac, NULL);
+    build_adt_corner();
+    hv_dt_fixup_set_identity(&id);
+    hv_dt_fixup_set_display_corner(30);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    uint8_t *first = memmem(adt, sizeof adt, "display-corner-radius", 21);
+    CHECK(first != NULL);
+    if (first) { /* the iPhone-shaped /product key: the corner and 1 */
+        CHECK(le32t(first + 32) == 8);
+        CHECK(le32t(first + 36) == 30);
+        CHECK(le32t(first + 40) == 1);
+    }
+    uint8_t *second = first ? memmem(first + 1, (size_t)(adt + sizeof adt - (first + 1)),
+                                    "display-corner-radius", 21) : NULL;
+    CHECK(second != NULL);
+    if (second) { /* the /chosen key: the corner alone */
+        CHECK(le32t(second + 32) == 4);
+        CHECK(le32t(second + 36) == 30);
+    }
+    /* The next start with no call: Apple's own 0, square corners. */
+    build_adt_corner();
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    first = memmem(adt, sizeof adt, "display-corner-radius", 21);
+    CHECK(first != NULL);
+    if (first) {
+        CHECK(le32t(first + 32) == 8);
+        CHECK(le32t(first + 36) == 0);
+        CHECK(le32t(first + 40) == 1);
+    }
+    second = first ? memmem(first + 1, (size_t)(adt + sizeof adt - (first + 1)),
+                            "display-corner-radius", 21) : NULL;
+    CHECK(second != NULL);
+    if (second) CHECK(le32t(second + 36) == 0);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -1231,9 +1331,11 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_adt_display_identity();
+    test_display_identity_values();
     test_rom_insert_final_only();
     test_waits_for_iboot_finalize();
     test_final_length_keeps_command_line();
+    test_display_corner();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();

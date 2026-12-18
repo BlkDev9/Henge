@@ -1535,6 +1535,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
     if (!hv_ijc_fill_checked(cpu, b)) return 0;
+    hv_jit_use(&m->jit, b->code); /* entered without the dispatcher: the ring's eviction keeps the segment */
     return b->code;
 }
 

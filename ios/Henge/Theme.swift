@@ -519,24 +519,21 @@ enum DeskMotion {
 }
 
 /// One half of the Home page's Mac swap: what a block looks like while it is not the
-/// shown Mac (blurred away, a touch smaller) and what it looks like as the shown one.
-struct MacSwapBlur: ViewModifier {
+/// shown Mac (faded away, a touch smaller) and what it looks like as the shown one.
+struct MacSwapFade: ViewModifier {
     let active: Bool
     func body(content: Content) -> some View {
         content
-            // Transparent blur: an opaque one smeared the cards' colours into a dark plate
-            // over the black page, and the swap read as everything darkening instead.
-            .blur(radius: active ? 16 : 0, opaque: false)
             .opacity(active ? 0 : 1)
             .scaleEffect(active ? 0.96 : 1)
     }
 }
 
 extension AnyTransition {
-    /// The shown Mac swapping for another: the old one blurs away, the new one unblurs
-    /// into place. Deep blur with a long ease, not a cut.
+    /// The shown Mac swapping for another: the old one fades away, the new one fades into
+    /// place, a touch smaller — no blur, which smeared the picture in its last frames.
     static var macSwap: AnyTransition {
-        .modifier(active: MacSwapBlur(active: true), identity: MacSwapBlur(active: false))
+        .modifier(active: MacSwapFade(active: true), identity: MacSwapFade(active: false))
     }
 
     /// The portrait tools rising out from behind the guest display (and hiding back

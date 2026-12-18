@@ -276,6 +276,7 @@ typedef struct HvPerCpu {
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
+    uint32_t use_mark;           /* the dispatcher's entries counted (sampled: hv_jit_use, for the ring's eviction) */
 } HvPerCpu;
 
 /* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel, of them in a
@@ -469,8 +470,8 @@ typedef struct HvMachine {
     uint32_t evict_slice_slots;  /* slots one visit may free (0: no limit; the tests force many visits with it) */
     int evict_poison;            /* poison the segment at the end (HV_JIT_POISON, and not one the ring reuses at once) */
     int evict_hurry;             /* the writer found no room (hv_translate's `evict`): the guest cannot place a block until
-                                    the segment is handed over, so the slices' gaps have nothing to let run and the next
-                                    visit does the rest in one go. Set by the translator, read by hv_evict_blocks. */
+                                    the segment is handed over, so the slices' gaps have nothing to let run. Set by the
+                                    translator, read by hv_evict_blocks, cleared when the segment is handed over. */
     int evict_background;        /* the dispatcher runs the scan with the guest running (evict_unchain_now); 0: the caller
                                     drives it inline, as the tests do (hv_evict_blocks). Set by run_loop. */
     /* Fixed-size chunks inside m->blocks assigned per JIT segment so eviction only drops one segment's chunks. */
@@ -489,6 +490,10 @@ typedef struct HvMachine {
     pthread_mutex_t dev_mu;
     /* Translating and inserting blocks, the JIT region and the slots. */
     pthread_mutex_t tr_mu;
+    /* One eviction's visits, between the guest's blocks (hv_evict_blocks): the scan, the chains and the slot
+       reclaim. Not the translation lock: publishing and chaining never wait for an eviction's walk, and the
+       walk itself takes the translation lock only per slot (evict_unchain), never for a whole slice. */
+    pthread_mutex_t evict_mu;
     /* Stopping every CPU to flush all translations. */
     pthread_mutex_t stw_mu;
     pthread_cond_t stw_cv;
@@ -584,16 +589,16 @@ static inline uint64_t *hv_incoming_bits(HvMachine *m, uint32_t seg) {
 
 static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t idx, int patched) {
     uint32_t word = idx >> 6;
-    hv_incoming_bits(m, seg)[word] |= UINT64_C(1) << (idx & 63);
+    __atomic_fetch_or(&hv_incoming_bits(m, seg)[word], UINT64_C(1) << (idx & 63), __ATOMIC_RELEASE);
     if (word >= m->incoming_used[seg]) m->incoming_used[seg] = word + 1;
-    m->slot_tseg[idx] = (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0));
+    __atomic_store_n(&m->slot_tseg[idx], (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0)), __ATOMIC_RELEASE);
 }
 
 static inline void hv_slot_target_remove(HvMachine *m, uint32_t idx) {
     uint8_t tag = m->slot_tseg[idx] & ~HV_SLOT_PATCHED;
     if (!tag) return;
-    hv_incoming_bits(m, tag - 1u)[idx >> 6] &= ~(UINT64_C(1) << (idx & 63));
-    m->slot_tseg[idx] = 0;
+    __atomic_fetch_and(&hv_incoming_bits(m, tag - 1u)[idx >> 6], ~(UINT64_C(1) << (idx & 63)), __ATOMIC_RELEASE);
+    __atomic_store_n(&m->slot_tseg[idx], 0, __ATOMIC_RELEASE);
 }
 
 static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, uint32_t idx) {

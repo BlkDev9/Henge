@@ -19,6 +19,7 @@
 #include "dns_proxy.h"
 #include "vm.h"
 #include "vmapple.h" /* hv_vmapple_lock_events: the guest's console-lock count */
+#include "platform.h" /* hv_platform_uuid_text: the identity the Mac's settings show */
 #include "serial.h" /* hv_legacy_mlb_valid: the software identity's board serial */
 #include "machine.h" /* login_screen_seen: the login screen's process latch */
 #include "install.h"
@@ -58,20 +59,81 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
 }
 
 /* The machine identity the user chose in the Mac's settings (MachineIdentity, Machines.swift): the
-   serial it reports, its model identifier and the product name that goes with that model. Empty
-   leaves the ECID's own, as before. */
+   serial it reports, its board serial, model number, UUID and MAC, its model identifier and the
+   product name that goes with that model. Empty leaves the ECID's own, as before. */
 static char identity_serial[13], identity_machine_model[16], identity_machine_name[40];
+static char identity_mlb[18], identity_model_number[12], identity_uuid[37], identity_mac[18];
 
-void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name) {
+void henge_vm_set_machine_identity(const char *serial, const char *mlb, const char *model_number,
+                                   const char *uuid, const char *mac, const char *model,
+                                   const char *product_name) {
     snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
+    snprintf(identity_mlb, sizeof identity_mlb, "%s", mlb ? mlb : "");
+    snprintf(identity_model_number, sizeof identity_model_number, "%s", model_number ? model_number : "");
+    snprintf(identity_uuid, sizeof identity_uuid, "%s", uuid ? uuid : "");
+    snprintf(identity_mac, sizeof identity_mac, "%s", mac ? mac : "");
     snprintf(identity_machine_model, sizeof identity_machine_model, "%s", model ? model : "");
     snprintf(identity_machine_name, sizeof identity_machine_name, "%s", product_name ? product_name : "");
+}
+
+/* The identity a Mac's settings show, as host/vm.c's hv_vm_create makes it: the software
+   identity's when one is stored (its serial, board serial and MAC, Macmini8,1), the ECID's
+   otherwise; the changes in the settings sit over that. */
+void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const char *software_mlb,
+                               const char *software_mac, char *serial, char *mlb,
+                               char *model_number, char *uuid, char *mac) {
+    uint8_t addr[6];
+    hv_platform_mac_from_ecid(ecid, addr);
+    const char *given_mac = software_mac && strlen(software_mac) == 17 ? software_mac : NULL;
+    for (int i = 0; i < 6; i++) {
+        unsigned v;
+        if (!given_mac || sscanf(given_mac + 3 * i, "%2x", &v) != 1) break;
+        addr[i] = (uint8_t)v;
+    }
+    if (identity_mac[0] && strlen(identity_mac) == 17)
+        for (int i = 0; i < 6; i++) {
+            unsigned v;
+            if (sscanf(identity_mac + 3 * i, "%2x", &v) == 1) addr[i] = (uint8_t)v;
+        }
+    int software = software_serial && *software_serial;
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, ecid, addr, software ? software_serial : (identity_serial[0] ? identity_serial : NULL));
+    if (software) {
+        hv_platform_model(&id, "Macmini8,1");
+        if (software_mlb && *software_mlb) snprintf(id.mlb, sizeof id.mlb, "%s", software_mlb);
+        snprintf(id.serial, sizeof id.serial, "%s", software_serial);
+    }
+    if (identity_mlb[0]) snprintf(id.mlb, sizeof id.mlb, "%s", identity_mlb);
+    if (identity_model_number[0]) snprintf(id.model_number, sizeof id.model_number, "%s", identity_model_number);
+    if (identity_uuid[0] && strlen(identity_uuid) == 36) {
+        uint8_t parsed[16];
+        int ok = 1;
+        for (int i = 0, j = 0; i < 36 && ok; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) { ok = identity_uuid[i] == '-'; continue; }
+            unsigned v;
+            if (sscanf(identity_uuid + i, "%1x", &v) != 1) ok = 0;
+            else if (i == 0 || identity_uuid[i - 1] == '-') parsed[j] = (uint8_t)(v << 4);
+            else parsed[j++] |= (uint8_t)v;
+        }
+        if (ok && j == 16) memcpy(id.uuid, parsed, 16);
+    }
+    if (serial) snprintf(serial, 13, "%s", id.serial);
+    if (mlb) snprintf(mlb, 18, "%s", id.mlb);
+    if (model_number) snprintf(model_number, 12, "%s", id.model_number);
+    if (uuid) hv_platform_uuid_text(id.uuid, uuid);
+    if (mac) snprintf(mac, 18, "%02x:%02x:%02x:%02x:%02x:%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
 }
 
 /* The display identity switch (MachineIdentity.apply, Machines.swift): on writes /product's
    display keys where the tree carries the slots. On by default, as before this switch. */
 static int display_identity_on = 1;
 void henge_vm_set_display_identity(int enabled) { display_identity_on = enabled != 0; }
+
+/* The display's own corner radius (the device's screen corner, Machines.swift), in points:
+   the guest's /chosen/display-corner-radius takes it on the next boot or resume. 0 (Apple's
+   own trees): square corners. */
+static uint32_t display_corner;
+void henge_vm_set_display_corner(uint32_t radius) { display_corner = radius; }
 
 static void on_exit(int reason) {
     pthread_rwlock_wrlock(&api_lock);
@@ -254,15 +316,32 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .omit_sound_device = omit_sound_device, .omit_display_identity = !display_identity_on,
+                    .display_corner = display_corner,
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .serial = identity_serial[0] ? identity_serial : NULL,
+                    .mlb = identity_mlb[0] ? identity_mlb : NULL,
+                    .model_number = identity_model_number[0] ? identity_model_number : NULL,
+                    .identity_uuid = identity_uuid[0] ? identity_uuid : NULL,
                     .model = identity_machine_model[0] ? identity_machine_model : NULL,
                     .product_name = identity_machine_name[0] ? identity_machine_name
                                    : identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
-    uint8_t software_mac[6];
+    uint8_t software_mac[6], user_mac[6];
     if (software_config(&c, software_mac, err, errlen)) return failed_start();
+    /* The Mac's settings win over the software identity's (its serial, board serial and MAC): the
+       values the settings show are the ones the guest gets. */
+    if (identity_serial[0]) c.serial = identity_serial;
+    if (identity_mlb[0]) c.mlb = identity_mlb;
+    if (identity_mac[0] && strlen(identity_mac) == 17) {
+        int ok = 1;
+        for (int i = 0; i < 6 && ok; i++) {
+            unsigned v;
+            if (sscanf(identity_mac + 3 * i, "%2x", &v) != 1) ok = 0;
+            else user_mac[i] = (uint8_t)v;
+        }
+        if (ok) c.mac_address = user_mac;
+    }
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
             jit->size >> 20);
     hv_vm_set_pointer_mode(desired_pointer_mode);

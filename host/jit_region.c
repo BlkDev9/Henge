@@ -172,7 +172,11 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
         if (to / seg != (to + words - 1) / seg) to = (to / seg + 1) * seg;
         if (to + words > region->end) return NULL; /* full: the eviction in flight makes room (hv_jit_evict_done) */
     } while (!__atomic_compare_exchange_n(&region->used, &at, to + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return region->base + to;
+    /* The ring slot this reservation is in holds the segment it is written to: the slot the writer is filling
+       now (what runs in it while it fills is not what keeps it), and the address the slot names. */
+    uint32_t phys = region->seg_map[(to / seg) % region->nseg];
+    __atomic_store_n(&region->fill_seg, phys, __ATOMIC_RELAXED);
+    return region->base + (size_t)phys * seg + (to % seg);
 }
 
 void hv_jit_reset(HvJitRegion *region) {
@@ -180,7 +184,13 @@ void hv_jit_reset(HvJitRegion *region) {
     region->wrapped = 0;
     region->too_big = 0;
     region->end = (size_t)region->seg_words * region->nseg;
-    for (uint32_t k = 0; k < HV_JIT_MAX_SEGS; k++) region->seg_epoch[k]++;
+    for (uint32_t k = 0; k < HV_JIT_MAX_SEGS; k++) {
+        region->seg_epoch[k]++;
+        region->seg_map[k] = (uint8_t)k;
+        region->seg_used[k] = 0;
+    }
+    region->evict_seq = 0;
+    region->fill_seg = 0;
 }
 
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
@@ -193,10 +203,29 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
 }
 
 uint32_t hv_jit_evict_next(HvJitRegion *region) {
-    size_t seg = region->seg_words, total = seg * region->nseg;
-    /* Just past what reservations may use: the oldest, because the writer fills the segments in order. Once the ring
-       has gone all the way round (end at the end of the region) that is the first segment. */
-    uint32_t k = region->end >= total ? 0u : (uint32_t)(region->end / seg);
+    size_t seg = region->seg_words, nseg = region->nseg, total = seg * nseg;
+    /* Just past what reservations may use: the slot the writer fills next (0 once the ring has gone all the way
+       round, end at the end of the region), which holds the oldest segment kept. */
+    uint32_t slot = (uint32_t)(region->end >= total ? 0 : region->end / seg);
+    uint32_t p = region->seg_map[slot], k = p;
+    /* What has run in a segment since it was filled keeps it: take back the least recently used of the segments
+       kept (the writer's own, the slot before `slot`, is excluded: it is still being filled), and if that is not
+       the oldest, trade their slots -- the writer fills the cold one now, and the hot one comes round again
+       later. All used alike (or ties): the oldest, as FIFO always did. */
+    uint32_t used_at = __atomic_load_n(&region->seg_used[p], __ATOMIC_RELAXED);
+    uint32_t best_slot = slot;
+    for (uint32_t i = 1; i + 1 < nseg; i++) {
+        uint32_t s = (slot + i) % nseg, c = region->seg_map[s];
+        uint32_t at = __atomic_load_n(&region->seg_used[c], __ATOMIC_RELAXED);
+        if (at < used_at) used_at = at, k = c, best_slot = s;
+    }
+    region->evict_seq++;
+    if (k != p) {
+        region->seg_map[slot] = (uint8_t)k;
+        region->seg_map[best_slot] = (uint8_t)p;
+        region->evict_moved++;
+    }
+    __atomic_store_n(&region->seg_used[k], region->evict_seq, __ATOMIC_RELAXED); /* starts over: nothing has run in it yet */
     region->seg_epoch[k]++; /* space reserved in it before this is gone */
     return k;
 }

@@ -56,6 +56,7 @@ typedef struct {
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
     uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
+    uint32_t ask;       /* exits: the hoisted check's B to it, + 1, in the cold part (0: none; see put_hoisted_check) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -112,6 +113,11 @@ typedef struct {
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
     uint32_t cur_i;
     uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after copied instructions */
+    /* The hoisted check's asked path (put_hoisted_check) jumps to the exits' own slow code, which is emitted after
+       it: ask_fall/ask_taken are the Bs' offsets + 1 (0: none), and exit_at (+ 1) is where put_branch_exit put the
+       slow code of the exit it just emitted, in the cold part when exit_at_cold (the one part when flat). */
+    uint32_t ask_fall, ask_taken, exit_at;
+    uint8_t exit_at_cold;
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int replaying;                      /* filling this from a cached plan: placement must not record it again */
@@ -244,6 +250,8 @@ static void put_lit(Emit *e, int reg, uint64_t value) {
 static void put_ool(Emit *e, Ool o) {
     o.at = e->n - 1; /* the branch just emitted */
     o.site = e->cur_pc;
+    o.ask = e->ask_taken; /* the hoisted check's B to this exit, if it is that one (put_hoisted_check) */
+    e->ask_taken = 0;
     e->ool[e->nool++] = o;
 }
 
@@ -389,22 +397,25 @@ static int check_exits_always(void) {
    known now, as the VA is) must allow fetching and hold the host addend the
    page had when this block was translated. The block the dispatcher chains
    it to must be in that physical page (chain() in dispatch.c). The addend is
-   looked up now, in the translating CPU's page tables; 0 if it cannot be. */
-static uint64_t cross_addend(Emit *e, uint64_t target) {
+   looked up now, in the translating CPU's page tables; 0 if it cannot be.
+   Put_branch_exit gives it to the emitted check, and placement gives it to the
+   slot again for a plan replayed from the cache, whose sites hold no addend of
+   their own (and whose slot was some other exit's). */
+static uint64_t cross_addend(HvMachine *m, uint32_t flags, uint64_t target) {
     static int off = -1; /* HV_NO_XCHAIN: exits to other pages always look the target up */
     if (off < 0) off = getenv("HV_NO_XCHAIN") != NULL;
     HvCpu *cpu = hv_self;
-    if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
+    if (off || !cpu || !m->chain) return 0;
     /* This CPU's TLB first: an entry there is the mapping now. */
-    int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
+    int table = !(flags & HV_BLOCK_EL1) ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
     const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tpage = target & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     if (te->exec_tag == hv_exec_key(tpage, te->addend)) return (uint64_t)te->addend;
     HvWalk w;
-    hv_mmu_walk(cpu, target, HV_ACC_EXEC, (e->flags & HV_BLOCK_EL1) ? 1 : 0, &w);
+    hv_mmu_walk(cpu, target, HV_ACC_EXEC, (flags & HV_BLOCK_EL1) ? 1 : 0, &w);
     if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
     uint64_t page_pa = w.pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    HvRam *ram = hv_ram_lookup(e->m, page_pa);
+    HvRam *ram = hv_ram_lookup(m, page_pa);
     if (!ram || page_pa + (1ull << HV_TLB_PAGE_BITS) - ram->pa > ram->size) return 0;
     return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (target & ~((1ull << HV_TLB_PAGE_BITS) - 1));
 }
@@ -435,12 +446,14 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     e->site_direct = 0;
     uint32_t slot_index = ~0u;
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
-    uint64_t xa = same_page ? 0 : cross_addend(e, target);
+    uint64_t xa = same_page ? 0 : cross_addend(e->m, e->flags, target);
     /* Only an exit the block keeps a site for (nsite) gets a slot: placing records where its code is, which is how
        an eviction knows the slot is free again once that code is gone. */
     if ((same_page || xa) && e->nsite < MAX_OOL) slot_index = slot_take(e->m); /* else out of slots until an eviction or flush: no chaining */
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
+        e->exit_at = e->n + 1; /* where an asked exit jumps (see put_hoisted_check) */
+        e->exit_at_cold = (uint8_t)(e->in_cold && !e->flat);
         if (!same_page && use_xjump()) put_xjump(e, target, check);
         else {
             put_lit(e, 15, target);
@@ -483,6 +496,9 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     put(e, B_OP | 1);
     if (!p0) cold_on(e);
     link_here(e, site_at, p0);
+    /* Where an asked exit jumps to (put_hoisted_check): the stub's first instruction, which checks exit_req. */
+    e->exit_at = e->n + 1;
+    e->exit_at_cold = (uint8_t)(e->in_cold && !e->flat);
     if (e->nsite < MAX_OOL) {
         e->site[e->nsite].slot = slot_index;
         e->site[e->nsite].flags = e->flags;
@@ -833,9 +849,8 @@ static void put_return(Emit *e) {
 
 /* HV_HOIST_CHECK: a conditional branch back (a loop's) tests exit_req before it, in the hot part, where the test is
    one load and a branch not taken; its exit then needs none, so chaining takes the guest's branch straight to the
-   target block, one taken branch an iteration (as forward ones are) where the exit's own test made it two. Asked to
-   leave: the branch's condition again, and out to the dispatcher at whichever PC it picks. bare: the branch
-   instruction with no offset, x15 free. */
+   target block, one taken branch an iteration (as forward ones are) where the exit's own test made it two. bare:
+   the branch instruction with no offset, x15 free. */
 static int hoist_check(Emit *e, uint64_t target, uint64_t pc) {
     return hv_knob[HV_K_HOIST] && target <= pc && !check_exits_always() && !e->no_ijc;
 }
@@ -848,7 +863,13 @@ static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, gues
     put(e, BR_X(1));
 }
 
-static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
+/* Asked to leave: the branch's condition again, and out to the dispatcher at whichever PC it picks. The two exits
+   the branch already has (the block's fall-through at pc + 4 and its out-of-line taken one, see translate_branch)
+   are where it goes: their slow code checks exit_req itself (the stub's thunk leaves at the target it holds, or
+   the fallback looks the target up and leaves with it), so the asked path is one conditional and two Bs instead
+   of two exits written out again -- 3 words where 11 words and 4 of pool stood. cont: the block goes on past the
+   branch (superblocks), so nothing else leaves at pc + 4 and the exit to the dispatcher is written here. */
+static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc, int cont) {
     put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
     uint32_t to_req = e->n;
     put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
@@ -857,10 +878,21 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
     link_here(e, to_req, p0);
     uint32_t to_taken = e->n;
     put(e, bare);                                                     /* the guest's condition: taken? */
-    put_exit_to(e, pc + 4);
+    e->ask_fall = 0;
+    if (cont) put_exit_to(e, pc + 4);
+    else {
+        e->ask_fall = e->n + 1;
+        put(e, B_OP);                                                 /* to the exit at pc + 4 (see translate_branch) */
+    }
     patch_branch(&e->w[to_taken], (int64_t)e->n - to_taken);
-    put_exit_to(e, target);
+    e->ask_taken = e->n + 1;
+    put(e, B_OP);                                                     /* to the exit at target (see emit_ool) */
     if (!p0) cold_off(e);
+}
+
+/* The asked path's B at ask (+ 1) goes to the exit's slow code, which put_branch_exit just emitted (exit_at). */
+static void ask_jump(Emit *e, uint32_t ask) {
+    plink(e, ask - 1, 1, e->exit_at - 1, e->exit_at_cold);
 }
 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
@@ -882,11 +914,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
             return 1;
         }
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
+        int cont = superblocks() && go_on(e, pc);
+        if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc, cont);
         put(e, 0x54000000u | cond);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (cont) return 0;
         put_branch_exit(e, pc + 4, 1);
+        if (hoist && e->ask_fall) ask_jump(e, e->ask_fall), e->ask_fall = 0;
         return 1;
     }
     /* CBZ/CBNZ (imm19) and TBZ/TBNZ (imm14) */
@@ -896,11 +930,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
     if (!is_stolen(rt)) {
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, bare, target, pc);
+        int cont = superblocks() && go_on(e, pc);
+        if (hoist) put_hoisted_check(e, bare, target, pc, cont);
         put(e, bare);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (cont) return 0;
         put_branch_exit(e, pc + 4, 1);
+        if (hoist && e->ask_fall) ask_jump(e, e->ask_fall), e->ask_fall = 0;
         return 1;
     }
     uint8_t s = 15; /* free scratch: the spill below is empty */
@@ -2143,6 +2179,7 @@ static void emit_ool(Emit *e) {
         if (o->kind == OOL_EXIT) {
             e->cur_pc = o->site;
             put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
+            if (o->ask) ask_jump(e, o->ask); /* the hoisted check's asked path leaves through this exit too */
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
             if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
@@ -2328,6 +2365,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
     e->copy_live = 0;
+    e->ask_fall = e->ask_taken = e->exit_at = 0;
+    e->exit_at_cold = 0;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -2444,22 +2483,23 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     /* A full table is not the end of recording when there is a spill: add_plan makes room, which
        appends what it drops before it drops it. Without one a full table just stops, as it did. */
     if (!b->ninsns || (c->count >= c->capacity && !c->spill)) return;
-    /* What the arena holds should be what comes back. The ring hands over a 64 MiB segment every ten seconds or
-       so of a boot, and the default 24 MB arena holds about 46K plans -- a second or two of translation -- so
-       recording every block kept the newest sliver of the boot and dropped the rest: henge.log (build 575f06d,
-       2026-12-05) recorded 9.48M plans and dropped 9.48M in 300 s. So a block not translated before in this window
-       is recorded only while the arena is under half full, where a cold boot still leaves a file of what it
-       translated; past that, the room goes to blocks that came back (hv_trans_cache_hot). A spill file does not
-       change that: it also holds a second or two of drops, and a field log (2026-12-09) recorded every plan into
-       it -- 8.8M written, 5 replayed in 350 s -- because the 256 MB ring turned over in about twenty seconds
-       while a block sits in the code cache for minutes. Recording every plan would also evict the ones that came back.
-
-       The gate is the cache being warm (a file gave it plans, or making room has run), not the
-       arena being half full: a boot with no file to start from has nothing worth defending, and
-       stopping it at half full left half of a 256 MB arena unused on exactly the boot whose file
-       every boot after it reads. So the first boot fills, and from a file or the first turn-over
-       the half-full rule is what keeps the file to what came back. */
-    if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) return;
+    /* A block not translated before in this window is recorded in the arena only while it is under half full,
+       where a cold boot still leaves a file of what it translated; past that, the room goes to blocks that came
+       back (hv_trans_cache_hot). One it has not seen twice yet goes to the spill instead
+       (hv_trans_cache_spill_put) when there is one: it is still a block the code cache will take back, and the
+       ring is where its plan can wait for it without turning the arena over (a block sits in the code cache for
+       minutes, the arena turns over in seconds when cold plans fill it -- 100K a second in the 2026-12-09 log).
+       What bounds those writes is the recording gate, not the spill loop. A spill file otherwise does not change
+       that: recording every plan into it as well turned the ring over in seconds. The gate is the cache being warm
+       (a file gave it plans, or making room has run), not the arena being half full: a boot with no file to start
+       from has nothing worth defending, and stopping it at half full left half of a 256 MB arena unused on exactly
+       the boot whose file every boot after it reads. So the first boot fills, and from a file or the first
+       turn-over the half-full rule is what keeps the arena to what came back, and the spill to the rest. */
+    int spill_only = 0;
+    if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) {
+        if (!c->spill) return;
+        spill_only = 1;
+    }
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
     /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
@@ -2496,7 +2536,8 @@ static void record_plan(HvMachine *m, HvBlock *b) {
                            .rel = e->rel, .site = e->site };
     HvTransCacheEntry entry = { .va = b->va, .pa = b->pa, .flags = b->flags, .ninsns = b->ninsns,
                                 .hash = hv_trans_cache_hash(guest, (size_t)b->ninsns * 4) };
-    hv_trans_cache_add_plan(c, &entry, &p);
+    if (spill_only) hv_trans_cache_spill_put(c, &entry, &p);
+    else hv_trans_cache_add_plan(c, &entry, &p);
 }
 
 /* Where an exit stub keeps the two things hv_chain_thunk reads through x7: the address of the slot
@@ -2508,6 +2549,7 @@ static uint32_t *stub_data(Emit *e, uint32_t stub, int cold) {
 
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
+    int replayed = e->replaying; /* a plan from the cache: its sites carry no cross-page addend of their own */
     record_plan(m, b);
     /* One placement consumes the plan flag: after this the buffer is either placed or abandoned,
        and placement has patched its words, so they must never be written to the cache again. */
@@ -2520,6 +2562,23 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
+    }
+    /* The cross-page addend each exit chains with, which put_branch_exit gave the slot as the block was emitted:
+       a replayed plan's site has none of its own (nothing in the file is a host address), and the slot it is handed
+       may be one another exit had before a flush or an eviction (its stale addend is still in the slot, or 0 from a
+       fresh one). Left like that, chain() refuses every exit of a replayed block for ever -- the stale addend
+       almost never matches the page the target is in now -- so every entry of the block goes through the dispatcher
+       (entries 100% chain fill, an IJC fill each, in the 2026-12-18 log of macOS 27's scheduler). Placement gives
+       it again, as it does the slot's other state: 0 when the target is in the block's own page (the same mapping
+       as the block's, nothing to check), else looked up now, as put_branch_exit looks it up. A fresh translation's
+       slots already hold what its emit found, so only a replay looks them up again. */
+    const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    const uint64_t block_page = b->va & ~page_mask;
+    if (replayed) {
+        for (uint32_t k = 0; k < e->nsite; k++) {
+            uint64_t t = e->site[k].target;
+            m->slot_xa[e->site[k].slot] = (t & ~page_mask) == block_page ? 0 : cross_addend(m, e->site[k].flags, t);
+        }
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
@@ -2540,7 +2599,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         const uint32_t *code = NULL;
         if (t == b->va) code = dst;
         else {
-            uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
+            uint64_t pa = (b->pa & ~page_mask) | (t & page_mask);
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Only to this CPU's own blocks: one another CPU just wrote must be
                entered through an isb first (the dispatcher, a light lookup). And only to a block its own page still
@@ -2811,6 +2870,12 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
         }
         e->site[k].slot = slot;
         e->site[k].patched = 0; /* placement chains it again if it can now */
+        /* A slot from the free list is clean; one handed out again after a flush is not -- a flush drops
+           the blocks without clearing the slot arrays, so a chain or a page's list entry it left would read
+           as this exit's (the block was never a hit on it, its slot pointer is stale). */
+        m->slots[slot] = 0;
+        m->slot_tseg[slot] = 0;
+        m->slot_xpa[slot] = 0;
     }
     e->replaying = 1;
     return 0;

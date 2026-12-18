@@ -43,14 +43,21 @@ int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
     return -1;
 }
 
+/* Lets go of the session's waiting frames: the one whose buffer is out, and those behind it. */
+static void session_drop_frames(HvVtdecSession *s) {
+    free(s->sbf);
+    s->sbf = NULL;
+    s->sbf_len = 0;
+    for (int k = 0; k < s->nlater; k++) free(s->later[k].sbf);
+    s->nlater = 0;
+}
+
 static void session_clear(HvVtdec *d, int i) {
     hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, i);
     free(d->sessions[i].fd);
     d->sessions[i].fd = NULL;
     d->sessions[i].fd_len = 0;
-    free(d->sessions[i].sbf);
-    d->sessions[i].sbf = NULL;
-    d->sessions[i].sbf_len = 0;
+    session_drop_frames(&d->sessions[i]);
     memset(&d->sessions[i], 0, sizeof d->sessions[i]);
 }
 
@@ -922,9 +929,7 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
         } else {
             free(d->sessions[si].fd);
-            free(d->sessions[si].sbf);
-            d->sessions[si].sbf = NULL;
-            d->sessions[si].sbf_len = 0;
+            session_drop_frames(&d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].fd = malloc(fd_len);
             if (d->sessions[si].fd) {
@@ -957,9 +962,12 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 
 /* dfrm: a sample to decode. With no decoder started it is answered NO_DECODER and nothing else
    happens, as the reference host answers one. With one started the host asks the guest for an output
-   buffer (`Dbuf`) and answers at once; the frame is emitted when the guest answers. `sbf` is the
-   sample buffer's bytes (the message's `,sbf`, joined from its fragments): this takes ownership of
-   them. One buffer a session is asked for, so a guest's lending pool cannot run dry. */
+   buffer (`Dbuf`) and answers at once; the frame is emitted when the guest answers. A frame the
+   guest sends while the one before still waits for its buffer is kept behind it (`later`, the guest's
+   VideoToolbox keeps several decodes in flight: its `dfrm` is answered before the frame is done),
+   and a frame past the queue fails at once (`Demt` with kVTVideoDecoderBadDataErr, no buffer). `sbf`
+   is the sample buffer's bytes (the message's `,sbf`, joined from its fragments): this takes
+   ownership of them. One buffer a session is asked for, so a guest's lending pool cannot run dry. */
 static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
                        int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
     int si = hv_vtdec_session_find(d, m->uuid);
@@ -988,24 +996,43 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
-    free(d->sessions[si].sbf);
-    d->sessions[si].sbf = sbf;
-    d->sessions[si].sbf_len = sbf_len;
-    d->sessions[si].frame_id = frm;
-    d->sessions[si].info_flags = (dfl & 1) ? 1u : 0u; /* kVTDecodeInfo_Asynchronous */
+    uint32_t inf = (dfl & 1) ? 1u : 0u; /* kVTDecodeInfo_Asynchronous */
+    HvVtdecSession *s = &d->sessions[si];
+    if (s->sbf) {
+        /* a frame is still waiting for its buffer: this one follows it in the session's order */
+        if (s->nlater < HV_VTDEC_LATER) {
+            s->later[s->nlater].sbf = sbf;
+            s->later[s->nlater].sbf_len = sbf_len;
+            s->later[s->nlater].frame_id = frm;
+            s->later[s->nlater].info_flags = inf;
+            s->nlater++;
+        } else {
+            free(sbf);
+            uint64_t req = ++d->next_req_id;
+            if (!d->next_req_id) d->next_req_id = 1;
+            uint8_t demt[512];
+            uint32_t n = hv_vtdec_build_demt(demt, sizeof demt, m->uuid, req, frm,
+                                             HV_VTDEC_VIDEO_DECODER_BAD_DATA, 0, NULL, 0);
+            if (n) hv_vtdec_send(d, demt, n);
+        }
+        hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
+        hv_vtdec_reply_u32(&r, VT_K_INF, inf);
+        *out_len = built(&r, status);
+        return *out_len != 0;
+    }
+    s->sbf = sbf;
+    s->sbf_len = sbf_len;
+    s->frame_id = frm;
+    s->info_flags = inf;
     uint64_t req = ++d->next_req_id;
     if (!d->next_req_id) d->next_req_id = 1;
-    d->sessions[si].req_id = (uint32_t)req;
-    if (!d->sessions[si].pending) {
-        uint8_t dbuf[256];
-        uint32_t n = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, m->uuid, req, frm);
-        if (n) hv_vtdec_send(d, dbuf, n);
-        d->sessions[si].pending = 1;
-    } else {
-        d->sessions[si].pending = 2; /* a buffer is already being waited for */
-    }
+    s->req_id = (uint32_t)req;
+    uint8_t dbuf[256];
+    uint32_t n = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, m->uuid, req, frm);
+    if (n) hv_vtdec_send(d, dbuf, n);
+    s->pending = 1;
     hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
-    hv_vtdec_reply_u32(&r, VT_K_INF, d->sessions[si].info_flags);
+    hv_vtdec_reply_u32(&r, VT_K_INF, s->info_flags);
     *out_len = built(&r, status);
     return *out_len != 0;
 }
@@ -1081,8 +1108,10 @@ static int annexb_list(uint8_t *au, uint32_t *at, uint32_t cap, const uint8_t *r
 /* The Annex B access unit of a session's sample buffer: the format description's record
    (hvcC's VPS, SPS, PPS, or avcC's SPS, PPS) each after a start code, then the sample's NAL
    units (length-prefixed as the record says: 4 bytes in what the host's own format
-   description writes). Its length, or 0: the sample is malformed, no access unit is in it, or
-   the format description has no record. Caller frees the result. */
+   description writes). A HEVC NAL unit whose TemporalId (nuh_temporal_id_plus1 - 1) is past
+   the record SPS's sub-layers (sps_max_sub_layers_minus1) is put at the highest it names.
+   Its length, or 0: the sample is malformed, no access unit is in it, or the format
+   description has no record. Caller frees the result. */
 uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
     *out = NULL;
     if (!s) return 0;
@@ -1101,6 +1130,7 @@ uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
     uint8_t *au = malloc(cap);
     if (!au) return 0;
     uint32_t at = 0, p;
+    int top = -1; /* HEVC: the record SPS's sps_max_sub_layers_minus1, or -1 without one */
     if (h264) {
         p = 5;
         unsigned nsps = rec[p++] & 0x1f;
@@ -1116,8 +1146,14 @@ uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
     } else {
         p = 23;
         for (unsigned a = 0, arrays = rec[22]; a < arrays && p + 3 <= rec_len; a++) {
-            unsigned n = (unsigned)be16at(rec + p + 1);
+            unsigned type = rec[p] & 0x3f, n = (unsigned)be16at(rec + p + 1);
             p += 3;
+            /* The SPS NAL's third byte: sps_video_parameter_set_id (4 bits),
+               sps_max_sub_layers_minus1 (3 bits), sps_temporal_id_nesting_flag (1 bit). */
+            if (type == 33 && top < 0 && p + 2 <= rec_len) {
+                uint32_t nl = be16at(rec + p);
+                if (nl >= 3 && p + 2 + nl <= rec_len) top = (rec[p + 4] >> 1) & 7;
+            }
             if (!annexb_list(au, &at, cap, rec, rec_len, &p, n, 2)) {
                 free(au);
                 return 0;
@@ -1133,6 +1169,12 @@ uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
             free(au);
             return 0;
         }
+        /* The re-pasted log's TSA pictures carry a TemporalId past the SPS's sub-layers (5
+           where the SPS names 5 sub-layers, 0..4), and its failed frames are TSA pictures:
+           put the NAL header at the highest the SPS names. The next log says whether this is
+           what the hardware decoder refused. */
+        if (top >= 0 && nl >= 2 && (data[i + 1] & 7) > (uint32_t)(top + 1))
+            au[at - nl + 1] = (uint8_t)((data[i + 1] & 0xf8) | (top + 1));
         i += nl;
     }
     if (!at) {
@@ -1243,8 +1285,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
         if (si >= 0) {
             free(d->sessions[si].fd);
             d->sessions[si].fd = NULL, d->sessions[si].fd_len = 0;
-            free(d->sessions[si].sbf);
-            d->sessions[si].sbf = NULL, d->sessions[si].sbf_len = 0;
+            session_drop_frames(&d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].started = 0;
         }
@@ -1388,6 +1429,24 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         }
         d->sessions[si].pending = 0;
         d->sessions[si].has_buf = 0;
+        /* A frame the guest sent while this one waited for its buffer (its decode returned at
+           once): its buffer is asked for now, and it waits for the answer as this one did. */
+        if (d->sessions[si].nlater > 0) {
+            HvVtdecSession *s = &d->sessions[si];
+            s->sbf = s->later[0].sbf;
+            s->sbf_len = s->later[0].sbf_len;
+            s->frame_id = s->later[0].frame_id;
+            s->info_flags = s->later[0].info_flags;
+            for (int k = 1; k < s->nlater; k++) s->later[k - 1] = s->later[k];
+            s->nlater--;
+            uint64_t next = ++d->next_req_id;
+            if (!d->next_req_id) d->next_req_id = 1;
+            s->req_id = (uint32_t)next;
+            s->pending = 1;
+            uint8_t dbuf[256];
+            uint32_t dn = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, s->uuid, next, s->frame_id);
+            if (dn) hv_vtdec_send(d, dbuf, dn);
+        }
         *status = HV_VTDEC_NO_ERROR;
         return 1;
     }

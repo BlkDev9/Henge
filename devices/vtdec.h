@@ -63,6 +63,20 @@ typedef struct HvVtdecSession {
     uint32_t fd_len;
     uint8_t *sbf; /* the sample buffer a `dfrm` carried (`=sbf`), kept for its decode */
     uint32_t sbf_len;
+    /* Frames that came while the one before still waited for its buffer: the guest's
+       VideoToolbox keeps several decodes in flight (each `dfrm` is answered at once), so each
+       waits here, in the session's order, with its sample buffer, frame and info flags, until
+       the buffer request before it is answered. A frame past them fails at once (`Demt` with
+       kVTVideoDecoderBadDataErr, no buffer), so the guest's decode returns rather than wait
+       for a buffer the host cannot ask for yet. */
+#define HV_VTDEC_LATER 8
+    struct {
+        uint8_t *sbf;
+        uint32_t sbf_len;
+        int64_t frame_id;
+        uint32_t info_flags;
+    } later[HV_VTDEC_LATER];
+    int nlater;
 } HvVtdecSession;
 
 typedef struct HvVtdec {

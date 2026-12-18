@@ -8,9 +8,10 @@
 
 /* One executable region for translated blocks. Blocks are appended and never
    freed one by one. As a ring (hv_jit_ring): the region is cut into segments
-   filled in turn, and when it fills only the oldest segment is taken back
-   (hv_jit_evict_next; the machine drops the blocks in it). Otherwise, or when
-   the ring cannot make room, the whole region is reset.
+   filled in turn, and when it fills a segment kept is taken back (hv_jit_evict_next;
+   the machine drops the blocks in it): the least recently used of them, so that
+   a hot set stays while it fits in the ring, or the oldest if all have been used
+   alike. Otherwise, or when the ring cannot make room, the whole region is reset.
 
    Two shapes. macOS: one MAP_JIT mapping, made writable per thread while code
    is copied in (rw_diff is 0). iOS: an executable mapping a debugger granted
@@ -34,6 +35,16 @@ typedef struct HvJitRegion {
     int wrapped;        /* written all the way round since the last reset: every segment may hold code */
     int too_big;        /* a reservation larger than a segment failed: only a reset makes room for it */
     uint32_t seg_epoch[HV_JIT_MAX_SEGS]; /* bumped as each segment is taken back: space reserved in it before is gone */
+    /* Which physical segment each slot of the ring holds, in the order they are written: ring slot i is segment
+       seg_map[i]. A segment that is being used when its slot comes round is swapped with a colder one, so it comes
+       round again later instead of being taken back (hv_jit_evict_next). seg_used is the evict_seq a segment was
+       last seen used at (0: not since it was taken back), and fill_seg is the segment the writer is filling now:
+       what runs in a segment while it is still being filled is not what keeps it. */
+    uint8_t seg_map[HV_JIT_MAX_SEGS];
+    uint32_t seg_used[HV_JIT_MAX_SEGS];
+    uint32_t evict_seq;
+    uint32_t fill_seg;
+    uint64_t evict_moved; /* evictions that took back a colder segment than the oldest (diagnostics) */
 } HvJitRegion;
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes);
@@ -59,15 +70,29 @@ void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);
+/* Mark the segment holding p as used: the guest entered code there since it was filled, so the ring keeps it
+   over one that nothing has run in. Not a per-block-entry cost: the dispatcher samples its own entries
+   (dispatch.c) and the paths that enter a block without it (fast_resume, ijc_resolve) call this. */
+static inline void hv_jit_use(HvJitRegion *region, const uint32_t *p) {
+    size_t seg = region->seg_words;
+    if (!seg || !p || p < region->base) return;
+    uint32_t k = (uint32_t)((size_t)(p - region->base) / seg);
+    if (k >= region->nseg || k == __atomic_load_n(&region->fill_seg, __ATOMIC_RELAXED)) return; /* being filled, not kept */
+    uint32_t seq = __atomic_load_n(&region->evict_seq, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&region->seg_used[k], __ATOMIC_RELAXED) != seq)
+        __atomic_store_n(&region->seg_used[k], seq, __ATOMIC_RELAXED);
+}
 /* Back to empty (and the ring, if any, to its first segment). */
 void hv_jit_reset(HvJitRegion *region);
 /* Use the region (as limited) as a ring of nseg segments, or not (nseg < 2, or segments too small to be worth it).
    Only while it is empty: right after hv_jit_reset. */
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg);
-/* The ring is full: take back the oldest segment (the one just past what reservations may use) and return its index.
-   The caller has every CPU stopped for this visit. It does not make room by itself: the segment stays out of the
-   writer's way until hv_jit_evict_done, so that the rest of taking it back can be spread over visits with the guest
-   running between them, while what is left of the previous segment is written. */
+/* The ring is full: take back a segment kept and return its index: the least recently used of them (the oldest
+   if all have been used alike), and when that is not the oldest, the slot of the one taken back and the oldest
+   trade places, so the writer fills the cold one now and the hot one comes round again later. The caller has
+   every CPU stopped for this visit. It does not make room by itself: the segment stays out of the writer's way
+   until hv_jit_evict_done, so that the rest of taking it back can be spread over visits with the guest running
+   between them, while what is left of the previous segment is written. */
 uint32_t hv_jit_evict_next(HvJitRegion *region);
 /* The segment taken back is free: reservations may go into it from here. A ring asks for an eviction a segment before
    the room is needed (hv_jit_evict_due), so this normally comes well after the first visit, not when the writer is

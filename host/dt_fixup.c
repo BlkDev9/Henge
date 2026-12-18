@@ -49,6 +49,11 @@ static uint32_t want_island_pt, want_subtype;
    0 writes none of them. Set before start, taken there; a start with no call
    writes them, so the command-line tool and the tests keep the old behaviour. */
 static int display_pending = 1, display_ready, display_on = 1;
+/* The display's own corner radius in points (hv_dt_fixup_set_display_corner below): the
+   host device's screen corner, which every Mac tree's /chosen carries as
+   display-corner-radius (a u32, 0 on Apple's own trees: square corners). Set before
+   start, taken there; a start with no call writes 0, as Apple's own trees do. */
+static uint32_t display_corner_pending, display_corner;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -341,9 +346,10 @@ static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) 
         return 1;
     }
     if (!strcmp(name, "display-corner-radius") && len >= 8) {
-        static const uint8_t want[8] = {55, 0, 0, 0, 1, 0, 0, 0};
-        if (!memcmp(data, want, 8)) return 0;
-        memcpy(data, want, 8);
+        uint32_t r = display_corner ? display_corner : 55;
+        if (le32(data) == r && le32(data + 4) == 1) return 0;
+        put_le32(data, r);
+        put_le32(data + 4, 1);
         return 1;
     }
     return 0;
@@ -372,6 +378,16 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
     if (!strcmp(name, "rom") && len == 6 && memcmp(data, identity.rom, 6) &&
         (identity.rom[0] | identity.rom[1] | identity.rom[2] | identity.rom[3] | identity.rom[4] | identity.rom[5])) {
         memcpy(data, identity.rom, 6); /* a slot the tree carries: set it in place */
+        return 1;
+    }
+    /* The display's corner radius: the host device's screen corner (in points) where the tree
+       carries the slot -- every Mac tree's /chosen carries display-corner-radius (a u32,
+       0 on Apple's own trees: square corners). The iPhone-shaped /product key (8 bytes:
+       the radius and 1) is set in display_identity_prop; a Mac tree carries none. */
+    if (!strcmp(name, "display-corner-radius") && len >= 4) {
+        if (le32(data) == display_corner && (len < 8 || le32(data + 4) == 1)) return 0;
+        put_le32(data, display_corner);
+        if (len >= 8) put_le32(data + 4, 1);
         return 1;
     }
     return 0;
@@ -893,6 +909,8 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
     return changed;
 }
 
+void hv_dt_fixup_set_display_corner(uint32_t radius) { display_corner_pending = radius; }
+
 void hv_dt_fixup_set_display_identity(int enabled) {
     display_pending = enabled != 0;
     display_ready = 1;
@@ -917,6 +935,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     want_island_pt = want_subtype = 0;
     display_on = display_ready ? display_pending : 1; /* the switch, or on: as before */
     display_ready = 0;
+    display_corner = display_corner_pending; /* 0 when no call: Apple's own value */
+    display_corner_pending = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     cpus_logged = 0;
@@ -986,10 +1006,10 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     if (want_model[0] && display_on) {
         uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
         hv_platform_model_display(want_model, &cpx_w, &cpx_h, &cmm_w, &cmm_h, &cut_w, &cut_h);
-        (void)cpx_w; (void)cmm_w; (void)cmm_h;
+        (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
         if (cut_h && cut_w) {
             want_island_pt = (cut_h + 1) / 2;
-            want_subtype = cpx_h; /* artwork-device-subtype: the panel's native height in pixels */
+            want_subtype = hv_platform_model_artwork(want_model); /* as the model's real tree names it */
         }
     }
     active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt || have_identity;

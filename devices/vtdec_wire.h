@@ -236,8 +236,9 @@ uint32_t hv_vtdec_build_rels(uint8_t *buf, uint32_t cap, const uint64_t *ids, ui
 
 /* The Annex B access unit of a session's stored sample buffer: the parameter sets of the
    format description's record (hvcC's VPS, SPS, PPS; avcC's SPS, PPS), then the sample's NAL
-   units, each after a start code. Its length, or 0 when the sample has no access unit. Caller
-   frees the result. */
+   units, each after a start code. A HEVC NAL unit whose TemporalId is past the record SPS's
+   sub-layers (sps_max_sub_layers_minus1) is put at the highest it names. Its length, or 0 when
+   the sample has no access unit. Caller frees the result. */
 uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out);
 
 /* The guest's answer to a host request (`VT_FLAG_REPLY_TO_HOST`): 1 handled, 0 not ours. Its

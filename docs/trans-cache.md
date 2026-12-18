@@ -56,8 +56,15 @@ region's host pointer and its per-page code map) are written as an offset and th
 and placement turns them back into this run's pointers. The address of the slot an exit chains
 through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
 writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
-not the one the plan was recorded with. A block whose pool holds an address the format cannot move
--- code in the JIT region itself -- is not cached at all.
+not the one the plan was recorded with. Placement gives the slot the rest of its state too: the
+cross-page addend is not in the file either (the emitted check's key names the one it was made
+with), so it is looked up again for the block's pages -- a slot handed out again holds nothing of
+whatever exit used it before, a flush or an eviction (its chain, its page list entry, its addend),
+and the target's page being the block's own is what says it chains within the page. A block whose
+pool holds an
+address the format cannot move -- code in the JIT region itself -- is not cached at all. A flat plan
+(`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its pool inside
+its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 
 ## What makes an entry usable
 
@@ -78,6 +85,9 @@ The per-block hash cannot see that case: the same bytes translated by a differen
 `hv_translate_emitter_stamp` (`__TIMESTAMP__` of `core/translate.c`) is part of the fingerprint too,
 so an emitter change refuses the file even when nobody bumped the format string -- which is how a
 file written before replay stopped placing its own plan went on being replayed after that fix.
+The format is at version 8: the hoisted loop exit's asked path now leaves through the exits' own
+slow code (one conditional and two branches, 3 words) instead of two exits written out to the
+dispatcher (11 words and 2 literals), so a version 7 file is made again with the smaller shape.
 
 ## When it is used
 
@@ -162,10 +172,17 @@ evicts by.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
-has not been translated before in the current window is recorded only while the arena is under half full:
+has not been translated before in the current window is recorded in the arena only while the arena is under half full:
 a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. The
 window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
 means "translated twice since the last turn-over", not "ever".
+
+With a spill file the block is not lost when the gate skips the arena: its plan goes straight to the spill
+(`hv_trans_cache_spill_put`), so a block the code cache takes back can still be replayed from the ring
+rather than decoded again. A block sits in the code cache for minutes and the arena turns over in seconds
+when cold plans fill it (the 2026-12-09 log recorded 8.8M plans into the spill and turned the 256 MB ring
+over in about twenty seconds), which is why the gate still decides what the arena keeps; the spill is the
+ring the rest waits in.
 
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
@@ -194,17 +211,20 @@ the entry's key and hash, its length and the plan blob exactly as the arena hold
 holds the (VA, flags) key's low 32 bits, the record's offset and the stamp it was written with. The
 physical page is checked only by the exact lookup; the content lookup keeps the same VA and bytes
 and lets the page move, but only a plan with no RAM pointer is accepted from it. Each plan is
-written once, when the arena drops it, and nothing is read at start-up.
+written once, when the arena drops it or skips it, and nothing is read at start-up.
 
-Every dropped plan is written, replayed or not. Gating the write on an arena replay made it
-unreachable: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
-is dropped long before anything asks for its bytes again, and a whole boot's log (2026-12-10) read
-`spill: 0 written, 0 replayed` at every interval. What bounds the writes is the recording gate above
-(nothing cold is recorded past a half-full arena), not this loop: that boot dropped 178K plans in
-250 s, about 700 a second, where recording everything dropped 100K a second (8.8M in the 2026-12-09
-log, 5 replayed) and turned a 256 MB ring over in seconds. About 700 a second leaves the ring
-holding roughly ten minutes of drops, which is the time a block sits in the ring between being
-translated and being taken back.
+Every dropped plan is written, replayed or not. So is a plan the arena's recording gate skips
+(`hv_trans_cache_spill_put`): the block is still one the code cache will take back, and the
+ring is where its plan can wait for it. Without that, the plans of the blocks the gate keeps
+out of the warm arena were never written anywhere, and the log read `spill: 0 written, 0
+replayed` while the code cache took blocks back. Gating the write on an arena replay made it
+unreachable as well: the arena turns over in seconds and the code cache keeps a block for
+minutes, so a plan is dropped long before anything asks for its bytes again. What bounds the
+writes is the recording gate above (nothing cold is recorded into the arena past a half-full
+arena): that boot dropped 178K plans in 250 s, about 700 a second, where recording everything
+dropped 100K a second (8.8M in the 2026-12-09 log, 5 replayed) and turned a 256 MB ring over
+in seconds. The gate's skipped plans now go to the spill at the translation rate, and the ring
+still holds what it always did.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
@@ -230,7 +250,8 @@ hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/t
 
 The spill's two numbers are what says whether it pays: plans appended since the boot, and replays
 that came from the file rather than the arena. `written` should stay close to the number of plans
-the arena dropped (the `evicted` count), because every dropped plan is written; the recording
+the arena dropped (the `evicted` count) plus the plans its recording gate skipped (which go
+straight to the spill), because every one of them is written; the recording
 gate is what keeps that number at hundreds a second rather than the translation rate. A `written`
 stuck at 0 is the bug this section used to have (only replayed plans were written, and the arena
 drops a plan long before its block comes back). A zero `from the spill` share in a short boot is

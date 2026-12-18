@@ -58,6 +58,7 @@ struct HvTransSpill {
     uint64_t sync_lo, sync_hi;    /* the record range written since the last msync */
     uint64_t dirty;               /* written since the pages were last given back: the app's memory limit counts them */
     uint32_t stamp;
+    uint32_t unsynced;            /* records appended since the last spill_sync (direct puts sync every 256) */
     int fd;
 };
 
@@ -105,11 +106,48 @@ static size_t plan_bytes(uint32_t nhot, uint32_t pool_at, uint32_t npool, uint32
     return n;
 }
 
-/* The largest plan this format can hold: what the emitter's own buffers allow. */
+/* The largest plan this format can hold: what the emitter's own buffers allow. A flat plan (HV_K2, one part)
+   has its pool inside its hot words: pool_at counts into nhot, not ncold (which is 0), so the check is on the
+   part the pool follows. */
 static int plan_counts_ok(const HvTransCachePlan *p) {
     return p->nhot <= HV_TRANS_CACHE_MAX_WORDS && p->ncold <= HV_TRANS_CACHE_MAX_WORDS &&
-           p->pool_at <= p->ncold && p->npool <= HV_TRANS_CACHE_MAX_POOL &&
+           p->pool_at <= (p->flat ? p->nhot : p->ncold) && p->npool <= HV_TRANS_CACHE_MAX_POOL &&
            p->nrel <= HV_TRANS_CACHE_MAX_RELS && p->nsite <= HV_TRANS_CACHE_MAX_SITES && p->flat <= 1;
+}
+
+/* One plan's bytes, in the layout parse_plan reads back. Both sides of the format call this (record_plan's
+   arena path, and the spill's direct put for a plan the arena's gate did not keep), so the two cannot
+   drift apart. `b` holds plan_bytes(...) bytes. */
+static void plan_write(unsigned char *b, const HvTransCachePlan *p) {
+    put_u32(b + 0, p->nhot);
+    put_u32(b + 4, p->ncold);
+    put_u32(b + 8, p->pool_at);
+    put_u32(b + 12, p->npool);
+    put_u32(b + 16, p->nrel);
+    put_u32(b + 20, p->nsite);
+    put_u32(b + 24, p->flat);
+    if (p->npool) memcpy(b + PLAN_HEADER, p->kinds, p->npool);
+    unsigned char *q = b + align8(PLAN_HEADER + p->npool);
+    for (uint32_t k = 0; k < p->npool; k++, q += 8) put_u64(q, p->pool[k]);
+    for (uint32_t k = 0; k < p->nhot; k++, q += 4) put_u32(q, p->hot[k]);
+    for (uint32_t k = 0; k < p->pool_at; k++, q += 4) put_u32(q, p->cold[k]);
+    for (uint32_t k = 0; k < p->nrel; k++, q += 12) {
+        put_u32(q + 0, p->rel[k].at);
+        put_u32(q + 4, p->rel[k].target);
+        put_u32(q + 8, p->rel[k].from_cold);
+    }
+    q = b + align8((size_t)(q - b));
+    for (uint32_t k = 0; k < p->nsite; k++, q += 32) {
+        put_u32(q + 0, p->site[k].at);
+        put_u32(q + 4, p->site[k].flags);
+        put_u32(q + 8, p->site[k].stub);
+        put_u32(q + 12, p->site[k].cond_at);
+        put_u64(q + 16, p->site[k].target);
+        q[24] = p->site[k].cold;
+        q[25] = p->site[k].stub_cold;
+        q[26] = p->site[k].has_cond;
+        q[27] = p->site[k].patched;
+    }
 }
 
 int hv_trans_cache_init(HvTransCache *c, size_t capacity, size_t arena_capacity) {
@@ -283,35 +321,7 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
     size_t at = align8(c->arena_len);
     unsigned char *b = c->arena + at;
     memset(b, 0, need);
-    put_u32(b + 0, p->nhot);
-    put_u32(b + 4, p->ncold);
-    put_u32(b + 8, p->pool_at);
-    put_u32(b + 12, p->npool);
-    put_u32(b + 16, p->nrel);
-    put_u32(b + 20, p->nsite);
-    put_u32(b + 24, p->flat);
-    if (p->npool) memcpy(b + PLAN_HEADER, p->kinds, p->npool);
-    unsigned char *q = b + align8(PLAN_HEADER + p->npool);
-    for (uint32_t k = 0; k < p->npool; k++, q += 8) put_u64(q, p->pool[k]);
-    for (uint32_t k = 0; k < p->nhot; k++, q += 4) put_u32(q, p->hot[k]);
-    for (uint32_t k = 0; k < p->pool_at; k++, q += 4) put_u32(q, p->cold[k]);
-    for (uint32_t k = 0; k < p->nrel; k++, q += 12) {
-        put_u32(q + 0, p->rel[k].at);
-        put_u32(q + 4, p->rel[k].target);
-        put_u32(q + 8, p->rel[k].from_cold);
-    }
-    q = b + align8((size_t)(q - b));
-    for (uint32_t k = 0; k < p->nsite; k++, q += 32) {
-        put_u32(q + 0, p->site[k].at);
-        put_u32(q + 4, p->site[k].flags);
-        put_u32(q + 8, p->site[k].stub);
-        put_u32(q + 12, p->site[k].cond_at);
-        put_u64(q + 16, p->site[k].target);
-        q[24] = p->site[k].cold;
-        q[25] = p->site[k].stub_cold;
-        q[26] = p->site[k].has_cond;
-        q[27] = p->site[k].patched;
-    }
+    plan_write(b, p);
     c->arena_len = at + need;
     HvTransCacheEntry x = *e;
     x.plan_off = (uint32_t)at;
@@ -492,6 +502,7 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
     put_u64(s->base + 48, stamp);      /* the newest stamp: an older one in a slot is stale */
     if (s->sync_hi <= s->sync_lo || at < s->sync_lo) s->sync_lo = at;
     if (at + need > s->sync_hi) s->sync_hi = at + need;
+    s->unsynced++;
     c->spill_written++;
     return 0;
 }
@@ -530,6 +541,33 @@ static void spill_sync(HvTransCache *c) {
         }
         s->sync_lo = s->sync_hi = 0;
     }
+    s->unsynced = 0;
+}
+
+/* A plan the arena's recording gate did not keep, straight into the spill. The arena is a window of what came
+   back (record_plan stops recording what it has not seen twice once it is warm and half full); the code cache
+   still takes every block back, and the ring is where a plan can wait for a block to come back without the arena
+   turning over for it. The blob is built in a per-thread buffer (the recorder is the CPU translating, and only
+   one block is placed at a time per CPU), appended under the cache's lock, and written back in batches of 256
+   records like the ones making room drops (spill_sync) -- same-boot replays read the mapping, not the flash. */
+int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p) {
+    if (!c || !e || !p || !plan_counts_ok(p)) return -1;
+    size_t need = plan_bytes(p->nhot, p->pool_at, p->npool, p->nrel, p->nsite);
+    if (need > HV_TRANS_CACHE_MAX_PLAN) return -1;
+    static __thread unsigned char *blob;
+    static __thread size_t blob_cap;
+    if (need > blob_cap) {
+        unsigned char *grown = realloc(blob, need);
+        if (!grown) return -1;
+        blob = grown, blob_cap = need;
+    }
+    memset(blob, 0, need);
+    plan_write(blob, p);
+    pthread_mutex_lock(&c->lock);
+    int rc = c->spill ? spill_add(c, e, blob, need) : -1;
+    if (rc == 0 && c->spill && c->spill->unsynced >= 256) spill_sync(c);
+    pthread_mutex_unlock(&c->lock);
+    return rc;
 }
 
 /* A spilled plan, as a view into the mapping: the caller has the cache's lock, which is what keeps a

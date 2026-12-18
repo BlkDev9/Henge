@@ -494,6 +494,31 @@ int main(void) {
             hv_trans_cache_free(&u);
             remove(unused_file);
         }
+        /* a plan the arena's recording gate did not keep goes straight to the spill: the block is still one
+           the code cache takes back, and a replay finds it there though the arena never held it */
+        {
+            static char gated[280], gated_file[288];
+            snprintf(gated, sizeof gated, "%shenge-trans-cache-test-gated", fixture_root());
+            snprintf(gated_file, sizeof gated_file, "%s.spill", gated);
+            remove(gated_file);
+            HvTransCache g;
+            CHECK(hv_trans_cache_init(&g, 2, 4096) == 0);
+            g.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+            CHECK(hv_trans_cache_spill(&g, gated, 8) == 0);
+            CHECK(hv_trans_cache_spill_put(&g, &e[0], &q) == 0);
+            CHECK(g.count == 0 && g.evicted == 0 && g.spill_written == 1);   /* the arena holds nothing */
+            HvTransCachePlan out;
+            CHECK(hv_trans_cache_spill_plan(&g, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &out) == 0);
+            CHECK(out.nhot == q.nhot && memcmp(out.hot, q.hot, (size_t)q.nhot * 4) == 0);
+            CHECK(hv_trans_cache_spill_replay(&g, e[0].va, e[0].pa, 1, 0, sp_code, 5, &out, NULL, NULL) == 0);
+            /* no spill (or one that cannot take the plan): a miss, nothing recorded anywhere */
+            HvTransCache n;
+            CHECK(hv_trans_cache_init(&n, 2, 4096) == 0);
+            CHECK(hv_trans_cache_spill_put(&n, &e[0], &q) == -1 && n.count == 0 && n.spill_written == 0);
+            hv_trans_cache_free(&n);
+            hv_trans_cache_free(&g);
+            remove(gated_file);
+        }
         for (int i = 0; i < 3; i++) {
             /* the two in the table came back: worth keeping when they go */
             if (i == 2) for (size_t k = 0; k < s.count; k++) s.entries[k].used = 1;

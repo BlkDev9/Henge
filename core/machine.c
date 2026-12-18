@@ -438,6 +438,7 @@ static int init_rest(HvMachine *m) {
     pthread_mutex_init(&m->dev_mu, &ra);
     pthread_mutexattr_destroy(&ra);
     pthread_mutex_init(&m->tr_mu, NULL);
+    pthread_mutex_init(&m->evict_mu, NULL);
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
@@ -1015,6 +1016,7 @@ void hv_machine_free(HvMachine *m) {
         pthread_cond_destroy(&m->big_cv);
         pthread_mutex_destroy(&m->dev_mu);
         pthread_mutex_destroy(&m->tr_mu);
+        pthread_mutex_destroy(&m->evict_mu);
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
