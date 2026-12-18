@@ -46,17 +46,19 @@ Every change keeps its original author in the git history.
 - The log says which way a frame went: why the decoder did not come back (the engine's own reason,
   or no access unit and the bytes of the sample buffer, its NAL data and the format description it
   had), and for a picture that came out its sampled pixels (every 101st counted lit, and their
-  sum), so a blank picture reads 0 lit. The end line counts the frames decoded and failed, and
-  `HV_VTDEC_SESSIONS=2` is "frames decoded" in the settings (`devices/vtdec.c`, `devices/vtdec.h`,
-  `ios/Henge/EngineTuning.swift`).
+  sum), so a blank picture reads 0 lit. The end line counts the frames decoded and failed
+  (`devices/vtdec.c`, `devices/vtdec.h`).
 - A new format description drops the session's stored sample buffer, and destroying a session
   (`dinv`) frees it too. `tests/test_vtdec.c` checks the access unit built from a synthetic
   `hvcC` and `avcC` record and sample buffer, and the frame's way to the decoder where no decoder
   engine runs (`check_annexb`, `check_frame`; `docs/architecture.md`).
-- All of it is on by default now: `HV_VTDEC_SESSIONS` defaults to 2 (frames decoded), so the
-  device presents, opens sessions, takes the format description and decodes out of the box, with
-  no log unless `HV_VTDEC_LOG` or `HV_VTDEC_TRACE` is turned on (`devices/vtdec.c`,
-  `devices/vtdec.h`, `ios/Henge/EngineTuning.swift`).
+- The device presents and decodes: with `HV_VTDEC` on (its default) it opens sessions, takes the
+  format description and decodes, and `HV_VTDEC_SESSIONS` is gone — it was only there while the
+  decode path was incomplete. The switches `HV_VTDEC_LOG`, `HV_VTDEC_TRACE`, `HV_VTDEC_PROBE` and
+  `HV_VTDEC_LE` are now off when set to `0`: the engine settings write every switch to the
+  environment, the off ones too, as `0`, so trace stayed on after it was turned off. No log unless
+  `HV_VTDEC_LOG` or `HV_VTDEC_TRACE` is on (`devices/vtdec.c`, `devices/vtdec.h`,
+  `devices/vtdec_wire.c`, `ios/Henge/EngineTuning.swift`).
 - Each guest session has its own decoder: the engine kept one `VTDecompressionSession` for each
   codec and shared it between every guest session of that codec, so a second session's parameter
   sets rebuilt the session under the first and every frame after it failed with

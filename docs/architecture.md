@@ -249,18 +249,21 @@ guest asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it 
 `HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device at
 `106b:1a03` with 256 bytes of device config (zeros unless `HV_VTDEC_CONFIG="offset=value,..."`), 2
 queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits (`HV_VTDEC_FEATURES`) and the video class
-(`0x040000`). `HV_VTDEC_LOG` (or the machine's log level 2) logs the first 1000 lines of it:
-every device config read and write, every queue notification, each message with its parameters, the
-status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the same uncapped, with
-payload bytes and each queue's state at every kick. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
+(`0x040000`). While it is on, the guest's VideoToolbox decodes through it; only with it off does the
+guest keep its software path. `HV_VTDEC_LOG` (or the machine's log level 2) logs the first 1000 lines
+of it: every device config read and write, every queue notification, each message with its
+parameters, the status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the same
+uncapped, with payload bytes and each queue's state at every kick. Those switches (and
+`HV_VTDEC_PROBE`, `HV_VTDEC_LE`) are on when set and not `0`: the engine settings write every
+switch to the environment, the off ones too, as `0`. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
 decoders the host decodes (H.264's and HEVC's profiles and levels).
 
-What a create does is `HV_VTDEC_SESSIONS`: 0 refuses it, and the guest keeps its software
-path; 1 opens the session and refuses the stream's format description (`dsta`, `-12910`), which
-captures a whole format description in the log and still leaves the Mac decoding in software; 2
-(the default) also accepts the format description (whose codec and size the device reads out of the
-ImageDescription and stores), sends `Dpba` with the attributes the guest's output buffers are to
-have, and on a `dfrm` asks the guest for one buffer (`Dbuf`) and answers at once. The frame's
+A create of a codec the host's hardware decoder takes opens the session (refused in its `,err`,
+`-12906`, where it has none or the codec is not one it knows, so the guest keeps its software path
+for that codec). The session's format description is taken (refused, `-12910`, where the host has no
+hardware decoder for its codec; the device reads its codec and size out of the ImageDescription and
+stores it), sends `Dpba` with the attributes the guest's output buffers are to have, and on a `dfrm`
+asks the guest for one buffer (`Dbuf`) and answers at once. The frame's
 sample buffer is kept on the session whole (the message joined from its fragments), and the guest's
 answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
 buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the

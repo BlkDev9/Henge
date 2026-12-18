@@ -520,6 +520,13 @@ static void vtdec_notify(HvVirtio *v, int q) {
     if (done || raised) hv_virtio_interrupt(v);
 }
 
+/* Whether a switch of the engine settings is on: set and not "0" (the settings write every
+   switch to the environment, the off ones too, as "0", so a value being there says nothing). */
+static int env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && strcmp(v, "0") != 0;
+}
+
 HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     HvVtdec *d = calloc(1, sizeof *d);
     if (!d) return NULL;
@@ -555,17 +562,13 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
             p = end + 1;
         }
     }
-    d->probe = getenv("HV_VTDEC_PROBE") != NULL;      /* the first device: logs, answers nothing */
-    d->status_le = getenv("HV_VTDEC_LE") != NULL;     /* research: the status slot's byte order */
+    d->probe = env_on("HV_VTDEC_PROBE");      /* the first device: logs, answers nothing */
+    d->status_le = env_on("HV_VTDEC_LE");      /* research: the status slot's byte order */
     const char *lv = getenv("HV_VTDEC_LIST");
     d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
-    const char *sv = getenv("HV_VTDEC_SESSIONS");
-    d->sessions_on = sv ? atoi(sv) : 2; /* on by default: sessions and frames decoded, logs and all */
-    if (d->sessions_on < 0) d->sessions_on = 0;
-    if (d->sessions_on > 2) d->sessions_on = 2;
     d->decode = hv_vtdec_decode_new();
-    d->trace = getenv("HV_VTDEC_TRACE") != NULL;
-    d->log = d->trace || getenv("HV_VTDEC_LOG") != NULL || (m && m->log >= 2);
+    d->trace = env_on("HV_VTDEC_TRACE");
+    d->log = d->trace || env_on("HV_VTDEC_LOG") || (m && m->log >= 2);
     int slot = hv_pcie_attach(bus, &d->vio.pci);
     if (slot < 0) {
         free(d);
@@ -573,11 +576,9 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     }
     if (d->log) {
         int hw = hv_vtdec_hardware();
-        fprintf(stderr, "vtdec: 106b:1a03 at PCI slot %d (%d queues, features 0x%llx; %s; sessions %s), hardware decoders: H.264 %s, HEVC %s\n",
+        fprintf(stderr, "vtdec: 106b:1a03 at PCI slot %d (%d queues, features 0x%llx; %s), hardware decoders: H.264 %s, HEVC %s\n",
                 slot, nq, (unsigned long long)features,
-                d->probe ? "probe" : d->sessions_on ? "answers vtpv and opens sessions" : "answers vtpv",
-                d->sessions_on == 0 ? "refused" : d->sessions_on == 1 ? "opened, format refused"
-                                                                     : "opened, frames decoded",
+                d->probe ? "probe" : "answers vtpv, opens sessions and decodes frames",
                 hw & (1 << HV_VTDEC_H264) ? "yes" : "no", hw & (1 << HV_VTDEC_HEVC) ? "yes" : "no");
         if (d->trace) fprintf(stderr, "vtdec: tracing every message, payload and queue (HV_VTDEC_TRACE)\n");
     }

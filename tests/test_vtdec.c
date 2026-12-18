@@ -205,9 +205,9 @@ static void check_wire(void) {
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 0);
     CHECK(st == -19960);
 
-    /* +dec: refused in its reply's ,err where no session path is on (this test's device is zeroed:
-       HV_VTDEC_SESSIONS=0), with the version and the host's info, so the guest keeps its
-       software path */
+    /* +dec: a create opens the session where the host's hardware decoder decodes the codec
+       (refused in its reply's ,err where it has none); its reply carries the version and the
+       host's info either way */
     int32_t err;
     n = 0;
     put_header(req, &n, "+dec", 1, 104);
@@ -216,10 +216,13 @@ static void check_wire(void) {
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
     CHECK(st == 0 && gver == 6);
     CHECK(hv_vtdec_msg_parse(&m, out, rlen));
-    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -12906);
+    int hw = hv_vtdec_hardware();
+    int opens = (hw & (1 << HV_VTDEC_H264)) != 0;
+    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == (opens ? 0 : -12906));
     CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
     CHECK(hv_vtdec_msg_plist(&m, K_HIN, &pls, &plen) == 1 && plen >= 40);
-    CHECK(hv_vtdec_session_find(&d, m.uuid) < 0); /* nothing opened */
+    int opened = hv_vtdec_session_find(&d, m.uuid);
+    CHECK(opens ? opened >= 0 && d.sessions[opened].started == 0 : opened < 0);
     /* a create with no codec type is malformed, with no reply */
     n = 0;
     put_header(req, &n, "+dec", 1, 104);
@@ -317,9 +320,9 @@ static void check_wire(void) {
     hv_p_free(v);
 }
 
-/* The decoder session path, as far as it goes without a decoder: with HV_VTDEC_SESSIONS=1 a
-   create opens and the format description is refused (so the guest keeps its software path), with
-   =2 it is taken and a frame asks for a buffer that no host can answer. */
+/* The decoder session path: the create opens (where the host has a hardware H.264 decoder, as
+   the build Mac does), the format description is taken — its size read out of the
+   ImageDescription, Dpba sent — and a frame asks for a buffer that no host can answer yet. */
 static void check_sessions(void) {
     HvVtdec d;
     memset(&d, 0, sizeof d);
@@ -347,8 +350,7 @@ static void check_sessions(void) {
 
     uint8_t req[1024];
     HvVtdecMsg rm;
-    /* mode 1: the create opens, the format description is refused */
-    d.sessions_on = 1;
+    /* the create opens the session (its request's UUID is 0x11..): ,err 0 */
     n = 0;
     put_header(req, &n, "+dec", 1, 200);
     put_param(req, &n, K_COD, "=s32", be32key("avc1"));
@@ -365,8 +367,8 @@ static void check_sessions(void) {
     CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
     CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == -12906);
 
-    /* the session the create opened: a frame before any format is answered no decoder, and the
-       format description is refused in mode 1 */
+    /* the session the create opened (the test names it 0x33..): a frame before any format is
+       answered no decoder */
     uint8_t uuid[16];
     memset(uuid, 0x33, sizeof uuid);
     d.sessions[0].used = 1;
@@ -390,14 +392,8 @@ static void check_sessions(void) {
         memcpy(a + 16, fd, fdlen);
         n += 16 + fdlen;
     }
-    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
-    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
-    CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == -12910);
-    CHECK(d.sessions[0].started == 0);
-
-    /* mode 2: taken, the size read out of the ImageDescription, and Dpba sent from the device.
-       The answer to a frame then asks for a buffer, which the device holds. */
-    d.sessions_on = 2;
+    /* the format description is taken: its size read out of the ImageDescription, and Dpba sent
+       from the device. The answer to a frame then asks for a buffer, which the device holds. */
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
     CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
     CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == 0);
@@ -437,7 +433,6 @@ static void check_sessions(void) {
 static void check_frame(void) {
     HvVtdec d;
     memset(&d, 0, sizeof d);
-    d.sessions_on = 2;
     d.sessions[0].used = 1;
     d.sessions[0].started = 1;
     d.sessions[0].codec = HV_VTDEC_H264;

@@ -498,8 +498,8 @@ uint32_t hv_vtdec_build_rels(uint8_t *buf, uint32_t cap, const uint64_t *ids, ui
    The decoder list holds what hv_vtdec_hardware() decodes, in the keys and shapes Apple's hardware
    decoders' entries have (reims-vgpu's lists.rs, measured on macOS 27): the guest registers each as
    paravirtualized:<ID> and asks for its capabilities by the codec. A create of a codec the list
-   holds opens a session where HV_VTDEC_SESSIONS lets it and is refused in its `,err` where not, as a
-   host with no decoder refuses it; the guest then keeps its software path. */
+   holds opens a session and is refused in its `,err` where not, as a host with no decoder of it
+   refuses it; the guest then keeps its software path for that codec. */
 
 static const uint32_t h264_profiles[] = {66, 77, 100}; /* baseline, main, high */
 static const char *const h264_keys[] = {"66", "77", "100"};
@@ -897,10 +897,10 @@ static int read_format_description(const HvVtdecMsg *m, const uint8_t **fds, uin
     return found;
 }
 
-/* dsta: the session's format description. Stored whatever the mode, which is what a run at
-   HV_VTDEC_SESSIONS=1 is for. Mode 1 refuses it (unsupported data format), so the guest's
-   VideoToolbox decodes the stream in software; mode 2 takes it, sends Dpba (the attributes its
-   output buffers are to have) and lets the frames come. */
+/* dsta: the session's format description. Taken where the host's hardware decoder decodes its
+   codec; refused (unsupported data format) where it has none, or the codec is not one it knows:
+   the guest's VideoToolbox then decodes the stream in software. Taken, it sends Dpba (the
+   attributes its output buffers are to have) and lets the frames come. */
 static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
                        uint32_t *out_len) {
     int si = hv_vtdec_session_find(d, m->uuid);
@@ -913,8 +913,6 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
     int have = read_format_description(m, &fds, &fd_len, &codec, &w, &h);
     int32_t err = HV_VTDEC_NO_ERROR;
     if (!have) {
-        err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
-    } else if (d->sessions_on < 2) {
         err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
     } else {
         int known = codec_of(codec);
@@ -958,11 +956,10 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
    first), the sample buffer's own little-endian atoms inside it. *got 1 when one came. */
 
 /* dfrm: a sample to decode. With no decoder started it is answered NO_DECODER and nothing else
-   happens, as the reference host answers one. With one started (HV_VTDEC_SESSIONS=2) the host asks
-   the guest for an output buffer (`Dbuf`) and answers at once; the frame is emitted when the guest
-   answers. `sbf` is the sample buffer's bytes (the message's `,sbf`, joined from its fragments):
-   this takes ownership of them. One buffer a session is asked for, so a guest's lending pool
-   cannot run dry. */
+   happens, as the reference host answers one. With one started the host asks the guest for an output
+   buffer (`Dbuf`) and answers at once; the frame is emitted when the guest answers. `sbf` is the
+   sample buffer's bytes (the message's `,sbf`, joined from its fragments): this takes ownership of
+   them. One buffer a session is asked for, so a guest's lending pool cannot run dry. */
 static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
                        int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
     int si = hv_vtdec_session_find(d, m->uuid);
@@ -1169,8 +1166,8 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
     case VT_T_MEPS:
         return answer_meps(&m, status, out, cap, out_len);
     case VT_T_PDEC: {
-        /* A create: refused where the host has no decoder of the codec or no session path
-           (HV_VTDEC_SESSIONS=0), opened otherwise. Its ,err carries the answer either way. */
+        /* A create: refused where the host has no hardware decoder of the codec (or does not know
+           it), opened otherwise. Its ,err carries the answer either way. */
         int32_t cod = 0;
         uint32_t ver = 0;
         if (hv_vtdec_msg_s32(&m, VT_K_COD, &cod) < 0 || hv_vtdec_msg_u32(&m, VT_K_VER, &ver) < 0) {
@@ -1182,8 +1179,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
             return 0;
         }
         int codec = codec_of((uint32_t)cod);
-        int ok = codec >= 0 && d->sessions_on > 0 &&
-                 (hv_vtdec_hardware() & (1 << codec)) != 0 &&
+        int ok = codec >= 0 && (hv_vtdec_hardware() & (1 << codec)) != 0 &&
                  session_add(d, m.uuid, codec) >= 0;
         return answer_create(&m, ok ? HV_VTDEC_NO_ERROR : HV_VTDEC_COULD_NOT_FIND_VIDEO_DECODER, 1,
                              status, out, cap, out_len, guest_ver);

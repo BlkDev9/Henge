@@ -20,30 +20,30 @@
    has something to send, as Apple's does. A reply waits in the outbox while the guest has offered
    no receive buffer (a request's element is answered at once, so the guest's send never stalls on
    it). The device never writes guest memory outside that 4-byte slot: where a lent surface really
-   is is what the log has to settle before a decode may be written into one, which is what
-   HV_VTDEC_SESSIONS=2 is for.
+   is is what the log has to settle before a decode may be written into one.
 
-   HV_VTDEC (Engine settings, on) creates the device: a virtio device with Apple's PCI ID.
+   HV_VTDEC (Engine settings, on) creates the device: a virtio device with Apple's PCI ID. While it
+   runs, the guest's VideoToolbox decodes through it: a create of a codec the host's hardware decoder
+   takes opens a session, its format description is accepted, each frame is decoded with the host's
+   hardware decoder (devices/vtdec_decode.c) and emitted (`Demt`): the picture stays on the host, as
+   the guest's buffer has no address on the wire yet, so no guest memory is written, and a frame that
+   fails (or a create of a codec the host has no hardware decoder for, refused in its `,err`) fails
+   (`Demt` with kVTVideoDecoderBadDataErr) with its buffer given back (`Dfub`). Only with the device
+   off does the guest keep its software path.
+
    HV_VTDEC_LOG logs every device config read and write, every queue notification, each message
    offered with its parameters, each answer and each reply's delivery, the first 1000 lines.
    HV_VTDEC_TRACE logs all of that uncapped, with every parameter's payload as bytes and every
    queue's state at each kick: the run that says how a reply reaches the guest. HV_VTDEC_PROBE=1
-   makes it a probe again: it logs what arrives and answers nothing. HV_VTDEC_QUEUES (1-4, default
-   2) sets how many queues the device offers, HV_VTDEC_FEATURES (default 0) the virtio feature bits
-   it offers, and HV_VTDEC_CONFIG ("offset=value,...") its device config words. HV_VTDEC_LE writes
-   the 4-byte status slot little-endian (the protocol's other integers are big-endian; the log says
-   whether the guest took the answer). HV_VTDEC_LIST makes decs and dcap name the decoders the host
-   decodes; it is on by default (HV_VTDEC_LIST=0 turns it off). HV_VTDEC_SESSIONS says what a
-   decoder create does, and the session decodes by default (2): 0 refuses it, so the guest keeps
-   its software path and nothing of a session is ever sent; 1 opens it and refuses the stream's
-   format description (`dsta`), which is the run that captures a whole format description and
-   still leaves the Mac decoding in software; 2 also accepts the format description, asks the
-   guest for output buffers (`Dbuf`), decodes each frame with the host's hardware decoder
-   (devices/vtdec_decode.c) and emits it (`Demt`): the picture stays on the host, as the guest's
-   buffer has no address on the wire yet, so no guest memory is written, and a frame that fails
-   (or a host with no decoder) is failed (`Demt` with kVTVideoDecoderBadDataErr) with its buffer
-   given back (`Dfub`). The log stays off by default (`HV_VTDEC_LOG`, `HV_VTDEC_TRACE`). The
-   host's hardware decoder is devices/vtdec_decode.c (tests/test_vtdec.c). */
+   makes it a probe again: it logs what arrives and answers nothing. Those switches (and HV_VTDEC_LE)
+   are on when set and not "0": the engine settings write every switch to the environment, the off
+   ones too, as "0". HV_VTDEC_QUEUES (1-4, default 2) sets how many queues the device offers,
+   HV_VTDEC_FEATURES (default 0) the virtio feature bits it offers, and HV_VTDEC_CONFIG
+   ("offset=value,...") its device config words. HV_VTDEC_LE writes the 4-byte status slot
+   little-endian (the protocol's other integers are big-endian; the log says whether the guest took the
+   answer). HV_VTDEC_LIST makes decs and dcap name the decoders the host decodes; it is on by default
+   (HV_VTDEC_LIST=0 turns it off). The host's hardware decoder is devices/vtdec_decode.c
+   (tests/test_vtdec.c). */
 
 /* Sessions the guest has opened, by 16-byte UUID. */
 #define HV_VTDEC_MAX_SESSIONS 64
@@ -73,8 +73,6 @@ typedef struct HvVtdec {
     int probe;      /* HV_VTDEC_PROBE: log what arrives, answer nothing (the first device) */
     int status_le;  /* HV_VTDEC_LE: the 4-byte status slot little-endian, not big-endian */
     int advertise;  /* HV_VTDEC_LIST: decs and dcap name the decoders the host decodes */
-    int sessions_on; /* HV_VTDEC_SESSIONS: 0 refuse the create, 1 open it and refuse the format,
-                        2 also take the format description, ask the guest for buffers and decode (the default) */
     uint64_t next_req_id; /* counter for host-initiated requests */
     int said_rx; /* the no-receive-buffers line said once */
     uint64_t answered, refused, replies, delivered;
