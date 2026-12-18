@@ -705,6 +705,9 @@ struct SessionView: View {
     /// The login-screen latch has already asked this boot: a later sample or walk must
     /// not ask a second time.
     @State private var loginScreenAsked = false
+    /// This session picked the Mac up from a save: its picture is already on screen
+    /// (no paint to wait for), and its login screen, if it was at one, is the same one.
+    @State private var macResumed = false
 
     private func watchBiometricUnlock() async {
         lockEventsSeen = 0
@@ -734,6 +737,21 @@ struct SessionView: View {
             try? await Task.sleep(for: .milliseconds(500))
         }
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
+        // The latch says the login window's process spawned; its window may take another
+        // moment to paint, and asking over the boot's picture reads as asking too early.
+        // A resumed Mac's screen is already up: its picture needs no waiting for. The wait
+        // is the screen's own first swaps through the GPU (the boot picture is a separate
+        // framebuffer the GPU never draws), settled after, and bounded so a guest whose
+        // drawing this app cannot count still asks.
+        if !macResumed {
+            let painted = henge_vm_display_swaps()
+            var waited = 0.0
+            while !Task.isCancelled, !closing, state == 1,
+                  henge_vm_display_swaps() < painted + 2, waited < 15 {
+                try? await Task.sleep(for: .milliseconds(250))
+                waited += 0.25
+            }
+        }
         try? await Task.sleep(for: .milliseconds(1500))
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
         let context = LAContext()
@@ -1657,6 +1675,7 @@ struct SessionView: View {
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1
         var resumed = false
+        macResumed = false /* a restart after a shutdown boots from cold, whatever this session resumed before */
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
         if InstantResume.hasSave(for: mac) {
             if let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
@@ -1669,6 +1688,7 @@ struct SessionView: View {
                                      InstantResume.file(for: mac).path, saved.id, &buffer, buffer.count)
                 if rc == 0 {
                     resumed = true
+                    macResumed = true
                     HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
                 } else {
                     notResumed = String(cString: buffer)

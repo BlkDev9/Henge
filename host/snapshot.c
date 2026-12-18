@@ -777,9 +777,11 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         c->cntvoff = m->cntvoff;
     }
     hv_gicv3_update(b->gic);
-    /* A resumed Mac is past its boot: its resident login-window processes are not a new
-       login screen and must not ask for Face ID at the desktop. */
-    m->login_screen_seen = 1;
+    /* A resumed Mac re-derives its login-screen state from its own process list:
+       SecurityAgent runs only while the login screen is up, so a Mac paused there
+       asks again and one paused at the desktop does not. Its walking state starts
+       fresh (the saved proc pointers are this boot's, not the next one's). */
+    m->login_screen_seen = 0;
     m->proc_sample_ptr = 0;
     m->proc_walk_at = 0;
     if (b->snd) hv_virtio_snd_resume(b->snd);

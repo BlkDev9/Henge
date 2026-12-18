@@ -22,7 +22,9 @@ static int session_find(HvVtdec *d, const uint8_t *uuid) {
     return -1;
 }
 
-static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
+/* session_add stands ready for the decode path: a create is refused until then, so
+   nothing opens a session yet, and its mark says so to the compiler. */
+__attribute__((unused)) static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
     if (!d) return -1;
     if (session_find(d, uuid) >= 0) return 0;
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
@@ -460,12 +462,13 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return answer_dcap(d, &m, status, out, cap, out_len);
     case VT_T_MEPS:
         return answer_meps(&m, status, out, cap, out_len);
-    case VT_T_PDEC: {
-        int32_t cod = 0;
-        (void)hv_vtdec_msg_s32(&m, VT_K_COD, &cod);
-        (void)session_add(d, m.uuid, cod);
-        return answer_create(&m, HV_VTDEC_NO_ERROR, 1, status, out, cap, out_len);
-    }
+    case VT_T_PDEC:
+        /* No decode path yet: a session opened here was promised decodes that every ask
+           then lost (SESSION_NOT_FOUND), and the Mac's video layers blended their stale
+           frames — the ghosting the loupe showed over the desktop's video wallpaper. A
+           create refused in its ,err sends the guest back to its software path, which
+           decodes, until the device can carry a decode ask. */
+        return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_DECODER, 1, status, out, cap, out_len);
     case VT_T_PENC:
         return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_ENCODER, 1, status, out, cap, out_len);
     case VT_T_PMEP:

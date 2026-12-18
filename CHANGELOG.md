@@ -6,6 +6,44 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The video decoder's device stops promising decodes it cannot carry
+- The device opened the guest's decoder sessions (`+dec` answered with no error) while it
+  still has no decode path — every ask the guest then sent fell to `SESSION_NOT_FOUND`, and
+  the Mac's video layers, promised hardware decode that never came, blended their stale
+  frames: the ghosting the typing loupe showed over the desktop's video wallpaper with
+  `HV_VTDEC` on. A create is refused in its `,err` again, so the guest's VideoToolbox keeps
+  its software path and decodes — the state the device answers-its-driver milestone checked —
+  until the device can carry a decode ask (`devices/vtdec_wire.c`, `tests/test_vtdec.c`).
+
+### The biometric unlock asks when the login screen is on screen, and only then
+- The SecurityAgent latch is a *spawn* sign: loginwindow starts the agent a moment
+  before its window paints, so asking right away put Face ID over the boot's
+  picture. The app now waits for the login screen's own first frames through the
+  GPU (the boot picture is a separate framebuffer the GPU never draws), settled,
+  bounded at 15 s so a guest whose drawing it cannot count still asks
+  (`ios/Henge/SessionView.swift`).
+- A resumed Mac asked at the desktop: the restore set the latch (`login_screen_seen`)
+  to 1, and a latch of 1 is exactly what the app asks on. It now starts at 0 on
+  restore, and the guest's own process list answers instead — SecurityAgent runs
+  only while the login screen is up, so a Mac paused there asks again and one
+  paused at the desktop stays quiet (`host/snapshot.c`). The app skips the
+  paint wait for a resumed Mac: its picture is already on screen, and a Mac
+  paused at the login screen is looking at that same screen
+  (`macResumed`, reset when a restart boots from cold).
+- `core/proc_scan.o` joined the engine's link line: `machine.c`'s walk referenced
+  it and every target that links the engine failed at the link (the walk's own
+  test linked it alone and passed, so `make test` caught nothing).
+
+### The zoom's flight accelerates out and eases home
+- The start's and close's flying preview read as travelling flat and snapping into place:
+  the flight's scale and travelling corner are Animatable modifiers, and the curves that
+  were supposed to carry them sat on the chain's deprecated `.animation(_:value:)` and on a
+  `zoomOut` set bare from a task resumption, which left the flight without its easing. The
+  change is wrapped in the flight's own `withAnimation` now, and both modifiers re-assert
+  the 0.32 s easeInOut on their own data, so the zoom accelerates out of the hero's slot
+  and decelerates home, whichever path flips it
+  (`ios/Henge/HengeApp.swift`).
+
 ### Henge Input appears as a Mac input source, so the keyboard opens when a text field takes focus
 - The Mac's input-source picker skips a bundle whose identifier does not contain `inputmethod`,
   and imklaunchagent refuses a connection name that is not `<bundle id>_Connection`: Henge Input
