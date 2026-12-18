@@ -107,8 +107,8 @@ void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const
     if (identity_model_number[0]) snprintf(id.model_number, sizeof id.model_number, "%s", identity_model_number);
     if (identity_uuid[0] && strlen(identity_uuid) == 36) {
         uint8_t parsed[16];
-        int ok = 1;
-        for (int i = 0, j = 0; i < 36 && ok; i++) {
+        int ok = 1, j = 0;
+        for (int i = 0; i < 36 && ok; i++) {
             if (i == 8 || i == 13 || i == 18 || i == 23) { ok = identity_uuid[i] == '-'; continue; }
             unsigned v;
             if (sscanf(identity_uuid + i, "%1x", &v) != 1) ok = 0;
