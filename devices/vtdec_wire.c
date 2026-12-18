@@ -44,6 +44,7 @@ int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
 }
 
 static void session_clear(HvVtdec *d, int i) {
+    hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, i);
     free(d->sessions[i].fd);
     d->sessions[i].fd = NULL;
     d->sessions[i].fd_len = 0;
@@ -926,6 +927,7 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             free(d->sessions[si].sbf);
             d->sessions[si].sbf = NULL;
             d->sessions[si].sbf_len = 0;
+            hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].fd = malloc(fd_len);
             if (d->sessions[si].fd) {
                 memcpy(d->sessions[si].fd, fds, fd_len);
@@ -1247,6 +1249,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
             d->sessions[si].fd = NULL, d->sessions[si].fd_len = 0;
             free(d->sessions[si].sbf);
             d->sessions[si].sbf = NULL, d->sessions[si].sbf_len = 0;
+            hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].started = 0;
         }
         return answer_err(&m, HV_VTDEC_NO_ERROR, status, out, cap, out_len);
@@ -1339,7 +1342,7 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                     d->decode_failed++;
                 } else {
                     char derr[200] = "";
-                    if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, d->sessions[si].codec, au, au_len,
+                    if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
                                                pic, w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
                         hv_vtdec_log(d, "the frame fails: %s", derr);
                         d->decode_failed++;

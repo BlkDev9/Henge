@@ -59,9 +59,10 @@ struct RootView: View {
     /// blurred out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
-    /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame,
-    /// over a whole second) — a start before the zoom grows, a close after the zoom has
-    /// shrunk home. Never over 1: the bounce scales inside, not outside. 1 at rest.
+    /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame),
+    /// never over 1 — the bounce scales inside, not outside. A start gives first and the
+    /// zoom picks up from the bottom of it, the rise back running with the scale up; a
+    /// close gives after the zoom has shrunk home. 1 at rest.
     @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
@@ -325,14 +326,14 @@ struct RootView: View {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The close's bounce: the preview gives inward — a spring carries it down to
-            // 86% and a plain spring brings it back to full, inside the hero's frame and
-            // over a whole second, never shrunk to nothing — then the overlay clears and
-            // the hero picture takes its place at the same size the frame after.
-            withAnimation(.spring(duration: 0.3, bounce: 0.2)) { zoomBounce = 0.86 }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            // 86% and a plain spring brings it back to full, inside the hero's frame, in
+            // half a second (0.15 + 0.35), never shrunk to nothing — then the overlay
+            // clears and the hero picture takes its place at the same size the frame after.
+            withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
+            try? await Task.sleep(nanoseconds: 150_000_000)
             guard bootZoom?.id == mac.id else { return }
-            withAnimation(.spring(duration: 0.7, bounce: 0)) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            withAnimation(.spring(duration: 0.35, bounce: 0)) { zoomBounce = 1 }
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
@@ -367,26 +368,26 @@ struct RootView: View {
             return
         }
         // The copy takes the hero's place in the same frame it is asked for, at the hero's
-        // own size — no jump — then gives inward: a spring carries it down to 86% and a
-        // plain spring brings it back to full, inside the hero's frame and over a whole
-        // second; only then does it scale up over half a second while the page fades out
-        // and settles smaller behind — one movement start to finish.
+        // own size — no jump — then gives inward: a spring carries it down to 86% inside
+        // the hero's frame, and the zoom picks up from the bottom of it — the bounce's
+        // rise to full (0.35 s) runs with the start of the scale up (half a second),
+        // while the page fades out and settles smaller behind. The bounce is half a
+        // second in all (0.15 + 0.35); one movement start to finish, with no pause at
+        // 86% and none at full size.
         zoomBounce = 1
         bootZoom = mac
-        withAnimation(.spring(duration: 0.3, bounce: 0.2)) { zoomBounce = 0.86 }
+        withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
         Task { @MainActor in
-            // The give takes 0.3 s and the rise back 0.7 — the bounce a whole second;
-            // the zoom begins once it has settled.
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard bootZoom?.id == mac.id else { return }
-            withAnimation(.spring(duration: 0.7, bounce: 0)) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            // The give takes 0.15 s; the zoom begins from the bottom of it, the rise back
+            // to full with it.
+            try? await Task.sleep(nanoseconds: 150_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
             // draw the scale and corners carry the same curve on their own changes too
             // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes half a second.
             withAnimation(.easeInOut(duration: 0.5)) { zoomOut = true }
+            withAnimation(.easeInOut(duration: 0.35)) { zoomBounce = 1 }
             withAnimation(.easeInOut(duration: 0.5).delay(0.12)) {
                 pageHidden = true
                 pageScaled = true
@@ -479,9 +480,10 @@ struct RootView: View {
                                    band: band, innerCorner: innerCorner, grow: grow,
                                    glow: DeskGlow.shared.color(for: bootZoom)))
                 // The bounce: the preview gives inward (1 → 0.86 → 1) inside the hero's
-                // frame — never over 1, never scaled outside it — over a whole second: a
-                // start before the zoom grows, a close after the zoom has shrunk home.
-                // Scaled about the picture's centre, before it is placed.
+                // frame — never over 1, never scaled outside it — and its rise runs with
+                // the zoom: a start's scale up picks up from the bottom of the give, a
+                // close's gives after the zoom has shrunk home. Scaled about the
+                // picture's centre, before it is placed.
                 .scaleEffect(zoomBounce)
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)

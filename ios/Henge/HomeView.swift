@@ -922,6 +922,17 @@ private struct MacHero: View {
             PreviewShape()
                 .fill(Desk.raised.opacity(0.75))
                 .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
+                // The slot keeps reporting its rectangle with no picture in it: the close's
+                // flight lands on where the hero is now, not where it was when the start
+                // left — a page re-laid or the window resized through the session left
+                // the frame read at the start stale, and the picture landed beside the
+                // slot. The reading is the slot's, the same shape the picture fills.
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: PreviewFrameKey.self,
+                                               value: [mac.id: proxy.frame(in: .global)])
+                    }
+                }
         } else {
             previewPicture
         }

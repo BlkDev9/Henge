@@ -275,15 +275,24 @@ line counts the frames decoded and failed.
 
 `devices/vtdec_decode.c` is the host's decoder engine the message layer calls: it takes a
 stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access unit (start
-codes 00 00 01, parameter sets ahead of the picture), makes one `VTDecompressionSession` per stream
-with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` so a host without the
+codes 00 00 01, parameter sets ahead of the picture) for the guest session's own slot (one decoder
+session per guest session, `HV_VTDEC_DECODE_SLOTS` of them), makes one `VTDecompressionSession` per
+slot with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` so a host without the
 hardware decoder fails instead of decoding in software, decodes synchronously and copies the picture
-out as 8-bit BGRA. `tests/test_vtdec.c` encodes a frame with VideoToolbox's encoder on the host,
+out as 8-bit BGRA. A slot's session is made again where its parameter sets (or codec) changed, and
+dropped when the guest closes its session, a new format description replaces its stream, or the
+device goes (`hv_vtdec_decode_forget`). Two guest sessions of one codec never share a decoder: when
+one decoder for each codec was shared, the second stream's parameter sets rebuilt the session under
+the first, and every frame after that failed with `kVTVideoDecoderReferenceMissingErr` (-17694) —
+the run that said so: 319 frames decoded, 507 failed, every failing one `decoder returned -17694`.
+A decode the decoder refuses now carries the sample's NAL count and its first NAL's type (19/20/21
+an IDR frame, 1 a P frame), which says whether a frame failed for its reference or was never a
+keyframe at all. `tests/test_vtdec.c` encodes a frame with VideoToolbox's encoder on the host,
 builds its Annex B access unit, and decodes it back through the engine in both codecs, checking the
 picture's two halves; a host with no hardware H.264 decoder, or whose VideoToolbox services cannot
 start (as on the build Mac used here, where both the encoder's and the decoder's sessions fail to
 open), skips it. `tests/test_vtdec.c` checks the access unit built from a synthetic record and
-sample buffer, and the frame's way to the decoder, where no decoder runs.
+sample buffer, the frame's way to the decoder, where no decoder runs, and the slot's bounds.
 
 ## The trackpad
 

@@ -796,7 +796,7 @@ static void check_parse(void) {
     /* a slice with no parameter sets before it */
     const uint8_t slice[] = {0, 0, 0, 1, 0x65, 0x88};
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "no parameter sets", __LINE__);
     /* H.264: SPS alone (its PPS was never sent) with a picture */
     static const uint8_t sps[] = {0x67, 0x42, 0xc0, 0x1e, 0xf4, 0x21, 0x22};
@@ -807,7 +807,7 @@ static void check_parse(void) {
     memcpy(sps_slice + n, sc, 4), n += 4;
     memcpy(sps_slice + n, slice + 4, sizeof slice - 4), n += sizeof slice - 4;
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_H264, sps_slice, n, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, sps_slice, n, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "incomplete", __LINE__);
     /* H.264: SPS and PPS in one NAL unit with the picture in none */
     static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
@@ -818,7 +818,7 @@ static void check_parse(void) {
     memcpy(ps_only + n, sc, 4), n += 4;
     memcpy(ps_only + n, pps, sizeof pps), n += sizeof pps;
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_H264, ps_only, n, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, ps_only, n, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "no picture", __LINE__);
     /* HEVC: VPS, SPS and PPS (the NAL type in bits 1..6) with no picture */
     const uint8_t hevc_ps_only[] = {
@@ -827,21 +827,29 @@ static void check_parse(void) {
         0, 0, 0, 1, 0x44, 0x01,
     };
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_HEVC, hevc_ps_only, sizeof hevc_ps_only, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_HEVC, hevc_ps_only, sizeof hevc_ps_only, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "no picture", __LINE__);
     /* arguments the engine refuses before it looks at the access unit */
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 2, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, 2, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "unknown codec", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_H264, slice, 0, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, 0, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "empty access unit", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 4, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 4, err, sizeof err) == -1);
     has_reason(err, "row", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(NULL, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(NULL, 0, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 64, err, sizeof err) == -1);
     has_reason(err, "no decoder engine", __LINE__);
+    /* a slot outside the engine's table: the whole table has one decoder each */
+    err[0] = 0;
+    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_DECODE_SLOTS, HV_VTDEC_H264, slice, sizeof slice, out, 16, 16, 64, err,
+                                sizeof err) == -1);
+    has_reason(err, "slot", __LINE__);
+    /* a session let go when none stands yet, and no engine at all: no trouble */
+    hv_vtdec_decode_forget(d, 0);
+    hv_vtdec_decode_forget(NULL, 0);
     hv_vtdec_decode_free(d);
 }
 
@@ -919,31 +927,31 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
     CHECK(out != NULL);
     if (d && out) {
         char err[256] = "";
-        int r = hv_vtdec_decode_frame(d, codec, au, n, out, W, H, (size_t)W * 4, err, sizeof err);
+        int r = hv_vtdec_decode_frame(d, 0, codec, au, n, out, W, H, (size_t)W * 4, err, sizeof err);
         if (r) fprintf(stderr, "%s: decode: %s\n", name, err);
         CHECK(r == 0);
         if (r == 0) check_picture(name, out);
         /* a second picture through the same session (its parameter sets unchanged) */
         err[0] = 0;
-        r = hv_vtdec_decode_frame(d, codec, au, n, out, W, H, (size_t)W * 4, err, sizeof err);
+        r = hv_vtdec_decode_frame(d, 0, codec, au, n, out, W, H, (size_t)W * 4, err, sizeof err);
         if (r) fprintf(stderr, "%s: second decode: %s\n", name, err);
         CHECK(r == 0);
         /* garbage is refused, with a reason */
         const uint8_t junk[] = {0, 0, 0, 1, 0x67, 0x42};
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, codec, junk, sizeof junk, out, W, H, (size_t)W * 4, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, junk, sizeof junk, out, W, H, (size_t)W * 4, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* a picture of another size is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, codec, au, n, out, W / 2, H, (size_t)(W / 2) * 4, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, out, W / 2, H, (size_t)(W / 2) * 4, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* a row shorter than the picture is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, codec, au, n, out, W, H, 16, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, out, W, H, 16, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* an empty access unit is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, codec, au, 0, out, W, H, (size_t)W * 4, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, 0, out, W, H, (size_t)W * 4, err, sizeof err) == -1);
     }
     free(out);
     hv_vtdec_decode_free(d);

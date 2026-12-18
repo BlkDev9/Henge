@@ -57,6 +57,18 @@ Every change keeps its original author in the git history.
   device presents, opens sessions, takes the format description and decodes out of the box, with
   no log unless `HV_VTDEC_LOG` or `HV_VTDEC_TRACE` is turned on (`devices/vtdec.c`,
   `devices/vtdec.h`, `ios/Henge/EngineTuning.swift`).
+- Each guest session has its own decoder: the engine kept one `VTDecompressionSession` for each
+  codec and shared it between every guest session of that codec, so a second session's parameter
+  sets rebuilt the session under the first and every frame after it failed with
+  `kVTVideoDecoderReferenceMissingErr` (-17694) — the run that said so: 319 frames decoded, 507
+  failed, every failing one `decoder returned -17694`. Now the engine keeps a slot for each of the
+  device's sessions, makes a slot's session again only where its own parameter sets (or codec)
+  changed, and lets it go when the guest closes the session, a new format description replaces
+  its stream, or the device goes (`hv_vtdec_decode_forget`). A refused decode now says the
+  sample's NAL count and its first NAL's type (19/20/21 an IDR, 1 a P frame), which tells a lost
+  reference from a stream that never sent a keyframe (`devices/vtdec_decode.c`,
+  `devices/vtdec_decode.h`, `devices/vtdec_wire.c`, `tests/test_vtdec.c`,
+  `docs/architecture.md`).
 
 ### The biometric unlock waits for the login screen's own picture, not the boot screen's
 - The unlock latches on a process named `SecurityAgent` (the login window's password
@@ -135,21 +147,26 @@ Every change keeps its original author in the git history.
   the picture it belongs to and is already in place the frame the preview lands
   (`PreviewBezel.glowScale(for:)`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
 
-### A Mac's start and a close give the preview a bounce inside the hero's frame
+### A Mac's start gives and the zoom picks up from it, and a close lands on the hero it left
 - Starting a Mac showed the flying preview standing still at the hero for 120 ms, then scaling to the
   screen over 0.32 s — no welcome at all. It now begins with a bounce: the preview takes the hero's own
-  size (no jump at the tap), gives inward to 86% and springs back to full — inside the hero's frame,
-  never over it, the rise on a spring with no bounce so nothing scales outside — over a whole second
-  (`zoomBounce`), and only then scales up to cover the screen over half a second, the page fading out
-  behind it over that same 0.5 s. The first pass started it already scaled down at 86% and let a bouncy
-  spring carry it over the hero's size and back for two seconds; the bounce was outside and too long.
+  size (no jump at the tap), gives inward to 86% — inside the hero's frame, never over it — and the
+  zoom picks up from the bottom of it: the rise back to full runs with the start of the scale up, the
+  bounce half a second in all (0.15 + 0.35 s, `zoomBounce`), the page fading out behind it. A rise back
+  to full on its own before the zoom began read as a bounce, a pause at normal size, and only then the
+  scale up — two movements, not one. The first pass started it already scaled down at 86% and let a
+  bouncy spring carry it over the hero's size and back for two seconds; the bounce was outside and too
+  long.
 - Closing a session scaled the preview home over 0.32 s and simply cleared it. It now shrinks home over
   half a second while the page fades back in, then gives the same inward bounce — down to 86% and back
-  to full over a whole second — and the overlay clears, the hero picture taking its place at the same
-  size the frame after. A spring to zero there was cut off mid-flight at about a tenth of its size when
-  the overlay cleared, and clamped at the floor it jiggled. The zoom's own curves (the frame, its
-  travelling screen corner, the blur and the black) all run over the same 0.5 s, so nothing snaps into
-  place (`ios/Henge/HengeApp.swift`).
+  to full in half a second (0.15 + 0.35 s) — and the overlay clears, the hero picture taking its place
+  at the same size the frame after. The hero's slot keeps reporting its rectangle with no picture in it
+  too: the landing lands on where the hero is at the close, not where it was when the start left — a
+  page re-laid or the window resized through the session landed the picture beside the slot. A spring
+  to zero there was cut off mid-flight at about a tenth of its size when the overlay cleared, and
+  clamped at the floor it jiggled. The zoom's own curves (the frame, its travelling screen corner, the
+  blur and the black) all run over the same 0.5 s, so nothing snaps into place
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
 
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
 - The pictures flying between a row and the hero carried a bezel whose band was measured off the
