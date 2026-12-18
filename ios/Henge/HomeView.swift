@@ -619,12 +619,14 @@ struct HomeView: View {
                     if !landed {
                         switchPictureBody(flight.from, image: flight.outgoingImage, heroSize: true)
                             .modifier(SwitchTravel(t: flight.flying ? 1 : 0,
-                                                   from: heroFrom, to: rowTo))
+                                                   from: heroFrom, to: rowTo,
+                                                   glow: DeskGlow.shared.color(for: flight.from)))
                             .accessibilityHidden(true)
                     }
                     switchPictureBody(flight.to, image: flight.incomingImage, heroSize: true)
                         .modifier(SwitchTravel(t: flight.flying ? 1 : 0,
-                                               from: rowFrom, to: heroTo))
+                                               from: rowFrom, to: heroTo,
+                                               glow: DeskGlow.shared.color(for: flight.to)))
                         .accessibilityHidden(true)
                 }
                 .allowsHitTesting(false)
@@ -655,8 +657,7 @@ struct HomeView: View {
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
-                words: heroWords,
-                swapFlight: flying)
+                words: heroWords)
             // A card per Mac, with an identity transition: the one taking the hero is
             // drawn already as the hero, so the card is in place on the tap frame, and
             // only its words wait for the pictures to cover them.
@@ -715,6 +716,10 @@ private struct SwitchTravel: ViewModifier, Animatable {
     var t: Double
     let from: CGRect
     let to: CGRect
+    /// The light this picture's Mac throws, tagging the screen it last showed: the glow
+    /// behind the picture is its own, so it travels with the picture rather than the empty
+    /// hero slot holding a light while the preview is away.
+    let glow: Color
 
     var animatableData: Double {
         get { t }
@@ -729,6 +734,10 @@ private struct SwitchTravel: ViewModifier, Animatable {
         let y = from.minY + (to.minY - from.minY) * k
         let band = PreviewBezel.width(for: width)
         let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
+        // The glow keeps its spread proportional to the picture's width, as the hero's
+        // does at its own: at the row it is a whisper, and it grows as the picture flies
+        // in to the hero.
+        let glowScale = PreviewBezel.glowScale(for: width)
         return ZStack {
             Color.black
             content
@@ -739,6 +748,14 @@ private struct SwitchTravel: ViewModifier, Animatable {
         .clipShape(PreviewShape())
         .overlay(PreviewShape().strokeBorder(Color.black, lineWidth: band))
         .overlay(PreviewShape().strokeBorder(Desk.hairline, lineWidth: 0.5))
+        .background {
+            if !DeskGlow.throwsNoLight(glow) {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(glow.opacity(0.2))
+                    .blur(radius: 52 * glowScale)
+                    .padding(-24 * glowScale)
+            }
+        }
         .offset(x: x, y: y)
     }
 }
@@ -783,10 +800,6 @@ private struct MacHero: View {
     /// either one cuts the words at the landing, where nothing covers them, or at the
     /// tap, while the picture is still down in its row. Nil at rest and at the landing.
     var words: VirtualMac?
-    /// The swap in flight, when this card is the one taking (or keeping) the hero: its
-    /// progress drives the glow behind the empty slot (`previewGlow`), so the light
-    /// changes during the swap rather than going out with the picture.
-    var swapFlight: SwitchFlight?
     /// The card on its way out, drawn as a drawing only: it measures nothing and reports
     /// no geometry.
     var ghost = false
@@ -900,41 +913,18 @@ private struct MacHero: View {
 
     @ViewBuilder private var preview: some View {
         if pictureHidden || zoomingID == mac.id {
-            // A flying copy has the picture: this slot holds the card's shape, empty — but
-            // not bare. The screen's own light stays behind it for the whole flight (here,
-            // and as the picture flies, the pictures are carried by the overlay alone):
-            // at rest it is this Mac's tagged glow; mid-swap it blends between the two
-            // Macs' tagged glows on the flight's progress, so the light never goes out
-            // while the swap runs and never jumps at its end either. The slot itself is
+            // A flying copy has the picture: this slot holds the card's shape, empty — and
+            // bare. The screen's own light now flies with the picture itself (the swap's
+            // pictures and the start's zoom each bring it, in `SwitchTravel` and `BootZoom`),
+            // so this empty slot does not stand in place glowing while the picture is away
+            // and wait for the preview to come back with the light. The slot itself is
             // `Desk.raised` at 0.75: at half strength it read as barely there at all.
             PreviewShape()
                 .fill(Desk.raised.opacity(0.75))
                 .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
-                .background {
-                    let average = previewGlow
-                    if !DeskGlow.throwsNoLight(average) {
-                        RoundedRectangle(cornerRadius: 26, style: .continuous)
-                            .fill(average.opacity(0.2))
-                            .blur(radius: 52)
-                            .padding(-24)
-                    }
-                }
         } else {
             previewPicture
         }
-    }
-
-    /// The light behind an empty preview slot: this Mac's own tagged glow at rest, blended
-    /// toward the incoming Mac's over a swap flight. Both ends are per-Mac tags, known
-    /// before the flight starts, so the glow changes *during* the swap — never measured
-    /// at its end and never simply gone while the pictures fly.
-    private var previewGlow: Color {
-        if let flight = swapFlight {
-            return Desk.blendGlow(DeskGlow.shared.color(for: flight.from),
-                                  DeskGlow.shared.color(for: flight.to),
-                                  t: flight.swapProgress)
-        }
-        return DeskGlow.shared.color(for: mac)
     }
 
     private var previewPicture: some View {

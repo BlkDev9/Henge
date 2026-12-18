@@ -1086,6 +1086,14 @@ enum PreviewBezel {
         let band = self.width(for: width)
         return max((width - 2 * band) * scale + band, min(width * 0.14, 6))
     }
+
+    /// The glow's spread for a picture `width` points wide: the hero's own glow (a 52-point
+    /// blur, padded 24 out) scaled with the picture, from the hero's width down — one at the
+    /// hero, a whisper on a row's thumbnail, so the light travels with the picture instead
+    /// of standing at a fixed spread around it.
+    static func glowScale(for width: CGFloat) -> CGFloat {
+        width / max(min(UIScreen.main.bounds.width, 680) - 32 - 28, 1)
+    }
 }
 
 /// The shape of a Mac's picture: a rounded rectangle whose corner is the device screen's at its

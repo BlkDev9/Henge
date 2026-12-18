@@ -267,7 +267,6 @@ struct MacSettingsView: View {
                 row("Back Up", symbol: "square.and.arrow.up", tint: Desk.accentLight) { machines.export(mac) }
             }
             if let folder = machines.lastExport {
-                divider
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(ByteText.floored(machines.lastExportBytes)), compressed and checked. To restore it, choose Bring in a Mac and pick this folder. Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -280,7 +279,6 @@ struct MacSettingsView: View {
             divider
             row("Clear Errors", symbol: nil, tint: Desk.accentLight) { confirmClear = true }
             if cleared {
-                divider
                 Text("Cleared. The next time this Mac starts, iBoot boots macOS instead of offering to reinstall it.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     .padding(17).frame(maxWidth: .infinity, alignment: .leading)

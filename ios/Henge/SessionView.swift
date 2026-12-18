@@ -343,10 +343,25 @@ struct SessionView: View {
                 AbsolutePointer.screen = nil
                 TouchBarRelay.shared.setWanted(false)
             }
+            // The Details page arrives the way the app's pages do: PageArrive draws it
+            // from 0.9 at its top-left with its frame made larger by the same scale,
+            // faded in on the page's own spring — not the sheet's slide up from the
+            // bottom. Kept mounted, as a tab's page is, so the settle has a page to
+            // play on; a sibling of the session's stack, so it lies in the safe area —
+            // inside the stack, which ignores the safe area, its Done bar would sit
+            // under the notch. Away, it answers no touches and is hidden.
+            GeometryReader { page in
+                details
+                    .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
+                    .onChange(of: showDetails) { _, on in if on { refreshDetails() } }
+            }
+            .opacity(showDetails ? 1 : 0)
+            .allowsHitTesting(showDetails)
+            .accessibilityHidden(!showDetails)
+            .animation(reduceMotion ? nil : DeskMotion.arrive, value: showDetails)
         }
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
-        .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
         // The shut-down question is answered where it is asked (stopPrompt, anchored to the
         // pressed button); the force question has no pressed button of its own — it is the
         // wait's verdict — so it stays a dialog at the screen's bottom.
@@ -952,7 +967,7 @@ struct SessionView: View {
                             if zoomAvailable {
                                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
                             }
-                            tool("info.circle", "Details") { showDetails = true }
+                            tool("info.circle", "Details") { openDetails() }
                             Rectangle().fill(Desk.hairline).frame(width: 1, height: 22).padding(.horizontal, 4)
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
                                 // Where the pressed button is, for the prompt to hang from.
@@ -1121,7 +1136,7 @@ struct SessionView: View {
             if zoomAvailable {
                 tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             }
-            tool("info.circle", "Details", tint: .white) { showDetails = true }
+            tool("info.circle", "Details", tint: .white) { openDetails() }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
             // No Pause button here: pausing is under the Shut down dialog's "Pause Instead",
             // where the Mac is stopped by hand, and the pill keeps the tools used while it
@@ -1498,10 +1513,9 @@ struct SessionView: View {
                         .deskCard()
                     }
                     VStack(spacing: 0) {
-                        SettingsValueRow(title: "Helper", value: helperRunning ? "On" : "Not set up")
-                        SettingsDivider()
+                        SettingsValueRow(title: "Guest Tools", value: helperRunning ? "On" : "Not set up")
                         if !helperRunning {
-                            SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Henge Helper and local networks. Henge Helper is required for native touch to work on macOS 27 guests.")
+                            SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Guest Tools and local networks. Guest Tools is required for native touch to work on macOS 27 guests.")
                             Button("Paste command") {
                                 typeDetailsCommand(Sharing.setUpCommand)
                             }
@@ -1565,19 +1579,35 @@ struct SessionView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.detailsPage)
             .deskClearBar()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showDetails = false }
+                    Button("Done") { closeDetails() }
                 }
             }
         }
+        // The page's surface, behind the navigation stack itself: the bar above it is
+        // clear (`deskClearBar`), so the page's grey shows through the bar as it does
+        // under the rows — and it reaches past the safe area, over the status bar's
+        // strip, the way the app's pages cover the device.
+        .background { Desk.detailsPage.ignoresSafeArea() }
     }
 
-    // The sheet needs time to close before typing. The user presses Return in the guest.
+    /// Opens the Details page the way the app's pages arrive (`PageArrive`): drawn from 0.9
+    /// at its top-left with its frame made larger, on the page's own spring — the same
+    /// entrance a tab switch plays.
+    private func openDetails() {
+        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { showDetails = true }
+    }
+
+    /// Closes it the same way back.
+    private func closeDetails() {
+        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { showDetails = false }
+    }
+
+    // The page needs time to leave before typing. The user presses Return in the guest.
     private func typeDetailsCommand(_ command: String) {
-        showDetails = false
+        closeDetails()
         Task {
             try? await Task.sleep(nanoseconds: 600_000_000)
             await Keys.typeSlowly(command)

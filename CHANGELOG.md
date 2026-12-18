@@ -6,6 +6,66 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Every tab pill lifts its whole label under the pointer or the finger, any of the three
+- Only the chosen tab answered the scale animation, and only its symbol moved: the other two
+  pills' labels stayed still under the pointer and the press, and the words never lifted on any.
+  Each pill's whole label — symbol and words together — now lifts a step under the pointer
+  (`.onHover`, for any of the three, chosen or not), and on the finger's press too
+  (`TabPillPress`, the pill's own gesture rather than the button style's flaky press state);
+  the accent copy over the slab rides the same lift, and the label eases back down as the
+  pointer or finger leaves (`ios/Henge/HengeApp.swift`).
+
+### The Details page arrives as the app's pages do, the pointer choice is a pill, and notes sit under their rows
+- The Details sheet slid up from the bottom of the screen — the only page in the app that did
+  not arrive the way the rest do. It is kept mounted in the session now and arrives with the
+  pages' own `PageArrive`: 0.9 at its top-left with its frame made larger by the same scale,
+  faded in on the page's own spring (`DeskMotion.arrive`). It is laid out in the safe area, so
+  its Done bar stays under the status bar's strip while the page's grey reaches over that
+  strip (`ios/Henge/SessionView.swift`, `ios/Henge/HengeApp.swift`).
+- The pointer choice opened a menu ("Touch screen" with a chevron); it is the segmented pill
+  now that the disk size and the resolution drag — and "Applies the next time a Mac starts."
+  rides the same line as what the choice says, instead of a second note set apart
+  (`ios/Henge/SettingsView.swift`).
+- A hairline cut every description off the rows it explains: the Mac's memory note, the
+  pointer's and the trackpad's, the Touch Bar's, the Shortcuts', the engine settings', the
+  details page's and the two in the manage card. They are gone, so a note sits right under
+  its rows the way every card's note does (`ios/Henge/SettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`, `ios/Henge/MacSettingsView.swift`,
+  `ios/Henge/SessionView.swift`).
+- The helper is "Guest Tools" where the app names it: the Details page's row and its note (the
+  "Helper" row, Henge Helper there), and the Native touch note in Settings, which called it
+  the Mac's sharing helper (`ios/Henge/SessionView.swift`, `ios/Henge/SettingsView.swift`).
+
+### A tab switch's page draws out of its bounds at 0.9, so the bottom keeps its content through the settle
+- The arriving page scaled from 98% anchored at the top and drew inside its own frame: the bottom 2%
+  of the screen showed only the page's colour — the page's content was missing there until the
+  spring finished. The page now settles from 0.9, anchored top-left, with its frame made larger by
+  the same scale (`PageArrive`, an animatable modifier): the scaled page draws out of its bounds and
+  renders the whole slot at every frame, so the content at the bottom of the screen is there from
+  the first frame while the page zooms 0.9 → 1 (`ios/Henge/HengeApp.swift`).
+
+### The glow follows its preview: it travels with a swap and a start's zoom, never waiting in the hero slot
+- A Mac's screen light stood behind the hero's empty preview slot: during a swap it blended
+  between the two Macs there while the pictures flew, and during a start it simply stayed at the
+  hero — so the glow never went with the picture and only came back when the real preview
+  returned at the landing. The empty slot is bare now, and each flying picture brings its own
+  Mac's glow: the swap's two pictures in `SwitchTravel` (spread scaled to the picture's width,
+  from a whisper on the row to the hero's own) and the start's zoom in `BootZoom` (behind the
+  frame, scaled with the zoom and carried by the bounce), so the light travels and grows with
+  the picture it belongs to and is already in place the frame the preview lands
+  (`PreviewBezel.glowScale(for:)`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
+### A Mac's start bounces in and a close bounces out: a whole second of bounce, half a second of scaling
+- Starting a Mac showed the flying preview standing still at the hero for 120 ms, then scaling to the
+  screen over 0.32 s — no welcome at all. It now begins with a bounce-in: the preview springs up at the
+  hero from 86% to its full size over a whole second (`zoomBounce`), and only then scales up to cover
+  the screen over half a second, the page fading out behind it over that same 0.5 s.
+- Closing a session scaled the preview home over 0.32 s and simply cleared it. It now shrinks home over
+  half a second while the page fades back in, then ends with a bounce-out: the preview springs away from
+  the hero to nothing over a whole second before the overlay clears. The zoom's own curves (the frame,
+  its travelling screen corner, the blur and the black) all run over the same 0.5 s, so nothing snaps
+  into place (`ios/Henge/HengeApp.swift`).
+
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
 - The pictures flying between a row and the hero carried a bezel whose band was measured off the
   frame's layout width. While the frame animated from the row's 44 to the hero's 620 — and back on
