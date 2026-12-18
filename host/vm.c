@@ -190,6 +190,20 @@ static int fail(char *err, size_t n, const char *msg) {
     return -1;
 }
 
+/* An 8-4-4-4-12 UUID in text into its sixteen bytes. 1 if it reads as one. */
+static int parse_uuid(const char *s, uint8_t out[16]) {
+    if (!s || strlen(s) != 36) return 0;
+    int j = 0;
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return 0; continue; }
+        int c = (unsigned char)s[i];
+        int v = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0) return 0;
+        if (i == 0 || s[i - 1] == '-') out[j] = (uint8_t)(v << 4); else { out[j] |= (uint8_t)v; j++; }
+    }
+    return j == 16;
+}
+
 /* A branch landing where no translation is (an illegal instruction, or a fault
    fetching one): say where, and which direct branches in translated code lead
    there, for a crash report cannot. */
@@ -444,6 +458,12 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
     if (c->soc_name && *c->soc_name)
         snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+    /* The rest of the identity the Mac's settings can change (HvVmConfig): the board serial, the
+       model number and the UUID, over whatever the ECID or the software identity gave. */
+    if (c->mlb && *c->mlb) snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+    if (c->model_number && *c->model_number)
+        snprintf(id.model_number, sizeof id.model_number, "%s", c->model_number);
+    if (c->identity_uuid) parse_uuid(c->identity_uuid, id.uuid);
     legacy_identity = c->legacy_identity != 0;
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
@@ -485,6 +505,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
+    hv_dt_fixup_set_display_corner(c->display_corner); /* the device's screen corners */
     /* The tree's model identifier and product name become the same Mac the config region names;
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;

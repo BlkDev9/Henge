@@ -51,12 +51,12 @@ struct RootView: View {
     @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
-    /// The session blurred out and ready to leave: closing drives the blur-out with state,
+    /// The session faded out and ready to leave: closing drives the fade-out with state,
     /// because a removal transition froze halfway whenever another update landed during it.
     @State private var sessionDown = false
     /// The start's opening: the Mac whose preview flies from the hero to cover the screen,
-    /// how far it has grown and blurred into black, the picture itself, and the page
-    /// blurred out behind it.
+    /// how far it has grown and faded into black, the picture itself, and the page
+    /// faded out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
     /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame),
@@ -163,7 +163,7 @@ struct RootView: View {
             if let running {
                 SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
-                    // With no preview to fly, the session blurs in over the page (the
+                    // With no preview to fly, the session fades in over the page (the
                     // macSwap transition); a start with one hands over on the preview's
                     // black. Closing fades it back out and settles it a little smaller —
                     // state-driven, so a mid-flight update can only snap to the end, never
@@ -307,9 +307,9 @@ struct RootView: View {
         bootZoom = mac
         zoomOut = true
         zoomBounce = 1
-        withAnimation(.easeIn(duration: 0.18)) { sessionDown = true }
+        withAnimation(.easeIn(duration: 0.14)) { sessionDown = true }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await Task.sleep(nanoseconds: 140_000_000)
             guard bootZoom?.id == mac.id, sessionDown else { return }
             // Released without animation while the page is still hidden: snapping back to
             // full size there cannot be seen, and the fade below runs at full size.
@@ -318,22 +318,23 @@ struct RootView: View {
             // it held down come back under the picture, and the page re-lays unseen.
             running = nil
             sessionDown = false
-            // The zoom shrinks home over half a second, with the page fading in behind.
-            withAnimation(.easeInOut(duration: 0.5)) {
+            // The zoom shrinks home over a third of a second, with the page fading in
+            // behind.
+            withAnimation(.easeInOut(duration: 0.32)) {
                 zoomOut = false
                 pageHidden = false
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 320_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The close's bounce: the preview gives inward — a spring carries it down to
-            // 86% and a plain spring brings it back to full, inside the hero's frame, in
-            // half a second (0.15 + 0.35), never shrunk to nothing — then the overlay
-            // clears and the hero picture takes its place at the same size the frame after.
-            withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            // The close's bounce: the preview gives inward — an ease carries it down to 86%
+            // and another brings it back to full, inside the hero's frame, in a third of a
+            // second (0.12 + 0.22), never shrunk to nothing — then the overlay clears
+            // and the hero picture takes its place at the same size the frame after.
+            withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.86 }
+            try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
-            withAnimation(.spring(duration: 0.35, bounce: 0)) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            withAnimation(.easeOut(duration: 0.22)) { zoomBounce = 1 }
+            try? await Task.sleep(nanoseconds: 220_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
@@ -343,20 +344,20 @@ struct RootView: View {
 
     /// The start's opening: the hero's preview flies from its place in the card to cover the
     /// screen — the same picture, growing out of the geometry it had — while the page behind
-    /// it fades out and settles a little smaller. Near the end the copy blurs into black, and
+    /// it fades out and settles a little smaller. Near the end the copy fades into black, and
     /// the session takes over, black with "Mac is starting". Nothing covers the page but the
     /// flying preview and the black it carries with it. The copy leaves from the hero
     /// picture's own rectangle wherever the page currently sits — there is no scroll to the
     /// top first. Without a preview to fly, or with Reduce Motion, the session opens with
-    /// its own blur-in.
+    /// its own fade-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil, bootZoom == nil else { return }
         zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
         guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else {
-            // No preview to fly (or Reduce Motion): the session opens with its own blur-in.
+            // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
             // The page and the pill are hidden first so `pageHidden` means one thing —
             // a session is up — and the pill fades back in with the page when it closes
-            // (`closeSession`), instead of staying lit under the blur-in and popping
+            // (`closeSession`), instead of staying lit under the fade-in and popping
             // through the close ahead of the page.
             withAnimation(reduceMotion ? nil : DeskMotion.swap) {
                 running = mac
@@ -368,36 +369,36 @@ struct RootView: View {
             return
         }
         // The copy takes the hero's place in the same frame it is asked for, at the hero's
-        // own size — no jump — then gives inward: a spring carries it down to 86% inside
+        // own size — no jump — then gives inward: an ease carries it down to 86% inside
         // the hero's frame, and the zoom picks up from the bottom of it — the bounce's
-        // rise to full (0.35 s) runs with the start of the scale up (half a second),
-        // while the page fades out and settles smaller behind. The bounce is half a
-        // second in all (0.15 + 0.35); one movement start to finish, with no pause at
-        // 86% and none at full size.
+        // rise to full (0.22 s) runs with the start of the scale up (0.32 s), while the
+        // page fades out and settles smaller behind. The bounce is a third of a second in
+        // all (0.12 + 0.22); one movement start to finish, with no pause at 86% and
+        // none at full size.
         zoomBounce = 1
         bootZoom = mac
-        withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
+        withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.86 }
         Task { @MainActor in
-            // The give takes 0.15 s; the zoom begins from the bottom of it, the rise back
+            // The give takes 0.12 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
             // draw the scale and corners carry the same curve on their own changes too
-            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes half a second.
-            withAnimation(.easeInOut(duration: 0.5)) { zoomOut = true }
-            withAnimation(.easeInOut(duration: 0.35)) { zoomBounce = 1 }
-            withAnimation(.easeInOut(duration: 0.5).delay(0.12)) {
+            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes a third of a second.
+            withAnimation(.easeInOut(duration: 0.32)) { zoomOut = true }
+            withAnimation(.easeOut(duration: 0.22)) { zoomBounce = 1 }
+            withAnimation(.easeInOut(duration: 0.32).delay(0.08)) {
                 pageHidden = true
                 pageScaled = true
             }
-            // The zoom (500) and the page's fade behind it (120 later): the flight is
-            // landed, the black it blurs into is on screen, and the session can open
+            // The zoom (320) and the page's fade behind it (80 later): the flight is
+            // landed, the black it fades into is on screen, and the session can open
             // under it unseen.
-            try? await Task.sleep(nanoseconds: 620_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The black the picture blurred into is on screen: the session opens under it,
+            // The black the picture faded into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
             // crossfade can show the page between the two.
             running = mac
@@ -411,8 +412,8 @@ struct RootView: View {
 
     /// The start's flying preview: it leaves from the hero picture's own rectangle in the
     /// window — the same picture at the same size and corner radius — and grows, without
-    /// ever changing its aspect, until it covers the screen. Only the picture itself blurs
-    /// and fades to black: the device's outline rides outside both and stays a sharp black
+    /// ever changing its aspect, until it covers the screen. Only the picture itself
+    /// fades to black: the device's outline rides outside both and stays a sharp black
     /// frame around it all the way up, while the corner the picture is clipped to travels
     /// from the hero's 18 points to the host screen's own radius, so the shape it hands
     /// over to the session is the device's screen (`BootZoom`).
@@ -442,27 +443,20 @@ struct RootView: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: innerWidth, height: innerHeight)
-                            // The blur applies to the picture alone, and sits inside the clip:
-                            // the bezel is held by the frame outside the blur, so the outline
-                            // stays sharp while its contents dissolve. In light mode there is
-                            // none: the picture dissolves into the session's black either
-                            // way, and the blur is the dark mode's own easing into it. An
-                            // opaque blur under the clip also squared the hero's rounded
-                            // corners off the moment the flight began; inside it, the corner
-                            // holds.
-                            .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
                         // The session's own black the picture fades into, under the bezel
                         // and clipped with the screen: the outline is never blackened by
                         // it — it is already black, and stays round the fading picture to
                         // the end. The session's black, not the app's page: the page showed
                         // between the landing and the session, a whole beat of background
-                        // where the screen should already read as the Mac's.
+                        // where the screen should already read as the Mac's. The picture
+                        // itself does not blur: an eased fade into black is slicker, where
+                        // a blur smeared it in the dark mode's last frames.
                         Color.black
                             .opacity(zoomOut ? 1 : 0)
-                            // Blurred in by the zoom's own landing: opaque as the flight
-                            // ends (500), so the black is on screen when the session
+                            // Faded in by the zoom's own landing: opaque as the flight
+                            // ends (320), so the black is on screen when the session
                             // opens under it.
-                            .animation(.easeIn(duration: 0.25).delay(0.25), value: zoomOut)
+                            .animation(.easeIn(duration: 0.18).delay(0.14), value: zoomOut)
                     }
                     .frame(width: innerWidth, height: innerHeight)
                     // The screen inside the bezel is clipped to the same travelling corner
@@ -472,7 +466,7 @@ struct RootView: View {
                     .modifier(BootZoomScreenCorner(t: zoomOut ? 1 : 0,
                                                    startCorner: innerCorner,
                                                    endCorner: Device.screenCornerRadius))
-                    .animation(.easeInOut(duration: 0.5), value: zoomOut)
+                    .animation(.easeInOut(duration: 0.32), value: zoomOut)
                 }
                 .frame(width: start.width, height: start.height)
                 .modifier(BootZoom(t: zoomOut ? 1 : 0,
@@ -488,10 +482,10 @@ struct RootView: View {
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over half a second. The
-                // picture's frame is fixed at its own size, so nothing re-lays itself out
-                // inside the zoom.
-                .animation(.easeInOut(duration: 0.5), value: zoomOut)
+                // scale and the corner all ride this one curve over a third of a second.
+                // The picture's frame is fixed at its own size, so nothing re-lays itself
+                // out inside the zoom.
+                .animation(.easeInOut(duration: 0.32), value: zoomOut)
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -612,7 +606,7 @@ struct RootView: View {
         .ignoresSafeArea(edges: .top)
         .opacity((edgeCovered || pageHidden) ? 0 : 1)
         .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.5).delay(0.12), value: pageHidden)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32).delay(0.08), value: pageHidden)
         .allowsHitTesting(false)
     }
 
@@ -628,7 +622,7 @@ struct RootView: View {
         .frame(height: 96)
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(pageHidden ? 0 : 1)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.5).delay(0.12), value: pageHidden)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32).delay(0.08), value: pageHidden)
         .allowsHitTesting(false)
     }
 
@@ -743,10 +737,10 @@ private struct BootZoom: ViewModifier, Animatable {
             .scaleEffect(scale)
             // The flight's own curve, on the modifiers that draw it: the scale and the
             // corner are this modifier's animatable data, and the change is animated here
-            // too, so the flight eases over half a second whichever way the state flip
-            // arrives — an update without a transaction cannot leave it travelling straight
-            // and snapping home.
-            .animation(.easeInOut(duration: 0.5), value: t == 1)
+            // too, so the flight eases over a third of a second whichever way the state
+            // flip arrives — an update without a transaction cannot leave it travelling
+            // straight and snapping home.
+            .animation(.easeInOut(duration: 0.32), value: t == 1)
     }
 }
 
@@ -770,8 +764,8 @@ private struct BootZoomScreenCorner: ViewModifier, Animatable {
                                         style: .continuous))
             // The same curve the frame's own clip rides (`BootZoom`), attached to the
             // clip it draws, so the screen's corner eases with the rest of the flight over
-            // half a second.
-            .animation(.easeInOut(duration: 0.5), value: t == 1)
+            // a third of a second.
+            .animation(.easeInOut(duration: 0.32), value: t == 1)
     }
 }
 

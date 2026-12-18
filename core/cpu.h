@@ -123,8 +123,9 @@ typedef struct HvCpu {
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    uint64_t inline_pad;     /* 0x518: leaves slot open for win_base (#157) before the 12 inline sysregs */
-    /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
+    uint64_t inline_pad;     /* 0x518: leaves slot open for win_base (#157) before the inline sysregs */
+    /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before the timer
+       registers; then 0x580..0x590: the generic timer registers read inline (translate.c). */
     uint64_t ttbr0_el1;      /* 0x520 */
     uint64_t ttbr1_el1;      /* 0x528 */
     uint64_t contextidr_el1; /* 0x530 */
@@ -137,14 +138,18 @@ typedef struct HvCpu {
     uint64_t amair_el1;      /* 0x568 */
     uint64_t mpidr;          /* 0x570 */
     uint64_t cntv_cval;      /* 0x578 */
-    /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    uint64_t cntv_ctl;       /* 0x580: generic timer registers read inline at EL1 (translate.c) */
+    uint64_t cntp_ctl;       /* 0x588 */
+    uint64_t cntp_cval;      /* 0x590 */
+    uint64_t cnt_pad[(0x600 - 0x598) / 8]; /* 0x598..0x5ff: to tlb's 128-byte alignment */
+    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -189,9 +194,8 @@ typedef struct HvCpu {
     uint32_t next_cid, kernel_gen;
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
-    /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. */
-    uint64_t cntv_ctl;
-    uint64_t cntp_ctl, cntp_cval;
+    /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. The control
+       and compare registers are in the inline block above. */
 
     uint32_t index;          /* which CPU: m->percpu[index] holds its caches and interrupt lines */
     struct HvPerCpu *pc_state;
@@ -256,7 +260,7 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x580
+#define HV_CPU_TLB         0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -275,6 +279,9 @@ typedef struct HvCpu {
 #define HV_CPU_AMAIR_EL1   0x568
 #define HV_CPU_MPIDR       0x570
 #define HV_CPU_CNTV_CVAL   0x578
+#define HV_CPU_CNTV_CTL    0x580
+#define HV_CPU_CNTP_CTL    0x588
+#define HV_CPU_CNTP_CVAL   0x590
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -310,6 +317,9 @@ _Static_assert(offsetof(HvCpu, mdscr_el1) == HV_CPU_MDSCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, amair_el1) == HV_CPU_AMAIR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, mpidr) == HV_CPU_MPIDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntv_cval) == HV_CPU_CNTV_CVAL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntv_ctl) == HV_CPU_CNTV_CTL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntp_ctl) == HV_CPU_CNTP_CTL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntp_cval) == HV_CPU_CNTP_CVAL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");

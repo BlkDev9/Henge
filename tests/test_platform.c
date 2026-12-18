@@ -223,17 +223,39 @@ static void test_model_display(void) {
     hv_platform_model_display(NULL, &px_w, &px_h, &mm_w, &mm_h, &cut_w, &cut_h);
     CHECK(px_w == 0 && px_h == 0 && mm_w == 0 && mm_h == 0 && cut_w == 0 && cut_h == 0);
     hv_platform_model_display("Mac17,13", NULL, NULL, NULL, NULL, NULL, NULL); /* no pointers: safe */
-    /* The panel's DisplayID: a real panel of the same size supplies it; a screenless
-       Mac, the Neo (no notch) and anything unknown have none. */
+    /* The panel's DisplayID: every panel the guest's override folder names has its own,
+       the 14-inch panels the higher ID of a pair -- 0xa04e for the 14-inch PROLED XDR,
+       0xa04d for the 16-inch one, 0xa052 for the 13.6-inch Liquid Retina, 0xa051 for the
+       15-inch one -- and Mac17,13's own is 0xa06e. A panel with no description there
+       (the 13-inch Pro with its Touch Bar panel, the Neo, the desktops) has none. */
     CHECK(hv_platform_model_display_id("Mac17,13") == 0xa06e);
     CHECK(hv_platform_model_display_id("Mac17,3") == 0xa052);
     CHECK(hv_platform_model_display_id("Mac14,2") == 0xa052); /* the panel that really is its */
-    CHECK(hv_platform_model_display_id("Mac14,9") == 0);
+    CHECK(hv_platform_model_display_id("Mac17,4") == 0xa051);
+    CHECK(hv_platform_model_display_id("Mac14,15") == 0xa051);
+    CHECK(hv_platform_model_display_id("Mac14,9") == 0xa04e);
+    CHECK(hv_platform_model_display_id("Mac14,5") == 0xa04e);
+    CHECK(hv_platform_model_display_id("Mac14,10") == 0xa04d);
+    CHECK(hv_platform_model_display_id("Mac14,6") == 0xa04d);
+    CHECK(hv_platform_model_display_id("Mac14,7") == 0);
     CHECK(hv_platform_model_display_id("Mac17,5") == 0);
     CHECK(hv_platform_model_display_id("Mac13,1") == 0);
     CHECK(hv_platform_model_display_id("Mac99,1") == 0);
     CHECK(hv_platform_model_display_id(NULL) == 0);
     CHECK(hv_platform_model_display_id("") == 0);
+    /* The artwork-device-subtype a real tree names: the panel's native height, with the
+       13.6-inch Airs' 1665 (a pixel past their 1664). */
+    CHECK(hv_platform_model_artwork("Mac17,13") == 1986);
+    CHECK(hv_platform_model_artwork("Mac14,9") == 1964);
+    CHECK(hv_platform_model_artwork("Mac14,10") == 2234);
+    CHECK(hv_platform_model_artwork("Mac17,3") == 1665);
+    CHECK(hv_platform_model_artwork("Mac14,2") == 1665);
+    CHECK(hv_platform_model_artwork("Mac14,15") == 1864);
+    CHECK(hv_platform_model_artwork("Mac17,4") == 1864);
+    CHECK(hv_platform_model_artwork("Mac14,7") == 1600);
+    CHECK(hv_platform_model_artwork("Mac17,5") == 1506);
+    CHECK(hv_platform_model_artwork("Mac13,1") == 0);
+    CHECK(hv_platform_model_artwork(NULL) == 0);
 }
 
 static void test_uuid_text(void) {

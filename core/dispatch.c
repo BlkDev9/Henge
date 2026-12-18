@@ -333,7 +333,10 @@ static void evict_bucket(HvMachine *m) {
     evict_order = evict_grow(evict_order, &evict_order_cap, (size_t)n + 1, sizeof *evict_order);
     for (uint32_t i = 0; i < n; i++) evict_order[cursor[evict_cross_seg[i]]++] = evict_cross[i];
     uint64_t *incoming = hv_incoming_bits(m, m->evict_seg);
-    if (m->evict_scan_words) memset(incoming, 0, (size_t)m->evict_scan_words * sizeof *incoming);
+    /* Atomic stores: an SMC invalidation clears a bit in a word of this bitmap meanwhile (hv_slot_target_remove),
+       and a plain memset could put the bits it read back after the clear. Clearing is all this does, so a store
+       of zero races only other clears, which lose nothing. */
+    for (uint32_t w = 0; w < m->evict_scan_words; w++) __atomic_store_n(&incoming[w], 0, __ATOMIC_RELEASE);
     m->incoming_used[m->evict_seg] = 0;
     m->evict_inc_at = 0;
     m->evict_inc_n = n;
@@ -377,6 +380,14 @@ static inline void unchain_prefetch(HvMachine *m, const uint64_t *incoming, uint
    larger half of the work: on the phone 263K exits of a 64 MiB segment, about 800 ms with every CPU stopped, against
    about 50 ms for the segment's own slots (whose numbers are still in memory order).
 
+   The translation lock is taken per slot, and only for the stores and the branch rewrites: the misses that find
+   the slot's arrays and its site take most of the walk, and holding the lock across them was what made every
+   publisher wait for a whole 2 ms slice (translation lock waits were 27.9% of a CPU on the phone). The scan, the
+   bucket and the prefetching run without it. An invalidation (hv_invalidate_code, under the same lock) or a chain
+   (chain(), under it too) can unchain or re-chain a slot between the scan and this walk: the slot's tag is read
+   first, without the lock, and checked again under it, and a slot that no longer names this segment is skipped --
+   what the other one did to it is the newer chain.
+
    A CPU can meet the segment while this runs -- by a chain whose site has not been reached yet -- but its code is
    intact and still a translation of the guest's own words, and the ring does not write into the segment until the
    eviction is done, so such a CPU runs the block it expected and leaves by its stub, where the exit is translated
@@ -390,6 +401,7 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     static size_t nwords_cap;
     size_t nwords = 0;
     uint32_t unchained = 0, slot_only = 0, done = 0;
+    const uint8_t mine = (uint8_t)(m->evict_seg + 1u);
     for (; i < n; i++) {
         uint32_t idx = evict_order[i];
         /* Prefetch the slot arrays a few entries ahead (site order keeps one segment's pages hot). */
@@ -403,18 +415,29 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
                 if (cond) __builtin_prefetch(cond, 1, 0);
             }
         }
-        /* Cross-segment only (own entries were filtered in evict_begin); unchain it. */
-        int patched = m->slot_tseg[idx] & HV_SLOT_PATCHED;
+        /* Cross-segment only (own entries were filtered in evict_begin). What the slot was chained to, read
+           without the lock: an invalidation or a chain that moved it meanwhile leaves it to that one. */
+        uint8_t tag = __atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE);
+        if ((tag & ~HV_SLOT_PATCHED) != mine) { done++; goto sliced; }
+        int patched = tag & HV_SLOT_PATCHED;
+        uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
+        uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+        uint32_t xpa = m->slot_xpa[idx];
+        /* The slot's arrays are read above, unlocked; the lock covers only its state and the rewrites. */
+        pthread_mutex_lock(&m->tr_mu);
+        if (__atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE) != tag) {
+            pthread_mutex_unlock(&m->tr_mu);
+            done++;
+            goto sliced;
+        }
         m->slot_tseg[idx] = 0;
         m->slots[idx] = 0;
-        if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
+        if (xpa) hv_slot_xlist_unlink(m, idx);
         unchained++;
         if (!patched) {
             slot_only++;
         } else {
             size_t before = nwords;
-            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
-            uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
             if (site && stub) {
                 uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
                 if (nwords + 2 > nwords_cap) {
@@ -428,7 +451,6 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
                     hv_jit_write(r, site, &insn, 4);
                     words[nwords++] = site;
                 }
-                uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
                 if (cond) {
                     uint32_t old = *cond, insn = old;
                     if (hv_branch_retarget(&insn, site - cond) && insn != old) {
@@ -439,7 +461,9 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
             }
             slot_only += nwords == before;
         }
+        pthread_mutex_unlock(&m->tr_mu);
         done++;
+    sliced:
         /* A slice ends between two slots. */
         if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
             (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline)) {
@@ -498,7 +522,10 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
             if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
             m->slots[idx] = 0;
         }
-        /* The slot was this segment's own, so its exit went with the code: free for the next translation. */
+        /* The slot was this segment's own, so its exit went with the code: free for the next translation.
+           Its cross-page addend is cleared with it: the slot handed out again may be another exit's, and
+           placement gives its own (translate.c), but nothing else reads a freed slot's before it is placed. */
+        m->slot_xa[idx] = 0;
         m->slot_free[m->nslot_free++] = idx;
         i++;
         done++;
@@ -526,6 +553,7 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     m->evict_state = 0;
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED);
     hv_jit_evict_done(&m->jit); /* the writer may have the segment from here; its filling comes next */
+    __atomic_store_n(&m->evict_hurry, 0, __ATOMIC_RELAXED); /* room again (the segment just came back): gaps are worth it */
 }
 
 void hv_evict_blocks(HvMachine *m) {
@@ -540,11 +568,14 @@ void hv_evict_blocks(HvMachine *m) {
     uint64_t slice = (uint64_t)m->evict_slice_us * 24u; /* 24 ticks a microsecond */
     /* A gap is only worth anything while the guest can place a block in it: it fills the segment the eviction is going
        to hand over, and that filling is what pays for the wall time the slice costs. Once the writer has run out of
-       room, every visit is one more stop of every CPU (a kick, three parks, three unparks) for another slice and
-       nothing runs in between -- henge.log (build 693894e) has 1100 visits for 5 evictions that way, 220 stops a
-       segment. So the writer says when it is out (HvMachine.evict_hurry) and the rest is done in one go. */
+       room, no gap lets the guest run until the segment is handed over, so the writer says when it is out
+       (HvMachine.evict_hurry) and the visits follow one another at once (gap 0) -- but each is still a slice, so
+       the stop a visit costs stays bounded rather than finishing the rest of the segment in one go (the 183.8 ms
+       longest visit of the log). */
     int hurry = __atomic_load_n(&m->evict_hurry, __ATOMIC_RELAXED) != 0;
-    uint64_t deadline = slice && !hurry ? t0 + slice : 0;
+    /* A hurry (the writer is out of room) drops only the gaps: the visit is still a slice, so an eviction
+       never holds every CPU for the rest of a segment's chains in one stop (the 183.8 ms visit of the log). */
+    uint64_t deadline = slice ? t0 + slice : 0;
     uint32_t gap = hurry ? 0u : m->evict_gap_us;
     m->stats.evict_slices++;
     if (hurry) m->stats.evict_hurried++;
@@ -565,8 +596,12 @@ void hv_evict_blocks(HvMachine *m) {
     if (dt > m->stats.evict_visit_max) m->stats.evict_visit_max = dt; /* the longest one CPU stop the ring cost */
 }
 
-/* Ask for room: an eviction, unless something wants (or the ring needs) a full flush. */
+/* Ask for room: an eviction, unless something wants (or the ring needs) a full flush. An eviction already
+   between its visits (state 1) needs no stop: its scan and chains run in the dispatcher's visits between the
+   guest's blocks (evict_unchain_now), and only starting one (state 0) and the slot reclaim (state 2) go
+   through stop_the_world. */
 static void request_evict(HvMachine *m) {
+    if (__atomic_load_n(&m->evict_state, __ATOMIC_RELAXED) == 1) return;
     int none = 0;
     __atomic_compare_exchange_n(&m->flush_pending, &none, m->jit.seg_words ? HV_FLUSH_EVICT : 1, 0, __ATOMIC_SEQ_CST,
                                 __ATOMIC_SEQ_CST);
@@ -576,22 +611,25 @@ static void request_evict(HvMachine *m) {
    ring keeps the writer out until hv_jit_evict_done) and a rewritten site is a valid branch either way, which is what
    chain() already relies on for a live block. A CPU that meets the segment meanwhile runs the translation it expected
    and leaves by its stub, where the exit is translated afresh. Only the slot reclaim (evict_drain) needs every CPU
-   parked. The translation lock is the one stop_the_world took; taken with a try so a CPU mid-publish is not waited on. */
+   parked. The eviction's own lock (evict_mu) is taken with a try so another CPU already in this walk is not waited
+   on; the translation lock is only taken inside evict_unchain, per slot, so publishing and chaining never wait for
+   the walk's misses or for a whole slice. A hurry (the writer has no room) only drops the gaps: the visit stays a
+   slice, so no eviction finishes the rest of a segment in one stop. */
 static void evict_unchain_now(HvMachine *m) {
     if (m->evict_state != 1) return;
     /* A full flush drops everything this would walk; let it have the CPUs first. */
     if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) return;
-    if (pthread_mutex_trylock(&m->tr_mu) != 0) return; /* another CPU is mid-publish; this comes round again */
+    if (pthread_mutex_trylock(&m->evict_mu) != 0) return; /* another CPU is in this walk; this comes round again */
     uint64_t t0 = mach_absolute_time();
     int hurry = __atomic_load_n(&m->evict_hurry, __ATOMIC_RELAXED) != 0; /* the writer has no room: nothing to run in a gap */
-    uint64_t slice = hurry ? 0 : (uint64_t)m->evict_slice_us * 24u;
+    uint64_t slice = (uint64_t)m->evict_slice_us * 24u;
     uint64_t deadline = slice ? t0 + slice : 0;
     m->stats.evict_slices++;
     /* The scan reads each chained slot's placement site, an array 80 MB away, 100-260K times a segment. It ran in
-       the stop the ring began with (15.1 ms longest in the 2026-12-11 field log); here it runs under the translation
-       lock with the guest running, in the same slice as the chains it finds. Nothing can add a bit to the bitmap
-       meanwhile: the segment's blocks are already out of the hash and no chain can be made into them. */
+       the stop the ring began with (15.1 ms longest in the 2026-12-11 field log); here it runs with the guest
+       running, in the same slice as the chains it finds. Nothing can add a bit to the bitmap meanwhile: the
+       segment's blocks are already out of the hash and no chain can be made into them. */
     if (!m->evict_scan_done) {
         evict_scan(m, deadline, hurry ? 0u : m->evict_gap_us);
         if (m->evict_state != 1 || !m->evict_scan_done) goto out; /* the scan used the slice */
@@ -600,7 +638,7 @@ static void evict_unchain_now(HvMachine *m) {
     evict_unchain(m, deadline, hurry ? 0u : m->evict_gap_us);
 out:
     m->stats.evict_ticks += mach_absolute_time() - t0;
-    pthread_mutex_unlock(&m->tr_mu);
+    pthread_mutex_unlock(&m->evict_mu);
     if (m->evict_state == 2) request_evict(m); /* the slot reclaim does need the stop */
 }
 
@@ -641,6 +679,8 @@ static uint32_t block_flags(HvCpu *cpu) {
     if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
+    if ((cpu->sctlr_el1 >> 14) & 1) flags |= HV_BLOCK_DZE;
+    if ((cpu->sctlr_el1 >> 26) & 1) flags |= HV_BLOCK_UCI;
     return flags;
 }
 
@@ -791,6 +831,12 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         front_put(cpu, jc, j, va, b);
         return b;
     }
+    /* The ring has no room until the eviction in flight ends (evict_hurry, still in state 1): a block already in the
+       hash is above, but decoding one that has to be placed would only fail -- the dispatcher runs that eviction's
+       next visit between this return and the next try. */
+    if (__atomic_load_n(&m->evict_state, __ATOMIC_RELAXED) == 1 &&
+        __atomic_load_n(&m->evict_hurry, __ATOMIC_RELAXED))
+        return NULL;
 
     if (m->flush_pending) goto flush_unlocked;
     /* Writes to this page must take the slow path from now on so we notice them:
@@ -1107,6 +1153,7 @@ static void *fast_resume(HvCpu *cpu) {
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
         cpu->exit_reason = HV_EXIT_BRANCH;
+        hv_jit_use(&m->jit, (const uint32_t *)code); /* the guest runs there, and the ring's eviction keeps it */
         if (m->stats_interval) hv_cpu_stats(cpu)->fast_resumes++;
     } else if (m->stats_interval) hv_cpu_stats(cpu)->fr_fail[4]++;
     return code;
@@ -1441,13 +1488,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (scan %.0f, blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu own), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (scan %.0f, blocks %.0f, exits %.0f, icache %.0f, %llu visits, longest %.1f ms, %llu rushed, %llu moved), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu own), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[3] / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_own, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[3] / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (unsigned long long)m->jit.evict_moved, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_own, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
@@ -2059,7 +2106,9 @@ static int run_loop(HvCpu *cpu, int one) {
         if (!b) {
             /* Everything is about to be dropped, or just was (another CPU may have
                done the flush this lookup asked for): try again after. */
-            if (m->flush_pending || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST) || m->stats.block_flushes + m->stats.evictions != flushes) continue;
+            if (m->flush_pending || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST) ||
+                __atomic_load_n(&m->evict_state, __ATOMIC_RELAXED) ||
+                m->stats.block_flushes + m->stats.evictions != flushes) continue;
             fprintf(stderr, "hengevm: cannot translate block at %llx\n", (unsigned long long)cpu->pc);
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
@@ -2150,6 +2199,8 @@ static int run_loop(HvCpu *cpu, int one) {
         cpu->exit_reason = HV_EXIT_BRANCH;
         cpu->last_stub = 0;
         cpu->icount++;
+        /* The ring's eviction keeps what is used: one entry in 32 marks the block's segment (hv_jit_use). */
+        if (!(++p->use_mark & 31)) hv_jit_use(&m->jit, b->code);
         uint64_t entered = ++hv_cpu_stats(cpu)->blocks;
         if (m->stats_interval && cpu->index == 0 && (entered & 0xffff) == 0) print_stats(cpu);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))

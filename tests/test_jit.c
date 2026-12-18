@@ -321,6 +321,97 @@ static int test_evict_slack(void) {
     return bad;
 }
 
+/* A block placed from the cache has its exits chained again. A replayed plan's sites carry no cross-page
+   addend, and the slots they are handed may have been used before a flush: a stale addend left in a slot
+   made chain() refuse every exit of the replayed block for ever (every dispatcher entry a chain fill). */
+static int test_replayed_chain(void) {
+    static HvMachine m;
+    static uint8_t *stack;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    stack = aligned_alloc(16384, 65536);
+    if (!stack) return 1;
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
+                       (void *)jit_programs_begin, 1);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
+    static const TestProgram lp = TEST_PROGRAM(loop);
+    static HvCpu init, jit;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    int bad = hv_trans_cache_init(&m.trans_cache, 64, 1u << 20) != 0;
+    if (!bad) m.trans_cache.recording = 1;
+    if (!bad) {
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 5, sp);
+        bad = run_jit(&m, &lp, &init, &jit, NULL);
+    }
+    bad |= m.trans_cache.count == 0 || m.slots[1] == 0; /* the first run chained the loop's exit */
+    hv_flush_blocks(&m); /* the plans stay; the slots restart from 0 */
+    /* What an exit before the flush left in the slots the replay is about to be handed. */
+    for (uint32_t i = 0; i < 8; i++) m.slot_xa[i] = 0x500000000ull + (uint64_t)i * 0x2000;
+    uint64_t chained = m.stats.chained;
+    if (!bad) {
+        static HvCpu again;
+        memset(&again, 0, sizeof again);
+        seed_cpu(&again, 5, sp);
+        bad = run_jit(&m, &lp, &again, &jit, NULL);
+    }
+    bad |= m.stats.chained == chained; /* a replayed block's exit chained again */
+    bad |= m.slots[1] == 0;             /* the taken exit of the loop's first block */
+    for (uint32_t i = 0; i < 8; i++) bad |= m.slot_xa[i] != 0; /* every exit is in its block's own page */
+    if (bad) printf("  replayed chain: plans %zu chained %llu to %llu, slot 1 %llx, addends %llx %llx %llx %llx\n",
+                    m.trans_cache.count, (unsigned long long)chained, (unsigned long long)m.stats.chained,
+                    (unsigned long long)m.slots[1], (unsigned long long)m.slot_xa[0], (unsigned long long)m.slot_xa[1],
+                    (unsigned long long)m.slot_xa[2], (unsigned long long)m.slot_xa[3]);
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    printf("a replayed block's exits chain again: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* The ring takes back the least recently used segment kept, not the oldest outright: what the guest has run
+   since a segment was filled stays (the segment taken back trades slots with the oldest), and the writer
+   fills the cold one. All used alike (or never), the oldest is taken back as before. */
+static int test_evict_uses(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        bad |= m.jit.seg_map[0] != 0 || m.jit.seg_map[1] != 1 || m.jit.seg_map[2] != 2 || m.jit.seg_map[3] != 3;
+        /* All unused: the oldest, as FIFO. */
+        bad |= hv_jit_evict_next(&m.jit) != 0 || m.jit.evict_moved != 0;
+        /* The writer fills the second slot; the third (the oldest next) has been run, the fourth has not. */
+        m.jit.used = seg;
+        m.jit.end = 2 * seg;
+        m.jit.fill_seg = 1;
+        hv_jit_use(&m.jit, m.jit.base + 2 * seg + 4);
+        hv_jit_evict_next(&m.jit);
+        bad |= m.jit.evict_moved != 1;
+        /* The fourth was taken back in the third's place: the third stays, at the fourth's slot, and the writer
+           is handed the fourth's memory for the third slot. */
+        bad |= m.jit.seg_map[2] != 3 || m.jit.seg_map[3] != 2;
+        m.jit.used = 2 * seg;
+        m.jit.end = 3 * seg;
+        uint32_t *p = hv_jit_reserve(&m.jit, 2);
+        bad |= p != m.jit.base + 3 * seg || m.jit.fill_seg != 3;
+        /* What runs in the segment being filled now (3, after the reservation above) is not what keeps it;
+           what runs in one kept (0) marks it used. */
+        bad |= m.jit.seg_used[3] != m.jit.evict_seq;   /* when it was taken back */
+        m.jit.seg_used[3] = 0;
+        hv_jit_use(&m.jit, m.jit.base + 3 * seg + 8);
+        bad |= m.jit.seg_used[3] != 0;
+        hv_jit_use(&m.jit, m.jit.base + 0);
+        bad |= m.jit.seg_used[0] != m.jit.evict_seq;
+        hv_jit_reset(&m.jit);
+        bad |= m.jit.seg_map[2] != 2 || m.jit.seg_map[3] != 3 || m.jit.used != 0 || m.jit.end != 4 * seg;
+        for (uint32_t k = 0; k < 4; k++) bad |= m.jit.seg_used[k] != 0;
+    }
+    hv_machine_free(&m);
+    printf("an eviction keeps what the guest is running: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -337,7 +428,8 @@ int main(void) {
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
 
     m.trace = getenv("HV_TRACE") != NULL;
-    int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack();
+    int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
+                 test_evict_uses() + test_replayed_chain();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];
@@ -454,9 +546,10 @@ int main(void) {
             uint64_t from = (uint64_t)(uintptr_t)jit_programs_begin & ~16383ull, to = (uint64_t)(uintptr_t)jit_programs_finish;
             for (uint64_t pa = from; pa < to; pa += 16384) hv_invalidate_code(&ring, pa < (uint64_t)(uintptr_t)jit_programs_begin ? (uint64_t)(uintptr_t)jit_programs_begin : pa);
         }
-        printf("with a 64 KB ring of %u segments: %llu evictions (%llu blocks dropped, %llu exits unchained), %llu full flushes\n",
-               ring.jit.nseg, (unsigned long long)ring.stats.evictions, (unsigned long long)ring.stats.evict_blocks,
-               (unsigned long long)ring.stats.evict_unchained, (unsigned long long)ring.stats.block_flushes);
+        printf("with a 64 KB ring of %u segments: %llu evictions (%llu moved, %llu blocks dropped, %llu exits unchained), %llu full flushes\n",
+               ring.jit.nseg, (unsigned long long)ring.stats.evictions, (unsigned long long)ring.jit.evict_moved,
+               (unsigned long long)ring.stats.evict_blocks, (unsigned long long)ring.stats.evict_unchained,
+               (unsigned long long)ring.stats.block_flushes);
         if (!ring.stats.evictions || !ring.stats.evict_unchained || ring.stats.block_flushes) {
             printf("ring: expected evictions that undo chained exits, and no full flush: FAIL\n");
             bad_rounds++;

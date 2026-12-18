@@ -89,12 +89,24 @@ void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h
 
 /* The DisplayID of the panel a model identifier ships with: the identifier macOS
    matches the built-in panel's description (and the cut-out inside it) by. The
-   mac's own panel supplies it, or a real panel of the same size (see
+   model's own panel supplies it, or a real panel of the same size (see
    devices/platform.c). 0 for a model with no panel of its own and for a panel not
    on that list. */
 uint32_t hv_platform_model_display_id(const char *model);
 
+/* The artwork-device-subtype a real tree of the model carries: its panel's native
+   height in pixels (hv_platform_model_display), and the 13.6-inch Airs' 1665 (a
+   pixel past their panels' 1664). The value /product's artwork-device-subtype holds. */
+uint32_t hv_platform_model_artwork(const char *model);
+
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);
+
+/* The identity a machine identifier (ECID) makes, without a machine: the serial, board serial,
+   model identifier, product name, UUID (as 8-4-4-4-12 text), model number and first NIC's MAC
+   that hv_platform_from_ecid derives, each NUL-terminated in its own slot (13, 18, 16, 40, 37,
+   12 and 18 bytes). Nothing is stored: the Mac's settings show these beside what the user changed. */
+void hv_platform_generated(uint64_t ecid, char *serial, char *mlb, char *model, char *product,
+                           char *uuid, char *model_number, char *mac);
 
 #endif

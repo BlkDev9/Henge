@@ -163,9 +163,16 @@ the 2026 14-inch panel's own, `0xa06e`: the guest's override folder
 (`DisplayVendorID-610`) holds it past `a069`, and the 14-inch panel of a pair takes the
 higher ID there (`a04d`/`a04e`, `a051`/`a052`). A real Mac17,13's DisplayID is not
 published in its device tree, so the guest's own override list is where it came from.
+Every notched model publishes its panel's ID now: `0xa04e`/`0xa04d` for the 14- and
+16-inch PROLED XDR panels (`Mac14,5`/`14,9`, `Mac14,6`/`14,10`), `0xa052`/`0xa051`
+for the 13.6- and 15-inch Liquid Retina ones (`Mac14,2`/`Mac17,3`, `Mac14,15`/`17,4`).
 The panel's cut-out is the measured 59 x 40 pt camera pill (118 x 80 px), not the
 185 x 32 pt notch of the 2021 14-inch panel. The boot is still the check: the island
 is drawn only if the description `0xa06e` names carries that pill.
+`/chosen/display-corner-radius` (a u32, 0 on Apple's own trees: square corners) takes
+the host device's own screen corner in points (`hv_dt_fixup_set_display_corner`, set
+from `Device.screenCornerRadius`), so the guest's display corners match the device
+the Mac is shown in.
 
 That last step is reachable after all, from the product node: a real Mac17,13's tree
 (`DeviceTree.k114sap` in macOS 27.2) carries `partially-occluded-display = 1` — the camera
@@ -249,18 +256,25 @@ guest asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it 
 `HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device at
 `106b:1a03` with 256 bytes of device config (zeros unless `HV_VTDEC_CONFIG="offset=value,..."`), 2
 queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits (`HV_VTDEC_FEATURES`) and the video class
-(`0x040000`). `HV_VTDEC_LOG` (or the machine's log level 2) logs the first 1000 lines of it:
-every device config read and write, every queue notification, each message with its parameters, the
-status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the same uncapped, with
-payload bytes and each queue's state at every kick. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
+(`0x040000`). While it is on, the guest's VideoToolbox decodes through it; only with it off does the
+guest keep its software path. `HV_VTDEC_LOG` (or the machine's log level 2) logs the first 1000 lines
+of it: every device config read and write, every queue notification, each message with its
+parameters, the status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the same
+uncapped, with payload bytes and each queue's state at every kick. Those switches (and
+`HV_VTDEC_PROBE`, `HV_VTDEC_LE`) are on when set and not `0`: the engine settings write every
+switch to the environment, the off ones too, as `0`. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
 decoders the host decodes (H.264's and HEVC's profiles and levels).
 
-What a create does is `HV_VTDEC_SESSIONS`: 0 refuses it, and the guest keeps its software
-path; 1 opens the session and refuses the stream's format description (`dsta`, `-12910`), which
-captures a whole format description in the log and still leaves the Mac decoding in software; 2
-(the default) also accepts the format description (whose codec and size the device reads out of the
-ImageDescription and stores), sends `Dpba` with the attributes the guest's output buffers are to
-have, and on a `dfrm` asks the guest for one buffer (`Dbuf`) and answers at once. The frame's
+A create of a codec the host's hardware decoder takes opens the session (refused in its `,err`,
+`-12906`, where it has none or the codec is not one it knows, so the guest keeps its software path
+for that codec). The session's format description is taken (refused, `-12910`, where the host has no
+hardware decoder for its codec; the device reads its codec and size out of the ImageDescription and
+stores it), sends `Dpba` with the attributes the guest's output buffers are to have, and on a `dfrm`
+asks the guest for one buffer (`Dbuf`) and answers at once, and a frame the guest sends while the
+one before still waits for its buffer is kept behind it on the session (the guest's VideoToolbox
+keeps several decodes in flight, as each `dfrm` is answered at once), up to 8 of them; the next
+buffer is asked for when the frame before it is answered, and a frame past them fails at once
+(`Demt` with `kVTVideoDecoderBadDataErr`, no buffer). The frame's
 sample buffer is kept on the session whole (the message joined from its fragments), and the guest's
 answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
 buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the
@@ -285,14 +299,25 @@ device goes (`hv_vtdec_decode_forget`). Two guest sessions of one codec never sh
 one decoder for each codec was shared, the second stream's parameter sets rebuilt the session under
 the first, and every frame after that failed with `kVTVideoDecoderReferenceMissingErr` (-17694) —
 the run that said so: 319 frames decoded, 507 failed, every failing one `decoder returned -17694`.
-A decode the decoder refuses now carries the sample's NAL count and its first NAL's type (19/20/21
-an IDR frame, 1 a P frame), which says whether a frame failed for its reference or was never a
-keyframe at all. `tests/test_vtdec.c` encodes a frame with VideoToolbox's encoder on the host,
+A decode the decoder refuses now carries the sample's NAL count, its first NAL's type (19/20/21
+an IDR frame, 1 a P frame) and that NAL's first bytes (8 of them, hex), which say whether a frame
+failed for its reference or was never a keyframe at all, and what the slice names; for HEVC also
+the NAL header's TemporalId and the number of temporal sub-layers the stream's SPS names. The
+re-pasted log's HEVC wallpaper stream names 5 temporal sub-layers (`sps_max_sub_layers_minus1`
+4, `temporal_id_nesting_flag` 0) but its TSA pictures carry TemporalId 5 (`06 06`,
+`nuh_temporal_id_plus1` 6) — a sub-layer the SPS does not name — while its other TSA pictures
+carry TemporalId 3 (`06 04`); every frame the log shows failing after the IDR is a TSA picture
+(1 NAL unit, the first type 3, -12909). The device now puts a HEVC NAL unit whose TemporalId is
+past the record SPS's sub-layers at the highest it names (TID 4); this is not yet confirmed on
+the iPad — the next log says whether the clamp is what the hardware decoder refused.
+`tests/test_vtdec.c` encodes a frame with VideoToolbox's encoder on the host,
 builds its Annex B access unit, and decodes it back through the engine in both codecs, checking the
 picture's two halves; a host with no hardware H.264 decoder, or whose VideoToolbox services cannot
 start (as on the build Mac used here, where both the encoder's and the decoder's sessions fail to
 open), skips it. `tests/test_vtdec.c` checks the access unit built from a synthetic record and
-sample buffer, the frame's way to the decoder, where no decoder runs, and the slot's bounds.
+sample buffer (including a TSA NAL unit put from TemporalId 5 to 4, one left at 4, and one left as
+it is where the record has no SPS), the frame's way to the decoder, where no decoder runs, and the
+slot's bounds.
 
 ## The trackpad
 

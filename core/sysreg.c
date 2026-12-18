@@ -195,7 +195,7 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
         v = (v | 1u << 7 | 1u << 8) & ~(uint64_t)(1u << 5);
         uint64_t changed = cpu->sctlr_el1 ^ v;
         cpu->sctlr_el1 = v;
-        if (changed & (1u | 1u << 19 | 1u << 24 | 1u << 25)) { /* M, WXN, E0E, EE: what translations depend on */
+        if (changed & (1u | 1u << 14 | 1u << 19 | 1u << 24 | 1u << 25 | 1u << 26)) { /* M, DZE, WXN, E0E, EE, UCI: what translations depend on */
             cpu->m->stats.flush_why[2]++;
             hv_tlb_flush(cpu);
             __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED); /* the block's chained exit must not follow the old mapping */
@@ -390,9 +390,14 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
-        hv_tlb_flush_user(cpu);
-        hv_tlb_stash_drop(cpu, (int)(xt >> 48));
-        hv_wc_drop_asid(cpu, (int)(xt >> 48)); /* the named space's walks too, running or not */
+        /* The live TLB holds only the current address space's user entries (a switch stashes the
+           rest): an ASIDE1 for another ASID has nothing in it to drop, and flushing the current
+           process's entries for it was a TLB miss and a walk for every user access after it. */
+        int asid = (int)(xt >> 48);
+        int current = hv_tlb_current_asid(cpu);
+        if (asid == current || current < 0) hv_tlb_flush_user(cpu);
+        hv_tlb_stash_drop(cpu, asid);
+        hv_wc_drop_asid(cpu, asid); /* the named space's walks too, running or not */
         cpu->m->stats.reset_why[1]++;
         if (cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[2]++;
         hv_ijc_drop_asid(cpu, (uint16_t)(xt >> 48));
@@ -462,6 +467,11 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint32_t op1 = (insn >> 16) & 7, crn = (insn >> 12) & 0xf, crm = (insn >> 8) & 0xf, op2 = (insn >> 5) & 7;
     int rt = insn & 0x1f;
     uint64_t xt = rt == 31 ? 0 : cpu->x[rt];
+    /* At EL0, DC ZVA needs SCTLR_EL1.DZE (checked below) and the other cache maintenance needs
+       UCI: with UCI clear they are undefined, as the translator's inline paths also check. */
+    if (cpu->el == 0 && crn == 7 && !((cpu->sctlr_el1 >> 26) & 1) &&
+        !(op1 == 3 && crm == 4 && op2 == 1) && crm != 8 && crm != 9)
+        return undefined(cpu, pc);
     if (crn == 7 && op1 == 3 && crm == 4 && op2 == 1) { /* DC ZVA */
         if (cpu->el == 0 && !((cpu->sctlr_el1 >> 14) & 1)) return undefined(cpu, pc);
         static const uint8_t zero[64];
@@ -488,8 +498,11 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         if (cpu->el == 0) return undefined(cpu, pc);
         HvWalk w;
         hv_mmu_walk(cpu, xt, (op2 & 1) ? HV_ACC_WRITE : HV_ACC_READ, op2 >= 2 ? 0 : 1, &w);
-        if (w.fsc) cpu->par_el1 = 1 | (uint64_t)w.fsc << 1 | (uint64_t)w.s1ptw << 9 | 1ull << 11;
-        else cpu->par_el1 = (w.pa & 0x0000fffffffff000ull) | (uint64_t)w.attr << 56 | 3u << 7;
+        /* PAR_EL1: F at bit 0, FST at bits 6..1, PTW at bit 8 (a stage 2 fault during a stage 1
+           walk: there is no stage 2 here), S at bit 9 (0: a stage 1 fault), bit 11 RES1. A walk
+           that faulted reading a descriptor is still a stage 1 fault: S stays 0. */
+        if (w.fsc) cpu->par_el1 = 1 | (uint64_t)w.fsc << 1 | 1ull << 11;
+        else cpu->par_el1 = (w.pa & 0x0000fffffffff000ull) | (uint64_t)w.attr << 56 | 3u << 7 | 1ull << 11;
         return 0;
     }
     if (crn == 8 || crn == 9) { /* TLBI */

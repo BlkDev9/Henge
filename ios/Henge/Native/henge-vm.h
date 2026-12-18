@@ -132,16 +132,32 @@ void henge_vm_set_sound_device(int enabled);
    identifier (hw.model). The chip goes through the config region; the other two
    are fixed up in the guest's device tree while iBoot runs (host/dt_fixup.c). */
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id);
-/* The serial, model identifier and product name the guest reports, chosen in the Mac's settings,
-   for the next boot or resume (NULL each leaves the identity its machine identifier makes): the
-   serial in the config region, all three in the device tree host/dt_fixup.c rewrites. About This
+/* Everything the Mac's settings can change about its identity, for the next boot or resume (NULL
+   each leaves what its machine identifier makes): the serial (the config region), the board serial,
+   the model number, the UUID (8-4-4-4-12 text), the MAC (xx:xx:xx:xx:xx:xx), the model identifier
+   and the product name that goes with it (the device tree host/dt_fixup.c rewrites). About This
    Mac's title is the product name, so a chosen model has to bring it as well as the identifier.
    macOS keeps the identity it was installed with, so these are chosen before the first start. */
-void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name);
+void henge_vm_set_machine_identity(const char *serial, const char *mlb, const char *model_number,
+                                   const char *uuid, const char *mac, const char *model,
+                                   const char *product_name);
+/* The identity a Mac's settings show: the values its guest reports at the next boot, the changes
+   above over the identity its machine identifier makes (the software identity's when one is stored:
+   its serial, board serial and MAC, and Macmini8,1). Each NUL-terminated into the buffer named;
+   sizes as the engine's own slots: serial 13, board serial 18, model number 12, UUID 37, MAC 18.
+   Nothing is stored: what the Mac's settings show beside the changes. */
+void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const char *software_mlb,
+                               const char *software_mac, char *serial, char *mlb,
+                               char *model_number, char *uuid, char *mac);
 /* The display identity switch for the next boot or resume (the Mac's own setting): on writes
    /product's display keys (the tall menu bar / island flags) where the tree carries the slots;
    off writes none of them. Resolution, the selected mode and the display page are untouched. */
 void henge_vm_set_display_identity(int enabled);
+/* The display's own corner radius in points for the next boot or resume: the device's screen
+   corner, which the guest's display corners take (host/dt_fixup.c writes it where every Mac
+   tree's /chosen carries display-corner-radius, and the iPhone-shaped /product key). 0 leaves
+   them square, as Apple's own trees are. Call before boot or resume. */
+void henge_vm_set_display_corner(uint32_t radius);
 /* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
 void henge_vm_key(uint16_t code, int down);

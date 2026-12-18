@@ -238,23 +238,42 @@ int hv_platform_model_has_screen(const char *model) {
     return 0;
 }
 
-/* The DisplayID of a model's own panel: the identifier macOS looks the built-in panel's
-   description up by (DisplayVendorID 610, DisplayProductID <id>). Mac17,13's panel is the
-   2026 14-inch PROLED XDR one: 0xa06e is the one ID the guest's own override folder
-   (DisplayVendorID-610) carries past 0xa069, and the 14-inch panel of a pair takes the higher
-   ID there (a04d/a04e, a051/a052). Other panels of the same size supply the rest -- 0xa052
-   is the 13.6-inch Liquid Retina of a Mac14,2 (2560 x 1664), whose panel the M5 13-inch Air
-   shares. A model not on this list answers 0: no DisplayID is published, as before. */
+/* The DisplayID of a model's own panel: the identifier macOS matches the built-in
+   panel's description (and the cut-out inside it) by. The mac's own panel supplies it,
+   or a real panel of the same size (see the comment above). Every panel Apple's
+   DisplayVendorID-610 overrides name carries its own ID, and 14-inch panels take the
+   higher of a pair: 0xa06e is the 2026 14-inch PROLED XDR panel; 0xa04e and 0xa04d
+   the 14- and 16-inch PROLED XDR panels (Mac14,5/14,9 and Mac14,6/14,10); 0xa052
+   and 0xa051 the 13.6- and 15-inch Liquid Retina ones (Mac14,2/Mac17,3 and
+   Mac14,15/Mac17,4). A panel with no description there (the Neo, the 13-inch Pro
+   and the desktops) answers 0. */
 uint32_t hv_platform_model_display_id(const char *model) {
     static const struct { const char *model; uint32_t id; } ids[] = {
         {"Mac17,13", 0xa06e},
         {"Mac17,3", 0xa052},
         {"Mac14,2", 0xa052},
+        {"Mac17,4", 0xa051},
+        {"Mac14,15", 0xa051},
+        {"Mac14,9", 0xa04e},
+        {"Mac14,5", 0xa04e},
+        {"Mac14,10", 0xa04d},
+        {"Mac14,6", 0xa04d},
     };
     if (!model || !*model) return 0;
     for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
         if (!strcmp(ids[i].model, model)) return ids[i].id;
     return 0;
+}
+
+uint32_t hv_platform_model_artwork(const char *model) {
+    /* The artwork-device-subtype a real tree carries: the panel's native height in pixels
+       (see hv_platform_model_display), except the 13.6-inch Airs': their trees (Mac14,2's
+       and Mac17,3's) name 1665, a pixel past the active area's 1664. The 15-inch Air's
+       tree names its 1864 as it is. */
+    if (model && (!strcmp(model, "Mac17,3") || !strcmp(model, "Mac14,2"))) return 1665;
+    uint32_t h = 0;
+    hv_platform_model_display(model, NULL, &h, NULL, NULL, NULL, NULL);
+    return h;
 }
 
 void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,
@@ -291,4 +310,21 @@ void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]) {
         out[o++] = hex[uuid[i] & 15];
     }
     out[o] = 0;
+}
+
+void hv_platform_generated(uint64_t ecid, char *serial, char *mlb, char *model, char *product,
+                           char *uuid, char *model_number, char *mac) {
+    uint8_t addr[6];
+    hv_platform_mac_from_ecid(ecid, addr);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, ecid, addr, NULL);
+    char text[37];
+    hv_platform_uuid_text(id.uuid, text);
+    if (serial) snprintf(serial, 13, "%s", id.serial);
+    if (mlb) snprintf(mlb, 18, "%s", id.mlb);
+    if (model) snprintf(model, 16, "%s", id.model);
+    if (product) snprintf(product, 40, "%s", id.product_name);
+    if (uuid) snprintf(uuid, 37, "%s", text);
+    if (model_number) snprintf(model_number, 12, "%s", id.model_number);
+    if (mac) snprintf(mac, 18, "%02x:%02x:%02x:%02x:%02x:%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
 }

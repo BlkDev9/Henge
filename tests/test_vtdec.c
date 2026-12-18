@@ -205,9 +205,9 @@ static void check_wire(void) {
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 0);
     CHECK(st == -19960);
 
-    /* +dec: refused in its reply's ,err where no session path is on (this test's device is zeroed:
-       HV_VTDEC_SESSIONS=0), with the version and the host's info, so the guest keeps its
-       software path */
+    /* +dec: a create opens the session where the host's hardware decoder decodes the codec
+       (refused in its reply's ,err where it has none); its reply carries the version and the
+       host's info either way */
     int32_t err;
     n = 0;
     put_header(req, &n, "+dec", 1, 104);
@@ -216,10 +216,13 @@ static void check_wire(void) {
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
     CHECK(st == 0 && gver == 6);
     CHECK(hv_vtdec_msg_parse(&m, out, rlen));
-    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == -12906);
+    int hw = hv_vtdec_hardware();
+    int opens = (hw & (1 << HV_VTDEC_H264)) != 0;
+    CHECK(hv_vtdec_msg_s32(&m, K_ERR, &err) == 1 && err == (opens ? 0 : -12906));
     CHECK(hv_vtdec_msg_u32(&m, K_VER, &ver) == 1 && ver == 6);
     CHECK(hv_vtdec_msg_plist(&m, K_HIN, &pls, &plen) == 1 && plen >= 40);
-    CHECK(hv_vtdec_session_find(&d, m.uuid) < 0); /* nothing opened */
+    int opened = hv_vtdec_session_find(&d, m.uuid);
+    CHECK(opens ? opened >= 0 && d.sessions[opened].started == 0 : opened < 0);
     /* a create with no codec type is malformed, with no reply */
     n = 0;
     put_header(req, &n, "+dec", 1, 104);
@@ -317,9 +320,9 @@ static void check_wire(void) {
     hv_p_free(v);
 }
 
-/* The decoder session path, as far as it goes without a decoder: with HV_VTDEC_SESSIONS=1 a
-   create opens and the format description is refused (so the guest keeps its software path), with
-   =2 it is taken and a frame asks for a buffer that no host can answer. */
+/* The decoder session path: the create opens (where the host has a hardware H.264 decoder, as
+   the build Mac does), the format description is taken — its size read out of the
+   ImageDescription, Dpba sent — and a frame asks for a buffer that no host can answer yet. */
 static void check_sessions(void) {
     HvVtdec d;
     memset(&d, 0, sizeof d);
@@ -347,8 +350,7 @@ static void check_sessions(void) {
 
     uint8_t req[1024];
     HvVtdecMsg rm;
-    /* mode 1: the create opens, the format description is refused */
-    d.sessions_on = 1;
+    /* the create opens the session (its request's UUID is 0x11..): ,err 0 */
     n = 0;
     put_header(req, &n, "+dec", 1, 200);
     put_param(req, &n, K_COD, "=s32", be32key("avc1"));
@@ -365,8 +367,8 @@ static void check_sessions(void) {
     CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
     CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == -12906);
 
-    /* the session the create opened: a frame before any format is answered no decoder, and the
-       format description is refused in mode 1 */
+    /* the session the create opened (the test names it 0x33..): a frame before any format is
+       answered no decoder */
     uint8_t uuid[16];
     memset(uuid, 0x33, sizeof uuid);
     d.sessions[0].used = 1;
@@ -390,14 +392,8 @@ static void check_sessions(void) {
         memcpy(a + 16, fd, fdlen);
         n += 16 + fdlen;
     }
-    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
-    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
-    CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == -12910);
-    CHECK(d.sessions[0].started == 0);
-
-    /* mode 2: taken, the size read out of the ImageDescription, and Dpba sent from the device.
-       The answer to a frame then asks for a buffer, which the device holds. */
-    d.sessions_on = 2;
+    /* the format description is taken: its size read out of the ImageDescription, and Dpba sent
+       from the device. The answer to a frame then asks for a buffer, which the device holds. */
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
     CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
     CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &err) == 1 && err == 0);
@@ -437,7 +433,6 @@ static void check_sessions(void) {
 static void check_frame(void) {
     HvVtdec d;
     memset(&d, 0, sizeof d);
-    d.sessions_on = 2;
     d.sessions[0].used = 1;
     d.sessions[0].started = 1;
     d.sessions[0].codec = HV_VTDEC_H264;
@@ -556,6 +551,76 @@ static void check_frame(void) {
     CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
     CHECK(strstr(last_log, "no decoder engine") != NULL);
     CHECK(d.sessions[0].sbf == NULL && d.sessions[0].sbf_len == 0);
+
+    /* Two frames the guest sends ahead — its decode returned at once, as an asynchronous one
+       does: the first asks for its buffer, and the second waits behind it without a second
+       request (pending stays 1, and its frame is kept), then gets the request once the first
+       frame's answer has come, so no frame is dropped or taken for the other. */
+    uint8_t ahead[256];
+    uint32_t an = 0;
+    nsent = 0;
+    put_header(ahead, &an, "dfrm", 1, 302);
+    memset(ahead + 16, 0x44, 16);
+    put_param_u64(ahead, &an, be32key(",frm"), "=s64", 9);
+    put_param_bytes(ahead, &an, be32key(",sbf"), "=sbf", sbf, sn);
+    CHECK(hv_vtdec_answer(&d, ahead, an, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(nsent == 1 && !memcmp(sent[0] + 8, "Dbuf", 4));
+    CHECK(d.sessions[0].pending == 1 && d.sessions[0].nlater == 0);
+    uint64_t ahead_req = be64get(sent[0] + 32);
+    an = 0;
+    put_header(ahead, &an, "dfrm", 1, 303);
+    memset(ahead + 16, 0x44, 16);
+    put_param_u64(ahead, &an, be32key(",frm"), "=s64", 10);
+    put_param_bytes(ahead, &an, be32key(",sbf"), "=sbf", sbf, sn);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, ahead, an, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(nsent == 0 && d.sessions[0].pending == 1 && d.sessions[0].nlater == 1);
+    CHECK(d.sessions[0].frame_id == 9 && d.sessions[0].later[0].frame_id == 10);
+    /* the first frame's answer: it fails (no decoder engine), and the second frame's buffer is
+       asked for then, in its own frame's name */
+    rn = 0;
+    put_header(reply, &rn, "Dbuf", 8, ahead_req);
+    memset(reply + 16, 0x44, 16);
+    put_param(reply, &rn, be32key(",err"), "=s32", 0);
+    {
+        uint8_t *a = reply + rn;
+        be32set(a, 32);
+        memcpy(a + 4, "para", 4);
+        be32set(a + 8, be32key(",uui"));
+        memcpy(a + 12, "=uui", 4);
+        memset(a + 16, 0x77, 16);
+        rn += 32;
+    }
+    nsent = 0;
+    CHECK(hv_vtdec_msg_parse(&g, reply, rn));
+    CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
+    CHECK(nsent == 3 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4) &&
+          !memcmp(sent[2] + 8, "Dbuf", 4));
+    HvVtdecMsg bm;
+    int64_t bframe = 0;
+    CHECK(hv_vtdec_msg_parse(&bm, sent[2], sent_len[2]));
+    CHECK(hv_vtdec_msg_s64(&bm, be32key(",frm"), &bframe) == 1 && bframe == 10);
+    CHECK(d.sessions[0].pending == 1 && d.sessions[0].nlater == 0 && d.sessions[0].frame_id == 10);
+    /* the second frame's answer: it fails too, and nothing waits behind it */
+    uint64_t second_req = be64get(sent[2] + 32);
+    rn = 0;
+    put_header(reply, &rn, "Dbuf", 8, second_req);
+    memset(reply + 16, 0x44, 16);
+    put_param(reply, &rn, be32key(",err"), "=s32", 0);
+    {
+        uint8_t *a = reply + rn;
+        be32set(a, 32);
+        memcpy(a + 4, "para", 4);
+        be32set(a + 8, be32key(",uui"));
+        memcpy(a + 12, "=uui", 4);
+        memset(a + 16, 0x88, 16);
+        rn += 32;
+    }
+    nsent = 0;
+    CHECK(hv_vtdec_msg_parse(&g, reply, rn));
+    CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
+    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
+    CHECK(d.sessions[0].sbf == NULL && d.sessions[0].pending == 0 && d.sessions[0].nlater == 0);
     d.sessions[0].fd = NULL, d.sessions[0].fd_len = 0;
 }
 
@@ -595,6 +660,50 @@ static void check_annexb(void) {
     uint32_t n = hv_vtdec_annexb(&s, &au);
     static const uint8_t want_hevc[] = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xbb, 0xcc};
     CHECK(n == sizeof want_hevc && au && !memcmp(au, want_hevc, n));
+    free(au);
+
+    /* a record with no SPS: the sample's NAL header is left as it is */
+    static const uint8_t wide[] = {0x06, 0x06, 0xaa};
+    sn = 0;
+    be32set(sbf + sn, (uint32_t)(8 + 8 + 4 + sizeof wide)), memcpy(sbf + sn + 4, "sbuf", 4), sn += 8;
+    be32set(sbf + sn, (uint32_t)(8 + 4 + sizeof wide)), memcpy(sbf + sn + 4, "sdat", 4), sn += 8;
+    be32set(sbf + sn, (uint32_t)sizeof wide), sn += 4;
+    memcpy(sbf + sn, wide, sizeof wide), sn += (uint32_t)sizeof wide;
+    s.sbf = sbf, s.sbf_len = sn;
+    au = NULL;
+    n = hv_vtdec_annexb(&s, &au);
+    static const uint8_t want_wide[] = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0, 0, 0, 1, 0x06, 0x06, 0xaa};
+    CHECK(n == sizeof want_wide && au && !memcmp(au, want_wide, n));
+    free(au);
+
+    /* hvcC with a VPS, SPS and PPS: the SPS says 5 temporal sub-layers (sps_max_sub_layers_minus1
+       4), so a sample NAL unit at TemporalId 5 (nuh_temporal_id_plus1 6) comes out at the highest
+       it names (4, plus1 5), and one within them (TemporalId 4, plus1 5) is left as it is */
+    static const uint8_t hvcc_sps[] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3,
+        32, 0, 1, 0, 4, 0x40, 0x01, 0x0c, 0x01,
+        33, 0, 1, 0, 4, 0x42, 0x01, 0x08, 0x22,
+        34, 0, 1, 0, 3, 0x44, 0x01, 0xc1,
+    };
+    memcpy(rec, hvcc_sps, sizeof hvcc_sps);
+    rn = (uint32_t)sizeof hvcc_sps;
+    memset(fd, 0, sizeof fd);
+    be32set(fd + 86, 8 + rn);
+    memcpy(fd + 90, "hvcC", 4);
+    memcpy(fd + 94, rec, rn);
+    s.fd = fd, s.fd_len = 94 + rn;
+    static const uint8_t tsa[] = {0, 0, 0, 4, 0x06, 0x06, 0xaa, 0xbb, 0, 0, 0, 3, 0x02, 0x05, 0xcc};
+    sn = 0;
+    be32set(sbf + sn, (uint32_t)(8 + 8 + sizeof tsa)), memcpy(sbf + sn + 4, "sbuf", 4), sn += 8;
+    be32set(sbf + sn, (uint32_t)(8 + sizeof tsa)), memcpy(sbf + sn + 4, "sdat", 4), sn += 8;
+    memcpy(sbf + sn, tsa, sizeof tsa), sn += (uint32_t)sizeof tsa;
+    s.sbf = sbf, s.sbf_len = sn;
+    au = NULL;
+    n = hv_vtdec_annexb(&s, &au);
+    static const uint8_t want_tsa[] = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x08, 0x22,
+                                       0, 0, 0, 1, 0x44, 0x01, 0xc1, 0, 0, 0, 1, 0x06, 0x05, 0xaa, 0xbb,
+                                       0, 0, 0, 1, 0x02, 0x05, 0xcc};
+    CHECK(n == sizeof want_tsa && au && !memcmp(au, want_tsa, n));
     free(au);
 
     /* avcC: SPS and PPS, then the sample's slice */

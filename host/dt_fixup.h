@@ -26,11 +26,14 @@
    identifier rewrites the root node's `compatible` list's first entry (and the
    tree's target-type); its family entry is left as the firmware wrote it. A model
    with its own notched panel also gets the product node's display identity
-   (partially-occluded-display, artwork-device-subtype, artwork-scale-factor,
+   (partially-occluded-display and artwork-device-subtype, artwork-scale-factor,
    front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
-   supports-burnin-mitigation) -- the values a real notched Mac's tree carries,
-   which macOS reads for the taller menu bar / Dynamic Island (see
-   display_identity_prop and the /product insert in dt_fixup.c). Slots the tree
+   supports-burnin-mitigation) -- each value the one the model's real tree names
+   (devices/platform.c; the Airs' artwork-device-subtype is 1665), which macOS
+   reads for the taller menu bar / Dynamic Island, with the panel's DisplayID
+   (display_attributes in devices/pvg_lite.c) naming the description it finds the
+   cut-out in (see display_identity_prop and the /product insert in dt_fixup.c).
+   Slots the tree
    already carries are set in place anywhere; missing keys are inserted only
    on the finished tree boot_args names, never on a copy iBoot is still
    building in iBootStage1 (the inserts move the tree's tail by about
@@ -68,6 +71,14 @@ void hv_dt_fixup_set_identity(const HvPlatformId *id);
    per-Mac switch in the app's machine settings). One shot, like the identity
    above: start() takes it, and a start with no call writes it, as before. */
 void hv_dt_fixup_set_display_identity(int enabled);
+/* The display's own corner radius in points for the next start: the host device's
+   screen corner, written where the tree carries display-corner-radius -- every Mac
+   tree's /chosen does (a u32, 0 on Apple's own trees: square corners), and the
+   iPhone-shaped /product key (two words) is rewritten the same way. It makes the
+   guest's display corners match the device the Mac is shown on. One shot, like
+   the identity: start() takes it, and a start with no call writes 0, as Apple's
+   own trees do. */
+void hv_dt_fixup_set_display_corner(uint32_t radius);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
 /* One synchronous pass (tests; the thread calls this too). */

@@ -42,6 +42,18 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var serial: String?
     /// The model identifier it reports ("Mac13,1"), chosen in its settings. nil: the ECID's own.
     var model: String?
+    /// The board serial (MLB) it reports, changed in its settings. nil: the one its machine
+    /// identifier derives.
+    var boardSerial: String?
+    /// The model number (the part number beside the model identifier), changed in its settings.
+    /// nil: the one its machine identifier derives.
+    var modelNumber: String?
+    /// The UUID (IOPlatformUUID) it reports, changed in its settings. nil: the one its machine
+    /// identifier derives.
+    var uuid: String?
+    /// The MAC address of its first Ethernet port (the ROM), changed in its settings. nil: the one
+    /// its machine identifier derives.
+    var macAddress: String?
     /// Apple Account compatibility (SoftwareIdentity): a macserial-coherent identity generated
     /// for this Mac at install. nil for ordinary Macs. Set once, never replaced; a Mac with one
     /// keeps the identity it was installed with, and saving/restoring RAM is unavailable.
@@ -125,11 +137,31 @@ enum MachineIdentity {
         model.flatMap { chosen in models.first { $0.identifier == chosen }?.name }
     }
 
+    /// The identity a Mac's settings show: what its guest reports at its next boot — the changes
+    /// below, or the identity its machine identifier makes (the software identity's when one is
+    /// stored: its serial, board serial and MAC, and Macmini8,1).
+    struct Generated {
+        var serial, boardSerial, modelNumber, uuid, mac: String
+    }
+
+    static func generated(_ mac: VirtualMac) -> Generated {
+        var serialText = [CChar](repeating: 0, count: 13), mlbText = [CChar](repeating: 0, count: 18)
+        var modelNumberText = [CChar](repeating: 0, count: 12), uuidText = [CChar](repeating: 0, count: 37)
+        var macText = [CChar](repeating: 0, count: 18)
+        henge_vm_machine_identity(mac.ecid, mac.softwareIdentity?.serial, mac.softwareIdentity?.mlb,
+                                  mac.softwareIdentity?.mac, &serialText, &mlbText, &modelNumberText,
+                                  &uuidText, &macText)
+        return Generated(serial: String(cString: serialText), boardSerial: String(cString: mlbText),
+                         modelNumber: String(cString: modelNumberText), uuid: String(cString: uuidText),
+                         mac: String(cString: macText))
+    }
+
     /// Hands the choice to the engine. Call before henge_vm_boot or henge_vm_resume.
     static func apply(_ mac: VirtualMac) {
         let serial = mac.serial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
         let usable = problem(serial) == nil && !serial.isEmpty
-        henge_vm_set_machine_identity(usable ? serial : nil, mac.model, productName(for: mac.model))
+        henge_vm_set_machine_identity(usable ? serial : nil, mac.boardSerial, mac.modelNumber, mac.uuid,
+                                       mac.macAddress, mac.model, productName(for: mac.model))
         henge_vm_set_display_identity(mac.writesDisplayIdentity ? 1 : 0)
     }
 }

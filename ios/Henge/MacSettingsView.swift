@@ -15,6 +15,9 @@ struct MacSettingsView: View {
     @AppStorage("henge.cpus") private var cpus = 3
     @AppStorage("henge.biometricUnlock") private var biometricUnlock = false
     @State private var guestPassword = ""
+    /// The identity the Mac's machine identifier makes, for the SMBIOS fields to show where the user
+    /// has not changed one: read from the engine when the screen appears.
+    @State private var generated = MachineIdentity.Generated(serial: "", boardSerial: "", modelNumber: "", uuid: "", mac: "")
     @State private var growTo: Int?
     @State private var grew = false
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -27,6 +30,7 @@ struct MacSettingsView: View {
                 memorySection
                 processorsSection
                 aboutSection
+                identitySection
                 screenSection
                 unlockSection
                 storageSection
@@ -40,7 +44,10 @@ struct MacSettingsView: View {
         }
         .background(Desk.page)
         .deskClearBar()
-        .onAppear { guestPassword = GuestPassword.load(for: mac.id) ?? "" }
+        .onAppear {
+            guestPassword = GuestPassword.load(for: mac.id) ?? ""
+            generated = MachineIdentity.generated(mac)
+        }
         .onDisappear(perform: save)
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
@@ -157,6 +164,54 @@ struct MacSettingsView: View {
             .padding(17)
             .deskCard()
         }
+    }
+
+    /// The Machine Identity card: the SMBIOS data the guest reports — its serial, board serial,
+    /// model number, UUID and MAC — each showing the value the Mac will report (the one changed here,
+    /// or the one its machine identifier makes) and taking an edit. A field put back to the generated
+    /// value clears the change, and Revert clears every change. Each field is limited to the engine's
+    /// own slot: the serial 12, the board serial 17, the model number 11, the UUID 36, the MAC 17.
+    private var identitySection: some View {
+        VStack(spacing: 0) {
+            DeskHeading("Machine Identity", symbol: "person.text.rectangle")
+            VStack(alignment: .leading, spacing: 12) {
+                identityField("Serial", mac.serial, generated.serial, limit: 12) { mac.serial = $0 }
+                identityField("Board serial", mac.boardSerial, generated.boardSerial, limit: 17) { mac.boardSerial = $0 }
+                identityField("Model number", mac.modelNumber, generated.modelNumber, limit: 11) { mac.modelNumber = $0 }
+                identityField("UUID", mac.uuid, generated.uuid, limit: 36) { mac.uuid = $0 }
+                identityField("MAC address", mac.macAddress, generated.mac, limit: 17) { mac.macAddress = $0 }
+                Button("Revert to Generated") {
+                    mac.serial = nil
+                    mac.boardSerial = nil
+                    mac.modelNumber = nil
+                    mac.uuid = nil
+                    mac.macAddress = nil
+                    save()
+                }
+                .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
+                Text("The SMBIOS identity the guest reports, generated from this Mac's machine identifier and changed here by hand. A field left at the generated value, or Revert, clears the change. Applies the next time this Mac starts.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            }
+            .padding(17)
+            .deskCard()
+        }
+    }
+
+    /// One SMBIOS field: the value the Mac reports (the change, or the generated value), edited into
+    /// `change` and cut to the engine's slot `limit`. Typed as the Mac reports it (upper case) and
+    /// saved with the keyboard dismissed, as the Name field is.
+    private func identityField(_ title: String, _ change: String?, _ generated: String, limit: Int,
+                                _ set: @escaping (String?) -> Void) -> some View {
+        TextField(title, text: Binding(get: { change ?? generated }, set: { text in
+            let cut = String(text.prefix(limit)).uppercased()
+            set(cut == generated ? nil : cut)
+            save()
+        }))
+        .font(.system(size: 16)).autocorrectionDisabled().textInputAutocapitalization(.characters)
+        .submitLabel(.done).onSubmit(save)
+        .padding(.horizontal, 17)
+        .padding(.vertical, 14)
+        .deskCard()
     }
 
     /// The Screen card.

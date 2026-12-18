@@ -1693,7 +1693,10 @@ struct SessionView: View {
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM
         henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
-        HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
+        // The display's corners are the device's own: the Mac is shown in its screen, so the
+        // guest's /chosen/display-corner-radius takes the same radius the preview clips to.
+        henge_vm_set_display_corner(UInt32(Device.screenCornerRadius))
+        HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina) corner \(Int(Device.screenCornerRadius)) pt")
         if mac.reportsThisDevice {
             // The device is the default identity: this iPad, its name, chip and model identifier.
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)

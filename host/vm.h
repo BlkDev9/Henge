@@ -39,11 +39,21 @@ typedef struct HvVmConfig {
     const char *mlb;
     const uint8_t *mac_address;
     int legacy_identity;
+    /* The rest of the identity the Mac's settings can change (NULL: the ECID's own): the board
+       serial (`mlb` above, for ordinary Macs too), the model number, and the UUID as 8-4-4-4-12
+       text. `serial`, `model` and `mac_address` above override the serial, the model identifier
+       and the MAC. Applied to every Mac, the software identity's included. */
+    const char *model_number;
+    const char *identity_uuid;
     /* Omit the /product display identity (host/dt_fixup.c: the tall menu bar /
        island keys) written for a model with its own notched panel. Off by
        default, so a caller that does not set it keeps the display identity;
        the iOS app sets it from the Mac's own switch (Machines.swift). */
     int omit_display_identity;
+    /* The display's corner radius in points: the device's own screen corner, which the
+       guest's /chosen/display-corner-radius takes (host/dt_fixup.c). 0: square corners,
+       as Apple's own trees say. The iOS app sets it from the device's screen. */
+    uint32_t display_corner;
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */
