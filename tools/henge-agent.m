@@ -1,11 +1,13 @@
-// Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// keeps the shared folder mounted, and reports the Mac's keyboard layout to the device. It talks to
-// host/share.c at 10.0.2.4, which only exists inside Henge.
+// Runs inside macOS on a Henge virtual Mac, as an invisible app (LSUIElement) that opens at
+// login from its login item. It keeps the clipboard in step with the device, keeps the shared
+// folder mounted, and reports the Mac's keyboard layout to the device. It talks to host/share.c
+// at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <IOSurface/IOSurface.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <dlfcn.h>
 #if __has_include(<InputMethodKit/InputMethodKit.h>)
 #import <InputMethodKit/InputMethodKit.h>
@@ -28,13 +30,14 @@
 #define HOST "10.0.2.4"
 
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
-// which only keeps the session; the same lines are appended to helper.log next to the helper (cut
-// when it passes 256 KB), and the set up command prints its tail when the touch companion is
-// missing. Why a companion never started exists nowhere else.
+// which only keeps the session; the same lines are appended to helper.log in
+// ~/Library/Application Support/Henge (cut when it passes 256 KB), and the set up command
+// prints its tail when the touch companion is missing. Why a companion never started exists
+// nowhere else.
 static NSString *helperDirectory;
 
-// launchd starts this at login, before the desktop is up, and AppKit, the pasteboard and
-// mount_webdav all need the session's window server. This used to be a shell's job: the login
+// macOS opens this at login from its login item, before the desktop is up, and AppKit, the
+// pasteboard and mount_webdav all need the session's window server. This used to be a shell's job: the login
 // item ran start-helper.sh, which slept until the Dock was there and then started the helper in
 // a loop -- and that left the login item listed as "sh" in General > Login Items instead of
 // Henge. The helper waits for itself now, so the item can be the helper. The session dictionary
@@ -292,7 +295,7 @@ static NSTask *launchTouchCompanion(NSString *companion) {
 // The companion owns its own connection to Henge, so a companion that exits is the only
 // thing this helper has to notice: when it goes away (a guest reboot, a controller reset,
 // a crash) the helper starts it again. It also keeps looking for the companion rather than
-// only at startup: a helper launchd had already started when an update installed the bundle
+// only at startup: a helper that was already running when an update installed the bundle
 // never launched it, which is why running the set up command again changed nothing and
 // loading the job by hand was the only way out. Say so once, instead of giving up.
 static void superviseTouchCompanion(NSString *companion, NSString *directory) {
@@ -585,6 +588,95 @@ static void touchBarLoop(void) {
     }
 }
 
+/* Guest Tools is an app that opens at login: ServiceManagement's main app registers its own
+   bundle to be opened by macOS at every later login, and General > Login Items lists it under
+   Open at Login as an application, Henge Sharing Agent. A LaunchAgent was a background item
+   there instead, shown in App Background Activity as an item from an unidentified developer.
+   The app is an LSUIElement app, so the system opens it hidden, without a Dock icon; an
+   ad-hoc signed bundle is enough for SMAppService. Only the app can register itself, so the
+   set up command runs its binary with --login-item-enable. */
+#define HENGE_SHARING_BUNDLE @"dev.henge.sharing-agent"
+
+static const char *loginItemName(NSInteger status) {
+    switch (status) {
+        case SMAppServiceStatusEnabled: return "enabled";
+        case SMAppServiceStatusRequiresApproval: return "requires-approval";
+        case SMAppServiceStatusNotRegistered: return "not-registered";
+        case SMAppServiceStatusNotFound: return "not-found";
+    }
+    return "unknown";
+}
+
+static const char *loginItemState(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:HENGE_SHARING_BUNDLE]) return "no app bundle";
+    if (@available(macOS 13.0, *)) return loginItemName([SMAppService mainAppService].status);
+    return "unsupported";
+}
+
+/* Prints one word for the set up command -- enabled, requires-approval, not-registered,
+   not-found, failed or unsupported -- and exits 0 while the app is in Open at Login (or is
+   waiting there for approval), 1 otherwise, 2 when this Mac or bundle has no main app
+   service. --login-item-status only reads it; --login-item-enable registers the app first
+   when it is not registered. macOS opens the main app at the next login after it is
+   registered, not when it is registered, so the set up command starts the helper itself
+   meanwhile. */
+static int loginItemStatus(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:HENGE_SHARING_BUNDLE]) {
+        printf("unsupported\n");
+        return 2;
+    }
+    if (@available(macOS 13.0, *)) {
+        SMAppServiceStatus status = [SMAppService mainAppService].status;
+        printf("%s\n", loginItemName(status));
+        return status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval ? 0 : 1;
+    }
+    printf("unsupported\n");
+    return 2;
+}
+
+static int loginItemEnable(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:HENGE_SHARING_BUNDLE]) {
+        printf("unsupported\n");
+        return 2;
+    }
+    if (@available(macOS 13.0, *)) {
+        SMAppService *service = [SMAppService mainAppService];
+        SMAppServiceStatus status = service.status;
+        if (status == SMAppServiceStatusNotRegistered || status == SMAppServiceStatusNotFound) {
+            NSError *error = nil;
+            if (![service registerAndReturnError:&error]) {
+                hengeLog(@"login item: register failed: %@", error.localizedDescription ?: @"unknown error");
+                status = service.status;
+                if (status != SMAppServiceStatusEnabled && status != SMAppServiceStatusRequiresApproval) {
+                    printf("failed\n");
+                    return 1;
+                }
+            } else {
+                status = service.status;
+            }
+        }
+        printf("%s\n", loginItemName(status));
+        return status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval ? 0 : 1;
+    }
+    printf("unsupported\n");
+    return 2;
+}
+
+/* The open application event tells how the app was started: at login by its login item, or by
+   hand. One line in helper.log names which, so a Mac that was set up can be read back without
+   watching the login itself. */
+@interface HengeAgentDelegate : NSObject <NSApplicationDelegate>
+@end
+@implementation HengeAgentDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    NSAppleEventDescriptor *event = [NSAppleEventManager sharedAppleEventManager].currentAppleEvent;
+    BOOL atLogin = event.eventID == kAEOpenApplication &&
+                   [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+    hengeLog(@"login item: %s, %s", loginItemState(), atLogin ? "opened at login" : "started by hand");
+}
+@end
+
 int main(int argc, char *argv[]) {
 #ifdef HENGE_INPUT
     /* The same binary runs as Henge Input when it is launched from that bundle. Its log goes to the
@@ -598,8 +690,13 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    (void)argc;
-    (void)argv;
+    if (argc > 1 && (!strcmp(argv[1], "--login-item-enable") || !strcmp(argv[1], "--login-item-status"))) {
+        @autoreleasepool {
+            signal(SIGPIPE, SIG_IGN);
+            helperDirectory = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Henge"];
+            return !strcmp(argv[1], "--login-item-status") ? loginItemStatus() : loginItemEnable();
+        }
+    }
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         // The optional companion binds USB touch to the display and encodes contact
@@ -609,26 +706,21 @@ int main(int argc, char *argv[]) {
         // IOKit and the display's UUID, and it does its own brief session wait -- so
         // the touch mapping does not trail the helper's AppKit by up to twenty
         // seconds at every login.
-        NSBundle *bundle = NSBundle.mainBundle;
-        NSString *directory = [bundle.bundleURL.pathExtension isEqual:@"app"] ? bundle.bundleURL.URLByDeletingLastPathComponent.path : bundle.executablePath.stringByDeletingLastPathComponent;
+        /* The helper's files stay in ~/Library/Application Support/Henge wherever the binary
+           runs from: the lock, helper.log and the touch companion live there, and the app
+           bundle itself is in ~/Applications so macOS knows it as an app (Open at Login). */
+        NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Henge"];
         helperDirectory = directory;
-        /* One helper per Mac. The set up command starts this by hand when launchd has not (a
-           background item macOS has not been allowed to run, a job launchd is throttling after
-           it kept exiting), and launchd's own job can be starting at the same time: two helpers
-           would each pump the clipboard and each keep a touch companion, and its USB claim,
-           alive. The second one leaves and says so. */
+        /* One helper per Mac. The set up command starts this by hand when the login item has
+           none running yet (macOS opens the app at the next login after it is registered),
+           and the login item's own copy can be starting at the same time: two helpers would
+           each pump the clipboard and each keep a touch companion, and its USB claim, alive.
+           The second one leaves and says so. */
         int lock = open([[directory stringByAppendingPathComponent:@"henge-agent.lock"] fileSystemRepresentation],
                         O_CREAT | O_RDWR, 0644);
         if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
             hengeLog(@"another helper is already running; leaving it to do the work");
-            /* Non-zero, deliberately: a clean exit under KeepAlive SuccessfulExit=false is
-               never restarted, so launchd's own copy leaving quietly -- because the set up
-               command's hand-started copy held the lock -- meant nothing at the next login
-               started the helper ever again. Exiting non-zero lets KeepAlive restart this
-               copy, which then finds the lock free (or another live holder, and tries again
-               after ThrottleInterval). The helper that holds the lock is the one doing the
-               work either way; this exit only asks to be rescheduled. */
-            return 1;
+            return 0;
         }
         NSString *companion = [directory stringByAppendingPathComponent:@"Henge Touch Agent.app/Contents/MacOS/henge-touch-agent"];
         if (@available(macOS 15.0, *)) {
@@ -641,6 +733,9 @@ int main(int argc, char *argv[]) {
         waitForSession();
         NSApplication *application = NSApplication.sharedApplication;
         [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        static HengeAgentDelegate *delegate;
+        delegate = [HengeAgentDelegate new];
+        application.delegate = delegate;
         [application finishLaunching];
         // The clipboard and the shared folder are this helper's. It is the only one that runs:
         // the menu bar app the fork added was taken out, so nothing else writes back what it just set.

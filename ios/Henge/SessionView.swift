@@ -343,10 +343,25 @@ struct SessionView: View {
                 AbsolutePointer.screen = nil
                 TouchBarRelay.shared.setWanted(false)
             }
+            // The Details page arrives the way the app's pages do: PageArrive draws it
+            // from 0.9 at its top-left with its frame made larger by the same scale,
+            // faded in on the page's own spring — not the sheet's slide up from the
+            // bottom. Kept mounted, as a tab's page is, so the settle has a page to
+            // play on; a sibling of the session's stack, so it lies in the safe area —
+            // inside the stack, which ignores the safe area, its Done bar would sit
+            // under the notch. Away, it answers no touches and is hidden.
+            GeometryReader { page in
+                details
+                    .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
+                    .onChange(of: showDetails) { _, on in if on { refreshDetails() } }
+            }
+            .opacity(showDetails ? 1 : 0)
+            .allowsHitTesting(showDetails)
+            .accessibilityHidden(!showDetails)
+            .animation(reduceMotion ? nil : DeskMotion.arrive, value: showDetails)
         }
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
-        .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
         // The shut-down question is answered where it is asked (stopPrompt, anchored to the
         // pressed button); the force question has no pressed button of its own — it is the
         // wait's verdict — so it stays a dialog at the screen's bottom.
@@ -693,14 +708,17 @@ struct SessionView: View {
     /// field. The engine latches it once per boot (henge_vm_login_screen_seen, machine.c):
     /// a process sample that names it, or the walk of the guest's process list that finds
     /// it while it sleeps (proc_scan.c) — a sample alone caught it only when a key press
-    /// woke it, after the user had begun typing. Its console's lock state is kept as a
-    /// second sign for kernels that print it (henge_vm_lock_events, vmapple.c) — the kernels
-    /// from macOS 15 on do not. The Unlock setting stores the password in this device's
-    /// Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it passes,
-    /// types the password into the password box the login screen keeps the focus in, and
-    /// presses Return. Both are per boot, so a fresh boot asks again; the small delay lets
-    /// the login screen put the password box up before anything is typed. Without the
-    /// setting, nothing watches for anything.
+    /// woke it, after the user had begun typing. The latch is there over the boot's Apple
+    /// logo (the agent starts with the window, before it shows), so the ask waits for the
+    /// login window's own picture: the boot screen is black with the logo, and the login
+    /// window fills the screen (`MacPreview.litShare`). Its console's lock state is kept
+    /// as a second sign for kernels that print it (henge_vm_lock_events, vmapple.c) — the
+    /// kernels from macOS 15 on do not. The Unlock setting stores the password in this
+    /// device's Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it
+    /// passes, types the password into the password box the login screen keeps the focus
+    /// in, and presses Return. Both are per boot, so a fresh boot asks again; the small
+    /// delay lets the login screen put the password box up before anything is typed.
+    /// Without the setting, nothing watches for anything.
     @State private var lockEventsSeen: UInt32 = 0
     /// The login-screen latch has already asked this boot: a later sample or walk must
     /// not ask a second time.
@@ -737,17 +755,21 @@ struct SessionView: View {
             try? await Task.sleep(for: .milliseconds(500))
         }
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
-        // The latch says the login window's process spawned; its window may take another
-        // moment to paint, and asking over the boot's picture reads as asking too early.
-        // A resumed Mac's screen is already up: its picture needs no waiting for. The wait
-        // is the screen's own first swaps through the GPU (the boot picture is a separate
-        // framebuffer the GPU never draws), settled after, and bounded so a guest whose
-        // drawing this app cannot count still asks.
+        // The latch (SecurityAgent) is there while the Mac draws its boot screen — the
+        // Apple logo and the progress bar over black — so that alone asked too early.
+        // The login window fills the screen with its own picture, so that is what the ask
+        // waits for: the screen's lit share rises from the boot screen's few bright pixels
+        // to the wallpaper's (`MacPreview.litShare`), bounded at 120 s so a guest whose
+        // screen this app cannot read still asks. A resumed Mac's screen is already past
+        // its boot: its picture needs no waiting for.
         if !macResumed {
-            let painted = henge_vm_display_swaps()
+            let height = max(1, Int(CGFloat(64) / mac.aspect))
             var waited = 0.0
-            while !Task.isCancelled, !closing, state == 1,
-                  henge_vm_display_swaps() < painted + 2, waited < 15 {
+            while !Task.isCancelled, !closing, state == 1, waited < 120 {
+                let share = await Task.detached(priority: .userInitiated) {
+                    MacPreview.litShare(width: 64, height: height)
+                }.value
+                if let share, share > 0.12 { break }
                 try? await Task.sleep(for: .milliseconds(250))
                 waited += 0.25
             }
@@ -952,7 +974,7 @@ struct SessionView: View {
                             if zoomAvailable {
                                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
                             }
-                            tool("info.circle", "Details") { showDetails = true }
+                            tool("info.circle", "Details") { openDetails() }
                             Rectangle().fill(Desk.hairline).frame(width: 1, height: 22).padding(.horizontal, 4)
                             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
                                 // Where the pressed button is, for the prompt to hang from.
@@ -1121,7 +1143,7 @@ struct SessionView: View {
             if zoomAvailable {
                 tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             }
-            tool("info.circle", "Details", tint: .white) { showDetails = true }
+            tool("info.circle", "Details", tint: .white) { openDetails() }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
             // No Pause button here: pausing is under the Shut down dialog's "Pause Instead",
             // where the Mac is stopped by hand, and the pill keeps the tools used while it
@@ -1498,10 +1520,9 @@ struct SessionView: View {
                         .deskCard()
                     }
                     VStack(spacing: 0) {
-                        SettingsValueRow(title: "Helper", value: helperRunning ? "On" : "Not set up")
-                        SettingsDivider()
+                        SettingsValueRow(title: "Guest Tools", value: helperRunning ? "On" : "Not set up")
                         if !helperRunning {
-                            SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Henge Helper and local networks. Henge Helper is required for native touch to work on macOS 27 guests.")
+                            SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Guest Tools and local networks. Guest Tools is required for native touch to work on macOS 27 guests.")
                             Button("Paste command") {
                                 typeDetailsCommand(Sharing.setUpCommand)
                             }
@@ -1565,19 +1586,35 @@ struct SessionView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.detailsPage)
             .deskClearBar()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showDetails = false }
+                    Button("Done") { closeDetails() }
                 }
             }
         }
+        // The page's surface, behind the navigation stack itself: the bar above it is
+        // clear (`deskClearBar`), so the page's grey shows through the bar as it does
+        // under the rows — and it reaches past the safe area, over the status bar's
+        // strip, the way the app's pages cover the device.
+        .background { Desk.detailsPage.ignoresSafeArea() }
     }
 
-    // The sheet needs time to close before typing. The user presses Return in the guest.
+    /// Opens the Details page the way the app's pages arrive (`PageArrive`): drawn from 0.9
+    /// at its top-left with its frame made larger, on the page's own spring — the same
+    /// entrance a tab switch plays.
+    private func openDetails() {
+        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { showDetails = true }
+    }
+
+    /// Closes it the same way back.
+    private func closeDetails() {
+        withAnimation(reduceMotion ? nil : DeskMotion.arrive) { showDetails = false }
+    }
+
+    // The page needs time to leave before typing. The user presses Return in the guest.
     private func typeDetailsCommand(_ command: String) {
-        showDetails = false
+        closeDetails()
         Task {
             try? await Task.sleep(nanoseconds: 600_000_000)
             await Keys.typeSlowly(command)

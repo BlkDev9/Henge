@@ -184,7 +184,6 @@ struct SettingsView: View {
             SettingsValueRow(title: "Henge's limit", value: memoryLimitText)
             SettingsDivider()
             SettingsValueRow(title: "Free for Henge", value: freeMemoryText)
-            SettingsDivider()
             SettingsNote(memoryNote)
         }
         .deskCard()
@@ -204,20 +203,22 @@ struct SettingsView: View {
     @ViewBuilder private var pointerSection: some View {
         DeskHeading("The Mac's Pointer", symbol: "cursorarrow.rays")
         VStack(spacing: 0) {
+            // The pointer choice as the segmented pill the disk size and the resolution
+            // take — dragged between the two, where the menu opened a list instead.
             Picker("Mac sees", selection: $macPointer) {
                 Text("Magic Trackpad 2").tag(MacPointer.trackpad)
                 Text("Touch screen").tag(MacPointer.touchscreen)
             }
-            .pickerStyle(.menu)
-            .font(.system(size: 16))
+            .pickerStyle(.segmented)
+            .labelsHidden()
             .settingsRow()
-            SettingsNote(pointerNote)
-            SettingsNote("Applies the next time a Mac starts.")
+            // One line, not two: when the choice applies belongs with what it says.
+            SettingsNote("\(pointerNote) Applies the next time a Mac starts.")
             SettingsDivider()
             Toggle("Native touch", isOn: $nativeTouch)
                 .font(.system(size: 16))
                 .settingsRow()
-            SettingsNote("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once the Mac's sharing helper is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
+            SettingsNote("Native touch (experimental, macOS 27.2 or later): taps land where they touch, up to five fingers, once Guest Tools is installed. Without it, the screen stays the trackpad. Changes apply while a Mac runs.")
         }
         .deskCard()
     }
@@ -249,7 +250,6 @@ struct SettingsView: View {
                 .font(.system(size: 16))
                 .settingsRow()
             SettingsNote("Only enable this if your physical mouse's right and middle buttons are reversed in the Mac. Touch controls stay unchanged. Restart the Mac session to apply.")
-            SettingsDivider()
             SettingsNote("A Magic Keyboard or a Bluetooth mouse moves the Mac's pointer. Pointer speed changes apply the next time a Mac starts; scroll speed changes apply immediately.")
         }
         .deskCard()
@@ -280,7 +280,6 @@ struct SettingsView: View {
                     .font(.system(size: 16))
                     .settingsRow()
             }
-            SettingsDivider()
             SettingsNote("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
         }
         .deskCard()
@@ -327,7 +326,6 @@ struct SettingsView: View {
             .font(.system(size: 16))
             .settingsRow()
             SettingsNote("A bigger code cache empties less often and takes more memory (about 1.75 times its size in MB); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens.")
-            SettingsDivider()
             SettingsNote(performanceNote)
             SettingsDivider()
             NavigationLink(value: Page.engine) {
@@ -419,7 +417,6 @@ private struct KeyboardSettingsView: View {
                     Toggle("Show the Touch Bar above the keyboard", isOn: $touchBar)
                         .font(.system(size: 16))
                         .settingsRow()
-                    SettingsDivider()
                     SettingsNote("On by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge, its Control Strip and the focused app's controls, over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
                 }
                 .deskCard()
@@ -436,7 +433,6 @@ private struct KeyboardSettingsView: View {
                     Toggle("Control-Space for Spotlight", isOn: $spotlight)
                         .font(.system(size: 16))
                         .settingsRow()
-                    SettingsDivider()
                     SettingsNote("Use Control in place of Command on a physical keyboard. Hold Control and press Tab again to cycle through apps. Add Shift to cycle backwards. iOS may use Control-Space to switch keyboards.")
                 }
                 .deskCard()

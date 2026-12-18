@@ -224,42 +224,75 @@ send and never treats its elements as requests. Nothing of the device config the
 has been seen.
 
 `devices/vtdec_wire.c` reads the guest's messages and builds the replies (`devices/vtdec_plist.c`
-writes the binary property lists the `=pls` parameters carry). `hv_vtdec_answer` answers what
-the host answers today: `decs` with the decoder list, `dcap` with the codec's capabilities or
-NULL, `encs` and `meps` with no encoders and no processors, `+dec`, `+enc` and `+mep` refused
-in their replies' `,err` (the decoder's, encoder's and motion-estimation's errors, with the
-protocol version and the host's info), `jcap`, `jdec` and `jenc` with no JPEG hardware, and
-every close (`-all`, `-dec`, `-enc`, `-mep`, `-uui`) with the status alone; a message for a
-session there is none of is answered session-not-found. The status (0 or the OSStatus) goes
-in the element's 4-byte slot, big-endian (`HV_VTDEC_LE` writes it little-endian, for the run
-that pins the slot's byte order down); a reply a receive buffer does not take yet waits in
-the device until the guest offers one. With the list empty the guest's VideoToolbox learns
-there are no decoders here and keeps its software path — but its driver stops the
-create-destroy retry storm the silent device left it in. `HV_VTDEC_PROBE=1` makes the device
-a probe again: it logs what arrives and answers nothing.
+writes, and reads back the little of them the device needs, the binary property lists the `=pls`
+parameters carry). The shapes are reims-vgpu's `paravirt` module's, measured against Apple's host:
+`decs` with the decoder list, `dcap` with a codec's capabilities or NULL, `encs` and `meps` with no
+encoders and no processors (`meps` from a guest older than protocol 6: status `-19960`, no reply),
+every create with an `,err`, the protocol version and the host's info, `jcap`, `jdec` and `jenc`
+with no JPEG hardware, `dsup`/`dcop`/`dset`/`dmul` the properties and their statuses, `dcan` with
+`,can` alone, and every close (`-all`, `-dec`, `-enc`, `-mep`, `-uui`) with the status alone; a
+message for a session there is none of is answered session-not-found. The status (0 or the
+OSStatus) goes in the element's 4-byte slot, big-endian (`HV_VTDEC_LE` writes it little-endian, for
+the run that pins the slot's byte order down); a reply a receive buffer does not take yet waits in
+the device's outbox (32 messages, oldest first) until the guest offers one, and a buffer too small
+for the message is handed back empty. A message split into fragments (`0x10`) has its pieces joined
+before it is answered.
 
-`HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device
-at `106b:1a03` with 256 bytes of device config (zeros unless
-`HV_VTDEC_CONFIG="offset=value,..."`), 2 queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits
-(`HV_VTDEC_FEATURES`) and the video class (`0x040000`). `HV_VTDEC_LOG` (or the machine's log
-level 2) logs every device config read and write, every queue notification, each element
-offered, each message with the status and reply it got, and each reply's delivery, the first
-1000 lines. `HV_VTDEC_LIST` makes `decs` and `dcap` name the decoders the host decodes
-(H.264's and HEVC's profiles and levels), though their sessions do not open yet: the guest's
-creates are refused with the list on as they are without it.
+Three things matter to a run and are logged for it. Whether an answer was *taken*: the driver
+repeating a request with the same reply identifier after a nonzero status did not get its status,
+and its closing a session right after one did (`retried`, `closed_after_error`, in the end line).
+Where a lent surface is: a send that lends surfaces carries them in the element's writable segments
+past the 4-byte slot, so the trace logs every segment and what the slot held *before* the status was
+written, and the reply's message bytes for any parameter whose value is not a scalar. And what the
+guest asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it all.
 
-`devices/vtdec_decode.c` is the host's decoder engine, ready for the message layer: it takes
-a stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access
-unit (start codes 00 00 01, parameter sets ahead of the picture), makes one
-`VTDecompressionSession` per stream with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`
-so a host without the hardware decoder fails instead of decoding in software, decodes
-synchronously and copies the picture out as 8-bit BGRA. `tests/test_vtdec.c` encodes a frame
-with VideoToolbox's encoder on the host, builds its Annex B access unit, and decodes it back
-through the engine in both codecs, checking the picture's two halves; a host with no hardware
-H.264 decoder, or whose VideoToolbox services cannot start (as on the build Mac used here,
-where both the encoder's and the decoder's sessions fail to open), skips it. The message
-layer that hands it the guest's access units is the next part: the answers refuse every
-create until it is in.
+`HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device at
+`106b:1a03` with 256 bytes of device config (zeros unless `HV_VTDEC_CONFIG="offset=value,..."`), 2
+queues (`HV_VTDEC_QUEUES`, 1-4), no feature bits (`HV_VTDEC_FEATURES`) and the video class
+(`0x040000`). `HV_VTDEC_LOG` (or the machine's log level 2) logs the first 1000 lines of it:
+every device config read and write, every queue notification, each message with its parameters, the
+status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the same uncapped, with
+payload bytes and each queue's state at every kick. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
+decoders the host decodes (H.264's and HEVC's profiles and levels).
+
+What a create does is `HV_VTDEC_SESSIONS`: 0 refuses it, and the guest keeps its software
+path; 1 opens the session and refuses the stream's format description (`dsta`, `-12910`), which
+captures a whole format description in the log and still leaves the Mac decoding in software; 2
+(the default) also accepts the format description (whose codec and size the device reads out of the
+ImageDescription and stores), sends `Dpba` with the attributes the guest's output buffers are to
+have, and on a `dfrm` asks the guest for one buffer (`Dbuf`) and answers at once. The frame's
+sample buffer is kept on the session whole (the message joined from its fragments), and the guest's
+answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
+buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the
+host's hardware decoder and emits the frame (`Demt` with no error and the buffer's UUID; no `Dfub`).
+The picture stays on the host: the guest's buffer has no address on the wire yet (the reply's `subs`
+atom names the surface by a per-session word, 294 in the run that first lent one, not by where its
+pixels are), so no guest memory is written. A frame the decoder fails fails (`Demt` with
+`kVTVideoDecoderBadDataErr`, no buffer) and its buffer is named unused (`Dfub`), so the guest shows
+nothing rather than a stale frame. The log says why a decode did not come back, and counts the
+pixels of one that did (every 101st, lit and their sum), so a blank picture reads 0 lit; the end
+line counts the frames decoded and failed.
+
+`devices/vtdec_decode.c` is the host's decoder engine the message layer calls: it takes a
+stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access unit (start
+codes 00 00 01, parameter sets ahead of the picture) for the guest session's own slot (one decoder
+session per guest session, `HV_VTDEC_DECODE_SLOTS` of them), makes one `VTDecompressionSession` per
+slot with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` so a host without the
+hardware decoder fails instead of decoding in software, decodes synchronously and copies the picture
+out as 8-bit BGRA. A slot's session is made again where its parameter sets (or codec) changed, and
+dropped when the guest closes its session, a new format description replaces its stream, or the
+device goes (`hv_vtdec_decode_forget`). Two guest sessions of one codec never share a decoder: when
+one decoder for each codec was shared, the second stream's parameter sets rebuilt the session under
+the first, and every frame after that failed with `kVTVideoDecoderReferenceMissingErr` (-17694) —
+the run that said so: 319 frames decoded, 507 failed, every failing one `decoder returned -17694`.
+A decode the decoder refuses now carries the sample's NAL count and its first NAL's type (19/20/21
+an IDR frame, 1 a P frame), which says whether a frame failed for its reference or was never a
+keyframe at all. `tests/test_vtdec.c` encodes a frame with VideoToolbox's encoder on the host,
+builds its Annex B access unit, and decodes it back through the engine in both codecs, checking the
+picture's two halves; a host with no hardware H.264 decoder, or whose VideoToolbox services cannot
+start (as on the build Mac used here, where both the encoder's and the decoder's sessions fail to
+open), skips it. `tests/test_vtdec.c` checks the access unit built from a synthetic record and
+sample buffer, the frame's way to the decoder, where no decoder runs, and the slot's bounds.
 
 ## The trackpad
 
@@ -363,7 +396,7 @@ move is put right again.
 guest reaches it at 10.0.2.4, which the user-mode network hands to a Unix socket in the
 app's storage: no TCP port is open, so other apps on the device can't reach it. Under
 `/.henge/` it also has the clipboard and what it takes to install `tools/henge-agent.m`, a
-small helper that runs inside macOS as a LaunchAgent, mounts the folder at `~/Henge` and
+small invisible app (a login item) that runs inside macOS, mounts the folder at `~/Henge` and
 follows the clipboard. The app types the set up command but never presses Return: it can't
 see what has the keyboard on the Mac.
 

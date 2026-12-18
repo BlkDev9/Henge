@@ -182,11 +182,23 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Video", symbol: "video", knobs: [
             Knob(name: "HV_VTDEC", title: "Present the video decoder device",
-                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03) and answers its protocol: the driver's asks are answered the truth — no decoders here yet, so the Mac keeps decoding in software, but its driver stops retrying every ask in a loop. The decodes themselves are still to come.",
+                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03) and answers its protocol: the driver's asks are answered the truth, so its driver stops retrying every ask in a loop. While decoder sessions are refused the Mac keeps decoding in software.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_VTDEC_LOG", title: "Log the video decoder device",
-                 detail: "With Present the video decoder device: logs the driver's every read and write of the decoder device's registers, every queue notification, each message with the answer it got, and whether the answer reached the driver, the first 1000 lines. Off, the device stays quiet.",
+                 detail: "With Present the video decoder device: logs the first 1000 lines of the driver's every read and write of the decoder device's registers, every queue notification, each message with its parameters and the status it was answered, and whether a reply reached the driver. Off, the device stays quiet.",
                  on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_VTDEC_TRACE", title: "Trace the video decoder device",
+                 detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. It is what a run to finish the hardware decoder is read from, and it makes a long log.",
+                 on: "1", off: "0", defaultOn: false),
+        ], choices: [
+            Choice(name: "HV_VTDEC_SESSIONS", title: "What a decoder session does",
+                   detail: "How far the device lets the Mac's VideoToolbox into a decoder session. Frames decoded (the default) takes the format description, asks the Mac for its output buffers and decodes each frame with the host's hardware decoder, emitting it: the picture stays on the host until the driver's buffer has an address on the wire, so none of the Mac's memory is written yet; a frame the decoder fails is failed (the Mac shows nothing rather than a stale frame) and its buffer is given back. Format refused opens the session and refuses the stream's format description, so nothing decodes while the whole format description lands in the log. Refused keeps the Mac on its software decoder.",
+                   defaultValue: "2",
+                   options: [
+                       Choice.Option(label: "Refused", value: "0"),
+                       Choice.Option(label: "Format refused", value: "1"),
+                       Choice.Option(label: "Frames decoded", value: "2"),
+                   ]),
         ]),
     ]
 

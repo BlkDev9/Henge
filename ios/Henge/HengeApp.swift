@@ -59,6 +59,11 @@ struct RootView: View {
     /// blurred out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
+    /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame),
+    /// never over 1 — the bounce scales inside, not outside. A start gives first and the
+    /// zoom picks up from the bottom of it, the rise back running with the scale up; a
+    /// close gives after the zoom has shrunk home. 1 at rest.
+    @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
     /// released in the same frame as a close begins — no animation: snapping back to full
@@ -71,6 +76,13 @@ struct RootView: View {
     /// copy leaves from exactly that rectangle, corner radius and all.
     @State private var previewFrames: [UUID: CGRect] = [:]
     @State private var tab = Tab.macs
+    /// The page the screen shows, and whether it is leaving: a switch fades the page
+    /// leaving to nothing first, and `pageOn` takes the chosen one exactly then — the
+    /// two pages never overlap for the half second a crossfade took, the new page never
+    /// drawn over the one still fading out.
+    @State private var pageOn = Tab.macs
+    @State private var pageLeaving = false
+    @State private var pageSwitch: Task<Void, Never>?
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top
     /// and scrolls up to its title.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -184,6 +196,9 @@ struct RootView: View {
             // these rectangles. Frames are kept for Macs that are off screen.
             for (id, frame) in frames where frame.width > 0 { previewFrames[id] = frame }
         }
+        // The pill's choice switches the page, but not at once: the page leaving fades
+        // to nothing first, and the chosen one arrives the moment it has (`switchPage`).
+        .onChange(of: tab) { _, new in switchPage(to: new) }
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -291,6 +306,7 @@ struct RootView: View {
         zoomImage = picture
         bootZoom = mac
         zoomOut = true
+        zoomBounce = 1
         withAnimation(.easeIn(duration: 0.18)) { sessionDown = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 180_000_000)
@@ -302,16 +318,26 @@ struct RootView: View {
             // it held down come back under the picture, and the page re-lays unseen.
             running = nil
             sessionDown = false
-            withAnimation(.easeInOut(duration: 0.32)) {
+            // The zoom shrinks home over half a second, with the page fading in behind.
+            withAnimation(.easeInOut(duration: 0.5)) {
                 zoomOut = false
                 pageHidden = false
             }
-            // The zoom's own run (320) again, backwards: the picture is back in its slot
-            // before the overlay is cleared.
-            try? await Task.sleep(nanoseconds: 320_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            // The close's bounce: the preview gives inward — a spring carries it down to
+            // 86% and a plain spring brings it back to full, inside the hero's frame, in
+            // half a second (0.15 + 0.35), never shrunk to nothing — then the overlay
+            // clears and the hero picture takes its place at the same size the frame after.
+            withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            withAnimation(.spring(duration: 0.35, bounce: 0)) { zoomBounce = 1 }
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
+            zoomBounce = 1
         }
     }
 
@@ -341,26 +367,35 @@ struct RootView: View {
             }
             return
         }
-        // The copy takes the hero's place in the same frame it is asked for; the page fades
-        // and settles a little smaller under it over the flight's own run, so the two are one
-        // movement.
+        // The copy takes the hero's place in the same frame it is asked for, at the hero's
+        // own size — no jump — then gives inward: a spring carries it down to 86% inside
+        // the hero's frame, and the zoom picks up from the bottom of it — the bounce's
+        // rise to full (0.35 s) runs with the start of the scale up (half a second),
+        // while the page fades out and settles smaller behind. The bounce is half a
+        // second in all (0.15 + 0.35); one movement start to finish, with no pause at
+        // 86% and none at full size.
+        zoomBounce = 1
         bootZoom = mac
-        withAnimation(.easeInOut(duration: 0.32).delay(0.12)) {
-            pageHidden = true
-            pageScaled = true
-        }
+        withAnimation(.spring(duration: 0.15, bounce: 0.2)) { zoomBounce = 0.86 }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            // The give takes 0.15 s; the zoom begins from the bottom of it, the rise back
+            // to full with it.
+            try? await Task.sleep(nanoseconds: 150_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The flight's own curve, carried by the flip itself: the zoom's position,
+            // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
             // draw the scale and corners carry the same curve on their own changes too
-            // (`BootZoom`, `BootZoomScreenCorner`) — a bare set left the start's travel
-            // with no acceleration, and the close snapped home.
-            withAnimation(.easeInOut(duration: 0.32)) { zoomOut = true }
-            // The zoom's own run (320): the flight is landed, the black it blurs into is
-            // fully on screen, and the session can open under it unseen.
-            try? await Task.sleep(nanoseconds: 440_000_000)
+            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes half a second.
+            withAnimation(.easeInOut(duration: 0.5)) { zoomOut = true }
+            withAnimation(.easeInOut(duration: 0.35)) { zoomBounce = 1 }
+            withAnimation(.easeInOut(duration: 0.5).delay(0.12)) {
+                pageHidden = true
+                pageScaled = true
+            }
+            // The zoom (500) and the page's fade behind it (120 later): the flight is
+            // landed, the black it blurs into is on screen, and the session can open
+            // under it unseen.
+            try? await Task.sleep(nanoseconds: 620_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The black the picture blurred into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
@@ -370,6 +405,7 @@ struct RootView: View {
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
+            zoomBounce = 1
         }
     }
 
@@ -423,9 +459,10 @@ struct RootView: View {
                         // where the screen should already read as the Mac's.
                         Color.black
                             .opacity(zoomOut ? 1 : 0)
-                            // Blurred in by the zoom's own landing: opaque as the flight ends
-                            // (320), so the black is on screen when the session opens under it.
-                            .animation(.easeIn(duration: 0.2).delay(0.12), value: zoomOut)
+                            // Blurred in by the zoom's own landing: opaque as the flight
+                            // ends (500), so the black is on screen when the session
+                            // opens under it.
+                            .animation(.easeIn(duration: 0.25).delay(0.25), value: zoomOut)
                     }
                     .frame(width: innerWidth, height: innerHeight)
                     // The screen inside the bezel is clipped to the same travelling corner
@@ -435,18 +472,26 @@ struct RootView: View {
                     .modifier(BootZoomScreenCorner(t: zoomOut ? 1 : 0,
                                                    startCorner: innerCorner,
                                                    endCorner: Device.screenCornerRadius))
-                    .animation(.easeInOut(duration: 0.32), value: zoomOut)
+                    .animation(.easeInOut(duration: 0.5), value: zoomOut)
                 }
                 .frame(width: start.width, height: start.height)
                 .modifier(BootZoom(t: zoomOut ? 1 : 0,
                                    endCorner: Device.screenCornerRadius,
-                                   band: band, innerCorner: innerCorner, grow: grow))
+                                   band: band, innerCorner: innerCorner, grow: grow,
+                                   glow: DeskGlow.shared.color(for: bootZoom)))
+                // The bounce: the preview gives inward (1 → 0.86 → 1) inside the hero's
+                // frame — never over 1, never scaled outside it — and its rise runs with
+                // the zoom: a start's scale up picks up from the bottom of the give, a
+                // close's gives after the zoom has shrunk home. Scaled about the
+                // picture's centre, before it is placed.
+                .scaleEffect(zoomBounce)
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve. The picture's frame is
-                // fixed at its own size, so nothing re-lays itself out inside the zoom.
-                .animation(.easeInOut(duration: 0.32), value: zoomOut)
+                // scale and the corner all ride this one curve over half a second. The
+                // picture's frame is fixed at its own size, so nothing re-lays itself out
+                // inside the zoom.
+                .animation(.easeInOut(duration: 0.5), value: zoomOut)
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -458,24 +503,20 @@ struct RootView: View {
     }
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
-    /// spring the Home page arrives with, and comes up from 98% while it does. The scale is
-    /// anchored at the top: the page's top edge is where the eye lands on a switch, and a
-    /// scrolled page scaled from its bottom shears there — the anchor furthest from the
-    /// top moves the top edge most, tearing the content at the top of the screen as the
-    /// view appears. Anchored at the top, the top edge stays put and the shrink runs
-    /// down the page instead, where nothing is being read. The spring carries no bounce
-    /// (`DeskMotion.arrive`): a bouncy one carried the scale a few points past the
-    /// page's own bounds, and the lower part of the incoming view was cut off by the
-    /// window's edge for a moment.
+    /// spring the Home page arrives with, and comes up from 0.9 while it does. The scale is
+    /// anchored at the top-left and the page's frame is made larger by the same scale, so
+    /// the scaled page draws out of its bounds and still renders the whole slot: nothing
+    /// at the bottom of the screen is left bare until the settle finishes. Both are worked
+    /// out from one progress (`PageArrive`), so the rendered page is the slot's size at
+    /// every frame. The spring carries no bounce (`DeskMotion.arrive`): a bouncy one
+    /// carried the scale a few points past the page's own bounds, and the lower part of
+    /// the incoming view was cut off by the window's edge for a moment.
     ///
-    /// The shrink lifts the page's whole bottom edge with it — background included —
-    /// which for the spring bared the window's edge below the page: a strip of whatever
-    /// sits behind the pages, reading as a cut-off bottom in a shade that belongs to
-    /// neither page. Each page therefore carries its own full-bleed base *under* the
-    /// scaling content and *outside* the scale: the page's colour runs to the window's
-    /// edge at every moment of the settle, the content above it is all that moves, and
-    /// the base fades with the page exactly as the page's own background always did, so
-    /// the crossfade reads as it did — only with its bottom edge rendered.
+    /// Each page also carries its own full-bleed base *under* the scaling content and
+    /// *outside* the scale: the page's colour runs to the window's edge at every moment
+    /// of the settle, the content above it is all that moves, and the base fades with
+    /// the page exactly as the page's own background always did, so the crossfade reads
+    /// as it did.
     ///
     /// One motion per switch, and the top of the page is part of it from the first frame:
     /// the page's opacity and scale share the spring, and the content's own title blur
@@ -484,27 +525,73 @@ struct RootView: View {
     /// view jiggle between positions before standing still, the title resolving at one
     /// speed while the page settled at another.
     private func page(_ content: some View, _ t: Tab) -> some View {
-        ZStack {
+        let on = pageOn == t && !pageLeaving
+        return ZStack(alignment: .topLeading) {
             // The page's colour, edge to edge: outside the scale, so the settle can
             // never bare the window's edge at the bottom.
             Desk.page.ignoresSafeArea()
-            content
-                // The page fills its slot before the fade, so the layer always has the
-                // whole page's bounds.
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .scaleEffect(tab == t ? 1 : 0.98, anchor: .top)
+            GeometryReader { geo in
+                let size = geo.size
+                content
+                    // The page fills its slot before the fade, so the layer always has the
+                    // whole page's bounds. Its settle (0.9 up to 1, anchored top-left) is
+                    // worked out with its frame made larger by the same scale — drawn out
+                    // of its bounds — so the scaled page always renders the whole slot:
+                    // a 0.9 page over a 100% frame left the bottom of the screen empty
+                    // until the settle finished. Both are one `Animatable` progress, so
+                    // the rendered size is the slot's at every frame of the spring. The
+                    // settle follows `pageOn`, not the pill's choice: the page arriving
+                    // is the one the screen has taken, once the one leaving has gone.
+                    .modifier(PageArrive(t: pageOn == t ? 1 : 0, size: size))
+            }
         }
-        .opacity(tab == t ? 1 : 0)
-        .allowsHitTesting(tab == t)
-        .accessibilityHidden(tab != t)
-        .animation(reduceMotion ? nil : DeskMotion.arrive, value: tab == t)
+        // The page is on only while it is the one shown and not fading out: `switchPage`
+        // fades the page leaving to nothing first, and the chosen one takes its place
+        // exactly then — the two never overlap, so no page is drawn over another that
+        // is still fading out.
+        .opacity(on ? 1 : 0)
+        .allowsHitTesting(on)
+        .accessibilityHidden(!on)
         .tint(Desk.accentLight)
+    }
+
+    /// Switches the page the pill asked for: the page leaving fades to nothing over
+    /// `easeIn` (0.2 s) first, and the page coming takes the slot exactly when it has
+    /// — the settle (`PageArrive`) and the fade, on the page's own spring — so the view
+    /// change lands as the previous page reached zero, and the new page never appears
+    /// over the one still fading out. Back to the page still on, the leave is called
+    /// off and the page comes back the way it rests. Reduce Motion swaps at once.
+    private func switchPage(to new: Tab) {
+        pageSwitch?.cancel()
+        pageSwitch = nil
+        guard new != pageOn else {
+            if pageLeaving {
+                withAnimation(reduceMotion ? nil : DeskMotion.arrive) { pageLeaving = false }
+            }
+            return
+        }
+        guard !reduceMotion else {
+            pageOn = new
+            pageLeaving = false
+            return
+        }
+        withAnimation(.easeIn(duration: 0.2)) { pageLeaving = true }
+        pageSwitch = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(DeskMotion.arrive) {
+                pageOn = new
+                pageLeaving = false
+            }
+        }
     }
 
     /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
     /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
-    /// that page's navigation bar — the back button with it — so it stands down.
-    private var edgeCovered: Bool { pushed[tab] ?? false }
+    /// that page's navigation bar — the back button with it — so it stands down. Read
+    /// from the page on screen, so the edge stays with the page it belongs to until the
+    /// switch has landed.
+    private var edgeCovered: Bool { pushed[pageOn] ?? false }
 
     /// The scroll edge under the pill: the page's own colour runs from 80% at the very top
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
@@ -525,7 +612,7 @@ struct RootView: View {
         .ignoresSafeArea(edges: .top)
         .opacity((edgeCovered || pageHidden) ? 0 : 1)
         .animation(reduceMotion ? nil : DeskMotion.panel, value: edgeCovered)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.5).delay(0.12), value: pageHidden)
         .allowsHitTesting(false)
     }
 
@@ -541,7 +628,7 @@ struct RootView: View {
         .frame(height: 96)
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(pageHidden ? 0 : 1)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.4).delay(0.12), value: pageHidden)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.5).delay(0.12), value: pageHidden)
         .allowsHitTesting(false)
     }
 
@@ -571,6 +658,36 @@ struct RootView: View {
     }
 }
 
+/// A page's settle as one animatable progress `t` — 0 at rest for a tab not on (the page
+/// drawn 0.9, out of bounds by its frame, so the slot is still filled edge to edge), 1 on
+/// the tab on (full size) — so the frame and the scale are worked out together and the
+/// rendered page is always the slot's size: the bottom of the screen keeps its content
+/// through the whole settle instead of baring a strip of the page's own colour until the
+/// spring completes.
+/// Not private: the session's Details page arrives the same way (`SessionView`'s overlay).
+struct PageArrive: ViewModifier, Animatable {
+    var t: Double
+    let size: CGSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var animatableData: Double {
+        get { t }
+        set { t = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let scale = 0.9 + 0.1 * CGFloat(t)
+        return content
+            .frame(width: size.width / scale, height: size.height / scale,
+                   alignment: .topLeading)
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            // The same curve on the modifier that draws it, keyed to its own progress,
+            // so the settle eases it whichever way the state flip arrives.
+            .animation(reduceMotion ? nil : DeskMotion.arrive, value: t == 1)
+    }
+}
+
 /// The start's zoom as one animatable progress `t` — 0 at the hero's place, 1 with the
 /// screen filling the display — so the scale and the corner the frame is clipped to are
 /// driven together, and the frame's bezel hairline rides the same travelling corner. The
@@ -587,6 +704,10 @@ private struct BootZoom: ViewModifier, Animatable {
     let band: CGFloat
     let innerCorner: CGFloat
     let grow: CGFloat
+    /// The light this Mac's screen throws, tagging the screen it last showed: the glow
+    /// behind the flying preview is its own, so the scale and the bounce carry it — it
+    /// never stands at the hero waiting for the preview to come back.
+    let glow: Color
 
     var animatableData: Double {
         get { t }
@@ -607,12 +728,25 @@ private struct BootZoom: ViewModifier, Animatable {
                     .strokeBorder(Desk.hairline, lineWidth: max(0.5 / scale, 0.25))
             }
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            // The screen's own light travels with the picture: behind the frame and outside
+            // its clip, then scaled with the zoom (and the bounce outside it), from the
+            // hero's own glow to the full screen — it does not stand in the empty slot
+            // while the preview is away.
+            .background {
+                if !DeskGlow.throwsNoLight(glow) {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(glow.opacity(0.2))
+                        .blur(radius: 52)
+                        .padding(-24)
+                }
+            }
             .scaleEffect(scale)
             // The flight's own curve, on the modifiers that draw it: the scale and the
             // corner are this modifier's animatable data, and the change is animated here
-            // too, so the flight eases whichever way the state flip arrives — an update
-            // without a transaction cannot leave it travelling straight and snapping home.
-            .animation(.easeInOut(duration: 0.32), value: t == 1)
+            // too, so the flight eases over half a second whichever way the state flip
+            // arrives — an update without a transaction cannot leave it travelling straight
+            // and snapping home.
+            .animation(.easeInOut(duration: 0.5), value: t == 1)
     }
 }
 
@@ -635,8 +769,9 @@ private struct BootZoomScreenCorner: ViewModifier, Animatable {
             .clipShape(RoundedRectangle(cornerRadius: startCorner + (endCorner - startCorner) * CGFloat(t),
                                         style: .continuous))
             // The same curve the frame's own clip rides (`BootZoom`), attached to the
-            // clip it draws, so the screen's corner eases with the rest of the flight.
-            .animation(.easeInOut(duration: 0.32), value: t == 1)
+            // clip it draws, so the screen's corner eases with the rest of the flight over
+            // half a second.
+            .animation(.easeInOut(duration: 0.5), value: t == 1)
     }
 }
 
@@ -673,7 +808,10 @@ private struct TabPill: View {
     /// A finger is on the bar, before it has moved far enough to be a drag: the bar
     /// comes up as soon as it is touched, not only once the drag is recognised.
     @State private var touching = false
-    /// The pill a finger is on, as the pill's own button answers it: a press the button
+    /// The pill a pointer is over: its label lifts a step (symbol and words alike), any of
+    /// the three, chosen or not, and comes back down as the pointer leaves. Nil at rest.
+    @State private var hovered: RootView.Tab?
+    /// The pill a finger is on, as the pill's own hand answers it: a press the button
     /// knows at once, where the bar's own gesture waited a second on it before it heard
     /// the hand. Nil at rest.
     @State private var pressing: RootView.Tab?
@@ -804,10 +942,6 @@ private struct TabPill: View {
                     // pill's inner padding a different size. Colour alone says which is chosen.
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                            // A finger on the pill lifts its symbol a step; the finger
-                            // leaves, the symbol comes back down. Nothing more.
-                            .scaleEffect(pressing == t ? 1.12 : 1)
-                            .animation(reduceMotion ? nil : DeskMotion.press, value: pressing == t)
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
@@ -815,6 +949,13 @@ private struct TabPill: View {
                     // was shorter than the other two and the bar's padding round it looked
                     // bigger. One height for every label makes every capsule the same size.
                     .frame(height: 20)
+                    // A pointer over the pill lifts the whole label — symbol and words
+                    // alike — a step, and the pointer leaving lets it back down. Any of the
+                    // three answers, chosen or not: the hover is the pointer's own
+                    // (`onContinuousHover`, on every pill), and the label is the one that
+                    // moves — never only the chosen pill, and never on a finger's press.
+                    .scaleEffect(hovered == t ? 1.12 : 1)
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
                     // Every label is the dim ink: the chosen one's accent is drawn by the copy
                     // under the highlight alone (see the overlay below), so no pill keeps its
                     // accent once the slab has left it.
@@ -832,6 +973,14 @@ private struct TabPill: View {
                     }
                 }
                 .buttonStyle(TabPillButtonStyle(tab: t, pressing: $pressing))
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active:
+                        if hovered != t { hovered = t }
+                    case .ended:
+                        if hovered == t { hovered = nil }
+                    }
+                }
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
             }
         }
@@ -900,14 +1049,15 @@ private struct TabPill: View {
                 ForEach(tabs, id: \.self) { t in
                     HStack(spacing: 6) {
                         Image(systemName: t.symbol)
-                            // The accent copy rides the same lift, or the two copies
-                            // would come apart over the slab.
-                            .scaleEffect(pressing == t ? 1.12 : 1)
-                            .animation(reduceMotion ? nil : DeskMotion.press, value: pressing == t)
                         Text(t.title)
                             .font(.system(size: 14, weight: .semibold))
                     }
                     .frame(height: 20)
+                    // The accent copy rides the same lift as the label underneath — the
+                    // symbol and the words alike, under the pointer — or the two copies
+                    // would come apart over the slab.
+                    .scaleEffect(hovered == t ? 1.12 : 1)
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
                     .foregroundStyle(accentLight ?? Desk.accentLight)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
@@ -1057,7 +1207,8 @@ private struct TabPill: View {
 /// A pill's own press, handed to the bar: the button knows the press the moment the
 /// finger lands on it — the same immediate state the minimized rows answer with — where
 /// the bar's simultaneous gesture waited on the buttons, a second, before it heard the
-/// hand. True at touch-down, false on the lift or as the finger leaves the pill.
+/// hand. True at touch-down, false on the lift or as the finger leaves the pill. It only
+/// lifts the bar: the label's own lift is the pointer's hover (`onContinuousHover`).
 private struct TabPillButtonStyle: ButtonStyle {
     let tab: RootView.Tab
     @Binding var pressing: RootView.Tab?

@@ -1027,6 +1027,27 @@ enum MacPreview {
         guard n > 0 else { return nil }
         return Color(red: Double(r) / Double(n * 255), green: Double(g) / Double(n * 255), blue: Double(b) / Double(n * 255))
     }
+
+    /// How much of the Mac's screen is lit: the share of a small picture of it whose
+    /// pixels are brighter than near black. The boot screen — the Apple logo and the
+    /// progress bar over black — lights only its own few pixels; the login window fills
+    /// the screen with its blurred wallpaper, so the share rises as it appears. The
+    /// biometric unlock waits for that before it asks.
+    static func litShare(width: Int, height: Int) -> Double? {
+        guard width > 0, height > 0, let image = capture(width: width, height: height) else { return nil }
+        let w = max(1, image.width), h = max(1, image.height)
+        var rgb = [UInt8](repeating: 0, count: w * h * 4)
+        guard let context = CGContext(data: &rgb, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var lit = 0
+        for i in stride(from: 0, to: rgb.count, by: 4) {
+            if max(rgb[i], max(rgb[i + 1], rgb[i + 2])) > 24 { lit += 1 }
+        }
+        return Double(lit) / Double(w * h)
+    }
 }
 
 /// The black frame round a Mac's picture, worn as the user's own device wears it: a tablet's
@@ -1085,6 +1106,14 @@ enum PreviewBezel {
         let scale = Device.screenCornerRadius / max(max(Device.displaySize.width, Device.displaySize.height), 1)
         let band = self.width(for: width)
         return max((width - 2 * band) * scale + band, min(width * 0.14, 6))
+    }
+
+    /// The glow's spread for a picture `width` points wide: the hero's own glow (a 52-point
+    /// blur, padded 24 out) scaled with the picture, from the hero's width down — one at the
+    /// hero, a whisper on a row's thumbnail, so the light travels with the picture instead
+    /// of standing at a fixed spread around it.
+    static func glowScale(for width: CGFloat) -> CGFloat {
+        width / max(min(UIScreen.main.bounds.width, 680) - 32 - 28, 1)
     }
 }
 

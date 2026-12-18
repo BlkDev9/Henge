@@ -14,25 +14,57 @@ static uint64_t be64(const uint8_t *p) {
     return (uint64_t)be32(p) << 32 | be32(p + 4);
 }
 
+static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+
+static void be32put(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+
+static void be64put(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * (7 - i)));
+}
+
+const char *hv_vtdec_fourcc_str(uint32_t t, char *w) {
+    w[0] = (char)(t >> 24), w[1] = (char)(t >> 16), w[2] = (char)(t >> 8), w[3] = (char)t, w[4] = 0;
+    return w;
+}
+
+uint32_t hv_vtdec_msg_type(const HvVtdecMsg *m) {
+    return (uint32_t)m->type[0] << 24 | (uint32_t)m->type[1] << 16 | (uint32_t)m->type[2] << 8 |
+           (uint32_t)m->type[3];
+}
+
 /* --- sessions, keyed by the 16-byte UUID the guest names them with --- */
-static int session_find(HvVtdec *d, const uint8_t *uuid) {
-    if (!d) return -1;
+
+int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
+    if (!d || !uuid) return -1;
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++)
         if (d->sessions[i].used && memcmp(d->sessions[i].uuid, uuid, 16) == 0) return i;
     return -1;
 }
 
-/* session_add stands ready for the decode path: a create is refused until then, so
-   nothing opens a session yet, and its mark says so to the compiler. */
-__attribute__((unused)) static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
+static void session_clear(HvVtdec *d, int i) {
+    hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, i);
+    free(d->sessions[i].fd);
+    d->sessions[i].fd = NULL;
+    d->sessions[i].fd_len = 0;
+    free(d->sessions[i].sbf);
+    d->sessions[i].sbf = NULL;
+    d->sessions[i].sbf_len = 0;
+    memset(&d->sessions[i], 0, sizeof d->sessions[i]);
+}
+
+/* a fresh session for uuid and codec: its index, -1 when the table is full */
+static int session_add(HvVtdec *d, const uint8_t *uuid, int codec) {
     if (!d) return -1;
-    if (session_find(d, uuid) >= 0) return 0;
+    if (hv_vtdec_session_find(d, uuid) >= 0) return 0;
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
         if (!d->sessions[i].used) {
+            session_clear(d, i);
             d->sessions[i].used = 1;
             memcpy(d->sessions[i].uuid, uuid, 16);
             d->sessions[i].codec = codec;
-            return 0;
+            return i;
         }
     }
     return -1;
@@ -40,19 +72,23 @@ __attribute__((unused)) static int session_add(HvVtdec *d, const uint8_t *uuid, 
 
 static void session_remove(HvVtdec *d, const uint8_t *uuid) {
     if (!d) return;
-    int i = session_find(d, uuid);
-    if (i >= 0) d->sessions[i].used = 0;
+    int i = hv_vtdec_session_find(d, uuid);
+    if (i >= 0) session_clear(d, i);
 }
 
 static void session_remove_all(HvVtdec *d) {
     if (!d) return;
-    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) d->sessions[i].used = 0;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++)
+        if (d->sessions[i].used) session_clear(d, i);
 }
+
+/* --- reading the guest's messages --- */
 
 int hv_vtdec_msg_parse(HvVtdecMsg *m, const uint8_t *b, uint32_t len) {
     memset(m, 0, sizeof *m);
+    if (!b) return 0;
     uint32_t at = 0;
-    while (len - at >= 8) {
+    while (len - at >= 8) { /* at never passes len: every step is checked against len - at */
         uint32_t size = be32(b + at);
         if (size < 8 || size > len - at) return 0;
         if (be32(b + at + 4) == VT_MSG_MAGIC) {
@@ -70,17 +106,24 @@ int hv_vtdec_msg_parse(HvVtdecMsg *m, const uint8_t *b, uint32_t len) {
     return 0;
 }
 
+/* The first parameter atom with key and type: 1 and its payload, 0 absent, -1 malformed. The walk
+   is size-driven, so it passes over any further fragment's header atom and goes on into that
+   fragment's parameters. */
 static int find_param(const HvVtdecMsg *m, uint32_t key, uint32_t type, const uint8_t **payload,
                       uint32_t *payload_len) {
+    if (!m->p) return 0;
     uint32_t at = 0;
-    while (m->p_len - at >= VT_PARAM_HEADER_SIZE) {
+    while (m->p_len - at >= 8) {
         uint32_t size = be32(m->p + at);
-        if (size < VT_PARAM_HEADER_SIZE || size > m->p_len - at) return -1;
-        if (be32(m->p + at + 4) == VT_PARAM_MAGIC && be32(m->p + at + 8) == key) {
-            if (be32(m->p + at + 12) != type) return -1;
-            *payload = m->p + at + VT_PARAM_HEADER_SIZE;
-            *payload_len = size - VT_PARAM_HEADER_SIZE;
-            return 1;
+        if (size < 8 || size > m->p_len - at) return -1;
+        if (be32(m->p + at + 4) == VT_PARAM_MAGIC) {
+            if (size < VT_PARAM_HEADER_SIZE) return -1;
+            if (be32(m->p + at + 8) == key) {
+                if (be32(m->p + at + 12) != type) return -1;
+                *payload = m->p + at + VT_PARAM_HEADER_SIZE;
+                *payload_len = size - VT_PARAM_HEADER_SIZE;
+                return 1;
+            }
         }
         at += size;
     }
@@ -107,11 +150,100 @@ int hv_vtdec_msg_s32(const HvVtdecMsg *m, uint32_t key, int32_t *out) {
     return 1;
 }
 
+int hv_vtdec_msg_s64(const HvVtdecMsg *m, uint32_t key, int64_t *out) {
+    const uint8_t *p;
+    uint32_t n;
+    int r = find_param(m, key, VT_T_S64, &p, &n);
+    if (r != 1) return r;
+    if (n != 8) return -1;
+    *out = (int64_t)be64(p);
+    return 1;
+}
+
+int hv_vtdec_msg_uuid(const HvVtdecMsg *m, uint32_t key, uint8_t *out) {
+    const uint8_t *p;
+    uint32_t n;
+    int r = find_param(m, key, VT_T_UUI, &p, &n);
+    if (r != 1) return r;
+    if (n != 16) return -1;
+    memcpy(out, p, 16);
+    return 1;
+}
+
 int hv_vtdec_msg_plist(const HvVtdecMsg *m, uint32_t key, const uint8_t **bytes, uint32_t *len) {
     return find_param(m, key, VT_T_PLS, bytes, len);
 }
 
-/* The reply writer. */
+int hv_vtdec_msg_pair(const HvVtdecMsg *m, uint32_t key, uint32_t type, int32_t *a, int32_t *b) {
+    const uint8_t *p;
+    uint32_t n;
+    int r = find_param(m, key, type, &p, &n);
+    if (r != 1) return r;
+    if (n != 8) return -1;
+    *a = (int32_t)be32(p);
+    *b = (int32_t)be32(p + 4);
+    return 1;
+}
+
+int hv_vtdec_msg_all(const HvVtdecMsg *m, uint32_t key, uint32_t type, uint8_t *out, uint32_t cap,
+                     uint32_t *got) {
+    *got = 0;
+    if (!m->p) return 0;
+    int found = 0;
+    uint32_t at = 0;
+    while (m->p_len - at >= 8) {
+        uint32_t size = be32(m->p + at);
+        if (size < 8 || size > m->p_len - at) return -1;
+        if (be32(m->p + at + 4) == VT_PARAM_MAGIC && size >= VT_PARAM_HEADER_SIZE &&
+            be32(m->p + at + 8) == key) {
+            if (be32(m->p + at + 12) != type) return -1;
+            uint32_t piece = size - VT_PARAM_HEADER_SIZE;
+            if (piece > cap - *got) return -1; /* bigger than the caller's buffer */
+            memcpy(out + *got, m->p + at + VT_PARAM_HEADER_SIZE, piece);
+            *got += piece;
+            found = 1;
+        }
+        at += size;
+    }
+    return found;
+}
+
+void hv_vtdec_msg_walk(const HvVtdecMsg *m,
+                       void (*it)(void *ctx, uint32_t key, uint32_t type, const uint8_t *payload,
+                                  uint32_t len),
+                       void *ctx) {
+    if (!m->p) return;
+    uint32_t at = 0;
+    while (m->p_len - at >= 8) {
+        uint32_t size = be32(m->p + at);
+        if (size < 8 || size > m->p_len - at) return;
+        if (be32(m->p + at + 4) == VT_PARAM_MAGIC && size >= VT_PARAM_HEADER_SIZE)
+            it(ctx, be32(m->p + at + 8), be32(m->p + at + 12), m->p + at + VT_PARAM_HEADER_SIZE,
+               size - VT_PARAM_HEADER_SIZE);
+        at += size;
+    }
+}
+
+uint32_t hv_vtdec_msg_len(const HvVtdecMsg *m, uint32_t key, uint32_t type, int *found) {
+    *found = 0;
+    uint32_t total = 0;
+    if (!m->p) return 0;
+    uint32_t at = 0;
+    while (m->p_len - at >= 8) {
+        uint32_t size = be32(m->p + at);
+        if (size < 8 || size > m->p_len - at) return 0;
+        if (be32(m->p + at + 4) == VT_PARAM_MAGIC && size >= VT_PARAM_HEADER_SIZE &&
+            be32(m->p + at + 8) == key) {
+            if (be32(m->p + at + 12) != type) return 0;
+            total += size - VT_PARAM_HEADER_SIZE;
+            *found = 1;
+        }
+        at += size;
+    }
+    return total;
+}
+
+/* --- writing the replies --- */
 
 static void put(HvVtdecReply *r, const void *p, uint32_t n) {
     if (r->err) return;
@@ -161,12 +293,30 @@ void hv_vtdec_reply_s32(HvVtdecReply *r, uint32_t key, int32_t val) {
     param_atom(r, key, VT_T_S32, b, 4);
 }
 
+void hv_vtdec_reply_s64(HvVtdecReply *r, uint32_t key, int64_t val) {
+    uint8_t b[8];
+    be64put(b, (uint64_t)val);
+    param_atom(r, key, VT_T_S64, b, 8);
+}
+
+void hv_vtdec_reply_uuid(HvVtdecReply *r, uint32_t key, const uint8_t *uuid) {
+    static const uint8_t zero_uuid[16] = {0};
+    param_atom(r, key, VT_T_UUI, uuid ? uuid : zero_uuid, 16);
+}
+
+void hv_vtdec_reply_uuid_array(HvVtdecReply *r, uint32_t key, const uint8_t *uuids, uint32_t n) {
+    if (n > 255) n = 255;
+    uint8_t b[16 * 255];
+    if (n) memcpy(b, uuids, 16u * n);
+    param_atom(r, key, VT_T_UIP, b, 16u * n);
+}
+
 void hv_vtdec_reply_plist(HvVtdecReply *r, uint32_t key, const HvPVal *v) {
     if (!v) {
         param_atom(r, key, VT_T_PLS, "", 0); /* an empty =pls is NULL */
         return;
     }
-    uint8_t tmp[2048];
+    uint8_t tmp[8192];
     uint32_t n = hv_p_encode(v, tmp, sizeof tmp);
     if (!n) {
         r->err = 1;
@@ -179,9 +329,177 @@ uint32_t hv_vtdec_reply_end(HvVtdecReply *r) {
     return r->err ? 0 : r->len;
 }
 
-/* The answers. The decoder list holds what hv_vtdec_hardware() decodes, in the keys and shapes
-   Apple's hardware decoders' entries have (reims-vgpu's lists.rs, measured on macOS 27): the
-   guest registers each as paravirtualized:<ID> and asks for its capabilities by the codec. */
+/* --- the message builders --- */
+
+static uint32_t build_header(uint8_t *buf, uint32_t cap, const char *type, uint32_t flags,
+                             const uint8_t *uuid, uint64_t reply_id) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    be32put(buf, VT_HEADER_SIZE);
+    memcpy(buf + 4, "vtpv", 4);
+    memcpy(buf + 8, type, 4);
+    be32put(buf + 12, flags);
+    if (uuid) memcpy(buf + 16, uuid, 16);
+    else memset(buf + 16, 0, 16);
+    be64put(buf + 32, reply_id);
+    memset(buf + 40, 0, 8);
+    return VT_HEADER_SIZE;
+}
+
+static uint32_t append_param_s64(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, int64_t val) {
+    if (at + 24 > cap) return 0;
+    be32put(buf + at, 24);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_S64);
+    be64put(buf + at + 16, (uint64_t)val);
+    return 24;
+}
+
+static uint32_t append_param_s32(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, int32_t val) {
+    if (at + 20 > cap) return 0;
+    be32put(buf + at, 20);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_S32);
+    be32put(buf + at + 16, (uint32_t)val);
+    return 20;
+}
+
+static uint32_t append_param_u32(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key, uint32_t val) {
+    if (at + 20 > cap) return 0;
+    be32put(buf + at, 20);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_U32);
+    be32put(buf + at + 16, val);
+    return 20;
+}
+
+static uint32_t append_param_uuid(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key,
+                                  const uint8_t *uuid) {
+    if (at + 32 > cap) return 0;
+    be32put(buf + at, 32);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_UUI);
+    memcpy(buf + at + 16, uuid, 16);
+    return 32;
+}
+
+static uint32_t append_param_uuid_array(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key,
+                                        const uint8_t *uuids, uint32_t n) {
+    uint32_t bytes = 16u * n;
+    if (at + VT_PARAM_HEADER_SIZE + bytes > cap) return 0;
+    be32put(buf + at, VT_PARAM_HEADER_SIZE + bytes);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_UIP);
+    if (bytes) memcpy(buf + at + VT_PARAM_HEADER_SIZE, uuids, bytes);
+    return VT_PARAM_HEADER_SIZE + bytes;
+}
+
+static uint32_t append_param_plist(uint8_t *buf, uint32_t cap, uint32_t at, uint32_t key,
+                                   const HvPVal *v) {
+    uint8_t tmp[2048];
+    uint32_t n = 0;
+    if (v) {
+        n = hv_p_encode(v, tmp, sizeof tmp);
+        if (!n) return 0;
+    }
+    if (at + VT_PARAM_HEADER_SIZE + n > cap) return 0;
+    be32put(buf + at, VT_PARAM_HEADER_SIZE + n);
+    memcpy(buf + at + 4, "para", 4);
+    be32put(buf + at + 8, key);
+    be32put(buf + at + 12, VT_T_PLS);
+    if (n) memcpy(buf + at + VT_PARAM_HEADER_SIZE, tmp, n);
+    return VT_PARAM_HEADER_SIZE + n;
+}
+
+/* Dpba: the attributes the guest's buffers are to have. The format is the one the guest's own
+   software decoder lands the stream in — `x420`, two planes, for 8-bit 4:2:0 — because the host
+   writes BGRA and a two-plane buffer stays what the guest's windows expect. IOSurfaceProperties
+   asks for IOSurface backing, which the guest's kext has to resolve to pages before a `Dbuf` reply
+   can carry them; the alignments are Apple's measured ones (reims-vgpu's output_row_alignment):
+   512-byte rows and 4 KB planes for a picture whose height is a multiple of 8. */
+uint32_t hv_vtdec_build_dpba(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint32_t fourcc,
+                             uint32_t width, uint32_t height) {
+    if (!buf || cap < VT_HEADER_SIZE || !session_uuid) return 0;
+    uint32_t at = build_header(buf, cap, "Dpba", 0, session_uuid, 0);
+    if (!at) return 0;
+    const HvPVal *formats[1] = {hv_p_int((int64_t)fourcc)};
+    HvPVal *format_array = hv_p_arr(formats, 1);
+    HvPEntry surface[1] = {{"IOSurfaceProperties", hv_p_dict(NULL, 0)}};
+    HvPVal *surface_dict = hv_p_dict(surface, 1);
+    HvPEntry attr[6] = {
+        {"PixelFormatType", format_array},
+        {"Width", hv_p_int((int64_t)width)},
+        {"Height", hv_p_int((int64_t)height)},
+        {"IOSurfaceProperties", surface_dict},
+        {"BytesPerRowAlignment", hv_p_int(height % 8 == 0 ? 512 : 4096)},
+        {"PlaneAlignment", hv_p_int(4096)},
+    };
+    HvPVal *attrs = hv_p_dict(attr, 6);
+    uint32_t n = attrs ? append_param_plist(buf, cap, at, VT_K_PBA, attrs) : 0;
+    hv_p_free(attrs); /* it owns its children: the formats, the surface dict */
+    return n ? at + n : 0;
+}
+
+uint32_t hv_vtdec_build_dbuf(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req,
+                             int64_t frame) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "Dbuf", VT_FLAG_HOST_EXPECTS_REPLY, session_uuid, req);
+    if (!at) return 0;
+    uint32_t n = append_param_s64(buf, cap, at, VT_K_FRM, frame);
+    return n ? at + n : 0;
+}
+
+uint32_t hv_vtdec_build_demt(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req,
+                             int64_t frame, int32_t status, uint32_t info, const uint8_t *buf_uuid,
+                             int has_buf_uuid) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "Demt", VT_FLAG_HOST_EXPECTS_REPLY, session_uuid, req);
+    if (!at) return 0;
+    uint32_t n = append_param_s64(buf, cap, at, VT_K_FRM, frame);
+    if (!n) return 0;
+    at += n;
+    n = append_param_s32(buf, cap, at, VT_K_ERR, status);
+    if (!n) return 0;
+    at += n;
+    n = append_param_u32(buf, cap, at, VT_K_INF, info);
+    if (!n) return 0;
+    at += n;
+    if (has_buf_uuid && buf_uuid) {
+        n = append_param_uuid(buf, cap, at, VT_K_UUI, buf_uuid);
+        if (!n) return 0;
+        at += n;
+    }
+    return at;
+}
+
+uint32_t hv_vtdec_build_dfub(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
+                             const uint8_t *uuids, uint32_t n) {
+    if (!buf || cap < VT_HEADER_SIZE || !uuids || !n) return 0;
+    uint32_t at = build_header(buf, cap, "Dfub", 0, session_uuid, 0);
+    if (!at) return 0;
+    uint32_t got = append_param_uuid_array(buf, cap, at, VT_K_UIP, uuids, n);
+    return got ? at + got : 0;
+}
+
+uint32_t hv_vtdec_build_rels(uint8_t *buf, uint32_t cap, const uint64_t *ids, uint32_t n) {
+    uint32_t size = 8 + 8 * n;
+    if (!buf || cap < size || !ids) return 0;
+    be32put(buf, size);
+    memcpy(buf + 4, "rels", 4);
+    for (uint32_t i = 0; i < n; i++) be64put(buf + 8 + 8 * i, ids[i]);
+    return size;
+}
+
+/* --- the answers ---
+   The decoder list holds what hv_vtdec_hardware() decodes, in the keys and shapes Apple's hardware
+   decoders' entries have (reims-vgpu's lists.rs, measured on macOS 27): the guest registers each as
+   paravirtualized:<ID> and asks for its capabilities by the codec. A create of a codec the list
+   holds opens a session where HV_VTDEC_SESSIONS lets it and is refused in its `,err` where not, as a
+   host with no decoder refuses it; the guest then keeps its software path. */
 
 static const uint32_t h264_profiles[] = {66, 77, 100}; /* baseline, main, high */
 static const char *const h264_keys[] = {"66", "77", "100"};
@@ -192,6 +510,10 @@ static const char *const hevc_keys[] = {"1", "2"};
 
 static HvPVal *empty_array(void) {
     return hv_p_arr(NULL, 0);
+}
+
+static HvPVal *empty_dict(void) {
+    return hv_p_dict(NULL, 0);
 }
 
 static HvPVal *one_string_array(const char *s) {
@@ -237,8 +559,7 @@ static HvPVal *decoder_entry(const char *id, const char *name, const char *codec
     return hv_p_dict(top, 6);
 }
 
-/* The decoder list: empty while the host's sessions answer nothing (HV_VTDEC_LIST lists the
-   decoders the host decodes, whose sessions do not open yet). */
+/* The decoder list: what the host decodes, or nothing with HV_VTDEC_LIST=0. */
 static HvPVal *decoder_list(HvVtdec *d) {
     HvPVal *list = empty_array();
     if (!list || !d->advertise) return list;
@@ -317,6 +638,16 @@ static HvPVal *host_info(void) {
     return hv_p_dict(e, 1);
 }
 
+/* The codec a fourcc names, as the engine numbers it, or -1. */
+static int codec_of(uint32_t fourcc) {
+    char w[4];
+    w[0] = (char)(fourcc >> 24), w[1] = (char)(fourcc >> 16), w[2] = (char)(fourcc >> 8),
+    w[3] = (char)fourcc;
+    if (!memcmp(w, "avc1", 4) || !memcmp(w, "avc3", 4)) return HV_VTDEC_H264;
+    if (!memcmp(w, "hvc1", 4) || !memcmp(w, "hev1", 4)) return HV_VTDEC_HEVC;
+    return -1;
+}
+
 /* A request's reply built and its length read back, or 0 with *status the guest sees for a reply
    that could not be built. */
 static uint32_t built(HvVtdecReply *r, int32_t *status) {
@@ -334,23 +665,13 @@ static int answer_list(HvVtdec *d, const HvVtdecMsg *m, uint32_t key, int32_t *s
     }
     HvVtdecReply r;
     hv_vtdec_reply_begin(&r, m, out, cap);
-    if (key == VT_K_DEC) {
-        HvPVal *list = decoder_list(d);
-        if (!list) {
-            *status = HV_VTDEC_PARAMETER;
-            return 0;
-        }
-        hv_vtdec_reply_plist(&r, key, list);
-        hv_p_free(list);
-    } else {
-        HvPVal *empty = empty_array();
-        if (!empty) {
-            *status = HV_VTDEC_PARAMETER;
-            return 0;
-        }
-        hv_vtdec_reply_plist(&r, key, empty);
-        hv_p_free(empty);
+    HvPVal *list = key == VT_K_DEC ? decoder_list(d) : empty_array();
+    if (!list) {
+        *status = HV_VTDEC_PARAMETER;
+        return 0;
     }
+    hv_vtdec_reply_plist(&r, key, list);
+    hv_p_free(list);
     hv_vtdec_reply_u32(&r, VT_K_VER, HV_VTDEC_PROTOCOL_VERSION);
     *out_len = built(&r, status);
     return *out_len != 0;
@@ -363,7 +684,7 @@ static int answer_dcap(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
-    HvPVal *caps = capabilities_for(d, cod ? (uint32_t)cod : 0);
+    HvPVal *caps = capabilities_for(d, (uint32_t)cod);
     HvVtdecReply r;
     hv_vtdec_reply_begin(&r, m, out, cap);
     hv_vtdec_reply_plist(&r, VT_K_DCA, caps);
@@ -398,10 +719,10 @@ static int answer_meps(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint3
     return *out_len != 0;
 }
 
-/* A create: no session can be opened yet, so every one is refused in its reply's ,err, as a host
-   with no backend refuses it (the guest then keeps its software path). */
+/* A create's reply with `err` in its ,err, then the version and the host's info, as Apple's host
+   answers a create: the guest fails its create on the ,err and a zero one opens the session. */
 static int answer_create(const HvVtdecMsg *m, int32_t err, int needs_codec, int32_t *status,
-                         uint8_t *out, uint32_t cap, uint32_t *out_len) {
+                         uint8_t *out, uint32_t cap, uint32_t *out_len, uint32_t *guest_ver) {
     int32_t cod = 0;
     uint32_t ver;
     if (needs_codec && hv_vtdec_msg_s32(m, VT_K_COD, &cod) < 0) {
@@ -416,6 +737,7 @@ static int answer_create(const HvVtdecMsg *m, int32_t err, int needs_codec, int3
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
+    if (guest_ver) *guest_ver = ver;
     HvVtdecReply r;
     hv_vtdec_reply_begin(&r, m, out, cap);
     hv_vtdec_reply_s32(&r, VT_K_ERR, err);
@@ -440,19 +762,403 @@ static int answer_jpeg(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint3
     return *out_len != 0;
 }
 
-int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated, int32_t *status,
-                    uint8_t *out, uint32_t cap, uint32_t *out_len) {
+/* `,err` alone: what a session's message is answered with where the host carries nothing out. */
+static int answer_err(const HvVtdecMsg *m, int32_t err, int32_t *status, uint8_t *out, uint32_t cap,
+                      uint32_t *out_len) {
+    HvVtdecReply r;
+    hv_vtdec_reply_begin(&r, m, out, cap);
+    hv_vtdec_reply_s32(&r, VT_K_ERR, err);
+    *out_len = built(&r, status);
+    return *out_len != 0;
+}
+
+/* A `,key` property of dcop and dset, which must be an `=pls` string: 1 with it in out, 0 absent,
+   -1 not a string. */
+static int property_key(const HvVtdecMsg *m, char *out, uint32_t cap) {
+    const uint8_t *pls;
+    uint32_t n;
+    int r = hv_vtdec_msg_plist(m, VT_K_KEY, &pls, &n);
+    if (r != 1) return r;
+    if (!n) return 0;
+    return hv_p_top_string(pls, n, out, cap) ? 1 : -1;
+}
+
+/* dsup: the properties the decoder has, each with an empty description. */
+static int answer_dsup(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
+                       uint32_t *out_len) {
+    HvPEntry sup[3] = {
+        {"UsingHardwareAcceleratedVideoDecoder", empty_dict()},
+        {"RealTime", empty_dict()},
+        {"MaximizePowerEfficiency", empty_dict()},
+    };
+    HvPVal *dict = hv_p_dict(sup, 3);
+    if (!dict) {
+        *status = HV_VTDEC_PARAMETER;
+        return 0;
+    }
+    HvVtdecReply r;
+    hv_vtdec_reply_begin(&r, m, out, cap);
+    hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
+    hv_vtdec_reply_plist(&r, VT_K_SUP, dict);
+    hv_p_free(dict);
+    *out_len = built(&r, status);
+    return *out_len != 0;
+}
+
+/* dcop: a property's value. UsingHardwareAcceleratedVideoDecoder is true (the guest asked this
+   host's paravirtual decoder, which only exists where the host decodes); the power properties
+   answer false, as one never set; any other is unsupported. */
+static int answer_dcop(HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
+                       uint32_t *out_len) {
+    char key[128];
+    int k = property_key(m, key, sizeof key);
+    if (k < 0) {
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 0;
+    }
+    int32_t err = HV_VTDEC_PROPERTY_NOT_SUPPORTED;
+    HvPVal *val = NULL;
+    if (k == 1 && !strcmp(key, "UsingHardwareAcceleratedVideoDecoder")) {
+        err = HV_VTDEC_NO_ERROR, val = hv_p_bool(1);
+    } else if (k == 1 && (!strcmp(key, "RealTime") || !strcmp(key, "MaximizePowerEfficiency"))) {
+        err = HV_VTDEC_NO_ERROR, val = hv_p_bool(0);
+    }
+    HvVtdecReply r;
+    hv_vtdec_reply_begin(&r, m, out, cap);
+    hv_vtdec_reply_s32(&r, VT_K_ERR, err);
+    if (val) hv_vtdec_reply_plist(&r, VT_K_VAL, val);
+    hv_p_free(val);
+    *out_len = built(&r, status);
+    return *out_len != 0;
+}
+
+/* dset: sets a property. UsingHardwareAcceleratedVideoDecoder is read-only, any other but the
+   power pair is unsupported. A `,key` that is not a string, or one the guest keeps for itself
+   ("Paravirtualized"), is malformed and gets no reply. */
+static int answer_dset(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
+                       uint32_t *out_len) {
+    char key[128];
+    int k = property_key(m, key, sizeof key);
+    if (k != 1) {
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 0;
+    }
+    if (!strcmp(key, "Paravirtualized")) {
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 0;
+    }
+    int32_t err = HV_VTDEC_PROPERTY_NOT_SUPPORTED;
+    if (!strcmp(key, "UsingHardwareAcceleratedVideoDecoder")) err = HV_VTDEC_PROPERTY_READ_ONLY;
+    else if (!strcmp(key, "RealTime") || !strcmp(key, "MaximizePowerEfficiency"))
+        err = HV_VTDEC_NO_ERROR;
+    return answer_err(m, err, status, out, cap, out_len);
+}
+
+/* dmul: a set of properties at once, which this host does not carry out: unimplemented, where the
+   guest sent any property but its own, malformed (no reply) where it sent none. */
+static int answer_dmul(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
+                       uint32_t *out_len) {
+    const uint8_t *pls;
+    uint32_t n;
+    if (hv_vtdec_msg_plist(m, VT_K_PRO, &pls, &n) != 1 || !n) {
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 0;
+    }
+    return answer_err(m, HV_VTDEC_UNIMPLEMENTED, status, out, cap, out_len);
+}
+
+/* The `,fds` of a message, read: the codec at +4, the width at +32 and the height at +34 (the
+   QuickTime ImageDescription's big-endian fields, after its 86-byte header). 0 when absent or too
+   short to be one. */
+static int read_format_description(const HvVtdecMsg *m, const uint8_t **fds, uint32_t *len,
+                                   uint32_t *codec, uint32_t *w, uint32_t *h) {
+    *fds = NULL, *len = 0;
+    const uint8_t *p;
+    uint32_t n;
+    uint32_t at = 0;
+    int found = 0;
+    while (m->p && m->p_len - at >= 8) {
+        uint32_t size = be32(m->p + at);
+        if (size < 8 || size > m->p_len - at) return 0;
+        if (be32(m->p + at + 4) == VT_PARAM_MAGIC && be32(m->p + at + 8) == VT_K_FDS &&
+            be32(m->p + at + 12) == VT_T_FDS) {
+            p = m->p + at + VT_PARAM_HEADER_SIZE;
+            n = size - VT_PARAM_HEADER_SIZE;
+            if (n < VT_FD_HEADER_SIZE) return 0;
+            *fds = p, *len = n;
+            *codec = be32(p + 4);
+            *w = be16(p + 32);
+            *h = be16(p + 34);
+            found = 1;
+            break;
+        }
+        at += size;
+    }
+    return found;
+}
+
+/* dsta: the session's format description. Stored whatever the mode, which is what a run at
+   HV_VTDEC_SESSIONS=1 is for. Mode 1 refuses it (unsupported data format), so the guest's
+   VideoToolbox decodes the stream in software; mode 2 takes it, sends Dpba (the attributes its
+   output buffers are to have) and lets the frames come. */
+static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
+                       uint32_t *out_len) {
+    int si = hv_vtdec_session_find(d, m->uuid);
+    if (si < 0) {
+        *status = HV_VTDEC_SESSION_NOT_FOUND;
+        return 0;
+    }
+    const uint8_t *fds;
+    uint32_t fd_len, codec = 0, w = 0, h = 0;
+    int have = read_format_description(m, &fds, &fd_len, &codec, &w, &h);
+    int32_t err = HV_VTDEC_NO_ERROR;
+    if (!have) {
+        err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
+    } else if (d->sessions_on < 2) {
+        err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
+    } else {
+        int known = codec_of(codec);
+        if (known < 0) {
+            err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
+        } else if (!(hv_vtdec_hardware() & (1 << known))) {
+            err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
+        } else {
+            free(d->sessions[si].fd);
+            free(d->sessions[si].sbf);
+            d->sessions[si].sbf = NULL;
+            d->sessions[si].sbf_len = 0;
+            hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
+            d->sessions[si].fd = malloc(fd_len);
+            if (d->sessions[si].fd) {
+                memcpy(d->sessions[si].fd, fds, fd_len);
+                d->sessions[si].fd_len = fd_len;
+                d->sessions[si].codec = known;
+                d->sessions[si].width = w;
+                d->sessions[si].height = h;
+                d->sessions[si].started = 1;
+                /* Dpba first: the guest makes its output buffers from it, and must have it
+                   before it answers a Dbuf. It goes out ahead of the reply. x420 is the
+                   two-plane format the guest's own software decoder lands this stream in (the
+                   log's `VTDecoderXPCService` decodes into one), so a buffer made from it is
+                   what the guest's video layers already expect. */
+                uint8_t dpba[1024];
+                uint32_t n = hv_vtdec_build_dpba(dpba, sizeof dpba, m->uuid,
+                                                 VT_FOURCC('x', '4', '2', '0'), w, h);
+                if (n) hv_vtdec_send(d, dpba, n);
+            } else {
+                err = HV_VTDEC_PARAMETER;
+            }
+        }
+    }
+    if (err != HV_VTDEC_NO_ERROR) d->sessions[si].started = 0;
+    return answer_err(m, err, status, out, cap, out_len);
+}
+
+/* The `,sbf` of a dfrm: its bytes joined from every fragment (the device joined the messages
+   first), the sample buffer's own little-endian atoms inside it. *got 1 when one came. */
+
+/* dfrm: a sample to decode. With no decoder started it is answered NO_DECODER and nothing else
+   happens, as the reference host answers one. With one started (HV_VTDEC_SESSIONS=2) the host asks
+   the guest for an output buffer (`Dbuf`) and answers at once; the frame is emitted when the guest
+   answers. `sbf` is the sample buffer's bytes (the message's `,sbf`, joined from its fragments):
+   this takes ownership of them. One buffer a session is asked for, so a guest's lending pool
+   cannot run dry. */
+static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
+                       int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
+    int si = hv_vtdec_session_find(d, m->uuid);
+    if (si < 0) {
+        free(sbf);
+        *status = HV_VTDEC_SESSION_NOT_FOUND;
+        return 0;
+    }
+    HvVtdecReply r;
+    hv_vtdec_reply_begin(&r, m, out, cap);
+    if (!d->sessions[si].started) {
+        free(sbf);
+        hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_DECODER);
+        hv_vtdec_reply_u32(&r, VT_K_INF, 0);
+        *out_len = built(&r, status);
+        return *out_len != 0;
+    }
+    int64_t frm = 0;
+    (void)hv_vtdec_msg_s64(m, VT_K_FRM, &frm);
+    uint32_t dfl = 0;
+    (void)hv_vtdec_msg_u32(m, VT_K_DFL, &dfl);
+    if (!sbf || !sbf_len) {
+        /* a frame with no sample buffer reads as no message at all: malformed, no reply (the
+           reference host counts it unread) */
+        free(sbf);
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 0;
+    }
+    free(d->sessions[si].sbf);
+    d->sessions[si].sbf = sbf;
+    d->sessions[si].sbf_len = sbf_len;
+    d->sessions[si].frame_id = frm;
+    d->sessions[si].info_flags = (dfl & 1) ? 1u : 0u; /* kVTDecodeInfo_Asynchronous */
+    uint64_t req = ++d->next_req_id;
+    if (!d->next_req_id) d->next_req_id = 1;
+    d->sessions[si].req_id = (uint32_t)req;
+    if (!d->sessions[si].pending) {
+        uint8_t dbuf[256];
+        uint32_t n = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, m->uuid, req, frm);
+        if (n) hv_vtdec_send(d, dbuf, n);
+        d->sessions[si].pending = 1;
+    } else {
+        d->sessions[si].pending = 2; /* a buffer is already being waited for */
+    }
+    hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
+    hv_vtdec_reply_u32(&r, VT_K_INF, d->sessions[si].info_flags);
+    *out_len = built(&r, status);
+    return *out_len != 0;
+}
+
+/* --- the access unit: the sample buffer's length-prefixed NAL units, with the parameter
+   sets of the format description's record (hvcC or avcC), in Annex B (the engine takes
+   Annex B) --- */
+
+static uint32_t be16at(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+
+/* The extension atom `kind` of a stored ImageDescription (`=fds`): its payload and length, or
+   NULL. The extension atoms begin after the 86-byte header, each a big-endian size and type. */
+static const uint8_t *image_extension(const uint8_t *fd, uint32_t len, const char *kind,
+                                      uint32_t *out_len) {
+    if (!fd || len < VT_FD_HEADER_SIZE) return NULL;
+    uint32_t at = VT_FD_HEADER_SIZE;
+    while (len - at >= 8) {
+        uint32_t size = (uint32_t)fd[at] << 24 | (uint32_t)fd[at + 1] << 16 | (uint32_t)fd[at + 2] << 8 |
+                        fd[at + 3];
+        if (size < 8 || size > len - at) return NULL;
+        if (!memcmp(fd + at + 4, kind, 4)) {
+            *out_len = size - 8;
+            return fd + at + 8;
+        }
+        at += size;
+    }
+    return NULL;
+}
+
+/* Appends 00 00 00 01 and the NAL unit. */
+static int annexb_put(uint8_t *out, uint32_t *at, uint32_t cap, const uint8_t *nal, uint32_t len) {
+    if (len > cap - *at || *at + 4 > cap - len) return 0;
+    out[(*at)++] = 0, out[(*at)++] = 0, out[(*at)++] = 0, out[(*at)++] = 1;
+    memcpy(out + *at, nal, len);
+    *at += len;
+    return 1;
+}
+
+/* The data atom (`sdat`) of a sample buffer serialization (the `sbuf` atoms): its payload, a
+   sequence of length-prefixed NAL units, and its length. */
+static const uint8_t *sbuf_data(const uint8_t *sbf, uint32_t len, uint32_t *out_len) {
+    if (!sbf || len < 8 || memcmp(sbf + 4, "sbuf", 4)) return NULL;
+    uint32_t at = 8;
+    while (len - at >= 8) {
+        uint32_t size = (uint32_t)sbf[at] << 24 | (uint32_t)sbf[at + 1] << 16 | (uint32_t)sbf[at + 2] << 8 |
+                        sbf[at + 3];
+        if (size < 8 || size > len - at) return NULL;
+        if (!memcmp(sbf + at + 4, "sdat", 4)) {
+            *out_len = size - 8;
+            return sbf + at + 8;
+        }
+        at += size;
+    }
+    return NULL;
+}
+
+/* Appends `n` NAL units of a record's length-prefixed list at *p: each a `size`-byte length
+   (2 in both records) and its bytes. 1 when all fitted and none was short of the record. */
+static int annexb_list(uint8_t *au, uint32_t *at, uint32_t cap, const uint8_t *rec, uint32_t rec_len,
+                       uint32_t *p, unsigned n, unsigned size) {
+    for (unsigned i = 0; i < n; i++) {
+        if (*p + size > rec_len) return 0;
+        uint32_t nl = 0;
+        for (unsigned k = 0; k < size; k++) nl = nl << 8 | rec[*p + k];
+        *p += size;
+        if (*p + nl > rec_len) nl = rec_len - *p;
+        if (!annexb_put(au, at, cap, rec + *p, nl)) return 0;
+        *p += nl;
+    }
+    return 1;
+}
+
+/* The Annex B access unit of a session's sample buffer: the format description's record
+   (hvcC's VPS, SPS, PPS, or avcC's SPS, PPS) each after a start code, then the sample's NAL
+   units (length-prefixed as the record says: 4 bytes in what the host's own format
+   description writes). Its length, or 0: the sample is malformed, no access unit is in it, or
+   the format description has no record. Caller frees the result. */
+uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
+    *out = NULL;
+    if (!s) return 0;
+    int h264 = s->codec == HV_VTDEC_H264;
+    uint32_t rec_len = 0;
+    const uint8_t *rec = image_extension(s->fd, s->fd_len, h264 ? "avcC" : "hvcC", &rec_len);
+    uint32_t data_len = 0;
+    const uint8_t *data = sbuf_data(s->sbf, s->sbf_len, &data_len);
+    if (!rec || rec_len < (h264 ? 7u : 23u) || !data) return 0;
+    /* hvcC: lengthSizeMinusOne at +21 (the two low bits), numOfArrays at +22, each array a
+       type byte, its NAL count (2 bytes) and its NALs. avcC: lengthSizeMinusOne at +4 (the two
+       low bits), numOfSequenceParameterSets at +5 (the five low bits), the SPS list, then
+       numOfPictureParameterSets (1 byte) and the PPS list. */
+    unsigned len_size = h264 ? (rec[4] & 3) + 1 : (rec[21] & 3) + 1;
+    uint32_t cap = data_len + rec_len + 4096;
+    uint8_t *au = malloc(cap);
+    if (!au) return 0;
+    uint32_t at = 0, p;
+    if (h264) {
+        p = 5;
+        unsigned nsps = rec[p++] & 0x1f;
+        if (!annexb_list(au, &at, cap, rec, rec_len, &p, nsps, 2) || p >= rec_len) {
+            free(au);
+            return 0;
+        }
+        unsigned npps = rec[p++];
+        if (!annexb_list(au, &at, cap, rec, rec_len, &p, npps, 2)) {
+            free(au);
+            return 0;
+        }
+    } else {
+        p = 23;
+        for (unsigned a = 0, arrays = rec[22]; a < arrays && p + 3 <= rec_len; a++) {
+            unsigned n = (unsigned)be16at(rec + p + 1);
+            p += 3;
+            if (!annexb_list(au, &at, cap, rec, rec_len, &p, n, 2)) {
+                free(au);
+                return 0;
+            }
+        }
+    }
+    for (uint32_t i = 0; i + len_size <= data_len;) {
+        uint32_t nl = 0;
+        for (unsigned k = 0; k < len_size; k++) nl = nl << 8 | data[i + k];
+        i += len_size;
+        if (!nl || i + nl > data_len) break;
+        if (!annexb_put(au, &at, cap, data + i, nl)) {
+            free(au);
+            return 0;
+        }
+        i += nl;
+    }
+    if (!at) {
+        free(au);
+        return 0;
+    }
+    *out = au;
+    return at;
+}
+
+int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *status, uint8_t *out,
+                    uint32_t cap, uint32_t *out_len, uint32_t *guest_ver) {
     *status = HV_VTDEC_NO_ERROR;
     *out_len = 0;
-    if (d->probe) return 0; /* the probe answers nothing: it logs */
-    (void)truncated;        /* a message too big for the reader is a session's, answered below */
+    if (guest_ver) *guest_ver = 0;
+    if (!d || d->probe) return 0; /* the probe answers nothing: it logs */
     HvVtdecMsg m;
     if (!hv_vtdec_msg_parse(&m, msg, len)) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
-    uint32_t t = (uint32_t)m.type[0] << 24 | (uint32_t)m.type[1] << 16 | (uint32_t)m.type[2] << 8 |
-                 (uint32_t)m.type[3];
+    uint32_t t = hv_vtdec_msg_type(&m);
+    int32_t err = 0;
     switch (t) {
     case VT_T_DECS:
         return answer_list(d, &m, VT_K_DEC, status, out, cap, out_len);
@@ -462,28 +1168,42 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
         return answer_dcap(d, &m, status, out, cap, out_len);
     case VT_T_MEPS:
         return answer_meps(&m, status, out, cap, out_len);
-    case VT_T_PDEC:
-        /* No decode path yet: a session opened here was promised decodes that every ask
-           then lost (SESSION_NOT_FOUND), and the Mac's video layers blended their stale
-           frames — the ghosting the loupe showed over the desktop's video wallpaper. A
-           create refused in its ,err sends the guest back to its software path, which
-           decodes, until the device can carry a decode ask. */
-        return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_DECODER, 1, status, out, cap, out_len);
+    case VT_T_PDEC: {
+        /* A create: refused where the host has no decoder of the codec or no session path
+           (HV_VTDEC_SESSIONS=0), opened otherwise. Its ,err carries the answer either way. */
+        int32_t cod = 0;
+        uint32_t ver = 0;
+        if (hv_vtdec_msg_s32(&m, VT_K_COD, &cod) < 0 || hv_vtdec_msg_u32(&m, VT_K_VER, &ver) < 0) {
+            *status = HV_VTDEC_MALFORMED_MESSAGE;
+            return 0;
+        }
+        if (cod == 0) {
+            *status = HV_VTDEC_MALFORMED_MESSAGE;
+            return 0;
+        }
+        int codec = codec_of((uint32_t)cod);
+        int ok = codec >= 0 && d->sessions_on > 0 &&
+                 (hv_vtdec_hardware() & (1 << codec)) != 0 &&
+                 session_add(d, m.uuid, codec) >= 0;
+        return answer_create(&m, ok ? HV_VTDEC_NO_ERROR : HV_VTDEC_COULD_NOT_FIND_VIDEO_DECODER, 1,
+                             status, out, cap, out_len, guest_ver);
+    }
     case VT_T_PENC:
-        return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_ENCODER, 1, status, out, cap, out_len);
+        return answer_create(&m, HV_VTDEC_COULD_NOT_FIND_VIDEO_ENCODER, 1, status, out, cap,
+                             out_len, guest_ver);
     case VT_T_PMEP:
-        return answer_create(&m, HV_VTDEC_MOTION_ESTIMATION_PROCESSOR_NOT_FOUND, 0, status, out, cap,
-                             out_len);
+        return answer_create(&m, HV_VTDEC_MOTION_ESTIMATION_PROCESSOR_NOT_FOUND, 0, status, out,
+                             cap, out_len, guest_ver);
     case VT_T_JCAP:
     case VT_T_JDEC:
     case VT_T_JENC:
         return answer_jpeg(&m, status, out, cap, out_len);
     case VT_T_DALL:
         session_remove_all(d);
-        /* a close: no session to close, the status alone answers */
         *status = HV_VTDEC_NO_ERROR;
         return 0;
     case VT_T_DDEC:
+    case VT_T_DUUI:
         session_remove(d, m.uuid);
         *status = HV_VTDEC_NO_ERROR;
         return 0;
@@ -491,13 +1211,194 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int truncated,
     case VT_T_DMEP:
         *status = HV_VTDEC_NO_ERROR;
         return 0;
-    case VT_T_DUUI:
-        session_remove(d, m.uuid);
-        *status = HV_VTDEC_NO_ERROR;
-        return 0;
+    /* the decoder session's own messages (reims-vgpu's paravirt decoder) */
+    case VT_T_DSTA:
+        return answer_dsta(d, &m, status, out, cap, out_len);
+    case VT_T_DFRM: {
+        /* The sample buffer's bytes: read whole, joined from its fragments (a 4K frame's is
+           several hundred KiB: 310,086 in the run that settled it). The message's own size
+           bounds it. */
+        int found = 0;
+        uint32_t need = hv_vtdec_msg_len(&m, VT_K_SBF, VT_T_SBF, &found);
+        uint8_t *sbf = NULL;
+        uint32_t got = 0;
+        if (found && need && need < (16u << 20)) {
+            sbf = malloc(need);
+            if (sbf && hv_vtdec_msg_all(&m, VT_K_SBF, VT_T_SBF, sbf, need, &got) != 1) {
+                free(sbf);
+                sbf = NULL;
+                got = 0;
+            }
+        }
+        return answer_dfrm(d, &m, sbf, got, status, out, cap, out_len);
+    }
+    case VT_T_DSUP:
+        return answer_dsup(&m, status, out, cap, out_len);
+    case VT_T_DCOP:
+        return answer_dcop(&m, status, out, cap, out_len);
+    case VT_T_DSET:
+        return answer_dset(&m, status, out, cap, out_len);
+    case VT_T_DMUL:
+        return answer_dmul(&m, status, out, cap, out_len);
+    case VT_T_DFIN:
+        return answer_err(&m, HV_VTDEC_NO_ERROR, status, out, cap, out_len);
+    case VT_T_DINV: {
+        int si = hv_vtdec_session_find(d, m.uuid);
+        if (si >= 0) {
+            free(d->sessions[si].fd);
+            d->sessions[si].fd = NULL, d->sessions[si].fd_len = 0;
+            free(d->sessions[si].sbf);
+            d->sessions[si].sbf = NULL, d->sessions[si].sbf_len = 0;
+            hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
+            d->sessions[si].started = 0;
+        }
+        return answer_err(&m, HV_VTDEC_NO_ERROR, status, out, cap, out_len);
+    }
+    case VT_T_DCAN: {
+        /* whether the decoder goes on with another format description: one of the same codec,
+           size and record. This host decodes nothing yet, so it never does, and the guest makes a
+           new session (whose create is answered the truth). `,can` alone, as the reference. */
+        int si = hv_vtdec_session_find(d, m.uuid);
+        if (si < 0) {
+            *status = HV_VTDEC_SESSION_NOT_FOUND;
+            return 0;
+        }
+        HvVtdecReply r;
+        hv_vtdec_reply_begin(&r, &m, out, cap);
+        hv_vtdec_reply_s32(&r, VT_K_CAN, 0);
+        *out_len = built(&r, status);
+        return *out_len != 0;
+    }
+    case VT_T_DSTS:
+    case VT_T_DTIL:
+    case VT_T_DTFI:
+    case VT_T_DSAV:
+        /* tiles and the rest this host does not carry out */
+        if (hv_vtdec_session_find(d, m.uuid) < 0) {
+            *status = HV_VTDEC_SESSION_NOT_FOUND;
+            return 0;
+        }
+        err = t == VT_T_DTFI ? HV_VTDEC_NO_ERROR : HV_VTDEC_UNIMPLEMENTED;
+        return answer_err(&m, err, status, out, cap, out_len);
     default:
-        /* a session's message: no session was ever opened, every create being refused */
+        /* a message for a session this host does not know: session-not-found, no reply */
         *status = HV_VTDEC_SESSION_NOT_FOUND;
         return 0;
     }
+}
+
+int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status) {
+    *status = HV_VTDEC_NO_ERROR;
+    if (!d || !m) return 0;
+    uint32_t t = hv_vtdec_msg_type(m);
+    int si = hv_vtdec_session_find(d, m->uuid);
+    if (si < 0) return 0;
+    int32_t err = 0;
+    int got_err = hv_vtdec_msg_s32(m, VT_K_ERR, &err);
+    if (got_err < 0) {
+        /* a reply whose ,err is not one: malformed, and the request it answers is lost */
+        *status = HV_VTDEC_MALFORMED_MESSAGE;
+        return 1;
+    }
+    if (t == VT_T_DBUF) {
+        uint8_t buf_uuid[16];
+        int got_uuid = hv_vtdec_msg_uuid(m, VT_K_UUI, buf_uuid);
+        int has_buf = got_err == 1 && err == 0 && got_uuid == 1;
+        if (has_buf) {
+            memcpy(d->sessions[si].buf_uuid, buf_uuid, 16);
+            d->sessions[si].has_buf = 1;
+        }
+        int64_t frame = d->sessions[si].frame_id;
+        uint32_t info = d->sessions[si].info_flags;
+        /* The frame's picture: the host's hardware decoder (devices/vtdec_decode.c) decodes the
+           sample buffer the frame carried into a picture of its own. The guest's buffer has no
+           address on the wire (the Dbuf answer's `subs` atom names the surface by a word of its
+           own — 294 in the run that first lent one — not by where it is), so nothing is written
+           into guest memory yet: the picture stays on the host. A picture the decoder returned
+           is the frame's: it is emitted into the guest's buffer (Demt with no error and the
+           buffer's UUID; the buffer is the frame's now, so nothing is given back). A frame the
+           decoder fails, or no buffer the guest lent, fails (Demt with kVTVideoDecoderBadDataErr,
+           which the guest shows as nothing rather than as a stale frame) and its buffer is named
+           unused (Dfub). */
+        int picture = 0;
+        if (has_buf) {
+            uint32_t w = d->sessions[si].width, h = d->sessions[si].height;
+            uint8_t *au = NULL;
+            uint32_t au_len = hv_vtdec_annexb(&d->sessions[si], &au);
+            if (!au_len) {
+                uint32_t sdat = 0;
+                (void)sbuf_data(d->sessions[si].sbf, d->sessions[si].sbf_len, &sdat);
+                hv_vtdec_log(d, "the frame fails: no access unit (sample buffer %u bytes, %u of NAL data, "
+                                "format description %u bytes)",
+                             d->sessions[si].sbf_len, sdat, d->sessions[si].fd_len);
+                d->decode_failed++;
+            } else if (!w || !h || (uint64_t)w * h * 4 > (256u << 20)) {
+                hv_vtdec_log(d, "the frame fails: the stream's %ux%u picture is out of range", w, h);
+                d->decode_failed++;
+            } else {
+                uint8_t *pic = malloc((size_t)w * h * 4);
+                if (!pic) {
+                    hv_vtdec_log(d, "the frame fails: out of memory for a %ux%u picture", w, h);
+                    d->decode_failed++;
+                } else {
+                    char derr[200] = "";
+                    if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
+                                               pic, w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
+                        hv_vtdec_log(d, "the frame fails: %s", derr);
+                        d->decode_failed++;
+                    } else {
+                        picture = 1;
+                        d->decoded++;
+                        /* a picture out of the hardware decoder: its pixels counted (every 101st),
+                           so the log says whether the stream came out — a blank one reads 0 lit */
+                        uint32_t lit = 0, n = 0;
+                        unsigned long long sum = 0;
+                        for (size_t i = 0; i < (size_t)w * h; i += 101) {
+                            const uint8_t *px = pic + i * 4;
+                            if (px[0] | px[1] | px[2]) lit++;
+                            sum += (unsigned long long)px[0] + px[1] + px[2];
+                            n++;
+                        }
+                        hv_vtdec_log(d, "decoded a %ux%u frame from %u bytes of access unit: %u of %u "
+                                        "sampled pixels lit, sum %llu; the picture stays on the host",
+                                     w, h, au_len, lit, n, sum);
+                    }
+                    free(pic);
+                }
+            }
+            free(au);
+        }
+        free(d->sessions[si].sbf);
+        d->sessions[si].sbf = NULL;
+        d->sessions[si].sbf_len = 0;
+        uint64_t req = ++d->next_req_id;
+        if (!d->next_req_id) d->next_req_id = 1;
+        uint8_t demt[512];
+        uint32_t n = hv_vtdec_build_demt(demt, sizeof demt, d->sessions[si].uuid, req, frame,
+                                         /* no picture came out of the decoder: the frame fails, which
+                                            the guest shows as nothing rather than as a stale frame.
+                                            A failed frame carries no buffer's UUID. */
+                                         picture ? HV_VTDEC_NO_ERROR : HV_VTDEC_VIDEO_DECODER_BAD_DATA, info,
+                                         buf_uuid, picture);
+        if (n) hv_vtdec_send(d, demt, n);
+        if (has_buf && !picture) {
+            uint8_t dfub[256];
+            uint32_t dn = hv_vtdec_build_dfub(dfub, sizeof dfub, d->sessions[si].uuid, buf_uuid, 1);
+            if (dn) hv_vtdec_send(d, dfub, dn);
+            /* the surfaces the reply lent: named unused, as the buffer that was made of them
+               was. A `rels` needs the identifier the guest's kext gives a surface, which is not
+               on the wire (the log's segments are where it is); the guest gets its lenses back
+               with the Dfub, and a buffer a session asks for is only ever one. */
+        }
+        d->sessions[si].pending = 0;
+        d->sessions[si].has_buf = 0;
+        *status = HV_VTDEC_NO_ERROR;
+        return 1;
+    }
+    if (t == VT_T_DEMT) {
+        /* the guest's answer to our Demt: nothing to do */
+        *status = HV_VTDEC_NO_ERROR;
+        return 1;
+    }
+    return 0;
 }

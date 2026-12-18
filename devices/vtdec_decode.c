@@ -27,10 +27,11 @@ typedef struct {
     PsSet ps;                     /* the sets the session was made from */
     CMVideoFormatDescriptionRef fd;
     VTDecompressionSessionRef session;
+    int codec;                    /* HV_VTDEC_H264 or HV_VTDEC_HEVC (the sets' codec) */
 } VtStream;
 
 struct HvVtdecDecode {
-    VtStream s[2];                /* HV_VTDEC_H264, HV_VTDEC_HEVC */
+    VtStream s[HV_VTDEC_DECODE_SLOTS]; /* one guest session each */
 };
 
 static int fail(char *err, size_t errlen, const char *fmt, ...) {
@@ -184,6 +185,7 @@ static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size
         return fail(err, errlen, "%s decoder session failed (%d)", name, (int)st);
     }
     s->ps = *ps;
+    s->codec = codec;
     return 0;
 }
 
@@ -193,15 +195,20 @@ HvVtdecDecode *hv_vtdec_decode_new(void) {
 
 void hv_vtdec_decode_free(HvVtdecDecode *d) {
     if (!d) return;
-    drop_stream(&d->s[HV_VTDEC_H264]);
-    drop_stream(&d->s[HV_VTDEC_HEVC]);
+    for (int i = 0; i < HV_VTDEC_DECODE_SLOTS; i++) drop_stream(&d->s[i]);
     free(d);
 }
 
-int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t len, uint8_t *out,
+void hv_vtdec_decode_forget(HvVtdecDecode *d, int slot) {
+    if (!d || slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return;
+    drop_stream(&d->s[slot]);
+}
+
+int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len, uint8_t *out,
                           uint32_t width, uint32_t height, size_t row_bytes, char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (!d) return fail(err, errlen, "no decoder engine");
+    if (slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return fail(err, errlen, "no decoder session at slot %d", slot);
     if (codec != HV_VTDEC_H264 && codec != HV_VTDEC_HEVC) return fail(err, errlen, "unknown codec %d", codec);
     if (!au || !len) return fail(err, errlen, "empty access unit");
     if (!out) return fail(err, errlen, "no output buffer");
@@ -214,6 +221,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
     uint8_t *avcc = malloc(len * 2 + 16);
     if (!avcc) return fail(err, errlen, "out of memory");
     size_t navcc = 0, npic = 0, at = 0, start = 0, size = 0;
+    int first_type = -1;
     PsSet now;
     memset(&now, 0, sizeof now);
     while (next_nal(au, len, &at, &start, &size)) {
@@ -238,6 +246,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
         avcc[navcc++] = (uint8_t)size;
         memcpy(avcc + navcc, p, size);
         navcc += size;
+        if (first_type < 0) first_type = type; /* what the frame is: 19/20/21 an IDR, 1 a P frame */
         npic++;
     }
     if (!npic) {
@@ -245,7 +254,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
         return fail(err, errlen, "no picture in the access unit (parameter sets only)");
     }
 
-    VtStream *s = &d->s[codec];
+    VtStream *s = &d->s[slot];
     uint8_t needed = codec == HV_VTDEC_H264 ? (uint8_t)(1u << PS_SPS | 1u << PS_PPS) : 0x7;
     if ((now.have & needed) == needed) {
         PsSet merged = s->ps;
@@ -255,7 +264,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
                 merged.len[i] = now.len[i];
                 merged.have |= (uint8_t)(1u << i);
             }
-        if (!s->session || !ps_same(&merged, &s->ps)) {
+        if (!s->session || s->codec != codec || !ps_same(&merged, &s->ps)) {
             int r = make_session(s, codec, &merged, err, errlen);
             if (r != 0) {
                 free(avcc);
@@ -265,7 +274,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
     } else if (now.have) {
         free(avcc);
         return fail(err, errlen, "the access unit's parameter sets are incomplete");
-    } else if (!s->session) {
+    } else if (!s->session || s->codec != codec) {
         free(avcc);
         return fail(err, errlen, "no parameter sets before the picture");
     }
@@ -332,7 +341,10 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int codec, const uint8_t *au, size_t
     pthread_mutex_destroy(&w.mu);
     if (status != noErr || !pb) {
         if (pb) CVPixelBufferRelease(pb);
-        return fail(err, errlen, "decoder returned %d", (int)status);
+        /* the sample's NAL count and its first NAL's type: 19/20/21 an IDR frame, 1 a P frame
+           (a P frame with no reference of its own is kVTVideoDecoderReferenceMissingErr) */
+        return fail(err, errlen, "decoder returned %d (%zu NAL units, the first type %d)", (int)status, npic,
+                    first_type);
     }
 
     if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {

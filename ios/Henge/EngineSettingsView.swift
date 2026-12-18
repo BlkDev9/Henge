@@ -39,7 +39,6 @@ struct EngineSettingsView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Desk.bad)
                     .settingsRow()
-                    SettingsDivider()
                     SettingsNote("A Mac reads these when it starts, so start it again to apply them. Documents/henge-env.txt, when it exists, overrides them. The refresh rate, superblocks, grouped accesses, idle spin and disk flush are on Performance; HV_JIT_SEGMENTS takes a count rather than on or off, and the HV_K1-K3 switches are experiment hooks: those stay in the file.")
                 }
                 .deskCard()

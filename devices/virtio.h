@@ -64,5 +64,6 @@ void hv_virtio_config_changed(HvVirtio *v);
 uint32_t hv_virtq_read(HvVirtio *v, const HvVirtqElem *e, uint32_t off, void *buf, uint32_t len);
 uint32_t hv_virtq_write(HvVirtio *v, const HvVirtqElem *e, uint32_t off, const void *buf, uint32_t len);
 uint32_t hv_virtq_writable(const HvVirtqElem *e);
+uint32_t hv_virtq_readable(const HvVirtqElem *e);
 
 #endif

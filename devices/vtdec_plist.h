@@ -39,4 +39,9 @@ void hv_p_free(HvPVal *v);
 /* The tree as bplist00 bytes, up to cap. Its length, or 0 when it does not fit. */
 uint32_t hv_p_encode(const HvPVal *top, uint8_t *out, uint32_t cap);
 
+/* The top value of a bplist00, where it is a string, as text in out (up to cap-1 bytes and a
+   NUL): 1 when it is one, 0 when it is not or does not read. The protocol's `,key` and `,val` are
+   strings, which is all the device reads back. */
+int hv_p_top_string(const uint8_t *bytes, uint32_t len, char *out, uint32_t cap);
+
 #endif

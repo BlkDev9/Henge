@@ -293,3 +293,10 @@ uint32_t hv_virtq_writable(const HvVirtqElem *e) {
         if (e->seg[s].write) n += e->seg[s].len;
     return n;
 }
+
+uint32_t hv_virtq_readable(const HvVirtqElem *e) {
+    uint32_t n = 0;
+    for (int s = 0; s < e->nseg; s++)
+        if (!e->seg[s].write) n += e->seg[s].len;
+    return n;
+}
