@@ -10,16 +10,22 @@
 
 /* The responder (see vtdec.h for the transport): queue 0's requests are answered in place — the
    synchronous status in the element's 4-byte writable slot, the reply message on queue 1's
-   receive buffers, waiting there while the guest has offered none. The protocol is
+   receive buffers, waiting in the outbox while the guest has offered none. The protocol is
    devices/vtdec_wire.c's (the vtpv messages, the replies, the binary property lists). */
+
+/* A fragmented message's ceiling: past it the fragments are dropped, not accumulated. */
+#define HV_VTDEC_FRAG_MAX (8u << 20)
+/* How many bytes of a parameter a trace line shows, and of a message's head. */
+#define HV_VTDEC_HEX 256
 
 static void be32put(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
 }
 
-/* Whether the device still logs (the first 1000 lines, so a driver polling a register cannot
-   flood the log). */
+/* Whether the device still logs: HV_VTDEC_TRACE uncapped, else the first 1000 lines (so a driver
+   polling a register cannot flood the log). */
 static int say(HvVtdec *d) {
+    if (d->trace) return 1;
     if (!d->log) return 0;
     if (d->logged < 1000) {
         d->logged++;
@@ -27,10 +33,153 @@ static int say(HvVtdec *d) {
     }
     if (d->logged == 1000) {
         d->logged++;
-        fprintf(stderr, "vtdec: quiet after 1000 lines (HV_VTDEC_LOG)\n");
+        fprintf(stderr, "vtdec: quiet after 1000 lines (HV_VTDEC_LOG; HV_VTDEC_TRACE logs all)\n");
     }
     return 0;
 }
+
+/* A parameter's payload, as bytes: what the log needs to read a format description or a sample
+   buffer back out of a run (they are the guest's native little-endian inside, so ASCII names
+   would say nothing). */
+static void hexline(const uint8_t *p, uint32_t n, const char *what) {
+    if (!n) return;
+    uint32_t show = n < HV_VTDEC_HEX ? n : HV_VTDEC_HEX;
+    for (uint32_t at = 0; at < show; at += 16) {
+        fprintf(stderr, "vtdec:   %s%s", what, at ? " " : "");
+        for (uint32_t i = at; i < at + 16 && i < show; i++) fprintf(stderr, "%02x", p[i]);
+        fprintf(stderr, "\n");
+    }
+    if (show < n) fprintf(stderr, "vtdec:   %s... %u more bytes\n", what, n - show);
+}
+
+static void msg_type_str(uint32_t t, char *w) {
+    hv_vtdec_fourcc_str(t, w);
+}
+
+static void param_line(void *ctx, uint32_t key, uint32_t type, const uint8_t *payload, uint32_t len) {
+    int verbose = *(int *)ctx;
+    char k[5], t[5];
+    hv_vtdec_fourcc_str(key, k);
+    hv_vtdec_fourcc_str(type, t);
+    if (type == VT_T_U32 && len == 4)
+        fprintf(stderr, "vtdec:   %s =u32 %u\n", k,
+                (unsigned)((uint32_t)payload[0] << 24 | (uint32_t)payload[1] << 16 |
+                           (uint32_t)payload[2] << 8 | payload[3]));
+    else if (type == VT_T_S32 && len == 4)
+        fprintf(stderr, "vtdec:   %s =s32 %d (0x%02x%02x%02x%02x)\n", k,
+                (int)((uint32_t)payload[0] << 24 | (uint32_t)payload[1] << 16 |
+                      (uint32_t)payload[2] << 8 | payload[3]),
+                payload[0], payload[1], payload[2], payload[3]);
+    else if (type == VT_T_S64 && len == 8) {
+        int64_t v = 0;
+        for (int i = 0; i < 8; i++) v = v << 8 | (int64_t)(uint64_t)payload[i];
+        fprintf(stderr, "vtdec:   %s =s64 %lld\n", k, (long long)v);
+    } else
+        fprintf(stderr, "vtdec:   %s %s %u bytes\n", k, t, len);
+    if (len && (type == VT_T_FDS || type == VT_T_SBF || type == VT_T_PLS || type == VT_T_DAT ||
+                type == VT_T_UIP))
+        hexline(payload, len, k);
+    (void)verbose;
+}
+
+/* --- the outbox: messages waiting for a receive buffer of queue 1 --- */
+
+/* Takes a receive buffer of queue 1 and puts msg in it: 1 sent, 0 when there is no buffer big
+   enough now (the message stays). A buffer too small for the message is handed back empty, as a
+   driver expects its buffers back. */
+static int deliver_one(HvVtdec *d, const uint8_t *msg, uint32_t len, int log) {
+    HvVirtio *v = &d->vio;
+    HvVirtq *q = &v->q[1];
+    if (v->nq < 2 || !q->enabled || !q->avail) {
+        if (log && !d->said_rx) {
+            d->said_rx = 1;
+            fprintf(stderr, "vtdec: queue 1 has no receive buffers (a reply waits in the outbox)\n");
+        }
+        return 0;
+    }
+    HvVirtqElem e;
+    int n;
+    while ((n = hv_virtq_pop(v, 1, &e)) != 0) {
+        if (n < 0) {
+            hv_virtq_push(v, 1, &e, 0);
+            break;
+        }
+        uint32_t room = hv_virtq_writable(&e);
+        if (room < len) {
+            hv_virtq_push(v, 1, &e, 0);
+            d->small_rx++;
+            if (log) fprintf(stderr, "vtdec: a receive buffer of %u bytes is short of %u (given back)\n", room, len);
+            continue;
+        }
+        uint32_t got = hv_virtq_write(v, &e, 0, msg, len);
+        hv_virtq_push(v, 1, &e, got);
+        if (got != len) {
+            if (log) fprintf(stderr, "vtdec: %u of %u bytes into a receive buffer (a page short?)\n", got, len);
+            return 0;
+        }
+        d->sent++;
+        if (log) {
+            char t[5];
+            if (len >= 12 && !memcmp(msg + 4, "vtpv", 4)) {
+                msg_type_str((uint32_t)msg[8] << 24 | (uint32_t)msg[9] << 16 | (uint32_t)msg[10] << 8 | msg[11], t);
+                fprintf(stderr, "vtdec: sent %s (%u bytes) into queue 1's head %u (%u bytes)\n", t, len,
+                        e.head, room);
+            } else {
+                fprintf(stderr, "vtdec: sent %u bytes into queue 1's head %u (%u bytes)\n", len, e.head, room);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Puts msg in the outbox and sends as many as there are buffers for, oldest first. */
+static void out_push(HvVtdec *d, const uint8_t *msg, uint32_t len) {
+    if (d->out_n == HV_VTDEC_OUTBOX) {
+        d->dropped_out++;
+        if (say(d))
+            fprintf(stderr, "vtdec: the outbox is full: a %u-byte message dropped (nothing to send it in)\n",
+                    len);
+        return;
+    }
+    uint32_t slot = (d->out_head + d->out_n) % HV_VTDEC_OUTBOX;
+    uint8_t *copy = malloc(len);
+    if (!copy) {
+        d->dropped_out++;
+        return;
+    }
+    memcpy(copy, msg, len);
+    d->out[slot].b = copy;
+    d->out[slot].len = len;
+    d->out_n++;
+}
+
+/* Sends what the outbox holds, as far as queue 1 has buffers: 1 when anything went. */
+static int out_flush(HvVtdec *d, int log) {
+    int any = 0;
+    while (d->out_n) {
+        if (!deliver_one(d, d->out[d->out_head].b, d->out[d->out_head].len, log)) break;
+        free(d->out[d->out_head].b);
+        d->out[d->out_head].b = NULL;
+        d->out[d->out_head].len = 0;
+        d->out_head = (d->out_head + 1) % HV_VTDEC_OUTBOX;
+        d->out_n--;
+        any = 1;
+    }
+    return any;
+}
+
+int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len) {
+    if (!d || !msg || !len) return 0;
+    if (d->out_n == 0 && deliver_one(d, msg, len, say(d))) {
+        hv_virtio_interrupt(&d->vio);
+        return 1;
+    }
+    out_push(d, msg, len);
+    return 0;
+}
+
+/* --- the requests --- */
 
 static void probe_config_read(HvVirtio *v, uint32_t off, unsigned size, uint64_t val) {
     HvVtdec *d = v->dev;
@@ -45,97 +194,71 @@ static void probe_config_write(HvVirtio *v, uint32_t off, uint64_t val, unsigned
     if (say(d)) fprintf(stderr, "vtdec: config write +0x%x (%u) = 0x%llx\n", off, size, (unsigned long long)val);
 }
 
-/* Tries to hand a reply message to a receive buffer of queue 1: 1 sent. The guest offers its
-   buffers without kicking (see vtdec.h), so the queue is read whenever there is something to
-   send; buffers too small for the message go back empty. */
-static int deliver_reply(HvVtdec *d, const uint8_t *msg, uint32_t len, int log) {
-    HvVirtio *v = &d->vio;
-    HvVirtq *q = &v->q[1];
-    if (!q->enabled || !q->avail) {
-        if (log && !d->said_rx) {
-            d->said_rx = 1;
-            fprintf(stderr, "vtdec: queue 1 has no receive buffers yet (a reply waits)\n");
-        }
-        return 0;
-    }
-    int sent = 0;
-    HvVirtqElem e;
-    int n;
-    while (!sent && (n = hv_virtq_pop(v, 1, &e)) > 0) {
-        if (hv_virtq_writable(&e) >= len) {
-            uint32_t got = hv_virtq_write(v, &e, 0, msg, len);
-            hv_virtq_push(v, 1, &e, got == len ? len : 0);
-            sent = got == len;
-        } else {
-            hv_virtq_push(v, 1, &e, 0);
+/* Whether the driver is asking the same thing again after a status that was not an error: it
+   means the answer did not reach it, and it is what a run has to settle. */
+static void note_answer(HvVtdec *d, uint32_t type, uint64_t reply_id, int32_t status) {
+    char now[5];
+    msg_type_str(type, now);
+    if (d->have_last && d->last_status != 0) {
+        char was[5];
+        msg_type_str((uint32_t)d->last_type[0] << 24 | (uint32_t)d->last_type[1] << 16 |
+                         (uint32_t)d->last_type[2] << 8 | d->last_type[3],
+                     was);
+        if (d->last_reply_id == reply_id) {
+            d->retried++; /* the same request with the same identifier: the answer was not taken */
+            if (say(d))
+                fprintf(stderr, "vtdec: %s again, the same identifier, after %s was answered %d: the status was not taken\n",
+                        now, was, d->last_status);
+        } else if (type == VT_T_DDEC || type == VT_T_DUUI || type == VT_T_DALL) {
+            d->closed_after_error++; /* closed on the session it was answered an error for */
+            if (say(d))
+                fprintf(stderr, "vtdec: %s closes the session %s was answered %d for: the status was taken\n",
+                        now, was, d->last_status);
         }
     }
-    if (sent && log) fprintf(stderr, "vtdec: reply of %u bytes sent on queue 1\n", len);
-    return sent;
+    d->last_type[0] = (uint8_t)(type >> 24), d->last_type[1] = (uint8_t)(type >> 16);
+    d->last_type[2] = (uint8_t)(type >> 8), d->last_type[3] = (uint8_t)type;
+    d->last_reply_id = reply_id;
+    d->last_status = status;
+    d->have_last = 1;
 }
 
-static void reply_now_or_wait(HvVtdec *d, const uint8_t *msg, uint32_t len, int log, int *raised) {
-    if (deliver_reply(d, msg, len, log)) {
-        d->delivered++;
-        *raised = 1;
-        return;
-    }
-    if (len > d->pend_cap) {
-        uint8_t *p = realloc(d->pend, len);
-        if (!p) return; /* dropped: the guest's send timed out, as before the device */
-        d->pend = p, d->pend_cap = len;
-    }
-    memcpy(d->pend, msg, len);
-    d->pend_len = len;
-}
-
-static void flush_pending(HvVtdec *d, int log, int *raised) {
-    if (!d->pend_len) return;
-    if (deliver_reply(d, d->pend, d->pend_len, log)) {
-        free(d->pend);
-        d->pend = NULL, d->pend_len = d->pend_cap = 0;
-        d->delivered++;
-        *raised = 1;
-    }
-}
-
-static void handle_request(HvVtdec *d, int q, const HvVirtqElem *e, int log, int *raised) {
+/* One whole message: answered, its status in the slot, its reply (if any) to the outbox. */
+static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg, uint32_t len,
+                           int log) {
     HvVirtio *v = &d->vio;
-    uint8_t msg[65536];
-    uint32_t readable = 0;
-    for (int i = 0; i < e->nseg; i++)
-        if (!e->seg[i].write) readable += e->seg[i].len;
-    uint32_t len = hv_virtq_read(v, e, 0, msg, sizeof msg);
     int32_t status = HV_VTDEC_NO_ERROR;
     uint8_t reply[16384];
     uint32_t rlen = 0;
     int has_reply = 0;
+    uint32_t guest_ver = 0;
     HvVtdecMsg parsed;
-    int is_reply = hv_vtdec_msg_parse(&parsed, msg, len) && (parsed.flags & VT_FLAG_REPLY_TO_HOST);
+    int parsed_ok = hv_vtdec_msg_parse(&parsed, msg, len);
+    int is_reply = parsed_ok && (parsed.flags & VT_FLAG_REPLY_TO_HOST);
+    uint32_t type = parsed_ok ? hv_vtdec_msg_type(&parsed) : 0;
+    uint64_t reply_id = parsed_ok ? parsed.reply_id : 0;
+    if (log && !d->probe && parsed_ok) {
+        char t[5];
+        msg_type_str(type, t);
+        fprintf(stderr, "vtdec: q%d %s%s, reply id %llu, uuid %02x%02x%02x%02x-%02x%02x-...\n", q, t,
+                is_reply ? " (the guest's answer)" : "",
+                (unsigned long long)reply_id, parsed.uuid[0], parsed.uuid[1], parsed.uuid[2],
+                parsed.uuid[3], parsed.uuid[4], parsed.uuid[5]);
+        int verbose = d->trace;
+        hv_vtdec_msg_walk(&parsed, param_line, &verbose);
+    }
     if (is_reply) {
-        /* capture lent surface memory from writable segments (everything but the 4-byte status slot) */
-        int si = hv_vtdec_session_find(d, parsed.uuid);
-        if (si >= 0) {
-            d->sessions[si].nsurf = 0;
-            for (int i = 0; i < e->nseg && d->sessions[si].nsurf < HV_VTDEC_MAX_SURF; i++) {
-                if (e->seg[i].write && e->seg[i].len > 4) {
-                    d->sessions[si].surf_pa[d->sessions[si].nsurf] = e->seg[i].addr;
-                    d->sessions[si].surf_len[d->sessions[si].nsurf] = e->seg[i].len;
-                    d->sessions[si].nsurf++;
-                }
-            }
-        }
-        int handled = hv_vtdec_handle_host_reply(d, &parsed, &status);
-        (void)handled;
-        has_reply = 0;
-        rlen = 0;
+        /* the guest's answer to a request of ours (Dbuf, Demt): never a reply of its own */
+        hv_vtdec_handle_host_reply(d, &parsed, &status);
     } else {
-        has_reply = hv_vtdec_answer(d, msg, len, readable > len, &status, reply, sizeof reply, &rlen);
+        has_reply = hv_vtdec_answer(d, msg, len, &status, reply, sizeof reply, &rlen, &guest_ver);
+        if (log && guest_ver)
+            fprintf(stderr, "vtdec:   the guest speaks protocol %u\n", guest_ver);
     }
     if (status) d->refused++;
     else d->answered++;
-    /* the synchronous status in the element's 4-byte writable slot (big-endian, HV_VTDEC_LE
-       says otherwise; nothing written in probe mode) */
+    /* the synchronous status in the element's 4-byte writable slot (big-endian, HV_VTDEC_LE says
+       otherwise; nothing written in probe mode) */
     uint32_t written = 0;
     if (!d->probe && hv_virtq_writable(e) >= 4) {
         uint8_t slot[4];
@@ -144,17 +267,151 @@ static void handle_request(HvVtdec *d, int q, const HvVirtqElem *e, int log, int
         written = hv_virtq_write(v, e, 0, slot, 4) == 4 ? 4 : 0;
     }
     hv_virtq_push(v, q, e, written);
-    if (log && !d->probe) {
-        HvVtdecMsg m;
-        if (hv_vtdec_msg_parse(&m, msg, len))
-            fprintf(stderr, "vtdec: q%d %c%c%c%c: status %d, reply %u bytes\n", q, m.type[0],
-                    m.type[1], m.type[2], m.type[3], status, rlen);
-        else
-            fprintf(stderr, "vtdec: q%d: unreadable, status %d\n", q, status);
+    if (log && !d->probe && parsed_ok) {
+        char t[5];
+        msg_type_str(type, t);
+        fprintf(stderr, "vtdec:   %s: status %d written to the slot (%u bytes completed), %s\n", t,
+                status, written, has_reply && rlen ? "a reply follows" : "no reply");
+    } else if (log && !d->probe) {
+        fprintf(stderr, "vtdec:   unreadable: status %d written to the slot (%u bytes completed)\n",
+                status, written);
     }
-    if (has_reply) {
+    if (!d->probe && parsed_ok) note_answer(d, type, reply_id, status);
+    if (has_reply && rlen) {
         d->replies++;
-        reply_now_or_wait(d, reply, rlen, log, raised);
+        out_push(d, reply, rlen);
+    }
+}
+
+/* How many bytes of a message come after its header atom: what a fragment contributes to the
+   joined message (each fragment's own header is dropped, the last one's kept). */
+static uint32_t after_header(const uint8_t *b, uint32_t len) {
+    uint32_t at = 0;
+    while (len - at >= 8) {
+        uint32_t size = b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3];
+        if (size < 8 || size > len - at) return 0;
+        if (!memcmp(b + at + 4, "vtpv", 4)) {
+            if (size < VT_HEADER_SIZE) return 0;
+            return VT_HEADER_SIZE; /* the header: what follows it is the fragment's parameters */
+        }
+        at += size;
+    }
+    return 0;
+}
+
+/* A message, or a fragment of one: the fragments are joined (the guest splits a sample buffer),
+   and only the whole one is answered. The joined message is the last fragment as it came (its
+   header carries the reply identifier the guest waits on), then every earlier fragment's
+   parameters in order, so the whole reads as one message with all of them. A fragment's element
+   is completed at once with no error, as its own dequeue expects. */
+static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
+    HvVirtio *v = &d->vio;
+    uint8_t head[65536];
+    uint32_t len = hv_virtq_read(v, e, 0, head, sizeof head);
+    HvVtdecMsg m;
+    if (!hv_vtdec_msg_parse(&m, head, len)) {
+        /* not a message at all: answered malformed in the slot, completed with nothing */
+        handle_message(d, e, q, head, len, log);
+        return;
+    }
+    int more = (m.flags & VT_FLAG_MORE_FRAGMENTS) != 0;
+    uint32_t skip = after_header(head, len);
+    int partial = d->frag_len != 0;
+    if (more) {
+        uint32_t add = skip && skip <= len ? len - skip : 0;
+        if (d->frag_len + add > HV_VTDEC_FRAG_MAX) {
+            d->frag_len = 0;
+            if (log) fprintf(stderr, "vtdec: a fragmented message past %u bytes: dropped\n", HV_VTDEC_FRAG_MAX);
+        } else if (add) {
+            if (d->frag_len + add > d->frag_cap) {
+                uint32_t cap = d->frag_len + add + 65536;
+                uint8_t *p = realloc(d->frag, cap);
+                if (p) d->frag = p, d->frag_cap = cap;
+            }
+            if (d->frag && d->frag_len + add <= d->frag_cap) {
+                memcpy(d->frag + d->frag_len, head + skip, add);
+                d->frag_len += add;
+                d->fragments++;
+            }
+        }
+        /* a fragment's element goes back at once, status no error */
+        uint32_t written = 0;
+        if (!d->probe && hv_virtq_writable(e) >= 4) {
+            uint8_t slot[4] = {0}; /* zero either way */
+            written = hv_virtq_write(v, e, 0, slot, 4) == 4 ? 4 : 0;
+        }
+        hv_virtq_push(v, q, e, written);
+        if (log) fprintf(stderr, "vtdec: q%d: fragment of %u bytes (%u of its parameters kept, %u so far), more to come\n",
+                         q, len, add, d->frag_len);
+        return;
+    }
+    if (partial) {
+        /* the last fragment ends the message: its own bytes, then what was kept of the rest */
+        uint32_t whole = len + d->frag_len;
+        uint8_t *buf = malloc(whole);
+        if (buf) {
+            memcpy(buf, head, len);
+            memcpy(buf + len, d->frag, d->frag_len);
+            if (log) fprintf(stderr, "vtdec: q%d: last fragment of %u bytes: a message of %u\n", q, len, whole);
+            handle_message(d, e, q, buf, whole, log);
+            free(buf);
+        } else {
+            handle_message(d, e, q, head, len, log);
+        }
+        d->frag_len = 0;
+        return;
+    }
+    handle_message(d, e, q, head, len, log);
+}
+
+/* Logs every element's segments and the message it carries: the trace view of a request. */
+static void log_element(HvVtdec *d, int q, const HvVirtqElem *e) {
+    fprintf(stderr, "vtdec: q%d head %u: %d segs, %u writable\n", q, e->head, e->nseg,
+            hv_virtq_writable(e));
+    for (int i = 0; i < e->nseg && i < 8; i++)
+        fprintf(stderr, "vtdec:   seg %d %s 0x%llx +%u\n", i, e->seg[i].write ? "w" : "r",
+                (unsigned long long)e->seg[i].addr, e->seg[i].len);
+    if (e->nseg > 8) fprintf(stderr, "vtdec:   (%d more segments)\n", e->nseg - 8);
+    uint8_t b[64];
+    uint32_t got = hv_virtq_read(&d->vio, e, 0, b, sizeof b);
+    if (got) hexline(b, got, "");
+    /* what the driver left in the writable slot before the status goes in: a length, a pointer?
+       If it never has anything but zeros, the slot is only the status's. */
+    uint8_t slot[16] = {0};
+    uint32_t sl = 0;
+    for (int i = 0; i < e->nseg && sl < sizeof slot; i++) {
+        if (!e->seg[i].write) continue;
+        uint32_t n = e->seg[i].len < sizeof slot - sl ? e->seg[i].len : (uint32_t)sizeof slot - sl;
+        uint8_t *p = hv_phys_ptr(d->vio.m, e->seg[i].addr, n);
+        if (p) memcpy(slot + sl, p, n);
+        sl += n;
+    }
+    if (sl) {
+        fprintf(stderr, "vtdec:   slot before:");
+        for (uint32_t i = 0; i < sl && i < 8; i++) fprintf(stderr, " %02x", slot[i]);
+        fprintf(stderr, "\n");
+    }
+}
+
+static void log_queue(HvVtdec *d, int q) {
+    HvVirtq *vq = &d->vio.q[q];
+    fprintf(stderr, "vtdec:   q%d: desc 0x%llx, avail 0x%llx, used 0x%llx, size %u, enabled %u\n", q,
+            (unsigned long long)vq->desc, (unsigned long long)vq->avail,
+            (unsigned long long)vq->used, vq->size, vq->enabled);
+    if (!vq->avail) return;
+    /* the rings' indexes, as both sides see them: the avail index and how much of it was taken,
+       the used index and how much was written */
+    if (vq->size && hv_phys_ptr(d->vio.m, vq->avail, 4 + 2u * vq->size)) {
+        uint16_t idx, last;
+        memcpy(&idx, hv_phys_ptr(d->vio.m, vq->avail, 4 + 2u * vq->size) + 2, 2);
+        last = vq->last_avail;
+        fprintf(stderr, "vtdec:   q%d avail idx %u, taken %u (%u waiting)\n", q, idx, last,
+                (uint16_t)(idx - last));
+    }
+    if (vq->used && hv_phys_ptr(d->vio.m, vq->used, 4 + 8u * vq->size)) {
+        uint16_t idx;
+        memcpy(&idx, hv_phys_ptr(d->vio.m, vq->used, 4 + 8u * vq->size) + 2, 2);
+        fprintf(stderr, "vtdec:   q%d used idx %u\n", q, idx);
     }
 }
 
@@ -162,15 +419,20 @@ static void vtdec_notify(HvVirtio *v, int q) {
     HvVtdec *d = v->dev;
     d->notifies++;
     int log = say(d);
-    if (log) fprintf(stderr, "vtdec: queue %d notified\n", q);
+    if (log) fprintf(stderr, "vtdec: queue %d notified, outbox %u\n", q, d->out_n);
+    if (d->trace) log_queue(d, q);
     int raised = 0;
-    flush_pending(d, log, &raised); /* replies waiting for queue 1's buffers */
     if (q != 0) {
-        /* queue 1 carries the guest's receive buffers, not requests: taking them here (as
-           requests) completes them with a bogus status, and the guest's driver spins forever. */
+        /* queue 1 carries the guest's receive buffers, not requests: whatever it holds takes
+           replies, and its elements are never requests (completing one as a request answers the
+           guest's driver with a bogus status and makes it spin). */
+        if (out_flush(d, log)) raised = 1;
+        if (log && d->out_n) fprintf(stderr, "vtdec: %u replies still wait for a receive buffer\n", d->out_n);
         if (raised) hv_virtio_interrupt(v);
         return;
     }
+    /* a reply waiting may go now: a guest that posts buffers without kicking is the case to see */
+    if (out_flush(d, log)) raised = 1;
     HvVirtqElem e;
     int n, done = 0;
     while ((n = hv_virtq_pop(v, q, &e)) != 0) {
@@ -180,23 +442,11 @@ static void vtdec_notify(HvVirtio *v, int q) {
             if (log) fprintf(stderr, "vtdec: q%d: a broken element given back untouched\n", q);
             break;
         }
-        if (log) {
-            fprintf(stderr, "vtdec: q%d head %u: %d segs, %u writable\n", q, e.head, e.nseg, hv_virtq_writable(&e));
-            for (int i = 0; i < e.nseg && i < 8; i++)
-                fprintf(stderr, "vtdec:   seg %d %s 0x%llx +%u\n", i, e.seg[i].write ? "w" : "r",
-                        (unsigned long long)e.seg[i].addr, e.seg[i].len);
-            uint8_t head[64];
-            uint32_t got = hv_virtq_read(v, &e, 0, head, sizeof head);
-            if (got) {
-                fprintf(stderr, "vtdec:   first %u bytes:", got);
-                for (uint32_t i = 0; i < got; i++) fprintf(stderr, " %02x", head[i]);
-                fprintf(stderr, "\n");
-            }
-        }
-        handle_request(d, q, &e, log, &raised);
+        if (d->trace) log_element(d, q, &e);
+        handle_request(d, &e, q, log);
         done = 1;
     }
-    flush_pending(d, log, &raised);
+    if (out_flush(d, log)) raised = 1;
     if (done || raised) hv_virtio_interrupt(v);
 }
 
@@ -239,8 +489,13 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     d->status_le = getenv("HV_VTDEC_LE") != NULL;     /* research: the status slot's byte order */
     const char *lv = getenv("HV_VTDEC_LIST");
     d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
+    const char *sv = getenv("HV_VTDEC_SESSIONS");
+    d->sessions_on = sv ? atoi(sv) : 0;
+    if (d->sessions_on < 0) d->sessions_on = 0;
+    if (d->sessions_on > 2) d->sessions_on = 2;
     d->decode = hv_vtdec_decode_new();
-    d->log = getenv("HV_VTDEC_LOG") != NULL || (m && m->log >= 2);
+    d->trace = getenv("HV_VTDEC_TRACE") != NULL;
+    d->log = d->trace || getenv("HV_VTDEC_LOG") != NULL || (m && m->log >= 2);
     int slot = hv_pcie_attach(bus, &d->vio.pci);
     if (slot < 0) {
         free(d);
@@ -248,27 +503,33 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     }
     if (d->log) {
         int hw = hv_vtdec_hardware();
-        fprintf(stderr, "vtdec: 106b:1a03 at PCI slot %d (%d queues, features 0x%llx; %s), hardware decoders: H.264 %s, HEVC %s\n",
-                slot, nq, (unsigned long long)features, d->probe ? "probe" : "answers vtpv",
-                hw & (1 << HV_VTDEC_H264) ? "yes" : "no",
-                hw & (1 << HV_VTDEC_HEVC) ? "yes" : "no");
+        fprintf(stderr, "vtdec: 106b:1a03 at PCI slot %d (%d queues, features 0x%llx; %s; sessions %s), hardware decoders: H.264 %s, HEVC %s\n",
+                slot, nq, (unsigned long long)features,
+                d->probe ? "probe" : d->sessions_on ? "answers vtpv and opens sessions" : "answers vtpv",
+                d->sessions_on == 0 ? "refused" : d->sessions_on == 1 ? "opened, format refused"
+                                                                     : "opened, buffers asked",
+                hw & (1 << HV_VTDEC_H264) ? "yes" : "no", hw & (1 << HV_VTDEC_HEVC) ? "yes" : "no");
+        if (d->trace) fprintf(stderr, "vtdec: tracing every message, payload and queue (HV_VTDEC_TRACE)\n");
     }
     return d;
 }
 
-int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len) {
-    if (!d) return 0;
-    int raised = 0;
-    int r = deliver_reply(d, msg, len, d->log);
-    if (r) { d->delivered++; raised = 1; }
-    if (raised) hv_virtio_interrupt(&d->vio);
-    return r;
-}
-
 void hv_vtdec_destroy(HvVtdec *d) {
     if (!d) return;
-    free(d->pend);
-    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) free(d->sessions[i].sbf);
+    if (d->log)
+        fprintf(stderr,
+                "vtdec: end: %llu requests answered, %llu refused; %llu replies built, %llu sent, "
+                "%llu still waiting; %llu too-small buffers, %llu messages dropped; %llu fragments "
+                "kept; %llu retried after a status, %llu closed on one; config %u reads %u writes\n",
+                (unsigned long long)d->answered, (unsigned long long)d->refused,
+                (unsigned long long)d->replies, (unsigned long long)d->sent,
+                (unsigned long long)d->out_n, (unsigned long long)d->small_rx,
+                (unsigned long long)d->dropped_out, (unsigned long long)d->fragments,
+                (unsigned long long)d->retried, (unsigned long long)d->closed_after_error, d->reads,
+                d->writes);
+    for (uint32_t i = 0; i < HV_VTDEC_OUTBOX; i++) free(d->out[i].b);
+    free(d->frag);
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) free(d->sessions[i].fd);
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);
 }

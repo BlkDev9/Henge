@@ -292,3 +292,86 @@ uint32_t hv_p_encode(const HvPVal *top, uint8_t *out, uint32_t cap) {
     free_objs(&os);
     return b.err ? 0 : b.len;
 }
+
+/* The reader: only as much as the device needs of a bplist00, which is the top value where it is
+   a string (the protocol's `,key` and `,val`). */
+
+static uint64_t read_be(const uint8_t *p, unsigned w) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < w; i++) v = v << 8 | p[i];
+    return v;
+}
+
+/* The integer object at p: its value and the bytes it takes, in *used. 0 when it is not one. */
+static int read_int(const uint8_t *p, uint32_t avail, uint64_t *out, uint32_t *used) {
+    if (!avail) return 0;
+    unsigned w;
+    switch (p[0]) {
+    case 0x10: w = 1; break;
+    case 0x11: w = 2; break;
+    case 0x12: w = 4; break;
+    case 0x13: w = 8; break;
+    case 0x08: w = 0; break; /* false */
+    case 0x09: w = 0; break; /* true */
+    default: return 0;
+    }
+    if (p[0] == 0x10 || p[0] == 0x11 || p[0] == 0x12 || p[0] == 0x13) {
+        if (avail < 1 + w) return 0;
+        *out = read_be(p + 1, w);
+        *used = 1 + w;
+        return 1;
+    }
+    *out = p[0] == 0x09;
+    *used = 1;
+    return 1;
+}
+
+/* A string object at p: its bytes as text in out (a NUL added), its own length in *used. */
+static int read_str(const uint8_t *p, uint32_t avail, char *out, uint32_t cap, uint32_t *used) {
+    if (!avail) return 0;
+    int utf16;
+    if ((p[0] & 0xf0) == 0x50) utf16 = 0;
+    else if ((p[0] & 0xf0) == 0x60) utf16 = 1;
+    else return 0;
+    uint32_t at = 1;
+    uint64_t n = p[0] & 0xf;
+    if (n == 0xf) { /* an integer object after the marker holds the length */
+        uint64_t big;
+        uint32_t used;
+        if (!read_int(p + at, avail - at, &big, &used)) return 0;
+        n = big, at += used;
+    }
+    uint64_t bytes = utf16 ? n * 2 : n;
+    if (at + bytes > avail) return 0;
+    uint32_t o = 0;
+    for (uint64_t i = 0; i < n && o + 1 < cap; i++) {
+        unsigned c;
+        if (utf16) {
+            c = (unsigned)(p[at + 2 * i] << 8 | p[at + 2 * i + 1]);
+            /* outside ASCII is written as `?`: the properties are ASCII, and a key that is not
+               reads as no key */
+            out[o++] = c < 0x80 ? (char)c : '?';
+        } else {
+            out[o++] = (char)p[at + i];
+        }
+    }
+    out[o] = 0;
+    *used = (uint32_t)(at + bytes);
+    return 1;
+}
+
+int hv_p_top_string(const uint8_t *bytes, uint32_t len, char *out, uint32_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    if (!bytes || len < 8 + 32 || memcmp(bytes, "bplist00", 8)) return 0;
+    const uint8_t *t = bytes + len - 32; /* the trailer: 6 unused, 2 widths, 3 u64s */
+    unsigned off_w = t[6], ref_w = t[7];
+    (void)ref_w;
+    uint64_t objs = read_be(t + 8, 8), top = read_be(t + 16, 8), table = read_be(t + 24, 8);
+    if (!off_w || top >= objs || table >= len) return 0;
+    if (table + (top + 1) * off_w > len) return 0;
+    uint64_t at = read_be(bytes + table + top * off_w, off_w);
+    if (at >= len) return 0;
+    uint32_t used;
+    return read_str(bytes + at, (uint32_t)(len - at), out, cap, &used);
+}

@@ -6,6 +6,42 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The video decoder's device, read against the reference protocol and made ready for a session
+- The vtpv layer was re-read against reims-vgpu's `paravirt` module, which implements the same
+  protocol on the host side of Apple's kext, and what did not match it was fixed: `dsta`, `dfrm`
+  and the session's other replies carried an `,err` Apple's do not (`dsta` and `dfrm` answer a
+  frame's status as a bare `,err`; the rest answer `,err` and their parameters, or `,can`
+  alone); `dsta`'s format description was parsed as if its 86-byte ImageDescription header were
+  big-endian (its fields after the header are the guest's native order); the codec was read at
+  the wrong offset of it; `Dfub` sent one `,uui` where the protocol has `,ui+`; nothing joined a
+  message the guest splits into fragments (`0x10`), so a sample buffer would have been read as
+  its first piece; the `rels` box a released surface is named in had no builder; and a reply too
+  big for the device's one pending slot overwrote the one before it — replies now queue in an
+  outbox of 32, oldest first, and a receive buffer too small for one is handed back empty
+  (`devices/vtdec_wire.c`, `devices/vtdec_wire.h`).
+- The device's log is what a run needs to finish the decode path, so it says it: every message
+  with each parameter's key, type and value, payload bytes for anything that is not a scalar
+  (a sample buffer, a format description, a property list), every element's segments and what the
+  writable slot held before the status went in (where a lent surface's pages are), each queue's
+  indexes at every kick, and — the answer to "was it taken?" — a line whenever the driver asks the
+  same thing again with the same reply identifier after a status, or closes a session right after
+  one. An end line totals the run. `HV_VTDEC_TRACE` opens all of it uncapped where
+  `HV_VTDEC_LOG` stops at 1000 lines (`devices/vtdec.c`, `devices/vtdec.h`).
+- `HV_VTDEC_SESSIONS` steps into the session path without writing a picture anywhere: 0 (the
+  default) refuses the create, so the guest keeps its software path — the ghosting the typing
+  loupe showed over the desktop's video wallpaper with creates opened and nothing to answer them
+  stays away; 1 opens the session and refuses its format description, which captures a whole one
+  in the log and still leaves the Mac decoding in software; 2 takes the format description, sends
+  `Dpba`, and asks the guest for one output buffer per frame (`Dbuf`), then fails the frame
+  (`Demt`) and names the buffer unused (`Dfub`) — no decoder runs and no guest memory is
+  written, which is the run that settles where a lent surface is (`devices/vtdec_wire.c`,
+  `ios/Henge/EngineTuning.swift`).
+- `tests/test_vtdec.c` checks the session path in all three modes, the format description's size
+  and codec read out of an ImageDescription, `dcan`, `dsup` and the property list reader;
+  `tests/test_devices.c` checks the reply waiting in the outbox and then landing in queue 1's
+  receive buffer, with its header, UUID and reply identifier intact (`devices/vtdec.h`,
+  `docs/architecture.md`).
+
 ### The video decoder's device stops promising decodes it cannot carry
 - The device opened the guest's decoder sessions (`+dec` answered with no error) while it
   still has no decode path — every ask the guest then sent fell to `SESSION_NOT_FOUND`, and

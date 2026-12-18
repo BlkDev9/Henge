@@ -895,6 +895,7 @@ static void test_virtio_vtdec(void) {
     uint64_t ring = VMAPPLE_MEM + 0x1c00000;
     uint64_t buf = VMAPPLE_MEM + 0x1e00000;
     setup_virtio(slot, bar, ring);
+    setup_queue(bar, ring + 0x4000, 1); /* queue 1: the receive buffers */
     check("vtdec config starts zero", rd32(bar + 0x2000), 0);
     check("vtdec counted the config read", d->reads, 1);
     check("vtdec keeps a config write", (wr32(bar + 0x2000 + 8, 7), rd32(bar + 0x2000 + 8)), 7);
@@ -935,7 +936,65 @@ static void test_virtio_vtdec(void) {
     check("vtdec's decs status is no error", rd32(buf + 0x2100), 0);
     check("vtdec answered one request", d->answered, 1);
     check("vtdec built the decs reply", d->replies, 1);
-    check("vtdec's reply waits for a receive buffer", d->delivered, 0);
+    check("vtdec's reply waits for a receive buffer", d->sent, 0);
+    check("vtdec's reply is in the outbox", d->out_n, 1);
+    /* queue 1's receive buffer takes it: the reply's header is there, and the device's interrupt
+       says so. Queue 1's own rings are 0x4000 on from queue 0's: its descriptors at +0x4000, its
+       avail ring at +0x5000 and its used ring at +0x6000. */
+    uint64_t q1 = ring + 0x4000;
+    uint64_t rx = buf + 0x4000;
+    put_desc(q1, 0, rx, 4096, 2, 0);
+    offer(q1, 0);
+    wr16(bar + 0x3000 + 4, 0); /* queue 1 */
+    check("vtdec sent the reply into a receive buffer", d->sent, 1);
+    check("vtdec's outbox is empty again", d->out_n, 0);
+    check("the reply's header atom is in queue 1's buffer", be32_val((const char *)ram(rx)), 48);
+    check("the reply is a vtpv atom", memcmp(ram(rx) + 4, "vtpv", 4), 0);
+    check("the reply carries decs", memcmp(ram(rx) + 8, "decs", 4), 0);
+    check("the reply is flagged a reply to the guest", be32_val((const char *)ram(rx) + 12), 4);
+    check("the reply's UUID is the request's", ram(rx)[16], 0x27);
+    check("the reply's identifier is the request's", be32_val((const char *)ram(rx) + 32), 0);
+    check("the reply's identifier's low word", be32_val((const char *)ram(rx) + 36), 100);
+    check("the reply took the receive buffer", used_idx(q1), 1);
+    check("the reply's length was recorded with it", rd32(q1 + 0x2000 + 8) > 48, 1);
+
+    /* a message the guest splits: the first fragment says more follow (identifier 421), the last
+       carries the identifier the guest's send waits on (422). The pieces are joined and answered
+       once, and the reply carries the last fragment's identifier — a real sample buffer arrives
+       this way. */
+    {
+        uint8_t *f1 = ram(buf + 0x8000), *f2 = ram(buf + 0x9000);
+        be32_bytes(f1, 48), memcpy(f1 + 4, "vtpv", 4), memcpy(f1 + 8, "dfrm", 4);
+        be32_bytes(f1 + 12, 0x10); /* MORE_FRAGMENTS, no reply expected yet */
+        memset(f1 + 16, 0x66, 16);
+        for (int i = 0; i < 8; i++) f1[32 + i] = (uint8_t)(421 >> (8 * (7 - i)));
+        be32_bytes(f1 + 48, 20), memcpy(f1 + 52, "para", 4), be32_bytes(f1 + 56, be32_val(",frm"));
+        memcpy(f1 + 60, "=s64", 4), be32_bytes(f1 + 64, 0);
+        be32_bytes(f2, 48), memcpy(f2 + 4, "vtpv", 4), memcpy(f2 + 8, "dfrm", 4);
+        be32_bytes(f2 + 12, 0x1); /* the last: this one expects the reply */
+        memset(f2 + 16, 0x66, 16);
+        for (int i = 0; i < 8; i++) f2[32 + i] = (uint8_t)(422 >> (8 * (7 - i)));
+        be32_bytes(f2 + 48, 20), memcpy(f2 + 52, "para", 4), be32_bytes(f2 + 56, be32_val(",dfl"));
+        memcpy(f2 + 60, "=u32", 4), be32_bytes(f2 + 64, 0);
+        put_desc(ring, 4, buf + 0x8000, 68, 0, 0);
+        be32_bytes(ram(buf + 0xa000), 0);
+        put_desc(ring, 5, buf + 0x9000, 68, 1, 6); /* then a 4-byte writable status slot */
+        put_desc(ring, 6, buf + 0xa000, 4, 2, 0);
+        put_desc(q1, 1, rx + 0x2000, 4096, 2, 0);
+        offer(ring, 4);
+        wr16(bar + 0x3000, 0);
+        check("vtdec kept the first fragment's parameters", d->frag_len, 20);
+        check("vtdec counts its fragments", d->fragments, 1);
+        check("vtdec answered nothing of a fragment alone", d->answered, 1);
+        offer(ring, 5);
+        wr16(bar + 0x3000, 0);
+        /* the whole message answered: no session of that UUID, so session-not-found in the slot */
+        check("the joined message was answered", d->refused, 3);
+        check("the fragment was consumed", d->frag_len, 0);
+        /* a frame with no session gives no reply: the slot carries the status alone */
+        check("the joined message's status is session-not-found",
+              (int32_t)be32_val((const char *)ram(buf + 0xa000)), -19094);
+    }
 }
 
 /* FIPS-197 appendix C.1: AES-128, key 000102..0f, plaintext 00112233..ff. */
