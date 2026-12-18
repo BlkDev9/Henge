@@ -1,5 +1,5 @@
-Third-party notices for libhusk_rppairing.a (src/rppairing-ios), generated
-by src/rppairing-ios/notices.py from Cargo.lock. Each crate is listed with the
+Third-party notices for libhusk_rppairing.a (ios/rppairing-ios), generated
+by ios/rppairing-ios/notices.py from Cargo.lock. Each crate is listed with the
 licence it declares and the licence files it ships.
 
 ==============================================================================

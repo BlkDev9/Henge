@@ -17,11 +17,14 @@ struct HvMachine;
    disk, in the kernel's files, in SIP, in the boot policy or in any Apple private flag changes. */
 
 /* The proc command_t offset measured on the kernels in the field (0x5cc on macOS 15 and 26, 0x5bc on
-   27.2). Only a starting value for callers that do not find their own, such as the tests: a live
-   machine discovers the offset from the process it is looking at. */
+   27.2, 0x5ab on 27.3). Only a starting value for callers that do not find their own, such as the
+   tests: a live machine discovers the offset from the process it is looking at. */
 #define HV_LEGACY_PROC_COMM 0x5ccu
-/* How much of the process the scan reads before it gives up on finding the name fields. */
-#define HV_LEGACY_PROC_SCAN 0x1000u
+/* How much of the process the live hook reads: one proc_t's name fields, command_t then proc_name_t,
+   at 0x5cc and below (the highest layout measured). It stops short of the next allocation in the
+   proc zone: a 4 KB read reaches the next process's fields, and the hook took that process's name
+   for the caller's, so a caller the policy does not route read VMM=0 as well. */
+#define HV_LEGACY_PROC_SCAN 0x600u
 
 /* 1 if the 26 instructions at code are the verified vmm-present sysctl handler (legacy_vmm_policy.c). */
 int hv_legacy_vmm_match(const uint8_t *code, size_t size);

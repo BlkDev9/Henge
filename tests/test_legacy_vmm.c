@@ -75,7 +75,7 @@ int main(void) {
         check("activation and cloud service selects the software identity",
               hv_legacy_vmm_process(proc, sizeof proc, &name), 1);
     }
-    const char *preserve[] = {"kernel_task", "bluetoothd", "WindowServer", "softwareupdated", "unknown"};
+    const char *preserve[] = {"kernel_task", "bluetoothd", "WindowServer", "softwareupdated", "sysctl", "unknown"};
     for (unsigned i = 0; i < sizeof preserve / sizeof *preserve; i++) {
         size_t n = strlen(preserve[i]);
         memset(proc, 0, sizeof proc);
@@ -97,6 +97,25 @@ int main(void) {
     memset(proc + 0x5bc + 17, 0, 33);
     memcpy(proc + 0x5bc + 17, "adid", 5);
     check("inconsistent 27.2 names rejected", hv_legacy_vmm_process_at(proc, sizeof proc, 0x5bc, &name), 0);
+    /* 27.3 measured layout: the full name at 0x5bc, command_t at 0x5ab (17 bytes before it). */
+    memset(proc, 0, sizeof proc);
+    memcpy(proc + 0x5ab, "akd", 4);
+    memcpy(proc + 0x5ab + 17, "akd", 4);
+    check("27.3 measured layout selects the account service",
+          hv_legacy_vmm_process_at(proc, HV_LEGACY_PROC_SCAN, 0x5ab, &name), 1);
+    check("the 27.3 fields are found in one proc_t", hv_legacy_vmm_find_offset(proc, HV_LEGACY_PROC_SCAN), 0x5ab);
+    /* Only one proc_t is read: a routed process's name in the next allocation, past the window, is
+       not taken for this process, so a caller the policy does not route keeps the true answer. */
+    memset(proc, 0, sizeof proc);
+    memcpy(proc + 0x5ab, "WindowServer", 13);
+    memcpy(proc + 0x5ab + 17, "WindowServer", 13);
+    memcpy(proc + 0x650, "akd", 4);
+    memcpy(proc + 0x650 + 17, "akd", 4);
+    check("the next allocation's routed name is not this process's",
+          hv_legacy_vmm_find_offset(proc, HV_LEGACY_PROC_SCAN), 0);
+    check("graphics keeps the true VMM answer with a routed neighbor",
+          hv_legacy_vmm_process_at(proc, HV_LEGACY_PROC_SCAN, 0x5ab, &name), 0);
+    check("the wider read would have found the neighbor", hv_legacy_vmm_find_offset(proc, sizeof proc), 0x650);
     /* An offset no measured kernel has: the scan finds it, so a new release needs no table entry. */
     memset(proc, 0, sizeof proc);
     memcpy(proc + 0x440, "akd", 4);

@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The account hook reads one process's name, and the guest gets its true VMM answer again
+- The account-compatibility hook (`hv_legacy_vmm`) read 0x1000 bytes from the calling process's
+  `proc_t` to find the name fields. That reached the next allocation in the proc zone, and the
+  scan accepted any routed name pair in it: a caller whose `command_t` and full name did not
+  agree at the cached offset found the next process's name (a routed one, such as `akd` or
+  `securityd`), cached that offset, and got 0 — so processes that are not iCloud-related read
+  `kern.hv_vmm_present` = 0 too, which is what broke macOS (they used to read 1). The live
+  read is now one `proc_t` (0x600 bytes: the highest measured `command_t` offset, 0x5cc, plus
+  its 17 + 33 bytes of name fields), so only the caller's own pair can match. The 27.3 layout
+  (`command_t` at 0x5ab, full name at 0x5bc) is covered and tested. The `sysctl` tool is no
+  longer routed by the policy either (it is the checker, not an Apple account service), so
+  `sysctl kern.hv_vmm_present` shows the guest's true answer again (`host/legacy_vmm.c`,
+  `host/legacy_vmm.h`, `host/legacy_vmm_policy.c`, `tests/test_legacy_vmm.c`).
+- `tests/test_legacy_vmm.c` checks the 27.3 layout and that a routed name in the next
+  allocation is not taken for the caller's; `test_legacy_vmm` passes (all checks), and
+  `host/legacy_vmm.c` compiles for the host and as the iOS arm64 object. Not booted in a
+  guest here: the next `henge.log`'s `account compatibility: ... reads VMM=` lines say whether
+  a non-routed caller reads 1 and an account one 0.
+
 ### The code-cache ring keeps the segments the guest is running, and a replayed block chains again
 - The ring took back the oldest segment outright (`hv_jit_evict_next`), so the scheduler's hot blocks,
   translated at boot, came round and out every lap while they still ran: a macOS 27 boot fills the
@@ -136,6 +155,11 @@ Every change keeps its original author in the git history.
   (`devices/vtdec_wire.c`, `devices/vtdec_decode.c`, `tests/test_vtdec.c`, `docs/architecture.md`).
   `test_vtdec` checks the clamp (all pass on the build Mac), `test_devices` passes (520
   checks), and the iOS arm64 objects of the three files compile.
+- The run of 5d47d40 (macOS 27.3, iPad16,3) did not reach the video decoder: the guest panicked
+  first (`opendirectoryd`, AppleS8000AES, `pc` 0xfffffe001281bb48, `far` 0xfffffe2305d94001) and
+  its `vtdec: end` line has 0 requests answered and 0 frames decoded. The panic's new
+  Probabilistic GZAlloc report names the access as a read 2 bytes past a 128-byte
+  `kalloc.type.var2.128` element, so the clamp is still untested.
 - `test_vtdec` (all pass on the build Mac, whose VideoToolbox encoder cannot open, so the
   hardware round trip is skipped there) and `test_devices` (520 checks) pass; the iOS arm64
   objects of the three files compile. Not run on the iPad: the next log's failed frames are what
@@ -150,15 +174,15 @@ Every change keeps its original author in the git history.
   0.25 s → 0.18 s, and the bounce is `.easeOut` (0.12 s give, 0.22 s rise) instead of springs
   (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
 
-### The SMBIOS identity is shown in the Mac's settings as text fields that take an edit
+### The SMBIOS identity is shown in the About This Mac card as labelled text fields that take an edit
 - The identity the guest is given — its serial, board serial (MLB), model number, UUID and MAC,
   generated from the machine identifier (or the software identity, when one is stored) — was only
   ever printed to the log: the Mac's settings could not show the generated values and had no way to
-  set one by hand except the serial. The About This Mac card now carries a Machine Identity card
-  with a text field for each: it shows the value the Mac will report (the change, or the generated
-  identity) and takes an edit cut to the engine's own slot — serial 12, board serial 17, model
-  number 11, UUID 36, MAC 17 — and Revert clears every change (`ios/Henge/MacSettingsView.swift`,
-  `ios/Henge/Machines.swift`).
+  set one by hand except the serial. The About This Mac card, beside the model picker, now carries a
+  labelled text field for each: its label and the value the Mac will report (the change, or the
+  generated identity) — an edit cut to the engine's own slot (serial 12, board serial 17, model
+  number 11, UUID 36, MAC 17) — and Revert clears every change
+  (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Machines.swift`).
 - `devices/platform.c` (`hv_platform_generated`), `host/vm.c` (`parse_uuid`, the identity
   overrides in `hv_vm_create`), `ios/Henge/Native/henge-vm.c` (`henge_vm_machine_identity` reads
   the generated identity, `henge_vm_set_machine_identity` takes the changes).
@@ -354,23 +378,26 @@ Every change keeps its original author in the git history.
 ### A Mac's start gives and the zoom picks up from it, and a close lands on the hero it left
 - Starting a Mac showed the flying preview standing still at the hero for 120 ms, then scaling to the
   screen over 0.32 s — no welcome at all. It now begins with a bounce: the preview takes the hero's own
-  size (no jump at the tap), gives inward to 86% — inside the hero's frame, never over it — and the
-  zoom picks up from the bottom of it: the rise back to full runs with the start of the scale up, the
-  bounce half a second in all (0.15 + 0.35 s, `zoomBounce`), the page fading out behind it. A rise back
-  to full on its own before the zoom began read as a bounce, a pause at normal size, and only then the
-  scale up — two movements, not one. The first pass started it already scaled down at 86% and let a
-  bouncy spring carry it over the hero's size and back for two seconds; the bounce was outside and too
-  long.
+  size (no jump at the tap), gives inward to 93% — half as deep as the 86% it was, inside the hero's
+  frame, never over it — and the zoom picks up from the bottom of it: the rise back to full runs with
+  the start of the scale up, the bounce a third of a second in all (0.12 + 0.22 s, `zoomBounce`), the
+  page fading out behind it. A rise back to full on its own before the zoom began read as a bounce, a
+  pause at normal size, and only then the scale up — two movements, not one. The first pass started it
+  already scaled down at 86% and let a bouncy spring carry it over the hero's size and back for two
+  seconds; the bounce was outside and too long.
 - Closing a session scaled the preview home over 0.32 s and simply cleared it. It now shrinks home over
-  half a second while the page fades back in, then gives the same inward bounce — down to 86% and back
-  to full in half a second (0.15 + 0.35 s) — and the overlay clears, the hero picture taking its place
-  at the same size the frame after. The hero's slot keeps reporting its rectangle with no picture in it
-  too: the landing lands on where the hero is at the close, not where it was when the start left — a
-  page re-laid or the window resized through the session landed the picture beside the slot. A spring
-  to zero there was cut off mid-flight at about a tenth of its size when the overlay cleared, and
-  clamped at the floor it jiggled. The zoom's own curves (the frame, its travelling screen corner, the
-  blur and the black) all run over the same 0.5 s, so nothing snaps into place
-  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
+  a third of a second while the page fades back in, then gives the same inward bounce — down to 93%
+  and back to full in a third of a second (0.12 + 0.22 s) — and the overlay clears, the hero picture
+  taking its place at the same size the frame after. The hero's slot keeps reporting its rectangle with
+  no picture in it too: the landing lands on where the hero is at the close, not where it was when the
+  start left — a page re-laid or the window resized through the session landed the picture beside the
+  slot. A spring to zero there was cut off mid-flight at about a tenth of its size when the overlay
+  cleared, and clamped at the floor it jiggled. The whole flight is faster and on eases, with no blur:
+  the zoom 0.32 s (was 0.5), the page's fade 0.08 s later (was 0.12), the wash 0.18 s (was 0.25), the
+  bounce `.easeOut` (was springs), the zoom's picture and the session's swap transition both plain
+  fades — a 20-point blur in dark mode and a 16-point one (`MacSwapBlur`, now `MacSwapFade`) smeared
+  the picture in its last frames. So nothing snaps into place
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
 
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
 - The pictures flying between a row and the hero carried a bezel whose band was measured off the

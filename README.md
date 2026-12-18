@@ -85,10 +85,11 @@ device build also compiles from a fresh clone: until the optional prebuilt libra
 are fetched, a device build has stand-ins for the guest network, the installer and
 on-device pairing.
 
-For a complete device build, Henge takes on-device pairing, libslirp and glib from a built
-[Husk](https://github.com/Leviidev/Husk) checkout at `~/Documents/Coding/Husk` (set `HUSK`
-to use another path). StikJIT is vendored in `ios/vendor/StikJIT`. Building an IPA needs
-`xcodegen`:
+For a complete device build, `ios/scripts/fetch_deps.sh` builds on-device pairing, libslirp
+and glib straight inside Henge into `ios/deps` from their upstream sources (no Husk
+checkout is needed). It needs `meson`, `ninja`, `pkg-config` and `rustup` with the
+`aarch64-apple-ios` target; StikJIT is vendored in `ios/vendor/StikJIT`. Building an IPA
+needs `xcodegen`:
 
 ```bash
 ios/scripts/fetch_deps.sh

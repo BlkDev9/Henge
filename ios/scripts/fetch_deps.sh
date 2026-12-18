@@ -1,22 +1,222 @@
-#!/bin/zsh
-# Copies the prebuilt iOS pieces Henge links into ios/deps (not in git):
-#   libhusk_rppairing.a   on-device pairing (Husk's src/rppairing-ios, scripts/build_rppairing_ios.sh)
-#   libslirp, glib, intl, pcre2 (arm64 iOS static libraries, Husk's scripts/build_ios.sh)
-#   libslirp's headers, so the engine builds without pointing IOS_DEPS at Husk
-# StikJIT lives in ios/vendor/StikJIT and needs no checkout. A clone builds and
-# runs without ios/deps (without guest networking, the installer and built-in
-# pairing); this is only for a complete device build.
-set -e
-HUSK=${HUSK:-$HOME/Documents/Coding/Husk}
-DEPS="$(cd "$(dirname "$0")/.." && pwd)/deps"
-if [ ! -d "$HUSK" ]; then
-    echo "Husk not found at $HUSK (set HUSK to a built checkout; see ios/README.md)" >&2
+#!/bin/bash
+# Builds the prebuilt iOS pieces Henge links into ios/deps (not in git):
+#   libhusk_rppairing.a   on-device pairing (ios/rppairing-ios, a Rust crate)
+#   libslirp, libglib-2.0, libintl, libpcre2-8 (arm64 iOS static libraries)
+#   libslirp's headers, so the engine builds with ios/deps as IOS_DEPS
+# Nothing is taken from a Husk checkout: libffi, glib and libslirp are fetched
+# from their upstream releases into build/ios-deps and cross-compiled here for
+# arm64 iOS (glib's meson subprojects also build pcre2 and intl), with Henge's
+# libslirp patch (ios/scripts/patches/libslirp-v4.9.1.patch), and the pairing
+# crate builds with cargo. StikJIT lives in ios/vendor/StikJIT. Needs Xcode,
+# meson, ninja, pkg-config, rustup with the aarch64-apple-ios target, and
+# python3. A fresh clone builds and runs without ios/deps (without guest
+# networking, the installer and built-in pairing); this is only for a complete
+# device build.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DEPS="$ROOT/ios/deps"
+BUILD="$ROOT/build/ios-deps"
+DL="$BUILD/sources"
+SRC="$BUILD/src"
+PREFIX="$BUILD/sysroot"
+LOGS="$BUILD/logs"
+PATCHES="$ROOT/ios/scripts/patches"
+mkdir -p "$DEPS/lib" "$DEPS/include/slirp" "$DL" "$SRC" "$PREFIX" "$LOGS"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+ARCH=arm64
+SDK=iphoneos
+SDKMINVER="${SDKMINVER:-17.0}"
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+
+# Versions known to cross-compile for arm64-apple-ios (the same pins Husk uses).
+FFI_URL="https://github.com/libffi/libffi/releases/download/v3.5.0/libffi-3.5.0.tar.gz"
+GLIB_URL="https://download.gnome.org/sources/glib/2.83/glib-2.83.0.tar.xz"
+SLIRP_URL="https://github.com/utmapp/libslirp/releases/download/v4.9.1-release-mirror/libslirp-v4.9.1.tar.gz"
+
+fail() {
+    echo "==> $1 failed (see $2)" >&2
+    tail -60 "$2" >&2 || true
     exit 1
-fi
-mkdir -p "$DEPS/lib" "$DEPS/include/slirp"
-cp "$HUSK/build/ios-arm64/lib/libhusk_rppairing.a" "$DEPS/lib/"
-for l in libslirp libglib-2.0 libintl libpcre2-8; do
-    cp "$HUSK/build/ios-arm64/sysroot/lib/$l.a" "$DEPS/lib/"
+}
+
+fetch() {
+    local url="$1" file
+    file="$DL/$(basename "$url")"
+    if [ -s "$file" ]; then echo "[skip] $(basename "$file")"; return 0; fi
+    echo "[get ] $(basename "$file")"
+    curl -fL --retry 3 --retry-delay 5 -o "$file.part" "$url" || {
+        echo "==> could not download $url" >&2
+        exit 1
+    }
+    mv "$file.part" "$file"
+}
+
+unpack() { # name url
+    local name="$1" url="$2" file
+    file="$DL/$(basename "$url")"
+    if [ -d "$SRC/$name" ]; then echo "[skip] unpack $name"; return 0; fi
+    echo "[tar ] $(basename "$url")"
+    tar -xf "$file" -C "$SRC"
+    [ -d "$SRC/$name" ] || {
+        echo "==> $(basename "$url") did not unpack to $SRC/$name" >&2
+        exit 1
+    }
+}
+
+for tool in meson ninja pkg-config cargo rustup; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "==> $tool is needed: brew install meson ninja pkg-config; rustup from https://rustup.rs" >&2
+        exit 1
+    }
 done
-cp "$HUSK"/build/ios-arm64/sysroot/include/slirp/*.h "$DEPS/include/slirp/"
+rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-ios || rustup target add aarch64-apple-ios
+
+fetch "$FFI_URL"
+fetch "$GLIB_URL"
+fetch "$SLIRP_URL"
+unpack libffi-3.5.0 "$FFI_URL"
+unpack glib-2.83.0 "$GLIB_URL"
+unpack libslirp-v4.9.1 "$SLIRP_URL"
+
+# ---------------------------------------------------------------- cross env
+unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET
+SDKROOT="$(xcrun --sdk $SDK --show-sdk-path)"
+CFLAGS_TARGET="-target $ARCH-apple-ios$SDKMINVER"
+
+export CC="$(xcrun --sdk $SDK --find clang) $CFLAGS_TARGET"
+export CXX="$(xcrun --sdk $SDK --find clang++) $CFLAGS_TARGET"
+export OBJCC="$(xcrun --sdk $SDK --find clang)"
+export AR="$(xcrun --sdk $SDK --find ar)"
+export NM="$(xcrun --sdk $SDK --find nm)"
+export RANLIB="$(xcrun --sdk $SDK --find ranlib)"
+export STRIP="$(xcrun --sdk $SDK --find strip)"
+export LD="$(xcrun --sdk $SDK --find ld)"
+
+export CFLAGS="-arch $ARCH -isysroot $SDKROOT -I$PREFIX/include $CFLAGS_TARGET -O2"
+export CXXFLAGS="$CFLAGS"
+export CPPFLAGS="-arch $ARCH -isysroot $SDKROOT -I$PREFIX/include $CFLAGS_TARGET"
+export OBJCFLAGS="$CFLAGS"
+export LDFLAGS="-arch $ARCH -isysroot $SDKROOT -L$PREFIX/lib $CFLAGS_TARGET"
+
+# Cross pkg-config: look ONLY in our sysroot so host Homebrew libraries can
+# never leak into an iOS link.
+export PKG_CONFIG="$(command -v pkg-config)"
+export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+unset PKG_CONFIG_PATH
+
+meson_quote() { echo "'$(echo $* | sed "s/ /','/g")'"; }
+
+gen_cross() {
+    local cross="$1" system="$2"
+    cat > "$cross" <<EOF
+# Automatically generated by Henge's fetch_deps.sh - do not edit
+[properties]
+needs_exe_wrapper = true
+[built-in options]
+c_args = [$(meson_quote $CFLAGS)]
+cpp_args = [$(meson_quote $CXXFLAGS)]
+objc_args = [$(meson_quote $OBJCFLAGS)]
+objcpp_args = [$(meson_quote $OBJCFLAGS)]
+c_link_args = [$(meson_quote $LDFLAGS)]
+cpp_link_args = [$(meson_quote $LDFLAGS)]
+objc_link_args = [$(meson_quote $LDFLAGS)]
+objcpp_link_args = [$(meson_quote $LDFLAGS)]
+[binaries]
+c = [$(meson_quote $CC)]
+cpp = [$(meson_quote $CXX)]
+objc = [$(meson_quote $OBJCC)]
+objcpp = [$(meson_quote $OBJCC)]
+ar = ['$AR']
+nm = ['$NM']
+ranlib = ['$RANLIB']
+strip = ['$STRIP', '-x']
+pkg-config = ['$PKG_CONFIG']
+pkgconfig = ['$PKG_CONFIG']
+python = ['$(command -v python3)']
+[host_machine]
+system = '$system'
+EOF
+    if [ "$system" = "darwin" ]; then
+        echo "kernel = 'xnu'" >> "$cross"
+        echo "subsystem = 'ios'" >> "$cross"
+    fi
+    cat >> "$cross" <<EOF
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+}
+
+CROSS_IOS="$BUILD/cross-ios.meson"
+CROSS_DARWIN="$BUILD/cross-darwin.meson"
+gen_cross "$CROSS_IOS" ios
+gen_cross "$CROSS_DARWIN" darwin
+
+# ---------------------------------------------------------------- libffi
+if [ ! -f "$PREFIX/lib/libffi.a" ]; then
+    echo "[build] libffi"
+    ( cd "$SRC/libffi-3.5.0" \
+      && ./configure --host=aarch64-apple-darwin --prefix="$PREFIX" \
+                     --enable-static --disable-shared \
+      && make -j"$NCPU" \
+      && make install ) > "$LOGS/libffi.log" 2>&1 || fail libffi "$LOGS/libffi.log"
+fi
+
+# ---------------------------------------------------------------- glib
+# Its meson subprojects also produce libpcre2-8 and libintl.
+if [ ! -f "$PREFIX/lib/libglib-2.0.a" ] || [ ! -f "$PREFIX/lib/libpcre2-8.a" ] || [ ! -f "$PREFIX/lib/libintl.a" ]; then
+    echo "[build] glib"
+    rm -rf "$SRC/glib-2.83.0/_henge_build"
+    ( cd "$SRC/glib-2.83.0" \
+      && meson setup _henge_build --cross-file "$CROSS_IOS" --prefix="$PREFIX" \
+                --buildtype=release --default-library=static \
+                -Dtests=false -Dnls=disabled -Dintrospection=disabled \
+                -Dselinux=disabled -Dlibmount=disabled -Ddtrace=disabled \
+                -Dman-pages=disabled -Dglib_debug=disabled -Dxattr=false \
+      && meson compile -C _henge_build -j "$NCPU" \
+      && meson install -C _henge_build ) > "$LOGS/glib.log" 2>&1 || fail glib "$LOGS/glib.log"
+fi
+
+# ---------------------------------------------------------------- libslirp
+if [ ! -f "$PREFIX/lib/libslirp.a" ]; then
+    if [ ! -f "$SRC/libslirp-v4.9.1/.henge-patched" ]; then
+        echo "[patch] libslirp"
+        ( cd "$SRC/libslirp-v4.9.1" && patch -p1 -N -r - < "$PATCHES/libslirp-v4.9.1.patch" ) \
+            > "$LOGS/libslirp-patch.log" 2>&1 || fail libslirp-patch "$LOGS/libslirp-patch.log"
+        touch "$SRC/libslirp-v4.9.1/.henge-patched"
+    fi
+    echo "[build] libslirp"
+    rm -rf "$SRC/libslirp-v4.9.1/_henge_build"
+    ( cd "$SRC/libslirp-v4.9.1" \
+      && meson setup _henge_build --cross-file "$CROSS_DARWIN" --prefix="$PREFIX" \
+                --buildtype=release --default-library=static \
+      && meson compile -C _henge_build -j "$NCPU" \
+      && meson install -C _henge_build ) > "$LOGS/libslirp.log" 2>&1 || fail libslirp "$LOGS/libslirp.log"
+fi
+
+# ---------------------------------------------------------------- on-device pairing
+RPP="$BUILD/cargo-target/aarch64-apple-ios/release/libhusk_rppairing.a"
+if [ ! -f "$RPP" ]; then
+    echo "[build] rppairing"
+    (
+        # Cargo's ring/cc build picks its own iOS clang flags; keep the
+        # cross-build CFLAGS above out of it.
+        unset CC CXX OBJCC CFLAGS CXXFLAGS CPPFLAGS LDFLAGS OBJCFLAGS SDKROOT PKG_CONFIG_LIBDIR PKG_CONFIG_PATH PKG_CONFIG
+        cd "$ROOT/ios/rppairing-ios"
+        export IPHONEOS_DEPLOYMENT_TARGET="$SDKMINVER"
+        export CARGO_TARGET_DIR="$BUILD/cargo-target"
+        cargo build --release --locked --target aarch64-apple-ios
+    ) > "$LOGS/rppairing.log" 2>&1 || fail rppairing "$LOGS/rppairing.log"
+fi
+
+# ---------------------------------------------------------------- into ios/deps
+for l in libslirp libglib-2.0 libintl libpcre2-8; do
+    [ -f "$PREFIX/lib/$l.a" ] || { echo "==> missing $PREFIX/lib/$l.a" >&2; exit 1; }
+    cp "$PREFIX/lib/$l.a" "$DEPS/lib/"
+done
+[ -f "$RPP" ] || { echo "==> missing $RPP" >&2; exit 1; }
+cp "$RPP" "$DEPS/lib/libhusk_rppairing.a"
+cp "$PREFIX"/include/slirp/*.h "$DEPS/include/slirp/"
 echo "deps in $DEPS"

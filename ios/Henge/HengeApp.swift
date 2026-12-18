@@ -59,7 +59,7 @@ struct RootView: View {
     /// faded out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
-    /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame),
+    /// The preview's own bounce: it gives inward (1 → 0.93 → 1, inside the hero's frame),
     /// never over 1 — the bounce scales inside, not outside. A start gives first and the
     /// zoom picks up from the bottom of it, the rise back running with the scale up; a
     /// close gives after the zoom has shrunk home. 1 at rest.
@@ -326,11 +326,11 @@ struct RootView: View {
             }
             try? await Task.sleep(nanoseconds: 320_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The close's bounce: the preview gives inward — an ease carries it down to 86%
+            // The close's bounce: the preview gives inward — an ease carries it down to 93%
             // and another brings it back to full, inside the hero's frame, in a third of a
             // second (0.12 + 0.22), never shrunk to nothing — then the overlay clears
             // and the hero picture takes its place at the same size the frame after.
-            withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.86 }
+            withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.93 }
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard bootZoom?.id == mac.id else { return }
             withAnimation(.easeOut(duration: 0.22)) { zoomBounce = 1 }
@@ -369,15 +369,15 @@ struct RootView: View {
             return
         }
         // The copy takes the hero's place in the same frame it is asked for, at the hero's
-        // own size — no jump — then gives inward: an ease carries it down to 86% inside
+        // own size — no jump — then gives inward: an ease carries it down to 93% inside
         // the hero's frame, and the zoom picks up from the bottom of it — the bounce's
         // rise to full (0.22 s) runs with the start of the scale up (0.32 s), while the
         // page fades out and settles smaller behind. The bounce is a third of a second in
-        // all (0.12 + 0.22); one movement start to finish, with no pause at 86% and
+        // all (0.12 + 0.22); one movement start to finish, with no pause at 93% and
         // none at full size.
         zoomBounce = 1
         bootZoom = mac
-        withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.86 }
+        withAnimation(.easeOut(duration: 0.12)) { zoomBounce = 0.93 }
         Task { @MainActor in
             // The give takes 0.12 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
@@ -473,7 +473,7 @@ struct RootView: View {
                                    endCorner: Device.screenCornerRadius,
                                    band: band, innerCorner: innerCorner, grow: grow,
                                    glow: DeskGlow.shared.color(for: bootZoom)))
-                // The bounce: the preview gives inward (1 → 0.86 → 1) inside the hero's
+                // The bounce: the preview gives inward (1 → 0.93 → 1) inside the hero's
                 // frame — never over 1, never scaled outside it — and its rise runs with
                 // the zoom: a start's scale up picks up from the bottom of the give, a
                 // close's gives after the zoom has shrunk home. Scaled about the

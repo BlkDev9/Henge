@@ -30,7 +30,6 @@ struct MacSettingsView: View {
                 memorySection
                 processorsSection
                 aboutSection
-                identitySection
                 screenSection
                 unlockSection
                 storageSection
@@ -160,23 +159,11 @@ struct MacSettingsView: View {
                 }
                 Text(identitySummary)
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
-            }
-            .padding(17)
-            .deskCard()
-        }
-    }
-
-    /// The Machine Identity card: the SMBIOS data the guest reports — its serial, board serial,
-    /// model number, UUID and MAC — each showing the value the Mac will report (the one changed here,
-    /// or the one its machine identifier makes) and taking an edit. A field put back to the generated
-    /// value clears the change, and Revert clears every change. Each field is limited to the engine's
-    /// own slot: the serial 12, the board serial 17, the model number 11, the UUID 36, the MAC 17.
-    private var identitySection: some View {
-        VStack(spacing: 0) {
-            DeskHeading("Machine Identity", symbol: "person.text.rectangle")
-            VStack(alignment: .leading, spacing: 12) {
+                // The SMBIOS identity the guest reports, in this same card: each field shows what
+                // the Mac will report (the value changed here, or the one its machine identifier
+                // makes) and takes an edit, cut to the engine's own slot.
                 identityField("Serial", mac.serial, generated.serial, limit: 12) { mac.serial = $0 }
-                identityField("Board serial", mac.boardSerial, generated.boardSerial, limit: 17) { mac.boardSerial = $0 }
+                identityField("Board serial (MLB)", mac.boardSerial, generated.boardSerial, limit: 17) { mac.boardSerial = $0 }
                 identityField("Model number", mac.modelNumber, generated.modelNumber, limit: 11) { mac.modelNumber = $0 }
                 identityField("UUID", mac.uuid, generated.uuid, limit: 36) { mac.uuid = $0 }
                 identityField("MAC address", mac.macAddress, generated.mac, limit: 17) { mac.macAddress = $0 }
@@ -189,29 +176,31 @@ struct MacSettingsView: View {
                     save()
                 }
                 .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
-                Text("The SMBIOS identity the guest reports, generated from this Mac's machine identifier and changed here by hand. A field left at the generated value, or Revert, clears the change. Applies the next time this Mac starts.")
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)
             .deskCard()
         }
     }
 
-    /// One SMBIOS field: the value the Mac reports (the change, or the generated value), edited into
-    /// `change` and cut to the engine's slot `limit`. Typed as the Mac reports it (upper case) and
-    /// saved with the keyboard dismissed, as the Name field is.
+    /// One SMBIOS field of the About This Mac card: its label and the value the Mac reports (the
+    /// change, or the generated value). Edited into `change` and cut to the engine's slot `limit`,
+    /// typed as the Mac reports it (upper case) and saved with the keyboard dismissed, as the Name
+    /// field is.
     private func identityField(_ title: String, _ change: String?, _ generated: String, limit: Int,
                                 _ set: @escaping (String?) -> Void) -> some View {
-        TextField(title, text: Binding(get: { change ?? generated }, set: { text in
-            let cut = String(text.prefix(limit)).uppercased()
-            set(cut == generated ? nil : cut)
-            save()
-        }))
-        .font(.system(size: 16)).autocorrectionDisabled().textInputAutocapitalization(.characters)
-        .submitLabel(.done).onSubmit(save)
-        .padding(.horizontal, 17)
-        .padding(.vertical, 14)
-        .deskCard()
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 15, weight: .semibold))
+            TextField(title, text: Binding(get: { change ?? generated }, set: { text in
+                let cut = String(text.prefix(limit)).uppercased()
+                set(cut == generated ? nil : cut)
+                save()
+            }))
+            .font(.system(size: 16)).autocorrectionDisabled().textInputAutocapitalization(.characters)
+            .submitLabel(.done).onSubmit(save)
+            .padding(.horizontal, 17)
+            .padding(.vertical, 12)
+            .deskCard()
+        }
     }
 
     /// The Screen card.
