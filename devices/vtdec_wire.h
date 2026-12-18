@@ -234,6 +234,12 @@ uint32_t hv_vtdec_build_dfub(uint8_t *buf, uint32_t cap, const uint8_t *session_
 /* The bare `rels` box that tells the guest these surfaces are the host's no longer. */
 uint32_t hv_vtdec_build_rels(uint8_t *buf, uint32_t cap, const uint64_t *ids, uint32_t n);
 
+/* The Annex B access unit of a session's stored sample buffer: the parameter sets of the
+   format description's record (hvcC's VPS, SPS, PPS; avcC's SPS, PPS), then the sample's NAL
+   units, each after a start code. Its length, or 0 when the sample has no access unit. Caller
+   frees the result. */
+uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out);
+
 /* The guest's answer to a host request (`VT_FLAG_REPLY_TO_HOST`): 1 handled, 0 not ours. Its
    statuses: *status set from `,err` (0 when absent). */
 int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status);

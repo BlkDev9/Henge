@@ -47,6 +47,9 @@ static void session_clear(HvVtdec *d, int i) {
     free(d->sessions[i].fd);
     d->sessions[i].fd = NULL;
     d->sessions[i].fd_len = 0;
+    free(d->sessions[i].sbf);
+    d->sessions[i].sbf = NULL;
+    d->sessions[i].sbf_len = 0;
     memset(&d->sessions[i], 0, sizeof d->sessions[i]);
 }
 
@@ -920,6 +923,9 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
         } else {
             free(d->sessions[si].fd);
+            free(d->sessions[si].sbf);
+            d->sessions[si].sbf = NULL;
+            d->sessions[si].sbf_len = 0;
             d->sessions[si].fd = malloc(fd_len);
             if (d->sessions[si].fd) {
                 memcpy(d->sessions[si].fd, fds, fd_len);
@@ -952,18 +958,21 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 /* dfrm: a sample to decode. With no decoder started it is answered NO_DECODER and nothing else
    happens, as the reference host answers one. With one started (HV_VTDEC_SESSIONS=2) the host asks
    the guest for an output buffer (`Dbuf`) and answers at once; the frame is emitted when the guest
-   answers, with no picture in it: this milestone asks how a surface is lent, it decodes nothing
-   into it. One buffer a session is asked for, so a guest's lending pool cannot run dry. */
-static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, int have_sample, int32_t *status,
-                       uint8_t *out, uint32_t cap, uint32_t *out_len) {
+   answers. `sbf` is the sample buffer's bytes (the message's `,sbf`, joined from its fragments):
+   this takes ownership of them. One buffer a session is asked for, so a guest's lending pool
+   cannot run dry. */
+static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
+                       int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
     int si = hv_vtdec_session_find(d, m->uuid);
     if (si < 0) {
+        free(sbf);
         *status = HV_VTDEC_SESSION_NOT_FOUND;
         return 0;
     }
     HvVtdecReply r;
     hv_vtdec_reply_begin(&r, m, out, cap);
     if (!d->sessions[si].started) {
+        free(sbf);
         hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_DECODER);
         hv_vtdec_reply_u32(&r, VT_K_INF, 0);
         *out_len = built(&r, status);
@@ -973,12 +982,16 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, int have_sample, int32_t
     (void)hv_vtdec_msg_s64(m, VT_K_FRM, &frm);
     uint32_t dfl = 0;
     (void)hv_vtdec_msg_u32(m, VT_K_DFL, &dfl);
-    if (!have_sample) {
+    if (!sbf || !sbf_len) {
         /* a frame with no sample buffer reads as no message at all: malformed, no reply (the
            reference host counts it unread) */
+        free(sbf);
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
+    free(d->sessions[si].sbf);
+    d->sessions[si].sbf = sbf;
+    d->sessions[si].sbf_len = sbf_len;
     d->sessions[si].frame_id = frm;
     d->sessions[si].info_flags = (dfl & 1) ? 1u : 0u; /* kVTDecodeInfo_Asynchronous */
     uint64_t req = ++d->next_req_id;
@@ -996,6 +1009,139 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, int have_sample, int32_t
     hv_vtdec_reply_u32(&r, VT_K_INF, d->sessions[si].info_flags);
     *out_len = built(&r, status);
     return *out_len != 0;
+}
+
+/* --- the access unit: the sample buffer's length-prefixed NAL units, with the parameter
+   sets of the format description's record (hvcC or avcC), in Annex B (the engine takes
+   Annex B) --- */
+
+static uint32_t be16at(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+
+/* The extension atom `kind` of a stored ImageDescription (`=fds`): its payload and length, or
+   NULL. The extension atoms begin after the 86-byte header, each a big-endian size and type. */
+static const uint8_t *image_extension(const uint8_t *fd, uint32_t len, const char *kind,
+                                      uint32_t *out_len) {
+    if (!fd || len < VT_FD_HEADER_SIZE) return NULL;
+    uint32_t at = VT_FD_HEADER_SIZE;
+    while (len - at >= 8) {
+        uint32_t size = (uint32_t)fd[at] << 24 | (uint32_t)fd[at + 1] << 16 | (uint32_t)fd[at + 2] << 8 |
+                        fd[at + 3];
+        if (size < 8 || size > len - at) return NULL;
+        if (!memcmp(fd + at + 4, kind, 4)) {
+            *out_len = size - 8;
+            return fd + at + 8;
+        }
+        at += size;
+    }
+    return NULL;
+}
+
+/* Appends 00 00 00 01 and the NAL unit. */
+static int annexb_put(uint8_t *out, uint32_t *at, uint32_t cap, const uint8_t *nal, uint32_t len) {
+    if (len > cap - *at || *at + 4 > cap - len) return 0;
+    out[(*at)++] = 0, out[(*at)++] = 0, out[(*at)++] = 0, out[(*at)++] = 1;
+    memcpy(out + *at, nal, len);
+    *at += len;
+    return 1;
+}
+
+/* The data atom (`sdat`) of a sample buffer serialization (the `sbuf` atoms): its payload, a
+   sequence of length-prefixed NAL units, and its length. */
+static const uint8_t *sbuf_data(const uint8_t *sbf, uint32_t len, uint32_t *out_len) {
+    if (!sbf || len < 8 || memcmp(sbf + 4, "sbuf", 4)) return NULL;
+    uint32_t at = 8;
+    while (len - at >= 8) {
+        uint32_t size = (uint32_t)sbf[at] << 24 | (uint32_t)sbf[at + 1] << 16 | (uint32_t)sbf[at + 2] << 8 |
+                        sbf[at + 3];
+        if (size < 8 || size > len - at) return NULL;
+        if (!memcmp(sbf + at + 4, "sdat", 4)) {
+            *out_len = size - 8;
+            return sbf + at + 8;
+        }
+        at += size;
+    }
+    return NULL;
+}
+
+/* Appends `n` NAL units of a record's length-prefixed list at *p: each a `size`-byte length
+   (2 in both records) and its bytes. 1 when all fitted and none was short of the record. */
+static int annexb_list(uint8_t *au, uint32_t *at, uint32_t cap, const uint8_t *rec, uint32_t rec_len,
+                       uint32_t *p, unsigned n, unsigned size) {
+    for (unsigned i = 0; i < n; i++) {
+        if (*p + size > rec_len) return 0;
+        uint32_t nl = 0;
+        for (unsigned k = 0; k < size; k++) nl = nl << 8 | rec[*p + k];
+        *p += size;
+        if (*p + nl > rec_len) nl = rec_len - *p;
+        if (!annexb_put(au, at, cap, rec + *p, nl)) return 0;
+        *p += nl;
+    }
+    return 1;
+}
+
+/* The Annex B access unit of a session's sample buffer: the format description's record
+   (hvcC's VPS, SPS, PPS, or avcC's SPS, PPS) each after a start code, then the sample's NAL
+   units (length-prefixed as the record says: 4 bytes in what the host's own format
+   description writes). Its length, or 0: the sample is malformed, no access unit is in it, or
+   the format description has no record. Caller frees the result. */
+uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out) {
+    *out = NULL;
+    if (!s) return 0;
+    int h264 = s->codec == HV_VTDEC_H264;
+    uint32_t rec_len = 0;
+    const uint8_t *rec = image_extension(s->fd, s->fd_len, h264 ? "avcC" : "hvcC", &rec_len);
+    uint32_t data_len = 0;
+    const uint8_t *data = sbuf_data(s->sbf, s->sbf_len, &data_len);
+    if (!rec || rec_len < (h264 ? 7u : 23u) || !data) return 0;
+    /* hvcC: lengthSizeMinusOne at +21 (the two low bits), numOfArrays at +22, each array a
+       type byte, its NAL count (2 bytes) and its NALs. avcC: lengthSizeMinusOne at +4 (the two
+       low bits), numOfSequenceParameterSets at +5 (the five low bits), the SPS list, then
+       numOfPictureParameterSets (1 byte) and the PPS list. */
+    unsigned len_size = h264 ? (rec[4] & 3) + 1 : (rec[21] & 3) + 1;
+    uint32_t cap = data_len + rec_len + 4096;
+    uint8_t *au = malloc(cap);
+    if (!au) return 0;
+    uint32_t at = 0, p;
+    if (h264) {
+        p = 5;
+        unsigned nsps = rec[p++] & 0x1f;
+        if (!annexb_list(au, &at, cap, rec, rec_len, &p, nsps, 2) || p >= rec_len) {
+            free(au);
+            return 0;
+        }
+        unsigned npps = rec[p++];
+        if (!annexb_list(au, &at, cap, rec, rec_len, &p, npps, 2)) {
+            free(au);
+            return 0;
+        }
+    } else {
+        p = 23;
+        for (unsigned a = 0, arrays = rec[22]; a < arrays && p + 3 <= rec_len; a++) {
+            unsigned n = (unsigned)be16at(rec + p + 1);
+            p += 3;
+            if (!annexb_list(au, &at, cap, rec, rec_len, &p, n, 2)) {
+                free(au);
+                return 0;
+            }
+        }
+    }
+    for (uint32_t i = 0; i + len_size <= data_len;) {
+        uint32_t nl = 0;
+        for (unsigned k = 0; k < len_size; k++) nl = nl << 8 | data[i + k];
+        i += len_size;
+        if (!nl || i + nl > data_len) break;
+        if (!annexb_put(au, &at, cap, data + i, nl)) {
+            free(au);
+            return 0;
+        }
+        i += nl;
+    }
+    if (!at) {
+        free(au);
+        return 0;
+    }
+    *out = au;
+    return at;
 }
 
 int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *status, uint8_t *out,
@@ -1067,11 +1213,22 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
     case VT_T_DSTA:
         return answer_dsta(d, &m, status, out, cap, out_len);
     case VT_T_DFRM: {
-        /* Whether the frame has a sample buffer is all this reads of it (nothing decodes it
-           yet); its bytes are in the message the device logged, when the decode path comes. */
+        /* The sample buffer's bytes: read whole, joined from its fragments (a 4K frame's is
+           several hundred KiB: 310,086 in the run that settled it). The message's own size
+           bounds it. */
         int found = 0;
-        (void)hv_vtdec_msg_len(&m, VT_K_SBF, VT_T_SBF, &found);
-        return answer_dfrm(d, &m, found, status, out, cap, out_len);
+        uint32_t need = hv_vtdec_msg_len(&m, VT_K_SBF, VT_T_SBF, &found);
+        uint8_t *sbf = NULL;
+        uint32_t got = 0;
+        if (found && need && need < (16u << 20)) {
+            sbf = malloc(need);
+            if (sbf && hv_vtdec_msg_all(&m, VT_K_SBF, VT_T_SBF, sbf, need, &got) != 1) {
+                free(sbf);
+                sbf = NULL;
+                got = 0;
+            }
+        }
+        return answer_dfrm(d, &m, sbf, got, status, out, cap, out_len);
     }
     case VT_T_DSUP:
         return answer_dsup(&m, status, out, cap, out_len);
@@ -1088,6 +1245,8 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
         if (si >= 0) {
             free(d->sessions[si].fd);
             d->sessions[si].fd = NULL, d->sessions[si].fd_len = 0;
+            free(d->sessions[si].sbf);
+            d->sessions[si].sbf = NULL, d->sessions[si].sbf_len = 0;
             d->sessions[si].started = 0;
         }
         return answer_err(&m, HV_VTDEC_NO_ERROR, status, out, cap, out_len);
@@ -1148,16 +1307,78 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         }
         int64_t frame = d->sessions[si].frame_id;
         uint32_t info = d->sessions[si].info_flags;
+        /* The frame's picture: the host's hardware decoder (devices/vtdec_decode.c) decodes the
+           sample buffer the frame carried into a picture of its own. The guest's buffer has no
+           address on the wire (the Dbuf answer's `subs` atom names the surface by a word of its
+           own — 294 in the run that first lent one — not by where it is), so nothing is written
+           into guest memory yet: the picture stays on the host. A picture the decoder returned
+           is the frame's: it is emitted into the guest's buffer (Demt with no error and the
+           buffer's UUID; the buffer is the frame's now, so nothing is given back). A frame the
+           decoder fails, or no buffer the guest lent, fails (Demt with kVTVideoDecoderBadDataErr,
+           which the guest shows as nothing rather than as a stale frame) and its buffer is named
+           unused (Dfub). */
+        int picture = 0;
+        if (has_buf) {
+            uint32_t w = d->sessions[si].width, h = d->sessions[si].height;
+            uint8_t *au = NULL;
+            uint32_t au_len = hv_vtdec_annexb(&d->sessions[si], &au);
+            if (!au_len) {
+                uint32_t sdat = 0;
+                (void)sbuf_data(d->sessions[si].sbf, d->sessions[si].sbf_len, &sdat);
+                hv_vtdec_log(d, "the frame fails: no access unit (sample buffer %u bytes, %u of NAL data, "
+                                "format description %u bytes)",
+                             d->sessions[si].sbf_len, sdat, d->sessions[si].fd_len);
+                d->decode_failed++;
+            } else if (!w || !h || (uint64_t)w * h * 4 > (256u << 20)) {
+                hv_vtdec_log(d, "the frame fails: the stream's %ux%u picture is out of range", w, h);
+                d->decode_failed++;
+            } else {
+                uint8_t *pic = malloc((size_t)w * h * 4);
+                if (!pic) {
+                    hv_vtdec_log(d, "the frame fails: out of memory for a %ux%u picture", w, h);
+                    d->decode_failed++;
+                } else {
+                    char derr[200] = "";
+                    if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, d->sessions[si].codec, au, au_len,
+                                               pic, w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
+                        hv_vtdec_log(d, "the frame fails: %s", derr);
+                        d->decode_failed++;
+                    } else {
+                        picture = 1;
+                        d->decoded++;
+                        /* a picture out of the hardware decoder: its pixels counted (every 101st),
+                           so the log says whether the stream came out — a blank one reads 0 lit */
+                        uint32_t lit = 0, n = 0;
+                        unsigned long long sum = 0;
+                        for (size_t i = 0; i < (size_t)w * h; i += 101) {
+                            const uint8_t *px = pic + i * 4;
+                            if (px[0] | px[1] | px[2]) lit++;
+                            sum += (unsigned long long)px[0] + px[1] + px[2];
+                            n++;
+                        }
+                        hv_vtdec_log(d, "decoded a %ux%u frame from %u bytes of access unit: %u of %u "
+                                        "sampled pixels lit, sum %llu; the picture stays on the host",
+                                     w, h, au_len, lit, n, sum);
+                    }
+                    free(pic);
+                }
+            }
+            free(au);
+        }
+        free(d->sessions[si].sbf);
+        d->sessions[si].sbf = NULL;
+        d->sessions[si].sbf_len = 0;
         uint64_t req = ++d->next_req_id;
         if (!d->next_req_id) d->next_req_id = 1;
         uint8_t demt[512];
         uint32_t n = hv_vtdec_build_demt(demt, sizeof demt, d->sessions[si].uuid, req, frame,
-                                         /* no picture was decoded: the frame fails, which the
-                                            guest shows as nothing rather than as a stale frame.
+                                         /* no picture came out of the decoder: the frame fails, which
+                                            the guest shows as nothing rather than as a stale frame.
                                             A failed frame carries no buffer's UUID. */
-                                         HV_VTDEC_VIDEO_DECODER_BAD_DATA, info, buf_uuid, 0);
+                                         picture ? HV_VTDEC_NO_ERROR : HV_VTDEC_VIDEO_DECODER_BAD_DATA, info,
+                                         buf_uuid, picture);
         if (n) hv_vtdec_send(d, demt, n);
-        if (has_buf) {
+        if (has_buf && !picture) {
             uint8_t dfub[256];
             uint32_t dn = hv_vtdec_build_dfub(dfub, sizeof dfub, d->sessions[si].uuid, buf_uuid, 1);
             if (dn) hv_vtdec_send(d, dfub, dn);

@@ -180,15 +180,20 @@ int main(void) {
         free(bb);
     }
 
-    /* The install script: the sharing helper, started at login, and no menu bar app. The login
-       item runs the helper itself (macOS lists an item under the program it runs, so a shell
-       there is an item called "sh"), and the old shell wrapper is removed. */
+    /* The install script: Guest Tools is an app that opens at login from its own login item --
+       the app in ~/Applications registers itself with SMAppService -- and the LaunchAgent it
+       used to be is booted out and its plist removed rather than written, so General > Login
+       Items lists it under Open at Login and not as a background item. The old shell wrapper
+       is removed too (macOS names a background item under the program it runs, so a shell
+       there was an item called "sh"). */
     s = http("GET", "/.henge/install", NULL, NULL, 0, NULL, 0, &body, &blen);
-    check("install script installs the sharing helper", s == 200 && strstr(body, "/.henge/agent") &&
-                                                              strstr(body, "com.henge.agent") &&
-                                                              strstr(body, "<string>$PROG</string>") &&
-                                                              !strstr(body, "<string>/bin/sh</string>") &&
-                                                              strstr(body, "rm -f \"$W\""));
+    check("install script makes the sharing app a login item", s == 200 && strstr(body, "/.henge/agent") &&
+                                                               strstr(body, "--login-item-enable") &&
+                                                               strstr(body, "APP=\"$HOME/Applications/Henge Sharing Agent.app\"") &&
+                                                               strstr(body, "launchctl bootout \"gui/$(id -u)/com.henge.agent\"") &&
+                                                               !strstr(body, "<key>Label</key><string>com.henge.agent</string>") &&
+                                                               !strstr(body, "<string>/bin/sh</string>") &&
+                                                               strstr(body, "rm -f \"$W\""));
     check("install script removes the menu bar app", s == 200 && strstr(body, "com.henge.helper") &&
                                                              strstr(body, "rm -rf \"$HOME/Applications/Henge Helper.app\"") &&
                                                              !strstr(body, "<string>com.henge.helper</string>"));

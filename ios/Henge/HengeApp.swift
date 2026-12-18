@@ -59,9 +59,9 @@ struct RootView: View {
     /// blurred out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
-    /// The preview's own bounce: a start opens with a bounce-in (0.86 → 1, a spring
-    /// lasting a whole second) before the zoom grows; a close ends with a bounce-out
-    /// (1 → 0) after the zoom has shrunk home. 1 at rest.
+    /// The preview's own bounce: it gives inward (1 → 0.86 → 1, inside the hero's frame,
+    /// over a whole second) — a start before the zoom grows, a close after the zoom has
+    /// shrunk home. Never over 1: the bounce scales inside, not outside. 1 at rest.
     @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
@@ -75,6 +75,13 @@ struct RootView: View {
     /// copy leaves from exactly that rectangle, corner radius and all.
     @State private var previewFrames: [UUID: CGRect] = [:]
     @State private var tab = Tab.macs
+    /// The page the screen shows, and whether it is leaving: a switch fades the page
+    /// leaving to nothing first, and `pageOn` takes the chosen one exactly then — the
+    /// two pages never overlap for the half second a crossfade took, the new page never
+    /// drawn over the one still fading out.
+    @State private var pageOn = Tab.macs
+    @State private var pageLeaving = false
+    @State private var pageSwitch: Task<Void, Never>?
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top
     /// and scrolls up to its title.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -188,6 +195,9 @@ struct RootView: View {
             // these rectangles. Frames are kept for Macs that are off screen.
             for (id, frame) in frames where frame.width > 0 { previewFrames[id] = frame }
         }
+        // The pill's choice switches the page, but not at once: the page leaving fades
+        // to nothing first, and the chosen one arrives the moment it has (`switchPage`).
+        .onChange(of: tab) { _, new in switchPage(to: new) }
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -314,11 +324,15 @@ struct RootView: View {
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The close's bounce-out: the preview bounces away from the hero in a spring
-            // of a whole second, then the overlay clears — the hero picture taking its
-            // place again the frame after.
-            withAnimation(.spring(duration: 1.0, bounce: 0.35)) { zoomBounce = 0 }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // The close's bounce: the preview gives inward — a spring carries it down to
+            // 86% and a plain spring brings it back to full, inside the hero's frame and
+            // over a whole second, never shrunk to nothing — then the overlay clears and
+            // the hero picture takes its place at the same size the frame after.
+            withAnimation(.spring(duration: 0.3, bounce: 0.2)) { zoomBounce = 0.86 }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            withAnimation(.spring(duration: 0.7, bounce: 0)) { zoomBounce = 1 }
+            try? await Task.sleep(nanoseconds: 700_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
@@ -352,15 +366,21 @@ struct RootView: View {
             }
             return
         }
-        // The copy takes the hero's place in the same frame it is asked for; it bounces in
-        // at the hero for a whole second, then scales up over half a second while the page
-        // fades out and settles smaller behind — one movement start to finish.
-        zoomBounce = 0.86
+        // The copy takes the hero's place in the same frame it is asked for, at the hero's
+        // own size — no jump — then gives inward: a spring carries it down to 86% and a
+        // plain spring brings it back to full, inside the hero's frame and over a whole
+        // second; only then does it scale up over half a second while the page fades out
+        // and settles smaller behind — one movement start to finish.
+        zoomBounce = 1
         bootZoom = mac
-        withAnimation(.spring(duration: 1.0, bounce: 0.35)) { zoomBounce = 1 }
+        withAnimation(.spring(duration: 0.3, bounce: 0.2)) { zoomBounce = 0.86 }
         Task { @MainActor in
-            // The bounce-in takes a whole second; the zoom begins once it has settled.
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // The give takes 0.3 s and the rise back 0.7 — the bounce a whole second;
+            // the zoom begins once it has settled.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard bootZoom?.id == mac.id else { return }
+            withAnimation(.spring(duration: 0.7, bounce: 0)) { zoomBounce = 1 }
+            try? await Task.sleep(nanoseconds: 700_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
@@ -458,12 +478,11 @@ struct RootView: View {
                                    endCorner: Device.screenCornerRadius,
                                    band: band, innerCorner: innerCorner, grow: grow,
                                    glow: DeskGlow.shared.color(for: bootZoom)))
-                // The bounce: a start bounces in at the hero (0.86 → 1) over a whole
-                // second before the zoom grows; a close bounces out (1 → 0) over a whole
-                // second after the zoom has shrunk home. Clamped at zero so a spring's
-                // overshoot never flips the picture. Scaled about the picture's centre,
-                // before it is placed.
-                .scaleEffect(max(zoomBounce, 0))
+                // The bounce: the preview gives inward (1 → 0.86 → 1) inside the hero's
+                // frame — never over 1, never scaled outside it — over a whole second: a
+                // start before the zoom grows, a close after the zoom has shrunk home.
+                // Scaled about the picture's centre, before it is placed.
+                .scaleEffect(zoomBounce)
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
@@ -504,7 +523,8 @@ struct RootView: View {
     /// view jiggle between positions before standing still, the title resolving at one
     /// speed while the page settled at another.
     private func page(_ content: some View, _ t: Tab) -> some View {
-        ZStack(alignment: .topLeading) {
+        let on = pageOn == t && !pageLeaving
+        return ZStack(alignment: .topLeading) {
             // The page's colour, edge to edge: outside the scale, so the settle can
             // never bare the window's edge at the bottom.
             Desk.page.ignoresSafeArea()
@@ -517,21 +537,59 @@ struct RootView: View {
                     // of its bounds — so the scaled page always renders the whole slot:
                     // a 0.9 page over a 100% frame left the bottom of the screen empty
                     // until the settle finished. Both are one `Animatable` progress, so
-                    // the rendered size is the slot's at every frame of the spring.
-                    .modifier(PageArrive(t: tab == t ? 1 : 0, size: size))
+                    // the rendered size is the slot's at every frame of the spring. The
+                    // settle follows `pageOn`, not the pill's choice: the page arriving
+                    // is the one the screen has taken, once the one leaving has gone.
+                    .modifier(PageArrive(t: pageOn == t ? 1 : 0, size: size))
             }
         }
-        .opacity(tab == t ? 1 : 0)
-        .allowsHitTesting(tab == t)
-        .accessibilityHidden(tab != t)
-        .animation(reduceMotion ? nil : DeskMotion.arrive, value: tab == t)
+        // The page is on only while it is the one shown and not fading out: `switchPage`
+        // fades the page leaving to nothing first, and the chosen one takes its place
+        // exactly then — the two never overlap, so no page is drawn over another that
+        // is still fading out.
+        .opacity(on ? 1 : 0)
+        .allowsHitTesting(on)
+        .accessibilityHidden(!on)
         .tint(Desk.accentLight)
+    }
+
+    /// Switches the page the pill asked for: the page leaving fades to nothing over
+    /// `easeIn` (0.2 s) first, and the page coming takes the slot exactly when it has
+    /// — the settle (`PageArrive`) and the fade, on the page's own spring — so the view
+    /// change lands as the previous page reached zero, and the new page never appears
+    /// over the one still fading out. Back to the page still on, the leave is called
+    /// off and the page comes back the way it rests. Reduce Motion swaps at once.
+    private func switchPage(to new: Tab) {
+        pageSwitch?.cancel()
+        pageSwitch = nil
+        guard new != pageOn else {
+            if pageLeaving {
+                withAnimation(reduceMotion ? nil : DeskMotion.arrive) { pageLeaving = false }
+            }
+            return
+        }
+        guard !reduceMotion else {
+            pageOn = new
+            pageLeaving = false
+            return
+        }
+        withAnimation(.easeIn(duration: 0.2)) { pageLeaving = true }
+        pageSwitch = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(DeskMotion.arrive) {
+                pageOn = new
+                pageLeaving = false
+            }
+        }
     }
 
     /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
     /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
-    /// that page's navigation bar — the back button with it — so it stands down.
-    private var edgeCovered: Bool { pushed[tab] ?? false }
+    /// that page's navigation bar — the back button with it — so it stands down. Read
+    /// from the page on screen, so the edge stays with the page it belongs to until the
+    /// switch has landed.
+    private var edgeCovered: Bool { pushed[pageOn] ?? false }
 
     /// The scroll edge under the pill: the page's own colour runs from 80% at the very top
     /// to nothing at the edge's bottom, so content sliding under the pill dissolves into
@@ -890,14 +948,12 @@ private struct TabPill: View {
                     // bigger. One height for every label makes every capsule the same size.
                     .frame(height: 20)
                     // A pointer over the pill lifts the whole label — symbol and words
-                    // alike — a step, and a finger on it does the same; the pointer or the
-                    // finger leaves, the label comes back down. Any of the three answers,
-                    // chosen or not: the hover is the pointer's own (`onHover`), and the
-                    // press the pill's own hand (`TabPillPress`), never only the chosen
-                    // pill and never waiting on the bar's hand.
-                    .scaleEffect(pressing == t || hovered == t ? 1.12 : 1)
-                    .animation(reduceMotion ? nil : DeskMotion.press,
-                               value: pressing == t || hovered == t)
+                    // alike — a step, and the pointer leaving lets it back down. Any of the
+                    // three answers, chosen or not: the hover is the pointer's own
+                    // (`onContinuousHover`, on every pill), and the label is the one that
+                    // moves — never only the chosen pill, and never on a finger's press.
+                    .scaleEffect(hovered == t ? 1.12 : 1)
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
                     // Every label is the dim ink: the chosen one's accent is drawn by the copy
                     // under the highlight alone (see the overlay below), so no pill keeps its
                     // accent once the slab has left it.
@@ -914,13 +970,13 @@ private struct TabPill: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
-                .modifier(TabPillPress(tab: t, pressing: $pressing))
-                .onHover { over in
-                    if over {
-                        hovered = t
-                    } else if hovered == t {
-                        hovered = nil
+                .buttonStyle(TabPillButtonStyle(tab: t, pressing: $pressing))
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active:
+                        if hovered != t { hovered = t }
+                    case .ended:
+                        if hovered == t { hovered = nil }
                     }
                 }
                 .accessibilityAddTraits(tab == t ? .isSelected : [])
@@ -996,11 +1052,10 @@ private struct TabPill: View {
                     }
                     .frame(height: 20)
                     // The accent copy rides the same lift as the label underneath — the
-                    // symbol and the words alike, under the pointer or the finger — or the
-                    // two copies would come apart over the slab.
-                    .scaleEffect(pressing == t || hovered == t ? 1.12 : 1)
-                    .animation(reduceMotion ? nil : DeskMotion.press,
-                               value: pressing == t || hovered == t)
+                    // symbol and the words alike, under the pointer — or the two copies
+                    // would come apart over the slab.
+                    .scaleEffect(hovered == t ? 1.12 : 1)
+                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
                     .foregroundStyle(accentLight ?? Desk.accentLight)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 6)
@@ -1147,26 +1202,24 @@ private struct TabPill: View {
     }
 }
 
-/// A pill's own hand, handed to the bar: the finger landing on the pill sets the press
-/// the moment it lands, and lifting it lets go — for any of the three pills, chosen or not.
-/// The bar's own gesture only hears the hand once it has carried the finger; this answers
-/// the press itself, so the label lifts on the way down and comes back on the lift. The
-/// pointer's hover is the pill's own (`onHover`); the drag is simultaneous with the
-/// button's tap, so the click still answers as it always did.
-private struct TabPillPress: ViewModifier {
+/// A pill's own press, handed to the bar: the button knows the press the moment the
+/// finger lands on it — the same immediate state the minimized rows answer with — where
+/// the bar's simultaneous gesture waited on the buttons, a second, before it heard the
+/// hand. True at touch-down, false on the lift or as the finger leaves the pill. It only
+/// lifts the bar: the label's own lift is the pointer's hover (`onContinuousHover`).
+private struct TabPillButtonStyle: ButtonStyle {
     let tab: RootView.Tab
     @Binding var pressing: RootView.Tab?
 
-    func body(content: Content) -> some View {
-        content.simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if pressing != tab { pressing = tab }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed, initial: true) { _, down in
+                if down {
+                    pressing = tab
+                } else if pressing == tab {
+                    pressing = nil
                 }
-                .onEnded { _ in
-                    if pressing == tab { pressing = nil }
-                }
-        )
+            }
     }
 }
 

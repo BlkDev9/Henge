@@ -315,8 +315,10 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
         if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
             qos = hv_guest_qos(policy, base_pri);
         /* The login screen's password field is SecurityAgent's window (Authorization
-           Services' login-window agent), so a sample naming it is the login screen up.
-           It sleeps between key presses and can be missed while it runs, so
+           Services' login-window agent): a sign the login window is open. It is already
+           there over the boot's Apple logo, so the latch is not the moment to ask —
+           SessionView's biometricUnlock waits for the login window's own picture. It
+           sleeps between key presses and can be missed while it runs, so
            hv_proc_sample_all also finds it on the process list (proc_scan.c). */
         if (!strncmp(name, "SecurityAgent", sizeof "SecurityAgent" - 1) &&
             !__atomic_exchange_n(&cpu->m->login_screen_seen, 1, __ATOMIC_RELAXED))

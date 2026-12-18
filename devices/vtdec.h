@@ -34,13 +34,36 @@
    the 4-byte status slot little-endian (the protocol's other integers are big-endian; the log says
    whether the guest took the answer). HV_VTDEC_LIST makes decs and dcap name the decoders the host
    decodes; it is on by default (HV_VTDEC_LIST=0 turns it off). HV_VTDEC_SESSIONS says what a
-   decoder create does: 0 (default) refuses it, so the guest keeps its software path and nothing of
-   a session is ever sent; 1 opens it and refuses the stream's format description (`dsta`), which
-   is the run that captures a whole format description and still leaves the Mac decoding in
-   software; 2 also accepts the format description, asks the guest for output buffers (`Dbuf`) and
-   drops every frame, which is the run that shows how a surface is lent — no picture is decoded and
-   no guest memory written. The host's hardware decoder is devices/vtdec_decode.c
-   (tests/test_vtdec.c). */
+   decoder create does, and the session decodes by default (2): 0 refuses it, so the guest keeps
+   its software path and nothing of a session is ever sent; 1 opens it and refuses the stream's
+   format description (`dsta`), which is the run that captures a whole format description and
+   still leaves the Mac decoding in software; 2 also accepts the format description, asks the
+   guest for output buffers (`Dbuf`), decodes each frame with the host's hardware decoder
+   (devices/vtdec_decode.c) and emits it (`Demt`): the picture stays on the host, as the guest's
+   buffer has no address on the wire yet, so no guest memory is written, and a frame that fails
+   (or a host with no decoder) is failed (`Demt` with kVTVideoDecoderBadDataErr) with its buffer
+   given back (`Dfub`). The log stays off by default (`HV_VTDEC_LOG`, `HV_VTDEC_TRACE`). The
+   host's hardware decoder is devices/vtdec_decode.c (tests/test_vtdec.c). */
+
+/* Sessions the guest has opened, by 16-byte UUID. */
+#define HV_VTDEC_MAX_SESSIONS 64
+typedef struct HvVtdecSession {
+    int used;
+    uint8_t uuid[16];
+    int codec;    /* HV_VTDEC_H264 or HV_VTDEC_HEVC */
+    int started;  /* a format description was accepted */
+    uint32_t width, height;
+    int pending;  /* 1: waiting for the guest's reply to our Dbuf */
+    uint32_t req_id;
+    uint8_t buf_uuid[16];
+    int has_buf;
+    int64_t frame_id;
+    uint32_t info_flags;
+    uint8_t *fd;  /* the format description a `dsta` carried (`=fds`), for the log and a reopen */
+    uint32_t fd_len;
+    uint8_t *sbf; /* the sample buffer a `dfrm` carried (`=sbf`), kept for its decode */
+    uint32_t sbf_len;
+} HvVtdecSession;
 
 typedef struct HvVtdec {
     HvVirtio vio;
@@ -51,7 +74,7 @@ typedef struct HvVtdec {
     int status_le;  /* HV_VTDEC_LE: the 4-byte status slot little-endian, not big-endian */
     int advertise;  /* HV_VTDEC_LIST: decs and dcap name the decoders the host decodes */
     int sessions_on; /* HV_VTDEC_SESSIONS: 0 refuse the create, 1 open it and refuse the format,
-                        2 also take the format description and ask the guest for buffers */
+                        2 also take the format description, ask the guest for buffers and decode (the default) */
     uint64_t next_req_id; /* counter for host-initiated requests */
     int said_rx; /* the no-receive-buffers line said once */
     uint64_t answered, refused, replies, delivered;
@@ -78,22 +101,8 @@ typedef struct HvVtdec {
     /* host decoder engine, one for both codecs (devices/vtdec_decode.c) */
     void *decode; /* HvVtdecDecode *, kept as void * so the header needs no include */
     /* sessions the guest has opened, by 16-byte UUID */
-#define HV_VTDEC_MAX_SESSIONS 64
-    struct {
-        int used;
-        uint8_t uuid[16];
-        int codec;    /* HV_VTDEC_H264 or HV_VTDEC_HEVC */
-        int started;  /* a format description was accepted */
-        uint32_t width, height;
-        int pending;  /* 1: waiting for the guest's reply to our Dbuf */
-        uint32_t req_id;
-        uint8_t buf_uuid[16];
-        int has_buf;
-        int64_t frame_id;
-        uint32_t info_flags;
-        uint8_t *fd;  /* the format description a `dsta` carried (`=fds`), for the log and a reopen */
-        uint32_t fd_len;
-    } sessions[HV_VTDEC_MAX_SESSIONS];
+    HvVtdecSession sessions[HV_VTDEC_MAX_SESSIONS];
+    uint64_t decoded, decode_failed; /* frames the host's hardware decoder returned, and frames it failed */
 } HvVtdec;
 
 /* The device on bus, when HV_VTDEC is on (the knob is read: hv_knob[HV_K_VTDEC]); NULL when
@@ -103,5 +112,7 @@ void hv_vtdec_destroy(HvVtdec *d);
 /* a host-initiated message to the guest on queue 1 (a reply or a request of ours): 1 if a receive
    buffer took it now, 0 if it waits in the outbox for the next one */
 int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len);
+/* a line from the message layer (the decode), logged as the device's are, under the same cap */
+void hv_vtdec_log(HvVtdec *d, const char *fmt, ...);
 
 #endif

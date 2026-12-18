@@ -792,35 +792,38 @@ static int do_lock(Conn *c, Request *r) {
 
 /* ---- /.henge/ ---- */
 
-/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS: the sharing helper (tools/henge-agent.m), in
-   ~/Library/Application Support/Henge, started at login by a LaunchAgent. It mounts the shared folder, follows the
-   clipboard and supervises the optional native-touch companion. The command also removes Henge Helper, the menu bar
-   app an earlier build installed, and its login item: the sharing helper has to be the only thing pumping the
-   clipboard, and the job that ran the menu bar app is what would keep a second one alive. */
+/* What "curl -s http://10.0.2.4/.henge/install | sh" runs in macOS: Guest Tools (tools/henge-agent.m), an
+   invisible app in ~/Applications that opens at login from its login item (SMAppService, main app, so
+   General > Login Items lists it under Open at Login). It mounts the shared folder, follows the
+   clipboard and supervises the optional native-touch companion. The command also removes Henge Helper,
+   the menu bar app an earlier build installed, and its login item, and the LaunchAgent the sharing
+   helper used to run from: the sharing helper has to be the only thing pumping the clipboard, and
+   either job would keep a second one alive. */
 static const char install_script[] =
     "#!/bin/sh\n"
     "D=\"$HOME/Library/Application Support/Henge\"\n"
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
     "W=\"$D/start-helper.sh\"\n"
-    "mkdir -p \"$D\" \"$HOME/Library/LaunchAgents\"\n"
+    "mkdir -p \"$D\" \"$HOME/Applications\" \"$HOME/Library/LaunchAgents\"\n"
     /* Henge Helper, from a build that still had it: bootout ends its login item, the plist stops launchd
        starting it again, and the app is removed. A helper of that build started by hand is ended below. */
     "launchctl bootout \"gui/$(id -u)/com.henge.helper\" 2>/dev/null\n"
     "rm -f \"$HOME/Library/LaunchAgents/com.henge.helper.plist\"\n"
     "rm -rf \"$HOME/Applications/Henge Helper.app\"\n"
+    /* The sharing helper ran from a LaunchAgent: General > Login Items listed it in App Background
+       Activity as a background item, not as an app that opens at login, and the job's plist named
+       its program. The app is its own login item now (SMAppService, main app), so the job is booted
+       out and its plist removed. A helper started by hand (the set up command's) is not the
+       job's process, so bootout leaves it: one left over would keep
+       the touch companion (and its USB claim) alive beside the one this run starts, and the guest
+       would then have two. Henge Helper, the menu bar app an earlier build started, is ended the
+       same way: it and this helper would each pump the clipboard. Ended by path, before the
+       update. */
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
-    /* The job runs a shell now, and bootout only ends the job's own process: a helper left over
-       from an earlier install would keep the touch companion (and its USB claim) alive beside the
-       one this run starts, and the guest would then have two. Henge Helper, the menu bar app an
-       earlier build started, is ended the same way: it and this helper would each pump the
-       clipboard. Ended by path, before the update. */
+    "rm -f \"$P\"\n"
     "for p in 'Henge Helper.app/Contents/MacOS/Henge Helper' 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' \"$D/henge-agent\"; do\n"
     "  pkill -f \"$p\" 2>/dev/null || true\n"
     "done\n"
-    /* macOS keeps a disabled override for a label across logins (a background item that was
-       not allowed), and bootstrap then silently never starts it again: manually loading the
-       plist was the only thing that worked. enable writes the override back to "on". */
-    "launchctl enable \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || true\n"
     "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
     "T=$(mktemp -d \"$D/touch-update.XXXXXX\") || exit 1\n"
@@ -829,8 +832,8 @@ static const char install_script[] =
     "  mv \"$T/Henge Touch Agent.app\" \"$D/Henge Touch Agent.app\"\n"
     "  rm -f \"$D/henge-touch-agent\"\n"
     "  if [ -d \"$T/Henge Sharing Agent.app\" ] && codesign --verify --strict \"$T/Henge Sharing Agent.app\"; then\n"
-    "    rm -rf \"$D/Henge Sharing Agent.app\"\n"
-    "    mv \"$T/Henge Sharing Agent.app\" \"$D/Henge Sharing Agent.app\"\n"
+    "    rm -rf \"$HOME/Applications/Henge Sharing Agent.app\" \"$D/Henge Sharing Agent.app\"\n"
+    "    mv \"$T/Henge Sharing Agent.app\" \"$HOME/Applications/Henge Sharing Agent.app\"\n"
     "  fi\n"
     "  if [ -d \"$T/Henge Input.app\" ] && codesign --verify --strict \"$T/Henge Input.app\"; then\n"
     "    rm -rf \"$D/Henge Input.app\"\n"
@@ -886,87 +889,48 @@ static const char install_script[] =
     "  fi\n"
     "fi\n"
     "rm -f \"$W\"\n"
-    /* The login item is the helper itself, in its bundle, and not a shell around it. macOS lists a
-       background item under the program it runs: with `sh` in front, General > Login Items showed an
-       item called "sh", which says nothing about Henge, and it read "Not running in background"
-       whenever the helper in front of the person had been started by this command instead of by
-       launchd. The bundle's path stays while its contents are replaced, so the item keeps pointing
-       at a file that exists across updates; the helper waits for the session itself before it uses
-       AppKit, the pasteboard or mount_webdav, and exits non-zero when it cannot run, which is the
-       case KeepAlive restarts. */
-    "PROG=\"$D/henge-agent\"\n"
-    "if [ -x \"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$D/Henge Sharing Agent.app\" 2>/dev/null; then PROG=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"; fi\n"
-    /* macOS keeps a login item's approval against the app it belongs to. An agent whose
-       program is a loose file, or a bundle LaunchServices has never seen, is a nameless
-       background item: Login Items may show it allowed, and launchd still starts nothing at
-       the next login. The bundle is registered here, and the job names it
-       (`AssociatedBundleIdentifiers` below), so the item is Henge Sharing Agent. */
-    "APP=\"$D/Henge Sharing Agent.app\"\n"
+    /* Guest Tools is an app that opens at login as one, not a background item: the app bundle
+       in ~/Applications registers itself with ServiceManagement (SMAppService, main app), and
+       macOS opens it, hidden (LSUIElement in its Info.plist), at every later login; General >
+       Login Items lists it under Open at Login as Henge Sharing Agent. Only the main app can
+       register itself, so the binary of that bundle is the one that asks. An ad-hoc signed
+       bundle is enough for SMAppService; it is registered with LaunchServices first, so the
+       app is known by its name. */
+    "APP=\"$HOME/Applications/Henge Sharing Agent.app\"\n"
+    "AG=\"$D/henge-agent\"\n"
     "if [ -x \"$APP/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$APP\" 2>/dev/null; then\n"
+    "  AG=\"$APP/Contents/MacOS/henge-agent\"\n"
     "  /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f \"$APP\" 2>/dev/null || true\n"
     "fi\n"
-    "cat > \"$P\" <<EOF\n"
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\"><dict>\n"
-    "<key>Label</key><string>com.henge.agent</string>\n"
-    "<key>AssociatedBundleIdentifiers</key><array><string>dev.henge.sharing-agent</string></array>\n"
-    "<key>ProgramArguments</key><array><string>$PROG</string></array>\n"
-    "<key>RunAtLoad</key><true/>\n"
-    "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
-    "<key>LimitLoadToSessionType</key><string>Aqua</string>\n"
-    "<key>ProcessType</key><string>Background</string>\n"
-    "<key>ThrottleInterval</key><integer>5</integer>\n"
-    "</dict></plist>\n"
-    "EOF\n"
-    /* bootstrap refuses when the label is already loaded, and an agent that predates the
-       touch companion then keeps running and never launches it: it checks for the companion
-       once at startup and never again. Loading a job is not starting it, so a helper launchd
-       started before the companion was installed stayed up without it, and running this
-       command again changed nothing. kickstart -k always restarts whatever is loaded, with
-       the script and binaries just written, so the helper re-checks for the companion. */
-    "launchctl bootstrap \"gui/$(id -u)\" \"$P\" 2>/dev/null || launchctl load -w \"$P\" 2>/dev/null || echo 'Could not load the sharing helper: allow Henge in System Settings, General, Login Items, then run this again.'\n"
-    "launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" 2>/dev/null || true\n"
-    /* A label that is not even loaded is the case the app cannot name: it only ever sees that
-       the helper never connected, and waits. Said here, while the person is in Terminal. */
-    "if ! launchctl print \"gui/$(id -u)/com.henge.agent\" >/dev/null 2>&1; then\n"
-    "  echo 'The sharing helper is still not loaded: System Settings, General, Login Items, allow Henge, then run this again.'\n"
-    "fi\n"
-    /* launchd is not the only way in. A job that is loaded but never runs (a background item
-       macOS has not been allowed to run, a job launchd is throttling after it kept exiting)
-       used to leave a command that finished and a helper that was not there, with nothing said.
-       What matters for the next login is whether launchd is running the helper -- a helper whose
-       parent is pid 1 -- so that is what this waits for and says. Only when launchd starts none at
-       all does this start one itself, as a child of the Terminal: touch and the clipboard then work
-       in this session, and the message names the login item that has to be allowed. The helper
-       takes a lock, so a job that was only slow cannot leave two of them running. */
-    "AG=\"$D/henge-agent\"\n"
-    "if [ -x \"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\" ] && codesign --verify --strict \"$D/Henge Sharing Agent.app\" 2>/dev/null; then AG=\"$D/Henge Sharing Agent.app/Contents/MacOS/henge-agent\"; fi\n"
-    "LAUNCHD=0\n"
-    "n=0\n"
-    "while [ \"$n\" -lt 8 ]; do\n"
-    "  for p in $(pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent') $(pgrep -f \"$D/henge-agent\"); do\n"
-    "    [ \"$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' ')\" = 1 ] && { LAUNCHD=1; break; }\n"
-    "  done\n"
-    "  [ \"$LAUNCHD\" = 1 ] && break\n"
-    "  n=$((n + 1))\n"
-    "  sleep 1\n"
-    "done\n"
-    "if [ \"$LAUNCHD\" = 1 ]; then\n"
-    "  echo 'The sharing helper runs from its login item, so it starts with the Mac.'\n"
+    /* One word back from the binary is the login item's state: enabled (it opens at later logins),
+       requires-approval (registered, the user has not allowed it in Login Items), not-registered
+       or not-found (registering did not take), failed, or unsupported (no app bundle, or no
+       SMAppService). */
+    "LI=\"\"\n"
+    "if [ \"$AG\" = \"$APP/Contents/MacOS/henge-agent\" ]; then LI=$(\"$AG\" --login-item-enable 2>/dev/null); fi\n"
+    "if [ \"$LI\" = 'enabled' ]; then\n"
+    "  echo 'Guest Tools is in Open at Login (System Settings, General, Login Items): it starts with the Mac, hidden, as Henge Sharing Agent.'\n"
+    "elif [ \"$LI\" = 'requires-approval' ]; then\n"
+    "  echo 'Guest Tools is waiting in System Settings, General, Login Items: turn Henge Sharing Agent on under Open at Login, then it starts with the Mac.'\n"
+    "elif [ \"$LI\" = 'unsupported' ] || [ -z \"$LI\" ]; then\n"
+    "  echo 'Guest Tools could not become a login item here: the Henge Sharing Agent app did not install, or this Mac has no Open at Login. It runs in this session only.'\n"
     "else\n"
-    "  echo 'The sharing helper was not started by its login item: System Settings, General, Login Items, allow Henge, then run this command again. It will be in Background App Activity as Henge Sharing Agent.'\n"
-    "  if ! pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && ! pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
-    "    echo 'Starting the sharing helper in this session meanwhile.'\n"
-    "    nohup \"$AG\" >/dev/null 2>&1 &\n"
-    "    n=0\n"
-    "    while [ $n -lt 5 ]; do\n"
-    "      pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && break\n"
-    "      pgrep -f \"$D/henge-agent\" >/dev/null 2>&1 && break\n"
-    "      n=$((n + 1))\n"
-    "      sleep 1\n"
-    "    done\n"
-    "  fi\n"
+    "  echo \"Guest Tools is not in Open at Login ($LI): System Settings, General, Login Items, allow Henge Sharing Agent, then run this command again.\"\n"
+    "fi\n"
+    /* macOS opens a main app at the next login, not when it is registered, so the helper is
+       started here for this session. One already running (the login item's own, or a helper of
+       an earlier install) is left alone. The helper takes a lock, so a second copy that starts
+       at the same time leaves instead of pumping the clipboard twice. */
+    "if ! pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && ! pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
+    "  echo 'Starting Guest Tools in this session.'\n"
+    "  nohup \"$AG\" >/dev/null 2>&1 &\n"
+    "  n=0\n"
+    "  while [ $n -lt 5 ]; do\n"
+    "    pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && break\n"
+    "    pgrep -f \"$D/henge-agent\" >/dev/null 2>&1 && break\n"
+    "    n=$((n + 1))\n"
+    "    sleep 1\n"
+    "  done\n"
     "fi\n"
     "if [ ! -x \"$D/Henge Touch Agent.app/Contents/MacOS/henge-touch-agent\" ]; then\n"
     "  echo 'The touch helper did not install: this build carries no signed Henge Touch Agent.app.'\n"
@@ -978,19 +942,16 @@ static const char install_script[] =
     "  n=0\n"
     "  while [ \"$n\" -lt 30 ]; do\n"
     "    pgrep -f 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' >/dev/null 2>&1 && break\n"
-    "    if [ \"$n\" -eq 4 ] && ! pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 && ! pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
-    "      launchctl kickstart -k \"gui/$(id -u)/com.henge.agent\" >/dev/null 2>&1 || true\n"
-    "    fi\n"
     "    n=$((n + 1))\n"
     "    sleep 1\n"
     "  done\n"
     "  if pgrep -f 'Henge Touch Agent.app/Contents/MacOS/henge-touch-agent' >/dev/null 2>&1; then\n"
     "    echo 'Native touch helper is running.'\n"
     "  elif pgrep -f 'Henge Sharing Agent.app/Contents/MacOS/henge-agent' >/dev/null 2>&1 || pgrep -f \"$D/henge-agent\" >/dev/null 2>&1; then\n"
-    "    echo 'The sharing helper is running but did not start the touch companion: log out and back in, then run this command again.'\n"
+    "    echo 'Guest Tools is running but did not start the touch companion: log out and back in, then run this command again.'\n"
     "    tail -n 8 \"$D/helper.log\" 2>/dev/null | sed 's/^/  /'\n"
     "  else\n"
-    "    echo 'The sharing helper is not running: allow Henge in System Settings, General, Login Items, then run this command again.'\n"
+    "    echo 'Guest Tools is not running: allow Henge Sharing Agent in System Settings, General, Login Items, then run this command again.'\n"
     "    tail -n 8 \"$D/helper.log\" 2>/dev/null | sed 's/^/  /'\n"
     "  fi\n"
     "fi\n"

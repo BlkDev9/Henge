@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pull install_script out of host/share.c and check that it is a valid shell script
-whose heredoc produces a valid LaunchAgent plist."""
+that installs Guest Tools as an app login item: the bundle in ~/Applications registers
+itself with ServiceManagement (--login-item-enable), and no LaunchAgent of its own is
+written."""
 import os
-import plistlib
 import re
 
 src = open('host/share.c', encoding='utf-8').read()
@@ -22,39 +23,38 @@ assert 'curl -fsS http://10.0.2.4/.henge/touch-agent' in text
 os.makedirs('build', exist_ok=True)
 open('build/install.sh', 'w', encoding='utf-8').write(text)
 
-home = '/Users/test'
-d = home + '/Library/Application Support/Henge'
-
-# The script writes one plist: the sharing helper's, which runs the helper itself -- in its
-# bundle when that verifies -- rather than a shell around it. A shell there is what put an item
-# called "sh" in General > Login Items, so the shell wrapper must not come back.
-at = text.index('<key>Label</key><string>com.henge.agent</string>')
-plist = text[text.rindex('<?xml', 0, at):text.index('</plist>', at) + len('</plist>')]
-program = plist.split('<key>ProgramArguments</key><array><string>', 1)[1].split('</string>', 1)[0]
-plist = plist.replace('$PROG', d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent')
-loaded = plistlib.loads(plist.encode())
-
 print('install.sh bytes:', len(text))
-print('login item program:', program)
-print('plist Label:', loaded['Label'])
-print('plist ProgramArguments:', loaded['ProgramArguments'])
-print('plist AssociatedBundleIdentifiers:', loaded['AssociatedBundleIdentifiers'])
-assert program == '$PROG', 'the login item does not run the helper it resolved'
-assert loaded['ProgramArguments'] == [d + '/Henge Sharing Agent.app/Contents/MacOS/henge-agent']
-assert loaded['KeepAlive'] == {'SuccessfulExit': False} and loaded['RunAtLoad'] is True
-assert loaded['LimitLoadToSessionType'] == 'Aqua'
-# macOS keeps the login item's approval against the app it belongs to: the job names the
-# helper's bundle, and the set up registers that bundle with LaunchServices, or the item is
-# a nameless background one that launchd never starts at login.
-assert loaded['AssociatedBundleIdentifiers'] == ['dev.henge.sharing-agent'], loaded
+
+# Guest Tools is an app that opens at login, and it is its own login item: the bundle is
+# installed in ~/Applications (a place macOS knows as an app, and where an ad-hoc signed
+# main app registers with SMAppService), and the app's own binary registers it with
+# ServiceManagement (--login-item-enable). System Settings lists it under Open at Login as
+# Henge Sharing Agent. The LaunchAgent it used to be ran it as a background item, listed in
+# App Background Activity as an item from an unidentified developer.
+assert 'D="$HOME/Library/Application Support/Henge"' in text
+assert 'mkdir -p "$D" "$HOME/Applications" "$HOME/Library/LaunchAgents"' in text
+assert 'APP="$HOME/Applications/Henge Sharing Agent.app"' in text
+assert 'mv "$T/Henge Sharing Agent.app" "$HOME/Applications/Henge Sharing Agent.app"' in text
+assert 'rm -rf "$HOME/Applications/Henge Sharing Agent.app" "$D/Henge Sharing Agent.app"' in text
 assert 'lsregister -f "$APP"' in text, 'the helper bundle is not registered with LaunchServices'
-assert 'APP="$D/Henge Sharing Agent.app"' in text
-assert '/bin/sh' not in program, 'a shell wrapper is back in front of the helper'
+assert '[ "$AG" = "$APP/Contents/MacOS/henge-agent" ]' in text
+assert 'LI=$("$AG" --login-item-enable' in text, 'the app never registers itself as a login item'
+assert "if [ \"$LI\" = 'enabled' ]" in text, 'the set up ignores an enabled login item'
+assert "elif [ \"$LI\" = 'requires-approval' ]" in text, 'the set up never asks for approval'
+assert 'Open at Login' in text and 'Henge Sharing Agent' in text
+assert 'nohup "$AG"' in text, 'the helper is not started for this session'
+# The old background job is taken out, not written: a LaunchAgent beside the login item
+# would start a second helper at the next login and list it in App Background Activity.
+assert 'launchctl bootout "gui/$(id -u)/com.henge.agent"' in text
+assert 'rm -f "$P"' in text
+assert '<key>Label</key><string>com.henge.agent</string>' not in text, 'the LaunchAgent is written again'
+assert 'AssociatedBundleIdentifiers' not in text, 'the LaunchAgent plist is written again'
+assert 'launchctl bootstrap "gui/$(id -u)" "$P"' not in text
+assert 'launchctl kickstart' not in text and 'launchctl print "gui/$(id -u)/com.henge.agent"' not in text
+assert 'Background App Activity' not in text, 'the set up still calls the item a background item'
 # The old wrapper is removed from a Mac that still has one, and nothing writes it again.
 assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapper is left behind'
 assert 'cat > "$W"' not in text, 'the wrapper script is written again'
-# The set up says whether launchd owns the helper, which is what makes it start with the Mac.
-assert 'ps -o ppid=' in text and 'login item' in text
 # Henge Input, the input method that opens the device's keyboard when a Mac text field takes the
 # text: it goes where macOS reads input methods from, and it is selected there, or it never sees a
 # text field. It must be the same binary, from the same archive. The installer clears the

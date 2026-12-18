@@ -17,7 +17,7 @@ unavailable.
 2. Focus Terminal in the guest. In Henge's Details panel, choose **Touch input →
    Type the Helper Update Command** (or **Sharing → Type the Set Up Command** on a
    Mac that was never set up), then press Return. One command installs the sharing
-   agent, the touch companion and the LaunchAgent, so there is nothing else to run.
+   agent, the touch companion and its login item, so there is nothing else to run.
 3. Allow **Local Network** for **Henge Sharing Agent** when macOS asks. This is
    the ordinary permission for the shared folder, clipboard and touch connection.
 4. Enable **Native touch (experimental)** in Details, then close the panel.
@@ -30,11 +30,19 @@ seconds; a failed setup is retried three times, and then the state stays put.
 
 ## Starting by itself
 
-The set up command is needed once per Mac. It points the LaunchAgent `com.henge.agent` at
-the helper itself — `Henge Sharing Agent.app/Contents/MacOS/henge-agent` when that bundle
-verifies, `~/Library/Application Support/Henge/henge-agent` otherwise — with `RunAtLoad`,
-and `KeepAlive` set to restart it when it exits non-zero. launchd runs it at every login,
-and macOS lists it in System Settings › General › Login Items under its own name.
+The set up command is needed once per Mac. Guest Tools is an app — `Henge Sharing Agent.app`,
+installed in `~/Applications` — and it is its own login item: its binary asks
+ServiceManagement for it (`SMAppService.mainApp`), so System Settings › General › Login Items
+lists it under **Open at Login** as Henge Sharing Agent, and macOS opens it at every later
+login. `LSUIElement` in its `Info.plist` makes it an invisible app: no Dock icon, no menu bar.
+An ad-hoc signature is enough for `SMAppService`; the set up command checks the bundle's
+signature and registers it with LaunchServices before the app registers itself.
+
+The LaunchAgent `com.henge.agent` is taken out rather than written: the set up command boots
+the job out and deletes its plist. General › Login Items listed that one as a background item,
+not as an app that opens at login. Registering does not open a main app,
+only the next login does, so the set up command starts the helper itself in the session it runs
+in. macOS starts the helper again at the next login, from the login item.
 
 The touch companion is launched before the helper's session wait: the helper's
 AppKit, pasteboard and shared folder's mount need a window server session (up to
@@ -49,30 +57,25 @@ truth whenever the helper in front of the person had been started by the set up 
 rather than by launchd. The wait is the helper's now (`waitForSession`: AppKit, the
 pasteboard and the shared folder's mount are not usable before there is a window server
 session, and it takes up to twenty seconds of one), so the item can be the helper. The old
-script is removed by the set up command, which also says whether launchd is the helper's
-parent — that is what "starts with the Mac" means — and only starts one itself, as a child
-of the Terminal, when launchd started none: a background item macOS has not been allowed
-to run then still leaves touch and the clipboard working in that session. The helper takes
-a lock in its own directory. A second copy exits non-zero, deliberately:
-`KeepAlive` with `SuccessfulExit` false never restarts a job that exits
-cleanly, so a launchd copy that left quietly because the set up command's
-hand-started copy held the lock made nothing start the helper at the next
-login ever again. Exiting non-zero lets `KeepAlive` reschedule it, and it
-then finds the lock free (or another live holder, and tries again after
-`ThrottleInterval`).
+script is removed by the set up command. The helper takes a lock in
+`~/Library/Application Support/Henge`, and a second copy -- the set up command's, when
+the login item's own starts at the same time -- exits cleanly and leaves the work to the
+one holding it.
 
-The item belongs to the app, not only to the job: the set up command registers
-`Henge Sharing Agent.app` with LaunchServices, and the plist names the bundle in
-`AssociatedBundleIdentifiers` (`dev.henge.sharing-agent`). macOS keeps a login item's approval
-against the app an item belongs to, so a job whose program was only a loose file in
-`~/Library/Application Support/Henge` was a nameless background item: Login Items showed it,
-and launchd started nothing at the next login.
+The helper's files do not move with the app: the lock, `helper.log` and the touch companion
+live in `~/Library/Application Support/Henge` whichever path the bundle is run from. A
+helper update replaces the bundle's contents at the same path, so the login item keeps
+pointing at a file that exists; the set up command reads the status back after registering,
+and `enabled` or `requires-approval` is what it reports.
+
+`helper.log` has a `login item:` line at startup: the service's state, and whether the open
+application event says `opened at login` (from the login item) or `started by hand` (the set
+up command, or the app opened by the person).
 
 The touch helper has no login item of its own: the sharing helper starts it and feeds it, so
 one item starts both.
 
-A helper update replaces the bundle's contents without changing its path, so the login item
-keeps pointing at a file that exists. The command also removes Henge Helper, the menu bar
+The command also removes Henge Helper, the menu bar
 app an earlier build installed, and its login item: the sharing agent is the only helper
 that pumps the clipboard now, and that app's job would keep a second one alive.
 
@@ -81,10 +84,9 @@ that pumps the clipboard now, and that app's job would keep a second one alive.
 Details › Touch input names the last state, and Henge's log carries every change as a
 `native touch:` line with the helper's epoch. If it says the touch helper did not
 respond, the sharing agent is running but its companion is not: run the helper command
-again from Sharing, which enables the LaunchAgent as well as bootstrapping it — macOS keeps
-a disabled override for a label across logins, and then the helper never starts with
-the system even though loading its plist by hand works (allow Henge under System
-Settings, General, Login Items if it was refused there). If it says the Mac could not
+again from Sharing, which registers the login item again (turn Henge Sharing Agent on
+under System Settings, General, Login Items › Open at Login if it was turned off there)
+and starts the helper in this session. If it says the Mac could not
 connect its touchscreen, the USB half failed inside the guest. The companion's own lines
 are in the Mac's `~/Library/Application Support/Henge/helper.log` as `setup failed: …`,
 and the engine's side is in Henge's log as `hengevm: native touch:` (connect, mapping,
@@ -219,6 +221,7 @@ The installer delivers two normally signed, unentitled bundles:
 - **Henge Sharing Agent.app** owns the existing private connection to Henge at
   `10.0.2.4`, clipboard synchronization and the shared folder mount. Its bundle
   declares the Local Network purpose so macOS can present a recognizable prompt.
+  It is installed in `~/Applications` and is its own login item (Open at Login).
 - **Henge Touch Agent.app** observes USB publication and encodes contact reports.
   It owns one keep-alive HTTP/1.1 connection to Henge at `10.0.2.4:80`, exactly as
   the sharing agent does, and has no listening socket. The sharing helper only

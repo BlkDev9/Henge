@@ -255,17 +255,25 @@ status it was answered, and each reply's delivery. `HV_VTDEC_TRACE` logs the sam
 payload bytes and each queue's state at every kick. `HV_VTDEC_LIST` makes `decs` and `dcap` name the
 decoders the host decodes (H.264's and HEVC's profiles and levels).
 
-What a create does is `HV_VTDEC_SESSIONS`: 0 (default) refuses it, and the guest keeps its software
+What a create does is `HV_VTDEC_SESSIONS`: 0 refuses it, and the guest keeps its software
 path; 1 opens the session and refuses the stream's format description (`dsta`, `-12910`), which
 captures a whole format description in the log and still leaves the Mac decoding in software; 2
-also accepts the format description (whose codec and size the device reads out of the
+(the default) also accepts the format description (whose codec and size the device reads out of the
 ImageDescription and stores), sends `Dpba` with the attributes the guest's output buffers are to
-have, and on a `dfrm` asks the guest for one buffer (`Dbuf`) and answers at once. The frame then
-fails (`Demt` with `kVTVideoDecoderBadDataErr`) and the buffer is named unused (`Dfub`): that run
-decodes nothing and writes no guest memory, it is what shows how the guest answers a buffer request
-and where the surface it lends is.
+have, and on a `dfrm` asks the guest for one buffer (`Dbuf`) and answers at once. The frame's
+sample buffer is kept on the session whole (the message joined from its fragments), and the guest's
+answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
+buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the
+host's hardware decoder and emits the frame (`Demt` with no error and the buffer's UUID; no `Dfub`).
+The picture stays on the host: the guest's buffer has no address on the wire yet (the reply's `subs`
+atom names the surface by a per-session word, 294 in the run that first lent one, not by where its
+pixels are), so no guest memory is written. A frame the decoder fails fails (`Demt` with
+`kVTVideoDecoderBadDataErr`, no buffer) and its buffer is named unused (`Dfub`), so the guest shows
+nothing rather than a stale frame. The log says why a decode did not come back, and counts the
+pixels of one that did (every 101st, lit and their sum), so a blank picture reads 0 lit; the end
+line counts the frames decoded and failed.
 
-`devices/vtdec_decode.c` is the host's decoder engine, ready for the message layer: it takes a
+`devices/vtdec_decode.c` is the host's decoder engine the message layer calls: it takes a
 stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access unit (start
 codes 00 00 01, parameter sets ahead of the picture), makes one `VTDecompressionSession` per stream
 with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` so a host without the
@@ -274,8 +282,8 @@ out as 8-bit BGRA. `tests/test_vtdec.c` encodes a frame with VideoToolbox's enco
 builds its Annex B access unit, and decodes it back through the engine in both codecs, checking the
 picture's two halves; a host with no hardware H.264 decoder, or whose VideoToolbox services cannot
 start (as on the build Mac used here, where both the encoder's and the decoder's sessions fail to
-open), skips it. Handing it the guest's access units is the step after the surface question is
-settled.
+open), skips it. `tests/test_vtdec.c` checks the access unit built from a synthetic record and
+sample buffer, and the frame's way to the decoder, where no decoder runs.
 
 ## The trackpad
 
@@ -379,7 +387,7 @@ move is put right again.
 guest reaches it at 10.0.2.4, which the user-mode network hands to a Unix socket in the
 app's storage: no TCP port is open, so other apps on the device can't reach it. Under
 `/.henge/` it also has the clipboard and what it takes to install `tools/henge-agent.m`, a
-small helper that runs inside macOS as a LaunchAgent, mounts the folder at `~/Henge` and
+small invisible app (a login item) that runs inside macOS, mounts the folder at `~/Henge` and
 follows the clipboard. The app types the set up command but never presses Return: it can't
 see what has the keyboard on the Mac.
 

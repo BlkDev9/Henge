@@ -708,14 +708,17 @@ struct SessionView: View {
     /// field. The engine latches it once per boot (henge_vm_login_screen_seen, machine.c):
     /// a process sample that names it, or the walk of the guest's process list that finds
     /// it while it sleeps (proc_scan.c) — a sample alone caught it only when a key press
-    /// woke it, after the user had begun typing. Its console's lock state is kept as a
-    /// second sign for kernels that print it (henge_vm_lock_events, vmapple.c) — the kernels
-    /// from macOS 15 on do not. The Unlock setting stores the password in this device's
-    /// Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it passes,
-    /// types the password into the password box the login screen keeps the focus in, and
-    /// presses Return. Both are per boot, so a fresh boot asks again; the small delay lets
-    /// the login screen put the password box up before anything is typed. Without the
-    /// setting, nothing watches for anything.
+    /// woke it, after the user had begun typing. The latch is there over the boot's Apple
+    /// logo (the agent starts with the window, before it shows), so the ask waits for the
+    /// login window's own picture: the boot screen is black with the logo, and the login
+    /// window fills the screen (`MacPreview.litShare`). Its console's lock state is kept
+    /// as a second sign for kernels that print it (henge_vm_lock_events, vmapple.c) — the
+    /// kernels from macOS 15 on do not. The Unlock setting stores the password in this
+    /// device's Keychain (GuestPassword); a sign asks for Face ID or Touch ID and, once it
+    /// passes, types the password into the password box the login screen keeps the focus
+    /// in, and presses Return. Both are per boot, so a fresh boot asks again; the small
+    /// delay lets the login screen put the password box up before anything is typed.
+    /// Without the setting, nothing watches for anything.
     @State private var lockEventsSeen: UInt32 = 0
     /// The login-screen latch has already asked this boot: a later sample or walk must
     /// not ask a second time.
@@ -752,17 +755,21 @@ struct SessionView: View {
             try? await Task.sleep(for: .milliseconds(500))
         }
         guard !Task.isCancelled, state == 1, screenIn, !closing, scenePhase == .active else { return }
-        // The latch says the login window's process spawned; its window may take another
-        // moment to paint, and asking over the boot's picture reads as asking too early.
-        // A resumed Mac's screen is already up: its picture needs no waiting for. The wait
-        // is the screen's own first swaps through the GPU (the boot picture is a separate
-        // framebuffer the GPU never draws), settled after, and bounded so a guest whose
-        // drawing this app cannot count still asks.
+        // The latch (SecurityAgent) is there while the Mac draws its boot screen — the
+        // Apple logo and the progress bar over black — so that alone asked too early.
+        // The login window fills the screen with its own picture, so that is what the ask
+        // waits for: the screen's lit share rises from the boot screen's few bright pixels
+        // to the wallpaper's (`MacPreview.litShare`), bounded at 120 s so a guest whose
+        // screen this app cannot read still asks. A resumed Mac's screen is already past
+        // its boot: its picture needs no waiting for.
         if !macResumed {
-            let painted = henge_vm_display_swaps()
+            let height = max(1, Int(CGFloat(64) / mac.aspect))
             var waited = 0.0
-            while !Task.isCancelled, !closing, state == 1,
-                  henge_vm_display_swaps() < painted + 2, waited < 15 {
+            while !Task.isCancelled, !closing, state == 1, waited < 120 {
+                let share = await Task.detached(priority: .userInitiated) {
+                    MacPreview.litShare(width: 64, height: height)
+                }.value
+                if let share, share > 0.12 { break }
                 try? await Task.sleep(for: .milliseconds(250))
                 waited += 0.25
             }

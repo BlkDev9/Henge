@@ -6,14 +6,94 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### Every tab pill lifts its whole label under the pointer or the finger, any of the three
+### Guest Tools is an app login item, not a background item, and its LaunchAgent is gone
+- General › Login Items listed Guest Tools as a background item (in App Background Activity,
+  as an item from an unidentified developer), not as an app that opens at login: it ran from
+  the LaunchAgent `com.henge.agent`, whose program was the helper in `~/Library/Application
+  Support/Henge`. The app bundle is installed in `~/Applications/Henge Sharing Agent.app` now,
+  and its own binary registers it with ServiceManagement (`SMAppService.mainApp`, run as
+  `--login-item-enable`), so macOS lists it under Open at Login as Henge Sharing Agent and
+  opens it, hidden (`LSUIElement`), at every later login. Only the main app can register
+  itself, so the set up command runs the bundled binary to do it. The helper links
+  `ServiceManagement` weakly (the build targets macOS 12), and `--login-item-status` reads
+  the state without registering (`tools/henge-agent.m`, `Makefile`).
+- The set up command boots the old LaunchAgent out and deletes its plist instead of writing
+  it. Registering does not open a main app (only the next login does), so the command still
+  starts the helper in this session; macOS opens it again at the next login from the login
+  item. The helper's files stay in `~/Library/Application Support/Henge` (the lock,
+  `helper.log` and the touch companion) whatever path the app runs from, and a second copy
+  exits cleanly and leaves the lock holder to do the work.
+- `helper.log` now has a `login item:` line at startup: the service's state, and whether the
+  open application event says `opened at login` or `started by hand`.
+- `tools/check_install_script.py` checks the new script (no LaunchAgent plist is written).
+  Verified on the build Mac: `make build/henge-agent` compiles clean, the bare binary prints
+  `unsupported`, and a temporary signed bundle carrying the sharing app's Info.plist prints
+  `not-found` for `--login-item-status` on macOS 27. Not yet booted in a guest: the next
+  macOS boot is what shows Open at Login listing Henge Sharing Agent and launching it at login.
+
+### The video decoder's device builds each frame's access unit and hands it to the host's hardware decoder
+- The sample buffer a `dfrm` brings is kept on the session whole (the device already joined its
+  fragments into the message) and read for its decode: on the guest's answer to `Dbuf` the device
+  builds the frame's Annex B access unit — the format description's record (`hvcC`'s VPS, SPS, PPS,
+  or `avcC`'s SPS, PPS) ahead of the sample buffer's `sdat` NAL units, each after a start code —
+  and decodes it with the host's hardware decoder (`devices/vtdec_decode.c`). A frame the decoder
+  returns is emitted (`Demt` with no error and the buffer's UUID; no `Dfub`), and a frame it fails
+  fails (`Demt` with `kVTVideoDecoderBadDataErr`, no buffer, and `Dfub` naming the buffer unused,
+  so the guest shows nothing rather than a stale frame). The picture stays on the host: the guest's
+  buffer has no address on the wire yet (the `Dbuf` answer's `subs` atom names the surface by a
+  per-session word, 294 in the run that first lent one), so no guest memory is written
+  (`devices/vtdec_wire.c`, `devices/vtdec_wire.h`, `devices/vtdec.h`).
+- The log says which way a frame went: why the decoder did not come back (the engine's own reason,
+  or no access unit and the bytes of the sample buffer, its NAL data and the format description it
+  had), and for a picture that came out its sampled pixels (every 101st counted lit, and their
+  sum), so a blank picture reads 0 lit. The end line counts the frames decoded and failed, and
+  `HV_VTDEC_SESSIONS=2` is "frames decoded" in the settings (`devices/vtdec.c`, `devices/vtdec.h`,
+  `ios/Henge/EngineTuning.swift`).
+- A new format description drops the session's stored sample buffer, and destroying a session
+  (`dinv`) frees it too. `tests/test_vtdec.c` checks the access unit built from a synthetic
+  `hvcC` and `avcC` record and sample buffer, and the frame's way to the decoder where no decoder
+  engine runs (`check_annexb`, `check_frame`; `docs/architecture.md`).
+- All of it is on by default now: `HV_VTDEC_SESSIONS` defaults to 2 (frames decoded), so the
+  device presents, opens sessions, takes the format description and decodes out of the box, with
+  no log unless `HV_VTDEC_LOG` or `HV_VTDEC_TRACE` is turned on (`devices/vtdec.c`,
+  `devices/vtdec.h`, `ios/Henge/EngineTuning.swift`).
+
+### The biometric unlock waits for the login screen's own picture, not the boot screen's
+- The unlock latches on a process named `SecurityAgent` (the login window's password
+  field), but SecurityAgent is already there while macOS draws its boot screen — the
+  Apple logo and the progress bar over black — and waiting for the screen's first swaps
+  passed over that same boot picture, so Face ID came up too early. The latch stays
+  (`core/machine.c`, `core/proc_scan.c`), and the ask now waits for the login window's
+  own picture instead: the boot screen is nearly all black and the login window fills
+  the screen with its blurred wallpaper, so the app takes a small picture of the screen
+  and waits for its lit share to rise above 0.12 (`MacPreview.litShare`,
+  `ios/Henge/Theme.swift`; `ios/Henge/SessionView.swift`), bounded at 120 s so a guest
+  whose screen the app cannot read still asks.
+- A latch on `loginwindow` was tried instead and came too late: that process only shows
+  after signing in by hand, so `loginwindow` stays out of the engine.
+
+### A tab switch changes the page at zero: the page leaving fades to nothing, then the next arrives
+- A tab switch crossfaded the two pages: the leaving page and the arriving one were both in
+  the stack at full opacity for the half second the spring ran, so the chosen page was drawn
+  over the one still fading out. The switch now fades the page leaving to nothing first
+  (`easeIn`, 0.2 s), and the page coming takes the slot exactly when it has — its settle
+  (`PageArrive`) and fade on the page's own spring — so the view change lands as the previous
+  page reached zero and the two never overlap. The pages and the scroll edge follow `pageOn`,
+  the page the screen has taken, not the pill's choice; back to the page still on calls the
+  leave off, and Reduce Motion swaps at once (`ios/Henge/HengeApp.swift`).
+
+### Every tab pill lifts its whole label under the pointer, and the bar answers the finger at once again
 - Only the chosen tab answered the scale animation, and only its symbol moved: the other two
-  pills' labels stayed still under the pointer and the press, and the words never lifted on any.
-  Each pill's whole label — symbol and words together — now lifts a step under the pointer
-  (`.onHover`, for any of the three, chosen or not), and on the finger's press too
-  (`TabPillPress`, the pill's own gesture rather than the button style's flaky press state);
-  the accent copy over the slab rides the same lift, and the label eases back down as the
-  pointer or finger leaves (`ios/Henge/HengeApp.swift`).
+  pills' labels stayed still under the pointer, and the words never lifted on any. Each pill's
+  whole label — symbol and words together — now lifts a step on hover and settles back as the
+  pointer leaves (`onContinuousHover` on each pill, any of the three, chosen or not); the accent
+  copy over the slab rides the same lift. It is the pointer's alone now: a finger's press no
+  longer scales the label.
+- The whole pill bar then waited about a second to lift under the finger: a per-pill drag
+  gesture had replaced the button's own press, and like the bar's own simultaneous gesture it
+  waited on the buttons before it heard the hand. The button style's immediate press is back
+  (`TabPillButtonStyle`), handed to the bar through `pressing`, so the bar lifts the moment the
+  finger lands again (`ios/Henge/HengeApp.swift`).
 
 ### The Details page arrives as the app's pages do, the pointer choice is a pill, and notes sit under their rows
 - The Details sheet slid up from the bottom of the screen — the only page in the app that did
@@ -55,16 +135,21 @@ Every change keeps its original author in the git history.
   the picture it belongs to and is already in place the frame the preview lands
   (`PreviewBezel.glowScale(for:)`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
 
-### A Mac's start bounces in and a close bounces out: a whole second of bounce, half a second of scaling
+### A Mac's start and a close give the preview a bounce inside the hero's frame
 - Starting a Mac showed the flying preview standing still at the hero for 120 ms, then scaling to the
-  screen over 0.32 s — no welcome at all. It now begins with a bounce-in: the preview springs up at the
-  hero from 86% to its full size over a whole second (`zoomBounce`), and only then scales up to cover
-  the screen over half a second, the page fading out behind it over that same 0.5 s.
+  screen over 0.32 s — no welcome at all. It now begins with a bounce: the preview takes the hero's own
+  size (no jump at the tap), gives inward to 86% and springs back to full — inside the hero's frame,
+  never over it, the rise on a spring with no bounce so nothing scales outside — over a whole second
+  (`zoomBounce`), and only then scales up to cover the screen over half a second, the page fading out
+  behind it over that same 0.5 s. The first pass started it already scaled down at 86% and let a bouncy
+  spring carry it over the hero's size and back for two seconds; the bounce was outside and too long.
 - Closing a session scaled the preview home over 0.32 s and simply cleared it. It now shrinks home over
-  half a second while the page fades back in, then ends with a bounce-out: the preview springs away from
-  the hero to nothing over a whole second before the overlay clears. The zoom's own curves (the frame,
-  its travelling screen corner, the blur and the black) all run over the same 0.5 s, so nothing snaps
-  into place (`ios/Henge/HengeApp.swift`).
+  half a second while the page fades back in, then gives the same inward bounce — down to 86% and back
+  to full over a whole second — and the overlay clears, the hero picture taking its place at the same
+  size the frame after. A spring to zero there was cut off mid-flight at about a tenth of its size when
+  the overlay cleared, and clamped at the floor it jiggled. The zoom's own curves (the frame, its
+  travelling screen corner, the blur and the black) all run over the same 0.5 s, so nothing snaps into
+  place (`ios/Henge/HengeApp.swift`).
 
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
 - The pictures flying between a row and the hero carried a bezel whose band was measured off the

@@ -192,12 +192,12 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: false),
         ], choices: [
             Choice(name: "HV_VTDEC_SESSIONS", title: "What a decoder session does",
-                   detail: "How far the device lets the Mac's VideoToolbox into a decoder session. Refused keeps the Mac on its software decoder. Format refused opens the session and refuses the stream's format description, so nothing decodes while the whole format description lands in the log. Buffers asked also takes the format description and asks the Mac for its output buffers, then fails every frame: no picture is decoded and none of the Mac's memory is written.",
-                   defaultValue: "0",
+                   detail: "How far the device lets the Mac's VideoToolbox into a decoder session. Frames decoded (the default) takes the format description, asks the Mac for its output buffers and decodes each frame with the host's hardware decoder, emitting it: the picture stays on the host until the driver's buffer has an address on the wire, so none of the Mac's memory is written yet; a frame the decoder fails is failed (the Mac shows nothing rather than a stale frame) and its buffer is given back. Format refused opens the session and refuses the stream's format description, so nothing decodes while the whole format description lands in the log. Refused keeps the Mac on its software decoder.",
+                   defaultValue: "2",
                    options: [
                        Choice.Option(label: "Refused", value: "0"),
                        Choice.Option(label: "Format refused", value: "1"),
-                       Choice.Option(label: "Buffers asked", value: "2"),
+                       Choice.Option(label: "Frames decoded", value: "2"),
                    ]),
         ]),
     ]

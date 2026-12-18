@@ -1,5 +1,6 @@
 #include "vtdec.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,17 @@ static int say(HvVtdec *d) {
         fprintf(stderr, "vtdec: quiet after 1000 lines (HV_VTDEC_LOG; HV_VTDEC_TRACE logs all)\n");
     }
     return 0;
+}
+
+/* A line from the message layer (the decode): the same cap as the device's own lines. */
+void hv_vtdec_log(HvVtdec *d, const char *fmt, ...) {
+    if (!d || !say(d)) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "vtdec:   ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
 }
 
 /* A parameter's payload, as bytes: what the log needs to read a format description or a sample
@@ -548,7 +560,7 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     const char *lv = getenv("HV_VTDEC_LIST");
     d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
     const char *sv = getenv("HV_VTDEC_SESSIONS");
-    d->sessions_on = sv ? atoi(sv) : 0;
+    d->sessions_on = sv ? atoi(sv) : 2; /* on by default: sessions and frames decoded, logs and all */
     if (d->sessions_on < 0) d->sessions_on = 0;
     if (d->sessions_on > 2) d->sessions_on = 2;
     d->decode = hv_vtdec_decode_new();
@@ -565,7 +577,7 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
                 slot, nq, (unsigned long long)features,
                 d->probe ? "probe" : d->sessions_on ? "answers vtpv and opens sessions" : "answers vtpv",
                 d->sessions_on == 0 ? "refused" : d->sessions_on == 1 ? "opened, format refused"
-                                                                     : "opened, buffers asked",
+                                                                     : "opened, frames decoded",
                 hw & (1 << HV_VTDEC_H264) ? "yes" : "no", hw & (1 << HV_VTDEC_HEVC) ? "yes" : "no");
         if (d->trace) fprintf(stderr, "vtdec: tracing every message, payload and queue (HV_VTDEC_TRACE)\n");
     }
@@ -578,16 +590,21 @@ void hv_vtdec_destroy(HvVtdec *d) {
         fprintf(stderr,
                 "vtdec: end: %llu requests answered, %llu refused; %llu replies built, %llu sent, "
                 "%llu still waiting; %llu too-small buffers, %llu messages dropped; %llu fragments "
-                "kept; %llu retried after a status, %llu closed on one; config %u reads %u writes\n",
+                "kept; %llu retried after a status, %llu closed on one; %llu frames decoded, %llu "
+                "failed to decode; config %u reads %u writes\n",
                 (unsigned long long)d->answered, (unsigned long long)d->refused,
                 (unsigned long long)d->replies, (unsigned long long)d->sent,
                 (unsigned long long)d->out_n, (unsigned long long)d->small_rx,
                 (unsigned long long)d->dropped_out, (unsigned long long)d->fragments,
-                (unsigned long long)d->retried, (unsigned long long)d->closed_after_error, d->reads,
+                (unsigned long long)d->retried, (unsigned long long)d->closed_after_error,
+                (unsigned long long)d->decoded, (unsigned long long)d->decode_failed, d->reads,
                 d->writes);
     for (uint32_t i = 0; i < HV_VTDEC_OUTBOX; i++) free(d->out[i].b);
     free(d->frag);
-    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) free(d->sessions[i].fd);
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
+        free(d->sessions[i].fd);
+        free(d->sessions[i].sbf);
+    }
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);
 }
