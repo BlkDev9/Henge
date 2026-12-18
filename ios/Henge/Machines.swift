@@ -145,14 +145,15 @@ enum MachineIdentity {
     }
 
     static func generated(_ mac: VirtualMac) -> Generated {
-        var serial = [CChar](repeating: 0, count: 13), mlb = [CChar](repeating: 0, count: 18)
-        var modelNumber = [CChar](repeating: 0, count: 12), uuid = [CChar](repeating: 0, count: 37)
-        var macAddress = [CChar](repeating: 0, count: 18)
+        var serialText = [CChar](repeating: 0, count: 13), mlbText = [CChar](repeating: 0, count: 18)
+        var modelNumberText = [CChar](repeating: 0, count: 12), uuidText = [CChar](repeating: 0, count: 37)
+        var macText = [CChar](repeating: 0, count: 18)
         henge_vm_machine_identity(mac.ecid, mac.softwareIdentity?.serial, mac.softwareIdentity?.mlb,
-                                  mac.softwareIdentity?.mac, &serial, &mlb, &modelNumber, &uuid, &macAddress)
-        return Generated(serial: String(cString: serial), boardSerial: String(cString: mlb),
-                         modelNumber: String(cString: modelNumber), uuid: String(cString: uuid),
-                         mac: String(cString: macAddress))
+                                  mac.softwareIdentity?.mac, &serialText, &mlbText, &modelNumberText,
+                                  &uuidText, &macText)
+        return Generated(serial: String(cString: serialText), boardSerial: String(cString: mlbText),
+                         modelNumber: String(cString: modelNumberText), uuid: String(cString: uuidText),
+                         mac: String(cString: macText))
     }
 
     /// Hands the choice to the engine. Call before henge_vm_boot or henge_vm_resume.
