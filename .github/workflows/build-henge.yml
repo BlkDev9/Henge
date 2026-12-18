@@ -5,6 +5,10 @@
 # minutes on hosted runners, including macOS. On a private repo, macOS minutes
 # bill at 10x, so the free tier's ~2000 min/month is only ~200 macOS minutes.
 #
+# No Husk checkout is needed: the iOS dependencies (guest networking and the
+# built-in helper's on-device pairing) are built straight inside Henge by
+# ios/scripts/fetch_deps.sh from their upstream sources.
+#
 # The IPA comes out unsigned with ad-hoc signing (package_ipa.sh's normal
 # output). SideStore/AltStore re-signs it with your certificate on install
 # and keeps the entitlements it can; increased-memory-limit only survives if
@@ -22,13 +26,6 @@ on:
         required: false
         default: xcode-27
         type: string
-
-env:
-  HUSK: ${{ github.workspace }}/Husk
-  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
-  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
-  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
-  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
 
 jobs:
   build:
@@ -51,71 +48,32 @@ jobs:
 
       - name: Check out Henge (this fork)
         uses: actions/checkout@v4
-        with:
-          path: Henge
 
       # A merge that kept both sides of a function, a case label or a property stops the archive
-      # build at the first copy, minutes in. Find them all in a second, before Husk's builds start.
+      # build at the first copy, minutes in. Find them all in a second, before the engine builds.
       - name: Check for duplicate definitions
-        working-directory: Henge
         run: python3 tools/check_merge_duplicates.py
-
-      # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
-      # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
-      # libslirp/glib/intl/pcre2 static libs and libslirp headers
-      # (scripts/build_ios.sh). StikJIT is vendored in ios/vendor and needs no
-      # separate checkout.
-      - name: Check out Husk
-        uses: actions/checkout@v4
-        with:
-          repository: Leviidev/Husk
-          path: Husk
-
-      - name: Cache Husk's sources and prebuilt iOS pieces
-        uses: actions/cache@v4
-        with:
-          path: |
-            Husk/third_party/build
-            Husk/build
-          key: husk-ios-arm64-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
 
       - name: Install build tools
         run: |
           set -euxo pipefail
           brew install xcodegen meson ninja pkg-config
           # Runner images ship rustup; add the iOS target if it's missing.
-          rustup target add aarch64-apple-ios || {
+          if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            rustup target add aarch64-apple-ios
-          }
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
 
-      # build_ios.sh builds from third_party/build/<name>; the sources are
-      # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
-      - name: Fetch Husk's third-party sources
-        working-directory: Husk
-        run: bash scripts/fetch_sources.sh
-
-      # Henge only needs these three sysroot pieces: libffi (a glib dep),
-      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
-      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
-      # stages entirely: that's the Android emulator, minutes instead of an
-      # hour-plus.
-      - name: Build the iOS libraries Henge needs
-        working-directory: Husk
-        run: bash scripts/build_ios.sh libffi glib libslirp
-
-      - name: Build Husk's on-device pairing library
-        working-directory: Husk
-        run: bash scripts/build_rppairing_ios.sh
-
-      - name: Copy prebuilt deps into Henge
-        working-directory: Henge
-        run: zsh ios/scripts/fetch_deps.sh
+      # libffi, glib (with pcre2 and intl), libslirp and the pairing crate are
+      # fetched and cross-compiled for arm64 iOS into ios/deps inside Henge.
+      - name: Build the iOS dependencies
+        run: bash ios/scripts/fetch_deps.sh
 
       # Xcode's pre-build phase builds the engine, restore stack and bundled Mac
-      # helpers; package_ipa.sh builds the app and writes the IPA.
+      # helpers from ios/deps; package_ipa.sh builds the app and writes the IPA.
       - name: Package Henge.ipa
-        working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh
 
       - name: Upload Henge.ipa
@@ -126,7 +84,6 @@ jobs:
           if-no-files-found: error
 
       - name: Package Henge.tipa
-        working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa

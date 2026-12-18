@@ -53,8 +53,9 @@ int hv_legacy_vmm_process(const uint8_t *proc, size_t size, const char **name) {
 
 int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const char **name) {
     /* The processes that choose an identity route for Apple's account and cloud services. Display,
-       Bluetooth, kernel and software-update callers keep the virtual machine's own answer. */
-    static const char *const names[] = {"sysctl", "henge-adi-probe", "akd", "adid",
+       Bluetooth, kernel and software-update callers keep the virtual machine's own answer; the
+       `sysctl` tool is not routed, so `sysctl kern.hv_vmm_present` shows the true answer too. */
+    static const char *const names[] = {"henge-adi-probe", "akd", "adid",
         "accountsd", "appleaccountd", "amsaccountsd", "storeaccountd", "System Settings",
         "AppleIDSettings", "AKFollowUpExtension", "AAUIFollowUpExtension",
         "AuthenticationServicesAgent", "identityservicesd", "apsd",

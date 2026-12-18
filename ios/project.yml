@@ -100,7 +100,7 @@ targets:
           - "-liconv"
           - "-lresolv"
           - "-lcompression"
-          # On-device pairing for Built-in StikJIT (from Husk's src/rppairing-ios).
+          # On-device pairing for Built-in StikJIT (ios/rppairing-ios).
           - "-lhusk_rppairing"
           - "-framework"
           - "Metal"

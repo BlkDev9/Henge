@@ -87,7 +87,7 @@ static void legacy_apply(HvCpu *c) {
         c->x[8] = result;
         return;
     }
-    uint8_t fields[HV_LEGACY_PROC_SCAN];
+    uint8_t fields[HV_LEGACY_PROC_SCAN]; /* one proc_t: the next allocation's name is not this caller's */
     size_t want = comm && comm + 17 + 33 <= sizeof fields ? comm + 17 + 33 : sizeof fields;
     size_t got = read_kernel_up_to(c, proc, fields, want);
     if (comm) {
@@ -116,7 +116,9 @@ static void legacy_apply(HvCpu *c) {
         }
     }
     /* No trusted offset yet: find the name fields in this caller's own proc_t and keep the offset
-       for every later call. The pair check inside the scan is what makes an offset believable. */
+       for every later call. The read is one proc_t, short of the next allocation, so the pair can
+       only be this caller's own name; the pair check inside the scan is what makes an offset
+       believable. */
     {
         size_t found = hv_legacy_vmm_find_offset(fields, got);
         if (found) {

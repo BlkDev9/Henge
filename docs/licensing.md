@@ -7,7 +7,7 @@ the App Store.
 | Code | Licence | Where |
 | --- | --- | --- |
 | Henge | GPL-2.0-or-later | `core/`, `devices/`, `host/`, `ios/`, `tools/` |
-| Code from Husk | GPL-2.0-or-later | `ios/Henge/JIT/`, `HengeLog.swift`, `Native/henge-ios-jit.*`, `henge-brk.S`, `HengeJITHelper/` |
+| Code from Husk | GPL-2.0-or-later | `ios/Henge/JIT/`, `HengeLog.swift`, `Native/henge-ios-jit.*`, `henge-brk.S`, `HengeJITHelper/`, `ios/rppairing-ios/` |
 | QEMU's vmapple AES device, as a reference | GPL-2.0-or-later | `devices/aes.c` |
 | QEMU's `tcg-apple-jit.h` | LGPL-2.1-or-later | `ios/Henge/Native/` |
 | usbmuxd | GPL-2.0 or GPL-3.0 | `third_party/usbmuxd` |
@@ -19,8 +19,8 @@ the App Store.
 | StikJIT (the Bitrise build applies `ci/stikjit-high-address.patch`) | MPL-2.0 | `ios/vendor/StikJIT/`, `ios/Henge/Resources/legal/` |
 | idevice | MIT | `ios/Henge/Resources/legal/` |
 | Pairing library's Rust crates | Listed per crate | `ios/Henge/Resources/legal/LICENSES-rppairing-crates.txt` |
-| libslirp, pcre2 | BSD | Prebuilt from Husk |
-| glib, libintl | LGPL-2.1-or-later | Prebuilt from Husk |
+| libslirp, pcre2 | BSD | Built by `ios/scripts/fetch_deps.sh` from upstream releases |
+| glib, libintl | LGPL-2.1-or-later | Built by `ios/scripts/fetch_deps.sh` from upstream releases |
 
 idevicerestore's `COPYING` file is LGPL-3.0, while its source headers say LGPL-2.1
 or later. If the `COPYING` file governs, the combined binary is GPL-3.0, which

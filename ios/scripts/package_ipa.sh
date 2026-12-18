@@ -11,8 +11,10 @@ TROLLSTORE=false
 [ "$1" = "--trollstore" ] && TROLLSTORE=true
 OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else (a trial build that must not replace the one on the Desktop)
 [ "$TROLLSTORE" = true ] && OUT="$HOME/Desktop/Henge.tipa"
-# The full device build needs the prebuilt iOS libraries; a fresh clone builds
-# with stand-ins for them, but an IPA has to carry the real networking,
+mkdir -p "$(dirname "$OUT")"
+# The full device build needs the prebuilt iOS libraries, built into ios/deps
+# (not in git) by fetch_deps.sh from their upstream sources. A fresh clone
+# builds with stand-ins for them, but an IPA has to carry the real networking,
 # installer and pairing pieces.
 need_deps() {
     for f in include/slirp/libslirp.h lib/libslirp.a lib/libglib-2.0.a lib/libintl.a lib/libpcre2-8.a lib/libhusk_rppairing.a; do

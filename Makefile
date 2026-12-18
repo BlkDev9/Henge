@@ -213,13 +213,13 @@ merge-check:
 
 # ---- iOS: the engine as a static library for the Henge app (ios/) ----
 # make ios-lib -> build/ios/libhengevm.a. Networking links the arm64 iOS builds
-# of libslirp and glib from Husk's sysroot (scripts there make them); see ios/README.md.
+# of libslirp and glib that ios/scripts/fetch_deps.sh builds into ios/deps; see ios/README.md.
 IOS_SDK_NAME ?= iphoneos
 IOS_SDK = $(shell xcrun --sdk $(IOS_SDK_NAME) --show-sdk-path)
 IOS_TARGET = $(if $(filter iphonesimulator,$(IOS_SDK_NAME)),arm64-apple-ios17.0-simulator,arm64-apple-ios17.0)
 IOS_CC = xcrun --sdk $(IOS_SDK_NAME) clang -target $(IOS_TARGET) -isysroot $(IOS_SDK)
-# ios/deps/include/slirp first when it holds libslirp's headers (they are all the engine takes from there).
-IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
+# ios/deps/include/slirp holds libslirp's headers once ios/scripts/fetch_deps.sh has built them.
+IOS_DEPS ?= $(CURDIR)/ios/deps
 # The iPhoneOS 27.1 SDK's Foundation/NSURL.h imports <Foundation/NSURLHandle.h> and the SDK no longer
 # ships it, so every iPhoneOS compile of a file that imports Foundation needs the empty stand-in in
 # ios/compat/include (the app targets get the same path from ios/project.yml). The engine's C is fine

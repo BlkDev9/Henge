@@ -8,9 +8,12 @@ clone; it uses the real pieces when `ios/deps` is populated, and the same
 stand-ins otherwise, with a warning in the build log. StikJIT 1.9.0 is vendored in
 `ios/vendor/StikJIT/StikJIT.framework`.
 
-For a complete device build, `ios/scripts/fetch_deps.sh` copies the remaining
-prebuilt pieces from a built Husk checkout into `ios/deps` (not in git):
-on-device pairing, libslirp and glib for iOS. Then `ios/scripts/package_ipa.sh`
+For a complete device build, `ios/scripts/fetch_deps.sh` builds the remaining
+pieces for iOS arm64 straight inside Henge into `ios/deps` (not in git) from
+their upstream sources: libffi, glib (with pcre2 and libintl), libslirp for
+guest networking, and the pairing crate in `ios/rppairing-ios` (the built-in
+helper's on-device pairing). It needs Xcode, `meson`, `ninja`, `pkg-config`
+and `rustup` with the `aarch64-apple-ios` target. Then `ios/scripts/package_ipa.sh`
 writes `~/Desktop/Henge.ipa`; `--trollstore` writes `Henge.tipa`, for TrollStore
 and TrollStore Lite, without the entitlements TrollStore bans. Packaging needs
 Xcode 27 or later and `xcodegen`, and still accepts

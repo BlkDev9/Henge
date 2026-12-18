@@ -33,8 +33,8 @@ Based on the first two fixes in upstream [PR #207](https://github.com/Leviidev/H
   truncated physical memory.
 - `make test-pvg`: additionally exercises actual mapper MMIO with controlled
   completions, and real Metal queue completion during snapshot and teardown.
-- The `PVG regression tests` GitHub Actions workflow runs these checks and
-  iOS/macOS compile checks on pushes and pull requests touching this code.
+- `ios/scripts/check_display.sh` also compiles the app Swift sources and the
+  iOS/macOS renderers.
 
 The reporter confirmed that the original wallpaper problem was resolved with
 these PVG changes in build `a2111ec`, on an iPad Pro 12.9-inch (6th generation,
