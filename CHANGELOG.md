@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
+- The pictures flying between a row and the hero carried a bezel whose band was measured off the
+  frame's layout width. While the frame animated from the row's 44 to the hero's 620 — and back on
+  the outgoing picture — the first frame gave the incoming picture the hero's band on the row's
+  size: a wash of black over the thumbnail until the frame moved and the band righted itself. Each
+  picture now travels by its own progress (`SwitchTravel`, an animatable modifier): its rectangle,
+  band, inner corner and outline are worked out together from the interpolated width and height, so
+  the band is always the share of the size it is drawn at. The static thumbnails and hero work
+  theirs from the frame's own size too — `switchPicture` takes the width outright, with no
+  GeometryReader to read a target early (`ios/Henge/HomeView.swift`).
+
 ### The video decoder's device, read against the reference protocol and made ready for a session
 - The vtpv layer was re-read against reims-vgpu's `paravirt` module, which implements the same
   protocol on the host side of Apple's kext, and what did not match it was fixed: `dsta`, `dfrm`

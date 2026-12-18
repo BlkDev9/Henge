@@ -617,17 +617,15 @@ struct HomeView: View {
                 let rowTo = flight.rowTo.offsetBy(dx: -origin.x, dy: -origin.y)
                 ZStack(alignment: .topLeading) {
                     if !landed {
-                        switchPicture(flight.from, image: flight.outgoingImage,
-                                      width: flight.flying ? rowTo.width : heroFrom.width,
-                                      height: flight.flying ? rowTo.height : heroFrom.height)
-                            .offset(x: flight.flying ? rowTo.minX : heroFrom.minX,
-                                    y: flight.flying ? rowTo.minY : heroFrom.minY)
+                        switchPictureBody(flight.from, image: flight.outgoingImage, heroSize: true)
+                            .modifier(SwitchTravel(t: flight.flying ? 1 : 0,
+                                                   from: heroFrom, to: rowTo))
+                            .accessibilityHidden(true)
                     }
-                    switchPicture(flight.to, image: flight.incomingImage,
-                                  width: flight.flying ? heroTo.width : rowFrom.width,
-                                  height: flight.flying ? heroTo.height : rowFrom.height)
-                        .offset(x: flight.flying ? heroTo.minX : rowFrom.minX,
-                                y: flight.flying ? heroTo.minY : rowFrom.minY)
+                    switchPictureBody(flight.to, image: flight.incomingImage, heroSize: true)
+                        .modifier(SwitchTravel(t: flight.flying ? 1 : 0,
+                                               from: rowFrom, to: heroTo))
+                        .accessibilityHidden(true)
                 }
                 .allowsHitTesting(false)
                 // The flight's own curve, carried by the flag itself: the pictures' run
@@ -637,6 +635,11 @@ struct HomeView: View {
                 // (`.animation(_:value:)` on `zoomOut`, HengeApp). The flag flips once per
                 // flight, so this fires for the flight alone; the landing's copy handoff
                 // (`landed`, 600 ms in) stays unanimated, as the seamless swap it is.
+                // The pictures' rectangles, corners and bands are all worked out from `t`
+                // (`SwitchTravel`) rather than animated frame by frame: a frame animating
+                // its size and a GeometryReader reading its landing width made the incoming
+                // picture wear the hero's band for a frame, too thick on the row, until it
+                // moved.
                 .animation(reduceMotion ? nil : DeskMotion.switchFly, value: flight.flying)
             }
         }
@@ -666,40 +669,77 @@ struct HomeView: View {
     /// to the inner corner — its whole face kept inside the thick bezel, the hairline round
     /// the outer edge, and the frame's own outline and corner the device's.
     private func switchPicture(_ mac: VirtualMac, image: UIImage?, width: CGFloat, height: CGFloat) -> some View {
-        let heroSize = width > 100
+        let band = PreviewBezel.width(for: width)
+        let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
         return ZStack {
             Color.black
-            // The band and the inner corner read off the frame's *animated* size, as the
-            // bezel's own stroke does: the flight's rects animate, and a band worked out
-            // from the target width alone had the outgoing picture carry the hero's full
-            // band while its frame was still most of the way home to the row — the bezel
-            // read far thicker than idle over the flight's first frames.
-            GeometryReader { geo in
-                let band = PreviewBezel.width(for: geo.size.width)
-                let innerCorner = max(PreviewBezel.corner(for: geo.size.width) - band, 0)
-                ZStack {
-                    Desk.raised.opacity(0.5)
-                    if let image {
-                        Image(uiImage: image).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: "macwindow.on.rectangle")
-                            .font(.system(size: heroSize ? 46 : 15, weight: .light))
-                            .foregroundStyle(Desk.faint)
-                    }
-                }
-                .frame(width: max(geo.size.width - 2 * band, 0), height: max(geo.size.height - 2 * band, 0))
+            switchPictureBody(mac, image: image, heroSize: width > 100)
+                .frame(width: max(width - 2 * band, 0), height: max(height - 2 * band, 0))
                 .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
         }
         .frame(width: width, height: height)
         // The device's own corner at this frame's width, and the black band inside it: the row
         // thumbnail, the picture flying between a row and the hero, and the hero at rest all wear
-        // the one shape, and its corner is the device's at whatever size they are drawn.
+        // the one shape, and its corner is the device's at whatever size they are drawn. The band
+        // and inner corner come from the frame's own size here, not a GeometryReader: measured off
+        // the proposed target it would be the hero's width for a frame while this picture was still
+        // the row's, a band far too thick until the frame moved.
         .clipShape(PreviewShape())
-        .previewBezel()
+        .overlay(PreviewShape().strokeBorder(Color.black, lineWidth: band))
         .overlay(PreviewShape().strokeBorder(Desk.hairline, lineWidth: 0.5))
         .accessibilityHidden(true)
+    }
+
+    /// The picture alone, without its frame or bezel: the grey slot behind, and the image (or the
+    /// placeholder symbol when a picture has none).
+    @ViewBuilder private func switchPictureBody(_ mac: VirtualMac, image: UIImage?, heroSize: Bool) -> some View {
+        ZStack {
+            Desk.raised.opacity(0.5)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: heroSize ? 46 : 15, weight: .light))
+                    .foregroundStyle(Desk.faint)
+            }
+        }
+    }
+}
+
+/// One picture of a swap in flight: its rectangle, band, inner corner and outline travel
+/// together on the flight's own progress `t` — from the rectangle it leaves, to the one it lands
+/// in — so the bezel is always the share of the size it is drawn at, never worked out from the
+/// landing width a frame early. The outgoing picture travels from the hero to its row, the
+/// incoming one from its row to the hero; `from` and `to` are in the overlay's own space.
+private struct SwitchTravel: ViewModifier, Animatable {
+    var t: Double
+    let from: CGRect
+    let to: CGRect
+
+    var animatableData: Double {
+        get { t }
+        set { t = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let k = CGFloat(t)
+        let width = from.width + (to.width - from.width) * k
+        let height = from.height + (to.height - from.height) * k
+        let x = from.minX + (to.minX - from.minX) * k
+        let y = from.minY + (to.minY - from.minY) * k
+        let band = PreviewBezel.width(for: width)
+        let innerCorner = max(PreviewBezel.corner(for: width) - band, 0)
+        return ZStack {
+            Color.black
+            content
+                .frame(width: max(width - 2 * band, 0), height: max(height - 2 * band, 0))
+                .clipShape(RoundedRectangle(cornerRadius: innerCorner, style: .continuous))
+        }
+        .frame(width: width, height: height)
+        .clipShape(PreviewShape())
+        .overlay(PreviewShape().strokeBorder(Color.black, lineWidth: band))
+        .overlay(PreviewShape().strokeBorder(Desk.hairline, lineWidth: 0.5))
+        .offset(x: x, y: y)
     }
 }
 
