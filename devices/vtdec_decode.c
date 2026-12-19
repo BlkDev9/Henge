@@ -288,7 +288,7 @@ static int convert_bgra(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t
         uint8_t *dst = out->luma + (size_t)y * out->luma_pitch;
         for (uint32_t x = 0; x < width; x++) {
             const uint8_t *px = row + (size_t)x * 4;
-            put16(dst + (size_t)x * 2, bgra_y10(px[2], px[1], px[0]));
+            put16(dst + (size_t)x * 2, (unsigned)(bgra_y10(px[2], px[1], px[0]) << 6));
         }
     }
     for (uint32_t cy = 0; cy < ch; cy++) {
@@ -307,8 +307,8 @@ static int convert_bgra(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t
                 }
             }
             r = (r + n / 2) / n, g = (g + n / 2) / n, b = (b + n / 2) / n;
-            put16(dst + (size_t)cx * 4, bgra_cb10(r, g, b));
-            put16(dst + (size_t)cx * 4 + 2, bgra_cr10(r, g, b));
+            put16(dst + (size_t)cx * 4, (unsigned)(bgra_cb10(r, g, b) << 6));
+            put16(dst + (size_t)cx * 4 + 2, (unsigned)(bgra_cr10(r, g, b) << 6));
         }
     }
     return 0;

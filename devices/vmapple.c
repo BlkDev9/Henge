@@ -103,6 +103,7 @@ void hv_vmapple_debugger_trap(HvVmapple *b) {
        every CPU for seconds at a moment the guest is already stopped. */
     dump_panic_text(b, 1ull << 30);
     hv_wc_dump(b->m); /* the walk cache's state where the panic met it (HV_WC) */
+    hv_aes_dump_panic(b->aes); /* the AES pages' last events where the panic met them (devices/aes.h) */
 }
 
 static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
@@ -111,6 +112,7 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
     b->panic_events = v;
     fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
     hv_wc_dump(b->m); /* the walk cache's state where the panic met it (HV_WC) */
+    hv_aes_dump_panic(b->aes); /* the AES pages' last events where the panic met them (devices/aes.h) */
     dump_panic_text(b, 0);
     if (v & 1) hv_machine_halt(b->m, HV_HALT_PANIC);
 }
@@ -398,7 +400,10 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
     }
     /* HV_VTDEC: the video decoder's device (106b:1a03), for the guest's VideoToolbox to find. */
-    if (hv_knob[HV_K_VTDEC]) b->vtdec = hv_vtdec_create(m, b->pcie);
+    if (hv_knob[HV_K_VTDEC]) {
+        b->vtdec = hv_vtdec_create(m, b->pcie);
+        if (b->vtdec) hv_vtdec_set_pvg(b->vtdec, b->pvg);
+    }
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */
     if (cfg->run_installer1 || cfg->run_installer2) {
         b->vusb = hv_virtio_usb_create(m, b->pcie);

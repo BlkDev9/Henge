@@ -87,6 +87,11 @@ typedef struct {
     uint32_t nrel;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
+    /* Which pool values are host pointers (a RAM region's base or its per-page code map): the cache keeps those
+       as offsets from their region, and only those. A value is marked here, where it is put, rather than guessed
+       from its number when the plan is recorded: a guest address can fall inside a host mapping's range, and a
+       plan replayed on the next boot would then move it by the difference between two runs' mappings. */
+    uint32_t pptr[MAX_LITS / 32];
     uint32_t npool;
     LitFix fix[MAX_LITS];
     uint32_t nfix;
@@ -240,9 +245,19 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    JavaScriptCore run 11x). */
 static void put_lit(Emit *e, int reg, uint64_t value) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
-    e->pool[e->npool] = value;
+    uint32_t i = e->npool;
+    e->pool[i] = value;
+    e->pptr[i >> 5] &= ~(1u << (i & 31)); /* a plain value: never moved to another run's mapping */
     e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x58000000u | reg);
+}
+
+/* The same for a host pointer: the RAM region's base or its per-page code map (core/trans_cache.h keeps
+   those as offsets). Nothing in the emitted code needs to know: the value is the same in this run's words. */
+static void put_lit_ptr(Emit *e, int reg, uint64_t value) {
+    uint32_t n = e->npool;
+    put_lit(e, reg, value);
+    if (e->npool != n) e->pptr[n >> 5] |= 1u << (n & 31);
 }
 
 /* adr xR, <16-byte HvHelperInfo in the pool> */
@@ -346,6 +361,8 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         uint32_t info = e->npool;
         e->pool[info] = data;
         e->pool[info + 1] = target;
+        e->pptr[info >> 5] &= ~(1u << (info & 31));
+        e->pptr[(info + 1) >> 5] &= ~(1u << ((info + 1) & 31));
         e->npool += 2;
         e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
         put(e, 0x10000007u);             /* adr x7, data */
@@ -561,6 +578,8 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     uint32_t info = e->npool;
     e->pool[info] = pc;
     e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
+    e->pptr[info >> 5] &= ~(1u << (info & 31)); /* a guest PC and the instruction: plain values */
+    e->pptr[(info + 1) >> 5] &= ~(1u << ((info + 1) & 31));
     e->npool += 2;
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
@@ -1362,14 +1381,14 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t o1 = e->nool - 1;
     put(e, LDR_X(U, T, tlb + 24));
     put(e, ADD_LSL(A, A, U, 0));                                   /* host address */
-    put_lit(e, U, (uint64_t)(uintptr_t)ram->host);
+    put_lit_ptr(e, U, (uint64_t)(uintptr_t)ram->host);
     put(e, SUB_X(A, A, U));
     put(e, UBFM_X(A, A, HV_TLB_PAGE_BITS, 63));                    /* page index in the main RAM */
     put(e, UBFM_X(U, A, ram->pages_log2, 63));
     put(e, CBNZ_X(U));                                             /* not in it */
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
     uint32_t o2 = e->nool - 1;
-    put_lit(e, U, (uint64_t)(uintptr_t)ram->code_pages);
+    put_lit_ptr(e, U, (uint64_t)(uintptr_t)ram->code_pages);
     put(e, 0x38606800u | (uint32_t)A << 16 | (uint32_t)U << 5 | (uint32_t)U); /* ldrb wU, [xU, xA] */
     put(e, CBNZ_X(U) & ~(1u << 31));                               /* cbnz wU: code there */
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
@@ -2513,21 +2532,28 @@ static void record_plan(HvMachine *m, HvBlock *b) {
         uintptr_t at = (uintptr_t)e->pool[k];
         uint8_t kind = HV_TC_POOL_PLAIN;
         values[k] = e->pool[k];
-        for (int i = 0; i < m->nram; i++) {
-            uintptr_t host = (uintptr_t)m->ram[i].host, maps = (uintptr_t)m->ram[i].code_pages;
-            if (host && at >= host && at < host + m->ram[i].size) {
-                kind = HV_TC_POOL_RAM_HOST(i);
-                values[k] = at - host;
-                break;
+        if (e->pptr[k >> 5] & (1u << (k & 31))) {
+            /* A host pointer, marked where the emitter put it (put_lit_ptr): a guest address that falls in a
+               host mapping's number range stays plain, and is not moved to another run's mapping on replay.
+               One inside no RAM region is a host address the format cannot state: not cached rather than wrong. */
+            int found = 0;
+            for (int i = 0; i < m->nram && !found; i++) {
+                uintptr_t host = (uintptr_t)m->ram[i].host, maps = (uintptr_t)m->ram[i].code_pages;
+                if (host && at >= host && at < host + m->ram[i].size) {
+                    kind = HV_TC_POOL_RAM_HOST(i);
+                    values[k] = at - host;
+                    found = 1;
+                } else if (maps && at >= maps && at < maps + m->ram[i].npages) {
+                    kind = HV_TC_POOL_CODEPAGES(i);
+                    values[k] = at - maps;
+                    found = 1;
+                }
             }
-            if (maps && at >= maps && at < maps + m->ram[i].npages) {
-                kind = HV_TC_POOL_CODEPAGES(i);
-                values[k] = at - maps;
-                break;
-            }
+            if (!found) return;
+        } else if (m->jit.base && at >= (uintptr_t)m->jit.base &&
+                   at < (uintptr_t)m->jit.base + (size_t)m->jit.capacity * 4) {
+            return; /* a plain value inside the code cache is a host address the format cannot state */
         }
-        if (kind == HV_TC_POOL_PLAIN && m->jit.base && at >= (uintptr_t)m->jit.base &&
-            at < (uintptr_t)m->jit.base + (size_t)m->jit.capacity * 4) return;
         kinds[k] = kind;
     }
     HvTransCachePlan p = { .nhot = e->nhot, .ncold = e->ncold, .pool_at = e->pool_at, .npool = e->npool,
@@ -2570,14 +2596,23 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
        almost never matches the page the target is in now -- so every entry of the block goes through the dispatcher
        (entries 100% chain fill, an IJC fill each, in the 2026-12-18 log of macOS 27's scheduler). Placement gives
        it again, as it does the slot's other state: 0 when the target is in the block's own page (the same mapping
-       as the block's, nothing to check), else looked up now, as put_branch_exit looks it up. A fresh translation's
+       as the block's, nothing to check), else looked up now, as put_branch_exit looks it up (1 when the target
+       page is not mapped yet: no addend, and not the block's own page either). A fresh translation's
        slots already hold what its emit found, so only a replay looks them up again. */
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
     const uint64_t block_page = b->va & ~page_mask;
     if (replayed) {
         for (uint32_t k = 0; k < e->nsite; k++) {
             uint64_t t = e->site[k].target;
-            m->slot_xa[e->site[k].slot] = (t & ~page_mask) == block_page ? 0 : cross_addend(m, e->site[k].flags, t);
+            uint64_t xa = 0;
+            if ((t & ~page_mask) != block_page) {
+                xa = cross_addend(m, e->site[k].flags, t);
+                /* The target page is mapped nowhere yet: the addend is not known, and 0 would say the target is
+                   in this block's own page -- the early chain below and chain() would then take the block for
+                   that page and jump to whatever body it names. 1 is no addend (every one is 16 KB aligned). */
+                if (!xa) xa = 1u;
+            }
+            m->slot_xa[e->site[k].slot] = xa;
         }
     }
     /* Exits in the page to blocks that exist already (or back to this one's

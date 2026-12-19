@@ -167,6 +167,10 @@ typedef struct HvVtdecMsg {
     uint64_t reply_id;
     const uint8_t *p; /* the parameter atoms (and any further fragments' headers) */
     uint32_t p_len;
+    /* The first nonzero surface ID in the leading 48-byte "subs" atom, 0 when the message
+       carries none (an IOSurface ID, the PVG mapper's mapping id): the surface the message
+       lends (devices/vtdec.h). */
+    uint64_t surface;
 } HvVtdecMsg;
 
 /* The message's header, the first vtpv atom at or after its start. 1, or 0 without one. */
@@ -252,10 +256,23 @@ typedef struct HvVtdecRegion {
    picture is (x420). With `region`, only that part of the picture is written, at its place in
    the surface (a tile); NULL writes the whole picture, which must be the surface's size.
    Returns 1 when written, 0 when the message lent no surface or one too small (the picture
-   then stays on the host). */
+   then stays on the host). This is the fallback where the message names no surface the PVG
+   mapper has. */
 int hv_vtdec_write_surface(HvVirtio *v, const HvVirtqElem *e, const HvVtdecPicture *pic,
                             const HvVtdecSurfaceLayout *layout, const HvVtdecRegion *region,
                             int log);
+/* Reads a PVG mapper's surface descriptor (1 KB, or 512 bytes for macOS 14's compact one)
+   into `out`: 1 read, 0 where it does not read (size, allocation or planes past it). */
+int hv_vtdec_surface_descriptor(const uint8_t *desc, uint32_t len, int compact,
+                                 HvVtdecSurface *out);
+/* Writes `pic`'s picture (or its `region`) into the guest's surface `surface` (the PVG
+   mapper's mapping id) through `d->lent`: 1 written, 0 otherwise (no mapper surface, a format
+   this host does not write, a region past it, or a page that is not in guest RAM). The
+   picture is `x420` (10-bit two-plane 4:2:0, video range), and is converted into the
+   surface's own format (the still wallpaper's tiles are `444f`, 8-bit two-plane 4:4:4 full
+   range). */
+int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
+                         const HvVtdecRegion *region, int log);
 /* TDrs: a tile session's output buffer attributes (`,cba`: the format and the alignments) and
    the tiles it decodes (`,trd`: Apple's hardware decoder's measured limits). One message, built
    into buf; its length, or 0 when it does not fit. */

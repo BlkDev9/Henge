@@ -1,6 +1,7 @@
 #include "aes.h"
 
 #include <CommonCrypto/CommonCryptor.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,8 @@
 #define IRQ_INVALID_CMD (1u << 2)
 #define IRQ_FLAG (1u << 5)
 
+#define RING_EVENTS ((uint32_t)(sizeof a->ring / sizeof a->ring[0]))
+
 static const uint32_t key_lens[4] = {16, 24, 32, 64};
 
 /* Built-in keys 1-3, as QEMU defines them: 32 bytes, the first byte is the index. */
@@ -33,8 +36,97 @@ static HvAesKey builtin(uint32_t sel) {
     return k;
 }
 
+/* ---- What the two pages did, for the guest's panic -------------------------------------------
+
+   See devices/aes.h: the ring keeps the last events, the oldest overwritten, and a command keeps
+   every word as it arrives. A register access that repeats the one before is a count on that
+   event, so a driver polling a status register does not push the commands out of the ring. */
+
+static HvAesEvent *aes_ring_event(HvAes *a, uint8_t kind, uint32_t off) {
+    HvAesEvent *e = &a->ring[a->ring_at];
+    a->ring_at = (a->ring_at + 1u) % RING_EVENTS;
+    if (a->ring_len < RING_EVENTS) a->ring_len++;
+    e->kind = kind;
+    e->n = 0;
+    e->count = 0;
+    e->off = off;
+    e->when = mach_absolute_time();
+    return e;
+}
+
+static void aes_ring_io(HvAes *a, uint8_t kind, uint32_t off, uint32_t v) {
+    HvAesEvent *last = a->ring_len ? &a->ring[(a->ring_at + RING_EVENTS - 1u) % RING_EVENTS] : NULL;
+    if (last && last->kind == kind && last->off == off && last->w[0] == v && last->count < 0xffff) {
+        last->count++;
+        last->when = mach_absolute_time();
+        return;
+    }
+    HvAesEvent *e = aes_ring_event(a, kind, off);
+    e->count = 1;
+    e->w[e->n++] = v;
+}
+
+static void aes_ring_fifo(HvAes *a, uint32_t v) {
+    if (a->fifo_idx >= 9) { /* dropped: the FIFO was full (the command before it never completed) */
+        aes_ring_io(a, 'X', 0, v);
+        return;
+    }
+    if (a->fifo_idx == 0 || !a->ring_cmd || a->ring[a->ring_cmd - 1u].kind != 'C') {
+        HvAesEvent *e = aes_ring_event(a, 'C', 0);
+        a->ring_cmd = (uint8_t)(((a->ring_at + RING_EVENTS - 1u) % RING_EVENTS) + 1u);
+        e->count = 1;
+        e->w[e->n++] = v;
+        return;
+    }
+    HvAesEvent *e = &a->ring[a->ring_cmd - 1u];
+    if (e->n < (uint8_t)(sizeof e->w / sizeof e->w[0])) e->w[e->n++] = v;
+}
+
+/* The engine's state and its last events, once per machine: a panic that is the same pc and far
+   every run has no trace of what the engine was doing then in a plain log, and this is what says
+   which command the driver was finishing when it went off its own buffer. */
+void hv_aes_dump_panic(HvAes *a) {
+    if (!a || a->panic_dumped) return;
+    a->panic_dumped = 1;
+    fprintf(stderr, "hengevm: aes: at the panic: status %x q_status %x irq_status %x irq_enable %x watermark %x flag_info %x, "
+                    "encrypt %d cbc %d, keys %u/%u bytes, fifo %u, irq %d\n",
+            a->status, a->q_status, a->irq_status, a->irq_enable, a->watermark, a->flag_info, a->encrypt, a->cbc,
+            a->key[0].len, a->key[1].len, a->fifo_idx, a->irq_line);
+    if (!a->ring_len) return;
+    uint64_t now = mach_absolute_time();
+    const HvAesEvent *first = &a->ring[(a->ring_at + RING_EVENTS - a->ring_len) % RING_EVENTS];
+    const HvAesEvent *newest = &a->ring[(a->ring_at + RING_EVENTS - 1u) % RING_EVENTS];
+    /* The times: from the first event kept, in milliseconds (the host's counter is 24 MHz on every
+       Apple Silicon it builds for), and how long before this dump the last one was. An engine that was
+       idle for seconds before the panic was not what the driver was doing then. */
+    fprintf(stderr, "hengevm: aes: the last %u events, oldest first (the last %.1f ms before this dump, the first %.1f ms before):\n",
+            a->ring_len, (double)(now - newest->when) / 24e3, (double)(now - first->when) / 24e3);
+    for (uint32_t i = 0; i < a->ring_len; i++) {
+        const HvAesEvent *e = &a->ring[(a->ring_at + RING_EVENTS - a->ring_len + i) % RING_EVENTS];
+        double at_ms = (double)(e->when - first->when) / 24e3;
+        if (e->kind == 'C') {
+            fprintf(stderr, "  +%.1f aes cmd", at_ms);
+            for (uint32_t k = 0; k < e->n; k++) fprintf(stderr, " %08x", e->w[k]);
+            fprintf(stderr, "\n");
+        } else if (e->kind == 'I') {
+            fprintf(stderr, "  +%.1f aes irq line %u\n", at_ms, e->w[0]);
+        } else if (e->kind == 'X') {
+            fprintf(stderr, "  +%.1f aes fifo full: word %08x dropped\n", at_ms, e->w[0]);
+        } else if (e->kind == 'R') {
+            fprintf(stderr, "  +%.1f aes read %s+%x = %x%s\n", at_ms, e->off & 0x10000u ? "aes2 " : "", e->off & 0xffffu,
+                    e->w[0], e->count > 1 ? " (again)" : "");
+        } else {
+            fprintf(stderr, "  +%.1f aes write %s+%x = %x%s\n", at_ms, e->off & 0x10000u ? "aes2 " : "", e->off & 0xffffu,
+                    e->w[0], e->count > 1 ? " (again)" : "");
+        }
+    }
+}
+
 static void update_irq(HvAes *a) {
-    hv_gicv3_set_irq(a->gic, a->intid, (a->irq_status & a->irq_enable) != 0);
+    int level = (a->irq_status & a->irq_enable) != 0;
+    if (level != a->irq_line) aes_ring_io(a, 'I', 0, (uint32_t)level);
+    a->irq_line = level;
+    hv_gicv3_set_irq(a->gic, a->intid, level);
 }
 
 static int has_payload(HvAes *a, uint32_t words) {
@@ -139,17 +231,20 @@ static void fifo_process(HvAes *a) {
 static uint64_t aes1_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    uint64_t v = 0;
     switch (off) {
-    case REG_STATUS: return a->status;
-    case REG_IRQ_STATUS: return a->irq_status;
-    case REG_IRQ_ENABLE: return a->irq_enable;
-    case REG_WATERMARK: return a->watermark;
-    case REG_Q_STATUS: return a->q_status;
-    case REG_FLAG_INFO: return a->flag_info;
+    case REG_STATUS: v = a->status; break;
+    case REG_IRQ_STATUS: v = a->irq_status; break;
+    case REG_IRQ_ENABLE: v = a->irq_enable; break;
+    case REG_WATERMARK: v = a->watermark; break;
+    case REG_Q_STATUS: v = a->q_status; break;
+    case REG_FLAG_INFO: v = a->flag_info; break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: read of unknown offset %llx\n", (unsigned long long)off);
-        return 0;
+        break;
     }
+    aes_ring_io(a, 'R', (uint32_t)off, (uint32_t)v);
+    return v;
 }
 
 static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
@@ -159,13 +254,16 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     case REG_IRQ_STATUS: a->irq_status &= ~(uint32_t)v; break;
     case REG_IRQ_ENABLE: a->irq_enable = (uint32_t)v; break;
     case REG_FIFO:
+        aes_ring_fifo(a, (uint32_t)v);
         if (a->fifo_idx < 9) a->fifo[a->fifo_idx++] = (uint32_t)v;
         fifo_process(a);
         break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: write of unknown offset %llx\n", (unsigned long long)off);
+        aes_ring_io(a, 'W', (uint32_t)off, (uint32_t)v);
         return;
     }
+    if (off != REG_FIFO) aes_ring_io(a, 'W', (uint32_t)off, (uint32_t)v);
     update_irq(a);
 }
 
@@ -181,6 +279,7 @@ static uint64_t aes2_read(void *opaque, uint64_t off, unsigned size) {
             fprintf(stderr, "hengevm: aes2: read +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
         }
     }
+    aes_ring_io(a, 'R', 0x10000u | (uint32_t)off, (uint32_t)v);
     return v;
 }
 
@@ -190,6 +289,7 @@ static void aes2_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     if ((off & 3) == 0 && off / 4 < sizeof a->aes2_regs / sizeof a->aes2_regs[0])
         a->aes2_regs[off / 4] = (uint32_t)v;
     if (a->m->log) fprintf(stderr, "hengevm: aes2: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
+    aes_ring_io(a, 'W', 0x10000u | (uint32_t)off, (uint32_t)v);
 }
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid) {

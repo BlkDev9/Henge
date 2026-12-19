@@ -52,8 +52,10 @@ copies of every replayed block in the JIT region and wrote the first placement's
 into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
 Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
-region's host pointer and its per-page code map) are written as an offset and the region's index,
-and placement turns them back into this run's pointers. The address of the slot an exit chains
+region's host pointer and its per-page code map) are marked where the emitter puts them
+(`put_lit_ptr`), written as an offset and the region's index, and placement turns them back into
+this run's pointers: a guest address that happens to fall inside a host mapping's range is plain
+data and stays as written. The address of the slot an exit chains
 through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
 writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
 not the one the plan was recorded with. Placement gives the slot the rest of its state too: the
@@ -228,9 +230,12 @@ still holds what it always did.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
-the record's, and then the record's VA, PA (for the exact lookup), flags, guest length and FNV-1a.
-Everything is refused but a record that matches on all of them, so a wrapped ring, a write that was
-cut short or a file from another emitter costs a translation and never a wrong one.
+the record's, and then the record's VA, PA (for the exact lookup), flags, guest length and FNV-1a,
+and the record's own sum over its header and its blob (written after the blob: a record whose
+header's page reached the disk and whose blob's pages did not, from a process that died between the
+kernel's writebacks, fails it). Everything is refused but a record that matches on all of them, so
+a wrapped ring, a write that was cut short or a file from another emitter costs a translation and
+never a wrong one.
 
 This does not make the code cache permanent -- a block must be in the JIT region to run, and that
 region is the 1.5 GB the ring already uses -- and it does not make an eviction cheaper: the chains

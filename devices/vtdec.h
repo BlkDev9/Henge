@@ -19,10 +19,17 @@
    offers on queue 1 (each about 16 KiB) without kicking — the host reads that queue whenever it
    has something to send, as Apple's does. A reply waits in the outbox while the guest has offered
    no receive buffer (a request's element is answered at once, so the guest's send never stalls on
-   it). A message that lends the guest's surface (a `Dbuf` answer, a `dtil`) carries it in the
-   element's writable segments past the 4-byte slot: the decoded picture is written there, as the
-   guest's VideoToolbox lays a buffer out from the attributes `Dpba` (a frame) or `TDrs` (a tile)
-   asked for, and the element is completed once it is.
+   it). A message that lends the guest's surface (a `Dbuf` answer, a `dtil`) names it in the
+   leading 48-byte `subs` atom before the header: up to five big-endian u64 IOSurface IDs, the
+   first nonzero one the picture's. That ID is the PVG mapper's mapping id (the guest's Metal
+   driver maps its IOSurfaces under their IOSurface IDs, devices/pvg_metal.m), so the host reads
+   the surface's guest pages and layout from the mapper's descriptor (devices/pvg_lite.c,
+   devices/vtdec.c) and writes the decoded picture into those pages before the status goes
+   back. The element's 4-byte slot is the status; where a message lends no surface the mapper
+   has (or with the device off), the picture is written into the element's writable segments
+   past the slot when it has any. The decoded picture is in `x420` (10-bit two-plane 4:2:0,
+   video range), and is converted when the guest's IOSurface has another format (the still
+   wallpaper's tiles are `444f`, 8-bit two-plane 4:4:4 full range).
 
    HV_VTDEC (Engine settings, on) creates the device: a virtio device with Apple's PCI ID. While it
    runs, the guest's VideoToolbox decodes through it: a create of a codec the host's hardware decoder
@@ -85,6 +92,40 @@ typedef struct HvVtdecSession {
     uint32_t tiles_fd_len;
 } HvVtdecSession;
 
+/* The guest's surface a message lends (the first nonzero IOSurface ID of its `subs` atom),
+   as the PVG mapper describes it: its format, size, allocation and planes. `plane` is in
+   pixels/samples across and from the surface's first pixel (after `first` bytes in the mapped
+   surface). The ops resolve the mapper's page list into `pages` (the guest's 16 KB pages) and
+   write rows into them (devices/vtdec.c's hv_vtdec_set_pvg, devices/vtdec_wire.c's
+   hv_vtdec_write_lent). */
+typedef struct HvVtdecSurfacePlane {
+    uint64_t offset; /* bytes from the surface's first pixel (after `first`) */
+    uint64_t row;    /* bytes from one row to the next */
+    uint32_t width, height;
+} HvVtdecSurfacePlane;
+
+typedef struct HvVtdecSurface {
+    uint32_t fourcc; /* the IOSurface's pixel format */
+    uint32_t width, height;
+    uint32_t planes; /* planes `plane` holds: 0, 1 or 2 */
+    uint64_t first;  /* bytes from the mapped surface's first byte to its pixels */
+    uint64_t length; /* bytes the mapper's pages cover (a multiple of 16 KB) */
+    uint64_t npages; /* length >> 14 */
+    uint32_t page_list; /* the mapper descriptor's page list word (bit 0 set) */
+    HvVtdecSurfacePlane plane[2];
+    uint32_t *pages; /* the guest's page entries (the ops' own, resolved by open) */
+    void *opaque;    /* the ops' own */
+} HvVtdecSurface;
+
+typedef struct HvVtdecLent {
+    void *ctx;
+    /* 1 and the surface where the mapper has it, 0 where it does not. */
+    int (*open)(void *ctx, uint64_t id, HvVtdecSurface *out);
+    /* Writes `len` bytes at `offset` from the mapped surface's first byte: 1 written. */
+    int (*write)(void *ctx, const HvVtdecSurface *s, uint64_t offset, const void *src, uint64_t len);
+    void (*close)(void *ctx, HvVtdecSurface *s);
+} HvVtdecLent;
+
 typedef struct HvVtdec {
     HvVirtio vio;
     int log;
@@ -121,9 +162,13 @@ typedef struct HvVtdec {
     /* host decoder engine, one for both codecs (devices/vtdec_decode.c) */
     void *decode; /* HvVtdecDecode *, kept as void * so the header needs no include */
     /* the element whose message is being answered (devices/vtdec.c's handle_message): its
-       writable segments past the 4-byte slot are the surface the guest lent with it, where a
-       picture is written; NULL where none is (the tests' calls, a message that lent none) */
+       writable segments past the 4-byte slot are the surface a message lends where its `subs`
+       atom names none the mapper has, and the picture is written there instead; NULL where
+       none is (the tests' calls, a message that lent none) */
     HvVirtqElem *elem;
+    /* the PVG mapper's surfaces (the guest's lent IOSurfaces, by their IDs): the picture
+       goes into the mapper's pages (devices/vtdec.c's hv_vtdec_set_pvg) */
+    HvVtdecLent lent;
     /* sessions the guest has opened, by 16-byte UUID */
     HvVtdecSession sessions[HV_VTDEC_MAX_SESSIONS];
     uint64_t decoded, decode_failed; /* frames the host's hardware decoder returned, and frames it failed */
@@ -133,6 +178,10 @@ typedef struct HvVtdec {
    the bus is full or memory ran out. */
 HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus);
 void hv_vtdec_destroy(HvVtdec *d);
+/* The guest surfaces a message lends are the PVG mapper's: every message's leading `subs`
+   atom names them by IOSurface ID, which is the mapper's mapping id. The device reads their
+   descriptors and pages through pvg (devices/vtdec.c; NULL where there is none). */
+void hv_vtdec_set_pvg(HvVtdec *d, void *pvg);
 /* a host-initiated message to the guest on queue 1 (a reply or a request of ours): 1 if a receive
    buffer took it now, 0 if it waits in the outbox for the next one */
 int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len);

@@ -46,7 +46,7 @@
 
 #define SPILL_HEADER 4096u   /* magic+version, fingerprint, slots, data start and end, at, stamp */
 #define SPILL_SLOT   16u     /* key32, record offset / 8, stamp, unused */
-#define SPILL_REC    40u     /* stamp, ninsns, flags, blob length, va, pa, hash; then the blob */
+#define SPILL_REC    48u     /* stamp, ninsns, flags, blob length, va, pa, hash, the record's own sum; then the blob */
 #define SPILL_PROBES 64      /* slots a lookup or an insert walks before it gives up */
 
 struct HvTransSpill {
@@ -451,6 +451,26 @@ int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_
 /* The directory holds key32 and offset>>3, so a 32 GB file still fits each of them in 32 bits. */
 static uint32_t *spill_dir(struct HvTransSpill *s) { return (uint32_t *)(s->base + SPILL_HEADER); }
 
+/* What a record holds, over its header and its blob. The file is a mapping the kernel writes back a page at a
+   time, in no order: a process that dies in the middle of a record (killed, jetsam, a panic on the way out) can
+   leave the header's page on disk and a blob page of an older record there, and the stamp, key and hash the
+   header carries would all match. The sum is written after the blob, so a record whose pages are not all its
+   own fails here, and the lookup goes on to the next slot instead of placing words that are not its plan. */
+static uint64_t spill_record_sum(const unsigned char *r, size_t len) {
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < 40; i++) h = (h ^ r[i]) * UINT64_C(0x100000001b3);
+    const unsigned char *p = r + SPILL_REC;
+    size_t left = len;
+    for (; left >= 8; p += 8, left -= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8); /* every target this builds for is little-endian */
+        h = (h ^ w) * UINT64_C(0x100000001b3);
+        h ^= h >> 32;
+    }
+    for (; left; left--) h = (h ^ *p++) * UINT64_C(0x100000001b3);
+    return h;
+}
+
 static size_t spill_record_len(size_t blob) { return (SPILL_REC + blob + 7u) & ~(size_t)7u; }
 
 /* Publish a record under one key. The oldest slot in the probe window is reused when the window is
@@ -494,6 +514,7 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
     put_u64(r + 24, e->pa);
     put_u64(r + 32, e->hash);
     memcpy(r + SPILL_REC, blob, len);
+    put_u64(r + 40, spill_record_sum(r, len)); /* last: a record that reaches the disk in halves is not its plan */
     spill_publish(s, key_of(e->va, 0, e->flags), at, stamp);
     /* A full probe window is not a failure: the record is in the ring, and the slot that names it
        comes with the next plan that hashes nearby. */
@@ -595,6 +616,9 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
         if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
         if (get_u64(r + 16) != va || get_u32(r + 8) != flags) continue;
         if (!any_pa && get_u64(r + 24) != pa) continue;
+        /* The record's own sum: one whose header's page and blob's pages do not both belong to it is refused
+           before any of its words are read as a plan. */
+        if (get_u64(r + 40) != spill_record_sum(r, len)) continue;
         /* The record's own key and hash are what is checked: the caller has not read a length yet, so
            the bytes it has are hashed with the length the record claims, and must match the hash the
            record keeps. A torn or overwritten record cannot pass both. */

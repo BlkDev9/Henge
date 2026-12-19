@@ -730,6 +730,11 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
     return hv_phys_ptr(p->m, ((uint64_t)(*e & ~1u) << 12) + (mapping % per) * (uint64_t)size, size);
 }
 
+void hv_pvg_lite_mapper_reg(HvPvgLite *p, uint64_t off, uint64_t v) {
+    if (!p) return;
+    if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
+}
+
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
     return p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
 }

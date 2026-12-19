@@ -201,7 +201,7 @@ selected mode and the display page are untouched.
 
 macOS 27 plays its full-screen backgrounds (HEVC) and other video in software in a VM:
 VideoToolbox finds no hardware decoder and decodes on the CPU. An arm64 guest has Apple's
-paravirtual path for video instead, and Henge has no device for it yet.
+paravirtual path for video instead, and Henge's `devices/vtdec.c` is the device it finds.
 
 `VideoToolboxParavirtualizationSupport.framework` (private, in macOS and iOS) is the guest's
 side of that path. It looks for the IOKit service `AppleVideoToolboxParavirtualizationDriver`
@@ -248,14 +248,23 @@ before it is answered.
 Three things matter to a run and are logged for it. Whether an answer was *taken*: the driver
 repeating a request with the same reply identifier after a nonzero status did not get its status,
 and its closing a session right after one did (`retried`, `closed_after_error`, in the end line).
-Where a lent surface is: a send that lends surfaces carries them in the element's writable segments
-past the 4-byte slot, and the decoded picture is written into them before the status goes back —
-where the guest's VideoToolbox lays the buffer out from the attributes `Dpba` (a frame) or `TDrs`
-(a tile) asked for: an `x420` picture, its luma plane at the surface's second 4 KB page, the chroma
-plane right after the luma's rows, its rows on 512 bytes (a frame's on 4 KB where its height is not
-a multiple of 8). The trace logs every segment and what the slot held *before* the status was
-written, and the reply's message bytes for any parameter whose value is not a scalar. And what the
-guest asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it all.
+Where a lent surface is: a send that lends surfaces names them in a 48-byte `subs` atom before
+its `vtpv` header — up to five big-endian u64 IOSurface IDs, the first nonzero one the picture's
+(the guest's `dtil` tiles name 12, 13, … in the last log) — and that ID is the PVG mapper's
+mapping id (`devices/pvg_lite.c`, `devices/pvg_metal.m`): the guest's Metal driver maps its
+IOSurfaces under their IOSurface IDs. The host reads the surface's descriptor from the mapper's
+table (its page list at +0, its fourcc at +4, its allocation at +0x18, size at +0x20 and +0x28,
+rows at +0x30, planes at +0x3e, first byte at +0x60, and each plane at +0x80: offset, size,
+width, height, row), resolves its page list to the guest's 16 KB pages (`devices/pvg_surface.c`),
+and writes the decoded picture into them before the status goes back (the element's writable
+segments past the 4-byte slot are only the fallback where a message lends no surface the mapper
+has). The picture is `x420` (10-bit two-plane 4:2:0 video-range, the 10 bits in the high end of
+each 16-bit word); an `x420` surface is copied row for row, and any other format is converted —
+the wallpaper's tiles are `444f` (8-bit two-plane 4:4:4 full range), their chroma duplicated from
+the 4:2:0 picture, and `420v`/`420f`/`422v`/`422f`/`444v`/`x422`/`x444`/`xf20`/`xf22`/`xf44` are
+written too. The trace logs every segment and what the slot held *before* the status was written,
+and the reply's message bytes for any parameter whose value is not a scalar. And what the guest
+asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it all.
 
 `HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device at
 `106b:1a03` with 256 bytes of device config (zeros unless `HV_VTDEC_CONFIG="offset=value,..."`), 2
@@ -283,15 +292,17 @@ sample buffer is kept on the session whole (the message joined from its fragment
 answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
 buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the
 host's hardware decoder and emits the frame (`Demt` with no error and the buffer's UUID; no `Dfub`).
-The guest's buffer is the surface the `Dbuf` answer lent: the picture is written into the reply's
-writable segments past the 4-byte slot (its `subs` atom names the surface by a per-session word,
-294 in the run that first lent one), so the guest's surface holds the picture by the time its send's
-status comes back. A frame the decoder fails fails (`Demt` with `kVTVideoDecoderBadDataErr`, no
-buffer) and its buffer is named unused (`Dfub`), so the guest shows nothing rather than a stale
-frame. The log says whether the picture was written into the guest's surface or stays on the host
-(no surface lent, or one too small), why a decode did not come back, and counts the luma samples of
-one that did (every 101st, lit and their sum), so a blank picture reads 0 lit; the end line counts
-the frames decoded and failed.
+The guest's buffer is the surface the `Dbuf` answer lent: its `subs` atom names the IOSurface ID
+(which is the PVG mapper's mapping id), the device reads the mapper's descriptor for it, and the
+picture is written into its guest pages and converted into the surface's own format before the
+status comes back (a per-session word is not it: the last log's surface IDs were 12, 13, …). A
+frame the decoder fails fails (`Demt` with `kVTVideoDecoderBadDataErr`, no buffer) and its buffer
+is named unused (`Dfub`), so the guest shows nothing rather than a stale frame. The log says
+whether the picture was written into the guest's surface or stays on the host (no surface named, no
+mapper descriptor, a format this host does not write, or one too small), why a decode did not come
+back, and counts the luma samples of one that did (every 101st, the 10-bit value in the high end,
+lit and their sum), so a blank picture reads 0 lit; the end line counts the frames decoded and
+failed.
 
 Tile sessions (`HV_VTDEC_TILES`, on) are the still wallpaper's path: the guest's CMPhoto decodes a
 HEIC grid through them, and a refused `dsts` (the old behaviour, `kVTUnimplementedErr`) is what made
@@ -300,9 +311,12 @@ host now answers Apple's hardware decoder's measured tile requirements (`TDrs`: 
 buffer attributes — the format, 512-byte rows, 4 KB planes, IOSurface backing — and `,trd` the tile
 limits — 8-pixel and 64-byte alignment, pictures 16x16 to 16384x16384), decodes each `dtil`'s sample
 with the host's hardware decoder and emits the tile (`TDem`, with the tile's UUID where its picture
-landed). Each tile's picture is written into the guest's surface the `dtil` lent, its region
-(`,tco`, `,tcd` and `,obp`) at its place in the surface, as a frame's is; the log says the same of
-a tile (luma samples counted, failures named, and whether it was written), and `dtfi` answers noErr.
+landed). Each tile's picture is written into the guest's surface the `dtil` lent — its `subs`
+atom names the IOSurface ID, which is the PVG mapper's mapping id, and the mapper's descriptor
+lays the `444f` tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`) — its region
+(`,tco`, `,tcd` and `,obp`) at its place in the surface, converted from the `x420` picture the
+hardware decoder returned, as a frame's is; the log says the same of a tile (luma samples
+counted, failures named, and whether it was written), and `dtfi` answers noErr.
 `HV_VTDEC_TILES=0` refuses `dsts` again, for the run that says whether the fallback is gone.
 
 `devices/vtdec_decode.c` is the host's decoder engine the message layer calls: it takes a
@@ -313,7 +327,8 @@ slot with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` 
 hardware decoder fails instead of decoding in software, decodes synchronously and copies the picture
 into its planes as `x420` (10-bit two-plane 4:2:0, the guest's output buffer's format): it asks the
 hardware for `x420` output first, and a host whose hardware decoder gives no `x420` picture falls
-back to 8-bit BGRA, which it converts on the CPU (BT.709, video range, 10-bit). A slot's session is
+back to 8-bit BGRA, which it converts on the CPU (BT.709, video range, 10-bit in the high end of
+each 16-bit word). A slot's session is
 made again where its parameter sets (or codec) changed, and dropped when the guest closes its
 session, a new format description replaces its stream, or the
 device goes (`hv_vtdec_decode_forget`). Two guest sessions of one codec never share a decoder: when
@@ -338,9 +353,13 @@ start (as on the build Mac used here, where both the encoder's and the decoder's
 open), skips it. `tests/test_vtdec.c` checks the access unit built from a synthetic record and
 sample buffer (including a TSA NAL unit put from TemporalId 5 to 4, one left at 4, and one left as
 it is where the record has no SPS), the frame's way to the decoder, where no decoder runs, the
-slot's bounds, and the surface layout the guest lays a buffer out by; `tests/test_devices.c` writes
-a picture into a synthetic lent surface's runs, and a tile's region into another, checking the
-bytes and that a surface too small is left alone.
+slot's bounds, and the surface layout the guest lays a buffer out by; it reads a synthetic 1 KB
+PVG mapper descriptor (the 512x512 `444f` tile surface: 768 KB, 48 pages, its planes) and the
+leading `subs` atom, and checks the picture converted into a synthetic `444f` surface and copied
+into an `x420` one, whole and for a tile's region; `tests/test_devices.c` writes a picture into a
+synthetic lent surface's runs, a tile's region into another, and an `444f` surface's page from
+the mapper's descriptor and page list, checking the bytes and that a surface too small is left
+alone.
 
 ## The trackpad
 

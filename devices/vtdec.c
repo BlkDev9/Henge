@@ -6,13 +6,79 @@
 #include <string.h>
 
 #include "machine.h"
+#include "pvg_lite.h"
+#include "pvg_surface.h"
 #include "vtdec_decode.h"
 #include "vtdec_wire.h"
 
 /* The responder (see vtdec.h for the transport): queue 0's requests are answered in place — the
    synchronous status in the element's 4-byte writable slot, the reply message on queue 1's
    receive buffers, waiting in the outbox while the guest has offered none. The protocol is
-   devices/vtdec_wire.c's (the vtpv messages, the replies, the binary property lists). */
+   devices/vtdec_wire.c's (the vtpv messages, the replies, the binary property lists).
+   A message that lends the guest's surface names it by IOSurface ID in its leading "subs"
+   atom; that ID is the PVG mapper's mapping id, so the device reads the surface's descriptor
+   and guest pages through pvg (hv_vtdec_set_pvg, below) and writes the decoded picture into
+   them before the status goes back. */
+
+/* The PVG mapper's surfaces, as the guest's VideoToolbox messages lend them: the mapper's
+   descriptor (devices/pvg_lite.c's hv_pvg_lite_surface) lays out the IOSurface, and its page
+   list (devices/pvg_surface.c) gives the guest's 16 KB pages. */
+static const void *lent_phys(void *opaque, uint64_t pa, uint64_t length) {
+    return hv_pvg_lite_phys((HvPvgLite *)opaque, pa, length);
+}
+
+static int lent_open(void *ctx, uint64_t id, HvVtdecSurface *s) {
+    HvPvgLite *pvg = ctx;
+    if (!pvg || !s || !id || id > 0xffffffffull) return 0;
+    const uint8_t *desc = hv_pvg_lite_surface(pvg, (uint32_t)id);
+    if (!desc) return 0;
+    int compact = hv_pvg_lite_old_driver(pvg) != 0;
+    if (!hv_vtdec_surface_descriptor(desc, compact ? 0x200 : 0x400, compact, s)) return 0;
+    if (!s->page_list || !s->npages || s->npages > 4096ull * 4096ull) return 0;
+    uint32_t *pages = hv_pvg_surface_pages(pvg, lent_phys, s->page_list, s->npages);
+    if (!pages) return 0;
+    s->pages = pages;
+    s->opaque = pvg;
+    return 1;
+}
+
+static int lent_write(void *ctx, const HvVtdecSurface *s, uint64_t offset, const void *src,
+                       uint64_t len) {
+    HvPvgLite *pvg = ctx;
+    if (!pvg || !s || !s->pages || !src || !len) return 0;
+    if (offset > s->length || len > s->length - offset) return 0;
+    const uint8_t *in = src;
+    while (len) {
+        uint64_t page = offset >> 14, within = offset & 0x3fffu;
+        uint64_t chunk = 0x4000 - within;
+        if (chunk > len) chunk = len;
+        if (page >= s->npages) return 0;
+        uint32_t entry = s->pages[page];
+        if (!(entry & 1)) return 0; /* absent: the page stays zero */
+        uint8_t *dst = hv_pvg_lite_phys(pvg, (uint64_t)(entry & ~1u) << 12, 0x4000);
+        if (!dst) return 0;
+        memcpy(dst + within, in, (size_t)chunk);
+        offset += chunk, in += chunk, len -= chunk;
+    }
+    return 1;
+}
+
+static void lent_close(void *ctx, HvVtdecSurface *s) {
+    (void)ctx;
+    free(s->pages);
+    s->pages = NULL;
+    s->opaque = NULL;
+}
+
+void hv_vtdec_set_pvg(HvVtdec *d, void *pvg) {
+    if (!d) return;
+    memset(&d->lent, 0, sizeof d->lent);
+    if (!pvg) return;
+    d->lent.ctx = pvg;
+    d->lent.open = lent_open;
+    d->lent.write = lent_write;
+    d->lent.close = lent_close;
+}
 
 /* A fragmented message's ceiling: past it the fragments are dropped, not accumulated. */
 #define HV_VTDEC_FRAG_MAX (8u << 20)
@@ -98,8 +164,9 @@ static void param_line(void *ctx, uint32_t key, uint32_t type, const uint8_t *pa
 }
 
 /* A leading atom of kind `kind` before the vtpv header: its payload and length, or 0 and NULL.
-   The guest's Dbuf answer begins with a 48-byte "subs" atom (what names the lent surface): the
-   header, then its payload. */
+   The guest's send lends its surfaces in a 48-byte "subs" atom before the header: its payload
+   is five big-endian u64 IOSurface IDs (the PVG mapper's mapping id), zero past the ones it
+   lends. */
 static uint32_t leading_atom(const uint8_t *b, uint32_t len, const char *kind,
                               const uint8_t **payload) {
     *payload = NULL;
@@ -263,7 +330,7 @@ static void note_answer(HvVtdec *d, uint32_t type, uint64_t reply_id, int32_t st
 static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg, uint32_t len,
                            int log) {
     HvVirtio *v = &d->vio;
-    d->elem = e; /* the answer's picture lands in the surface the message lent (the element's writable segments) */
+    d->elem = e; /* where a message lends no surface the mapper has, the element's writable segments past the slot are the fallback */
     int32_t status = HV_VTDEC_NO_ERROR;
     uint8_t reply[16384];
     uint32_t rlen = 0;
@@ -283,20 +350,18 @@ static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg
                 parsed.uuid[3], parsed.uuid[4], parsed.uuid[5]);
         int verbose = d->trace;
         hv_vtdec_msg_walk(&parsed, param_line, &verbose);
-        /* the leading atoms before the header: the "subs" atom a Dbuf answer begins with names
-           the lent surface, so it is logged whole, with its first word read both ways */
+        /* The leading atoms before the header: the guest's "subs" atom names the lent
+           surface by its IOSurface ID (five big-endian u64 words; the message parser keeps
+           the first nonzero one as the surface the answer writes into). */
         const uint8_t *subs = NULL;
         uint32_t subs_len = leading_atom(msg, len, "subs", &subs);
         if (subs_len) {
-            fprintf(stderr, "vtdec:   subs %u bytes\n", subs_len);
-            hexline(subs, subs_len, "subs");
-            if (subs_len >= 8) {
-                uint64_t be = 0, le = 0;
-                for (int i = 0; i < 8; i++) be = be << 8 | subs[i];
-                for (int i = 7; i >= 0; i--) le = le << 8 | subs[i];
-                fprintf(stderr, "vtdec:   subs first word: big-endian %llu, little-endian %llu\n",
-                        (unsigned long long)be, (unsigned long long)le);
-            }
+            if (parsed.surface)
+                fprintf(stderr, "vtdec:   subs lends surface %llu\n",
+                        (unsigned long long)parsed.surface);
+            else
+                fprintf(stderr, "vtdec:   subs lends no surface (%u bytes)\n", subs_len);
+            if (d->trace) hexline(subs, subs_len, "subs");
         }
     }
     if (is_reply) {

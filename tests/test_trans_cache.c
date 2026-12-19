@@ -24,6 +24,25 @@ static const char *tmp_path(void) {
     return path;
 }
 
+static uint64_t le64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+static uint32_t le32(const unsigned char *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The spill's record layout (core/trans_cache.c): a plan blob's length, and the record that holds it. */
+static size_t blob_bytes(const HvTransCachePlan *p) {
+    size_t n = 28 + p->npool;
+    n = (n + 7) & ~(size_t)7;
+    n += (size_t)p->npool * 8 + (size_t)p->nhot * 4 + (size_t)p->pool_at * 4 + (size_t)p->nrel * 12;
+    n = (n + 7) & ~(size_t)7;
+    return n + (size_t)p->nsite * 32;
+}
+static size_t record_bytes(size_t blob) { return (48 + blob + 7) & ~(size_t)7; }
+
 /* A plan shaped like a small block: two exits, one branch between the parts, one pool pointer. */
 static const uint32_t hot_words[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
 static const uint32_t cold_words[4] = { 0xd61f01cf, 0x14000010, 0xd503201f, 0xd503201f };
@@ -601,6 +620,48 @@ int main(void) {
             CHECK(out.nhot == 512 && out.hot[511] == big[511]);
             CHECK(hv_trans_cache_spill_plan(&w, 0x100000, 0x200000, 1, 0x1000, NULL, 0, &out) == -1);
             hv_trans_cache_free(&w);
+
+            /* A record the kernel wrote back in part (a process that died between its header's page and
+               its blob's pages) is refused: its stamp, key and hash all match, and its own sum over
+               those and the blob says the pages are not one record's. It costs a translation, not the
+               words of an older record placed as this block's plan. */
+            unsigned char rec[48];
+            FILE *f = fopen(spill_file, "r+b");
+            CHECK(f != NULL);
+            if (f) {
+                unsigned char head[56];
+                size_t got = fread(head, 1, sizeof head, f);
+                uint64_t next = got == sizeof head ? le64(head + 40) : 0; /* where the last record ends */
+                size_t need = record_bytes(blob_bytes(&bp));
+                uint64_t at = next >= need ? next - need : 0;
+                CHECK(at != 0 && fseek(f, (long)at, SEEK_SET) == 0 && fread(rec, 1, sizeof rec, f) == sizeof rec);
+                CHECK(le32(rec + 12) == blob_bytes(&bp));   /* the record's blob length */
+                unsigned char byte;
+                CHECK(fseek(f, (long)(at + 48 + 4 * 300), SEEK_SET) == 0 && fread(&byte, 1, 1, f) == 1);
+                unsigned char flipped = (unsigned char)(byte ^ 0x40);
+                CHECK(fseek(f, (long)(at + 48 + 4 * 300), SEEK_SET) == 0 && fwrite(&flipped, 1, 1, f) == 1);
+                fclose(f);
+                HvTransCache torn;
+                CHECK(hv_trans_cache_init(&torn, 1, 1 << 16) == 0);
+                torn.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "wrap", 4);
+                CHECK(hv_trans_cache_spill(&torn, spill, 8) == 0);
+                CHECK(hv_trans_cache_spill_plan(&torn, last, 0x200000 + (uint64_t)(added - 2) * 4, 1,
+                                                0x1000 + added - 2, NULL, 0, &out) == -1);
+                hv_trans_cache_free(&torn);
+                /* put the byte back: the record is one again and the plan is found */
+                f = fopen(spill_file, "r+b");
+                CHECK(f != NULL);
+                if (f) {
+                    CHECK(fseek(f, (long)(at + 48 + 4 * 300), SEEK_SET) == 0 && fwrite(&byte, 1, 1, f) == 1);
+                    fclose(f);
+                }
+                CHECK(hv_trans_cache_init(&torn, 1, 1 << 16) == 0);
+                torn.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "wrap", 4);
+                CHECK(hv_trans_cache_spill(&torn, spill, 8) == 0);
+                CHECK(hv_trans_cache_spill_plan(&torn, last, 0x200000 + (uint64_t)(added - 2) * 4, 1,
+                                                0x1000 + added - 2, NULL, 0, &out) == 0);
+                hv_trans_cache_free(&torn);
+            }
         }
         remove(spill_file);
     }

@@ -47,6 +47,10 @@ uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task);
 int hv_pvg_lite_old_driver(HvPvgLite *p);
 /* A surface's descriptor (1 KB), or NULL if the mapper has none for it. */
 const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping);
+/* Mirrors a write to the mapper's MMIO registers without draining its ring (devices/pvg_mac.m,
+   whose iosurface-mapper is Apple's framework): the descriptors are still the guest's, which
+   the video decoder's device reads for the surfaces a message lends (devices/vtdec.c). */
+void hv_pvg_lite_mapper_reg(HvPvgLite *p, uint64_t off, uint64_t v);
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
 /* Once everything handed to Metal so far has run and the GPU has finished it: hv_pvg_lite_mapper_done(lite, index). */
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index);

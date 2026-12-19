@@ -368,6 +368,57 @@ static int test_replayed_chain(void) {
     return bad;
 }
 
+/* A guest address that falls inside a RAM region's host range is still guest data. The programs are guest RAM
+   at PA = host address, so a call's return address is inside the region's host range: a plan must keep it as
+   the plain value it is (put_lit_ptr marks the pool's host pointers, and only those are kept as offsets).
+   Taken for a host pointer, it would be stored as an offset and moved by the difference between two runs'
+   mappings when the next boot replays the plan. */
+static int test_plain_pool(void) {
+    static HvMachine m;
+    static uint8_t *stack;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    stack = aligned_alloc(16384, 65536);
+    if (!stack) return 1;
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
+                       (void *)jit_programs_begin, 1);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
+    static const TestProgram bp = TEST_PROGRAM(bl_sub);
+    static HvCpu init, jit;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    int bad = hv_trans_cache_init(&m.trans_cache, 64, 1u << 20) != 0;
+    if (!bad) m.trans_cache.recording = 1;
+    if (!bad) {
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 5, sp);
+        bad = run_jit(&m, &bp, &init, &jit, NULL);
+    }
+    /* The block at the call has its return address (the call's pc + 4) in its pool: plain, and the value
+       itself, not an offset into the region whose host range it falls in. */
+    uint64_t va = (uint64_t)(uintptr_t)bp.start, ret = va + 8; /* mov x0, #3; bl 1f */
+    int plain = 0, moved = 0;
+    for (size_t i = 0; !bad && i < m.trans_cache.count; i++) {
+        const HvTransCacheEntry *e = &m.trans_cache.entries[i];
+        if (e->va != va || !e->plan_len) continue;
+        HvTransCachePlan p;
+        if (hv_trans_cache_plan(&m.trans_cache, i, &p) != 0) continue;
+        for (uint32_t k = 0; k < p.npool; k++) {
+            if (p.kinds[k] != HV_TC_POOL_PLAIN) {
+                if (p.pool[k] == ret - (uint64_t)(uintptr_t)jit_programs_begin) moved = 1;
+                continue;
+            }
+            if (p.pool[k] == ret) plain = 1;
+        }
+    }
+    if (!hv_knob[HV_K_MOVIMM]) bad |= !plain || moved; /* with HV_MOVIMM the address is built in a register, no pool entry */
+    if (bad) printf("  plain pool: plan at %llx: plain %d, moved %d (plans %zu)\n", (unsigned long long)va, plain, moved,
+                    m.trans_cache.count);
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    printf("a guest address inside a host range stays plain: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* The ring takes back the least recently used segment kept, not the oldest outright: what the guest has run
    since a segment was filled stays (the segment taken back trades slots with the oldest), and the writer
    fills the cold one. All used alike (or never), the oldest is taken back as before. */
@@ -461,7 +512,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_late_chain() + test_replayed_chain();
+                 test_evict_uses() + test_evict_late_chain() + test_replayed_chain() + test_plain_pool();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

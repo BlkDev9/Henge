@@ -84,6 +84,10 @@ static void be32set(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
 }
 
+static void be64set(uint8_t *p, uint64_t v) {
+    be32set(p, (uint32_t)(v >> 32)), be32set(p + 4, (uint32_t)v);
+}
+
 /* A request: the 48-byte header (UUID 0x11..), then the parameters. */
 static void put_header(uint8_t *b, uint32_t *n, const char *type, uint32_t flags, uint64_t reply_id) {
     uint8_t *h = b + *n;
@@ -333,6 +337,178 @@ static void check_wire(void) {
     }
     hv_p_free(s);
     hv_p_free(v);
+}
+
+/* The guest's lent surface: the leading "subs" atom names its IOSurface ID (the PVG mapper's
+   mapping id), the mapper's descriptor gives its pages and layout, and the picture is
+   converted into the surface's own format (the wallpaper's tiles are 444f, from x420). */
+typedef struct FakeLent {
+    HvVtdecSurface info;
+    uint8_t mem[256];
+    int opens, closes, writes;
+} FakeLent;
+
+static int fake_lent_open(void *ctx, uint64_t id, HvVtdecSurface *out) {
+    FakeLent *f = ctx;
+    f->opens++;
+    if (id != 12) return 0;
+    *out = f->info;
+    out->pages = NULL;
+    out->opaque = f;
+    return 1;
+}
+
+static int fake_lent_write(void *ctx, const HvVtdecSurface *s, uint64_t offset, const void *src,
+                            uint64_t len) {
+    FakeLent *f = ctx;
+    (void)s;
+    if (offset > sizeof f->mem || len > sizeof f->mem - offset) return 0;
+    memcpy(f->mem + offset, src, (size_t)len);
+    f->writes++;
+    return 1;
+}
+
+static void fake_lent_close(void *ctx, HvVtdecSurface *s) {
+    FakeLent *f = ctx;
+    f->closes++;
+    s->pages = NULL;
+}
+
+static void check_lent(void) {
+    /* the leading subs atom: the first nonzero big-endian u64 is the surface lent */
+    {
+        uint8_t m[160];
+        uint32_t n = 0;
+        memset(m, 0, sizeof m);
+        be32set(m + n, 48), memcpy(m + n + 4, "subs", 4);
+        be64set(m + n + 8, 0);
+        be64set(m + n + 16, 12);
+        n += 48;
+        put_header(m, &n, "dtil", 1, 7);
+        HvVtdecMsg parsed;
+        CHECK(hv_vtdec_msg_parse(&parsed, m, n));
+        CHECK(parsed.surface == 12);
+        n = 0;
+        put_header(m, &n, "decs", 1, 8);
+        CHECK(hv_vtdec_msg_parse(&parsed, m, n));
+        CHECK(parsed.surface == 0);
+    }
+    /* the descriptor: 512x512 444f, two planes, 768 KB = 48 pages */
+    {
+        uint8_t desc[0x400];
+        memset(desc, 0, sizeof desc);
+        uint32_t list = 0x12345001u, fourcc = VT_FOURCC('4', '4', '4', 'f'), first = 0;
+        uint64_t alloc = 0xc0000, w = 512, h = 512, row = 512;
+        memcpy(desc, &list, 4), memcpy(desc + 4, &fourcc, 4);
+        memcpy(desc + 0x18, &alloc, 8), memcpy(desc + 0x20, &w, 8), memcpy(desc + 0x28, &h, 8);
+        memcpy(desc + 0x30, &row, 8), memcpy(desc + 0x60, &first, 4);
+        desc[0x3e] = 2;
+        uint64_t off0 = 0, size0 = 0x40000, w0 = 512, h0 = 512, row0 = 512;
+        memcpy(desc + 0x80 + 8, &off0, 8), memcpy(desc + 0x80 + 0x18, &size0, 8);
+        memcpy(desc + 0x80 + 0x20, &w0, 8), memcpy(desc + 0x80 + 0x28, &h0, 8);
+        memcpy(desc + 0x80 + 0x30, &row0, 8);
+        uint64_t off1 = 0x40000, size1 = 0x80000, w1 = 512, h1 = 512, row1 = 1024;
+        memcpy(desc + 0x100 + 8, &off1, 8), memcpy(desc + 0x100 + 0x18, &size1, 8);
+        memcpy(desc + 0x100 + 0x20, &w1, 8), memcpy(desc + 0x100 + 0x28, &h1, 8);
+        memcpy(desc + 0x100 + 0x30, &row1, 8);
+        HvVtdecSurface s;
+        CHECK(hv_vtdec_surface_descriptor(desc, sizeof desc, 0, &s) == 1);
+        CHECK(s.fourcc == VT_FOURCC('4', '4', '4', 'f'));
+        CHECK(s.width == 512 && s.height == 512 && s.planes == 2);
+        CHECK(s.first == 0 && s.length == 0xc0000 && s.npages == 48);
+        CHECK(s.page_list == list && s.plane[0].offset == 0 && s.plane[0].row == 512);
+        CHECK(s.plane[1].offset == 0x40000 && s.plane[1].row == 1024);
+        CHECK(s.plane[1].width == 512 && s.plane[1].height == 512);
+        uint64_t small = 0x80000;
+        memcpy(desc + 0x18, &small, 8);
+        CHECK(hv_vtdec_surface_descriptor(desc, sizeof desc, 0, &s) == 0);
+        memcpy(desc + 0x18, &alloc, 8);
+        list = 0x12345000u;
+        memcpy(desc, &list, 4);
+        CHECK(hv_vtdec_surface_descriptor(desc, sizeof desc, 0, &s) == 0);
+    }
+    /* the picture written into the guest's surface through the ops: 8x4, the left half white
+       (940) and the right half black (64), neutral chroma (512), as 10-bit video-range samples
+       in the high end of each 16-bit word */
+    {
+        uint8_t pixels[8 * 2 * 4 + 4 * 4 * 2];
+        memset(pixels, 0, sizeof pixels);
+        for (uint32_t y = 0; y < 4; y++)
+            for (uint32_t x = 0; x < 8; x++) {
+                uint16_t v = (uint16_t)((x < 4 ? 940 : 64) << 6);
+                memcpy(pixels + (y * 8 + x) * 2, &v, 2);
+            }
+        for (uint32_t i = 0; i < 4 * 2; i++) {
+            uint16_t c = (uint16_t)(512 << 6);
+            memcpy(pixels + 64 + i * 4, &c, 2);
+            memcpy(pixels + 64 + i * 4 + 2, &c, 2);
+        }
+        HvVtdecPicture pic;
+        memset(&pic, 0, sizeof pic);
+        pic.luma = pixels, pic.luma_pitch = 16;
+        pic.chroma = pixels + 64, pic.chroma_pitch = 16;
+        pic.width = 8, pic.height = 4;
+        FakeLent f;
+        memset(&f, 0, sizeof f);
+        f.info.fourcc = VT_FOURCC('4', '4', '4', 'f');
+        f.info.width = 8, f.info.height = 4, f.info.planes = 2;
+        f.info.length = sizeof f.mem;
+        f.info.plane[0].offset = 0, f.info.plane[0].row = 8;
+        f.info.plane[0].width = 8, f.info.plane[0].height = 4;
+        f.info.plane[1].offset = 32, f.info.plane[1].row = 16;
+        f.info.plane[1].width = 8, f.info.plane[1].height = 4;
+        HvVtdec *d = calloc(1, sizeof *d);
+        CHECK(d != NULL);
+        if (d) {
+            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close};
+            CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
+            CHECK(f.opens == 1 && f.closes == 1);
+            int wrong = 0;
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t x = 0; x < 8; x++)
+                    if (f.mem[y * 8 + x] != (x < 4 ? 255 : 0)) wrong++;
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t x = 0; x < 8; x++)
+                    if (f.mem[32 + y * 16 + x * 2] != 128 || f.mem[32 + y * 16 + x * 2 + 1] != 128)
+                        wrong++;
+            CHECK(wrong == 0);
+            CHECK(f.mem[96] == 0); /* nothing past the surface is written */
+            /* a tile's region: 4x2 samples from (2, 0) at (4, 0); its chroma from source column
+               1 (Cb 64 -> 0, Cr 960 -> 255) covers destination columns 4 and 5 */
+            memset(f.mem, 0, sizeof f.mem);
+            uint16_t cb = (uint16_t)(64 << 6), cr = (uint16_t)(960 << 6);
+            memcpy(pixels + 64 + 1 * 4, &cb, 2);
+            memcpy(pixels + 64 + 1 * 4 + 2, &cr, 2);
+            HvVtdecRegion region = {2, 0, 4, 2, 4, 0};
+            f.writes = 0;
+            CHECK(hv_vtdec_write_lent(d, 12, &pic, &region, 0) == 1);
+            CHECK(f.mem[4] == 255 && f.mem[5] == 255 && f.mem[6] == 0 && f.mem[7] == 0);
+            CHECK(f.mem[0] == 0 && f.mem[3] == 0 && f.mem[12] == 255 && f.mem[15] == 0);
+            CHECK(f.mem[40] == 0 && f.mem[41] == 255 && f.mem[42] == 0 && f.mem[43] == 255);
+            CHECK(f.mem[44] == 128 && f.mem[45] == 128 && f.mem[46] == 128 && f.mem[47] == 128);
+            CHECK(f.mem[32] == 0 && f.mem[48] == 0);
+            /* an x420 surface holds the hardware decoder's picture as it is: copied, not converted */
+            memset(f.mem, 0, sizeof f.mem);
+            f.info.fourcc = VT_FOURCC('x', '4', '2', '0');
+            f.info.plane[0].offset = 0, f.info.plane[0].row = 16;
+            f.info.plane[0].width = 8, f.info.plane[0].height = 4;
+            f.info.plane[1].offset = 64, f.info.plane[1].row = 16;
+            f.info.plane[1].width = 4, f.info.plane[1].height = 2;
+            CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
+            CHECK(memcmp(f.mem, pixels, sizeof pixels) == 0);
+            /* another format, a surface too small, or a surface the mapper does not have: not written */
+            memset(f.mem, 0, sizeof f.mem);
+            f.info.fourcc = VT_FOURCC('B', 'G', 'R', 'A');
+            CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 0);
+            f.info.fourcc = VT_FOURCC('4', '4', '4', 'f');
+            f.info.width = 4, f.info.height = 4;
+            CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 0);
+            f.info.width = 8, f.info.height = 4;
+            CHECK(hv_vtdec_write_lent(d, 99, &pic, NULL, 0) == 0);
+            CHECK(f.opens == 6 && f.closes == 5);
+            free(d);
+        }
+    }
 }
 
 /* The decoder session path: the create opens (where the host has a hardware H.264 decoder, as
@@ -1213,6 +1389,7 @@ static void check_tiles(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     check_wire();
+    check_lent();
     check_sessions();
     check_frame();
     check_tiles();

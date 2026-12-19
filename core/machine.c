@@ -48,10 +48,23 @@ static void knobs_init(void) {
     if (!getenv("HV_REVIVE")) hv_knob[HV_K_REVIVE] = 0;
 }
 
+static uint64_t trans_cache_fingerprint(HvMachine *m);
+
 int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
+            /* A plan made under one setting is not a plan under another: the cache holds what the knobs were
+               when each block was emitted, and a file written now must not be replayed by a boot whose knobs
+               are the others (the fingerprint names every knob, init_rest). So the cache starts again from
+               the new setting -- an empty arena and no index -- and the fingerprint follows it: the next
+               boot's file is refused unless its own knobs are these. */
+            if (m && m->trans_cache.entries && (m->trans_cache.capacity || m->trans_cache.arena_capacity)) {
+                pthread_mutex_lock(&m->trans_cache.lock);
+                hv_trans_cache_reset(&m->trans_cache);
+                m->trans_cache.fingerprint = trans_cache_fingerprint(m);
+                pthread_mutex_unlock(&m->trans_cache.lock);
+            }
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -427,6 +440,26 @@ void hv_qos_pointer(HvMachine *m) {
     __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
+/* What the persistent cache's whole file is keyed by: the emitter's format version, every knob and the things
+   a block's code depends on that are not per block. A file written with another of these is not replayed --
+   the per-block hash only covers the guest's bytes, not what made the code. The emitter's own stamp is part
+   of it too, so a rebuild that changed it refuses an older file by itself: the format string is bumped by
+   hand, and was not the time replay stopped placing its own copy -- which left files holding blocks with a
+   branch to that run's host address. */
+static uint64_t trans_cache_fingerprint(HvMachine *m) {
+    struct {
+        int32_t slow_mem, chain, stopping, max_insns, block_bytes;
+    } shape = { m->slow_mem || getenv("HV_SLOW_MEM") != NULL, m->chain,
+                m->stop_pc != ~0ull || m->stop_pc2 != ~0ull,
+                HV_MAX_BLOCK_INSNS, (int32_t)sizeof(HvBlock) };
+    /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this fingerprint
+       is taken, and a plan made with slow memory translated differently. A knob changed while a Mac runs
+       (hv_knob_set) takes the fingerprint again and empties the cache's arena. */
+    uint64_t fp = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
+    return hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
+           (fp * UINT64_C(0x100000001b3));
+}
+
 static int init_rest(HvMachine *m) {
     hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
     qos_init(m);
@@ -588,19 +621,7 @@ static int init_rest(HvMachine *m) {
         /* What a plan means: the emitter's format version, every knob, and the things a block's
            code depends on that are not per block. A file written with another of these is not
            replayed -- the per-block hash only covers the guest's bytes, not what made the code. */
-        struct {
-            int32_t slow_mem, chain, stopping, max_insns, block_bytes;
-        } shape = { m->slow_mem || getenv("HV_SLOW_MEM") != NULL, m->chain,
-                    m->stop_pc != ~0ull || m->stop_pc2 != ~0ull,
-                    HV_MAX_BLOCK_INSNS, (int32_t)sizeof(HvBlock) };
-        /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this
-           fingerprint is taken, and a plan made with slow memory translated differently. */
-        m->trans_cache.fingerprint = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
-        /* And the emitter's own stamp, so a rebuild that changed it refuses an older file by itself:
-           the format string above is bumped by hand, and was not the time replay stopped placing its
-           own copy -- which left files holding blocks with a branch to that run's host address. */
-        m->trans_cache.fingerprint = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
-                                     (m->trans_cache.fingerprint * UINT64_C(0x100000001b3));
+        m->trans_cache.fingerprint = trans_cache_fingerprint(m);
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
         const char *lp = hv_trans_cache_load_env();
         if (lp) {

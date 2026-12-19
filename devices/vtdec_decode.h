@@ -36,9 +36,11 @@ void hv_vtdec_decode_free(HvVtdecDecode *d);
 /* A decoded picture in the format the guest's output buffer is: the two-plane 10-bit 4:2:0
    (x420) the decoder asks the host's hardware for (kCVPixelFormatType_420YpCbCr10BiPlanar-
    VideoRange, Dpba's and TDrs's PixelFormatType), so the picture is copied into the guest's
-   surface with no conversion. `luma` is `width` x `height` samples of 2 bytes and `chroma`
-   ceil(width/2) CbCr pairs of 2 bytes, ceil(height/2) rows; each plane's rows are `luma_pitch`
-   and `chroma_pitch` bytes apart. The picture's bytes are the caller's, as big as
+   surface with no conversion when it is x420 too. `luma` is `width` x `height` samples of 2
+   bytes and `chroma` ceil(width/2) CbCr pairs of 2 bytes, ceil(height/2) rows; each plane's
+   rows are `luma_pitch` and `chroma_pitch` bytes apart. Each 16-bit word holds its 10-bit value
+   in the high end (the low 6 zero), as CoreVideo's x420 does (the hardware decoder's buffer
+   and the CPU fallback alike). The picture's bytes are the caller's, as big as
    hv_vtdec_picture_bytes says. */
 typedef struct HvVtdecPicture {
     uint8_t *luma;

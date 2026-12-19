@@ -1149,6 +1149,71 @@ static void test_virtio_vtdec(void) {
             check("no surface lent: not written",
                   hv_vtdec_write_surface(&d->vio, &e, &pic, &small, NULL, 0), 0);
         }
+
+        /* the guest's lent surface: its "subs" atom names its IOSurface ID, the PVG mapper's
+           mapping id; the mapper's descriptor gives its pages and layout (here 8x4 444f, 96
+           bytes in one 16 KB page), and the x420 picture is converted into them */
+        {
+            const uint64_t tab = VMAPPLE_MEM + 0x2200000; /* the mapper's table page */
+            const uint64_t descp = tab + 0x4000;          /* descriptors 0..15, 1 KB each */
+            const uint64_t list = descp + 0x4000;          /* the surface's page list */
+            const uint64_t pages = list + 0x4000;          /* the surface's one 16 KB page */
+            uint8_t pixels[8 * 2 * 4 + 4 * 4 * 2];
+            memset(pixels, 0, sizeof pixels);
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t x = 0; x < 8; x++) {
+                    uint16_t v = (uint16_t)((x < 4 ? 940 : 64) << 6);
+                    memcpy(pixels + (y * 8 + x) * 2, &v, 2);
+                }
+            for (uint32_t i = 0; i < 4 * 2; i++) {
+                uint16_t c = (uint16_t)(512 << 6);
+                memcpy(pixels + 64 + i * 4, &c, 2);
+                memcpy(pixels + 64 + i * 4 + 2, &c, 2);
+            }
+            HvVtdecPicture pic;
+            memset(&pic, 0, sizeof pic);
+            pic.luma = pixels, pic.luma_pitch = 16;
+            pic.chroma = pixels + 64, pic.chroma_pitch = 16;
+            pic.width = 8, pic.height = 4;
+            memset(ram(tab), 0, 0x4000);
+            uint32_t entry = (uint32_t)(descp >> 12) | 1;
+            memcpy(ram(tab), &entry, 4); /* mapping 12: table entry 0, descriptor 12 */
+            uint8_t *desc = ram(descp + 12 * 0x400);
+            memset(desc, 0, 0x400);
+            uint32_t list_word = (uint32_t)(list >> 12) | 1;
+            uint32_t fourcc = VT_FOURCC('4', '4', '4', 'f'), first = 0;
+            uint64_t alloc = 96, w = 8, h = 4, row = 8;
+            memcpy(desc, &list_word, 4), memcpy(desc + 4, &fourcc, 4);
+            memcpy(desc + 0x18, &alloc, 8), memcpy(desc + 0x20, &w, 8), memcpy(desc + 0x28, &h, 8);
+            memcpy(desc + 0x30, &row, 8), memcpy(desc + 0x60, &first, 4);
+            desc[0x3e] = 2;
+            uint64_t off0 = 0, size0 = 32, w0 = 8, h0 = 4, row0 = 8;
+            memcpy(desc + 0x80 + 8, &off0, 8), memcpy(desc + 0x80 + 0x18, &size0, 8);
+            memcpy(desc + 0x80 + 0x20, &w0, 8), memcpy(desc + 0x80 + 0x28, &h0, 8);
+            memcpy(desc + 0x80 + 0x30, &row0, 8);
+            uint64_t off1 = 32, size1 = 64, w1 = 8, h1 = 4, row1 = 16;
+            memcpy(desc + 0x100 + 8, &off1, 8), memcpy(desc + 0x100 + 0x18, &size1, 8);
+            memcpy(desc + 0x100 + 0x20, &w1, 8), memcpy(desc + 0x100 + 0x28, &h1, 8);
+            memcpy(desc + 0x100 + 0x30, &row1, 8);
+            uint32_t page_entry = (uint32_t)(pages >> 12) | 1;
+            memcpy(ram(list), &page_entry, 4);
+            wr64(VMAPPLE_IOSFC + 0x1010, tab); /* the mapper's descriptor table */
+            memset(ram(pages), 0xee, 0x4000);
+            check("the lent surface is in the PVG mapper's pages",
+                  hv_vtdec_write_lent(d, 12, &pic, NULL, 0), 1);
+            int wrong = 0;
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t x = 0; x < 8; x++) {
+                    if (ram(pages)[y * 8 + x] != (x < 4 ? 255 : 0)) wrong++;
+                    if (ram(pages)[32 + y * 16 + x * 2] != 128 ||
+                        ram(pages)[32 + y * 16 + x * 2 + 1] != 128)
+                        wrong++;
+                }
+            check("the picture is converted into the 444f surface's page", wrong, 0);
+            check("nothing past the surface's 96 bytes is written", ram(pages)[96], 0xee);
+            check("a surface the mapper has not (mapping 13) is not written",
+                  hv_vtdec_write_lent(d, 13, &pic, NULL, 0), 0);
+        }
     }
 }
 
@@ -1178,6 +1243,22 @@ static void test_aes(void) {
     wr32(VMAPPLE_AES_2 + 0, 4);
     check("aes2 keeps the last value written", rd32(VMAPPLE_AES_2 + 0), 4);
     check("aes2 answers zero for a word never written", rd32(VMAPPLE_AES_2 + 0x10), 0);
+    /* The ring the panic dump prints keeps the commands as they arrived (every word), the register
+       accesses and the interrupt line: the last events of the two pages, without a trace env var. */
+    {
+        int cmd_words = 0, aes2_write = 0, irq_line = 0;
+        for (uint32_t i = 0; i < board.aes->ring_len; i++) {
+            const HvAesEvent *e = &board.aes->ring[i];
+            if (e->kind == 'C' && e->w[0] == (5u << 28 | 16) && e->n == 4) cmd_words = 1;
+            if (e->kind == 'W' && e->off == 0x10000 && e->w[0] == 4) aes2_write = 1;
+            if (e->kind == 'I' && e->w[0] == 1) irq_line = 1;
+        }
+        check("aes ring holds the DATA command's four words", cmd_words, 1);
+        check("aes ring holds the aes2 write", aes2_write, 1);
+        check("aes ring holds the interrupt line raised", irq_line, 1);
+    }
+    hv_aes_dump_panic(board.aes);
+    check("aes panic dump runs once", board.aes->panic_dumped, 1);
 }
 
 static char uart_out[128];

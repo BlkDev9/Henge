@@ -6,6 +6,95 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The AES pages keep their last events, and the guest's panic prints them
+- The deterministic `opendirectoryd` data abort through `IOCryptoAcceleratorFamily`/`AppleS8000AES`
+  (`pc 0xfffffe001281bb48`, `far 0xfffffe2305d94001`, a read 2 bytes past a 128-byte
+  `kalloc.type.var2.128` allocation) has stayed unexplained because nothing in a plain log says
+  what the AES pages were doing when it happened: the command lines needed `HENGEVM_AES_LOG`, and
+  the register accesses were logged only at log level 2. The AES1 model is QEMU's exactly (same
+  registers, reset values `status 3f80` and `q_status 2`, built-in keys 1-3, inline `src`/`dst`
+  DATA commands), and the full-trace run showed every command succeeding, so the next question is
+  what the driver was doing when it went off its own buffer, not whether a command failed.
+- `devices/aes.c` now keeps a 64-event ring of what both pages did: a command with every word as
+  it arrives, each register read and write with its value (a polling loop is one event with a
+  count), the interrupt line's changes and the host time of each. `hv_aes_dump_panic` prints the
+  engine's state and that ring once per machine when the guest panics (`devices/vmapple.c`: the
+  pvpanic write and XNU's debugger trap), with how long before the panic the last event was and
+  the first: an engine idle for seconds is ruled out, and one mid-command names the command the
+  driver was finishing. The ring sits after the snapshot's AES section, so saved Macs keep loading
+  (`devices/aes.h`).
+- `tests/test_devices.c` checks the ring holds a DATA command's four words, the AES2 write and
+  the interrupt line raised, and that the dump runs once (`test_devices` 546 checks, 0 failures
+  on the build Mac; `aes.c` compiles for iOS along with the engine files). Not booted in a guest:
+  the next `henge.log`'s `hengevm: aes: at the panic` block is what says whether the AES pages
+  are the panic's cause, and which command or register read came just before it.
+
+### A plan's guest addresses stay plain, a torn spill record is refused, and a plan replayed to another page keeps the page
+- The cache took any pool value whose number fell inside a RAM region's host range for a host pointer: nothing
+  marked one, so a guest address there (a call's return address, a branch's target, an ADR's value) was kept
+  as an offset into the region, and the next boot's replay moved it by the difference between the two runs'
+  mappings. The programs' own text in `tests/test_jit.c` is guest RAM at PA = host address, so every one of
+  their PCs was inside the region's range. `put_lit_ptr` (`core/translate.c`) now marks the two values that
+  are host pointers (a RAM region's base and its per-page code map) where the emitter puts them, and
+  `record_plan` keeps only those as offsets; one outside every region is not cached rather than cached
+  wrong. `HV_TRANS_CACHE_VERSION` is 9 (`henge-trans-9`), so a version 8 file is made again
+  (`core/trans_cache.h`, `docs/trans-cache.md`).
+- A spill record could pass every check with its blob's pages belonging to an older record: the file is a
+  mapping the kernel writes back a page at a time, in no order, so a process that died in the middle of a
+  record (a panic, jetsam) could leave the stamp, key and hash in the header's page and another plan's
+  words behind them — and the lookup parsed and placed them. A record now carries its own sum over its
+  header and its blob, written after the blob and checked before the plan is parsed; `SPILL_REC` is 48
+  and `HV_TRANS_SPILL_VERSION` 3 (`core/trans_cache.c`, `core/trans_cache.h`). `tests/test_trans_cache.c`
+  flips a blob byte of the last record: the lookup misses, and finds it again with the byte put back.
+- A replayed exit to another page whose target has no mapping yet when the block is placed kept a 0
+  addend, which is what a target in the block's own page has: the early chain could then find a block for
+  the target's VA in the block's page and jump to it. It is 1 (no addend is: every one is 16 KB aligned)
+  and neither the early chain nor `chain()` takes it, so the exit goes through its check and the
+  dispatcher (`core/translate.c`).
+- A knob set while a Mac runs (`hv_knob_set`, the autopilot's `knob`) kept the fingerprint the cache
+  started with: the file then held plans of two settings under one fingerprint, and the next boot
+  replayed the other setting's plans. It takes the fingerprint again and empties the cache's arena
+  (`core/machine.c`).
+- Verified on the build Mac: `build/test_trans_cache` (0 failures), `build/test_jit` (0 failures, also
+  under `HV_K2`, `HV_SUPERBLOCKS`, `HV_HOIST_CHECK=0`, `HV_REVIVE` and `HV_GROUPS`; its new `test_plain_pool`
+  checks the return address inside a RAM region's host range kept as plain and as itself), `build/test_mem`
+  (0 failures), `build/test_mmu` (271 checks), `build/test_exc` (100 checks), `build/test_jit_region`,
+  `build/test_classify` (43 cases), `build/test_operands` (36 cases) and `build/test_legacy_vmm` (180
+  checks). Not run on a device: this was found by reading the replay path, not by reproducing the iBoot
+  panic — the next `henge.log`'s panic text is what says whether that panic is this.
+
+### The lent surface is found through the PVG mapper, and its `444f` tiles are written
+- The last log showed why the wallpaper stayed green: a `dtil` (and a `Dbuf` answer) does not
+  carry the surface's memory in the element's writable segments — those hold only the 4-byte
+  status slot — but names it in the 48-byte `subs` atom before the `vtpv` header: five
+  big-endian u64 IOSurface IDs, the first nonzero one the picture's (12, 13, … 58 for the
+  wallpaper's tiles, and 294 in an earlier frame). That ID is the PVG mapper's mapping id: the
+  guest's Metal driver maps its IOSurfaces under their IOSurface IDs. `devices/vtdec.c` now
+  resolves it through the mapper's descriptor (`devices/pvg_lite.c` and `devices/pvg_surface.c`:
+  the page list at +0, the fourcc at +4, allocation +0x18, width and height +0x20/+0x28,
+  rows +0x30, planes +0x3e, first byte +0x60, each plane at +0x80), writing the picture into
+  the guest's 16 KB pages before the status goes back (`devices/vtdec_wire.c`,
+  `devices/vtdec.h`, `devices/vtdec_wire.h`). On the Mac, where Apple's framework owns the
+  iosurface mapper, `devices/pvg_mac.m` mirrors its MMIO table into `devices/pvg_lite.c`.
+- The guest's tile surfaces are `444f` (8-bit two-plane 4:4:4 full range, 512x512, 768 KB, two
+  planes), not the `x420` the decoder returns: the device converts the hardware decoder's `x420`
+  (10-bit 4:2:0 video range, the 10 bits in the high end of each 16-bit word) into `444f`, its
+  chroma duplicated from 4:2:0, and copies an `x420` surface row for row; `420v`, `420f`,
+  `422v`, `422f`, `444v`, `x422`, `x444`, `xf20`, `xf22` and `xf44` are converted too. Its tile
+  region (`,tco`, `,tcd`, `,obp`) lands at its place, and a format it does not write, a surface
+  the mapper has no descriptor for, or a page not in guest RAM leaves the picture on the host,
+  which the log names. The CPU fallback for a host without `x420` output now also stores its
+  10-bit samples in the high end, as CoreVideo does; the log's lit count reads that 10-bit value.
+- `tests/test_vtdec.c` checks the leading `subs` atom (the first nonzero word), the synthetic
+  512x512 `444f` mapper descriptor (768 KB, 48 pages), and the picture written into synthetic
+  `444f` (whole and a tile's region) and `x420` surfaces; `tests/test_devices.c` sets up a
+  mapper table and descriptor in guest RAM and checks the converted picture lands in the
+  surface's page (`test_vtdec` all pass on the build Mac, its hardware round trip skipped, and
+  `test_devices` 542 checks, 0 failures; the iOS arm64 objects compile). Not yet booted in a
+  guest: the next desktop boot with the still wallpaper selected is what says whether the tiles
+  show and the wallpaper is no longer green. The `opendirectoryd`/`AppleS8000AES` panic is the
+  same deterministic one as before, not changed here.
+
 ### The decoded picture is written into the guest's surface, so the wallpaper shows its colours
 - The hardware decoder's picture stayed on the host: every `Dbuf` answer and `dtil` lent the
   guest's surface in its element's writable segments past the 4-byte status slot, and the device

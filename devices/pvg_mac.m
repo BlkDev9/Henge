@@ -9,6 +9,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
+#include "pvg_lite.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -430,6 +431,7 @@ static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     (void)opaque;
     trace("iosfc", 1, off, v, size);
+    if (board->pvg) hv_pvg_lite_mapper_reg(board->pvg, off, v); /* the mapper's descriptors, for the video decoder */
     static uint64_t io_ring, io_done;
     if (off == 0x1000) io_ring = v;
     if (off == 0x1010) io_done = v;

@@ -28,7 +28,7 @@
    emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 8u
+#define HV_TRANS_CACHE_VERSION 9u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -45,14 +45,20 @@
    old layout. Version 8 is the bump that follows the hoisted loop exit's asked path (put_hoisted_check)
    leaving through the exits' own slow code, one conditional and two branches (3 words) where two
    exits to the dispatcher were written out (11 words and 2 literals): a version 7 plan still holds
-   the old words, and replaying them would keep the larger shape in the code cache. hv_translate_emitter_stamp
+   the old words, and replaying them would keep the larger shape in the code cache. Version 9 is
+   the bump that follows the pool's host pointers being marked where the emitter puts them (put_lit_ptr)
+   instead of being taken for host pointers by their number: a version 8 plan can hold a guest
+   address that fell inside a RAM mapping's range, kept as a pointer into it, which a replay on the
+   next boot would move to another mapping's address. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-8"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-9"
 
-/* The spill file's own magic and version: it holds the same plan blobs, in a different container. */
+/* The spill file's own magic and version: it holds the same plan blobs, in a different container.
+   Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
+   part (a process that died between them) is refused before its words are placed. */
 #define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */
-#define HV_TRANS_SPILL_VERSION 2u
+#define HV_TRANS_SPILL_VERSION 3u
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */
@@ -64,7 +70,10 @@
 
 /* A pool value that was a host pointer: the offset is from the RAM region it points into (a block
    can touch another region than the one it was translated from), and placement turns it back into
-   a pointer on this run. Everything else is guest data and stays as written. 1..8 index m->ram[];
+   a pointer on this run. Everything else is guest data and stays as written. Which value is one is
+   marked where the emitter puts it (put_lit_ptr, core/translate.c), not guessed from its number
+   when the plan is recorded: a guest address can fall inside a host mapping's range, and would
+   then be moved to another run's mapping on replay. 1..8 index m->ram[];
    0x80 | index is that region's per-page code map. HV_MAX_RAM is 8 and core/machine.h cannot be
    included here, so translate.c checks the index against m->nram when it reads one back. */
 #define HV_TC_POOL_PLAIN        0u
