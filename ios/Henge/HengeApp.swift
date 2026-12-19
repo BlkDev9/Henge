@@ -60,9 +60,10 @@ struct RootView: View {
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
     /// The preview's own bounce: it gives inward (1 → 0.93 → 1, inside the hero's frame),
-    /// never over 1 — the bounce scales inside, not outside. A start gives first and the
-    /// zoom picks up from the bottom of it, the rise back running with the scale up; a
-    /// close gives after the zoom has shrunk home. 1 at rest.
+    /// never over 1 — the bounce scales inside, not outside. The give is a straight 0.3 s
+    /// (no ease); the rise back takes the zoom's sharp ease over 0.7 s. A start gives
+    /// first and the zoom picks up from the bottom of it, the rise back running with the
+    /// scale up; a close gives after the zoom has shrunk home. 1 at rest.
     @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
@@ -100,6 +101,13 @@ struct RootView: View {
     /// The width of the page's title as drawn (large, unscaled): its centre is where the title
     /// settles once pinned, so the title can be centred without guessing its width.
     @State private var titleSize: CGSize = .zero
+    /// The title's own opacity: 1 standing, 0 fully gone. A tab switch fades the old title out
+    /// completely before the new page's title appears, never both at once.
+    @State private var titleOpacity: Double = 1
+    /// Whether the page has scrolled past the pin threshold: false at rest, true once past
+    /// `Desk.titlePinFraction` of its collapse travel. Eased from one state to the other — the
+    /// title does not follow the scroll point by point.
+    @State private var titlePinned = false
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -211,6 +219,11 @@ struct RootView: View {
         }
         .onPreferenceChange(DeskPageTitleKey.self) { info in
             pageInfo = info
+            let offset = info[pageKey]?.offset ?? 0
+            let pin = offset >= Desk.titleCollapse * Desk.titlePinFraction
+            if pin != titlePinned {
+                withAnimation(reduceMotion ? nil : DeskMotion.glide) { titlePinned = pin }
+            }
         }
         .onPreferenceChange(PreviewFrameKey.self) { frames in
             // Where the hero's pictures sit: the start's flying copy leaves from exactly
@@ -292,9 +305,10 @@ struct RootView: View {
         // landed a hair off it, and the page's own scroll rode the scale for a jiggle.
         .opacity(pageHidden ? 0 : 1)
         .scaleEffect(pageScaled ? 0.96 : 1, anchor: .bottom)
-        // The Home page blurs the version and JIT badge out as the title pins, so they never
-        // stand beside the pinned title on their own.
+        // The Home page blurs the version and JIT badge out as the title pins, and scales them
+        // up with it while the page overscrolls, so they never stand independent of the title.
         .environment(\.deskTitleCollapsed, titleCollapse)
+        .environment(\.deskTitleScale, titleScale)
     }
 
     /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
@@ -333,7 +347,7 @@ struct RootView: View {
         zoomBounce = 1
         withAnimation(reduceMotion ? nil : DeskMotion.give) { sessionDown = true }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard bootZoom?.id == mac.id, sessionDown else { return }
             // Released without animation while the page is still hidden: snapping back to
             // full size there cannot be seen, and the fade below runs at full size.
@@ -342,23 +356,24 @@ struct RootView: View {
             // it held down come back under the picture, and the page re-lays unseen.
             running = nil
             sessionDown = false
-            // The zoom shrinks home over a whole second, on a sharp ease-in-out, with the
-            // page fading in behind.
+            // The zoom shrinks home over 0.7 s, on the sharp ease, with the page fading
+            // in behind.
             withAnimation(reduceMotion ? nil : DeskMotion.zoom) {
                 zoomOut = false
                 pageHidden = false
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The close's bounce: the preview gives inward — an ease-in-out carries it down to
-            // 93% and another brings it back to full, inside the hero's frame, in half a
-            // second (0.25 + 0.25), never shrunk to nothing — then the overlay clears and
-            // the hero picture takes its place at the same size the frame after.
+            // The close's bounce: the preview gives inward over a straight 0.3 s to 93%,
+            // then the scale up carries it back to full on the zoom's own sharp ease over
+            // 0.7 s — inside the hero's frame, never shrunk to nothing — and then the
+            // overlay clears, the hero picture taking its place at the same size the frame
+            // after.
             withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.93 }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard bootZoom?.id == mac.id else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
@@ -393,35 +408,35 @@ struct RootView: View {
             return
         }
         // The copy takes the hero's place in the same frame it is asked for, at the hero's
-        // own size — no jump — then gives inward: an ease-in-out carries it down to 93%
+        // own size — no jump — then gives inward: a straight 0.3 s carries it down to 93%
         // inside the hero's frame, and the zoom picks up from the bottom of it — the
-        // bounce's rise to full (0.25 s) runs with the start of the scale up (a whole
-        // second, slow for its first 0.4 s, quick through the middle and slow to its end),
-        // while the page fades out and settles smaller behind. The bounce is half a second
-        // in all (0.25 + 0.25); one movement start to finish, with no pause at 93% and
-        // none at full size.
+        // bounce's rise to full (0.7 s) runs with the start of the scale up (0.7 s, the
+        // sharp ease: slow for its first 0.28 s, quick through the middle and slow to its
+        // end), while the page fades out and settles smaller behind. The bounce is one
+        // second in all (0.3 + 0.7); one movement start to finish, with no pause at 93%
+        // and none at full size.
         zoomBounce = 1
         bootZoom = mac
         withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.93 }
         Task { @MainActor in
-            // The give takes 0.25 s; the zoom begins from the bottom of it, the rise back
+            // The give takes 0.3 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
             // draw the scale and corners carry the same curve on their own changes too
-            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes a whole second.
+            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes 0.7 s.
             withAnimation(reduceMotion ? nil : DeskMotion.zoom) { zoomOut = true }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
             withAnimation(reduceMotion ? nil : DeskMotion.zoom.delay(0.08)) {
                 pageHidden = true
                 pageScaled = true
             }
-            // The zoom (1 s) and the page's fade behind it (80 later): the flight is
+            // The zoom (0.7 s) and the page's fade behind it (80 ms later): the flight is
             // landed, the black it fades into is on screen, and the session can open
             // under it unseen.
-            try? await Task.sleep(nanoseconds: 1_080_000_000)
+            try? await Task.sleep(nanoseconds: 780_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The black the picture faded into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
@@ -514,7 +529,7 @@ struct RootView: View {
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over a whole second.
+                // scale and the corner all ride this one curve over 0.7 s.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself
                 // out inside the zoom. Reduce Motion drops the run.
                 .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
@@ -593,22 +608,40 @@ struct RootView: View {
         pageSwitch = nil
         guard new != pageOn else {
             if pageLeaving {
-                withAnimation(reduceMotion ? nil : DeskMotion.arrive) { pageLeaving = false }
+                withAnimation(reduceMotion ? nil : DeskMotion.arrive) {
+                    pageLeaving = false
+                    titleOpacity = 1
+                }
             }
             return
         }
         guard !reduceMotion else {
             pageOn = new
             pageLeaving = false
+            titleOpacity = 1
+            // The arriving page re-lays out at its top (the settle's frame change), so its
+            // title stands at rest: reading the page's old offset here pinned the title for a
+            // moment and then bounced it back to idle as the view reset.
+            titlePinned = false
             return
         }
-        withAnimation(reduceMotion ? nil : DeskMotion.dismiss) { pageLeaving = true }
+        withAnimation(DeskMotion.dismiss) {
+            pageLeaving = true
+            titleOpacity = 0
+        }
         pageSwitch = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
+            // The arriving page re-lays out at its top (the settle's frame change), so its
+            // title stands at rest: reading the page's old offset here pinned the title for
+            // a moment and then bounced it back to idle as the view reset. The page arrives
+            // back at rest before it fades in, while the title is still at opacity 0, so the
+            // pin is dropped without animation and no move shows as the title appears.
+            titlePinned = false
             withAnimation(DeskMotion.arrive) {
                 pageOn = new
                 pageLeaving = false
+                titleOpacity = 1
             }
         }
     }
@@ -621,44 +654,55 @@ struct RootView: View {
     private var edgeCovered: Bool { pushed[pageOn] ?? false }
 
     /// The tab page on show: its title and scroll offset are the ones it reported.
-    private var pageKey: String {
-        switch pageOn {
+    private var pageKey: String { pageKey(for: pageOn) }
+
+    private func pageKey(for tab: Tab) -> String {
+        switch tab {
         case .macs: return "macs"
         case .install: return "install"
         case .settings: return "settings"
         }
     }
 
-    /// How far the page's title has collapsed: negative while the page overscrolls down
-    /// (the title follows it down and scales up slightly), 0 at its rest place, 1 once it is
-    /// pinned below the tabs (or below the safe area on iPhone) and shrunk to read at the
-    /// top of the page.
+    /// How far the page's title has scrolled, in collapse-travel units: negative while the page
+    /// overscrolls down past its top, 0 at rest, 1 at its pinned place. Only the overscroll reads
+    /// it continuously; the pin itself is a state at the threshold (`titlePinned`).
     private var titleScroll: CGFloat {
         (pageInfo[pageKey]?.offset ?? 0) / Desk.titleCollapse
     }
 
-    /// How far the page's title has collapsed, clamped to its pinned end: 0 at rest, 1 once
-    /// pinned. Drives the top edge's height.
+    /// How far the title has collapsed: 0 at its rest state, 1 once pinned. Driven by the pin
+    /// threshold (`titlePinned`), not the scroll offset, so the top edge's height eases between
+    /// its two states.
     private var titleCollapse: CGFloat {
-        min(max(titleScroll, 0), 1)
+        titlePinned ? 1 : 0
     }
 
-    /// The page's title at the top of the screen: the large title shrinks and travels to its
-    /// pinned place as the page scrolls — 8 points below the tabs on iPad, 8 below the safe
-    /// area on iPhone — and is centred there, staying readable over the gradient behind it.
-    /// When the page overscrolls down past its top, the title follows the page back down and
-    /// scales up slightly instead of standing frozen at the top. The tab page's own title is
-    /// only a placeholder (`DeskTitlePlaceholder`); this is the copy drawn over everything
-    /// the page scrolls under, and under the tab bar.
+    /// The title's own scale: the pinned or resting scale (`titlePinnedScale` or 1), with the
+    /// overscroll's slight growth on top while the page is dragged down past its top.
+    private var titleScale: CGFloat {
+        let base = titlePinned ? Desk.titlePinnedScale : 1
+        let raw = titleScroll
+        return raw < 0
+            ? min(1 - (1 - Desk.titlePinnedScale) * raw, Desk.titleOverscrollScale)
+            : base
+    }
+
+    /// The page's title at the top of the screen: it holds its large rest state until the page has
+    /// scrolled half its collapse travel, then eases to its pinned state — 10 points below the
+    /// tabs on iPad, 10 below the safe area on iPhone, shrunk to 49% and centred — and stays
+    /// there. It never follows the scroll point by point; only the overscroll still carries it
+    /// down with the page and grows it slightly. The tab page's own title is only a placeholder
+    /// (`DeskTitlePlaceholder`); this is the copy drawn over everything the page scrolls under,
+    /// and under the tab bar.
     private var pageTitle: some View {
         let info = pageInfo[pageKey] ?? DeskPageTitleState()
         let raw = titleScroll
-        let pin = min(raw, 1)
-        let centered = min(max(raw, 0), 1)
-        let scale: CGFloat = raw < 0
-            ? min(1 - (1 - Desk.titlePinnedScale) * raw, 1.08)
-            : 1 - (1 - Desk.titlePinnedScale) * pin
-        let top = Desk.pageTop - Desk.titleCollapse * pin
+        let overscroll = min(raw, 0)
+        let centered: CGFloat = titlePinned ? 1 : 0
+        let scale = titleScale
+        let top = Desk.pageTop - Desk.titleCollapse * (titlePinned ? 1 : 0)
+            - Desk.titleCollapse * overscroll
         return GeometryReader { geo in
             let column = min(geo.size.width, 680)
             let leading = (geo.size.width - column) / 2 + 24
@@ -680,20 +724,20 @@ struct RootView: View {
         .onPreferenceChange(DeskTitleSizeKey.self) { size in
             if size.width > 0 { titleSize = size }
         }
-        .deskTitleBlur(active: !(pageLeaving || pageHidden || edgeCovered))
+        .blur(radius: reduceMotion ? 0 : 12 * (1 - titleOpacity))
+        .opacity((pageHidden || edgeCovered) ? 0 : titleOpacity)
         .allowsHitTesting(false)
     }
 
-    /// The page colour the top and bottom edges share: 96% of the page at the very top, held
-    /// only to a quarter of its height, then fading smoothly to nothing at its bottom — so
-    /// content scrolling under a pinned title begins to dissolve early and the title stays
-    /// readable over it.
+    /// The page colour the top and bottom edges share: 96% of the page at the very top, fading
+    /// from the first pixel down to nothing at its bottom — the fade starts at 0%, with no flat
+    /// hold — so content scrolling under a pinned title dissolves into the page from the top and
+    /// the title stays readable over it.
     private var edgeGradient: LinearGradient {
         // The page's colour while the zoom flies, as the page's own is.
         let page = zoomOut ? Desk.zoomPage : Desk.page
         return LinearGradient(stops: [
             .init(color: page.opacity(0.96), location: 0),
-            .init(color: page.opacity(0.88), location: 0.25),
             .init(color: page.opacity(0), location: 1),
         ], startPoint: .top, endPoint: .bottom)
     }
@@ -862,9 +906,9 @@ private struct BootZoom: ViewModifier, Animatable {
             .scaleEffect(scale)
             // The flight's own curve, on the modifiers that draw it: the scale and the
             // corner are this modifier's animatable data, and the change is animated here
-            // too, so the flight eases over a whole second whichever way the state
-            // flip arrives — an update without a transaction cannot leave it travelling
-            // straight and snapping home. Reduce Motion drops the run.
+            // too, so the flight eases over 0.7 s whichever way the state flip arrives —
+            // an update without a transaction cannot leave it travelling straight and
+            // snapping home. Reduce Motion drops the run.
             .animation(reduceMotion ? nil : DeskMotion.zoom, value: t == 1)
     }
 }
@@ -890,7 +934,7 @@ private struct BootZoomScreenCorner: ViewModifier, Animatable {
                                         style: .continuous))
             // The same curve the frame's own clip rides (`BootZoom`), attached to the
             // clip it draws, so the screen's corner eases with the rest of the flight over
-            // a whole second. Reduce Motion drops the run.
+            // 0.7 s. Reduce Motion drops the run.
             .animation(reduceMotion ? nil : DeskMotion.zoom, value: t == 1)
     }
 }
@@ -1197,24 +1241,35 @@ private struct TabPill: View {
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 if let drawn = slab {
-                    Capsule()
-                        .fill((accentLight ?? Desk.accentLight).opacity(0.14))
-                        .frame(width: drawn.width, height: drawn.height)
-                        .offset(x: drawn.minX, y: drawn.minY)
-                        // Its colour rides the swap's blend: the blend arrives as the
-                        // flight's final colours in one shot — a body read, not an
-                        // animatable attribute — so without a run of its own the slab
-                        // snapped to the incoming accent at the tap while the Start
-                        // button was still travelling. The flight's own curve, gated
-                        // off while a finger is on the bar: there the slab answers the
-                        // hand alone, as the nil transaction above already insists.
-                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
-                                   value: accentLight)
-                        // Its place rides the hand while the hand is down, and lerps
-                        // home on the lift, on the panel spring — the same gate as the
-                        // colour's, and past the same nil transaction.
-                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
-                                   value: slab)
+                    if #available(iOS 26.0, *), liquidGlass {
+                        // Liquid Glass on: the chosen pill takes the system's own glass, with no
+                        // custom fill behind it — its colour is left to iOS (`glassEffect`).
+                        Color.clear
+                            .glassEffect(.regular, in: Capsule())
+                            .frame(width: drawn.width, height: drawn.height)
+                            .offset(x: drawn.minX, y: drawn.minY)
+                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                       value: slab)
+                    } else {
+                        Capsule()
+                            .fill((accentLight ?? Desk.accentLight).opacity(0.14))
+                            .frame(width: drawn.width, height: drawn.height)
+                            .offset(x: drawn.minX, y: drawn.minY)
+                            // Its colour rides the swap's blend: the blend arrives as the
+                            // flight's final colours in one shot — a body read, not an
+                            // animatable attribute — so without a run of its own the slab
+                            // snapped to the incoming accent at the tap while the Start
+                            // button was still travelling. The flight's own curve, gated
+                            // off while a finger is on the bar: there the slab answers the
+                            // hand alone, as the nil transaction above already insists.
+                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                                       value: accentLight)
+                            // Its place rides the hand while the hand is down, and lerps
+                            // home on the lift, on the panel spring — the same gate as the
+                            // colour's, and past the same nil transaction.
+                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                       value: slab)
+                    }
                 }
             }
             .transaction { $0.animation = nil }

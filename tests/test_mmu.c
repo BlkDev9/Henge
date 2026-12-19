@@ -45,6 +45,21 @@ static uint64_t *map(uint64_t root, int g, int inputsize, uint64_t va, int leaf_
     }
 }
 
+/* The descriptor of va at table level `want` (0..3), the tables map built. */
+static uint64_t *desc_at(uint64_t root, int g, int inputsize, uint64_t va, int want) {
+    int stride = g - 3;
+    int levels = (inputsize - g + stride - 1) / stride;
+    uint64_t table = root;
+    for (int level = 4 - levels; level <= want; level++) {
+        int shift = g + stride * (3 - level);
+        int idx_bits = level == 4 - levels ? inputsize - shift : stride;
+        uint64_t *e = &host(table)[(va >> shift) & ((1ull << idx_bits) - 1)];
+        if (level == want) return e;
+        table = *e & 0x0000fffffffff000ull & ~((1ull << g) - 1);
+    }
+    return NULL;
+}
+
 #define AF (1ull << 10)
 #define PAGE 3ull
 #define BLOCK 1ull
@@ -574,8 +589,10 @@ int main(void) {
 
     /* The walk cache: a page walked twice answers from it, and answers what the walk did -- the
        same address, permissions worked out again for the EL and PAN of this caller, the same
-       fault, and the same mapping size. A TLBI of the page drops it, one of everything drops the
-       half, and a change to what the walk reads of TCR/MAIR/SCTLR misses by itself, no flush. */
+       fault, and the same mapping size. A hit reads the leaf descriptor again and misses if it
+       changed (xnu clearing an access flag or invalidating a PTE, no TLBI). A TLBI of the page
+       drops it, one of everything drops the half, and a change to what the walk reads of
+       TCR/MAIR/SCTLR misses by itself, no flush. */
     {
         hv_cpu_reset(&cpu, &m);
         /* The machine opens the cache with hv_wc_gate_set (host/vm.c, at the
@@ -710,16 +727,15 @@ int main(void) {
         }
         /* hv_tlb_flush_user (a TTBR0's or an ASID's user TLB entries) drops no walk: that is
            hv_wc_drop_asid's, by the space the ASID names. A kernel-half entry made under TTBR1
-           survives it, and still answers after the leaf is remapped behind it without a TLBI
-           naming the space (the real invalidation for it is a kernel TLBI, as for the TLB entry).
-           The counter check below is what proves it survived rather than re-walked. */
+           survives it and still answers (its leaf unchanged: the hit reads the leaf descriptor
+           again, so a leaf remapped behind it would be walked again and prove nothing about the
+           flush). The counter check below is what proves it survived rather than re-walked. */
         {
             uint64_t rk = alloc_table();
             cpu.ttbr1_el1 = rk;
             const uint64_t kva = 0xffffffc040000000ull;
-            uint64_t *kleaf = map(rk, 14, 39, kva, 3, 0xb0000000 | PAGE | AF | AP(0), 0);
+            map(rk, 14, 39, kva, 3, 0xb0000000 | PAGE | AF | AP(0), 0);
             expect("walk cache flush_user: kernel first walk", &cpu, kva + 0x20, HV_ACC_READ, 1, 0xb0000020, 0);
-            *kleaf = 0xc0000000 | PAGE | AF | AP(0);
             m.stats_interval = 1000000;
             HvStats before, after;
             hv_stats_total(&m, &before);
@@ -747,10 +763,9 @@ int main(void) {
             hv_tlb_switch_user(&cpu, first, cpu.ttbr0_el1);
             hv_ijc_switch(&cpu);
             expect("walk cache switch: other space", &cpu, va + 0x20, HV_ACC_READ, 1, 0xd0000020, 0);
-            /* Away and back with the first space's leaf remapped behind it and no TLBI: the walk
-               it made is still there to answer (0x90000020, not the new mapping), which is what a
-               TLBI naming it is for; the other space's entry survives both switches. */
-            *leaf = 0xe0000000 | PAGE | AF | AP(1);
+            /* Away and back with the first space's leaf unchanged and no TLBI: the walk it made
+               is still there to answer (0x90000020), which is what the cache keeps across a
+               switch; the other space's entry survives both switches. */
             cpu.ttbr0_el1 = first;
             hv_tlb_switch_user(&cpu, rb | 0x1dull << 48, first);
             hv_ijc_switch(&cpu);
@@ -765,6 +780,10 @@ int main(void) {
                 printf("  FAIL walk cache switch: the space's walk was not kept (%llu hits, %llu misses)\n",
                        (unsigned long long)(after.wc_hits - before.wc_hits),
                        (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
+            /* The leaf remapped behind the cached walk, no TLBI: the next hit of this space
+               would read the leaf again and walk (the cache answers nothing from the old one),
+               but the ASID drop below is what drops the space's walk. */
+            *leaf = 0xe0000000 | PAGE | AF | AP(1);
             /* A third space, walked and then switched away from, and an ASIDE1 that names the first
                space while the third is not running: only the first space's walks go (hv_wc_drop_asid
                finds it by asid_base), so it is re-walked and sees the new mapping, while the third
@@ -863,10 +882,12 @@ int main(void) {
         __atomic_store_n(&cpu4.pc_state->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
     }
 
-    /* HV_WC_CHECK: a hit is also walked for real and the two answers compared, so a stale one is
-       counted (wc_check_bad) and logged. A right hit counts nothing, a leaf remapped behind a cached
-       walk (no TLBI) counts one and is still answered from the cache, and with the check off
-       nothing is counted. */
+    /* The walk cache's leaf check and HV_WC_CHECK: a leaf descriptor changed behind the cache
+       (no TLBI) is read again on the next hit, which is then a miss and walks the tables, so
+       the cache answers what they say now: an access flag xnu cleared faults, an invalidated
+       PTE faults, and a remapped page gives the new pa. HV_WC_CHECK walks the hit for real
+       after that and counts the stale ones it still finds, a table above the leaf pointing at
+       another leaf table being what the leaf check cannot see. */
     {
         static HvCpu cpu5;
         hv_cpu_reset_index(&cpu5, &m, 1);
@@ -890,21 +911,50 @@ int main(void) {
         if (after.wc_check_bad - before.wc_check_bad != 0)
             printf("  FAIL walk cache check counted a right hit (%llu)\n",
                    (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
-        *leaf = 0xc0000000 | PAGE | AF | AP(0); /* remapped behind the cached walk, no TLBI: stale */
+        /* The access flag cleared in the leaf, no TLBI: the hit reads it again, misses, and the
+           walk faults as hardware would (access flag, level 3). The old entry stays, its leaf
+           descriptor still away from the one it read. */
+        *leaf = 0xb0000000 | PAGE | AP(0);
+        expect("walk cache leaf: access flag cleared faults", &cpu5, va + 0x10, HV_ACC_READ, 1, 0, HV_FSC_ACCESS(3));
+        /* Put back as it was: its descriptor is the cached one again and the old entry answers. */
+        *leaf = 0xb0000000 | PAGE | AF | AP(0);
+        expect("walk cache leaf: put back, the entry answers", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xb0000010, 0);
+        /* The PTE invalidated behind the cache: the hit misses and the walk faults translation. */
+        *leaf = 0;
+        expect("walk cache leaf: invalidated PTE faults", &cpu5, va + 0x10, HV_ACC_READ, 1, 0, HV_FSC_TRANSLATION(3));
+        /* Remapped behind it: the hit misses, walks, and answers the new page, which is cached. */
+        *leaf = 0xc0000000 | PAGE | AF | AP(0);
+        m.stats_interval = 1000000;
         hv_stats_total(&m, &before);
-        expect("walk cache check: a stale hit still answers from the cache", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xb0000010, 0);
+        expect("walk cache leaf: remapped, the new mapping", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xc0000010, 0);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        checks++;
+        if (after.wc_hits - before.wc_hits != 0 || after.wc_misses - before.wc_misses != 1 ||
+            after.wc_check_bad - before.wc_check_bad != 0)
+            printf("  FAIL walk cache leaf: %llu hits, %llu misses, %llu bad, expected 0, 1 and 0\n",
+                   (unsigned long long)(after.wc_hits - before.wc_hits),
+                   (unsigned long long)(after.wc_misses - before.wc_misses),
+                   (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
+        /* A table above the leaf pointing at another leaf table: the old leaf descriptor is
+           still where the entry read it and still says what it read, so the hit is stale and
+           answers 0xc0000010; HV_WC_CHECK walks the hit for real, finds 0xd0000010, and counts
+           it. */
+        uint64_t alt = alloc_table();
+        host(alt)[0] = 0xd0000000 | PAGE | AF | AP(0);
+        *desc_at(r, 14, 48, va, 2) = alt | 3;
+        hv_stats_total(&m, &before);
+        expect("walk cache check: a table above the leaf counts one", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xc0000010, 0);
         hv_stats_total(&m, &after);
         checks++;
         if (after.wc_check_bad - before.wc_check_bad != 1)
             printf("  FAIL walk cache check did not count a stale hit (%llu)\n",
                    (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
+        /* The check off: the same stale hit still answers from the cache (the check is diagnostic
+           only), and counts nothing. */
         hv_wc_check_set(0);
-        hv_tlb_flush_va_page(&cpu5, va, -1);
-        *leaf = 0xd0000000 | PAGE | AF | AP(0);
-        expect("walk cache check: off, the page re-walked", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xd0000010, 0);
-        *leaf = 0xe0000000 | PAGE | AF | AP(0); /* stale again, with the check off */
         hv_stats_total(&m, &before);
-        expect("walk cache check: off counts nothing", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xd0000010, 0);
+        expect("walk cache check: off, the stale hit answers", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xc0000010, 0);
         hv_stats_total(&m, &after);
         checks++;
         if (after.wc_check_bad - before.wc_check_bad != 0)

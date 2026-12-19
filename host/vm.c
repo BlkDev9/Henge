@@ -222,12 +222,55 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         fprintf(stderr, "\n");
         fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
         {
-            uint64_t x7 = uc->uc_mcontext->__ss.__x[7], x28 = uc->uc_mcontext->__ss.__x[28];
-            if (x7 >= x28 && x7 < x28 + sizeof(HvCpu)) {
-                const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 + 0x500);
-                fprintf(stderr, "tlb entry at +%llx:", (unsigned long long)(x7 - x28));
-                for (int i = 0; i < 16; i++) fprintf(stderr, " %llx", (unsigned long long)ent[i]);
-                fprintf(stderr, "\n");
+            int ci = -1;
+            uint64_t x6 = uc->uc_mcontext->__ss.__x[6], x7 = uc->uc_mcontext->__ss.__x[7],
+                     x28 = uc->uc_mcontext->__ss.__x[28];
+            for (int i = 0; i < ncpus && i < HV_MAX_CPUS; i++)
+                if (x28 == (uint64_t)(uintptr_t)&cpus[i]) { ci = i; break; }
+            if (ci >= 0) {
+                HvCpu *cpu = &cpus[ci];
+                /* x7 is the slot base put_tlb_slot computed: its entry is HV_CPU_TLB past it,
+                   in the layout in force when the block was made (table-major adds the table to x7). */
+                uint64_t off = x7 >= x28 ? x7 - x28 : ~0ull;
+                if (off != ~0ull && off <= sizeof(HvCpu) - HV_CPU_TLB - sizeof(HvTlbEntry)) {
+                    int tables = hv_tlb_tmajor ? 1 : 3;
+                    fprintf(stderr, "tlb entry at +%llx (cpu %d, x7 slot base +%llx, %s):",
+                            (unsigned long long)(off + HV_CPU_TLB), ci, (unsigned long long)off,
+                            hv_tlb_tmajor ? "table-major, the table x7 names" : "slot-major, table 0");
+                    for (int t = 0; t < tables; t++) {
+                        if (off + HV_CPU_TLB + (uint64_t)(t + 1) * sizeof(HvTlbEntry) > sizeof(HvCpu)) break;
+                        const HvTlbEntry *e = (const HvTlbEntry *)(uintptr_t)(x7 + HV_CPU_TLB + (uint64_t)t * sizeof(HvTlbEntry));
+                        fprintf(stderr, " [read %llx write %llx exec %llx addend %llx]",
+                                (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
+                                (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                /* The slot the guest VA in x6 (the load's base, ldr x0, [x6, x15]) indexes,
+                   in every table, and where each addend would put it: the tag and addend of the
+                   entry the inline check passed must name the same page and a host address in RAM. */
+                uint32_t slot = (uint32_t)((x6 >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1));
+                fprintf(stderr, "tlb slot %u for va %llx (cpu %d, x6):\n", slot, (unsigned long long)x6, ci);
+                for (int t = 0; t < 3; t++) {
+                    const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
+                    uint64_t host = x6 + (uint64_t)e->addend;
+                    int region = -1;
+                    uint64_t roff = 0;
+                    for (int r = 0; r < m.nram; r++) {
+                        const HvRam *ram = &m.ram[r];
+                        uint64_t base = (uint64_t)(uintptr_t)ram->host;
+                        if (host >= base && host - base < ram->size) { region = r; roff = host - base; break; }
+                    }
+                    fprintf(stderr, "  table %d: read %llx write %llx exec %llx addend %llx; x6+addend %llx ",
+                            t, (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
+                            (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend,
+                            (unsigned long long)host);
+                    if (region >= 0)
+                        fprintf(stderr, "is ram %d at +%llx (pa %llx)\n", region, (unsigned long long)roff,
+                                (unsigned long long)(m.ram[region].pa + roff));
+                    else
+                        fprintf(stderr, "is not in any ram\n");
+                }
             }
         }
         for (int i = 0; i < ncpus; i++)

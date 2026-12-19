@@ -23,6 +23,10 @@ typedef struct HvWalk {
        these, so a hit answers the permissions again exactly as the walk did -- PAN and the
        EL asked about are the caller's, and change without the mapping changing. */
     uint8_t ap, ap_table, uxn, pxn, level;
+    /* The leaf descriptor the walk found and where it was read: the walk cache keeps both,
+       and a hit reads the descriptor again, so one changed behind the cache's back (xnu
+       clearing an access flag or invalidating a PTE, no TLBI) is walked again. */
+    uint64_t desc_pa, desc;
 } HvWalk;
 
 /* Fault status codes (ESR ISS DFSC/IFSC). */

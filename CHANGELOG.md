@@ -6,6 +6,105 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The crash handler names the TLB entry a translated crash read, and where its addend lands
+- The second host crash of the `HV_WC=0` run (`ldr x0, [x6, x15]` at `rx+0x498f5dc4`: its inline
+  TLB check passed, the tag matched the page of `x6`, and `x6 + x15` from the entry's addend was
+  not mapped) is still open. Its crash report could not name the entry: `on_ill` read
+  `x7 + 0x500`, an offset from the layout before the TLB moved to `HV_CPU_TLB` (0x600), and so
+  printed words 0x100 before the entry the tag check had used. Nothing in the engine changes
+  here: the next run should report the pair that disagreed before anything is fixed on a guess.
+- `on_ill` (`host/vm.c`) now checks `x28` is one of the machine's CPUs before treating it as
+  `HvCpu`, then prints the entry at `x7 + HV_CPU_TLB`: in the table-major layout `x7` already
+  names the table (`put_tlb_slot` adds it), so one entry is printed with its read, write and
+  exec tags and addend; in the slot-major layout the slot's three tables are printed. It also
+  prints the slot the guest VA in `x6` indexes in all three tables, computes `x6 + addend` for
+  each, and says whether that host address is in one of `m->ram`'s regions (with the region's
+  index, offset and guest pa) or in none, so the next log says whether the entry held another
+  page's addend or an addend outside RAM.
+- Verified on the build Mac: `make build/vm.o` builds with no warnings, and after `xcodegen
+  generate` the simulator build `xcodebuild -project ios/Henge.xcodeproj -scheme Henge
+  -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'
+  -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO build` reports BUILD SUCCEEDED, the engine
+  build script included, so the new dump compiles into the app. Not yet a guest run: the next
+  `HV_WC=0` crash's `tlb entry at ...` and `tlb slot ...` lines are what name the tag/addend
+  pair.
+
+### The walk cache reads the leaf descriptor again, so a page remapped or invalidated behind it is walked
+- The last checking run (`HV_WC=1`, `HV_WC_CHECK=1`, `HV_WALK_LOG=1`, 7168 MB, 4 CPUs, 0.3.5 (101)
+  9a621e5e6c10, macOS 27, iPad16,3) found the stale answers the walk cache had still been giving:
+  about 40 `walk cache check:` lines, all in the user half (bit 55 clear) and none for a kernel VA.
+  All but one had the cache answering valid (the same pa, `rwx 110` or `100`, attr `ff`) where the
+  walk now found `fsc b` (access fault at level 3, `rwx 000`, the same pa): xnu had cleared the
+  user PTE's access flag and the cache still answered it valid. The other, cpu 0 `pc 0x19f813d10`
+  write to `va 0x2028fd530`, had the cache answering `pa 0xb7281530` `rwx 100` where the walk found
+  `fsc 7` (translation fault at level 3): the PTE was invalid and the cache still answered it. Both
+  are leaf descriptors changed in place without a TLBI the cache saw; the cache was keyed only on the
+  address space, page, and TCR/MAIR/SCTLR, so nothing told it the tables had changed under it.
+- A walk now keeps the leaf descriptor it found and where it read it: `HvWalk` gains `desc_pa` and
+  `desc` (`core/mmu.h`), `walk_page_tables` records `base + idx * 8` and the descriptor where it
+  reaches the leaf (`core/mmu.c`), and `HvWalkCacheEntry` keeps both (`core/cpu.h`). On a hit,
+  `wc_find` reads that descriptor again with `read_desc` and answers only if it is still the one it
+  cached; otherwise the lookup is a miss, walks the tables, and caches what the walk finds now. So an
+  access flag xnu cleared faults as hardware would (access flag at the leaf's level), an invalidated
+  PTE faults translation, and a remapped leaf answers the new pa -- none of them is ever answered from
+  the old entry. A change above the leaf (a table pointer replaced without a TLBI) still reads the
+  old leaf and is what `HV_WC_CHECK` goes on counting; `HV_WC_CHECK`'s comment says so, and the
+  next checked run only shows those. The entry is 64 bytes (`desc_pa`, `desc` and `pad[3]`), a set
+  256 bytes (two cache lines, two ways each), the cache 256 KB per CPU (was 160 KB); `sizeof(HvCpu)`
+  is in the Instant Resume fingerprint (`host/snapshot.c`), so a snapshot saved before this build is
+  refused once, as after any layout change. `docs/architecture.md` describes the leaf read and the
+  new size.
+- `tests/test_mmu.c`: `desc_at` finds a descriptor at a level, as `map` builds the tables.
+  `walk cache flush_user: kernel walk survives` and `walk cache switch: kept across it` no longer
+  remap the leaf before expecting the old answer (a remapped leaf is a miss now); they keep the leaf
+  unchanged and the counters prove the walk stayed in the cache. The `HV_WC_CHECK` block now checks
+  the leaf fix: an access flag cleared in the leaf faults `HV_FSC_ACCESS(3)` and putting it back lets
+  the old entry answer; an invalidated PTE faults `HV_FSC_TRANSLATION(3)`; a remapped leaf returns
+  the new pa with 0 hits, 1 miss and 0 bad; a table above the leaf pointed at another leaf table is
+  still a stale hit, answers the old pa and counts 1 (`wc_check_bad`); with the check off that stale
+  hit still answers and counts nothing.
+- Verified on the build Mac: `make build/test_mmu build/test_jit build/test_exc build/test_mem
+  build/test_trans_cache` builds (the warnings are the ones already there), `./build/test_mmu` 283
+  checks and 0 failures (the test's check line prints the table-above stale hit: cpu 1, `va
+  0x600000010`, cache `0xc0000010`, walk `0xd0000010`, 1 bad), `./build/test_jit` 0 failures
+  (return-table test's eviction in 92 visits), `./build/test_exc` 100 checks and 0 failures,
+  `./build/test_mem` and `./build/test_trans_cache` 0 failures. The app builds too: after
+  `xcodegen generate` (the committed `ios/Henge.xcodeproj/project.pbxproj` is behind),
+  `xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration Debug -sdk iphonesimulator
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO
+  build` reports BUILD SUCCEEDED, the engine build script included, so the changed layout compiles
+  into the app. Not yet booted in a guest: the next `HV_WC=1 HV_WC_CHECK=1` log's `walk cache
+  check:` lines are what say whether the leaf answers are gone, and whether the guest's panic
+  follows them.
+
+### "JIT is on." stays up to be read, and the status overlay swaps the description with the title
+- The overlay's two lines were separate: the title swapped by the blur, and the description
+  was simply replaced — a change to it landed as a cut, and a phase that changed both showed
+  the old description under the new title. Now the title and the description are one pair:
+  a change to either blurs the old pair out completely first (0.3 s) and brings the new pair
+  in (0.35 s) over the same progress and blur, so they only ever change together
+  (`StatusOverlay` in `ios/Henge/Theme.swift`).
+- "JIT is on." was set in the same update that cleared `busy`, so the JIT screen began to
+  leave at once: the old line blurs out first and the new one arrives after it, and by
+  then the screen had already faded out — the words were never seen. The success paths
+  (TrollStore's attach, StikDebug's attach, the built-in helper's attach) now leave `busy`
+  true while the line swaps in, hold it a beat past the swap, and only then let the screen
+  leave, so "JIT is on." is read before it fades (`JITCoordinator.jitIsOn` in
+  `ios/Henge/JIT/JITSetup.swift`).
+
+### The bounce gives straight in 0.3 s and the scale up takes the zoom's sharp ease over 0.7 s
+- The bounce moved on an ease-in-out and the zoom ran a whole second after it: a start's give
+  held the preview still through its ease-in and the zoom's slow first 0.4 s, then flew, then
+  eased to a stop — far longer than the 1.5 s the bounce and the zoom should take — and the
+  close ran the whole second of the zoom home before the bounce. Now the give is a straight
+  0.3 s with no ease (the preview gives inward from the first frame), and the ease belongs to
+  the scale up alone: the bounce's rise back to full and the zoom both run 0.7 s on the sharp
+  ease (`timingCurve(0.7, 0, 0.3, 1)`: slow for its first 0.28 s, quick through the middle,
+  slow to its end). A start is the give (0.3 s) and then the zoom with the rise (0.7 s) — one
+  second in all — the page's fade 0.08 s behind the flight and the session 0.08 s after it;
+  a close's bounce is the same give (0.3 s) and rise (0.7 s) after the zoom has shrunk home
+  (`DeskMotion.give`/`recover`/`zoom` in `ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
 ### The walk cache checks each hit against the tables when asked (HV_WC_CHECK), and the panic dump counts the stale ones
 - The last run with the cache on (`HV_WC=1`, `HV_WALK_LOG=1`, 7168 MB, 0.3.5 (101) e3345ab, macOS 27,
   iPad16,3) panicked in the guest with the same data abort as before (`pc 0xfffffe001281bb48`, `far
@@ -143,16 +242,32 @@ Every change keeps its original author in the git history.
   (`DeskTitleSizeKey`) and moves it from the page column's leading edge to the screen's centre as it
   collapses. The top edge's gradient starts fading at a quarter of its height instead of halfway, so it
   dissolves smoothly. When the page overscrolls down past its top, the title now follows the page back
-  down and scales up slightly (up to 1.08×) instead of standing frozen at the top
-  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+  down and scales up — up to 1.25×, quite a bit more than its rest size — instead of standing frozen
+  at the top (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- The pinned title is two points smaller and sits two points further from the top: its pinned scale is
+  49% (was 55%) and it travels 30 points (was 32), settling 10 points below the tabs on iPad or 10
+  below the safe area on iPhone (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
 - A status line that changes (`StatusOverlay` — "Enabling JIT…" to "Waiting for the helper…") no longer
-  crossfades both at once: the old line blurs out completely first, and the new one blurs in only once
-  it is gone (`ios/Henge/Theme.swift`).
+  crossfades both at once: its opacity is driven to 0 first, the words swap once it is fully gone, and
+  only then does the new line fade in. A tab switch's title does the same: the old title fades out
+  completely before the new page's title appears (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
 - The Home page's version and JIT badge no longer stayed independent of "Henge" as the title pinned:
-  the root publishes the title's collapse progress (`\.deskTitleCollapsed`), and both blur out with the
-  title (10-point blur, fading to nothing), so nothing stands beside the pinned title on its own; the
-  version's button stops answering taps once it is mostly gone (`ios/Henge/Theme.swift`,
-  `ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
+  the root publishes the title's collapse and scale (`\.deskTitleCollapsed`, `\.deskTitleScale`), and
+  both blur out with the title (10-point blur, fading to nothing) and stop answering taps once mostly
+  gone. When the page overscrolls and the title scales up, the version and JIT badge now scale up with
+  it (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
+- The top edge's gradient now starts fading at 0% — 96% of the page at the very top, fading from the
+  first pixel to nothing, with no flat hold at a quarter of its height (`ios/Henge/HengeApp.swift`).
+- The title's pin is no longer scroll-based: it holds its large rest state until the page has scrolled
+  half its collapse travel (`Desk.titlePinFraction`, 15 points), then eases — `DeskMotion.glide` — to
+  its pinned state, and eases back when the scroll returns below the threshold. The top edge's height,
+  the centring, the pinned size and the version/JIT badge's blur all ease with that state change; only
+  the overscroll still carries the title down with the page and grows it (`ios/Henge/Theme.swift`,
+  `ios/Henge/HengeApp.swift`).
+- Switching back to a tab page that had been scrolled down bounced its title from pinned to idle: the
+  page arrived at its top (the settle's frame change), but the title still held the pin from before,
+  so it eased back to rest while coming into view. The pin is now dropped as the new page arrives,
+  while the title is still at opacity 0, so it appears already at rest (`ios/Henge/HengeApp.swift`).
 
 ### Settings › Appearance can put Liquid Glass behind the session pill and the tab bar
 - The thin material was the only surface behind the session's floating pill and the tab bar, Liquid
@@ -162,6 +277,9 @@ Every change keeps its original author in the git history.
   grey shade goes with the material). Left off, both keep the thin material as before, and a system
   earlier than iOS 26 keeps it whichever way the switch stands (`ios/Henge/SettingsView.swift`,
   `ios/Henge/SessionView.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- With Liquid Glass on, the chosen tab pill no longer draws its custom accent fill behind it: the
+  selected pill takes the system's own glass (`glassEffect`) and leaves its colour to iOS, as the bar
+  around it does (`ios/Henge/HengeApp.swift`).
 
 ### On iPhone the tab bar follows the system's own: taller, icon over words, equal thirds across the bar
 - The tab pills on an iPhone were the iPad's floating pills — a short row with the symbol beside the

@@ -62,13 +62,20 @@ enum Desk {
     /// 16 on an iPad, clear of the sheet's bar, without the pill's clearance a tab page keeps.
     static let sheetTop: CGFloat = Device.isPad ? 16 : 8
 
-    /// How far a page's title travels to its pinned place: 32 points, so the title starts at
-    /// `pageTop` and settles at 8 points under the tabs on iPad (`tabPillClearance + 8`), or
-    /// 8 below the safe area on iPhone (`40 - 32`).
-    static let titleCollapse: CGFloat = 32
-    /// How small the title is drawn once pinned: a little over half its large size, still bold
-    /// enough to read as the page's name.
-    static let titlePinnedScale: CGFloat = 0.55
+    /// How far a page's title travels to its pinned place: 30 points, two more from the top than
+    /// the 32 before, so the title starts at `pageTop` and settles at 10 points under the tabs on
+    /// iPad (`tabPillClearance + 10`), or 10 below the safe area on iPhone (`40 - 30`).
+    static let titleCollapse: CGFloat = 30
+    /// How small the title is drawn once pinned: 49% of its large size — two points smaller than
+    /// the 55% before, still bold enough to read as the page's name.
+    static let titlePinnedScale: CGFloat = 0.49
+    /// The largest scale the title takes while the page overscrolls down past its top: quite a bit
+    /// more than its rest size, with the JIT badge and version scaling up alongside it.
+    static let titleOverscrollScale: CGFloat = 1.25
+    /// The share of the title's collapse travel at which it pins: past half of it (15 points), the
+    /// title eases from its large rest state to its pinned one — it never follows the scroll
+    /// point by point.
+    static let titlePinFraction: CGFloat = 0.5
     /// The scroll-edge gradient's height at rest, and its height once the title is pinned: the
     /// taller gradient keeps the pinned title readable over scrolling content.
     static let edgeHeight: CGFloat = 96
@@ -554,15 +561,17 @@ enum DeskMotion {
     /// The same, shorter, for a screen leaving.
     static var leave: Animation { .easeOut(duration: 0.3) }
     /// The start's and close's zoom, and the scroll edge behind it: one sharp ease-in-out,
-    /// no bounce, over a whole second — slow for its first 0.4 s, quick through the middle,
-    /// and slow to its end (the curve steep in the middle, flat at either end).
-    static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 1.0) }
-    /// The preview giving inward at the start or close, and the session veil fading: an
-    /// ease-in-out over a quarter second, no bounce — half of the bounce's half second.
-    static var give: Animation { .easeInOut(duration: 0.25) }
-    /// The preview coming back to full size after that give: the other quarter second of
-    /// the bounce's half second, an ease-in-out.
-    static var recover: Animation { .easeInOut(duration: 0.25) }
+    /// no bounce, over 0.7 s — slow for its first 0.28 s, quick through the middle, and
+    /// slow to its end (the curve steep in the middle, flat at either end).
+    static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.7) }
+    /// The preview giving inward at the start or close, and the session veil fading: a
+    /// straight 0.3 s, no ease — an ease-in-out there held the give still for its first
+    /// moments, which read as a pause before the bounce moved at all.
+    static var give: Animation { .linear(duration: 0.3) }
+    /// The preview coming back to full size after that give: the bounce's scale up, on
+    /// the zoom's own sharp ease over 0.7 s — the ease belongs to the scale up alone,
+    /// which lands smoothly, never to the give before it.
+    static var recover: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.7) }
     /// A page leaving on a tab switch, and the session veil's short fade: an ease-out
     /// so the leaving page is never slow to start.
     static var dismiss: Animation { .easeOut(duration: 0.2) }
@@ -737,12 +746,26 @@ struct StatusOverlay: View {
     /// content with it at the size the display is drawn. Nil: the window's middle, at
     /// `contentScale`.
     var contentFrame: CGRect? = nil
-    /// The line on show: while the status changes, the old line blurs out completely first,
-    /// and the new one appears only once it is gone — never both at once, one fading in while
-    /// the other fades out. Nil at first, the current title.
-    @State private var visibleTitle: String?
-    @State private var titleLeaving = false
-    @State private var titleSwap: Task<Void, Never>?
+    /// The lines on show: while the status changes, the old lines blur out completely
+    /// first, and the new ones appear only once they are gone — never both at once, one
+    /// fading in while the other fades out — and the description swaps with the title,
+    /// as one pair: a phase that changes both never shows the old description under
+    /// the new title, and one that keeps it leaves it with the old title and brings it
+    /// back with the new. Nil at first, the current lines.
+    @State private var visible: StatusLines?
+    /// The lines' own opacity: 1 standing, 0 fully gone. The swap waits for this to
+    /// reach 0 before it changes the words, so the old lines are completely gone
+    /// before the new appear.
+    @State private var linesOpacity: Double = 1
+    @State private var linesSwap: Task<Void, Never>?
+
+    /// The overlay's two lines as one value: a change to either — the title or the
+    /// description — is one change, so the pair swaps together and one blur runs over
+    /// both.
+    private struct StatusLines: Equatable {
+        var title: String
+        var subtext: String?
+    }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -774,45 +797,55 @@ struct StatusOverlay: View {
                     }
                     VStack(spacing: 9) {
                         // A status that changes as the work moves on ("Waiting for the
-                        // helper to attach…" once the helper has started) blurs its old line
-                        // out completely first, then blurs the new one in once it is gone —
-                        // never both on screen at once, one fading in while the other fades
-                        // out. The old line is held (`visibleTitle`) for the swap, so the
-                        // same text is never drawn twice.
-                        Text(visibleTitle ?? title)
+                        // helper to attach…" once the helper has started) blurs its old
+                        // lines out completely first, then blurs the new ones in once
+                        // they are gone — never both on screen at once, one fading in
+                        // while the other fades out. The description is the title's own
+                        // pair, on the same blur and progress: a phase that changes both
+                        // never shows the old description under the new title, and one
+                        // that keeps it leaves it with the old title and brings it back
+                        // with the new. The old lines are held (`visible`) for the swap,
+                        // so the same words are never drawn twice.
+                        let lines = visible ?? StatusLines(title: title, subtext: subtext)
+                        Text(lines.title)
                             .font(titleFont)
                             .foregroundStyle(Desk.text)
                             .multilineTextAlignment(.center)
-                            .deskTitleBlur(active: !titleLeaving)
-                            .onChange(of: title) { old, new in
-                                titleSwap?.cancel()
-                                visibleTitle = visibleTitle ?? old
-                                guard !reduceMotion else {
-                                    visibleTitle = new
-                                    titleLeaving = false
-                                    return
-                                }
-                                titleLeaving = true
-                                titleSwap = Task { @MainActor in
-                                    // The old line's blur-out runs a whole second of the
-                                    // page's own arrive spring; only then does the new
-                                    // line take its place.
-                                    try? await Task.sleep(nanoseconds: 420_000_000)
-                                    guard !Task.isCancelled else { return }
-                                    visibleTitle = new
-                                    titleLeaving = false
-                                }
-                            }
-                            .onDisappear { titleSwap?.cancel() }
-                        if let subtext {
+                            .blur(radius: reduceMotion ? 0 : 12 * (1 - linesOpacity))
+                            .opacity(linesOpacity)
+                        if let subtext = lines.subtext {
                             Text(subtext)
                                 .font(.system(size: 17))
                                 // A white overlay at 70%, not the page's grey: over the wash the
                                 // line should read as a dimmed copy of the title.
                                 .foregroundStyle(.white.opacity(0.7))
                                 .multilineTextAlignment(.center)
+                                .blur(radius: reduceMotion ? 0 : 12 * (1 - linesOpacity))
+                                .opacity(linesOpacity)
                         }
                     }
+                    .onChange(of: StatusLines(title: title, subtext: subtext)) { old, new in
+                        linesSwap?.cancel()
+                        visible = visible ?? old
+                        linesOpacity = 1
+                        guard !reduceMotion else {
+                            visible = new
+                            linesOpacity = 1
+                            return
+                        }
+                        withAnimation(DeskMotion.leave) { linesOpacity = 0 }
+                        linesSwap = Task { @MainActor in
+                            // The old lines' blur-out is 0.3 s; they are fully gone
+                            // (opacity 0) before the new pair takes their place and
+                            // fades in over the next 0.35 s.
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            guard !Task.isCancelled else { return }
+                            visible = new
+                            linesOpacity = 0
+                            withAnimation(DeskMotion.enter) { linesOpacity = 1 }
+                        }
+                    }
+                    .onDisappear { linesSwap?.cancel() }
                     buttons()
                 }
                 .padding(.horizontal, 40)
@@ -838,7 +871,7 @@ struct StatusOverlay: View {
 /// down and away as it leaves. The wash itself never scales: it only fades, so it stays
 /// full-screen all the while. Mounted for good and driven by `busy`, so the arrival and
 /// the leave both have a screen to play on, and a status that changes while it stands
-/// swaps by the overlay's own blur.
+/// swaps by the overlay's own blur — the title and the description together.
 ///
 /// The reveal is one progress the body reads — 0 hidden, 1 standing — not two flags a
 /// task stepped through. A task's wait was cancelled the moment the view was rebuilt for
@@ -947,6 +980,19 @@ extension EnvironmentValues {
         get { self[DeskTitleCollapsedKey.self] }
         set { self[DeskTitleCollapsedKey.self] = newValue }
     }
+
+    /// The title's own scale: over 1 while the page overscrolls down (the title follows the page
+    /// down and grows, to 1.25 at most), 1 at rest, below 1 as it shrinks to its pinned 49%. The
+    /// Home page reads it so the JIT badge and version scale up with the title and blur out as it
+    /// pins.
+    var deskTitleScale: CGFloat {
+        get { self[DeskTitleScaleKey.self] }
+        set { self[DeskTitleScaleKey.self] = newValue }
+    }
+}
+
+private struct DeskTitleScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1
 }
 
 /// Measures the page title's drawn size (large, unscaled) for the root: its centre is where the

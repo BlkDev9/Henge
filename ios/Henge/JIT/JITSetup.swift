@@ -246,6 +246,24 @@ final class JITCoordinator: ObservableObject {
         }
     }
 
+    /// JIT is on: the line says so while the screen is still standing, and the screen
+    /// leaves once it has read. The success paths used to set the line and `busy` false
+    /// in the same update, so the screen began to leave at once — the old line blurs
+    /// out first (0.3 s) and the new one comes in after it (0.35 s) — and "JIT is on."
+    /// was only just in when the screen had already faded out. The line swaps in
+    /// first, is held a beat, and then the screen leaves as it always did.
+    private func jitIsOn() {
+        status = "JIT is on."
+        error = nil
+        attachGeneration += 1
+        Task { @MainActor [weak self] in
+            // The swap lands in 0.65 s (out 0.3, in 0.35); a third of a second more
+            // to read it, then the screen leaves (0.3 s), the line readable as it goes.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            self?.busy = false
+        }
+    }
+
     /// After TrollStore is asked: it opens Henge again and attaches to it for a moment, which marks the process as debugged. Watch for
     /// that, so the Games tab and the Library notice without waiting for another trip to the foreground, and say what to check if
     /// it never comes -- TrollStore only answers enable-jit once its URL Scheme setting is on.
@@ -255,13 +273,11 @@ final class JITCoordinator: ObservableObject {
         log("waiting for TrollStore's attach")
         _ = Self.waitForDebugger(timeout: 60) { [weak self] attached in
             guard let self else { return }
-            busy = false
             if attached {
-                status = "JIT is on."
-                error = nil
-                attachGeneration += 1
                 log("TrollStore enabled JIT")
+                jitIsOn()
             } else {
+                busy = false
                 status = nil
                 error = "TrollStore did not enable JIT. In TrollStore's Settings turn on URL Scheme, and make sure Henge was "
                       + "installed through TrollStore (or is signed with get-task-allow)."
@@ -279,13 +295,11 @@ final class JITCoordinator: ObservableObject {
         log("waiting for StikDebug's attach")
         _ = Self.waitForDebugger(timeout: 60) { [weak self] attached in
             guard let self else { return }
-            busy = false
             if attached {
-                status = "JIT is on."
-                error = nil
-                attachGeneration += 1
                 log("StikDebug attached")
+                jitIsOn()
             } else {
+                busy = false
                 status = nil
                 error = "StikDebug did not attach within a minute. Make sure it's installed and try again."
                 log("StikDebug did not attach within a minute")
@@ -372,17 +386,15 @@ final class JITCoordinator: ObservableObject {
             guard let self, !finished else { return }
             finished = true
             readiness?.invalidate()
-            busy = false
             if let failure {
+                busy = false
                 status = nil
                 error = failure
                 log("built-in JIT failed: \(failure)")
                 showSetup = true
             } else {
-                status = "JIT is on."
-                error = nil
-                attachGeneration += 1
                 log("built-in helper attached")
+                jitIsOn()
             }
         }
 

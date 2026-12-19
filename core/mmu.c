@@ -137,6 +137,11 @@ static void walk_page_tables(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWa
         out->block_size = size;
         out->pa = (desc & OA_MASK & ~(size - 1)) | (va & (size - 1));
         out->attr = (cpu->mair_el1 >> (((desc >> 2) & 7) * 8)) & 0xff;
+        /* The leaf descriptor and where it was: the walk cache keeps both and reads it again on
+           a hit, so a descriptor changed behind the cache's back (xnu clearing an access flag
+           or invalidating a PTE, no TLBI) is walked again. */
+        out->desc_pa = base + idx * 8;
+        out->desc = desc;
         if (!(desc & (1u << 10))) {
             out->fsc = HV_FSC_ACCESS(level);
             return;
@@ -241,7 +246,15 @@ static const HvWalkCacheEntry *wc_find(HvCpu *cpu, uint64_t va, HvAccess acc) {
         /* The tag first: wc_insert writes it last, so the fields beside it are the ones that tag
            was made with (another CPU inserts into the same sets, though it only ever drops here). */
         uint64_t tag = __atomic_load_n(&s[w].tag, __ATOMIC_ACQUIRE);
-        if (tag == want && s[w].gen == gen && s[w].bgen == bgen && s[w].state == state) return &s[w];
+        if (tag == want && s[w].gen == gen && s[w].bgen == bgen && s[w].state == state) {
+            /* The leaf descriptor again: the cache answers only if it still says what the walk read.
+               xnu changes descriptors in place without a TLBI the cache saw (an access flag cleared,
+               a PTE invalidated), and the cache would answer them valid; one descriptor read is
+               still less than the walk's four. A table above the leaf changed is not seen here and
+               is HV_WC_CHECK's to find. */
+            uint64_t desc;
+            if (cpu->m && read_desc(cpu->m, s[w].desc_pa, &desc) == 0 && desc == s[w].desc) return &s[w];
+        }
     }
     return NULL;
 }
@@ -254,6 +267,8 @@ static void wc_hit(HvCpu *cpu, const HvWalkCacheEntry *e, uint64_t va, HvAccess 
     out->block_size = size;
     out->pa = e->pa | (va & (size - 1));
     out->attr = e->attr;
+    out->desc_pa = e->desc_pa;
+    out->desc = e->desc;
     out->ap = (uint8_t)(e->perms & 3);
     out->ap_table = (uint8_t)((e->perms >> 2) & 3);
     out->uxn = (uint8_t)((e->perms >> 4) & 1);
@@ -295,6 +310,8 @@ static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
     e->state = wc_state(cpu);
     e->gen = gen;
     e->bgen = bgen;
+    e->desc_pa = w->desc_pa;
+    e->desc = w->desc;
     e->attr = w->attr;
     e->perms = (uint8_t)((w->ap & 3) | (w->ap_table & 3) << 2 | (w->uxn & 1) << 4 | (w->pxn & 1) << 5);
     e->level = w->level;
@@ -361,12 +378,14 @@ int hv_wc_gate;
 void hv_wc_gate_set(int on) { hv_wc_gate = on != 0; }
 
 /* HV_WC_CHECK: every walk the cache answers is also walked for real, and the two answers compared:
-   a hit whose answer the tables no longer give is a stale walk the drops missed. Logged (the first
-   16, then every 4096th) with the CPU, the guest's pc and va, the pa, size, rwx and attribute the
-   cache answered, the fsc, pa, size, rwx and attribute the walk finds now, and TTBR0 and TTBR1;
-   wc_check_bad counts them in the stats and the panic dump. The walk is bracketed like a miss's, so
-   a remote TLBI that meets it leaves the page's drop to this CPU rather than racing it. Off unless
-   asked: every hit walks the tables again, so the cache is as slow as it is without it. */
+   a hit whose answer the tables no longer give is a stale walk the drops missed. A leaf changed
+   behind the cache is caught by wc_find's descriptor read; this catches what that cannot see, a
+   table above the leaf changed without a TLBI. Logged (the first 16, then every 4096th) with the
+   CPU, the guest's pc and va, the pa, size, rwx and attribute the cache answered, the fsc, pa,
+   size, rwx and attribute the walk finds now, and TTBR0 and TTBR1; wc_check_bad counts them in
+   the stats and the panic dump. The walk is bracketed like a miss's, so a remote TLBI that meets
+   it leaves the page's drop to this CPU rather than racing it. Off unless asked: every hit walks
+   the tables again, so the cache is as slow as it is without it. */
 static int wc_check = -1;
 static int wc_check_on(void) {
     if (wc_check < 0) wc_check = getenv("HV_WC_CHECK") ? atoi(getenv("HV_WC_CHECK")) != 0 : 0;
@@ -417,10 +436,11 @@ static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *o
 }
 
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
-    /* A walk the cache holds is the walk this would do: one cache line instead of three
-       dependent descriptor reads (each one looking its address up in m->ram). What the walk
-       reads of the registers is in the key, so a change to them misses by itself; only the page
-       tables need the drops above. */
+    /* A walk the cache holds is the walk this would do: the cached answer and one read of the
+       leaf descriptor instead of four dependent descriptor reads (each one looking its address up
+       in m->ram), and the hit answers only if that leaf is still the one the walk read. What the
+       walk reads of the registers is in the key, so a change to them misses by itself; only the
+       page tables need the drops above. */
     walk_lookup(cpu, va, acc, el, out);
 }
 

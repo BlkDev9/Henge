@@ -47,23 +47,29 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
    hash of TCR/MAIR/SCTLR.WXN, so a change to what a walk reads misses by itself and needs no flush;
    per-page and range TLBIs drop the pages they name, a whole-regime flush bumps the half's
    generation, and a TLBI by ASID bumps only the space it names, so a process switch keeps a
-   space's walks no shorter than the stash keeps its TLB entries. Set-associative: a collision
-   costs a walk, never a wrong answer. */
-#define HV_WC_BITS 10 /* 1024 sets of 4 ways: 4096 entries, 160 KB per CPU */
+   space's walks no shorter than the stash keeps its TLB entries. A hit reads the leaf descriptor
+   again and answers only if it still says what the walk read, so a descriptor changed behind the
+   cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
+   table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
+   never a wrong answer. */
+#define HV_WC_BITS 10 /* 1024 sets of 4 ways: 4096 entries, 256 KB per CPU */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
     uint64_t tag;      /* page VA ^ (its address space * a prime), | 1: a cleared way is 0 */
     uint64_t pa;       /* the mapping's physical base: the address's bits below its size come from the VA */
     uint64_t state;    /* hash of TCR, MAIR and SCTLR.WXN, as the walk read them */
+    uint64_t desc_pa;  /* where the leaf descriptor was read: a hit reads it again */
+    uint64_t desc;     /* the leaf descriptor as the walk read it: a hit must find this again */
     uint32_t gen;      /* wc_gen[half] when it was made: a whole-regime drop bumps it */
     uint32_t bgen;     /* wc_bgen[hash of its space] when made: dropping that space bumps that slot only */
     uint8_t attr;      /* its MAIR attribute byte */
     uint8_t perms;     /* descriptor AP bits 0..1, the tables' APTable 2..3, UXN 4, PXN 5 */
     uint8_t level;     /* the level it was found at, for HV_FSC_PERMISSION */
     uint8_t shift;     /* its size is 1 << (12 + shift): 0 a 4 KB page, 2 a 16 KB one, 16 a 32 MB block */
+    uint32_t pad[3];   /* to 64 bytes: two ways in a 128-byte cache line, a set two lines */
 } HvWalkCacheEntry;
-_Static_assert(sizeof(HvWalkCacheEntry) == 40, "tag, pa, state, two generations and the permission bytes");
+_Static_assert(sizeof(HvWalkCacheEntry) == 64, "tag, pa, state, leaf descriptor, two generations and the permission bytes, padded to a half-line");
 
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.

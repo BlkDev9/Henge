@@ -51,6 +51,7 @@ struct HomeView: View {
     @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.deskTitleCollapsed) private var titleCollapsed
+    @Environment(\.deskTitleScale) private var titleScale
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
     /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
@@ -288,13 +289,16 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 // As the title pins, the version and commit blur out with it, so neither stands
-                // beside the pinned title on its own. A tap only answers while it is still read.
+                // beside the pinned title on its own. When the page overscrolls and the title
+                // scales up, they scale up with it. A tap only answers while it is still read.
+                .scaleEffect(max(1, titleScale), anchor: .leading)
                 .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
                 .opacity(1 - titleCollapsed)
                 .allowsHitTesting(titleCollapsed < 0.5)
                 .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
             }
             JITBadge(ready: jitReady)
+                .scaleEffect(max(1, titleScale), anchor: .leading)
                 .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
                 .opacity(1 - titleCollapsed)
         }
