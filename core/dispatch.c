@@ -540,6 +540,48 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
         return;
     }
+    /* Every slot chained into the segment should be unchained by now: evict_unchain walked the segment's incoming
+       bitmap, and the drain has cleared the tags of the segment's own slots. A slot chained into it after that
+       bitmap was read -- the bit a chain into the segment set in a word evict_bucket had just cleared, or one the
+       scan had passed -- still names the segment, and its site's B points into code the ring is about to hand out
+       again: the writer fills that segment next, and the old address can come to lie in the middle of a block.
+       The tag is what tells: only a slot the scan never saw still names the segment. Unchain those here, with
+       every CPU stopped, before the writer is let in, with the same rewrite evict_unchain does. */
+    {
+        const uint8_t mine = (uint8_t)(seg + 1u);
+        uint32_t *words[256];
+        size_t nwords = 0, late = 0;
+        for (uint32_t idx = 0; idx < m->nslots; idx++) {
+            uint8_t tag = m->slot_tseg[idx];
+            if ((tag & ~HV_SLOT_PATCHED) != mine) continue;
+            int patched = tag & HV_SLOT_PATCHED;
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
+            uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+            uint32_t xpa = m->slot_xpa[idx];
+            hv_slot_target_remove(m, idx);
+            m->slots[idx] = 0;
+            if (xpa) hv_slot_xlist_unlink(m, idx);
+            if (late++ < 4)
+                fprintf(stderr, "hengevm: eviction: slot %u was still chained into segment %u (tag %x, site %p, stub %p)\n",
+                        idx, seg, tag, (void *)site, (void *)stub);
+            if (patched && site && stub) {
+                uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+                hv_jit_write(&m->jit, site, &insn, 4);
+                words[nwords++] = site;
+                if (cond) {
+                    insn = *cond;
+                    if (hv_branch_retarget(&insn, site - cond)) {
+                        hv_jit_write(&m->jit, cond, &insn, 4);
+                        words[nwords++] = cond;
+                    }
+                }
+            }
+            if (nwords + 2 > sizeof words / sizeof *words) hv_jit_finish_words(&m->jit, words, nwords), nwords = 0;
+        }
+        if (nwords) hv_jit_finish_words(&m->jit, words, nwords);
+        if (late) fprintf(stderr, "hengevm: eviction: %zu slots chained into segment %u after its bitmap was read: unchained\n",
+                          late, seg);
+    }
     /* Done: the entries added to the segment since this eviction began (none while the ring keeps the writer out;
        the tests place code here to check it is kept) move to the front and are the next eviction's. */
     uint32_t added = m->seg_slots_len[seg] - nss;

@@ -6,6 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An exit chained into a segment as it was taken back is unchained before the segment is handed out again
+- The app died with SIGBUS inside its own code cache (`signal 10 in translated code`, build 0.3.5 (101)
+  5f0fbb15af27, macOS 27, iPad16,3), at `ldr x15, [x7, #0x608]` — the write tag of an access's inline TLB
+  check — with `full flushes 0, evictions 4`, `x28` its `HvCpu`, and `x7` a guest value: the code it ran came
+  to that check without its own `add x7, x28, x7, lsl #5` first, so the CPU had entered the block's middle,
+  and `x15` (the address it entered at, `pc - 8`) is what `hv_chain_thunk`'s `br x15` holds: a chained exit
+  whose slot still named a block of a segment that was taken back and filled again, nothing leading there by
+  a direct branch. A slot chained into the segment after the eviction's scan had read its incoming bitmap (the
+  bit landed in a word `evict_bucket` had just cleared, or one the scan had passed) kept its tag naming the
+  segment: `evict_unchain` had only the slots the bitmap named, so its site's `B` stayed pointing into code
+  the writer was about to fill again, and the old block address then lay in the middle of another block.
+  `evict_drain` now sweeps the slots once its drain is done (with every CPU stopped, before
+  `hv_jit_evict_done` lets the writer in): a slot whose tag still names the segment is unchained as
+  `evict_unchain` does it — tag, slot and page list cleared, its site's `B` and conditional branch back to
+  its stub — and the log says how many it found (`core/dispatch.c`). Not the whole fix: that sweep catches
+  the slots that were chained after the scan, not whatever let such a chain into the segment happen while
+  the eviction ran; the next log's `slot %u was still chained into segment %u` lines say whether this was
+  what the SIGBUS came from and how many.
+- The signal handler now says which slot names what `x15` holds (its tag, its site and stub, its cross-page
+  addend), so a log where the CPU entered a block's middle names the exit that led it there
+  (`host/vm.c`).
+- `tests/test_jit.c`: `test_evict_late_chain` (a slot chained into segment 0 with its tag set and no bit in
+  the segment's bitmap is unchained by the drain's sweep: its site's `B` is back on the stub, its slot and
+  tag cleared, and `evict_unchained` stays 0). Verified on the build Mac: `make build/test_jit
+  build/vm.o build/dispatch.o` compiles clean and `./build/test_jit` passes (0 failures, the ring run
+  0 full flushes); not yet booted in a guest.
+
 ### The account hook reads one process's name, and the guest gets its true VMM answer again
 - The account-compatibility hook (`hv_legacy_vmm`) read 0x1000 bytes from the calling process's
   `proc_t` to find the name fields. That reached the next allocation in the proc zone, and the

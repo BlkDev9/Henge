@@ -290,6 +290,21 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
             /* Which slot or cache entry holds it? */
             for (uint32_t k = 0; k < m.max_slots; k++)
                 if (m.slots && m.slots[k] == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
+            /* And which names what x15 holds: the chain thunk enters the code a slot names with x15 that address,
+               so a slot that still names a block of a segment taken back and filled again leads into another
+               block's middle (its first word is then no block entry). */
+            {
+                uint64_t landing = uc->uc_mcontext->__ss.__x[15];
+                if (m.slots && landing && landing != pc && landing >= rx && landing < rx + size)
+                    for (uint32_t k = 0; k < m.max_slots; k++)
+                        if (m.slots[k] == landing) {
+                            const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
+                            fprintf(stderr, "  chain slot %u holds x15 (%llx): tseg %x, site rx%+lld, stub rx%+lld, xa %llx\n", k,
+                                    (unsigned long long)landing, m.slot_tseg[k],
+                                    site ? (long long)((intptr_t)site - (intptr_t)rx) : -1,
+                                    stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
+                        }
+            }
         }
         fflush(stderr);
     }

@@ -412,6 +412,38 @@ static int test_evict_uses(void) {
     return bad;
 }
 
+/* A slot chained into the segment being taken back after its bitmap was read (a chain into it as the eviction
+   ran: its bit set in a word evict_bucket had just cleared) is unchained before the segment is handed back. Left,
+   its site's B points into code the ring fills again, where the old address is another block's middle. */
+static int test_evict_late_chain(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit */
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        /* Segment 0 is the one the first eviction takes back (FIFO, all unused alike). The exit's block is in
+           segment 1, its B chained into segment 0's code; no bit of its slot is in the segment's bitmap. */
+        uint32_t *target = m.jit.base + 4;
+        uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
+        uint32_t branch = 0x14000000u | (uint32_t)((target - site) & 0x3ffffff);
+        hv_jit_write(&m.jit, site, &branch, 4);
+        m.slots[0] = (uintptr_t)target;
+        m.slot_site[0] = hv_slot_enc(&m, site);
+        m.slot_stub[0] = hv_slot_enc(&m, stub);
+        m.slot_tseg[0] = (uint8_t)(HV_SLOT_PATCHED | 1u); /* segment 0, its B rewritten */
+        m.nslots = 1;
+        hv_evict_blocks(&m); /* the scan finds nothing: no bit */
+        uint32_t back = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        bad |= m.evict_state != 0 || m.slots[0] != 0 || m.slot_tseg[0] != 0 || m.jit.base[site - m.jit.base] != back;
+        bad |= m.stats.evict_unchained != 0; /* the late one is not the scan's */
+    }
+    hv_machine_free(&m);
+    printf("an exit chained into the segment after its bitmap was read: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -429,7 +461,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_replayed_chain();
+                 test_evict_uses() + test_evict_late_chain() + test_replayed_chain();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];
