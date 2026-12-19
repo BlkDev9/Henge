@@ -67,6 +67,10 @@ static int keyboard_focus = -1; /* 1: a text field in the Mac has the text, 0: n
    poll since N gets just what is new. */
 #define TB_TOUCHES 64
 static int touchbar_wanted;
+/* The Mac's helper has answered the touch bar ask since it was last turned on: the guest's
+   Touch Bar simulator is running from that point, so a bar that is not drawn is the guest's
+   choice, not a Mac still booting. */
+static int tb_answered;
 static unsigned long tb_seq;
 static struct { unsigned long seq; int phase; double x, y; } tb_touches[TB_TOUCHES];
 static int tb_touch_count;
@@ -222,6 +226,7 @@ void hv_share_set_touchbar(int on) {
     pthread_mutex_lock(&clip_mu);
     if (!!on != touchbar_wanted) {
         touchbar_wanted = on ? 1 : 0;
+        tb_answered = 0;
         tb_seq++;
         tb_touch_count = 0;
         if (touchbar_wanted) tb_frames_logged = 0; /* each ask is a boot: its first frames get their lines */
@@ -244,6 +249,12 @@ int hv_share_touchbar_on(void) {
     return on;
 }
 
+int hv_share_touchbar_ready(void) {
+    pthread_mutex_lock(&clip_mu);
+    int ready = touchbar_wanted && tb_answered;
+    pthread_mutex_unlock(&clip_mu);
+    return ready;
+}
 void hv_share_touchbar_touch(int phase, double x, double y) {
     if (phase < 0 || phase > 2) return;
     x = x < 0 ? 0 : x > 1 ? 1 : x;
@@ -1153,6 +1164,7 @@ static int touchbar_get(Conn *c, Request *r) {
     unsigned long since = since_of(r);
     pthread_mutex_lock(&clip_mu);
     heard_from(r);
+    if (touchbar_wanted) tb_answered = 1;
     if (since < (1ul << 60)) wait_past(&tb_seq, since);
     heard_from(r);
     unsigned long seq = tb_seq;

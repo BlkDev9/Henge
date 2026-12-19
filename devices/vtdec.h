@@ -77,6 +77,11 @@ typedef struct HvVtdecSession {
         uint32_t info_flags;
     } later[HV_VTDEC_LATER];
     int nlater;
+    /* The tile session a `dsts` opened (the still wallpaper's HEIC grid goes through this
+       path): the format description it took, and its size, to decode `dtil`'s samples. */
+    int tiles;
+    uint8_t *tiles_fd;
+    uint32_t tiles_fd_len;
 } HvVtdecSession;
 
 typedef struct HvVtdec {
@@ -87,6 +92,8 @@ typedef struct HvVtdec {
     int probe;      /* HV_VTDEC_PROBE: log what arrives, answer nothing (the first device) */
     int status_le;  /* HV_VTDEC_LE: the 4-byte status slot little-endian, not big-endian */
     int advertise;  /* HV_VTDEC_LIST: decs and dcap name the decoders the host decodes */
+    int tiles_on;   /* HV_VTDEC_TILES: dsts opens tile sessions (TDrs) and dtil decodes tiles; 0: dsts
+                       is refused (kVTUnimplementedErr) and the guest decodes the HEIC in software */
     uint64_t next_req_id; /* counter for host-initiated requests */
     int said_rx; /* the no-receive-buffers line said once */
     uint64_t answered, refused, replies, delivered;

@@ -56,6 +56,9 @@ int hv_share_take_keyboard_focus(void); /* 1, 0, or -1 if none is new: the repor
    frame (JPEG, once, as sent) and a touch (0 down, 1 drag, 2 up; x and y across the strip 0..1). */
 void hv_share_set_touchbar(int on);
 int hv_share_touchbar_on(void);
+/* The Mac's helper has answered the touch bar ask at least once this boot: the guest has the
+   Touch Bar simulator running, so the strip will come when the guest's Touch Bar is drawn. */
+int hv_share_touchbar_ready(void);
 void hv_share_touchbar_touch(int phase, double x, double y);
 void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h); /* malloc'd JPEG, or NULL if none is new */
 

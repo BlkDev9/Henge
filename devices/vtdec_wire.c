@@ -57,6 +57,9 @@ static void session_clear(HvVtdec *d, int i) {
     free(d->sessions[i].fd);
     d->sessions[i].fd = NULL;
     d->sessions[i].fd_len = 0;
+    free(d->sessions[i].tiles_fd);
+    d->sessions[i].tiles_fd = NULL;
+    d->sessions[i].tiles_fd_len = 0;
     session_drop_frames(&d->sessions[i]);
     memset(&d->sessions[i], 0, sizeof d->sessions[i]);
 }
@@ -420,6 +423,72 @@ static uint32_t append_param_plist(uint8_t *buf, uint32_t cap, uint32_t at, uint
     be32put(buf + at + 12, VT_T_PLS);
     if (n) memcpy(buf + at + VT_PARAM_HEADER_SIZE, tmp, n);
     return VT_PARAM_HEADER_SIZE + n;
+}
+
+/* TDrs: the attributes a tile session's output buffers are to have (`,cba`: the format the tiles
+   land in, the row and plane alignments reims-vgpu measured — 512-byte rows, 4 KB planes — and
+   the same IOSurface backing Dpba asks for), and the tiles the session decodes (`,trd`: Apple's
+   hardware decoder's measured limits, from reims-vgpu: 8-pixel and 64-byte alignment, pictures
+   16x16 to 16384x16384). */
+uint32_t hv_vtdec_build_tdrs(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
+                             uint32_t fourcc) {
+    if (!buf || cap < VT_HEADER_SIZE || !session_uuid) return 0;
+    uint32_t at = build_header(buf, cap, "TDrs", 0, session_uuid, 0);
+    if (!at) return 0;
+    const HvPVal *formats[1] = {hv_p_int((int64_t)fourcc)};
+    HvPVal *format_array = hv_p_arr(formats, 1);
+    HvPEntry cba_entries[5] = {
+        {"PixelFormatType", format_array},
+        {"IOSurfaceProperties", hv_p_dict(NULL, 0)},
+        {"BytesPerRowAlignment", hv_p_int(512)},
+        {"PlaneAlignment", hv_p_int(4096)},
+        {"PreferRealTimeCacheModeIfEveryoneDoes", hv_p_bool(1)},
+    };
+    HvPVal *cba = hv_p_dict(cba_entries, 5);
+    uint32_t n = cba ? append_param_plist(buf, cap, at, VT_K_CBA, cba) : 0;
+    hv_p_free(cba);
+    if (!n) return 0;
+    at += n;
+    HvPEntry trd_entries[10] = {
+        {"MaximumCanvasRowBytes", hv_p_int(32768)},
+        {"MaximumTileHeight", hv_p_int(16384)},
+        {"MaximumTileWidth", hv_p_int(16384)},
+        {"MinimumDecodableHeight", hv_p_int(16)},
+        {"MinimumDecodableWidth", hv_p_int(16)},
+        {"MinimumTileHeight", hv_p_int(16)},
+        {"MinimumTileWidth", hv_p_int(16)},
+        {"TileByteAlignment", hv_p_int(64)},
+        {"TileHeightPixelAlignment", hv_p_int(8)},
+        {"TileWidthPixelAlignment", hv_p_int(8)},
+    };
+    HvPVal *trd = hv_p_dict(trd_entries, 10);
+    n = trd ? append_param_plist(buf, cap, at, VT_K_TRD, trd) : 0;
+    hv_p_free(trd);
+    return n ? at + n : 0;
+}
+
+/* TDem: a tile emitted, its picture in `buf_uuid` where it landed. */
+uint32_t hv_vtdec_build_tdem(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req,
+                             int64_t tile, int32_t status, uint32_t info, const uint8_t *buf_uuid,
+                             int has_buf) {
+    if (!buf || cap < VT_HEADER_SIZE) return 0;
+    uint32_t at = build_header(buf, cap, "TDem", VT_FLAG_HOST_EXPECTS_REPLY, session_uuid, req);
+    if (!at) return 0;
+    uint32_t n = append_param_s64(buf, cap, at, VT_K_TIL, tile);
+    if (!n) return 0;
+    at += n;
+    n = append_param_s32(buf, cap, at, VT_K_ERR, status);
+    if (!n) return 0;
+    at += n;
+    n = append_param_u32(buf, cap, at, VT_K_INF, info);
+    if (!n) return 0;
+    at += n;
+    if (has_buf && buf_uuid) {
+        n = append_param_uuid(buf, cap, at, VT_K_UUI, buf_uuid);
+        if (!n) return 0;
+        at += n;
+    }
+    return at;
 }
 
 /* Dpba: the attributes the guest's buffers are to have. The format is the one the guest's own
@@ -1037,6 +1106,152 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     return *out_len != 0;
 }
 
+/* `have`'s format description carries the record (`hvcC`/`avcC`) of the codec it names: a tile
+   stream without one has nothing the tiles' samples could be decoded with. */
+static const uint8_t *image_extension(const uint8_t *fd, uint32_t len, const char *kind,
+                                      uint32_t *out_len);
+
+/* dsts: starts a tile session on the format description (the HEIC grid's path: the guest's CMPhoto
+   decodes a still image's tiles, each a `dtil` into a region of an output buffer). Where the
+   selected stream cannot be decoded or the knob is off, refused (kVTUnimplementedErr), and the
+   guest's VideoToolbox decodes the image in software. Taken, it sends TDrs (the tile
+   requirements Apple's hardware decoder names, measured in reims-vgpu) and lets the tiles come. */
+static int answer_dsts(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t *out,
+                       uint32_t cap, uint32_t *out_len) {
+    int si = hv_vtdec_session_find(d, m->uuid);
+    if (si < 0) {
+        *status = HV_VTDEC_SESSION_NOT_FOUND;
+        return 0;
+    }
+    if (!d->tiles_on) return answer_err(m, HV_VTDEC_UNIMPLEMENTED, status, out, cap, out_len);
+    const uint8_t *fds;
+    uint32_t fd_len, codec = 0, w = 0, h = 0;
+    int have = read_format_description(m, &fds, &fd_len, &codec, &w, &h);
+    int32_t err = HV_VTDEC_UNIMPLEMENTED;
+    if (have) {
+        int known = codec_of(codec);
+        if (known >= 0 && (hv_vtdec_hardware() & (1 << known)) &&
+            !image_extension(fds, fd_len, known == HV_VTDEC_H264 ? "avcC" : "hvcC", &(uint32_t){0})) {
+            err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
+        } else if (known >= 0 && (hv_vtdec_hardware() & (1 << known))) {
+            free(d->sessions[si].tiles_fd);
+            d->sessions[si].tiles_fd = malloc(fd_len);
+            if (d->sessions[si].tiles_fd) {
+                memcpy(d->sessions[si].tiles_fd, fds, fd_len);
+                d->sessions[si].tiles_fd_len = fd_len;
+                d->sessions[si].codec = known;
+                d->sessions[si].width = w;
+                d->sessions[si].height = h;
+                d->sessions[si].tiles = 1;
+                uint8_t tdrs[1024];
+                uint32_t n = hv_vtdec_build_tdrs(tdrs, sizeof tdrs, m->uuid,
+                                                 VT_FOURCC('x', '4', '2', '0'));
+                if (n) hv_vtdec_send(d, tdrs, n);
+                err = HV_VTDEC_NO_ERROR;
+            } else {
+                err = HV_VTDEC_PARAMETER;
+            }
+        }
+    }
+    return answer_err(m, err, status, out, cap, out_len);
+}
+
+/* dtil: one tile of a tile session: the sample buffer decodes with the host's hardware decoder
+   into a picture of the stream's size, and is emitted (TDem with the buffer's UUID and its
+   status). The picture stays on the host for now, as a frame's does: the output surface's
+   address is not on the wire yet. The reply says noErr with `,inf` 0, as the reference host's
+   does; the host's own TDem request is what reaches the pending outbox. */
+static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
+                       int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
+    int si = hv_vtdec_session_find(d, m->uuid);
+    if (si < 0) {
+        free(sbf);
+        *status = HV_VTDEC_SESSION_NOT_FOUND;
+        return 0;
+    }
+    HvVtdecReply r;
+    hv_vtdec_reply_begin(&r, m, out, cap);
+    if (!d->sessions[si].tiles) {
+        free(sbf);
+        hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_DECODER);
+        hv_vtdec_reply_u32(&r, VT_K_INF, 0);
+        *out_len = built(&r, status);
+        return *out_len != 0;
+    }
+    int64_t tile = 0;
+    (void)hv_vtdec_msg_s64(m, VT_K_TIL, &tile);
+    uint8_t buf_uuid[16];
+    int has_uuid = hv_vtdec_msg_uuid(m, VT_K_UIU, buf_uuid) == 1;
+    HvVtdecSession *s = &d->sessions[si];
+    int32_t terr = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
+    int picture = 0;
+    if (!sbf || !sbf_len) {
+        terr = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
+    } else if (!s->tiles_fd || !s->tiles_fd_len) {
+        terr = HV_VTDEC_NO_DECODER;
+    } else {
+        /* the tile's access unit from the stream's record and the sample's sdat, with s->tiles_fd
+           as the format description: the same builder as a frame's */
+        HvVtdecSession tmp = *s;
+        tmp.codec = s->codec;
+        tmp.fd = s->tiles_fd;
+        tmp.fd_len = s->tiles_fd_len;
+        tmp.sbf = sbf;
+        tmp.sbf_len = sbf_len;
+        uint8_t *au = NULL;
+        uint32_t au_len = hv_vtdec_annexb(&tmp, &au);
+        uint32_t w = s->width, h = s->height;
+        if (!au_len) {
+            hv_vtdec_log(d, "a tile fails: no access unit (sample buffer %u bytes)", sbf_len);
+            d->decode_failed++;
+        } else if (!w || !h || (uint64_t)w * h * 4 > (256u << 20)) {
+            hv_vtdec_log(d, "a tile fails: the stream's %ux%u picture is out of range", w, h);
+            d->decode_failed++;
+        } else {
+            uint8_t *pic = malloc((size_t)w * h * 4);
+            if (!pic) {
+                hv_vtdec_log(d, "a tile fails: out of memory for a %ux%u picture", w, h);
+                d->decode_failed++;
+            } else {
+                char derr[200] = "";
+                if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, s->codec, au, au_len, pic,
+                                           w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
+                    hv_vtdec_log(d, "a tile fails: %s", derr);
+                    d->decode_failed++;
+                } else {
+                    picture = 1;
+                    d->decoded++;
+                    uint32_t lit = 0, n = 0;
+                    unsigned long long sum = 0;
+                    for (size_t i = 0; i < (size_t)w * h; i += 101) {
+                        const uint8_t *px = pic + i * 4;
+                        if (px[0] | px[1] | px[2]) lit++;
+                        sum += (unsigned long long)px[0] + px[1] + px[2];
+                        n++;
+                    }
+                    hv_vtdec_log(d, "decoded a %ux%u tile from %u bytes of access unit: %u of %u sampled "
+                                    "pixels lit, sum %llu; the picture stays on the host",
+                                 w, h, au_len, lit, n, sum);
+                }
+                free(pic);
+            }
+        }
+        free(au);
+    }
+    if (picture) terr = HV_VTDEC_NO_ERROR;
+    uint64_t req = ++d->next_req_id;
+    if (!d->next_req_id) d->next_req_id = 1;
+    uint8_t tdem[512];
+    uint32_t tn = hv_vtdec_build_tdem(tdem, sizeof tdem, m->uuid, req, tile, terr, 0,
+                                      has_uuid ? buf_uuid : NULL, picture);
+    if (tn) hv_vtdec_send(d, tdem, tn);
+    free(sbf);
+    hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
+    hv_vtdec_reply_u32(&r, VT_K_INF, 0);
+    *out_len = built(&r, status);
+    return *out_len != 0;
+}
+
 /* --- the access unit: the sample buffer's length-prefixed NAL units, with the parameter
    sets of the format description's record (hvcC or avcC), in Annex B (the engine takes
    Annex B) --- */
@@ -1285,6 +1500,9 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
         if (si >= 0) {
             free(d->sessions[si].fd);
             d->sessions[si].fd = NULL, d->sessions[si].fd_len = 0;
+            free(d->sessions[si].tiles_fd);
+            d->sessions[si].tiles_fd = NULL, d->sessions[si].tiles_fd_len = 0;
+            d->sessions[si].tiles = 0;
             session_drop_frames(&d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].started = 0;
@@ -1307,10 +1525,26 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
         return *out_len != 0;
     }
     case VT_T_DSTS:
-    case VT_T_DTIL:
+        return answer_dsts(d, &m, status, out, cap, out_len);
+    case VT_T_DTIL: {
+        int found = 0;
+        uint32_t need = hv_vtdec_msg_len(&m, VT_K_SBF, VT_T_SBF, &found);
+        uint8_t *sbf = NULL;
+        uint32_t got = 0;
+        if (found && need && need < (16u << 20)) {
+            sbf = malloc(need);
+            if (!sbf || hv_vtdec_msg_all(&m, VT_K_SBF, VT_T_SBF, sbf, need, &got) != 1) {
+                free(sbf);
+                sbf = NULL;
+                got = 0;
+            }
+        }
+        return answer_dtil(d, &m, sbf, got, status, out, cap, out_len);
+    }
     case VT_T_DTFI:
+        return answer_err(&m, HV_VTDEC_NO_ERROR, status, out, cap, out_len);
     case VT_T_DSAV:
-        /* tiles and the rest this host does not carry out */
+        /* the rest this host does not carry out */
         if (hv_vtdec_session_find(d, m.uuid) < 0) {
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;

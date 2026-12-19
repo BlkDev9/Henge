@@ -230,6 +230,14 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLRenderPipelineState> region_pipe;
     id<MTLTexture> snapshot_tex;
     uint32_t snapshot_w, snapshot_h;
+    /* The frame the display last presented, copied on the presenter's command buffer right
+       after its draw: what the typing loupe crops. The guest's scanout_tex is its live
+       drawing surface (triple-buffered: its GPU may be rewriting the pages this frame was
+       drawn from), so a crop onto it mixed two frames; the copy is one whole presented frame,
+       and survives both the guest's next draw and a swap whose surface is still building. */
+    id<MTLTexture> presented_tex;
+    uint32_t presented_w, presented_h;
+    BOOL presented_half;
     id<MTLFunction> stand_in; /* computeStandIn */
     /* Compiled pipelines kept across sessions (pipelineState:descriptor:). iOS clears its own shader cache between
        launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
@@ -3895,6 +3903,23 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];
+        /* The copy target for the loupe, made once per scanout size (before the draw, so the
+           blit below only encodes). A private texture: the crop samples it, nobody reads it. */
+        id<MTLTexture> presented_tex_slot = nil;
+        if (tex.width && tex.height) {
+            os_unfair_lock_lock(&screen_lock);
+            if (!presented_tex || presented_w != tex.width || presented_h != tex.height) {
+                MTLTextureDescriptor *pt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tex.pixelFormat
+                                                                                          width:tex.width height:tex.height mipmapped:NO];
+                pt.storageMode = MTLStorageModePrivate;
+                pt.usage = MTLTextureUsageShaderRead;
+                presented_tex = [device newTextureWithDescriptor:pt];
+                presented_w = presented_tex ? tex.width : 0;
+                presented_h = presented_tex ? tex.height : 0;
+            }
+            if (presented_tex) presented_tex_slot = presented_tex, presented_half = half;
+            os_unfair_lock_unlock(&screen_lock);
+        }
         if (cp.on) cp_capture_post(self, drawable.texture, W, H, cb);
 #if !TARGET_OS_IPHONE
         if (getenv("HV_PVG_GPU_TEST")) { /* the same pixels for a screenshot: this is the path a phone runs */
@@ -3931,6 +3956,16 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             }
 #endif
             [cb presentDrawable:drawable];
+            /* The presented frame for the loupe: a blit of what this pass just drew, on the
+               same command buffer, so the copy lands only after the draw completes. The
+               guest's scanout is its live surface (triple-buffered: its GPU may already be
+               rewriting the pages this frame came from), so a crop onto it mixed two frames;
+               this copy is one whole presented frame. */
+            if (presented_tex_slot) {
+                id<MTLBlitCommandEncoder> lb = [cb blitCommandEncoder];
+                [lb copyFromTexture:tex toTexture:presented_tex_slot];
+                [lb endEncoding];
+            }
             [cb commit];
             gpu_frames++;
         } else {
@@ -4114,6 +4149,8 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->region_pipe = nil;
             r->snapshot_tex = nil;
             r->snapshot_w = r->snapshot_h = 0;
+            r->presented_tex = nil;
+            r->presented_w = r->presented_h = 0;
             r->last_cb = nil;
             r->readback = r->test_readback = nil;
             free(r->frame); r->frame = NULL;
@@ -4341,13 +4378,17 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
    loupe draws it, so text is sharp instead of being cropped out of a thumbnail of the
    whole screen.
 
-   The piece is drawn by the GPU, on the display's own queue, and not read out of the
-   surface's memory by the CPU: the guest's GPU is drawing its next frame into that same
-   memory, and a CPU read that catches a frame half drawn tears the picture -- the flicker
-   the loupe showed on the surfaces that move. Committed after the frames already on the
-   queue, this crop reads the last whole frame, and its linear sampler averages the piece
-   into the loupe's pixels instead of picking at them. -1 where there is no screen, or the
-   screen is not prepared to be drawn yet: the loupe then keeps the picture it has. */
+   The crop reads the frame the *display* has shown, not the guest surface the guest's GPU
+   is drawing into: the guest triple-buffers its surfaces (it may reuse a mapping's pages for
+   a later frame before this host has built that mapping's view, and with HV_PVG_PRESENT_ASYNC
+   the swap applies a frame late), so reading the current screen_tex mid-frame saw two
+   frames' pixels mixed. `presented_tex` is the frame the presenter last drew: a copy made
+   on its command buffer right after the draw, size `presented_w` x `presented_h`, format
+   `presented_half`. When the guest has not presented yet (or the copy could not be made),
+   the crop falls back to `screen_tex`.
+
+   -1 where there is no screen, or the screen is not prepared to be drawn yet: the loupe then
+   keeps the picture it has. */
 int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h,
                                  double rx, double ry, double rw, double rh, int with_cursor) {
     if (!m || !bgra || !w || !h) return -1;
@@ -4365,6 +4406,13 @@ int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint3
     int hx = r->cursor_hot_x, hy = r->cursor_hot_y;
     id<MTLRenderPipelineState> pipe = r->region_pipe;
     id<MTLSamplerState> sampler = r->screen_sampler;
+    /* The presented frame, when the presenter has copied one: it is the whole frame the
+       display shows, never a half-drawn one. */
+    id<MTLTexture> presented = r->presented_tex;
+    if (presented && r->presented_w && r->presented_h) {
+        tex = presented, half = r->presented_half;
+        W = r->presented_w, H = r->presented_h;
+    }
     id<MTLTexture> dst = nil;
     if (tex && pipe && sampler) {
         if (r->snapshot_w != w || r->snapshot_h != h || !r->snapshot_tex) {

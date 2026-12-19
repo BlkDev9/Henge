@@ -23,6 +23,11 @@ import UIKit
     }
 
     @Published private(set) var strip: Strip?
+    /// The guest's Touch Bar is being shown, or is known to be on its way: the helper's ask has
+    /// been answered and its first strip frame is back. The typing loupe only leaves the strip
+    /// its place then — before that there is no Touch Bar to stand above, so the loupe sits
+    /// right over the keyboard and rises when the bar comes in.
+    @Published private(set) var ready = false
     /// The last strip ever taken, kept after `strip` goes: its shape is what the guest's
     /// Touch Bar really is, so the waiting strip stands as tall as the bar before the
     /// first frame of a boot arrives (a Mac's DFR is not always the 2170 x 60 guess).
@@ -65,6 +70,7 @@ import UIKit
             }
         } else {
             strip = nil
+            ready = false
             last = nil
         }
     }
@@ -76,6 +82,7 @@ import UIKit
 
     /// Draws the newest frame the guest sent, if one came since the last poll.
     private func take() {
+        if !ready && henge_share_touchbar_ready() != 0 { ready = true }
         var n = 0
         var w: Int32 = 0, h: Int32 = 0
         guard let p = henge_share_take_touchbar_frame(&n, &w, &h) else { return }
@@ -89,6 +96,7 @@ import UIKit
             HengeLog.log("touchbar", "first strip \(w)x\(h), \(n) bytes")
         }
         self.strip = strip
+        ready = true
     }
 }
 
@@ -102,31 +110,36 @@ struct TouchBarStrip: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            Image(uiImage: strip.image)
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(CGFloat(strip.width) / CGFloat(max(strip.height, 1)), contentMode: .fit)
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let x = Double(min(max(value.location.x / width, 0), 1))
-                            if touching {
-                                TouchBarRelay.shared.touch(1, x: x, y: 0.5)
-                            } else {
-                                touching = true
-                                TouchBarRelay.shared.touch(0, x: x, y: 0.5)
+            ZStack {
+                // The strip's own black, edge to edge: the picture is aspect-fit in the
+                // middle of it, and what the frame's shape leaves is black as well, so
+                // the whole shelf reads as the Mac's strip however it was drawn.
+                Color.black
+                Image(uiImage: strip.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(CGFloat(strip.width) / CGFloat(max(strip.height, 1)), contentMode: .fit)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let x = Double(min(max(value.location.x / width, 0), 1))
+                                if touching {
+                                    TouchBarRelay.shared.touch(1, x: x, y: 0.5)
+                                } else {
+                                    touching = true
+                                    TouchBarRelay.shared.touch(0, x: x, y: 0.5)
+                                }
                             }
-                        }
-                        .onEnded { value in
-                            let x = Double(min(max(value.location.x / width, 0), 1))
-                            TouchBarRelay.shared.touch(2, x: x, y: 0.5)
-                            touching = false
-                        }
-                )
-                .accessibilityLabel("Mac Touch Bar")
+                            .onEnded { value in
+                                let x = Double(min(max(value.location.x / width, 0), 1))
+                                TouchBarRelay.shared.touch(2, x: x, y: 0.5)
+                                touching = false
+                            }
+                    )
+                    .accessibilityLabel("Mac Touch Bar")
+            }
         }
     }
 }
@@ -143,8 +156,9 @@ struct TouchBarWaitingStrip: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.black)
+            // The waiting strip's own black, edge to edge, square: it meets the keyboard
+            // flush, as the strip's own will.
+            Color.black
             if line {
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle.fill")
@@ -158,7 +172,6 @@ struct TouchBarWaitingStrip: View {
                 .transition(.deskTitle)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         // Closing downward, from its top edge: the top drops to meet the bottom, the way the
         // strip would sink back behind the keyboard.
         .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .bottom)
@@ -201,19 +214,21 @@ struct TouchBarShelf: View {
     }
 
     var body: some View {
-        let width = full.width - 16
         if let strip = relay.strip {
-            placed(TouchBarStrip(strip: strip), width: width, height: Self.height(full: full, strip: strip))
+            placed(TouchBarStrip(strip: strip), height: Self.height(full: full, strip: strip))
         } else if !relay.noticeShown {
-            placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }), width: width,
+            placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }),
                    height: Self.height(full: full, strip: relay.strip ?? relay.lastStrip))
         }
     }
 
-    /// The strip's size, and its place just over the keyboard's top edge.
-    private func placed<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> some View {
+    /// The strip's place just over the keyboard's top edge: the strip draws its own black
+    /// edge to edge, and it meets the keyboard flush, no gap and no side insets, so the
+    /// strip and the keyboard read as one block.
+    private func placed<V: View>(_ content: V, height: CGFloat) -> some View {
         content
-            .frame(width: width, height: height)
-            .position(x: full.width / 2, y: full.height - keyboard - height / 2 - 4)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .position(x: full.width / 2, y: full.height - keyboard - height / 2)
     }
 }

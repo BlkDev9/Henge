@@ -156,8 +156,10 @@ int main(void) {
         check("touch bar off to start", hv_share_touchbar_on() == 0 && hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
         hv_share_set_touchbar(1);
         check("touch bar on", hv_share_touchbar_on() == 1);
+        check("not ready before the helper answers", hv_share_touchbar_ready() == 0);
         check("poll answers the switch", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
                                              strstr(bb, "\"on\":1") && strstr(hd, "X-Henge-Seq: "));
+        check("ready once the helper answered", hv_share_touchbar_ready() == 1);
         free(bb);
         bb = NULL;
         hv_share_touchbar_touch(0, 0.25, 0.5);
@@ -172,7 +174,7 @@ int main(void) {
         check("frame taken once", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
         check("bad frame refused", http("POST", "/.henge/touchbar/frame?w=0&h=60", NULL, "jpeg", 4, NULL, 0, NULL, NULL) == 400);
         hv_share_set_touchbar(0);
-        check("touch bar off", hv_share_touchbar_on() == 0);
+        check("touch bar off", hv_share_touchbar_on() == 0 && hv_share_touchbar_ready() == 0);
         check("frame dropped when off", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
         hv_share_touchbar_touch(0, 0.5, 0.5);
         check("touch ignored while off", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&

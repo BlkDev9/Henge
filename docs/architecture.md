@@ -287,6 +287,17 @@ nothing rather than a stale frame. The log says why a decode did not come back, 
 pixels of one that did (every 101st, lit and their sum), so a blank picture reads 0 lit; the end
 line counts the frames decoded and failed.
 
+Tile sessions (`HV_VTDEC_TILES`, on) are the still wallpaper's path: the guest's CMPhoto decodes a
+HEIC grid through them, and a refused `dsts` (the old behaviour, `kVTUnimplementedErr`) is what made
+macOS 27 fall back to the golden-gate default while the selected wallpaper decoded in software. The
+host now answers Apple's hardware decoder's measured tile requirements (`TDrs`: `,cba` the output
+buffer attributes — the format, 512-byte rows, 4 KB planes, IOSurface backing — and `,trd` the tile
+limits — 8-pixel and 64-byte alignment, pictures 16x16 to 16384x16384), decodes each `dtil`'s sample
+with the host's hardware decoder and emits the tile (`TDem`, with the tile's UUID where its picture
+landed). The picture stays on the host for now, as a frame's does; the log says the same of a tile
+(pixels counted, failures named), and `dtfi` answers noErr. `HV_VTDEC_TILES=0` refuses `dsts` again,
+for the run that says whether the fallback is gone.
+
 `devices/vtdec_decode.c` is the host's decoder engine the message layer calls: it takes a
 stream's H.264 or HEVC parameter sets (SPS/PPS, or VPS/SPS/PPS) and each Annex B access unit (start
 codes 00 00 01, parameter sets ahead of the picture) for the guest session's own slot (one decoder

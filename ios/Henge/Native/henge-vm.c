@@ -613,13 +613,14 @@ char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
 void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
+void henge_share_set_touchbar(int on) { hv_share_set_touchbar(on ? 1 : 0); }
+void henge_share_touchbar_touch(int phase, double x, double y) { hv_share_touchbar_touch(phase, x, y); }
+void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h) { return hv_share_take_touchbar_frame(n, w, h); }
+int henge_share_touchbar_ready(void) { return hv_share_touchbar_ready(); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
 char *henge_share_take_keyboard_layout(void) { return hv_share_take_keyboard_layout(); }
 int henge_share_take_keyboard_focus(void) { return hv_share_take_keyboard_focus(); }
-void henge_share_set_touchbar(int on) { hv_share_set_touchbar(on); }
-void henge_share_touchbar_touch(int phase, double x, double y) { hv_share_touchbar_touch(phase, x, y); }
-void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h) { return hv_share_take_touchbar_frame(n, w, h); }
 
 /* The mDNS bridge (host/net_slirp.c): the handler costs nothing while no Mac runs, and an
    injection is dropped unless one does. */

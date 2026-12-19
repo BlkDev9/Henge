@@ -68,6 +68,13 @@
 #define VT_K_PRO VT_FOURCC(',', 'p', 'r', 'o')
 #define VT_K_CID VT_FOURCC(',', 'c', 'i', 'd')
 #define VT_K_GIN VT_FOURCC(',', 'g', 'i', 'n')
+/* A tile session's: dtil's region of the picture, TDrs's asks, TDem's tile. */
+#define VT_K_TCO VT_FOURCC(',', 't', 'c', 'o')
+#define VT_K_TCD VT_FOURCC(',', 't', 'c', 'd')
+#define VT_K_OBP VT_FOURCC(',', 'o', 'b', 'p')
+#define VT_K_UIU VT_FOURCC(',', 'u', 'i', 'u')
+#define VT_K_CBA VT_FOURCC(',', 'c', 'b', 'a')
+#define VT_K_TRD VT_FOURCC(',', 't', 'r', 'd')
 
 /* Value types. */
 #define VT_T_U32 VT_FOURCC('=', 'u', '3', '2')
@@ -221,6 +228,15 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
 /* Dpba: the attributes the guest's output buffers are to have, for the stream's size. */
 uint32_t hv_vtdec_build_dpba(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
                              uint32_t fourcc, uint32_t width, uint32_t height);
+/* TDrs: a tile session's output buffer attributes (`,cba`: the format and the alignments) and
+   the tiles it decodes (`,trd`: Apple's hardware decoder's measured limits). One message, built
+   into buf; its length, or 0 when it does not fit. */
+uint32_t hv_vtdec_build_tdrs(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
+                             uint32_t fourcc);
+/* TDem: a tile emitted, its picture in `buf_uuid` where it landed. */
+uint32_t hv_vtdec_build_tdem(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req,
+                             int64_t tile, int32_t status, uint32_t info, const uint8_t *buf_uuid,
+                             int has_buf);
 /* Dbuf: ask the guest for an output buffer for frame `frame`, reply identifier `req`. */
 uint32_t hv_vtdec_build_dbuf(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint64_t req,
                              int64_t frame);

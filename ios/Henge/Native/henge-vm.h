@@ -112,6 +112,8 @@ int henge_share_take_keyboard_focus(void);
 void henge_share_set_touchbar(int on);
 void henge_share_touchbar_touch(int phase, double x, double y);
 void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h);
+/* The Mac's helper has answered the touch bar ask since it was turned on. */
+int henge_share_touchbar_ready(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */

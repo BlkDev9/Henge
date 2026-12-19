@@ -1067,11 +1067,95 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
     free(au);
 }
 
+/* Tile sessions (`HV_VTDEC_TILES`): `dsts` takes a format description and sends `TDrs`; a `dtil`
+   decodes the tile's sample with the host's hardware decoder and emits it (`TDem`), or fails it
+   with no buffer. Nothing is written into a surface: the picture stays on the host. */
+static void check_tiles(void) {
+    HvVtdec d;
+    memset(&d, 0, sizeof d);
+    d.tiles_on = 1;
+    d.sessions[0].used = 1;
+    memset(d.sessions[0].uuid, 0x45, 16);
+    int32_t st;
+    uint8_t out[2048];
+    uint32_t rlen = 0, gver = 0, n = 0;
+    uint8_t req[1024];
+    HvVtdecMsg rm;
+    /* a format description with an hvcC record (a tile stream) */
+    uint8_t fd[86 + 8 + 64];
+    uint32_t fdlen = 0;
+    memset(fd, 0, sizeof fd);
+    be32set(fd + 4, be32key("hvc1"));
+    fd[32] = 512 >> 8, fd[33] = 512 & 0xff, fd[34] = 512 >> 8, fd[35] = 512 & 0xff;
+    static const uint8_t hvcc[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3,
+                                   32, 0, 1, 0, 4, 0x40, 0x01, 0x0c, 0x01,
+                                   33, 0, 1, 0, 4, 0x42, 0x01, 0x08, 0x22,
+                                   34, 0, 1, 0, 3, 0x44, 0x01, 0xc1};
+    fdlen = 86;
+    be32set(fd + fdlen, (uint32_t)(8 + sizeof hvcc));
+    memcpy(fd + fdlen + 4, "hvcC", 4);
+    memcpy(fd + fdlen + 8, hvcc, sizeof hvcc);
+    fdlen += (uint32_t)(8 + sizeof hvcc);
+    n = 0;
+    put_header(req, &n, "dsts", 1, 700);
+    memset(req + 16, 0x45, 16);
+    put_param(req, &n, be32key(",blu"), "=s32", 1);
+    put_param_bytes(req, &n, be32key(",fds"), "=fds", fd, fdlen);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
+    CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &st) == 1 && st == 0);
+    CHECK(d.sessions[0].tiles == 1);
+    CHECK(nsent == 1 && !memcmp(sent[0] + 8, "TDrs", 4));
+    HvVtdecMsg td;
+    CHECK(hv_vtdec_msg_parse(&td, sent[0], sent_len[0]));
+    const uint8_t *pls = NULL;
+    uint32_t plen = 0;
+    CHECK(hv_vtdec_msg_plist(&td, be32key(",trd"), &pls, &plen) == 1 && plen);
+    const uint8_t *cba = NULL;
+    uint32_t clen = 0;
+    CHECK(hv_vtdec_msg_plist(&td, be32key(",cba"), &cba, &clen) == 1 && memmem(cba, clen, "PlaneAlignment", 14));
+    /* a tile: measured on the wire the guest sends, a sample buffer in the message's ,sbf, and
+       the tile's UUID. No decoder runs (d.decode is NULL): the tile fails (Demt's sibling: TDem
+       with no buffer, kVTVideoDecoderBadDataErr), and the reply is noErr. */
+    uint8_t tile_req[256];
+    uint32_t tn = 0;
+    static const uint8_t stub[] = {0, 0, 0, 32, 's', 'b', 'u', 'f', 0, 0, 0, 0};
+    put_header(tile_req, &tn, "dtil", 1, 701);
+    memset(tile_req + 16, 0x45, 16);
+    put_param_u64(tile_req, &tn, be32key(",til"), "=s64", 3);
+    put_param_bytes(tile_req, &tn, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, tile_req, tn, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
+    CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &st) == 1 && st == 0);
+    CHECK(nsent == 1 && !memcmp(sent[0] + 8, "TDem", 4));
+    HvVtdecMsg tdm;
+    int32_t terr = 0;
+    int64_t tid = 0;
+    CHECK(hv_vtdec_msg_parse(&tdm, sent[0], sent_len[0]));
+    CHECK(hv_vtdec_msg_s64(&tdm, be32key(",til"), &tid) == 1 && tid == 3);
+    CHECK(hv_vtdec_msg_s32(&tdm, K_ERR, &terr) == 1 && terr == -12909);
+    /* with the knob off, dsts is refused (unimplemented) and nothing is sent */
+    HvVtdec off;
+    memset(&off, 0, sizeof off);
+    off.tiles_on = 0;
+    off.sessions[0].used = 1;
+    memset(off.sessions[0].uuid, 0x45, 16);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&off, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
+    CHECK(hv_vtdec_msg_s32(&rm, K_ERR, &st) == 1 && st == -12782);
+    CHECK(nsent == 0);
+    free(d.sessions[0].tiles_fd);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     check_wire();
     check_sessions();
     check_frame();
+    check_tiles();
     check_annexb();
     check_parse();
     int hw = hv_vtdec_hardware();

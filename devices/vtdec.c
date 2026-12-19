@@ -566,6 +566,11 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     d->status_le = env_on("HV_VTDEC_LE");      /* research: the status slot's byte order */
     const char *lv = getenv("HV_VTDEC_LIST");
     d->advertise = (lv == NULL) || (strcmp(lv, "0") != 0); /* on by default; HV_VTDEC_LIST=0 turns it off */
+    d->tiles_on = 1; /* on by default; HV_VTDEC_TILES=0 refuses dsts again */
+    {
+        const char *tv = getenv("HV_VTDEC_TILES");
+        if (tv && strcmp(tv, "0") == 0) d->tiles_on = 0;
+    }
     d->decode = hv_vtdec_decode_new();
     d->trace = env_on("HV_VTDEC_TRACE");
     d->log = d->trace || env_on("HV_VTDEC_LOG") || (m && m->log >= 2);
@@ -605,6 +610,7 @@ void hv_vtdec_destroy(HvVtdec *d) {
     for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
         free(d->sessions[i].fd);
         free(d->sessions[i].sbf);
+        free(d->sessions[i].tiles_fd);
     }
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);

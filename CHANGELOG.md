@@ -6,6 +6,39 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Tile sessions are answered (`HV_VTDEC_TILES`), so the still wallpaper's HEIC has a hardware path
+- The still wallpaper never went through the frame path: macOS 27's CMPhoto decodes a HEIC grid as
+  a tile session (`dsts`, `dtil`, `TDem`), and the device answered `dsts` with
+  `kVTUnimplementedErr` — so the guest decoded the image in software on the CPU and macOS fell back
+  to the golden-gate default wallpaper while it ground (the same fallback bug as on real Macs,
+  stretched out by the slow software decode). `dsts` is taken now where the host's hardware decoder
+  decodes the stream's codec: it answers Apple's hardware decoder's measured tile requirements
+  (`TDrs`: `,cba` the output buffer attributes — the `x420` format, 512-byte rows, 4 KB planes,
+  IOSurface backing — and `,trd` the tile limits — 8-pixel and 64-byte alignment, pictures 16x16 to
+  16384x16384, all measured in reims-vgpu), and each `dtil`'s sample buffer is decoded with the
+  host's hardware decoder and emitted (`TDem` with the tile's UUID, or the failure's status and no
+  buffer). `dtfi` answers noErr. The picture stays on the host for now, as a frame's does; the log
+  says the same of a tile (pixels sampled lit, failures named), and `dinv` drops the tile session
+  (`devices/vtdec_wire.c`, `devices/vtdec_wire.h`, `devices/vtdec.h`, `devices/vtdec.c`,
+  `docs/architecture.md`).
+- `HV_VTDEC_TILES` (Engine settings › Video, on) is the knob: `HV_VTDEC_TILES=0` refuses `dsts`
+  again, for the run that says whether the fallback is gone (`ios/Henge/EngineTuning.swift`).
+- `tests/test_vtdec.c` checks the `TDrs` message (its `,cba` and `,trd` property lists and its
+  header), a `dtil` answered noErr with its `TDem` emitted (tile, status, no buffer where the
+  decode failed), and the knob off refusing `dsts`. Verified on the build Mac: `test_vtdec` all
+  pass (the encoder round trip skipped there, as its VideoToolbox encoder cannot open),
+  `test_devices` 522 checks 0 failures. Not run on the device: the next boot to the desktop with
+  the still wallpaper selected is what says whether the golden-gate fallback is gone and the tiles
+  decode.
+
+### The Touch Bar's black runs to the keyboard's edges
+- The strip floated 4 points over the keyboard with an 8-point inset at each side and
+  rounded corners, a picture pinned over the keys. Its black runs edge to edge now and
+  meets the keyboard flush — no gap, no insets, square where they touch — so the strip and
+  the keyboard read as one block; the Mac's own picture is aspect-fit in the middle of it,
+  whatever its frame leaves is black as well, and the waiting strip closes downward over
+  its own black (`ios/Henge/TouchBar.swift`).
+
 ### The desktop comes up, the SIGBUS does not come back, and the guest's own panic is the one left
 - The run of 9c3e06699190 (macOS 27.3, iPad16,3, `HV_EVICT_OWN=1`, `HV_REVIVE=1`, `HV_GROUPS=1`)
   did not crash Henge: across 4 evictions (`0 full flushes`, 3058 ms of eviction, 1031 visits,
@@ -249,6 +282,11 @@ Every change keeps its original author in the git history.
   and faster on eases: the zoom 0.5 s → 0.32 s, the page's fade 0.12 s later → 0.08 s, the wash
   0.25 s → 0.18 s, and the bounce is `.easeOut` (0.12 s give, 0.22 s rise) instead of springs
   (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### The loupe sits right over the keyboard until the Touch Bar arrives, and its picture is one whole frame
+- The typing loupe reserved the Touch Bar's strip height whenever the Touch Bar switch was on, so on a Mac that never draws the bar (or before it arrives) the loupe floated a strip too high above the keyboard. It now reserves that place only once the guest's Touch Bar is actually present — the Mac's helper has answered the ask (`hv_share_touchbar_ready` in `host/share.c`) or the first strip frame is back — and moves up with the strip's height when the bar comes in (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`, observes `TouchBarRelay.ready`; `host/share.h`, `ios/Henge/Native/henge-vm.c` bridge it).
+- The loupe's crop could blend two frames: it drew from the guest's live scanout texture, which the guest triple-buffers and rewrites while its GPU draws the next frame (and a swap whose surface is still building leaves the previous surface on `screen_tex`). The presenter now copies the frame it just drew into `presented_tex` on its own command buffer (after the draw, before `presentAsync`), and `hv_pvg_metal_snapshot_region` crops from that copy — one whole presented frame — falling back to `screen_tex` until the first present (`devices/pvg_metal.m`).
+- `tests/test_share.c` checks the touch bar's readiness flag (off until the helper's poll answers, cleared when the switch goes off).
 
 ### The SMBIOS identity is shown in the About This Mac card as labelled text fields that take an edit
 - The identity the guest is given — its serial, board serial (MLB), model number, UUID and MAC,

@@ -190,6 +190,9 @@ enum EngineTuning {
             Knob(name: "HV_VTDEC_TRACE", title: "Trace the video decoder device",
                  detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. It is what a run to finish the hardware decoder is read from, and it makes a long log.",
                  on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_VTDEC_TILES", title: "Decode tiles (still wallpapers' HEIC grids)",
+                 detail: "With Present the video decoder device: a tile session (`dsts`) is accepted with Apple's measured tile requirements (`TDrs`) and its tiles (`dtil`) decode with the host's hardware decoder; off, `dsts` is refused (unimplemented) and the guest's VideoToolbox decodes the image in software. Research: the pictures stay on the host for now.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
     ]
 

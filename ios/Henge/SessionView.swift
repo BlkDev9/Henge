@@ -144,6 +144,9 @@ struct SessionView: View {
     /// Settings › Keyboard's Touch Bar: the Mac's own Touch Bar, streamed out of the guest
     /// by Henge Helper and drawn over the keyboard while it is up.
     @AppStorage(TouchBarRelay.settingKey) private var touchBarOn = TouchBarRelay.defaultOn
+    /// The Touch Bar relay, observed so the loupe's room lays out again when the strip
+    /// arrives and rises as soon as the bar is there.
+    @ObservedObject private var touchBar = TouchBarRelay.shared
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1261,13 +1264,15 @@ struct SessionView: View {
     }
 
     /// The room the loupe has: the screen above the keyboard, less the Touch Bar's own
-    /// strip when the shelf is up — the loupe stands clear of the strip instead of over
-    /// it, and centres in what is left.
+    /// strip when one is there. Before the guest's Touch Bar is present (the helper has not
+    /// answered, no strip has come) the loupe sits right over the keyboard and rises when
+    /// the bar comes in. `touchBar` is the observed relay, so the room is laid out again as
+    /// the bar arrives and the loupe moves up with it.
     private func loupeRoom(_ layout: Layout) -> CGRect {
-        let relay = TouchBarRelay.shared
+        let relay = touchBar
         // The strip's place held while the loupe fades out with the keyboard (`loupeShown`),
         // so its last frames do not drop the strip's height in one step.
-        let bar = (typing || loupeShown) && touchBarOn
+        let bar = (typing || loupeShown) && touchBarOn && relay.ready
             ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + 8 : 0
         return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
                       height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))
