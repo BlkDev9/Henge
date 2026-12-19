@@ -814,6 +814,9 @@ private struct TabPill: View {
     /// knows at once, where the bar's own gesture waited a second on it before it heard
     /// the hand. Nil at rest.
     @State private var pressing: RootView.Tab?
+    /// Settings › Appearance's Liquid Glass: off by default. On, the bar takes the system's
+    /// Liquid Glass behind it (`glassEffect`, iOS 26) in place of the thin material.
+    @AppStorage(Desk.liquidGlassKey) private var liquidGlass = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Whether the hand is driving the highlight right now.
@@ -917,6 +920,104 @@ private struct TabPill: View {
         return CGRect(x: clampedX, y: shifted.minY, width: shifted.width, height: shifted.height)
     }
 
+    /// One pill's label. On iPad it is the floating pill the Mac's pages have always had:
+    /// the symbol beside the words, a 20-point row. On iPhone it follows the system's own
+    /// tab bar — icon above the words, a taller 40-point group in equal thirds across the
+    /// bar, so the three read as the device's tabs and their capsules sit concentric with
+    /// the bar round them. A pointer over any pill (chosen or not) lifts the whole label a
+    /// step, and lets it back down as it leaves.
+    @ViewBuilder private func pillLabel(_ t: RootView.Tab) -> some View {
+        if Device.isPad {
+            HStack(spacing: 6) {
+                Image(systemName: t.symbol)
+                Text(t.title)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            // The symbols do not all have the same height at this size, so the Macs pill
+            // was shorter than the other two and the bar's padding round it looked bigger.
+            .frame(height: 20)
+            .scaleEffect(hovered == t ? 1.12 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
+            // Every label is the dim ink: the chosen one's accent is drawn by the copy
+            // under the highlight alone, so no pill keeps its accent once the slab left it.
+            .foregroundStyle(Desk.dim)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 6)
+            // Where this pill sits, for the one highlight drawn for all three.
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: TabPillFramesKey.self,
+                                           value: [t: geo.frame(in: .named("tab pill"))])
+                }
+            }
+        } else {
+            VStack(spacing: 2) {
+                Image(systemName: t.symbol)
+                    .font(.system(size: 21, weight: .medium))
+                Text(t.title)
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .frame(height: 40)
+            .scaleEffect(hovered == t ? 1.12 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
+            .foregroundStyle(Desk.dim)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            // Equal thirds across the bar, as the system's own tab bar lays its items out.
+            .frame(maxWidth: .infinity)
+            // The frame is still the pill's own: the highlight and the accent copy are
+            // measured from it, so a capsule stays concentric with the bar's.
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: TabPillFramesKey.self,
+                                           value: [t: geo.frame(in: .named("tab pill"))])
+                }
+            }
+        }
+    }
+
+    /// The accent copy of one pill, drawn over the slab and masked to it. It carries the
+    /// same label layout as `pillLabel` — so the words and symbol lift together under the
+    /// pointer — and on iPhone the same width and height the pill was measured at, so the
+    /// copy sits exactly over the pill it colours.
+    @ViewBuilder private func accentLabel(_ t: RootView.Tab) -> some View {
+        if Device.isPad {
+            HStack(spacing: 6) {
+                Image(systemName: t.symbol)
+                Text(t.title)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .frame(height: 20)
+            .scaleEffect(hovered == t ? 1.12 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
+            .foregroundStyle(accentLight ?? Desk.accentLight)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 6)
+            .offset(x: frames[t]?.minX ?? 0, y: frames[t]?.minY ?? 0)
+            // The accent follows the swap's blend on the flight's own curve, as the
+            // slab's colour does above.
+            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                       value: accentLight)
+        } else {
+            VStack(spacing: 2) {
+                Image(systemName: t.symbol)
+                    .font(.system(size: 21, weight: .medium))
+                Text(t.title)
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .frame(height: 40)
+            .scaleEffect(hovered == t ? 1.12 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
+            .foregroundStyle(accentLight ?? Desk.accentLight)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(width: frames[t]?.width, height: frames[t]?.height)
+            .offset(x: frames[t]?.minX ?? 0, y: frames[t]?.minY ?? 0)
+            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                       value: accentLight)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             ForEach(tabs, id: \.self) { t in
@@ -939,37 +1040,7 @@ private struct TabPill: View {
                     // One weight for every label: a weight that stepped to semibold on the chosen
                     // tab widened it, and the hidden copy that held the width back made each
                     // pill's inner padding a different size. Colour alone says which is chosen.
-                    HStack(spacing: 6) {
-                        Image(systemName: t.symbol)
-                        Text(t.title)
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    // The symbols do not all have the same height at this size, so the Macs pill
-                    // was shorter than the other two and the bar's padding round it looked
-                    // bigger. One height for every label makes every capsule the same size.
-                    .frame(height: 20)
-                    // A pointer over the pill lifts the whole label — symbol and words
-                    // alike — a step, and the pointer leaving lets it back down. Any of the
-                    // three answers, chosen or not: the hover is the pointer's own
-                    // (`onContinuousHover`, on every pill), and the label is the one that
-                    // moves — never only the chosen pill, and never on a finger's press.
-                    .scaleEffect(hovered == t ? 1.12 : 1)
-                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
-                    // Every label is the dim ink: the chosen one's accent is drawn by the copy
-                    // under the highlight alone (see the overlay below), so no pill keeps its
-                    // accent once the slab has left it.
-                    .foregroundStyle(Desk.dim)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 6)
-                    // Where this pill sits, for the one highlight that is drawn for all
-                    // three: pills are as wide as their labels, so their places are measured
-                    // rather than worked out from the row's width.
-                    .background {
-                        GeometryReader { geo in
-                            Color.clear.preference(key: TabPillFramesKey.self,
-                                                   value: [t: geo.frame(in: .named("tab pill"))])
-                        }
-                    }
+                    pillLabel(t)
                 }
                 .buttonStyle(TabPillButtonStyle(tab: t, pressing: $pressing))
                 .onContinuousHover { phase in
@@ -1030,13 +1101,19 @@ private struct TabPill: View {
         }
         // The thin material the session's floating controls take, so the bar reads as the same
         // surface as the rest of Henge: the page behind it blurs as it scrolls past. A grey
-        // shade goes over it in light mode, or the pill vanished into the white page. Hit
+        // shade goes over it in light mode, or the pill vanished into the white page. Settings
+        // › Appearance's Liquid Glass replaces both with the system's glass (`glassEffect`,
+        // iOS 26) — off by default, and an earlier system keeps the thin material. Hit
         // testing is on, here on the whole bar: the touches this bar answers are the ones that
         // land on it, and a bar the gestures cannot see is a bar that never answers.
         // Applied after the slab, so it is drawn behind it.
         .background {
-            Capsule().fill(.thinMaterial)
-            Capsule().fill(Desk.pillShade)
+            if #available(iOS 26.0, *), liquidGlass {
+                Color.clear.glassEffect(.regular, in: Capsule())
+            } else {
+                Capsule().fill(.thinMaterial)
+                Capsule().fill(Desk.pillShade)
+            }
         }
         // The accent shows only through the highlight: the labels are the dim ink always,
         // and an accent copy of each pill is drawn here, masked to the slab's own
@@ -1046,25 +1123,7 @@ private struct TabPill: View {
         .overlay(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 ForEach(tabs, id: \.self) { t in
-                    HStack(spacing: 6) {
-                        Image(systemName: t.symbol)
-                        Text(t.title)
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .frame(height: 20)
-                    // The accent copy rides the same lift as the label underneath — the
-                    // symbol and the words alike, under the pointer — or the two copies
-                    // would come apart over the slab.
-                    .scaleEffect(hovered == t ? 1.12 : 1)
-                    .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
-                    .foregroundStyle(accentLight ?? Desk.accentLight)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 6)
-                    .offset(x: frames[t]?.minX ?? 0, y: frames[t]?.minY ?? 0)
-                    // The accent follows the swap's blend on the flight's own curve,
-                    // as the slab's colour does above.
-                    .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
-                               value: accentLight)
+                    accentLabel(t)
                 }
             }
             .mask(alignment: .topLeading) {

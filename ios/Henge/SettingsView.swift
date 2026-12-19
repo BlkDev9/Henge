@@ -43,6 +43,7 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.groupsKey) private var groups = true
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @AppStorage(Desk.liquidGlassKey) private var liquidGlass = false
     @AppStorage(InstantResume.key) private var instantResume = false
 
     /// The second footer paragraph: how you click, given the selected input mode.
@@ -360,6 +361,13 @@ struct SettingsView: View {
             }
             .settingsRow()
             SettingsNote("System follows the \(Device.name)'s Light or Dark setting. Henge stays dark while a Mac is running.")
+            SettingsDivider()
+            // Off by default: the thin material stays behind the floating controls, and the
+            // system's Liquid Glass takes its place only when turned on.
+            Toggle("Liquid Glass", isOn: $liquidGlass)
+                .font(.system(size: 16))
+                .settingsRow()
+            SettingsNote("Puts the system's Liquid Glass behind the session's floating pill and the tab bar, in place of the thin material. Off by default. Needs iOS 26 or later; an earlier system keeps the thin material.")
         }
         .deskCard()
     }

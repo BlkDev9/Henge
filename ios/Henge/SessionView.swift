@@ -144,6 +144,9 @@ struct SessionView: View {
     /// Settings › Keyboard's Touch Bar: the Mac's own Touch Bar, streamed out of the guest
     /// by Henge Helper and drawn over the keyboard while it is up.
     @AppStorage(TouchBarRelay.settingKey) private var touchBarOn = TouchBarRelay.defaultOn
+    /// Settings › Appearance's Liquid Glass: off by default. On, the floating pill takes the
+    /// system's Liquid Glass behind it (`glassEffect`, iOS 26) in place of the thin material.
+    @AppStorage(Desk.liquidGlassKey) private var liquidGlass = false
     /// The Touch Bar relay, observed so the loupe's room lays out again when the strip
     /// arrives and rises as soon as the bar is there.
     @ObservedObject private var touchBar = TouchBarRelay.shared
@@ -1169,7 +1172,9 @@ struct SessionView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 50)
-        .deskGlass(in: Capsule())
+        // Settings › Appearance's Liquid Glass: on, the pill takes the system's glass
+        // (`glassEffect`, iOS 26) in place of the thin material behind it.
+        .deskGlass(in: Capsule(), liquid: liquidGlass)
         // Where the pill sits: beside the Mac when there is room, at the top while
         // landscape, and at the bottom upright.
         let y = layout.barY ?? (landscape ? top + 25 : layout.touch.height - layout.insets.bottom - 34)

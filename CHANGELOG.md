@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Settings › Appearance can put Liquid Glass behind the session pill and the tab bar
+- The thin material was the only surface behind the session's floating pill and the tab bar, Liquid
+  Glass kept out on purpose. Settings › Appearance has a switch now, off by default, that puts the
+  system's Liquid Glass (`glassEffect`, iOS 26) behind both in its place — the session's floating
+  pill (`deskGlass(in:liquid:)` now takes the setting) and the tab pill's capsule (the light-mode
+  grey shade goes with the material). Left off, both keep the thin material as before, and a system
+  earlier than iOS 26 keeps it whichever way the switch stands (`ios/Henge/SettingsView.swift`,
+  `ios/Henge/SessionView.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+
+### On iPhone the tab bar follows the system's own: taller, icon over words, equal thirds across the bar
+- The tab pills on an iPhone were the iPad's floating pills — a short row with the symbol beside the
+  words, sized to the label. On iPhone each pill now follows the system's tab bar: the icon over the
+  words (21-point symbol, 10-point semibold label), a taller 40-point group, and equal thirds across
+  the bar. Every pill and its accent copy keep the same layout, so the slab and the accent stay
+  concentric with the bar's capsule and the words still lift with the symbol on hover. The iPad's
+  floating pills are unchanged, down to the same metrics (`ios/Henge/HengeApp.swift`).
+
 ### The AES pages keep their last events, and the guest's panic prints them
 - The deterministic `opendirectoryd` data abort through `IOCryptoAcceleratorFamily`/`AppleS8000AES`
   (`pc 0xfffffe001281bb48`, `far 0xfffffe2305d94001`, a read 2 bytes past a 128-byte

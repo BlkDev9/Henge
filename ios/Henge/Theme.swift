@@ -30,6 +30,10 @@ enum Desk {
     /// than the black page. The light grey is a middle ground — a shade between the page's
     /// own near-white and the darker one the pill wore first, which read as a hole in the page.
     static let pillShade = Color(UIColor { $0.userInterfaceStyle == .dark ? .clear : UIColor(white: 0.7, alpha: 0.22) })
+    /// Settings › Appearance's Liquid Glass: off by default. On, the session's floating pill
+    /// and the tab bar take the system's Liquid Glass behind them (`glassEffect`, iOS 26) in
+    /// place of the thin material.
+    static let liquidGlassKey = "henge.liquidGlass"
     /// The session overlay's paste button highlight: mid-grey at 15% in either appearance,
     /// so the circle reads against a pale page and against a dark screen alike. `Desk.raised`
     /// grey — 42,42,42 in dark mode, nearly the session's black — and vanished.
@@ -393,11 +397,16 @@ struct WindowStyle: UIViewRepresentable {
 
 extension View {
     /// The material under controls floating over content: the pre-26 thin material,
-    /// deliberately, on every OS — Liquid Glass kept out of the Desk. (It used to take
-    /// `glassEffect` where the iOS 26 SDK had it; it does not any more.) The session's
-    /// floating overlays take it, and so does the tab pill.
-    @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
-        background(.thinMaterial, in: shape)
+    /// deliberately, on every OS, unless Settings › Appearance turned Liquid Glass on —
+    /// then the control takes the system's Liquid Glass (`glassEffect`, iOS 26) in the
+    /// shape given, and an earlier system keeps the thin material. The session's floating
+    /// overlays take it, and so does the tab pill.
+    @ViewBuilder func deskGlass<S: Shape>(in shape: S, liquid: Bool = false) -> some View {
+        if #available(iOS 26.0, *), liquid {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(.thinMaterial, in: shape)
+        }
     }
 
     /// Keeps a page's content a readable width on a big screen.
