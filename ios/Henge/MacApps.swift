@@ -176,7 +176,7 @@ struct MacAppsView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12).deskColumn()
             }
-            .background(Desk.page)
+            .deskPage()
             .navigationTitle("Mac Apps")
             .navigationDestination(for: MacApp.self) { MacAppRunView(app: $0) }
             .toolbar {
@@ -263,7 +263,7 @@ struct MacAppRunView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 12).deskColumn()
         }
-        .background(Desk.page)
+        .deskPage()
         .navigationTitle(app.name)
         .fullScreenCover(isPresented: $showScreen) { MacAppScreen(app: app) }
         .confirmationDialog("Delete \(app.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {

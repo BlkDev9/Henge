@@ -5,17 +5,17 @@ import UIKit
 /// A Mac's screen is the only colourful thing here. Dark, or light (Settings › Appearance);
 /// a running Mac's session is always dark. The accent follows the screen's light: see DeskGlow.
 enum Desk {
-    /// The app's page: in dark mode its own shade of grey, the same as the Details sheet's
-    /// (16), at all times — so the black bezel round a Mac's picture reads against the
-    /// page's surface rather than dissolving into pitch black (the light appearance keeps
-    /// its pale page: black there would hide the text). The page, card and raised tones are
-    /// neutral greys at the lightnesses they always had — the sections and cards read grey,
-    /// whatever the accent does; the text tones below keep their slight blue cast, because
-    /// they are type, not surfaces.
+    /// The app's page: in dark mode its own shade of grey (16), at all times — so the black
+    /// bezel round a Mac's picture reads against the page's surface rather than dissolving
+    /// into pitch black (the light appearance keeps its pale page: black there would hide the
+    /// text). The card and raised tones are neutral greys at the lightnesses they always had —
+    /// the sections and cards read grey, whatever the accent does; the text tones below keep
+    /// their slight blue cast, because they are type, not surfaces.
     static let page = tone(light: (243, 243, 243), dark: (16, 16, 16))
-    /// The Details sheet's page: the app's own shade of grey, so the sheet reads as a surface
-    /// rather than a hole over the session's pitch black.
-    static let detailsPage = tone(light: (243, 243, 243), dark: (16, 16, 16))
+    /// The app's page while the zoom flies: a lighter grey (24) than at rest (16), only for
+    /// the zoom's run — a start's flight or a close's — so the outside reads more against
+    /// the black bezel round the Mac's picture, and the page is its own shade again after.
+    static let zoomPage = tone(light: (243, 243, 243), dark: (24, 24, 24))
     static let card = tone(light: (255, 255, 255), dark: (27, 27, 27))
     static let raised = tone(light: (231, 231, 231), dark: (42, 42, 42))
     static let text = tone(light: (17, 19, 24), dark: (242, 243, 247))
@@ -421,6 +421,36 @@ extension View {
         }
     }
 
+    /// The app's page behind a tab's content: its own grey at rest, and the lighter one
+    /// (24) while the zoom flies (`deskZooming`) — the page's own background, swapped only
+    /// for the zoom's run.
+    func deskPage() -> some View { modifier(DeskPage()) }
+}
+
+/// Whether the zoom is flying: the app's page lightens behind it while it does, so the
+/// outside reads more against the black bezel round the Mac's picture — set by the root to
+/// its `zoomOut`, and false at rest.
+private struct DeskZoomingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var deskZooming: Bool {
+        get { self[DeskZoomingKey.self] }
+        set { self[DeskZoomingKey.self] = newValue }
+    }
+}
+
+/// One half of the app's page: `zooming` is the lighter state, the page behind a zoom's
+/// flight, and identity the page's own grey at rest.
+private struct DeskPage: ViewModifier {
+    @Environment(\.deskZooming) private var zooming
+    func body(content: Content) -> some View {
+        content.background(zooming ? Desk.zoomPage : Desk.page)
+    }
+}
+
+extension View {
     /// Keeps a page's content a readable width on a big screen.
     func deskColumn() -> some View {
         frame(maxWidth: 680).frame(maxWidth: .infinity)
@@ -523,14 +553,16 @@ enum DeskMotion {
     static var enter: Animation { .easeOut(duration: 0.35) }
     /// The same, shorter, for a screen leaving.
     static var leave: Animation { .easeOut(duration: 0.3) }
-    /// The start's and close's zoom, and the scroll edge behind it: one ease-in-out,
-    /// no bounce, over 0.6 seconds.
-    static var zoom: Animation { .easeInOut(duration: 0.6) }
-    /// The preview giving inward at the start or close, and the session veil fading:
-    /// a short ease-out, no bounce.
-    static var give: Animation { .easeOut(duration: 0.12) }
-    /// The preview coming back to full size after that give: a longer ease-out.
-    static var recover: Animation { .easeOut(duration: 0.22) }
+    /// The start's and close's zoom, and the scroll edge behind it: one sharp ease-in-out,
+    /// no bounce, over a whole second — slow for its first 0.4 s, quick through the middle,
+    /// and slow to its end (the curve steep in the middle, flat at either end).
+    static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 1.0) }
+    /// The preview giving inward at the start or close, and the session veil fading: an
+    /// ease-in-out over a quarter second, no bounce — half of the bounce's half second.
+    static var give: Animation { .easeInOut(duration: 0.25) }
+    /// The preview coming back to full size after that give: the other quarter second of
+    /// the bounce's half second, an ease-in-out.
+    static var recover: Animation { .easeInOut(duration: 0.25) }
     /// A page leaving on a tab switch, and the session veil's short fade: an ease-out
     /// so the leaving page is never slow to start.
     static var dismiss: Animation { .easeOut(duration: 0.2) }
@@ -705,6 +737,12 @@ struct StatusOverlay: View {
     /// content with it at the size the display is drawn. Nil: the window's middle, at
     /// `contentScale`.
     var contentFrame: CGRect? = nil
+    /// The line on show: while the status changes, the old line blurs out completely first,
+    /// and the new one appears only once it is gone — never both at once, one fading in while
+    /// the other fades out. Nil at first, the current title.
+    @State private var visibleTitle: String?
+    @State private var titleLeaving = false
+    @State private var titleSwap: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -736,18 +774,36 @@ struct StatusOverlay: View {
                     }
                     VStack(spacing: 9) {
                         // A status that changes as the work moves on ("Waiting for the
-                        // helper to attach…" once the helper has started) swaps the way a
-                        // page's title does when its tab comes in: the old line blurs out
-                        // while the new one blurs in, on the same spring, never a cut.
-                        ZStack {
-                            Text(title)
-                                .font(titleFont)
-                                .foregroundStyle(Desk.text)
-                                .multilineTextAlignment(.center)
-                                .id(title)
-                                .transition(.deskTitle)
-                        }
-                        .animation(reduceMotion ? nil : DeskMotion.appear, value: title)
+                        // helper to attach…" once the helper has started) blurs its old line
+                        // out completely first, then blurs the new one in once it is gone —
+                        // never both on screen at once, one fading in while the other fades
+                        // out. The old line is held (`visibleTitle`) for the swap, so the
+                        // same text is never drawn twice.
+                        Text(visibleTitle ?? title)
+                            .font(titleFont)
+                            .foregroundStyle(Desk.text)
+                            .multilineTextAlignment(.center)
+                            .deskTitleBlur(active: !titleLeaving)
+                            .onChange(of: title) { old, new in
+                                titleSwap?.cancel()
+                                visibleTitle = visibleTitle ?? old
+                                guard !reduceMotion else {
+                                    visibleTitle = new
+                                    titleLeaving = false
+                                    return
+                                }
+                                titleLeaving = true
+                                titleSwap = Task { @MainActor in
+                                    // The old line's blur-out runs a whole second of the
+                                    // page's own arrive spring; only then does the new
+                                    // line take its place.
+                                    try? await Task.sleep(nanoseconds: 420_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    visibleTitle = new
+                                    titleLeaving = false
+                                }
+                            }
+                            .onDisappear { titleSwap?.cancel() }
                         if let subtext {
                             Text(subtext)
                                 .font(.system(size: 17))
@@ -877,6 +933,29 @@ struct DeskPageTitleKey: PreferenceKey {
     static func reduce(value: inout [String: DeskPageTitleState],
                        nextValue: () -> [String: DeskPageTitleState]) {
         value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// How far the page title has collapsed: 0 at its rest place, 1 pinned at the top. The Home
+/// page reads it so the version and JIT badge beside the title blur out as the title pins.
+private struct DeskTitleCollapsedKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var deskTitleCollapsed: CGFloat {
+        get { self[DeskTitleCollapsedKey.self] }
+        set { self[DeskTitleCollapsedKey.self] = newValue }
+    }
+}
+
+/// Measures the page title's drawn size (large, unscaled) for the root: its centre is where the
+/// title settles once pinned, so centring never guesses at its width.
+struct DeskTitleSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 { value = next }
     }
 }
 

@@ -122,7 +122,7 @@ struct SettingsView: View {
                     .id(Self.top)
                 }
                 .coordinateSpace(name: "page scroll")
-                .background(Desk.page)
+                .deskPage()
                 .deskBarless()
                 .navigationDestination(for: Page.self) { page in
                     switch page {
@@ -451,7 +451,7 @@ private struct KeyboardSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
-        .background(Desk.page)
+        .deskPage()
         .deskClearBar()
     }
 }

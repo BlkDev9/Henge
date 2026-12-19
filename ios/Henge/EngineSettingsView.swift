@@ -48,7 +48,7 @@ struct EngineSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
-        .background(Desk.page)
+        .deskPage()
         .deskClearBar()
     }
 }

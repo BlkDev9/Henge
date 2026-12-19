@@ -154,6 +154,9 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
+    /// The Details page's wash reads the appearance its background takes, the way the
+    /// status overlays' does (`StatusOverlay`): dark for a session, as it always is.
+    @Environment(\.colorScheme) private var colorScheme
 
 
     var body: some View {
@@ -349,6 +352,12 @@ struct SessionView: View {
                 AbsolutePointer.screen = nil
                 TouchBarRelay.shared.setWanted(false)
             }
+            // The session behind the Details page takes the JIT attach screen's look too:
+            // the picture blurs by 40 while the page is up — the blur the root gives its
+            // page under `JITStatusOverlay` — on the screen's own ease, so the blur is
+            // never left moving the wrong way, and sharp again once the page closes.
+            .blur(radius: showDetails ? 40 : 0)
+            .animation(reduceMotion ? nil : DeskMotion.enter, value: showDetails)
             // The Details page arrives the way the app's pages do: PageArrive draws it
             // from 0.9 at its top-left with its frame made larger by the same scale,
             // faded in on the page's own spring — not the sheet's slide up from the
@@ -1614,10 +1623,11 @@ struct SessionView: View {
             }
         }
         // The page's surface, behind the navigation stack itself: the bar above it is
-        // clear (`deskClearBar`), so the page's grey shows through the bar as it does
-        // under the rows — and it reaches past the safe area, over the status bar's
+        // clear (`deskClearBar`), so the blurred session shows through the bar as it does
+        // under the rows — the JIT attach screen's look, its wash over the blur
+        // (`StatusOverlay`), and it reaches past the safe area, over the status bar's
         // strip, the way the app's pages cover the device.
-        .background { Desk.detailsPage.ignoresSafeArea() }
+        .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 
     /// Opens the Details page the way the app's pages arrive (`PageArrive`): drawn from 0.9

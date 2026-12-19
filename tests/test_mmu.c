@@ -863,6 +863,56 @@ int main(void) {
         __atomic_store_n(&cpu4.pc_state->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
     }
 
+    /* HV_WC_CHECK: a hit is also walked for real and the two answers compared, so a stale one is
+       counted (wc_check_bad) and logged. A right hit counts nothing, a leaf remapped behind a cached
+       walk (no TLBI) counts one and is still answered from the cache, and with the check off
+       nothing is counted. */
+    {
+        static HvCpu cpu5;
+        hv_cpu_reset_index(&cpu5, &m, 1);
+        cpu5.wc_armed = 1;
+        uint64_t r = alloc_table();
+        cpu5.ttbr0_el1 = r | 0x1dull << 48;
+        cpu5.mair_el1 = 0x00ff;
+        cpu5.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu5.sctlr_el1 |= 1;
+        const uint64_t va = 0x600000000ull;
+        uint64_t *leaf = map(r, 14, 48, va, 3, 0xb0000000 | PAGE | AF | AP(0), 0);
+        int wc_on = hv_wc_on;
+        hv_wc_on = 1;
+        hv_wc_check_set(1);
+        HvStats before, after;
+        expect("walk cache check: first walk", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xb0000010, 0);
+        hv_stats_total(&m, &before);
+        expect("walk cache check: a right hit counts nothing", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xb0000010, 0);
+        hv_stats_total(&m, &after);
+        checks++;
+        if (after.wc_check_bad - before.wc_check_bad != 0)
+            printf("  FAIL walk cache check counted a right hit (%llu)\n",
+                   (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
+        *leaf = 0xc0000000 | PAGE | AF | AP(0); /* remapped behind the cached walk, no TLBI: stale */
+        hv_stats_total(&m, &before);
+        expect("walk cache check: a stale hit still answers from the cache", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xb0000010, 0);
+        hv_stats_total(&m, &after);
+        checks++;
+        if (after.wc_check_bad - before.wc_check_bad != 1)
+            printf("  FAIL walk cache check did not count a stale hit (%llu)\n",
+                   (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
+        hv_wc_check_set(0);
+        hv_tlb_flush_va_page(&cpu5, va, -1);
+        *leaf = 0xd0000000 | PAGE | AF | AP(0);
+        expect("walk cache check: off, the page re-walked", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xd0000010, 0);
+        *leaf = 0xe0000000 | PAGE | AF | AP(0); /* stale again, with the check off */
+        hv_stats_total(&m, &before);
+        expect("walk cache check: off counts nothing", &cpu5, va + 0x10, HV_ACC_READ, 1, 0xd0000010, 0);
+        hv_stats_total(&m, &after);
+        checks++;
+        if (after.wc_check_bad - before.wc_check_bad != 0)
+            printf("  FAIL walk cache check counted with it off (%llu)\n",
+                   (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
+        hv_wc_on = wc_on;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

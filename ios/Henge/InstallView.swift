@@ -85,7 +85,7 @@ struct InstallView: View {
                     .id(Self.top)
                 }
                 .coordinateSpace(name: "page scroll")
-                .background(Desk.page)
+                .deskPage()
                 // The same empty bar the home page keeps above its title: this is what puts
                 // every page's title at the same height below the tab pill.
                 .deskBarless()

@@ -6,6 +6,72 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The walk cache checks each hit against the tables when asked (HV_WC_CHECK), and the panic dump counts the stale ones
+- The last run with the cache on (`HV_WC=1`, `HV_WALK_LOG=1`, 7168 MB, 0.3.5 (101) e3345ab, macOS 27,
+  iPad16,3) panicked in the guest with the same data abort as before (`pc 0xfffffe001281bb48`, `far
+  0xfffffe2305d94001`, translation fault at level 3 on a read, pid 69 `opendirectoryd`, 2 bytes past
+  the `kalloc.type.var2.128` element `[0xfffffe2305d93f80, 0xfffffe2305d94000)`): the element ends
+  exactly at the next page's base `0xfffffe2305d94000`, which was unmapped then. The cache was
+  answering (`gate 1`, 14K hits/s against 35K misses/s, 29% hit, at the 43 s stats line; 0 at 29 s:
+  the gate opens at the guest's first frame, the login screen), but the panicking CPU's 8-hit ring
+  held no answer for the faulting page or the element's page, and the faulting walk was a miss
+  (faults are not cached), so the log did not name a stale walk. No host `signal 11` and 0 evictions
+  in that run (the code cache held 542 MB of 1843 MB), so the return-table clear was not exercised.
+- `HV_WC_CHECK` (`hv_wc_check_set`, `core/mmu.c`, a switch in Engine settings' Memory and TLB
+  section, `ios/Henge/EngineTuning.swift`) walks every hit for real as well and compares the two
+  answers (fault, pa, block size, attribute, r/w/x and level): a hit whose cached answer the tables
+  no longer give is logged with the CPU, the guest's pc and va, the pa/size/rwx/attr the cache
+  answered, the fsc/pa/size/rwx/attr the walk finds now, TTBR0 and TTBR1, and the running count
+  (the first 16, then every 4096th); the walk is bracketed with `walk_begin`/`walk_end` so a remote
+  TLBI that meets it leaves the page's drop to this CPU rather than racing it. `HvStats.wc_check_bad`
+  counts them, the stats line prints them (`bad/s checked`) and `hv_wc_dump` prints each CPU's count.
+  Off unless asked: every hit walks the tables again, so the cache is as slow as it is without it.
+- `tests/test_mmu.c` checks it: a right hit counts nothing, a leaf remapped behind a cached walk
+  (no TLBI) counts one and is still answered from the cache, and with the check off nothing is
+  counted (the log line prints the stale hit's va, the cached pa and the walk's pa). Verified on the
+  build Mac: `make build/test_mmu build/test_jit build/test_exc build/test_mem
+  build/test_trans_cache` builds, `./build/test_mmu` 279 checks and 0 failures, `./build/test_jit`
+  0 failures, `./build/test_exc` 100 checks and 0 failures, `./build/test_mem` and
+  `./build/test_trans_cache` 0 failures. The app builds too: after `xcodegen generate` (the committed
+  `ios/Henge.xcodeproj/project.pbxproj` is behind and has no `SoftwareIdentity.swift`, so plain
+  `xcodebuild` fails there), `xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration
+  Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build` reports BUILD
+  SUCCEEDED, the engine build script included, so the new switch compiles into the app. Not yet
+  booted in a guest: the next `HV_WC=1 HV_WC_CHECK=1` log's `walk cache check:` lines are what
+  name the stale walk and its space, or none before the panic says the cache answered right and the
+  abort is the guest's own out-of-bounds read landing on the zone's unmapped top page.
+
+### The Details page arrives over the session blurred and dimmed, the way the JIT attach screen does
+- The Details page sat on its own opaque grey, a sheet's surface over the session. Now the session
+  behind it takes the JIT attach screen's look: its picture blurs by 40 points while the page is
+  up — the same blur the root puts on its page under `JITStatusOverlay`, on the screen's own
+  ease-out — and the page's background is that screen's wash, plain black at 45% in dark mode
+  (80% light) past the safe area, so the Mac shows blurred through the page and its bar. The
+  Details page's own grey (`Desk.detailsPage`) is gone (`ios/Henge/SessionView.swift`,
+  `ios/Henge/Theme.swift`).
+
+### The app's page lightens only while the zoom flies, so the outside contrasts more with the bezel
+- The earlier change darkened the preview's fade toward the app's page (16) in dark mode — the
+  lighter grey that was meant is the app's background, not the preview. The preview fades to plain
+  black again (like a device turned off), and the app's page is a lighter grey (24) in dark mode
+  for the zoom's run only — a start's flight or a close's, back to its own 16 after — so the
+  outside reads more against the black bezel round a Mac's picture. The root sets `deskZooming` to
+  its `zoomOut`, the root's background, the pages' base and edges and every tab page's own
+  background (`deskPage()`) lighten with it (`ios/Henge/Theme.swift`,
+  `ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`,
+  `ios/Henge/SettingsView.swift`, `ios/Henge/MacSettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`).
+
+### The preview's flight is a sharp ease-in-out: the bounce half a second, the zoom a whole one, and the fade leaves black
+- The bounce and zoom were plain ease-outs, so the flight read slow rather than eased; and the fade's
+  black lightened to the app's page (16) in dark mode, leaving grey rather than a screen turned off.
+  The bounce is now half a second in ease-in-out — 0.25 s give, 0.25 s back to full, inside the hero's
+  frame — and the zoom a whole second on a sharp ease-in-out (`timingCurve(0.7, 0, 0.3, 1)`: slow for
+  the first 0.4 s, quick through the middle, slow for the last 0.4 s), with the page's fade 0.08 s
+  later. The wash is plain black, faded in with the zoom's own curve from 0.02 s and opaque as the
+  flight ends, so the preview fades out to a black screen like a device turned off
+  (`DeskMotion.give`/`recover`/`zoom` in `ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
 ### An eviction clears the return tables again before it hands the segment back, and the guest panic follows the walk cache
 - The run with the walk cache off (`HV_WC=0`, every other knob as before; 0.3.5 (101) 08f33d0, macOS 27,
   iPad16,3, pid 5253) did not panic the guest: the login screen was up at 153 s, the desktop and apps ran,
@@ -66,13 +132,27 @@ Every change keeps its original author in the git history.
   collapses, growing behind it as on iPad. The tab bar stays at the bottom with its original 96-point
   `bottomEdge` behind it, unchanged (`ios/Henge/HengeApp.swift`).
 - Every animation now answers Reduce Motion and shares `DeskMotion`: the start/close zoom and scroll edges
-  use `DeskMotion.zoom` (one ease-in-out, no bounce, now 0.6 seconds — the start waits 680 ms including the
-  page's 80 ms fade, and the close waits 600 ms before its bounce), the inward give and recovery use
-  `give`/`recover`,
+  use `DeskMotion.zoom` (one sharp ease-in-out, no bounce, now a whole second — the start waits 1080 ms
+  including the page's 80 ms fade, and the close waits 1000 ms before its bounce), the inward give and
+  recovery use `give`/`recover` (a quarter-second ease-in-out each, the bounce's half second in all),
   the page leave and veil use `dismiss`/`give`, the JIT veil uses `enter`/`leave`, the commit copy and the
   JIT badge/FactTile/stopped card use the shared tokens, and the press springs now go through
   `DeskMotion.press` rather than a separate snappy spring (`Theme.swift`, `HengeApp.swift`, `HomeView.swift`,
   `JITSetupView.swift`, `StoppedMacView.swift`).
+- The pinned title is centred now, as it settles: the root measures the large title's width
+  (`DeskTitleSizeKey`) and moves it from the page column's leading edge to the screen's centre as it
+  collapses. The top edge's gradient starts fading at a quarter of its height instead of halfway, so it
+  dissolves smoothly. When the page overscrolls down past its top, the title now follows the page back
+  down and scales up slightly (up to 1.08×) instead of standing frozen at the top
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+- A status line that changes (`StatusOverlay` — "Enabling JIT…" to "Waiting for the helper…") no longer
+  crossfades both at once: the old line blurs out completely first, and the new one blurs in only once
+  it is gone (`ios/Henge/Theme.swift`).
+- The Home page's version and JIT badge no longer stayed independent of "Henge" as the title pinned:
+  the root publishes the title's collapse progress (`\.deskTitleCollapsed`), and both blur out with the
+  title (10-point blur, fading to nothing), so nothing stands beside the pinned title on its own; the
+  version's button stops answering taps once it is mostly gone (`ios/Henge/Theme.swift`,
+  `ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
 
 ### Settings › Appearance can put Liquid Glass behind the session pill and the tab bar
 - The thin material was the only surface behind the session's floating pill and the tab bar, Liquid
@@ -495,14 +575,14 @@ Every change keeps its original author in the git history.
   objects of the three files compile. Not run on the iPad: the next log's failed frames are what
   say whether frames sent ahead were the failure.
 
-### The zoom is faster and on eases, the wash fades in earlier, and the blur sits inside the picture
-- The start and close are slicker and faster on eases: the zoom 0.5 s → 0.32 s, the page's fade
-  0.12 s later → 0.08 s, the bounce `.easeOut` (0.12 s give, 0.22 s rise) instead of springs,
-  and the wash fades in earlier, 0.02 s into the zoom (0.30 s, was 0.18 s from 0.14 s in) — the
-  preview fades out sooner, and the black is opaque as the flight ends. The session's swap
-  transition is a plain fade (`MacSwapBlur` → `MacSwapFade`, no blur), and the zoom's picture
-  blurs again in dark mode — clipped to the picture's own edge, so the bezel stays a sharp frame
-  round a dissolving picture (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+### The zoom runs on eases, the wash fades in as black, and the blur sits inside the picture
+- The start and close are on eases: the zoom a whole second on a sharp ease-in-out (slow for its first
+  0.4 s, quick through the middle, slow for its last 0.4 s), the page's fade 0.08 s later, the bounce
+  half a second in all (0.25 + 0.25 s, ease-in-out), and the wash — plain black, like a device turned
+  off — fades in 0.02 s into the zoom and is opaque as the flight ends. The session's swap transition
+  is a plain fade (`MacSwapBlur` → `MacSwapFade`, no blur), and the zoom's picture blurs again in dark
+  mode — clipped to the picture's own edge, so the bezel stays a sharp frame round a dissolving picture
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
 
 ### The loupe sits right over the keyboard until the Touch Bar arrives, and its picture is one whole frame
 - The typing loupe reserved the Touch Bar's strip height whenever the Touch Bar switch was on, so on a Mac that never draws the bar (or before it arrives) the loupe floated a strip too high above the keyboard. It now reserves that place only once the guest's Touch Bar is actually present — the Mac's helper has answered the ask (`hv_share_touchbar_ready` in `host/share.c`) or the first strip frame is back — and moves up with the strip's height when the bar comes in (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`, observes `TouchBarRelay.ready`; `host/share.h`, `ios/Henge/Native/henge-vm.c` bridge it).
@@ -723,25 +803,25 @@ Every change keeps its original author in the git history.
 - Starting a Mac showed the flying preview standing still at the hero for 120 ms, then scaling to the
   screen over 0.32 s — no welcome at all. It now begins with a bounce: the preview takes the hero's own
   size (no jump at the tap), gives inward to 93% — half as deep as the 86% it was, inside the hero's
-  frame, never over it — and the zoom picks up from the bottom of it: the rise back to full runs with
-  the start of the scale up, the bounce a third of a second in all (0.12 + 0.22 s, `zoomBounce`), the
-  page fading out behind it. A rise back to full on its own before the zoom began read as a bounce, a
-  pause at normal size, and only then the scale up — two movements, not one. The first pass started it
-  already scaled down at 86% and let a bouncy spring carry it over the hero's size and back for two
-  seconds; the bounce was outside and too long.
+  frame, never over it — and the zoom picks up from the bottom of it: the rise back to full (0.25 s,
+  ease-in-out) runs with the start of the scale up (a whole second, a sharp ease-in-out), the bounce
+  half a second in all (0.25 + 0.25 s, `zoomBounce`), the page fading out behind it. A rise back to
+  full on its own before the zoom began read as a bounce, a pause at normal size, and only then the
+  scale up — two movements, not one. The first pass started it already scaled down at 86% and let a
+  bouncy spring carry it over the hero's size and back for two seconds; the bounce was outside and too
+  long.
 - Closing a session scaled the preview home over 0.32 s and simply cleared it. It now shrinks home over
-  a third of a second while the page fades back in, then gives the same inward bounce — down to 93%
-  and back to full in a third of a second (0.12 + 0.22 s) — and the overlay clears, the hero picture
-  taking its place at the same size the frame after. The hero's slot keeps reporting its rectangle with
-  no picture in it too: the landing lands on where the hero is at the close, not where it was when the
-  start left — a page re-laid or the window resized through the session landed the picture beside the
-  slot. A spring to zero there was cut off mid-flight at about a tenth of its size when the overlay
-  cleared, and clamped at the floor it jiggled. The whole flight is faster and on eases: the zoom
-  0.32 s (was 0.5), the page's fade 0.08 s later (was 0.12), the bounce `.easeOut` (was springs),
-  and the wash fades in earlier — 0.02 s into the zoom, 0.30 s long (was 0.18 s from 0.14 s in) —
-  so the preview fades out sooner. The session's swap transition is a plain fade (`MacSwapBlur` →
-  `MacSwapFade`, no blur), and the zoom's picture blurs again in dark mode, clipped to the picture
-  so the bezel stays sharp. So nothing snaps into place
+  a whole second on the same sharp ease-in-out while the page fades back in, then gives the same inward
+  bounce — down to 93% and back to full in half a second (0.25 + 0.25 s) — and the overlay clears,
+  the hero picture taking its place at the same size the frame after. The hero's slot keeps reporting
+  its rectangle with no picture in it too: the landing lands on where the hero is at the close, not
+  where it was when the start left — a page re-laid or the window resized through the session landed
+  the picture beside the slot. A spring to zero there was cut off mid-flight at about a tenth of its
+  size when the overlay cleared, and clamped at the floor it jiggled. The wash is black now — like a
+  device turned off, not lightening to the app's page (16) — and fades with the zoom's own curve, 0.02 s
+  in, opaque as the flight ends. The session's swap transition is a plain fade (`MacSwapBlur` →
+  `MacSwapFade`, no blur), and the zoom's picture blurs again in dark mode, clipped to the picture so
+  the bezel stays sharp. So nothing snaps into place
   (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
 
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band
@@ -1414,8 +1494,8 @@ Every change keeps its original author in the git history.
 
 ### The app's page is a dark grey at all times, the zoom borrows it, and the session keeps black
 - `Desk.page` was pitch black in dark mode, so the black bezel had no surface to read against.
-  It is now (16, 16, 16) in dark mode — the same shade as the Details sheet's page — at all
-  times (`ios/Henge/Theme.swift`).
+  It is a dark grey (16) in dark mode now, at all times — and while the zoom flies it lightens to
+  24, so the outside reads more against the bezel, back to 16 after (`ios/Henge/Theme.swift`).
 - The zoom's backdrop was `Desk.card` (27), a grey of its own; it is the session's black
   now, so the picture hands over to the session and nothing stands between them
   (`ios/Henge/HengeApp.swift`).

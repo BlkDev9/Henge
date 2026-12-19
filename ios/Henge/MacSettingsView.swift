@@ -41,7 +41,7 @@ struct MacSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
-        .background(Desk.page)
+        .deskPage()
         .deskClearBar()
         .onAppear {
             guestPassword = GuestPassword.load(for: mac.id) ?? ""

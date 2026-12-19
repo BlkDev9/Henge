@@ -43,6 +43,8 @@ void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);
 /* A TLBI by ASID (ASIDE1): every walk of the space that ASID names, or of every ASID (-1). */
 void hv_wc_drop_asid(HvCpu *cpu, int asid);
+/* HV_WC_CHECK: walk every hit again and log a hit whose answer the tables no longer give (mmu.c). */
+void hv_wc_check_set(int on);
 /* The ASID of the address space this CPU runs (the TTBR0 value's), -1 when none names it. */
 int hv_tlb_current_asid(HvCpu *cpu);
 /* The guest's panic dump: the walk cache's armed state and last inserts (HV_WC). */

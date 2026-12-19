@@ -165,6 +165,7 @@ typedef struct HvStats {
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
     uint64_t wc_replaced;        /* inserts with no empty way and no spent half: that set was full, so capacity (or the spaces sharing it), not a drop, is what the miss cost */
+    uint64_t wc_check_bad;       /* HV_WC_CHECK: hits whose answer the tables no longer give (the hit was walked again and differed) */
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
 

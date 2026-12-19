@@ -360,6 +360,40 @@ int hv_wc_on;
 int hv_wc_gate;
 void hv_wc_gate_set(int on) { hv_wc_gate = on != 0; }
 
+/* HV_WC_CHECK: every walk the cache answers is also walked for real, and the two answers compared:
+   a hit whose answer the tables no longer give is a stale walk the drops missed. Logged (the first
+   16, then every 4096th) with the CPU, the guest's pc and va, the pa, size, rwx and attribute the
+   cache answered, the fsc, pa, size, rwx and attribute the walk finds now, and TTBR0 and TTBR1;
+   wc_check_bad counts them in the stats and the panic dump. The walk is bracketed like a miss's, so
+   a remote TLBI that meets it leaves the page's drop to this CPU rather than racing it. Off unless
+   asked: every hit walks the tables again, so the cache is as slow as it is without it. */
+static int wc_check = -1;
+static int wc_check_on(void) {
+    if (wc_check < 0) wc_check = getenv("HV_WC_CHECK") ? atoi(getenv("HV_WC_CHECK")) != 0 : 0;
+    return wc_check;
+}
+void hv_wc_check_set(int on) { wc_check = on != 0; }
+
+static void wc_check_hit(HvCpu *cpu, uint64_t va, HvAccess acc, int el, const HvWalk *cached) {
+    HvWalk real;
+    walk_begin(cpu, va);
+    walk_page_tables(cpu, va, acc, el, &real);
+    walk_end(cpu);
+    if (real.fsc == cached->fsc && real.pa == cached->pa && real.block_size == cached->block_size &&
+        real.attr == cached->attr && real.r == cached->r && real.w == cached->w && real.x == cached->x &&
+        real.level == cached->level)
+        return;
+    uint64_t n = __atomic_add_fetch(&hv_cpu_stats(cpu)->wc_check_bad, 1, __ATOMIC_RELAXED);
+    if (n > 16 && (n & 4095) != 0) return;
+    fprintf(stderr, "hengevm: walk cache check: cpu %u pc %llx %s va %llx: cache pa %llx size %llu rwx %u%u%u attr %02x; "
+                    "walk fsc %x pa %llx size %llu rwx %u%u%u attr %02x; ttbr0 %llx ttbr1 %llx (%llu bad)\n",
+            cpu->index, (unsigned long long)cpu->pc, acc == HV_ACC_EXEC ? "exec" : acc == HV_ACC_WRITE ? "write" : "read",
+            (unsigned long long)va, (unsigned long long)cached->pa, (unsigned long long)cached->block_size,
+            cached->r, cached->w, cached->x, cached->attr, real.fsc, (unsigned long long)real.pa,
+            (unsigned long long)real.block_size, real.r, real.w, real.x, real.attr,
+            (unsigned long long)cpu->ttbr0_el1, (unsigned long long)cpu->ttbr1_el1, (unsigned long long)n);
+}
+
 /* One lookup: the walk cache, else the tables (and an insert into the cache when the walk
    succeeded). Only a walk that reads the tables and inserts opens the window; a walk the cache
    answers inserts nothing and fills nothing, so it has no window to open (and no atomics on its
@@ -370,6 +404,7 @@ static void walk_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *o
         if (cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_hits += e != NULL, hv_cpu_stats(cpu)->wc_misses += e == NULL; /* hv_tlb_check_all calls walk_page_tables itself, so it never reaches here */
         if (e) {
             wc_hit(cpu, e, wc_va(cpu, va, acc), acc, el, out);
+            if (wc_check_on()) wc_check_hit(cpu, va, acc, el, out);
             return;
         }
         walk_begin(cpu, va);
@@ -1788,9 +1823,11 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
 }
 
 /* What the walk cache holds, for the guest's panic dump: whether it was even
-   answering (the gate, or a test's wc_armed), how many entries are live, and
-   the last hits' va/pa (wc_hit's ring). A panic whose dump shows no hits
-   exonerates the cache; one with hits names what it last answered. */
+   answering (the gate, or a test's wc_armed), how many entries are live, the
+   hits wc_check found stale (HV_WC_CHECK), and the last hits' va/pa (wc_hit's
+   ring). A panic whose dump shows no hits exonerates the cache; one with hits
+   names what it last answered, and a checked run names the stale answers it
+   found on the way, in the `walk cache check:` lines. */
 void hv_wc_dump(HvMachine *m) {
     if (!hv_wc_on || !m) return;
     for (uint32_t i = 0; i < m->ncpus; i++) {
@@ -1800,8 +1837,9 @@ void hv_wc_dump(HvMachine *m) {
         for (uint32_t s = 0; s < HV_WC_SETS; s++)
             for (int w = 0; w < HV_WC_WAYS; w++)
                 if (cpu->wc[s][w].tag) live++;
-        fprintf(stderr, "  wc cpu %u: gate %d armed %u, %u live of %u, clock %u\n", i, hv_wc_gate, cpu->wc_armed, live,
-                (unsigned)HV_WC_SETS * HV_WC_WAYS, cpu->wc_clock);
+        fprintf(stderr, "  wc cpu %u: gate %d armed %u, %u live of %u, clock %u, %llu bad checked\n", i, hv_wc_gate, cpu->wc_armed, live,
+                (unsigned)HV_WC_SETS * HV_WC_WAYS, cpu->wc_clock,
+                (unsigned long long)__atomic_load_n(&hv_cpu_stats(cpu)->wc_check_bad, __ATOMIC_RELAXED));
         for (int k = 0; k < 8; k++) { /* newest first, until the ring has an unused slot */
             uint32_t at = (cpu->wc_log_at - (uint32_t)k) & 7;
             if (!cpu->wc_log[at]) break;

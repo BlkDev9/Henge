@@ -50,6 +50,7 @@ struct HomeView: View {
     /// side of a swap are measured against it, never guessed.
     @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.deskTitleCollapsed) private var titleCollapsed
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
     /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
@@ -190,7 +191,7 @@ struct HomeView: View {
                     .id(Self.top)
                 }
                 .coordinateSpace(name: "page scroll")
-                .background(Desk.page)
+                .deskPage()
                 // A swap plays out over this page, in window space: the flying pictures
                 // sit above everything else on it, moving on their own rectangles.
                 .overlay(alignment: .topLeading) { switchOverlay }
@@ -286,9 +287,16 @@ struct HomeView: View {
                     .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
                 }
                 .buttonStyle(.plain)
+                // As the title pins, the version and commit blur out with it, so neither stands
+                // beside the pinned title on its own. A tap only answers while it is still read.
+                .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
+                .opacity(1 - titleCollapsed)
+                .allowsHitTesting(titleCollapsed < 0.5)
                 .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
             }
             JITBadge(ready: jitReady)
+                .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
+                .opacity(1 - titleCollapsed)
         }
         .padding(.leading, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
