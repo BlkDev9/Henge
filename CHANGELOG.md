@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The decoded picture is written into the guest's surface, so the wallpaper shows its colours
+- The hardware decoder's picture stayed on the host: every `Dbuf` answer and `dtil` lent the
+  guest's surface in its element's writable segments past the 4-byte status slot, and the device
+  never wrote there — so the guest's `x420` surface (the wallpaper's HEIC grid's tiles, and a
+  frame's buffer) held zeros, which the display read as plain green. The decoder engine now asks
+  the host's hardware decoder for `x420` output (10-bit two-plane 4:2:0; 8-bit BGRA is its
+  fallback, converted by the CPU), and the device writes the picture's planes into the lent
+  surface before the status returns: rows of 512 bytes (a frame's on 4 KB where its height is not
+  a multiple of 8), the luma plane at the surface's second 4 KB page, the chroma plane right after
+  the luma's rows, as the guest's VideoToolbox lays a buffer out from `Dpba`/`TDrs` (reims-vgpu's
+  measured layout). A tile writes its region (`,tco`, `,tcd`, `,obp`) at its place in the
+  surface. A surface lent too small leaves the picture on the host, and the log says which
+  (`devices/vtdec_decode.c`, `devices/vtdec_decode.h`, `devices/vtdec_wire.c`,
+  `devices/vtdec_wire.h`, `devices/vtdec.c`, `devices/vtdec.h`).
+- `tests/test_vtdec.c` checks the `x420` picture's halves and the surface layout (`check_layout`),
+  and `tests/test_devices.c` writes a synthetic picture and a tile's region into a lent surface's
+  segments and checks the bytes. Not yet booted in a guest: the next boot to the desktop with the
+  still wallpaper selected is what says whether the tiles show and the wallpaper is no longer
+  green.
+
 ### Tile sessions are answered (`HV_VTDEC_TILES`), so the still wallpaper's HEIC has a hardware path
 - The still wallpaper never went through the frame path: macOS 27's CMPhoto decodes a HEIC grid as
   a tile session (`dsts`, `dtil`, `TDem`), and the device answered `dsts` with

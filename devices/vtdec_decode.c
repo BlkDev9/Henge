@@ -126,9 +126,11 @@ static void decoded(void *refcon, void *source, OSStatus status, VTDecodeInfoFla
     pthread_mutex_unlock(&w->mu);
 }
 
-/* Makes the format description and the decoder session from ps, requiring the hardware
-   decoder: a stream the host has none for fails here rather than decoding in software. */
-static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size_t errlen) {
+/* Makes the format description and the decoder session from ps for pictures of `format`
+   (CoreVideo's pixel format), requiring the hardware decoder: a stream the host has none for
+   fails here rather than decoding in software. */
+static int make_session_format(VtStream *s, int codec, const PsSet *ps, int32_t format,
+                               char *err, size_t errlen) {
     const char *name = codec == HV_VTDEC_H264 ? "H.264" : "HEVC";
     drop_stream(s);
     const uint8_t *ptrs[3];
@@ -157,7 +159,6 @@ static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size
     }
     CFMutableDictionaryRef spec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
-    int32_t format = kCVPixelFormatType_32BGRA;
     CFNumberRef format_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &format);
     CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
@@ -189,6 +190,20 @@ static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size
     return 0;
 }
 
+/* Makes the decoder session for the guest's output buffer's format: x420 (10-bit two-plane
+   4:2:0), the picture copied into the guest's surface with no conversion. A host whose hardware
+   decoder gives no x420 picture falls back to 8-bit BGRA, which the copy converts into x420. */
+static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size_t errlen) {
+    char first[200] = "";
+    if (make_session_format(s, codec, ps, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, first,
+                            sizeof first) == 0)
+        return 0;
+    if (make_session_format(s, codec, ps, kCVPixelFormatType_32BGRA, err, errlen) == 0) return 0;
+    /* both failed: the first format's failure is the one that names why */
+    if (err && errlen && first[0]) snprintf(err, errlen, "%s", first);
+    return -1;
+}
+
 HvVtdecDecode *hv_vtdec_decode_new(void) {
     return calloc(1, sizeof(HvVtdecDecode));
 }
@@ -204,17 +219,119 @@ void hv_vtdec_decode_forget(HvVtdecDecode *d, int slot) {
     drop_stream(&d->s[slot]);
 }
 
-int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len, uint8_t *out,
-                          uint32_t width, uint32_t height, size_t row_bytes, char *err, size_t errlen) {
+size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height) {
+    size_t luma = (size_t)width * 2 * height;
+    size_t chroma = (size_t)((width + 1) / 2) * 4 * ((height + 1) / 2);
+    return luma + chroma;
+}
+
+/* Copies the x420 picture from the hardware decoder's pixel buffer `pb` into `out`'s planes,
+   each at its own tight pitch: the luma's `width` samples of 2 bytes, the chroma's ceil(width/2)
+   CbCr pairs of 2 bytes, at the pixel buffer's pitches. */
+static int copy_x420(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t width,
+                     uint32_t height, char *err, size_t errlen) {
+    if (!CVPixelBufferIsPlanar(pb)) return fail(err, errlen, "an x420 picture that is not planar");
+    for (int plane = 0; plane < 2; plane++) {
+        const char *name = plane ? "chroma" : "luma";
+        uint32_t w = plane ? (width + 1) / 2 : width, h = plane ? (height + 1) / 2 : height;
+        size_t unit = plane ? 4 : 2; /* bytes a pixel: a CbCr pair, or a 10-bit luma sample */
+        size_t pw = CVPixelBufferGetWidthOfPlane(pb, plane), ph = CVPixelBufferGetHeightOfPlane(pb, plane);
+        if (pw < w || ph < h)
+            return fail(err, errlen, "the %s plane is %zux%zu, not %ux%u", name, pw, ph, w, h);
+        const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
+        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
+        if (!src || stride < (size_t)w * unit)
+            return fail(err, errlen, "the %s plane has no rows of %zu bytes", name, (size_t)w * unit);
+        uint8_t *dst = plane ? out->chroma : out->luma;
+        size_t pitch = plane ? out->chroma_pitch : out->luma_pitch;
+        for (uint32_t y = 0; y < h; y++)
+            memcpy(dst + (size_t)y * pitch, src + (size_t)y * stride, (size_t)w * unit);
+    }
+    return 0;
+}
+
+/* 8-bit BGRA (full range) as BT.709 video-range 10-bit samples, in fixed point (1024 a unit):
+   luma in 64..940, and Cb and Cr in 64..960 with 512 neutral. */
+static unsigned bgra_y10(unsigned r, unsigned g, unsigned b) {
+    int v = (65536 + 748 * (int)r + 2516 * (int)g + 254 * (int)b) >> 10;
+    return (unsigned)(v < 64 ? 64 : v > 940 ? 940 : v);
+}
+
+static unsigned bgra_cb10(unsigned r, unsigned g, unsigned b) {
+    int v = 512 + ((1799 * (int)b - 412 * (int)r - 1387 * (int)g) >> 10);
+    return (unsigned)(v < 64 ? 64 : v > 960 ? 960 : v);
+}
+
+static unsigned bgra_cr10(unsigned r, unsigned g, unsigned b) {
+    int v = 512 + ((1799 * (int)r - 1634 * (int)g - 165 * (int)b) >> 10);
+    return (unsigned)(v < 64 ? 64 : v > 960 ? 960 : v);
+}
+
+static void put16(uint8_t *p, unsigned v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+/* Converts the 8-bit BGRA picture of the hardware decoder's pixel buffer `pb` (full range)
+   into `out`'s x420 planes: BT.709, video range, 10-bit, each chroma sample its 2x2 pixels'
+   average. The host's hardware decoder asked for x420, so this is its fallback where the host
+   gives none. */
+static int convert_bgra(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t width,
+                        uint32_t height, char *err, size_t errlen) {
+    const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    if (!src || stride < (size_t)width * 4)
+        return fail(err, errlen, "the BGRA picture has no rows of %zu bytes", (size_t)width * 4);
+    uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *row = src + (size_t)y * stride;
+        uint8_t *dst = out->luma + (size_t)y * out->luma_pitch;
+        for (uint32_t x = 0; x < width; x++) {
+            const uint8_t *px = row + (size_t)x * 4;
+            put16(dst + (size_t)x * 2, bgra_y10(px[2], px[1], px[0]));
+        }
+    }
+    for (uint32_t cy = 0; cy < ch; cy++) {
+        uint8_t *dst = out->chroma + (size_t)cy * out->chroma_pitch;
+        for (uint32_t cx = 0; cx < cw; cx++) {
+            unsigned r = 0, g = 0, b = 0, n = 0;
+            for (uint32_t dy = 0; dy < 2; dy++) {
+                uint32_t y = cy * 2 + dy;
+                if (y >= height) continue;
+                const uint8_t *row = src + (size_t)y * stride;
+                for (uint32_t dx = 0; dx < 2; dx++) {
+                    uint32_t x = cx * 2 + dx;
+                    if (x >= width) continue;
+                    const uint8_t *px = row + (size_t)x * 4;
+                    b += px[0], g += px[1], r += px[2], n++;
+                }
+            }
+            r = (r + n / 2) / n, g = (g + n / 2) / n, b = (b + n / 2) / n;
+            put16(dst + (size_t)cx * 4, bgra_cb10(r, g, b));
+            put16(dst + (size_t)cx * 4 + 2, bgra_cr10(r, g, b));
+        }
+    }
+    return 0;
+}
+
+int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
+                          uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
+                          char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (!d) return fail(err, errlen, "no decoder engine");
     if (slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return fail(err, errlen, "no decoder session at slot %d", slot);
     if (codec != HV_VTDEC_H264 && codec != HV_VTDEC_HEVC) return fail(err, errlen, "unknown codec %d", codec);
     if (!au || !len) return fail(err, errlen, "empty access unit");
-    if (!out) return fail(err, errlen, "no output buffer");
-    if ((uint64_t)row_bytes < (uint64_t)width * 4)
-        return fail(err, errlen, "a row of %zu bytes is shorter than %u BGRA pixels", row_bytes, width);
+    if (!picture || !out) return fail(err, errlen, "no output buffer");
+    if (!width || !height) return fail(err, errlen, "picture %ux%u is empty", width, height);
     if (width > 16384 || height > 16384) return fail(err, errlen, "picture %ux%u is too big", width, height);
+    memset(out, 0, sizeof *out);
+    out->luma = picture;
+    out->luma_pitch = (size_t)width * 2;
+    out->chroma = picture + (size_t)width * 2 * height;
+    out->chroma_pitch = (size_t)((width + 1) / 2) * 4;
+    out->width = width;
+    out->height = height;
 
     /* Split the access unit into its parameter sets and its NAL units for the sample buffer
        (each length-prefixed with 4 bytes, as the format description says). */
@@ -366,10 +483,10 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
                     (int)status, npic, first_type, n ? head : "-", tid);
     }
 
-    if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {
-        unsigned f = (unsigned)CVPixelBufferGetPixelFormatType(pb);
+    int32_t format = (int32_t)CVPixelBufferGetPixelFormatType(pb);
+    if (format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange && format != kCVPixelFormatType_32BGRA) {
         CVPixelBufferRelease(pb);
-        return fail(err, errlen, "picture is not BGRA (0x%x)", f);
+        return fail(err, errlen, "picture is 0x%x, not x420 or BGRA", (unsigned)format);
     }
     size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
     if (pw != width || ph != height) {
@@ -381,16 +498,10 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         CVPixelBufferRelease(pb);
         return fail(err, errlen, "locking the picture failed (%d)", (int)kr);
     }
-    const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
-    size_t stride = CVPixelBufferGetBytesPerRow(pb);
-    if (!src) {
-        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        CVPixelBufferRelease(pb);
-        return fail(err, errlen, "the picture has no base address");
-    }
-    for (uint32_t y = 0; y < height; y++)
-        memcpy(out + (size_t)y * row_bytes, src + (size_t)y * stride, (size_t)width * 4);
+    int r = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                ? copy_x420(pb, out, width, height, err, errlen)
+                : convert_bgra(pb, out, width, height, err, errlen);
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferRelease(pb);
-    return 0;
+    return r;
 }

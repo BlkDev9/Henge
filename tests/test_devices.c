@@ -8,6 +8,7 @@
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vmapple.h"
+#include "vtdec_wire.h"
 
 DECLARE_PROGRAM(p_timer_irq);
 DECLARE_PROGRAM(p_timer_poll);
@@ -1047,6 +1048,106 @@ static void test_virtio_vtdec(void) {
             check("vtdec skipped the subs atom and read the answer", d->answered, 2);
             check("vtdec took the answer's status as no error",
                   (int32_t)be32_val((const char *)ram(buf + 0x71000)), 0);
+        }
+
+        /* the guest's surface: the picture is written into the element's writable segments past
+           the 4-byte status slot, laid out as Dpba's attributes lay a buffer out (x420, rows on
+           512 bytes, the luma plane at 4096, the chroma plane right after the luma's rows) */
+        {
+            uint8_t pixels[32 * 2 * 16 + 16 * 4 * 8]; /* a 32x16 x420 picture, tight rows */
+            for (int i = 0; i < 32 * 16; i++) {
+                pixels[i * 2] = (uint8_t)(i * 7 + 3);
+                pixels[i * 2 + 1] = (uint8_t)(1 + (i >> 8));
+            }
+            for (int i = 0; i < 16 * 8; i++) {
+                pixels[32 * 2 * 16 + i * 4] = (uint8_t)(i * 5 + 1);
+                pixels[32 * 2 * 16 + i * 4 + 1] = (uint8_t)(2 + (i >> 7));
+                pixels[32 * 2 * 16 + i * 4 + 2] = (uint8_t)(i * 3 + 2);
+                pixels[32 * 2 * 16 + i * 4 + 3] = (uint8_t)(3 + (i >> 7));
+            }
+            HvVtdecPicture pic;
+            memset(&pic, 0, sizeof pic);
+            pic.luma = pixels, pic.luma_pitch = 32 * 2;
+            pic.chroma = pixels + 32 * 2 * 16, pic.chroma_pitch = 16 * 4;
+            pic.width = 32, pic.height = 16;
+            HvVtdecSurfaceLayout small, wide;
+            hv_vtdec_surface_layout(32, 16, hv_vtdec_frame_row_alignment(16), &small);
+            check("surface layout: rows of 512 bytes", small.pitch, 512);
+            check("surface layout: the luma plane at 4096", small.luma_at, 4096);
+            check("surface layout: the chroma plane after the luma's rows", small.chroma_at, 4096 + 512 * 16);
+            check("surface layout: 8 chroma rows", small.chroma_rows, 8);
+            check("surface layout: 16 KB of surface", small.length, 16384);
+            hv_vtdec_surface_layout(240, 135, hv_vtdec_frame_row_alignment(135), &wide);
+            check("surface layout: 135 rows on 4 KB", wide.pitch, 4096);
+            check("surface layout: 68 chroma rows", wide.chroma_rows, 68);
+            uint64_t surf = buf + 0x100000; /* the 4-byte slot, then the surface's runs */
+            memset(ram(surf), 0xee, 4);
+            memset(ram(surf + 0x1000), 0xee, 0x1000); /* the surface's first page */
+            memset(ram(surf + 0x5000), 0xee, 0x3000); /* then the rest, 12 KB */
+            memset(ram(surf + 0x8000), 0xee, 64);     /* a guard past the runs */
+            HvVirtqElem e;
+            memset(&e, 0, sizeof e);
+            e.head = 31;
+            e.nseg = 3;
+            e.seg[0] = (HvVirtqSeg){surf, 4, 1};               /* the status slot */
+            e.seg[1] = (HvVirtqSeg){surf + 0x1000, 0x1000, 1}; /* the surface's first page */
+            e.seg[2] = (HvVirtqSeg){surf + 0x5000, 0x3000, 1}; /* then the rest, 12 KB */
+            check("a picture is written into the lent surface",
+                  hv_vtdec_write_surface(&d->vio, &e, &pic, &small, NULL, 0), 1);
+            check("the status slot stays as it was", ram(surf)[0], 0xee);
+            int wrong = 0;
+            for (uint64_t at = 0; at < 16384; at++) {
+                uint8_t want = 0xee;
+                if (at >= 4096 && at < 4096 + 512 * 16) {
+                    uint64_t row = (at - 4096) / 512, col = (at - 4096) % 512;
+                    if (col < 32 * 2) want = pixels[row * 32 * 2 + col];
+                } else if (at >= small.chroma_at && at < small.chroma_at + 512 * 8) {
+                    uint64_t row = (at - small.chroma_at) / 512, col = (at - small.chroma_at) % 512;
+                    if (col < 16 * 4) want = pixels[32 * 2 * 16 + row * 16 * 4 + col];
+                }
+                uint8_t got = at < 4096 ? ram(surf + 0x1000)[at] : ram(surf + 0x5000)[at - 4096];
+                if (got != want) wrong++;
+            }
+            check("the surface carries the picture, its padding and first page untouched", wrong, 0);
+            check("nothing is written past the surface's runs", ram(surf + 0x8000)[0], 0xee);
+            /* a tile's region: 16x8 samples at (8, 8) in the surface, its chroma 8x4 pairs at
+               (4, 4) */
+            memset(ram(surf), 0xee, 4);
+            memset(ram(surf + 0x1000), 0xee, 0x1000);
+            memset(ram(surf + 0x5000), 0xee, 0x3000);
+            HvVtdecRegion region = {0, 0, 16, 8, 8, 8};
+            check("a tile's region is written into the surface",
+                  hv_vtdec_write_surface(&d->vio, &e, &pic, &small, &region, 0), 1);
+            wrong = 0;
+            for (uint64_t at = 0; at < 16384; at++) {
+                uint8_t want = 0xee;
+                if (at >= 4096 && at < 4096 + 512 * 16) {
+                    uint64_t row = (at - 4096) / 512, col = (at - 4096) % 512;
+                    if (row >= 8 && row < 16 && col >= 16 && col < 48)
+                        want = pixels[(row - 8) * 64 + (col - 16)];
+                } else if (at >= small.chroma_at && at < small.chroma_at + 512 * 8) {
+                    uint64_t row = (at - small.chroma_at) / 512, col = (at - small.chroma_at) % 512;
+                    if (row >= 4 && row < 8 && col >= 16 && col < 48)
+                        want = pixels[32 * 2 * 16 + (row - 4) * 64 + (col - 16)];
+                }
+                uint8_t got = at < 4096 ? ram(surf + 0x1000)[at] : ram(surf + 0x5000)[at - 4096];
+                if (got != want) wrong++;
+            }
+            check("the tile's region writes only its part of the picture", wrong, 0);
+            /* a surface too small for the picture: nothing is written, and 0 is answered */
+            e.nseg = 2;
+            e.seg[1].len = 0x1000;
+            memset(ram(surf + 0x1000), 0xee, 0x1000);
+            check("a surface too small for the picture is not written",
+                  hv_vtdec_write_surface(&d->vio, &e, &pic, &small, NULL, 0), 0);
+            wrong = 0;
+            for (int i = 0; i < 0x1000; i++)
+                if (ram(surf + 0x1000)[i] != 0xee) wrong++;
+            check("nothing is written into the small surface", wrong, 0);
+            /* no surface lent: only the 4-byte slot */
+            e.nseg = 1;
+            check("no surface lent: not written",
+                  hv_vtdec_write_surface(&d->vio, &e, &pic, &small, NULL, 0), 0);
         }
     }
 }

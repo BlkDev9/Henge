@@ -19,17 +19,18 @@
    offers on queue 1 (each about 16 KiB) without kicking — the host reads that queue whenever it
    has something to send, as Apple's does. A reply waits in the outbox while the guest has offered
    no receive buffer (a request's element is answered at once, so the guest's send never stalls on
-   it). The device never writes guest memory outside that 4-byte slot: where a lent surface really
-   is is what the log has to settle before a decode may be written into one.
+   it). A message that lends the guest's surface (a `Dbuf` answer, a `dtil`) carries it in the
+   element's writable segments past the 4-byte slot: the decoded picture is written there, as the
+   guest's VideoToolbox lays a buffer out from the attributes `Dpba` (a frame) or `TDrs` (a tile)
+   asked for, and the element is completed once it is.
 
    HV_VTDEC (Engine settings, on) creates the device: a virtio device with Apple's PCI ID. While it
    runs, the guest's VideoToolbox decodes through it: a create of a codec the host's hardware decoder
    takes opens a session, its format description is accepted, each frame is decoded with the host's
-   hardware decoder (devices/vtdec_decode.c) and emitted (`Demt`): the picture stays on the host, as
-   the guest's buffer has no address on the wire yet, so no guest memory is written, and a frame that
-   fails (or a create of a codec the host has no hardware decoder for, refused in its `,err`) fails
-   (`Demt` with kVTVideoDecoderBadDataErr) with its buffer given back (`Dfub`). Only with the device
-   off does the guest keep its software path.
+   hardware decoder (devices/vtdec_decode.c), written into the guest's surface the frame's buffer
+   was lent in and emitted (`Demt`), and a frame that fails (or a create of a codec the host has no
+   hardware decoder for, refused in its `,err`) fails (`Demt` with kVTVideoDecoderBadDataErr) with
+   its buffer given back (`Dfub`). Only with the device off does the guest keep its software path.
 
    HV_VTDEC_LOG logs every device config read and write, every queue notification, each message
    offered with its parameters, each answer and each reply's delivery, the first 1000 lines.
@@ -119,6 +120,10 @@ typedef struct HvVtdec {
     uint32_t frag_len, frag_cap;
     /* host decoder engine, one for both codecs (devices/vtdec_decode.c) */
     void *decode; /* HvVtdecDecode *, kept as void * so the header needs no include */
+    /* the element whose message is being answered (devices/vtdec.c's handle_message): its
+       writable segments past the 4-byte slot are the surface the guest lent with it, where a
+       picture is written; NULL where none is (the tests' calls, a message that lent none) */
+    HvVirtqElem *elem;
     /* sessions the guest has opened, by 16-byte UUID */
     HvVtdecSession sessions[HV_VTDEC_MAX_SESSIONS];
     uint64_t decoded, decode_failed; /* frames the host's hardware decoder returned, and frames it failed */

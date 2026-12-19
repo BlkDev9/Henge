@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "vtdec.h"
+#include "vtdec_decode.h"
 #include "vtdec_plist.h"
 
 /* The vtpv wire protocol, as reims-vgpu's reims-vgpu-video lays it out (its paravirt module:
@@ -228,6 +229,33 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
 /* Dpba: the attributes the guest's output buffers are to have, for the stream's size. */
 uint32_t hv_vtdec_build_dpba(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid,
                              uint32_t fourcc, uint32_t width, uint32_t height);
+/* The row alignment Dpba asks of a frame's output buffer: 512 bytes where the picture's height
+   is a multiple of 8 (its rows then fill pages at that alignment), else 4 KB. */
+uint32_t hv_vtdec_frame_row_alignment(uint32_t height);
+/* Where the guest's output buffer of `width` by `height` x420 pictures lies, as the guest's
+   VideoToolbox lays one out from the attributes asked (Dpba's for a frame, TDrs's for a tile):
+   the luma plane's and chroma plane's first bytes, the pitch of their rows, the chroma plane's
+   rows and the buffer's bytes. */
+typedef struct HvVtdecSurfaceLayout {
+    uint32_t width, height, chroma_rows;
+    uint64_t luma_at, chroma_at, pitch, length;
+} HvVtdecSurfaceLayout;
+void hv_vtdec_surface_layout(uint32_t width, uint32_t height, uint32_t row_alignment,
+                              HvVtdecSurfaceLayout *layout);
+/* A part of a picture a tile lands: `width` by `height` luma samples of the picture from
+   (source_x, source_y) land at (x, y) in the surface (`,tco`, `,tcd` and `,obp`). */
+typedef struct HvVtdecRegion {
+    uint32_t source_x, source_y, width, height, x, y;
+} HvVtdecRegion;
+/* Writes `pic`'s planes into the guest's surface the element of the message being answered
+   lent: its writable segments past the 4-byte status slot, laid out as `layout` says, as the
+   picture is (x420). With `region`, only that part of the picture is written, at its place in
+   the surface (a tile); NULL writes the whole picture, which must be the surface's size.
+   Returns 1 when written, 0 when the message lent no surface or one too small (the picture
+   then stays on the host). */
+int hv_vtdec_write_surface(HvVirtio *v, const HvVirtqElem *e, const HvVtdecPicture *pic,
+                            const HvVtdecSurfaceLayout *layout, const HvVtdecRegion *region,
+                            int log);
 /* TDrs: a tile session's output buffer attributes (`,cba`: the format and the alignments) and
    the tiles it decodes (`,trd`: Apple's hardware decoder's measured limits). One message, built
    into buf; its length, or 0 when it does not fit. */

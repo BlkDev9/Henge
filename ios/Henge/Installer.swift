@@ -437,15 +437,10 @@ final class Installer: NSObject, ObservableObject {
         grace = .invalid
     }
 
-    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskGiB: Int,
-               softwareCompatibility: Bool = false) {
+    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskGiB: Int) {
         guard !busy else { return }
         guard Self.supportedDiskGiB.contains(diskGiB) else {
             phase = .failed("Unsupported disk size. Choose 64, 128, 256 or 512 GiB.")
-            return
-        }
-        guard !softwareCompatibility || release.supportsSoftwareCompatibility else {
-            phase = .failed("Apple Account compatibility has not been verified for this macOS build.")
             return
         }
         phase = .checking
@@ -465,7 +460,7 @@ final class Installer: NSObject, ObservableObject {
                 try checkImage(ipsw, release.name)
                 phase = .preparing
                 var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskGiB: diskGiB,
-                                      identity: softwareCompatibility ? SoftwareIdentity.make() : nil)
+                                      identity: SoftwareIdentity.make())
                 mac.osName = release.name
                 made = mac
                 phase = .installing

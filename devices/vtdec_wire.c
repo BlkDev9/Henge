@@ -491,12 +491,132 @@ uint32_t hv_vtdec_build_tdem(uint8_t *buf, uint32_t cap, const uint8_t *session_
     return at;
 }
 
-/* Dpba: the attributes the guest's buffers are to have. The format is the one the guest's own
-   software decoder lands the stream in — `x420`, two planes, for 8-bit 4:2:0 — because the host
-   writes BGRA and a two-plane buffer stays what the guest's windows expect. IOSurfaceProperties
-   asks for IOSurface backing, which the guest's kext has to resolve to pages before a `Dbuf` reply
-   can carry them; the alignments are Apple's measured ones (reims-vgpu's output_row_alignment):
-   512-byte rows and 4 KB planes for a picture whose height is a multiple of 8. */
+/* --- where the guest's output buffer is --- */
+
+/* Rounds `v` up to a multiple of `a` (a power of two). */
+static uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+uint32_t hv_vtdec_frame_row_alignment(uint32_t height) {
+    return height % 8 == 0 ? 512 : 4096;
+}
+
+/* The row alignment keeps the rows of a whole picture a multiple of a page where its height is
+   a multiple of 8 at 512 bytes, and 4 KB does for every height: the rows Dpba asks. The luma
+   plane starts the buffer's second page (4 KB), the chroma plane right after the luma's rows,
+   and the buffer's bytes are rounded up to a page. Measured in an arm64 macOS 26 guest
+   (reims-vgpu's `paravirt` module: `output_row_alignment` and its `lent_planes`). */
+void hv_vtdec_surface_layout(uint32_t width, uint32_t height, uint32_t row_alignment,
+                              HvVtdecSurfaceLayout *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    uint64_t row = row_alignment ? row_alignment : 4096;
+    out->width = width;
+    out->height = height;
+    out->pitch = round_up((uint64_t)width * 2, row);
+    out->luma_at = 4096;
+    out->chroma_at = out->luma_at + round_up(out->pitch * height, 4096);
+    out->chroma_rows = (height + 1) / 2;
+    out->length = round_up(out->chroma_at + out->pitch * out->chroma_rows, 4096);
+}
+
+/* A tile's region: 1 when its `,tco`, `,tcd` and `,obp` read as one (even source origin, the
+   output point on the 8-pixel alignment, not empty), as reims-vgpu's tile_region takes it; 0
+   when they do not. */
+static int tile_region(const int32_t origin[2], const int32_t size[2], const int32_t at[2],
+                        HvVtdecRegion *out) {
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < 2; i++)
+        if (origin[i] < 0 || size[i] <= 0 || at[i] < 0) return 0;
+    if (((origin[0] | origin[1]) & 1) || (at[0] & 7) || (at[1] & 7)) return 0;
+    out->source_x = (uint32_t)origin[0], out->source_y = (uint32_t)origin[1];
+    out->width = (uint32_t)size[0], out->height = (uint32_t)size[1];
+    out->x = (uint32_t)at[0], out->y = (uint32_t)at[1];
+    return 1;
+}
+
+/* Writes `pic`'s planes into the surface the guest lent with the message's element: the
+   element's writable segments past the 4-byte status slot, in the order the surface's bytes
+   lie in them. Each row is one hv_virtq_write, so the surface's runs may be split anywhere.
+   Nothing past layout->length is written; a plane's rows past what the surface holds stop the
+   write (0). */
+int hv_vtdec_write_surface(HvVirtio *v, const HvVirtqElem *e, const HvVtdecPicture *pic,
+                            const HvVtdecSurfaceLayout *layout, const HvVtdecRegion *region,
+                            int log) {
+    if (!v || !e || !pic || !layout) return 0;
+    uint32_t writable = hv_virtq_writable(e);
+    uint64_t lent = writable > 4 ? (uint64_t)writable - 4 : 0;
+    if (!lent) {
+        static int said;
+        if (log && said++ < 4)
+            fprintf(stderr, "vtdec: no surface came lent with it (%u writable bytes, none past the slot)\n",
+                    writable);
+        return 0;
+    }
+    uint32_t sx = region ? region->source_x : 0, sy = region ? region->source_y : 0;
+    uint32_t dx = region ? region->x : 0, dy = region ? region->y : 0;
+    uint32_t w = region ? region->width : pic->width, h = region ? region->height : pic->height;
+    const char *why = NULL;
+    if (!w || !h) why = "an empty region";
+    else if (sx > pic->width || sy > pic->height || w > pic->width - sx || h > pic->height - sy)
+        why = "a region past the picture";
+    else if (dx > layout->width || dy > layout->height || w > layout->width - dx || h > layout->height - dy)
+        why = "a region past the surface";
+    else if (region && ((sx | sy | dx | dy) & 1)) why = "a region off the chroma pairs";
+    if (why) {
+        static int said;
+        if (log && said++ < 4)
+            fprintf(stderr, "vtdec: a %ux%u picture is not written into the guest's %ux%u surface: %s\n",
+                    pic->width, pic->height, layout->width, layout->height, why);
+        return 0;
+    }
+    for (int p = 0; p < 2; p++) {
+        const char *name = p ? "chroma" : "luma";
+        uint32_t px = p ? sx / 2 : sx, py = p ? sy / 2 : sy;
+        uint32_t ox = p ? dx / 2 : dx, oy = p ? dy / 2 : dy;
+        uint32_t cols = p ? (w + 1) / 2 : w, rows = p ? (h + 1) / 2 : h;
+        uint32_t unit = p ? 4 : 2; /* bytes a pixel: a CbCr pair, or a 10-bit luma sample */
+        uint32_t pic_cols = p ? (pic->width + 1) / 2 : pic->width;
+        uint32_t pic_rows = p ? (pic->height + 1) / 2 : pic->height;
+        const uint8_t *src = p ? pic->chroma : pic->luma;
+        size_t src_pitch = p ? pic->chroma_pitch : pic->luma_pitch;
+        uint64_t plane = p ? layout->chroma_at : layout->luma_at;
+        if (px > pic_cols || py > pic_rows || cols > pic_cols - px || rows > pic_rows - py) {
+            static int said;
+            if (log && said++ < 4)
+                fprintf(stderr, "vtdec: the picture's %s plane has no %ux%u region at (%u, %u)\n", name,
+                        cols, rows, px, py);
+            return 0;
+        }
+        for (uint32_t r = 0; r < rows; r++) {
+            uint64_t at = plane + (uint64_t)(oy + r) * layout->pitch + (uint64_t)ox * unit;
+            uint32_t bytes = cols * unit;
+            if (at + bytes > lent) {
+                static int said;
+                if (log && said++ < 4)
+                    fprintf(stderr, "vtdec: the lent surface of %llu bytes is short of its %s row %u at %llu (%u bytes)\n",
+                            (unsigned long long)lent, name, r, (unsigned long long)at, bytes);
+                return 0;
+            }
+            if (hv_virtq_write(v, e, (uint32_t)(4 + at), src + (size_t)(py + r) * src_pitch + (size_t)px * unit,
+                               bytes) != bytes) {
+                static int said;
+                if (log && said++ < 4)
+                    fprintf(stderr, "vtdec: %u bytes at %llu of the lent surface are not written (%s row %u)\n", bytes,
+                            (unsigned long long)at, name, r);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Dpba: the attributes the guest's buffers are to have. The format is the one the host's
+   decoder gives its picture in — `x420`, two planes, 10-bit 4:2:0 — so the picture is copied
+   into the guest's surface with no conversion, and the two-plane format is what the guest's
+   windows expect. IOSurfaceProperties asks for IOSurface backing, which the guest's kext has to
+   resolve to pages before a `Dbuf` reply can carry them; the alignments are Apple's measured
+   ones (reims-vgpu's output_row_alignment): 512-byte rows and 4 KB planes for a picture whose
+   height is a multiple of 8. */
 uint32_t hv_vtdec_build_dpba(uint8_t *buf, uint32_t cap, const uint8_t *session_uuid, uint32_t fourcc,
                              uint32_t width, uint32_t height) {
     if (!buf || cap < VT_HEADER_SIZE || !session_uuid) return 0;
@@ -511,7 +631,7 @@ uint32_t hv_vtdec_build_dpba(uint8_t *buf, uint32_t cap, const uint8_t *session_
         {"Width", hv_p_int((int64_t)width)},
         {"Height", hv_p_int((int64_t)height)},
         {"IOSurfaceProperties", surface_dict},
-        {"BytesPerRowAlignment", hv_p_int(height % 8 == 0 ? 512 : 4096)},
+        {"BytesPerRowAlignment", hv_p_int((int64_t)hv_vtdec_frame_row_alignment(height))},
         {"PlaneAlignment", hv_p_int(4096)},
     };
     HvPVal *attrs = hv_p_dict(attr, 6);
@@ -1157,10 +1277,13 @@ static int answer_dsts(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 }
 
 /* dtil: one tile of a tile session: the sample buffer decodes with the host's hardware decoder
-   into a picture of the stream's size, and is emitted (TDem with the buffer's UUID and its
-   status). The picture stays on the host for now, as a frame's does: the output surface's
-   address is not on the wire yet. The reply says noErr with `,inf` 0, as the reference host's
-   does; the host's own TDem request is what reaches the pending outbox. */
+   into a picture of the stream's size, its region (`,tco`, `,tcd` and `,obp`) is written into
+   the guest's surface the tile lent with the message (the element's writable segments past the
+   4-byte slot, laid out as TDrs's attributes lay it out: x420, rows on 512 bytes and planes on
+   4 KB pages), and it is emitted (TDem with the buffer's UUID and its status). A tile the
+   guest lent no surface for, or one too small, stays on the host. The reply says noErr with
+   `,inf` 0, as the reference host's does; the host's own TDem request is what reaches the
+   pending outbox. */
 static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
                        int32_t *status, uint8_t *out, uint32_t cap, uint32_t *out_len) {
     int si = hv_vtdec_session_find(d, m->uuid);
@@ -1182,6 +1305,21 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     (void)hv_vtdec_msg_s64(m, VT_K_TIL, &tile);
     uint8_t buf_uuid[16];
     int has_uuid = hv_vtdec_msg_uuid(m, VT_K_UIU, buf_uuid) == 1;
+    /* the tile's region: 0 when the message names none (no `,tcd`: the whole picture), 1 when
+       its `,tco`, `,tcd` and `,obp` read (a point or origin left out is (0, 0), as reims-vgpu
+       takes it), -1 when they do not */
+    int have_region = 0;
+    HvVtdecRegion region;
+    memset(&region, 0, sizeof region);
+    {
+        int32_t origin[2] = {0, 0}, size[2] = {0, 0}, at[2] = {0, 0};
+        int r0 = hv_vtdec_msg_pair(m, VT_K_TCO, VT_T_32P, &origin[0], &origin[1]);
+        int r1 = hv_vtdec_msg_pair(m, VT_K_TCD, VT_T_32S, &size[0], &size[1]);
+        int r2 = hv_vtdec_msg_pair(m, VT_K_OBP, VT_T_32P, &at[0], &at[1]);
+        if (r0 < 0 || r1 < 0 || r2 < 0) have_region = -1;
+        else if (r1 == 0) have_region = 0;
+        else have_region = tile_region(origin, size, at, &region) ? 1 : -1;
+    }
     HvVtdecSession *s = &d->sessions[si];
     int32_t terr = HV_VTDEC_VIDEO_DECODER_BAD_DATA;
     int picture = 0;
@@ -1204,36 +1342,54 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
         if (!au_len) {
             hv_vtdec_log(d, "a tile fails: no access unit (sample buffer %u bytes)", sbf_len);
             d->decode_failed++;
-        } else if (!w || !h || (uint64_t)w * h * 4 > (256u << 20)) {
+        } else if (!w || !h || w > 16384 || h > 16384) {
             hv_vtdec_log(d, "a tile fails: the stream's %ux%u picture is out of range", w, h);
             d->decode_failed++;
         } else {
-            uint8_t *pic = malloc((size_t)w * h * 4);
-            if (!pic) {
+            uint8_t *pixels = malloc(hv_vtdec_picture_bytes(w, h));
+            if (!pixels) {
                 hv_vtdec_log(d, "a tile fails: out of memory for a %ux%u picture", w, h);
                 d->decode_failed++;
             } else {
+                HvVtdecPicture pic;
                 char derr[200] = "";
-                if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, s->codec, au, au_len, pic,
-                                           w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
+                if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, s->codec, au, au_len, pixels,
+                                           w, h, &pic, derr, sizeof derr) != 0) {
                     hv_vtdec_log(d, "a tile fails: %s", derr);
                     d->decode_failed++;
                 } else {
                     picture = 1;
                     d->decoded++;
+                    int written = 0;
+                    if (!d->probe && d->elem) {
+                        HvVtdecSurfaceLayout layout;
+                        hv_vtdec_surface_layout(w, h, 512, &layout); /* TDrs's rows: 512 bytes */
+                        HvVtdecRegion whole;
+                        memset(&whole, 0, sizeof whole);
+                        whole.width = w, whole.height = h;
+                        const HvVtdecRegion *where =
+                            have_region == 0 ? &whole : have_region == 1 ? &region : NULL;
+                        if (where)
+                            written = hv_vtdec_write_surface(&d->vio, d->elem, &pic, &layout, where, d->log);
+                        else
+                            hv_vtdec_log(d, "a tile is not written into the guest's surface: its region of the "
+                                            "message does not read");
+                    }
                     uint32_t lit = 0, n = 0;
                     unsigned long long sum = 0;
                     for (size_t i = 0; i < (size_t)w * h; i += 101) {
-                        const uint8_t *px = pic + i * 4;
-                        if (px[0] | px[1] | px[2]) lit++;
-                        sum += (unsigned long long)px[0] + px[1] + px[2];
+                        const uint16_t y = (uint16_t)(pixels[i * 2] | pixels[i * 2 + 1] << 8);
+                        if (y > 64) lit++;
+                        sum += y;
                         n++;
                     }
                     hv_vtdec_log(d, "decoded a %ux%u tile from %u bytes of access unit: %u of %u sampled "
-                                    "pixels lit, sum %llu; the picture stays on the host",
-                                 w, h, au_len, lit, n, sum);
+                                    "luma samples lit, sum %llu; %s",
+                                 w, h, au_len, lit, n, sum,
+                                 written ? "the picture is written into the guest's surface"
+                                         : "the picture stays on the host");
                 }
-                free(pic);
+                free(pixels);
             }
         }
         free(au);
@@ -1582,11 +1738,11 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         int64_t frame = d->sessions[si].frame_id;
         uint32_t info = d->sessions[si].info_flags;
         /* The frame's picture: the host's hardware decoder (devices/vtdec_decode.c) decodes the
-           sample buffer the frame carried into a picture of its own. The guest's buffer has no
-           address on the wire (the Dbuf answer's `subs` atom names the surface by a word of its
-           own — 294 in the run that first lent one — not by where it is), so nothing is written
-           into guest memory yet: the picture stays on the host. A picture the decoder returned
-           is the frame's: it is emitted into the guest's buffer (Demt with no error and the
+           sample buffer the frame carried into the guest's output buffer's format (x420), and it
+           is written into the surface the guest lent with this answer: the element's writable
+           segments past the 4-byte slot, laid out as Dpba's attributes lay a buffer out (the
+           guest's VideoToolbox makes the buffer from them). A picture the decoder returned is
+           the frame's: it is emitted into the guest's buffer (Demt with no error and the
            buffer's UUID; the buffer is the frame's now, so nothing is given back). A frame the
            decoder fails, or no buffer the guest lent, fails (Demt with kVTVideoDecoderBadDataErr,
            which the guest shows as nothing rather than as a stale frame) and its buffer is named
@@ -1603,38 +1759,48 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                                 "format description %u bytes)",
                              d->sessions[si].sbf_len, sdat, d->sessions[si].fd_len);
                 d->decode_failed++;
-            } else if (!w || !h || (uint64_t)w * h * 4 > (256u << 20)) {
+            } else if (!w || !h || w > 16384 || h > 16384) {
                 hv_vtdec_log(d, "the frame fails: the stream's %ux%u picture is out of range", w, h);
                 d->decode_failed++;
             } else {
-                uint8_t *pic = malloc((size_t)w * h * 4);
-                if (!pic) {
+                uint8_t *pixels = malloc(hv_vtdec_picture_bytes(w, h));
+                if (!pixels) {
                     hv_vtdec_log(d, "the frame fails: out of memory for a %ux%u picture", w, h);
                     d->decode_failed++;
                 } else {
+                    HvVtdecPicture pic;
                     char derr[200] = "";
                     if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
-                                               pic, w, h, (size_t)w * 4, derr, sizeof derr) != 0) {
+                                               pixels, w, h, &pic, derr, sizeof derr) != 0) {
                         hv_vtdec_log(d, "the frame fails: %s", derr);
                         d->decode_failed++;
                     } else {
                         picture = 1;
                         d->decoded++;
-                        /* a picture out of the hardware decoder: its pixels counted (every 101st),
-                           so the log says whether the stream came out — a blank one reads 0 lit */
+                        int written = 0;
+                        if (!d->probe && d->elem) {
+                            HvVtdecSurfaceLayout layout;
+                            hv_vtdec_surface_layout(w, h, hv_vtdec_frame_row_alignment(h), &layout);
+                            written = hv_vtdec_write_surface(&d->vio, d->elem, &pic, &layout, NULL, d->log);
+                        }
+                        /* a picture out of the hardware decoder: its luma samples counted (every
+                           101st), so the log says whether the stream came out — a blank one reads
+                           0 lit */
                         uint32_t lit = 0, n = 0;
                         unsigned long long sum = 0;
                         for (size_t i = 0; i < (size_t)w * h; i += 101) {
-                            const uint8_t *px = pic + i * 4;
-                            if (px[0] | px[1] | px[2]) lit++;
-                            sum += (unsigned long long)px[0] + px[1] + px[2];
+                            const uint16_t y = (uint16_t)(pixels[i * 2] | pixels[i * 2 + 1] << 8);
+                            if (y > 64) lit++;
+                            sum += y;
                             n++;
                         }
                         hv_vtdec_log(d, "decoded a %ux%u frame from %u bytes of access unit: %u of %u "
-                                        "sampled pixels lit, sum %llu; the picture stays on the host",
-                                     w, h, au_len, lit, n, sum);
+                                        "sampled luma samples lit, sum %llu; %s",
+                                     w, h, au_len, lit, n, sum,
+                                     written ? "the picture is written into the guest's surface"
+                                             : "the picture stays on the host");
                     }
-                    free(pic);
+                    free(pixels);
                 }
             }
             free(au);

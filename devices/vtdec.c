@@ -263,6 +263,7 @@ static void note_answer(HvVtdec *d, uint32_t type, uint64_t reply_id, int32_t st
 static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg, uint32_t len,
                            int log) {
     HvVirtio *v = &d->vio;
+    d->elem = e; /* the answer's picture lands in the surface the message lent (the element's writable segments) */
     int32_t status = HV_VTDEC_NO_ERROR;
     uint8_t reply[16384];
     uint32_t rlen = 0;
@@ -332,6 +333,7 @@ static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg
         d->replies++;
         out_push(d, reply, rlen);
     }
+    d->elem = NULL;
 }
 
 /* How many bytes of a message come after its header atom: what a fragment contributes to the
