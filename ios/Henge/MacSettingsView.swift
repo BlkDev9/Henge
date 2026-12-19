@@ -163,8 +163,8 @@ struct MacSettingsView: View {
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 // The SMBIOS identity the guest reports, in this same card: each field shows what
                 // the Mac will report (the value changed here, or the one its machine identifier
-                // makes) and takes an edit, cut to the engine's own slot. Label on the left, the
-                // text box on the right, with a hairline between rows; the buttons sit below.
+                // makes) and takes an edit, cut to the engine's own slot. Label above, the full
+                // width text box below, with a hairline between rows; the buttons sit below.
                 VStack(spacing: 0) {
                     identityField("Serial", mac.serial, generated.serial, limit: 12) { mac.serial = $0 }
                     divider
@@ -191,13 +191,14 @@ struct MacSettingsView: View {
         }
     }
 
-    /// One SMBIOS field of the About This Mac card: its label on the left and the value the Mac
-    /// reports (the change, or the generated value) in a text box on the right. Edited into
+    /// One SMBIOS field of the About This Mac card: its label above, and the value the Mac
+    /// reports (the change, or the generated value) in a full-width text box below, filled a
+    /// little lighter than the card so it reads as a box without an outline. Edited into
     /// `change` and cut to the engine's slot `limit`, typed as the Mac reports it (upper case)
     /// and saved with the keyboard dismissed, as the Name field is.
     private func identityField(_ title: String, _ change: String?, _ generated: String, limit: Int,
                                 _ set: @escaping (String?) -> Void) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.system(size: 15, weight: .semibold))
             TextField(title, text: Binding(get: { change ?? generated }, set: { text in
                 let cut = String(text.prefix(limit)).uppercased()
@@ -206,9 +207,11 @@ struct MacSettingsView: View {
             }))
             .font(.system(size: 16)).autocorrectionDisabled().textInputAutocapitalization(.characters)
             .submitLabel(.done).onSubmit(save)
-            .textFieldStyle(.roundedBorder)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Desk.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity)
         }
         .padding(.vertical, 8)
     }
@@ -230,7 +233,7 @@ struct MacSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 Toggle(isOn: displayIdentityOn) {
-                    Text("Display identity (tall menu bar)").font(.system(size: 16))
+                    Text("Display identity").font(.system(size: 16))
                 }
                 Text(displayIdentityReport)
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -446,7 +449,7 @@ struct MacSettingsView: View {
     private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
     /// What the card says: short, and what the choices do.
     private var identitySummary: String {
-        "This \(Device.name) reports its own name and chip. A model reports that Mac and the chip it ships with. Set before the first start."
+        "A model reports that Mac instead of this \(Device.name). Set before the first start."
     }
 
     /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three

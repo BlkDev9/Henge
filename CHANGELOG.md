@@ -294,14 +294,14 @@ Every change keeps its original author in the git history.
   objects of the three files compile. Not run on the iPad: the next log's failed frames are what
   say whether frames sent ahead were the failure.
 
-### A Mac's start and close fade without a blur, and the zoom runs faster on eases
-- The start and close blurred the picture into black in dark mode and blurred the session as it
-  came and went: the zoom's picture carried a 20-point blur, and the session's swap transition
-  (`MacSwapBlur`) a 16-point one — each smeared the picture in its last frames rather than
-  fading it. Both are plain fades now (`MacSwapFade`, no blur), and the whole flight is slicker
-  and faster on eases: the zoom 0.5 s → 0.32 s, the page's fade 0.12 s later → 0.08 s, the wash
-  0.25 s → 0.18 s, and the bounce is `.easeOut` (0.12 s give, 0.22 s rise) instead of springs
-  (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
+### The zoom is faster and on eases, the wash fades in earlier, and the blur sits inside the picture
+- The start and close are slicker and faster on eases: the zoom 0.5 s → 0.32 s, the page's fade
+  0.12 s later → 0.08 s, the bounce `.easeOut` (0.12 s give, 0.22 s rise) instead of springs,
+  and the wash fades in earlier, 0.02 s into the zoom (0.30 s, was 0.18 s from 0.14 s in) — the
+  preview fades out sooner, and the black is opaque as the flight ends. The session's swap
+  transition is a plain fade (`MacSwapBlur` → `MacSwapFade`, no blur), and the zoom's picture
+  blurs again in dark mode — clipped to the picture's own edge, so the bezel stays a sharp frame
+  round a dissolving picture (`ios/Henge/HengeApp.swift`, `ios/Henge/Theme.swift`).
 
 ### The loupe sits right over the keyboard until the Touch Bar arrives, and its picture is one whole frame
 - The typing loupe reserved the Touch Bar's strip height whenever the Touch Bar switch was on, so on a Mac that never draws the bar (or before it arrives) the loupe floated a strip too high above the keyboard. It now reserves that place only once the guest's Touch Bar is actually present — the Mac's helper has answered the ask (`hv_share_touchbar_ready` in `host/share.c`) or the first strip frame is back — and moves up with the strip's height when the bar comes in (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`, observes `TouchBarRelay.ready`; `host/share.h`, `ios/Henge/Native/henge-vm.c` bridge it).
@@ -320,11 +320,13 @@ Every change keeps its original author in the git history.
 - `devices/platform.c` (`hv_platform_generated`), `host/vm.c` (`parse_uuid`, the identity
   overrides in `hv_vm_create`), `ios/Henge/Native/henge-vm.c` (`henge_vm_machine_identity` reads
   the generated identity, `henge_vm_set_machine_identity` takes the changes).
-- The fields are laid out as rows of the card: label on the left, the value in a rounded text box
-  on the right, a hairline between rows; the model picker now feeds `henge_vm_machine_identity`
-  (it takes the chosen model, so the model number and the rest follow the picker), and Generate
-  New Serials draws a fresh ECID seed and fills all five fields from it
-  (`henge_vm_generated_identity`, `MachineIdentity.fresh`), not only the serial
+- The fields are laid out as rows of the card: the label above, the value in a full-width box a
+  little lighter than the card (rounded, no outline), a hairline between rows; the Display
+  identity switch is titled just that (no "(tall menu bar)" parenthetical) and the card's summary
+  says only that a model reports that Mac instead of this iPad. The model picker now feeds
+  `henge_vm_machine_identity` (it takes the chosen model, so the model number and the rest
+  follow the picker), and Generate New Serials draws a fresh ECID seed and fills all five fields
+  from it (`henge_vm_generated_identity`, `MachineIdentity.fresh`), not only the serial
   (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Machines.swift`, `ios/Henge/Native/henge-vm.c`,
   `ios/Henge/Native/henge-vm.h`).
 - `test_platform`, `test_devices` (520 checks) and `test_dt_fixup` pass, the Swift files parse,
@@ -533,11 +535,12 @@ Every change keeps its original author in the git history.
   no picture in it too: the landing lands on where the hero is at the close, not where it was when the
   start left — a page re-laid or the window resized through the session landed the picture beside the
   slot. A spring to zero there was cut off mid-flight at about a tenth of its size when the overlay
-  cleared, and clamped at the floor it jiggled. The whole flight is faster and on eases, with no blur:
-  the zoom 0.32 s (was 0.5), the page's fade 0.08 s later (was 0.12), the wash 0.18 s (was 0.25), the
-  bounce `.easeOut` (was springs), the zoom's picture and the session's swap transition both plain
-  fades — a 20-point blur in dark mode and a 16-point one (`MacSwapBlur`, now `MacSwapFade`) smeared
-  the picture in its last frames. So nothing snaps into place
+  cleared, and clamped at the floor it jiggled. The whole flight is faster and on eases: the zoom
+  0.32 s (was 0.5), the page's fade 0.08 s later (was 0.12), the bounce `.easeOut` (was springs),
+  and the wash fades in earlier — 0.02 s into the zoom, 0.30 s long (was 0.18 s from 0.14 s in) —
+  so the preview fades out sooner. The session's swap transition is a plain fade (`MacSwapBlur` →
+  `MacSwapFade`, no blur), and the zoom's picture blurs again in dark mode, clipped to the picture
+  so the bezel stays sharp. So nothing snaps into place
   (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
 
 ### A swap's incoming picture wears its own bezel from the first frame, never the hero's band

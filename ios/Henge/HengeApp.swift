@@ -443,20 +443,25 @@ struct RootView: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: innerWidth, height: innerHeight)
+                            // The blur applies to the picture alone, in dark mode: the clip
+                            // below (`BootZoomScreenCorner` on this stack) holds it at the
+                            // picture's own edge, so the bezel — the black band outside —
+                            // stays a sharp frame round a dissolving picture. In light mode
+                            // there is none: the picture fades into the session's black
+                            // either way.
+                            .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
                         // The session's own black the picture fades into, under the bezel
                         // and clipped with the screen: the outline is never blackened by
                         // it — it is already black, and stays round the fading picture to
                         // the end. The session's black, not the app's page: the page showed
                         // between the landing and the session, a whole beat of background
-                        // where the screen should already read as the Mac's. The picture
-                        // itself does not blur: an eased fade into black is slicker, where
-                        // a blur smeared it in the dark mode's last frames.
+                        // where the screen should already read as the Mac's.
                         Color.black
                             .opacity(zoomOut ? 1 : 0)
-                            // Faded in by the zoom's own landing: opaque as the flight
-                            // ends (320), so the black is on screen when the session
-                            // opens under it.
-                            .animation(.easeIn(duration: 0.18).delay(0.14), value: zoomOut)
+                            // Faded in earlier, 0.02 s into the zoom, and opaque as the
+                            // flight ends (320) — the preview fades out sooner, and the
+                            // session opens under the black unseen.
+                            .animation(.easeIn(duration: 0.3).delay(0.02), value: zoomOut)
                     }
                     .frame(width: innerWidth, height: innerHeight)
                     // The screen inside the bezel is clipped to the same travelling corner
