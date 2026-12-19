@@ -100,7 +100,7 @@ struct SettingsView: View {
                     VStack(spacing: 0) {
                         // The title is the page's first row, as on the Home and Install pages, so it
                         // scrolls away with the options and DeskTitle puts it at the same height.
-                        DeskTitle("Settings")
+                        DeskTitle("Settings", key: "settings")
                             .deskTitleBlur(active: active)
                         jitSection
                         memorySection
@@ -121,6 +121,7 @@ struct SettingsView: View {
                     // under the pill at the height every page starts at.
                     .id(Self.top)
                 }
+                .coordinateSpace(name: "page scroll")
                 .background(Desk.page)
                 .deskBarless()
                 .navigationDestination(for: Page.self) { page in

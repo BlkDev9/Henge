@@ -495,6 +495,45 @@ static int test_evict_late_chain(void) {
     return bad;
 }
 
+/* A call in a block the guest still runs in the segment being evicted pushes its return entry after the
+   eviction's first visit cleared the tables. Its address is the host code after the call, in that segment,
+   which the writer fills again next: a return that still finds its tag would jump into another block's middle.
+   The eviction clears the tables again before it hands the segment back. */
+static int test_evict_return(void) {
+    static HvMachine m;
+    static HvCpu cpu;
+    if (evict_setup(&m)) return 1;
+    hv_cpu_reset(&cpu, &m);
+    m.evict_slice_us = 0, m.evict_slice_slots = 7;
+    const uint64_t ret[2] = {0x100004000ull, 0xfffffe0010004000ull};
+    const uint8_t flags[2] = {0, (uint8_t)HV_BLOCK_EL1};
+    hv_evict_blocks(&m); /* the first visit: the tables are cleared, and the chains into the segment are undone */
+    int bad = m.evict_state == 0; /* it goes on: the guest runs, and pushes the entries below meanwhile */
+    cpu.ret_salt[1] += 1ull << 48; /* a kernel mapping change (ret_new): the kernel half's salt moves on */
+    for (int k = 0; k < 2; k++) {
+        uint32_t idx = (uint32_t)(ret[k] >> 2) & ((1u << HV_RET_BITS) - 1);
+        uint64_t *ent = (uint64_t *)(cpu.ret_tab[flags[k] & (HV_IJC_TABLES - 1)] + (size_t)idx * 16);
+        ent[0] = cpu.ret_salt[flags[k] & HV_BLOCK_EL1] ^ ret[k]; /* as put_call writes them: tag, then address */
+        ent[1] = (uint64_t)(uintptr_t)(m.jit.base + 4 * 32);     /* the host code after the call, in segment 0 */
+    }
+    int visits = 1;
+    while (m.evict_state && visits < 4096) {
+        hv_evict_blocks(&m);
+        visits++;
+    }
+    bad |= m.evict_state != 0 || visits < 16; /* the drain takes visits: the entries were there for its end */
+    for (int k = 0; k < 2; k++) {
+        uint32_t idx = (uint32_t)(ret[k] >> 2) & ((1u << HV_RET_BITS) - 1);
+        const uint64_t *ent = (const uint64_t *)(cpu.ret_tab[flags[k] & (HV_IJC_TABLES - 1)] + (size_t)idx * 16);
+        bad |= ent[0] != 0 || ent[1] != 0;
+    }
+    bad |= cpu.ret_salt[0] != 1ull << 48 || cpu.ret_salt[1] != 1ull << 48;
+    hv_machine_free(&m);
+    printf("an eviction clears the return tables again before it hands the segment back (%d visits): %s\n", visits,
+           bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -512,7 +551,8 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_late_chain() + test_replayed_chain() + test_plain_pool();
+                 test_evict_uses() + test_evict_late_chain() + test_evict_return() + test_replayed_chain() +
+                 test_plain_pool();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

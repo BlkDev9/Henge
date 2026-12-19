@@ -189,6 +189,7 @@ struct HomeView: View {
                     // under the pill at the height every page starts at.
                     .id(Self.top)
                 }
+                .coordinateSpace(name: "page scroll")
                 .background(Desk.page)
                 // A swap plays out over this page, in window space: the flying pictures
                 // sit above everything else on it, moving on their own rectangles.
@@ -266,6 +267,7 @@ struct HomeView: View {
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .foregroundStyle(Desk.text)
                     .deskTitleBlur(active: tab == .macs)
+                    .deskPageTitle(key: "macs", title: "Henge")
                 Button {
                     if commitShown { copyCommit() } else { showCommit() }
                 } label: {
@@ -281,7 +283,7 @@ struct HomeView: View {
                     }
                     .font(.system(size: 15, weight: .medium, design: .monospaced))
                     .foregroundStyle(Desk.dim)
-                    .animation(.easeInOut(duration: 0.25), value: commitShown)
+                    .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
@@ -1066,6 +1068,7 @@ enum HengeBuild {
 /// JIT on or off. Off is a state wanting attention: its capsule shows it in the warning colour, still.
 private struct JITBadge: View {
     let ready: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Text(ready ? "JIT on" : "JIT off")
             .font(.system(size: 13, weight: .semibold))
@@ -1073,13 +1076,14 @@ private struct JITBadge: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .background((ready ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
-            .animation(DeskMotion.press, value: ready)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: ready)
     }
 }
 
 private struct FactTile: View {
     let title: String
     let value: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -1087,7 +1091,7 @@ private struct FactTile: View {
                 .font(.system(.title3, design: .rounded, weight: .bold))
                 .foregroundStyle(Desk.text).lineLimit(1).minimumScaleFactor(0.7)
                 .contentTransition(.numericText())
-                .animation(DeskMotion.press, value: value)
+                .animation(reduceMotion ? nil : DeskMotion.press, value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(15)

@@ -8,6 +8,7 @@ struct StoppedMacView: View {
     let reason: String
     var start: (() -> Void)? = nil
     let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String {
         switch outcome {
@@ -31,7 +32,7 @@ struct StoppedMacView: View {
         VStack(spacing: 14) {
             Image(systemName: "power").font(.system(size: 30))
                 .contentTransition(.symbolEffect(.replace.downUp))
-                .animation(.spring(.snappy), value: title)
+                .animation(reduceMotion ? nil : DeskMotion.press, value: title)
             Text(title).font(.headline)
             Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.7))
                 .multilineTextAlignment(.center)

@@ -62,6 +62,18 @@ enum Desk {
     /// 16 on an iPad, clear of the sheet's bar, without the pill's clearance a tab page keeps.
     static let sheetTop: CGFloat = Device.isPad ? 16 : 8
 
+    /// How far a page's title travels to its pinned place: 32 points, so the title starts at
+    /// `pageTop` and settles at 8 points under the tabs on iPad (`tabPillClearance + 8`), or
+    /// 8 below the safe area on iPhone (`40 - 32`).
+    static let titleCollapse: CGFloat = 32
+    /// How small the title is drawn once pinned: a little over half its large size, still bold
+    /// enough to read as the page's name.
+    static let titlePinnedScale: CGFloat = 0.55
+    /// The scroll-edge gradient's height at rest, and its height once the title is pinned: the
+    /// taller gradient keeps the pinned title readable over scrolling content.
+    static let edgeHeight: CGFloat = 96
+    static let edgePinnedHeight: CGFloat = 160
+
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
             UIColor(red: CGFloat(c.0) / 255, green: CGFloat(c.1) / 255, blue: CGFloat(c.2) / 255, alpha: 1)
@@ -477,7 +489,7 @@ struct DeskButtonStyle: ButtonStyle {
             }
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
@@ -506,6 +518,22 @@ enum DeskMotion {
     /// A figure or a bar moving to its next value: a short ease-out, no bounce. It is
     /// going to a known place, and many of them arrive one after another.
     static var glide: Animation { .easeOut(duration: 0.3) }
+    /// A screen arriving or leaving over the blur: an ease-out, no bounce, so the
+    /// page behind is never left moving in the wrong direction.
+    static var enter: Animation { .easeOut(duration: 0.35) }
+    /// The same, shorter, for a screen leaving.
+    static var leave: Animation { .easeOut(duration: 0.3) }
+    /// The start's and close's zoom, and the scroll edge behind it: one ease-in-out,
+    /// no bounce, over 0.6 seconds.
+    static var zoom: Animation { .easeInOut(duration: 0.6) }
+    /// The preview giving inward at the start or close, and the session veil fading:
+    /// a short ease-out, no bounce.
+    static var give: Animation { .easeOut(duration: 0.12) }
+    /// The preview coming back to full size after that give: a longer ease-out.
+    static var recover: Animation { .easeOut(duration: 0.22) }
+    /// A page leaving on a tab switch, and the session veil's short fade: an ease-out
+    /// so the leaving page is never slow to start.
+    static var dismiss: Animation { .easeOut(duration: 0.2) }
     /// One Mac handing the hero to another: the incoming Mac's picture flies from its row
     /// up into the hero slot while the outgoing one sinks back into the row it now owns.
     /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
@@ -778,7 +806,7 @@ struct JITStatusOverlay: View {
             // The screen's own coming and going, on its progress: arriving it eases
             // out, leaving it eases in. Reduce Motion takes the run out and the screen
             // is simply there, or simply gone.
-            .animation(reduceMotion ? nil : busy ? .easeOut(duration: 0.35) : .easeIn(duration: 0.3),
+            .animation(reduceMotion ? nil : busy ? DeskMotion.enter : DeskMotion.leave,
                        value: shown)
             .onChange(of: busy, initial: true) { _, on in shown = on ? 1 : 0 }
     }
@@ -816,15 +844,74 @@ struct DeskHeading: View {
 /// stays empty (inline, no text), which is what keeps scrolling from drawing its slab.
 /// It is laid out exactly as the home page's title is, so every page's title starts at
 /// the same height: a leading 8 on the page's own 16, and no padding above it.
+///
+/// The title itself is drawn by the root (`pageTitle` in `RootView`): it reports its text and
+/// scroll offset through `DeskTitlePlaceholder`, so the root can shrink and pin it under the
+/// tabs while the content above scrolls away. The placeholder keeps the layout space here.
 struct DeskTitle: View {
     let title: String
-    init(_ title: String) { self.title = title }
+    let key: String
+    init(_ title: String, key: String = "") {
+        self.title = title
+        self.key = key
+    }
     var body: some View {
         Text(title)
             .font(.system(.largeTitle, design: .rounded, weight: .bold))
             .foregroundStyle(Desk.text)
             .padding(.leading, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(DeskTitlePlaceholder(key: key, title: title))
+    }
+}
+
+/// What a tab page's title reports to the root: its words and how far the page has scrolled,
+/// measured from the title's own place here (`pageTop`) relative to the page's scroll view.
+struct DeskPageTitleState: Equatable {
+    var title: String = ""
+    var offset: CGFloat = 0
+}
+
+struct DeskPageTitleKey: PreferenceKey {
+    static var defaultValue: [String: DeskPageTitleState] = [:]
+    static func reduce(value: inout [String: DeskPageTitleState],
+                       nextValue: () -> [String: DeskPageTitleState]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// Hides the content title and reports it to the root: the same title is drawn there, pinned
+/// under the tabs and shrunk as the page scrolls. The view keeps its layout space, so the cards
+/// under it stay where they were and the page scrolls exactly as before.
+struct DeskTitlePlaceholder: ViewModifier {
+    let key: String
+    let title: String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if key.isEmpty {
+            content
+        } else {
+            content
+                .opacity(0)
+                .accessibilityHidden(true)
+                .background {
+                    GeometryReader { geo in
+                        let y = geo.frame(in: .named("page scroll")).minY
+                        Color.clear.preference(key: DeskPageTitleKey.self,
+                                               value: [key: DeskPageTitleState(title: title,
+                                                                               offset: Desk.pageTop - y)])
+                    }
+                }
+        }
+    }
+}
+
+extension View {
+    /// Reports a title already laid out in the page's own header (the Home page's Henge title)
+    /// to the root, and hides the copy here. Its space stays, so the header's other controls
+    /// keep their places beside it.
+    func deskPageTitle(key: String, title: String) -> some View {
+        modifier(DeskTitlePlaceholder(key: key, title: title))
     }
 }
 
@@ -1217,7 +1304,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .background(enabled ? Desk.accent : Desk.raised, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
     }
 }
@@ -1229,7 +1316,7 @@ struct CardButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
-            .animation(reduceMotion ? nil : .spring(.snappy, blendDuration: 0.1), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
     }
 }
 

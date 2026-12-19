@@ -6,6 +6,74 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An eviction clears the return tables again before it hands the segment back, and the guest panic follows the walk cache
+- The run with the walk cache off (`HV_WC=0`, every other knob as before; 0.3.5 (101) 08f33d0, macOS 27,
+  iPad16,3, pid 5253) did not panic the guest: the login screen was up at 153 s, the desktop and apps ran,
+  and the shutdown was asked at 380 s. Every run with the cache on (5d47d40 and the ones before it)
+  panicked at the login screen with the same deterministic data abort (`pc 0xfffffe001281bb48`, `far
+  0xfffffe2305d94001`, `opendirectoryd` through `IOCryptoAcceleratorFamily` and `AppleS8000AES`: a read
+  at +0x81 of a 128-byte `kalloc.type.var2.128` element). So the abort is an answer the walk cache gave
+  for the page the AES driver was reading, not the walk itself or the TLB fill: nothing in `core/mmu.c`
+  is changed here, and the next run with the cache on and the panic dump's hits is what names the walk
+  it answered wrong.
+- What that run did instead was die twice in its own translated code, with `signal 11 in translated
+  code`, both after the code cache had filled (`used 73300000` of `size 73300000`) and been taken back
+  7 times (`evictions 7`, `moved 2`, `full flushes 0`, the evictions begun at 141-179 s). The first
+  crash is decoded: `str x6, [x7, #0x390]` (`rx+0x494eed9c`), the tag store of a `put_call` in a block
+  of the segment being taken back (`rx+0x494eed28`), with `x15` 0 — the state a `put_return` that hit
+  the stale entry leaves before its `ret x6`. The return entry was pushed by a call the guest ran in the
+  segment while the eviction was in flight: the guest keeps running between the eviction's visits (the
+  ring keeps the writer out, and the segment's code is still there), and the first visit's
+  `hv_ret_clear` was already past. The entry holds the host code after the call, in the segment the
+  writer filled again next: a later return that still found its tag jumped there, into another block's
+  middle. `evict_drain` now clears every CPU's return tables again at its end, with every CPU parked and
+  before `hv_jit_evict_done` hands the segment over (`core/dispatch.c`).
+- The second crash (`ldr x0, [x6, x15]` at `rx+0x498f5dc4`, after `ldr x9, [x19, #0x48]` and
+  `add x6, x9, #0x1d8`) is not the return tables: its inline TLB check passed (the entry's tag matched
+  the page of `x6`), and the host address `x6 + x15` from that entry's addend was not mapped. A fill's
+  addend is inside a RAM region, so that entry's tag and addend disagreed; what wrote the pair is not
+  known yet. The signal handler's `tlb entry at +...` line reads from `x7 + 0x500` rather than the
+  entry `x7` names, so the next log's crash handler words around it are what say which entry was read,
+  and what its tag and addend were (`host/vm.c`).
+- `tests/test_jit.c`: `test_evict_return` (a machine with one CPU; the first visit clears the tables and
+  the eviction goes on past it; an entry is pushed into each half of the return table as a call in the
+  evicted segment leaves one, the kernel half under a salt a mapping change moved on; the eviction runs
+  to its end, and both entries and both salts are the cleared ones; the test fails with the new loop
+  taken out). Verified on the build Mac: `make build/test_jit build/test_mmu build/test_exc build/test_mem
+  build/test_trans_cache` builds, and `./build/test_jit` (0 failures; the return-table test's eviction in
+  92 visits), `./build/test_mmu` (271 checks, 0 failures), `./build/test_exc` (100 checks, 0 failures),
+  `./build/test_mem` (0 failures) and `./build/test_trans_cache` (0 failures) all pass. Not yet booted in
+  a guest: the next `henge.log`'s `signal 11 in translated code` lines and eviction counts are what say
+  whether the first crash is gone.
+
+### In dark mode the zoom's backdrop lightens toward the end, so the black bezel reads against it
+- The backdrop under the start's and close's zoom was pure black, the same as the scaling bezel it
+  framed, so the bezel vanished into it as the flight ended. In dark mode it now blends from black
+  toward the app's own page (16) as `zoomOut` reaches its end (`Desk.blendGlow`, mixed as light),
+  giving the black bezel a surface to read against; light mode keeps the black, already set off by the
+  pale page around it (`ios/Henge/HengeApp.swift`).
+
+### The page title shrinks and pins under the tabs, the top edge grows behind it, and every curve answers Reduce Motion
+- A tab page's title scrolled away with its content, and the top scroll edge was a flat 96-point fade: the
+  title vanished as the page moved and nothing kept it readable at the top. Each tab page now reports its
+  title and scroll offset (`DeskPageTitleKey`, its own title is only a layout placeholder), and the root
+  draws it: from its rest place at `Desk.pageTop` the title travels up 32 points and scales to 55% as the
+  page scrolls — pinned 8 points below the tabs on iPad or 8 below the safe area on iPhone — while the
+  top edge's height grows from 96 to 160 points so the pinned title stays readable over scrolling
+  content (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`,
+  `ios/Henge/SettingsView.swift`, `ios/Henge/HengeApp.swift`).
+- On iPhone there was no top edge at all; a secondary gradient now fades in at the top as the title
+  collapses, growing behind it as on iPad. The tab bar stays at the bottom with its original 96-point
+  `bottomEdge` behind it, unchanged (`ios/Henge/HengeApp.swift`).
+- Every animation now answers Reduce Motion and shares `DeskMotion`: the start/close zoom and scroll edges
+  use `DeskMotion.zoom` (one ease-in-out, no bounce, now 0.6 seconds — the start waits 680 ms including the
+  page's 80 ms fade, and the close waits 600 ms before its bounce), the inward give and recovery use
+  `give`/`recover`,
+  the page leave and veil use `dismiss`/`give`, the JIT veil uses `enter`/`leave`, the commit copy and the
+  JIT badge/FactTile/stopped card use the shared tokens, and the press springs now go through
+  `DeskMotion.press` rather than a separate snappy spring (`Theme.swift`, `HengeApp.swift`, `HomeView.swift`,
+  `JITSetupView.swift`, `StoppedMacView.swift`).
+
 ### Settings › Appearance can put Liquid Glass behind the session pill and the tab bar
 - The thin material was the only surface behind the session's floating pill and the tab bar, Liquid
   Glass kept out on purpose. Settings › Appearance has a switch now, off by default, that puts the

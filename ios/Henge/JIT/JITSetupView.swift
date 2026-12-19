@@ -17,6 +17,7 @@ struct JITSetupFlow: View {
     @State private var path: [Step] = []
     @State private var importing = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var device: String { OnDevicePairing.deviceKind }
 
@@ -52,9 +53,9 @@ struct JITSetupFlow: View {
                              title: jit.status ?? "Enabling JIT…",
                              subtext: "The screen may hold still while the debugger attaches.")
         }
-        // An ease, not the shared spring: a spring overshoots a blur's radius at the end
-        // of the fade, and the page behind the walkthrough bands as it settles back.
-        .animation(.easeInOut(duration: 0.35), value: jit.busy)
+        // A soft entry, gated by Reduce Motion: the page behind the walkthrough bands
+        // if a spring overshoots after the blur.
+        .animation(reduceMotion ? nil : DeskMotion.enter, value: jit.busy)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
             case .success(let url): jit.importPairingFile(url)

@@ -592,6 +592,14 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         m->gen_checks = 1;
         hv_jit_poison(&m->jit, m->jit.base + (size_t)seg * m->jit.seg_words, m->jit.seg_words);
     }
+    /* The return tables again, before the segment is handed to the writer: a call in a block the guest ran
+       in the segment during the eviction (the code is still there, and the ring keeps the writer out) pushed
+       its return entry after the first visit cleared the tables, and its address is the host code after the
+       call, in this segment. Filled again, that address is another block's middle: a return that still finds
+       its tag would jump there. Nothing names the segment by now: every chain into it is undone and its slots
+       freed, and every CPU is parked. */
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) hv_ret_clear(m->cpus[i]);
     m->evict_state = 0;
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED);
     hv_jit_evict_done(&m->jit); /* the writer may have the segment from here; its filling comes next */

@@ -44,7 +44,7 @@ struct InstallView: View {
                     VStack(spacing: 0) {
                         // The title lives in the content, as the home page's does, with the same
                         // empty bar above it, so it starts at the same height on every page.
-                        DeskTitle(installer.busy ? "Installing" : "Create a new Mac")
+                        DeskTitle(installer.busy ? "Installing" : "Create a new Mac", key: "install")
                             .deskTitleBlur(active: active)
                         // Each card settles into its place as the one before gives
                         // way: pressing Install fades the choosing card out and settles
@@ -84,6 +84,7 @@ struct InstallView: View {
                     // under the pill at the height every page starts at.
                     .id(Self.top)
                 }
+                .coordinateSpace(name: "page scroll")
                 .background(Desk.page)
                 // The same empty bar the home page keeps above its title: this is what puts
                 // every page's title at the same height below the tab pill.
