@@ -188,8 +188,18 @@ static int cmd_data(HvAes *a) {
     CCCryptorStatus st = CCCrypt(a->encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, a->cbc ? 0 : kCCOptionECBMode,
                                  k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, tmp, len,
                                  &moved);
-    if (st == kCCSuccess) memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
-    else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
+    if (st == kCCSuccess) {
+        /* The CBC chaining register is the last ciphertext block once the job is done, as the engine's
+           IV is on the real hardware: `STORE_IV` (cmd_store_iv) hands it to the guest, and a caller that
+           saves it after one job and resumes the chain with it on the next reads it back from there. Left
+           as the IV the job started with -- as QEMU leaves it -- the stored IV is the one the guest itself
+           wrote before the job, and the next chunk of a chained CBC job starts on the wrong chain. */
+        if (a->cbc && len >= 16) {
+            /* Before the copy: an in-place job (src == dst) has overwritten the ciphertext by then. */
+            memcpy(a->iv[iv_ctx], a->encrypt ? tmp + len - 16 : in + len - 16, 16);
+        }
+        memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
+    } else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
     free(tmp);
     return 1;
 }

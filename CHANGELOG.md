@@ -23,11 +23,38 @@ Every change keeps its original author in the git history.
   the first: an engine idle for seconds is ruled out, and one mid-command names the command the
   driver was finishing. The ring sits after the snapshot's AES section, so saved Macs keep loading
   (`devices/aes.h`).
-- `tests/test_devices.c` checks the ring holds a DATA command's four words, the AES2 write and
-  the interrupt line raised, and that the dump runs once (`test_devices` 546 checks, 0 failures
-  on the build Mac; `aes.c` compiles for iOS along with the engine files). Not booted in a guest:
-  the next `henge.log`'s `hengevm: aes: at the panic` block is what says whether the AES pages
-  are the panic's cause, and which command or register read came just before it.
+- The first log with the dump says the engine was idle when the guest went off its own buffer:
+  the last event was 16937.3 ms before the dump (16.9 s), so no command was in flight; the crash
+  thread was in `opendirectoryd` through `IOCryptoAcceleratorFamily` into `AppleS8000AES`, and
+  the engine's state at the panic was `status 3f80 q_status 2 irq_status 0 irq_enable 0
+  watermark 0 flag_info 96, encrypt 0 cbc 1, fifo 0`, with no command failed (no `unknown
+  command`, `cipher failed` or `DMA outside RAM` in the ring). The last work was two 32-byte
+  in-place CBC jobs, each a `KEY` (built-in key 1), `IV`, `DATA`, `STORE_IV` and `FLAG`:
+  `KEY 11910000` (CBC, encrypt) / `IV 20000000 000186a0 0 0 0` / `DATA 50000020 0 9a5e6a70
+  9a5e6a70` / `FLAG 80000100` / `STORE_IV 60000000 7cd9c950` / `FLAG 88000095`, then
+  `KEY 11810000` (CBC, decrypt) / `IV 20000000 0 0 0 0` / `DATA 50000020 0 9a5e6a50 9a5e6a50` /
+  `STORE_IV 60000000 7cd9c960` / `FLAG 88000096`. The AES1 driver writes `+8` (2 then 1) and
+  `+20` (0x40) and reads `+24` (Q_STATUS = 2) before every FIFO word; all are accepted and
+  ignored here, as QEMU does.
+- A CBC job left the context's IV as the IV it started with: `cmd_data` never updated the
+  chaining value, so the `STORE_IV` after every CBC job wrote back the IV the guest itself had
+  put in, not the last ciphertext block the engine's chaining register holds on the real
+  hardware. A driver that reads the IV after one chunk into its context and writes it back
+  before the next (`STORE_IV`, then an `IV` command with what it read) then chained the next
+  chunk of a message on the wrong IV, and the plaintext it got was not the one that was
+  encrypted. `cmd_data` (`devices/aes.c`) now leaves the last ciphertext block in
+  `a->iv[iv_ctx]` after a successful CBC job of at least one block: the job's own last block
+  (`tmp`) for an encrypt, the input's last block (`in`) for a decrypt, taken before the output
+  copy because an in-place job (the driver's: `src == dst`) has overwritten the input by then.
+- `tests/test_devices.c` checks the NIST SP 800-38A F.2.1 AES-128-CBC two-block vector: the
+  encrypt's output, the `STORE_IV` after it (the last ciphertext block), then the in-place
+  decrypt of the same blocks and its `STORE_IV` (the input's last block); it also checks the
+  ring holds a DATA command's four words, the AES2 write and the interrupt line raised, and
+  that the dump runs once (`test_devices` 550 checks, 0 failures on the build Mac; `aes.c` and
+  `vmapple.c` compile for iOS arm64; `test_vtdec` all pass). Not booted in a guest: whether the
+  `opendirectoryd` panic is gone, and what the next `henge.log`'s `hengevm: aes: at the panic`
+  block shows the driver's last jobs to be, is what says whether the chaining value was what the
+  thread walked on.
 
 ### A plan's guest addresses stay plain, a torn spill record is refused, and a plan replayed to another page keeps the page
 - The cache took any pool value whose number fell inside a RAM region's host range for a host pointer: nothing

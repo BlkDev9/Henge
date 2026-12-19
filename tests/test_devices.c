@@ -1257,6 +1257,49 @@ static void test_aes(void) {
         check("aes ring holds the aes2 write", aes2_write, 1);
         check("aes ring holds the interrupt line raised", irq_line, 1);
     }
+    /* NIST SP 800-38A F.2.1: AES-128-CBC, two blocks. The IV the engine keeps after a job is the
+       last ciphertext block, the chaining value the guest reads back with STORE_IV, not the IV the
+       job started with: a driver that saves it after one chunk and resumes the chain from it on the
+       next is right only if the engine leaves it there. QEMU's model never updated it. */
+    {
+        static const uint32_t cbc_key[4] = {0x16157e2b, 0xa6d2ae28, 0x8815f7ab, 0x3c4fcf09};
+        static const uint8_t cbc_pt[32] = {
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+            0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51};
+        static const uint8_t cbc_ct[32] = {
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+            0x50, 0x86, 0xcb, 0x9b, 0x50, 0x72, 0x19, 0xee, 0x95, 0xdb, 0x11, 0x3a, 0x91, 0x76, 0x78, 0xb2};
+        const uint64_t src2 = VMAPPLE_MEM + 0x500400, dst2 = src2 + 0x100, ivdst = src2 + 0x200;
+        memcpy(ram(src2), cbc_pt, 32);
+        wr32(fifo, 2u << 28); /* IV: context 0 */
+        for (int i = 0; i < 4; i++) wr32(fifo, 0x03020100u + 0x04040404u * (uint32_t)i);
+        wr32(fifo, 1u << 28 | 1u << 20 | 1u << 16); /* KEY: context 0, AES-128, encrypt, CBC */
+        for (int i = 0; i < 4; i++) wr32(fifo, cbc_key[i]);
+        wr32(fifo, 5u << 28 | 32); /* DATA: 32 bytes in one CBC job */
+        wr32(fifo, 0);
+        wr32(fifo, (uint32_t)src2);
+        wr32(fifo, (uint32_t)dst2);
+        check("aes-128 CBC two-block known answer", memcmp(ram(dst2), cbc_ct, 32), 0);
+        wr32(fifo, 6u << 28); /* STORE_IV: context 0 */
+        wr32(fifo, (uint32_t)ivdst);
+        check("aes CBC STORE_IV carries the last ciphertext block", memcmp(ram(ivdst), cbc_ct + 16, 16), 0);
+
+        /* Decrypt the same blocks in place: the STORE_IV the driver makes after the job is the
+           input's last ciphertext block, taken before the output overwrites the input. */
+        wr32(fifo, 2u << 28); /* IV: context 0 back to the test's IV */
+        for (int i = 0; i < 4; i++) wr32(fifo, 0x03020100u + 0x04040404u * (uint32_t)i);
+        wr32(fifo, 1u << 28 | 1u << 16); /* KEY: context 0, AES-128, decrypt, CBC */
+        for (int i = 0; i < 4; i++) wr32(fifo, cbc_key[i]);
+        memcpy(ram(dst2), cbc_ct, 32); /* src == dst: in place */
+        wr32(fifo, 5u << 28 | 32); /* DATA: 32 bytes */
+        wr32(fifo, 0);
+        wr32(fifo, (uint32_t)dst2);
+        wr32(fifo, (uint32_t)dst2);
+        check("aes-128 CBC decrypts to the plaintext", memcmp(ram(dst2), cbc_pt, 32), 0);
+        wr32(fifo, 6u << 28); /* STORE_IV: context 0 */
+        wr32(fifo, (uint32_t)ivdst);
+        check("aes CBC STORE_IV after decrypt is the input's last block", memcmp(ram(ivdst), cbc_ct + 16, 16), 0);
+    }
     hv_aes_dump_panic(board.aes);
     check("aes panic dump runs once", board.aes->panic_dumped, 1);
 }
