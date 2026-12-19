@@ -78,10 +78,13 @@ void henge_vm_set_machine_identity(const char *serial, const char *mlb, const ch
 
 /* The identity a Mac's settings show, as host/vm.c's hv_vm_create makes it: the software
    identity's when one is stored (its serial, board serial and MAC, Macmini8,1), the ECID's
-   otherwise; the changes in the settings sit over that. */
+   otherwise; the changes in the settings sit over that. `model` is the model identifier picked
+   in About This Mac, which the config region and the tree report as `model`; every field's
+   default then belongs to that model (model number and all), since it is what the Mac's own
+   profile names (hv_platform_from_ecid -> hv_platform_model). */
 void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const char *software_mlb,
-                               const char *software_mac, char *serial, char *mlb,
-                               char *model_number, char *uuid, char *mac) {
+                               const char *software_mac, const char *model, char *serial,
+                               char *mlb, char *model_number, char *uuid, char *mac) {
     uint8_t addr[6];
     hv_platform_mac_from_ecid(ecid, addr);
     const char *given_mac = software_mac && strlen(software_mac) == 17 ? software_mac : NULL;
@@ -98,8 +101,9 @@ void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const
     int software = software_serial && *software_serial;
     HvPlatformId id;
     hv_platform_from_ecid(&id, ecid, addr, software ? software_serial : (identity_serial[0] ? identity_serial : NULL));
+    if (model && *model) hv_platform_model(&id, model);
     if (software) {
-        hv_platform_model(&id, "Macmini8,1");
+        if (!model || !*model) hv_platform_model(&id, "Macmini8,1");
         if (software_mlb && *software_mlb) snprintf(id.mlb, sizeof id.mlb, "%s", software_mlb);
         snprintf(id.serial, sizeof id.serial, "%s", software_serial);
     }
@@ -117,6 +121,24 @@ void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const
         }
         if (ok && j == 16) memcpy(id.uuid, parsed, 16);
     }
+    if (serial) snprintf(serial, 13, "%s", id.serial);
+    if (mlb) snprintf(mlb, 18, "%s", id.mlb);
+    if (model_number) snprintf(model_number, 12, "%s", id.model_number);
+    if (uuid) hv_platform_uuid_text(id.uuid, uuid);
+    if (mac) snprintf(mac, 18, "%02x:%02x:%02x:%02x:%02x:%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+}
+
+/* The identity a fresh machine identifier makes, for the settings' "Generate New Serials": the
+   serial, board serial (MLB), UUID, model number and MAC a new ECID would carry, given the model
+   the Mac reports (its profile's model number and the rest). The seed is a non-zero 64-bit value
+   from the app (a random number); the same seed always makes the same identity. */
+void henge_vm_generated_identity(uint64_t seed, const char *model, char *serial, char *mlb,
+                                  char *model_number, char *uuid, char *mac) {
+    uint8_t addr[6];
+    hv_platform_mac_from_ecid(seed, addr);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, seed, addr, NULL);
+    if (model && *model) hv_platform_model(&id, model);
     if (serial) snprintf(serial, 13, "%s", id.serial);
     if (mlb) snprintf(mlb, 18, "%s", id.mlb);
     if (model_number) snprintf(model_number, 12, "%s", id.model_number);

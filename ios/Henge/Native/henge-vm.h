@@ -149,8 +149,12 @@ void henge_vm_set_machine_identity(const char *serial, const char *mlb, const ch
    sizes as the engine's own slots: serial 13, board serial 18, model number 12, UUID 37, MAC 18.
    Nothing is stored: what the Mac's settings show beside the changes. */
 void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const char *software_mlb,
-                               const char *software_mac, char *serial, char *mlb,
+                               const char *software_mac, const char *model, char *serial, char *mlb,
                                char *model_number, char *uuid, char *mac);
+/* The identity a fresh machine identifier `seed` makes, given the model the Mac reports (its
+   profile's model number and the rest): for "Generate New Serials". Same sizes as above. */
+void henge_vm_generated_identity(uint64_t seed, const char *model, char *serial, char *mlb,
+                                 char *model_number, char *uuid, char *mac);
 /* The display identity switch for the next boot or resume (the Mac's own setting): on writes
    /product's display keys (the tall menu bar / island flags) where the tree carries the slots;
    off writes none of them. Resolution, the selected mode and the display page are untouched. */

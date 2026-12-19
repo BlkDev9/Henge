@@ -139,17 +139,37 @@ enum MachineIdentity {
 
     /// The identity a Mac's settings show: what its guest reports at its next boot — the changes
     /// below, or the identity its machine identifier makes (the software identity's when one is
-    /// stored: its serial, board serial and MAC, and Macmini8,1).
+    /// stored: its serial, board serial and MAC, and Macmini8,1). The model picked in About This
+    /// Mac (when it is not the device's own) names the model identifier, product name and the
+    /// profile's part number, so the fields follow the picker.
     struct Generated {
         var serial, boardSerial, modelNumber, uuid, mac: String
     }
 
     static func generated(_ mac: VirtualMac) -> Generated {
+        identity(ecid: mac.ecid, software: mac.softwareIdentity, model: pickedModel(mac))
+    }
+
+    /// The identity a fresh machine identifier makes for the fields' "Generate New Serials":
+    /// the serial, board serial, model number, UUID and MAC of a new ECID (a random seed), for
+    /// the model the Mac reports. The same seed makes the same identity, so a new serial typed
+    /// in by hand is not regenerated behind the user's back.
+    static func fresh(_ mac: VirtualMac, seed: UInt64) -> Generated {
+        identity(ecid: seed, software: nil, model: pickedModel(mac))
+    }
+
+    /// The model the guest's identity follows from the model picker, or nil for the device's own
+    /// (reportThisDevice / no model chosen).
+    static func pickedModel(_ mac: VirtualMac) -> String? {
+        mac.reportHostIdentity == true ? nil : mac.model
+    }
+
+    private static func identity(ecid: UInt64, software: SoftwareIdentity?, model: String?) -> Generated {
         var serialText = [CChar](repeating: 0, count: 13), mlbText = [CChar](repeating: 0, count: 18)
         var modelNumberText = [CChar](repeating: 0, count: 12), uuidText = [CChar](repeating: 0, count: 37)
         var macText = [CChar](repeating: 0, count: 18)
-        henge_vm_machine_identity(mac.ecid, mac.softwareIdentity?.serial, mac.softwareIdentity?.mlb,
-                                  mac.softwareIdentity?.mac, &serialText, &mlbText, &modelNumberText,
+        henge_vm_machine_identity(ecid, software?.serial, software?.mlb, software?.mac,
+                                  model.flatMap { $0 }, &serialText, &mlbText, &modelNumberText,
                                   &uuidText, &macText)
         return Generated(serial: String(cString: serialText), boardSerial: String(cString: mlbText),
                          modelNumber: String(cString: modelNumberText), uuid: String(cString: uuidText),

@@ -47,6 +47,8 @@ struct MacSettingsView: View {
             guestPassword = GuestPassword.load(for: mac.id) ?? ""
             generated = MachineIdentity.generated(mac)
         }
+        .onChange(of: mac.model) { _ in generated = MachineIdentity.generated(mac) }
+        .onChange(of: mac.reportHostIdentity) { _ in generated = MachineIdentity.generated(mac) }
         .onDisappear(perform: save)
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
@@ -161,12 +163,19 @@ struct MacSettingsView: View {
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 // The SMBIOS identity the guest reports, in this same card: each field shows what
                 // the Mac will report (the value changed here, or the one its machine identifier
-                // makes) and takes an edit, cut to the engine's own slot.
-                identityField("Serial", mac.serial, generated.serial, limit: 12) { mac.serial = $0 }
-                identityField("Board serial (MLB)", mac.boardSerial, generated.boardSerial, limit: 17) { mac.boardSerial = $0 }
-                identityField("Model number", mac.modelNumber, generated.modelNumber, limit: 11) { mac.modelNumber = $0 }
-                identityField("UUID", mac.uuid, generated.uuid, limit: 36) { mac.uuid = $0 }
-                identityField("MAC address", mac.macAddress, generated.mac, limit: 17) { mac.macAddress = $0 }
+                // makes) and takes an edit, cut to the engine's own slot. Label on the left, the
+                // text box on the right, with a hairline between rows; the buttons sit below.
+                VStack(spacing: 0) {
+                    identityField("Serial", mac.serial, generated.serial, limit: 12) { mac.serial = $0 }
+                    divider
+                    identityField("Board serial (MLB)", mac.boardSerial, generated.boardSerial, limit: 17) { mac.boardSerial = $0 }
+                    divider
+                    identityField("Model number", mac.modelNumber, generated.modelNumber, limit: 11) { mac.modelNumber = $0 }
+                    divider
+                    identityField("UUID", mac.uuid, generated.uuid, limit: 36) { mac.uuid = $0 }
+                    divider
+                    identityField("MAC address", mac.macAddress, generated.mac, limit: 17) { mac.macAddress = $0 }
+                }
                 Button("Revert to Generated") {
                     mac.serial = nil
                     mac.boardSerial = nil
@@ -182,13 +191,13 @@ struct MacSettingsView: View {
         }
     }
 
-    /// One SMBIOS field of the About This Mac card: its label and the value the Mac reports (the
-    /// change, or the generated value). Edited into `change` and cut to the engine's slot `limit`,
-    /// typed as the Mac reports it (upper case) and saved with the keyboard dismissed, as the Name
-    /// field is.
+    /// One SMBIOS field of the About This Mac card: its label on the left and the value the Mac
+    /// reports (the change, or the generated value) in a text box on the right. Edited into
+    /// `change` and cut to the engine's slot `limit`, typed as the Mac reports it (upper case)
+    /// and saved with the keyboard dismissed, as the Name field is.
     private func identityField(_ title: String, _ change: String?, _ generated: String, limit: Int,
                                 _ set: @escaping (String?) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title).font(.system(size: 15, weight: .semibold))
             TextField(title, text: Binding(get: { change ?? generated }, set: { text in
                 let cut = String(text.prefix(limit)).uppercased()
@@ -197,10 +206,11 @@ struct MacSettingsView: View {
             }))
             .font(.system(size: 16)).autocorrectionDisabled().textInputAutocapitalization(.characters)
             .submitLabel(.done).onSubmit(save)
-            .padding(.horizontal, 17)
-            .padding(.vertical, 12)
-            .deskCard()
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.vertical, 8)
     }
 
     /// The Screen card.
@@ -491,8 +501,14 @@ struct MacSettingsView: View {
     }
 
     private func generateSerials() {
-        mac.serial = MachineIdentity.randomSerial()
+        let seed: UInt64 = UInt64.random(in: 1 ..< UInt64.max)
+        let g = MachineIdentity.fresh(mac, seed: seed)
+        mac.serial = g.serial
+        mac.boardSerial = g.boardSerial
+        mac.modelNumber = g.modelNumber
+        mac.uuid = g.uuid
+        mac.macAddress = g.mac
         save()
-        HengeLog.log("machines", "new serial for \(mac.name), model \(mac.model ?? "from the device")")
+        HengeLog.log("machines", "new identity for \(mac.name), model \(mac.model ?? "from the device")")
     }
 }

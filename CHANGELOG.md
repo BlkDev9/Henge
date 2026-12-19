@@ -300,8 +300,15 @@ Every change keeps its original author in the git history.
 - `devices/platform.c` (`hv_platform_generated`), `host/vm.c` (`parse_uuid`, the identity
   overrides in `hv_vm_create`), `ios/Henge/Native/henge-vm.c` (`henge_vm_machine_identity` reads
   the generated identity, `henge_vm_set_machine_identity` takes the changes).
-- `test_platform`, `test_devices` (520 checks) and `test_trans_cache` pass, and the Swift files
-  parse. No guest was booted here.
+- The fields are laid out as rows of the card: label on the left, the value in a rounded text box
+  on the right, a hairline between rows; the model picker now feeds `henge_vm_machine_identity`
+  (it takes the chosen model, so the model number and the rest follow the picker), and Generate
+  New Serials draws a fresh ECID seed and fills all five fields from it
+  (`henge_vm_generated_identity`, `MachineIdentity.fresh`), not only the serial
+  (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Machines.swift`, `ios/Henge/Native/henge-vm.c`,
+  `ios/Henge/Native/henge-vm.h`).
+- `test_platform`, `test_devices` (520 checks) and `test_dt_fixup` pass, the Swift files parse,
+  and `henge-vm.c` compiles for iOS. No guest was booted here.
 
 ### An eviction no longer holds the translation lock, and stops are bounded
 - The code cache's ring run on the phone (`henge.log`, 2026-12-18, macOS 27) showed the translation
