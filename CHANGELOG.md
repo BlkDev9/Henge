@@ -6,6 +6,41 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The desktop comes up, the SIGBUS does not come back, and the guest's own panic is the one left
+- The run of 9c3e06699190 (macOS 27.3, iPad16,3, `HV_EVICT_OWN=1`, `HV_REVIVE=1`, `HV_GROUPS=1`)
+  did not crash Henge: across 4 evictions (`0 full flushes`, 3058 ms of eviction, 1031 visits,
+  longest 23.2 ms, 2 moved, 1.6M own slots) the drain's sweep found no slot still chained into
+  the segment, so the SIGBUS of 5f0fbb15af27 was not hit again — the crash handler's new
+  `chain slot %u holds x15` line stays armed for the next one. The guest got further than
+  before: the login screen, biometric unlock, the password typed in, the desktop with Finder,
+  the Dock, ControlCenter, Siri AI and System Settings, `pvg-metal: 0 failed` draws, the 4K
+  surface (10: 3840x2160, fourcc 444f) on its own pages (format 13 plane 0 rows of 4096,
+  format 23 plane 1 at 10485760 rows of 8192). The account hook's answer is confirmed in the
+  field: routed names read 0 (`apsd`, `System Settings`, `AppleIDSettings`) and everything
+  else 1 (dozens, `Finder` and `ControlCenter` among them).
+- The video decoder is reached further and still not fed: the guest opens sessions and sends
+  the format description and surfaces (`decs`, `+dec`, `dset`, `dsts`, `dinv`: 10 requests
+  answered, 6 replies, `dsts` carrying the `hvc1` record with the 512x512 and 3840x2160
+  surfaces), but sends no `dfrm`: `vtdec: end` reads 0 frames decoded and 0 failed, so the
+  TemporalId clamp is still untested.
+- What stopped the run is the guest's own panic, the one 5d47d40 had: `Kernel data abort. at pc
+  0xfffffe001281bb48, lr 0xfffffe001281bb28`, `far 0xfffffe2305d94001`, panicked task pid 69
+  `opendirectoryd`, the backtrace through `IOCryptoAcceleratorFamily` and `AppleS8000AES`, and
+  the GZAlloc report naming a `kalloc.type.var2.128` element `[0xfffffe2305d93f80,
+  0xfffffe2305d94000)`: the read is at the element's +0x81, two bytes past it. It is the same
+  pc and the same `far` in both runs, so it is deterministic and not a translation race. The
+  guest then asks for a restart (`guest requested restart on cpu 0`), Henge stops the machine
+  and the next boot comes up with the saved cache (310,576 plans).
+- The display corner write follows the Mac's display identity switch now: `identity_prop`'s
+  `display-corner-radius` branch is gated on `display_on` (as `/product`'s keys already were),
+  so one run with Display identity off leaves the whole tree the firmware's and says whether
+  any of 9991908's display identity is what the guest trips over (`host/dt_fixup.c`). The
+  other part of that commit's tree changes does not touch a property's length: for Mac17,13
+  `/chosen/display-corner-radius` is now written (30 pt from the device) and `/product`'s
+  value goes 55 -> 30, `artwork-device-subtype` stays 1964 (`hv_platform_model_artwork` only
+  differs for the 13.6-inch Airs); nothing rewrote the AES node. `test_dt_fixup` passes
+  (built clean on the build Mac), not booted in a guest.
+
 ### An exit chained into a segment as it was taken back is unchained before the segment is handed out again
 - The app died with SIGBUS inside its own code cache (`signal 10 in translated code`, build 0.3.5 (101)
   5f0fbb15af27, macOS 27, iPad16,3), at `ldr x15, [x7, #0x608]` — the write tag of an access's inline TLB

@@ -383,8 +383,12 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
     /* The display's corner radius: the host device's screen corner (in points) where the tree
        carries the slot -- every Mac tree's /chosen carries display-corner-radius (a u32,
        0 on Apple's own trees: square corners). The iPhone-shaped /product key (8 bytes:
-       the radius and 1) is set in display_identity_prop; a Mac tree carries none. */
-    if (!strcmp(name, "display-corner-radius") && len >= 4) {
+       the radius and 1) is set in display_identity_prop; a Mac tree carries none. The Mac's
+       own display identity switch (display_on: hv_dt_fixup_set_display_identity) turns this
+       write off with the product keys, so a start with the switch off leaves the tree the
+       firmware's: one run that way says whether any of the display identity is what a guest
+       trips over. */
+    if (display_on && !strcmp(name, "display-corner-radius") && len >= 4) {
         if (le32(data) == display_corner && (len < 8 || le32(data + 4) == 1)) return 0;
         put_le32(data, display_corner);
         if (len >= 8) put_le32(data + 4, 1);
