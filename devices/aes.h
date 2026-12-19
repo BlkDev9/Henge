@@ -23,6 +23,13 @@ typedef struct HvAes {
     HvAesKey key[2];
     uint32_t iv[4][4];
     int encrypt, cbc;
+    /* The second page (VMAPPLE_AES_2): a plain 16-word register file, as far
+       as the guest shows it. QEMU answers zero at every offset and drops the
+       writes; the guest writes 2 then 4 to +0 in its bring-up, so the writes
+       are kept here and read back. `aes2_logged` is one bit per word a read
+       has been logged once for. */
+    uint32_t aes2_regs[16];
+    uint32_t aes2_logged;
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);

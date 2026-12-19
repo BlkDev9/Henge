@@ -1073,6 +1073,10 @@ static void test_aes(void) {
     check("aes flag info", rd32(VMAPPLE_AES_1 + 0x30), 0x42);
     wr32(VMAPPLE_AES_1 + 0x18, 1u << 5);
     check("aes interrupt cleared", board.gic->level[32 + VMAPPLE_IRQ_AES], 0);
+    wr32(VMAPPLE_AES_2 + 0, 2);
+    wr32(VMAPPLE_AES_2 + 0, 4);
+    check("aes2 keeps the last value written", rd32(VMAPPLE_AES_2 + 0), 4);
+    check("aes2 answers zero for a word never written", rd32(VMAPPLE_AES_2 + 0x10), 0);
 }
 
 static char uart_out[128];

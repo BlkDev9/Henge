@@ -170,14 +170,26 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 }
 
 static uint64_t aes2_read(void *opaque, uint64_t off, unsigned size) {
-    (void)opaque, (void)off, (void)size;
-    return 0;
+    HvAes *a = opaque;
+    (void)size;
+    uint64_t v = 0;
+    if ((off & 3) == 0 && off / 4 < sizeof a->aes2_regs / sizeof a->aes2_regs[0]) {
+        unsigned i = (unsigned)(off / 4);
+        v = a->aes2_regs[i];
+        if (a->m->log && !(a->aes2_logged & (1u << i))) {
+            a->aes2_logged |= 1u << i;
+            fprintf(stderr, "hengevm: aes2: read +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
+        }
+    }
+    return v;
 }
 
 static void aes2_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvAes *a = opaque;
     (void)size;
-    if (a->m->log) fprintf(stderr, "hengevm: aes2: write +%llx = %llx (not modelled)\n", (unsigned long long)off, (unsigned long long)v);
+    if ((off & 3) == 0 && off / 4 < sizeof a->aes2_regs / sizeof a->aes2_regs[0])
+        a->aes2_regs[off / 4] = (uint32_t)v;
+    if (a->m->log) fprintf(stderr, "hengevm: aes2: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
 }
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid) {

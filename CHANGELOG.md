@@ -41,6 +41,20 @@ Every change keeps its original author in the git history.
   differs for the 13.6-inch Airs); nothing rewrote the AES node. `test_dt_fixup` passes
   (built clean on the build Mac), not booted in a guest.
 
+### The AES second page keeps what the guest writes, and says what is read from it
+- `devices/aes.c` answered 0 from every offset of the second AES page and only logged its writes, as
+  upstream QEMU's does. The macOS 27.3 runs write 2 then 4 to +0 there (`aes2: write +0 = 2`,
+  `= 4`) during bring-up; those writes were dropped and any read back gave 0 whatever the hardware
+  returns. The page is a 16-word register file now: a write is kept, a read returns the word last
+  written (0 for a word never written), and the first read of each word is logged (`aes2: read +%llx
+  = %llx`). Whether this page is what the deterministic `opendirectoryd` panic through
+  `AppleS8000AES` comes from is not known — QEMU stubs the same page and the guest does not wait on
+  it — so the next log's `aes2: read` lines say whether the guest reads it back, and whether the
+  panic is still there with the words kept. The registers are in the snapshot's AES section now
+  (`host/snapshot.c`).
+- `tests/test_devices.c`: `test_aes` checks a written word reads back and an unwritten one reads 0;
+  `test_devices` passes on the build Mac (522 checks, 0 failures). Not booted in a guest.
+
 ### An exit chained into a segment as it was taken back is unchained before the segment is handed out again
 - The app died with SIGBUS inside its own code cache (`signal 10 in translated code`, build 0.3.5 (101)
   5f0fbb15af27, macOS 27, iPad16,3), at `ldr x15, [x7, #0x608]` — the write tag of an access's inline TLB

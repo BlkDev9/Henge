@@ -524,7 +524,7 @@ static void save_devices(W *w, HvVmapple *b) {
     w_section(w, TAG('U', 'A', 'R', 'T'), RANGE(b->uart, cr, rx_count));
     w_section(w, TAG('R', 'T', 'C', ' '), RANGE(b->rtc, offset, ris));
     w_section(w, TAG('G', 'P', 'I', 'O'), RANGE(b->gpio, data, old_in));
-    w_section(w, TAG('A', 'E', 'S', ' '), RANGE(b->aes, status, cbc));
+    w_section(w, TAG('A', 'E', 'S', ' '), RANGE(b->aes, status, aes2_regs));
     w_section(w, TAG('B', 'D', 'I', 'F'), RANGE(b->bdif, usb_qsel, usb_q));
     w_section(w, TAG('C', 'F', 'G', ' '), b->cfg, 0x10000);
     w_section(w, TAG('A', 'V', 'P', 'R'), hv_vmapple_avp_regs(b->ctrr), 0x10000);
@@ -583,7 +583,7 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     bad |= R_RANGE(r, TAG('U', 'A', 'R', 'T'), b->uart, cr, rx_count);
     bad |= R_RANGE(r, TAG('R', 'T', 'C', ' '), b->rtc, offset, ris);
     bad |= R_RANGE(r, TAG('G', 'P', 'I', 'O'), b->gpio, data, old_in);
-    bad |= R_RANGE(r, TAG('A', 'E', 'S', ' '), b->aes, status, cbc);
+    bad |= R_RANGE(r, TAG('A', 'E', 'S', ' '), b->aes, status, aes2_regs);
     bad |= R_RANGE(r, TAG('B', 'D', 'I', 'F'), b->bdif, usb_qsel, usb_q);
     bad |= r_section(r, TAG('C', 'F', 'G', ' '), b->cfg, 0x10000);
     bad |= r_section(r, TAG('A', 'V', 'P', 'R'), hv_vmapple_avp_regs(b->ctrr), 0x10000);
