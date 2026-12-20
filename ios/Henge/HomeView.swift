@@ -269,7 +269,13 @@ struct HomeView: View {
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .foregroundStyle(Desk.text)
                     .deskTitleBlur(active: tab == .macs)
-                    .deskPageTitle(key: "macs", title: "Henge")
+                    // The root draws the page's title over the content: this copy is
+                    // only the header's layout place. It is hidden here rather than
+                    // through `DeskTitlePlaceholder`, whose scroll reading inside the
+                    // scaled header below would follow that scale and feed it back —
+                    // the title drifted away from its version and the page lagged.
+                    .opacity(0)
+                    .accessibilityHidden(true)
                 Button {
                     if commitShown { copyCommit() } else { showCommit() }
                 } label: {
@@ -304,9 +310,17 @@ struct HomeView: View {
         // never ends up under the title growing on its own by its own top edge. The root scales
         // the title it draws from the same anchor; this height is what lifts it there.
         .scaleEffect(max(1, titleScale), anchor: .bottomLeading)
+        // Read scrolled and unscaled, outside the scale above: the root places and scales
+        // the title it draws from the header's own height and the page's scroll, and a
+        // reading inside the scaled header followed the scale and fed it back.
         .background {
             GeometryReader { geo in
-                Color.clear.preference(key: DeskTitleBlockKey.self, value: ["macs": geo.size.height])
+                let y = geo.frame(in: .named("page scroll")).minY
+                Color.clear
+                    .preference(key: DeskPageTitleKey.self,
+                                value: ["macs": DeskPageTitleState(title: "Henge",
+                                                                    offset: Desk.reportedTitleOffset(Desk.pageTop - y))])
+                    .preference(key: DeskTitleBlockKey.self, value: ["macs": geo.size.height])
             }
         }
         .padding(.leading, 8)

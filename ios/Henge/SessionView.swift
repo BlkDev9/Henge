@@ -1525,7 +1525,7 @@ struct SessionView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    DeskSubtitle("Details", key: "details")
+                    DeskSubtitle("Details", key: "details", travel: 8)
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {

@@ -230,10 +230,11 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
     uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
+    uint32_t esr = uc->uc_mcontext->__es.__esr;
+    uint64_t far = uc->uc_mcontext->__es.__far;
+    unsigned ec = (esr >> 26) & 0x3f;
     {
-        uint32_t esr = uc->uc_mcontext->__es.__esr;
-        uint64_t far = uc->uc_mcontext->__es.__far;
-        unsigned ec = (esr >> 26) & 0x3f, fsc = esr & 0x3f;
+        unsigned fsc = esr & 0x3f;
         const char *what = ec == 0x20 ? "instruction abort, lower EL" : ec == 0x21 ? "instruction abort, same EL" :
                            ec == 0x24 ? "data abort, lower EL" : ec == 0x25 ? "data abort, same EL" :
                            ec == 0x22 ? "PC alignment" : ec == 0x26 ? "alignment" :
@@ -291,6 +292,13 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 if (x28 == (uint64_t)(uintptr_t)&cpus[i]) { ci = i; break; }
             if (ci >= 0) {
                 HvCpu *cpu = &cpus[ci];
+                /* The address space the faulting code ran in: a user entry is only trusted for the space it
+                   was filled for, and every way the inline check can be fooled begins with these differing
+                   from what they were when the entry was made. */
+                fprintf(stderr, "  cpu %d now: el %u ttbr0 %llx ttbr1 %llx tcr %llx sctlr %llx pstate %llx, asid %d\n",
+                        ci, cpu->el, (unsigned long long)cpu->ttbr0_el1, (unsigned long long)cpu->ttbr1_el1,
+                        (unsigned long long)cpu->tcr_el1, (unsigned long long)cpu->sctlr_el1,
+                        (unsigned long long)cpu->pstate_extra, hv_tlb_current_asid(cpu));
                 /* x7 is the slot base put_tlb_slot computed: its entry is HV_CPU_TLB past it,
                    in the layout in force when the block was made (table-major adds the table to x7). */
                 uint64_t off = x7 >= x28 ? x7 - x28 : ~0ull;
@@ -350,6 +358,84 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                             t, (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
                             (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend,
                             (unsigned long long)host, host_where(host, wb, sizeof wb));
+                }
+                /* A data abort on the instruction after an `add Rd, Rd, x15`: that is the store or load the
+                   inline TLB check guards, and the check passed, so the entry's addend was added to the guest
+                   address in Rd. Rd - x15 is what the check compared, and the slot it read is that address's
+                   page slot, not the fault address's (the host one). Print every table's entry at that slot as
+                   it stands now, and what a walk of the address gives now: an entry whose tag matches but
+                   whose addend does not is a stale or a torn one; a slot whose tags do not match the address
+                   at all says the check cannot have run, and the pc was entered in its middle. */
+                if ((ec == 0x24 || ec == 0x25) && in_rx && pc >= rx + 4) {
+                    uint32_t prev = *(const uint32_t *)(uintptr_t)(pc - 4);
+                    int rd = (int)(prev & 0x1f), rn = (int)((prev >> 5) & 0x1f), rm = (int)((prev >> 16) & 0x1f);
+                    uint64_t addr = uc->uc_mcontext->__ss.__x[rd], addend = uc->uc_mcontext->__ss.__x[15];
+                    if ((prev & 0xffe0fc00u) == 0x8b000000u && rd == rn && rm == 15 &&
+                        addr == (uint64_t)(uintptr_t)info->si_addr) {
+                        uint64_t va = addr - addend, page = va & ~(uint64_t)0x3fffull;
+                        uint32_t slot = (uint32_t)((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1));
+                        char wb[64];
+                        fprintf(stderr, "  the check's add: guest va %llx, addend %llx, host %llx; its slot %u (page %llx):\n",
+                                (unsigned long long)va, (unsigned long long)addend, (unsigned long long)addr, slot,
+                                (unsigned long long)page);
+                        for (int t = 0; t < 3; t++) {
+                            const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
+                            uint64_t host = va + (uint64_t)e->addend;
+                            fprintf(stderr, "    table %d: read %llx write %llx exec %llx addend %llx; va + it is %llx %s\n",
+                                    t, (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
+                                    (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend,
+                                    (unsigned long long)host, host_where(host, wb, sizeof wb));
+                        }
+                        /* What the page tables say for it now: the TLB entry the fast path should have read. */
+                        HvWalk w;
+                        hv_mmu_walk(cpu, va, HV_ACC_WRITE, cpu->el, &w);
+                        if (w.fsc) {
+                            fprintf(stderr, "    a walk now: fsc %x (no mapping)\n", w.fsc);
+                        } else {
+                            HvRam *ram = hv_ram_lookup(&m, w.pa);
+                            uint64_t host = ram ? (uint64_t)(uintptr_t)(ram->host + (w.pa - ram->pa)) : 0;
+                            fprintf(stderr, "    a walk now: pa %llx -> host %llx %s\n", (unsigned long long)w.pa,
+                                    (unsigned long long)host, ram ? host_where(host, wb, sizeof wb) : "not in ram");
+                        }
+                    }
+                }
+                /* The same addend in any other entry: this CPU's live TLB and every CPU's stashes. A stashed
+                   entry put back after a mapping changed is how a wrong addend can outlive the space it was
+                   filled for. */
+                {
+                    uint64_t addend = uc->uc_mcontext->__ss.__x[15];
+                    int shown = 0;
+                    for (int i = 0; i < ncpus && shown < 8; i++) {
+                        HvCpu *c = &cpus[i];
+                        for (int t = 0; t < 3 && shown < 8; t++)
+                            for (uint32_t slot = 0; slot < HV_TLB_SIZE && shown < 8; slot++) {
+                                const HvTlbEntry *e = hv_tlb_ent(c, slot, t);
+                                if ((uint64_t)e->addend != addend) continue;
+                                uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+                                if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
+                                uint64_t va = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : wt != HV_TLB_INVALID ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
+                                fprintf(stderr, "  addend %llx is live too: cpu %d table %d slot %u va %llx (read %llx write %llx exec %llx)\n",
+                                        (unsigned long long)addend, i, t, slot, (unsigned long long)va,
+                                        (unsigned long long)rt, (unsigned long long)wt, (unsigned long long)xt);
+                                shown++;
+                            }
+                        if (!c->pc_state || shown >= 8) continue;
+                        for (int k = 0; k < HV_STASHES && shown < 8; k++) {
+                            const HvTlbStash *s = &c->pc_state->stash[k];
+                            uint32_t n = s->n > HV_STASH_CAP ? HV_STASH_CAP : s->n;
+                            for (uint32_t j = 0; j < n && shown < 8; j++) {
+                                const HvTlbEntry *e = &s->ent[j];
+                                if ((uint64_t)e->addend != addend) continue;
+                                uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+                                if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
+                                uint64_t va = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : wt != HV_TLB_INVALID ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
+                                fprintf(stderr, "  addend %llx is stashed too: cpu %d stash %d (ttbr0 %llx, gen %u/%u) va %llx\n",
+                                        (unsigned long long)addend, i, k, (unsigned long long)s->ttbr0,
+                                        s->gen, s->saved_gen, (unsigned long long)va);
+                                shown++;
+                            }
+                        }
+                    }
                 }
                 /* Which return-table and branch-cache entries still name code in pc's page. */
                 {
@@ -483,6 +569,42 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                                     stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
                             shown++;
                         }
+                }
+            }
+            /* A slot whose value is a little before pc: a chain into the middle of this block. Its first word
+               would then be no block entry, and the code before pc the tail of whatever translation lives there
+               now (the one that was entered is the block whose start a slot names, never the middle). */
+            if (in_rx) {
+                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
+                int shown = 0;
+                for (uint32_t k = 0; m.slots && k < lim && shown < 8; k++) {
+                    uint64_t v = m.slots[k];
+                    if (!v || v < pc - 0x40 || v > pc) continue;
+                    const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
+                    fprintf(stderr, "  chain slot %u names rx%+lld, %lld before pc: tseg %x, site rx%+lld, stub rx%+lld\n", k,
+                            (long long)((intptr_t)v - (intptr_t)rx), (long long)((intptr_t)pc - (intptr_t)v), m.slot_tseg[k],
+                            site ? (long long)((intptr_t)site - (intptr_t)rx) : -1,
+                            stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1);
+                    shown++;
+                }
+                /* The same for the return tables and the branch caches: an entry landing in the middle of this
+                   block is how a return or a cached target would get there. */
+                {
+                    int rshown = 0;
+                    for (int i = 0; i < ncpus && rshown < 6; i++) {
+                        HvCpu *c = &cpus[i];
+                        for (int t = 0; t < HV_IJC_TABLES && rshown < 6; t++) {
+                            const uint64_t *tab = (const uint64_t *)c->ret_tab[t];
+                            for (size_t k = 0; k < ((size_t)1 << HV_RET_BITS) && rshown < 6; k++) {
+                                uint64_t v = tab[k * 2 + 1];
+                                if (v < pc - 0x40 || v > pc) continue;
+                                fprintf(stderr, "  cpu %d return table %d entry %zu names rx%+lld, %lld before pc (tag %llx, salt %llx)\n",
+                                        i, t, k, (long long)((intptr_t)v - (intptr_t)rx), (long long)((intptr_t)pc - (intptr_t)v),
+                                        (unsigned long long)tab[k * 2], (unsigned long long)c->ret_salt[t & 1]);
+                                rshown++;
+                            }
+                        }
+                    }
                 }
             }
         }

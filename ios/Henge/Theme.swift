@@ -51,10 +51,11 @@ enum Desk {
     static let pageTop: CGFloat = Device.isPad ? tabPillClearance + 40 : 40
 
     /// How far a page's content starts from the top. A tab page keeps the pill's clearance
-    /// here; a pushed page already sits below its bar — 16 below it on a phone, and the pill's
-    /// clearance on iPad, the same as a tab page.
+    /// here; a pushed page already sits below its 44-point bar — 16 below it on a phone, and
+    /// the remaining 40 on iPad (the bar takes the pill's clearance of the tab page), so its
+    /// title starts at the same height as a tab page's and pins just under the pill.
     static func contentTop(pushed: Bool) -> CGFloat {
-        pushed ? (Device.isPad ? pageTop : 16) : pageTop
+        pushed ? (Device.isPad ? pageTop - tabPillClearance : 16) : pageTop
     }
 
     /// How far a sheet's page starts from its top. A sheet has no tab pill over it — its own
@@ -81,6 +82,18 @@ enum Desk {
     /// title eases from its large rest state to its pinned one — it never follows the scroll
     /// point by point.
     static let titlePinFraction: CGFloat = 0.5
+    /// The scroll offset a tab page reports for its title, folded so the root only hears of
+    /// a change when it matters: a negative offset (the page overscrolling, where the title
+    /// grows with the pull) passes through as it is; a positive offset past the pin
+    /// threshold folds to the threshold itself, and one under it to zero. The root
+    /// re-evaluates its body on every report — with the raw offset, every scroll frame on
+    /// Home re-ran the root's body and Home's own, and the page lagged, while a pushed
+    /// page's title (`DeskSubtitle`) keeps its scroll in its own state and re-runs only
+    /// itself.
+    static func reportedTitleOffset(_ offset: CGFloat) -> CGFloat {
+        let threshold = titleCollapse * titlePinFraction
+        return offset < 0 ? offset : (offset >= threshold ? threshold : 0)
+    }
     /// How far a pushed page's or the Details sheet's title travels to its pinned place: the
     /// same 30 points on iPad (10 points under the pill, as a tab page's title pins); 8 points
     /// on a phone, the gap it starts with under its bar, so it never slides under the bar.
@@ -810,10 +823,11 @@ struct StatusOverlay: View {
     var contentFrame: CGRect? = nil
     /// The lines on show: while the status changes, the old lines blur out completely
     /// first, and the new ones appear only once they are gone — never both at once, one
-    /// fading in while the other fades out — and the description swaps with the title,
-    /// as one pair: a phase that changes both never shows the old description under
-    /// the new title, and one that keeps it leaves it with the old title and brings it
-    /// back with the new. Nil at first, the current lines.
+    /// fading in while the other fades out — and the description and the symbol swap
+    /// with the title, as one: a phase that changes them never shows the old
+    /// description or wheel under the new title, and one that keeps the description
+    /// leaves it with the old title and brings it back with the new. Nil at first, the
+    /// current lines.
     @State private var visible: StatusLines?
     /// The lines' own opacity: 1 standing, 0 fully gone. The swap waits for this to
     /// reach 0 before it changes the words, so the old lines are completely gone
@@ -821,12 +835,13 @@ struct StatusOverlay: View {
     @State private var linesOpacity: Double = 1
     @State private var linesSwap: Task<Void, Never>?
 
-    /// The overlay's two lines as one value: a change to either — the title or the
-    /// description — is one change, so the pair swaps together and one blur runs over
-    /// both.
+    /// The overlay's two lines and its symbol as one value: a change to any of them —
+    /// the title, the description or `done` — is one change, so they swap together and
+    /// one blur runs over all of them.
     private struct StatusLines: Equatable {
         var title: String
         var subtext: String?
+        var done: Bool
     }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -850,17 +865,25 @@ struct StatusOverlay: View {
                 Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
                     .frame(width: geo.size.width, height: geo.size.height)
                 VStack(spacing: 24) {
-                    if danger {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 42, weight: .semibold))
-                            .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
-                    } else if done {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 42, weight: .semibold))
-                            .foregroundStyle(Desk.good)
-                    } else {
-                        ActivityWheel()
+                    let lines = visible ?? StatusLines(title: title, subtext: subtext, done: done)
+                    Group {
+                        if danger {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 42, weight: .semibold))
+                                .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
+                        } else if lines.done {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 42, weight: .semibold))
+                                .foregroundStyle(Desk.good)
+                        } else {
+                            ActivityWheel()
+                        }
                     }
+                    // The symbol rides the lines' own swap: the wheel blurs out with the
+                    // old lines and the checkmark blurs in with the new, on the same
+                    // progress — never popped in at once ahead of the words.
+                    .blur(radius: reduceMotion ? 0 : 12 * (1 - linesOpacity))
+                    .opacity(linesOpacity)
                     VStack(spacing: 9) {
                         // A status that changes as the work moves on ("Waiting for the
                         // helper to attach…" once the helper has started) blurs its old
@@ -872,7 +895,6 @@ struct StatusOverlay: View {
                         // that keeps it leaves it with the old title and brings it back
                         // with the new. The old lines are held (`visible`) for the swap,
                         // so the same words are never drawn twice.
-                        let lines = visible ?? StatusLines(title: title, subtext: subtext)
                         Text(lines.title)
                             .font(titleFont)
                             .foregroundStyle(Desk.text)
@@ -890,7 +912,7 @@ struct StatusOverlay: View {
                                 .opacity(linesOpacity)
                         }
                     }
-                    .onChange(of: StatusLines(title: title, subtext: subtext)) { old, new in
+                    .onChange(of: StatusLines(title: title, subtext: subtext, done: done)) { old, new in
                         linesSwap?.cancel()
                         visible = visible ?? old
                         linesOpacity = 1
@@ -954,10 +976,18 @@ struct JITStatusOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// How far the screen is in: 0 hidden, 1 standing.
     @State private var shown: Double = 0
+    /// Bumped each time the screen comes in: the lines it arrives with are drawn
+    /// directly, never swapped in from the placeholder it sat hidden with — that swap
+    /// read as a ghost step ahead of the first ("Enabling JIT…" blurring out into the
+    /// real one, with its description only arriving then).
+    @State private var arrival = 0
 
     var body: some View {
         StatusOverlay(title: title, subtext: subtext, done: done,
                       contentScale: reduceMotion ? 1 : 0.9 + 0.1 * shown)
+            // A fresh overlay for each arrival, so the lines it comes in with are on
+            // screen at once; while it stands, changes still swap by the blur.
+            .id(arrival)
             .opacity(shown)
             .allowsHitTesting(busy)
             .accessibilityHidden(!busy)
@@ -966,7 +996,10 @@ struct JITStatusOverlay: View {
             // is simply there, or simply gone.
             .animation(reduceMotion ? nil : busy ? DeskMotion.enter : DeskMotion.leave,
                        value: shown)
-            .onChange(of: busy, initial: true) { _, on in shown = on ? 1 : 0 }
+            .onChange(of: busy, initial: true) { _, on in
+                if on { arrival += 1 }
+                shown = on ? 1 : 0
+            }
     }
 }
 
@@ -1106,7 +1139,7 @@ struct DeskTitlePlaceholder: ViewModifier {
                         let y = geo.frame(in: .named("page scroll")).minY
                         Color.clear.preference(key: DeskPageTitleKey.self,
                                                value: [key: DeskPageTitleState(title: title,
-                                                                               offset: Desk.pageTop - y)])
+                                                                               offset: Desk.reportedTitleOffset(Desk.pageTop - y))])
                     }
                 }
         }
@@ -1173,14 +1206,18 @@ struct DeskSubtitle: View {
 
     private let font = Font.system(.largeTitle, design: .rounded, weight: .bold)
 
-    init(_ title: String, key: String) {
+    /// How far the title travels to its pinned place: `Desk.subtitleCollapse` for the
+    /// pushed pages (30 points on iPad, 8 on a phone); the Details sheet starts only
+    /// `Desk.sheetTop` below its bar, so it passes a shorter travel (8) and never pins
+    /// up into the bar.
+    let travel: CGFloat
+
+    init(_ title: String, key: String, travel: CGFloat = Desk.subtitleCollapse) {
         self.title = title
         self.key = key
+        self.travel = travel
     }
 
-    /// How far the title travels to its pinned place (`Desk.subtitleCollapse`): 30 points on
-    /// iPad, 10 under the pill; 8 on a phone, its gap under the bar.
-    private var travel: CGFloat { Desk.subtitleCollapse }
     /// How far the title is pinned: 0 at rest, 1 once pinned.
     private var collapse: CGFloat { pinned ? 1 : 0 }
     /// The title's own scale: `Desk.titleScale`, the pinned or resting scale, with the
@@ -1248,7 +1285,7 @@ struct DeskSubtitle: View {
             if rest == nil { rest = y }
             guard let base = rest else { return }
             scroll = base - y
-            let pin = scroll >= Desk.subtitlePinThreshold
+            let pin = scroll >= min(Desk.subtitlePinThreshold, travel)
             if pin != pinned {
                 withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
             }

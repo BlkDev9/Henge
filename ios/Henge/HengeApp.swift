@@ -755,10 +755,12 @@ struct RootView: View {
             if size.width > 0 { titleSize = size }
         }
         .blur(radius: reduceMotion ? 0 : 12 * (1 - titleOpacity))
-        // The preview flies under the title; while it takes the screen the title leaves
-        // upward out of the view with the pill, staying readable over it on the way.
-        .opacity((edgeCovered || (pageHidden && !zoomOut)) ? 0 : titleOpacity)
-        .offset(y: zoomOut ? -Desk.zoomHide : 0)
+        // While a start's preview flies, the page behind it fades out and settles
+        // smaller (`pageHidden`, `pageScaled`, on the zoom's ease 0.08 s in): the title
+        // stays with the page and takes the same fade and bottom-anchored scale,
+        // instead of leaving upward with the tab pill.
+        .opacity((edgeCovered || pageHidden) ? 0 : titleOpacity)
+        .scaleEffect(pageScaled ? 0.96 : 1, anchor: .bottom)
         .allowsHitTesting(false)
     }
 

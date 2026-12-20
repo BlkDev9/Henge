@@ -963,6 +963,56 @@ int main(void) {
         hv_wc_on = wc_on;
     }
 
+    /* HV_SWITCH_FLUSH=2's check: every entry the CPU holds is walked again in its own space, the live TLB's
+       included, and what the tables no longer say counts. Its window (walk_seq odd) covers all of it, so no
+       remote TLBI acts on a half-walked TLB: a drop arriving meanwhile is left to this CPU. Afterwards the
+       window is shut again, which a check that opened one and never closed, or the other way round, would show. */
+    {
+        static HvCpu cpu6;
+        hv_cpu_reset_index(&cpu6, &m, 1);
+        uint64_t r = alloc_table();
+        cpu6.ttbr0_el1 = r | 0x1eull << 48;
+        cpu6.mair_el1 = 0x00ff;
+        cpu6.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu6.sctlr_el1 |= 1;
+        const uint64_t va = 0x700000000ull;
+        /* A page inside this machine's RAM (0x80000000..), so the entry's addend is a host address the check
+           can match a walk against. */
+        uint64_t *leaf = map(r, 14, 48, va, 3, PT_PA | PAGE | AF | AP(1), 0);
+        uint64_t host_page = PT_PA;
+        HvTlbEntry *e = hv_tlb_ent(&cpu6, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+        e->read_tag = e->write_tag = va - HV_TLB_ADJ;
+        e->addend = (int64_t)((uintptr_t)(m.ram[0].host + (host_page - m.ram[0].pa)) - va);
+        cpu6.user_fills[cpu6.nuser_fills++] = hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+        checks++;
+        if (hv_tlb_check_all(&cpu6) != 0) printf("  FAIL switch-flush check counted a current entry\n"), failures++;
+        checks++;
+        if (cpu6.pc_state->walk_depth != 0 || (__atomic_load_n(&cpu6.pc_state->walk_seq, __ATOMIC_SEQ_CST) & 1))
+            printf("  FAIL switch-flush check left its walk window open (depth %u, seq %u)\n",
+                   cpu6.pc_state->walk_depth, __atomic_load_n(&cpu6.pc_state->walk_seq, __ATOMIC_SEQ_CST)), failures++;
+        /* The leaf now maps another page: the entry is out of date, and the check says so. */
+        *leaf = (PT_PA + (2ull << HV_TLB_PAGE_BITS)) | PAGE | AF | AP(1);
+        checks++;
+        if (hv_tlb_check_all(&cpu6) != 1) printf("  FAIL switch-flush check did not count an out-of-date entry\n"), failures++;
+        checks++;
+        if (cpu6.pc_state->walk_depth != 0 || (__atomic_load_n(&cpu6.pc_state->walk_seq, __ATOMIC_SEQ_CST) & 1))
+            printf("  FAIL switch-flush check left its walk window open after a bad entry (depth %u, seq %u)\n",
+                   cpu6.pc_state->walk_depth, __atomic_load_n(&cpu6.pc_state->walk_seq, __ATOMIC_SEQ_CST)), failures++;
+        /* A TLBI arriving while the check runs is raced: its window says a walk is under way (HV_WALK_ANY, the
+           process-switch kind), so the drop is left to this CPU rather than clearing an entry under the walk. */
+        {
+            uint32_t seq = __atomic_load_n(&cpu6.pc_state->walk_seq, __ATOMIC_SEQ_CST) & ~1u;
+            cpu6.pc_state->walk_page[(seq >> 1) & 7] = ~0ull;
+            __atomic_store_n(&cpu6.pc_state->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
+            hv_knob[HV_K_WALKLOG] = 1;
+            int r2 = hv_tlbi_drop_remote_va(&cpu6, va, -1);
+            __atomic_store_n(&cpu6.pc_state->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
+            hv_knob[HV_K_WALKLOG] = 0;
+            checks++;
+            if (r2 != 0) printf("  FAIL a drop was done during a check's window\n"), failures++;
+        }
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

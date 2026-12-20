@@ -1675,10 +1675,13 @@ int hv_tlb_check_all(HvCpu *cpu) {
     uint64_t ttbr0 = cpu->ttbr0_el1;
     int bad = 0;
     static int told;
+    /* Every pass walks inside one window, the live TLB's included: another CPU's TLBI of a page being walked here
+       (hv_tlbi_drop_remote_va reads walk_seq for exactly this) then counts as raced and leaves the drop to this CPU,
+       instead of clearing the entry under this check and having the check call the entry current from what it read
+       either side of the clear. The window is one for all of the passes: the stash passes switch TTBR0 inside it, so
+       no TLBI may be allowed to act on a half-changed space. */
+    walk_begin(cpu, HV_WALK_ANY);
     for (int pass = -1; pass < (p ? HV_STASHES : 0); pass++) {
-        /* The stash passes walk with cpu->ttbr0_el1 set to the stash's: inside a walk of any page, so another CPU's
-           TLBI meanwhile (which reads it for the running ASID, ijc_drop_va) counts as raced and is left to this CPU. */
-        if (pass == 0) walk_begin(cpu, HV_WALK_ANY);
         uint32_t n = 3 * HV_TLB_SIZE;
         const HvTlbStash *s = NULL;
         if (pass >= 0) {

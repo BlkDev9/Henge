@@ -6,6 +6,79 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The crash handler reconstructs the inline TLB check that faulted, and the switch-flush check says what it found
+- The `HV_SWITCH_FLUSH=2` run of 0.3.5 (101) `36842d18d64a` (same knobs: `HV_WC=1`, `HV_WC_CHECK=1`,
+  `HV_WALK_LOG=1`, `HV_SWITCH_FLUSH=2`, `HV_STATS=10`, 4 CPUs, 7168 MB, 1843 MB code cache) made one
+  host `signal 10` and then the guest's `opendirectoryd` panic; 0 full flushes, 10 evictions, none in
+  flight at the crash. The fault was a data abort write (`ESR 0x92000047`, EC 0x24, DFSC 7) at host
+  `0x29b12e870`, on `stp x29, x30, [x6]` at `pc 0x120ea2d54` (segment 2, chunk 47 +0x3ad54), right
+  after the inline check's `add x6, x6, x15`, so `x6 - x15 = 0x120ea2d50` is the guest address the
+  check compared and `x6` is the fault address. Two things there cannot both be true of a check that
+  ran: `x7` (0x104685be4) is below `x28` (0x1770e3b00, CPU 1) and so is not the slot base
+  `add x7, x28, x7, lsl #5` computes (it equals `x8`, a guest value: the host's x7 is scratch), and
+  no TLB fill can have the addend `0x17a28bb20`, because a fill's addend is a RAM host address less
+  the page's VA and that one lands at `0x29b12e870`, below every RAM region. So either the block was
+  entered past the start of its check (a chain, a return or a cached target landing in the middle), or
+  the tag and the addend the check read were never one entry's. `on_ill` (`host/vm.c`) now answers
+  both: when the instruction before `pc` is `add Rd, Rd, x15` and `Rd` is the fault address, it prints
+  the guest address that addend was added to, the slot's entry in all three tables as they stand,
+  where each addend would put it, and what a walk of the page gives now; the CPU's `el`, `ttbr0`,
+  `ttbr1`, `tcr`, `sctlr`, `pstate_extra` and ASID; every live or stashed entry anywhere that holds
+  the same addend (a stale entry put back from a stash is how one survives a mapping change); and the
+  chain slots and return-table entries that name an address within 0x40 before `pc`, which is what a
+  chain into the middle of a block leaves.
+- The `switch-flush checks/s` line now reports what `hv_tlb_check_all` found as a running total, not
+  only as a rate: one entry in a 10 s interval rounded to `found out of date 0` even though the run
+  logged 8 `switch-flush check: stashed entry ... is out of date` lines, which reads as if the skip had
+  never kept a stale entry (`core/dispatch.c`).
+- `hv_tlb_check_all` (`core/mmu.c`) now walks every pass, the live TLB's included, inside one `walk_begin` /
+  `walk_end` window. Only the stash passes were bracketed before, so a TLBI of a page arriving from another CPU
+  during the live pass could clear an entry between the check's walk and its answer, and the check then counted
+  what it read either side of the clear; with the window the remote drop is raced and left to this CPU, exactly as
+  the walk cache's miss path does it.
+- `tests/test_mmu.c` adds a check of `hv_tlb_check_all` itself: a current entry counts nothing and an entry whose
+  leaf now maps another page counts one, with the walk window shut again after each (the change above is a window
+  held across every pass, so an unbalanced one would show as an odd `walk_seq` or a live `walk_depth`), and a remote
+  drop arriving inside that window is raced and left to the CPU.
+- Verified on the build Mac: `make build/vm.o build/dispatch.o build/mmu.o`, `make build/ios/host/vm.o
+  build/ios/core/dispatch.o build/ios/core/mmu.o` (iPhoneOS 27.2 SDK) build with no new warnings (the pre-existing
+  ones in `translate.c`, `dispatch.c`, `mmu.c`, `trans_cache.c` and `test_jit.c` stay), `./build/test_jit` passes
+  every test (12 programs x 2 seeds, 0 failures, ring: 122112 evictions, 0 full flushes) and `./build/test_mmu`
+  reports 288 checks, 0 failures. Not yet booted in a guest: the next `signal 10` dump says which of the two the
+  crash was (a slot/return entry naming an address a little before `pc`, or an entry whose tag and addend are not
+  one entry's), and the switch-flush stat now shows whether the skipped TLBI kept anything bad between checks.
+
+### The Home page stops re-running the root on every scroll frame
+- The Home lag was not the title's scroll logic (the pushed pages' titles use the same) but where
+  its offset goes: a tab page reports its title's scroll to the root, and the root re-evaluated its
+  whole body — Home included — on every report, while a pushed page's `DeskSubtitle` keeps its
+  scroll in its own state and re-runs only its title. The reported offset is now folded
+  (`Desk.reportedTitleOffset`): negative offsets (overscroll) pass through, and positive ones fold
+  to the pin threshold or zero, so the root only hears of a change when the title pins, unpins, or
+  is pulled below its top (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`).
+
+### The Home title fades and scales down with its page as a start's preview flies, instead of leaving with the pill
+- The title was hidden with the tab pill during a start's preview zoom, moving up out of the view with
+  it. It now stays with the page: it takes the page's fade and its 0.96 bottom-anchored scale on the
+  zoom's ease, so the title shrinks down behind the flying preview like the rest of Home, while the
+  pill still leaves upward (`ios/Henge/HengeApp.swift`).
+
+### The Home title stays on its header and the pushed titles pin under their bar
+- Pulled down past its top, the Home title drifted away from its version and JIT badge: the
+  header's scroll reading sat inside the header's own scale, so the measured offset followed the
+  scale and fed it back — the title moved off its block and the whole Home page lagged with the
+  extra updates each frame. The reading is now outside the scaled header, unscaled, so the title
+  stays on its block and the Home page scrolls smoothly again (`ios/Henge/HomeView.swift`,
+  `ios/Henge/Theme.swift`).
+- On iPad the pushed pages (Machine settings, Engine settings, Keyboard, the Details sheet) put
+  their content below their bar by `pageTop` (86), which already includes the tab pill's
+  clearance the 44-point navigation bar takes there — so their titles rested and pinned about 44
+  points too low. A pushed page now starts `pageTop - tabPillClearance` (40) below its bar, the
+  same height as a tab page's title, and pins 10 points below the bar; the Details sheet (which
+  starts `sheetTop` below its bar) pins 8 points below it instead of up into it
+  (`contentTop(pushed:)` and `DeskSubtitle`'s `travel` in `ios/Henge/Theme.swift`,
+  `ios/Henge/SessionView.swift`).
+
 ### The eviction takes out any slot whose value names the segment, and the crash handler names the fault
 - The `HV_SWITCH_FLUSH=2` run (0.3.5 (101) `4eee52baba41`, `HV_WC=1`, `HV_WC_CHECK=1`,
   `HV_WALK_LOG=1`, 7168 MB, 4 CPUs, 1843 MB JIT region) crashed in translated code twice (`signal
@@ -114,6 +187,14 @@ Every change keeps its original author in the git history.
   last second before it leaves (`JITCoordinator` in `ios/Henge/JIT/JITSetup.swift`,
   `StatusOverlay`/`JITStatusOverlay` in `ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`,
   `ios/Henge/JIT/JITSetupView.swift`).
+- The overlay is mounted while hidden, so the step it arrived with swapped in from the
+  placeholder it sat with ("Enabling JIT…", no description) — a ghost step before the
+  first, its description only appearing at that swap. `JITStatusOverlay` now counts its
+  arrivals (`arrival`, `.id`) so each arrival draws its lines directly; changes while it
+  stands still swap by the blur.
+- The checkmark popped in at once, ahead of the words. The symbol is now part of the
+  swapped value (`StatusLines.done`): the wheel blurs out with the old lines and the
+  checkmark blurs in with "JIT is on." on the same progress.
 
 ### Pushed pages pin their titles too, the pin lands 0.22 s, and the overscroll's growth takes the whole pull
 - The tab pages' title pinned and grew, while Machine settings, Engine settings, Keyboard and the
