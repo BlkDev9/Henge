@@ -87,7 +87,10 @@ def package(args):
             # "inputmethod" (the picker filters the rest out before reading Info.plist), and
             # imklaunchagent requires the connection name to be "<bundle id>_Connection".
             # macOS 26 also refuses to start a method that lacks the delegate, data source and
-            # session controller keys, so all four point at the controller.
+            # session controller keys, so all four point at the controller. And an input method
+            # is a UI element app, not a background-only one: LSUIElement, never
+            # LSBackgroundOnly, as every input method that works on macOS 26 is — IMK does not
+            # start the controller of a background-only bundle (WindInput, Squirrel, vChewing).
             input_app = root / 'Henge Input.app'
             input_contents = input_app / 'Contents'
             input_executable = input_contents / 'MacOS' / 'henge-input'
@@ -105,7 +108,7 @@ def package(args):
                 'CFBundleVersion': '1',
                 'CFBundleShortVersionString': '1.0',
                 'LSMinimumSystemVersion': '12.0',
-                'LSBackgroundOnly': True,
+                'LSUIElement': True,
                 'NSPrincipalClass': 'NSApplication',
                 'InputMethodType': 'Keyboard',
                 'InputMethodConnectionName': 'dev.henge.inputmethod_Connection',

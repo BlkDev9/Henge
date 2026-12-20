@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Henge Input is a UI element app, and selects itself from the installed sources
+- Henge Input was installed as `LSBackgroundOnly`, so it had no window server connection:
+  macOS listed it in the input menu and enabled it, but no text field ever activated it and
+  no focus came. It is `LSUIElement` now, as Squirrel, vChewing and WindInput are, and
+  never `LSBackgroundOnly` (`tools/package_native_touch.py`).
+- Selecting it looked only among the enabled sources (`TISCreateInputSourceList` without
+  the installed ones): a mode macOS knew but had not yet listed as enabled was never found,
+  and the selection failed without a word. It is looked for among every installed source
+  now, and a failed selection says so in `helper.log` (`input method: could not select
+  Henge Input`, with the status), as does a focus report that does not reach Henge
+  (`input method: the focus report 1 did not reach Henge`, with the status), so a keyboard
+  that does not open has a place to look (`tools/henge-agent.m`).
+- Verified on the build Mac: `make build/henge-agent` compiles clean and the packaged
+  `Henge Input.app` carries `LSUIElement` and no `LSBackgroundOnly`
+  (`make build/henge-touch-agent.tar.gz`). Not yet run in a guest: the set up command
+  installs the new bundle, so run it once and choose Henge Input in the input menu if the
+  keyboard does not open by itself.
+
 ### The Touch Bar streams through the second generation of the DFR simulator, as macOS 11 and later make it
 - With Guest Tools current and macOS showing the DFR display on (its Touch Bar settings and
   Customize Control Strip are there), the strip still did not come: macOS 27 answered the

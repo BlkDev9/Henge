@@ -356,6 +356,10 @@ static void reportKeyboardFocus(BOOL focused) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int status = 0;
         request(@"PUT", @"/.henge/focus", data, &status, NULL);
+        // The log's line when the report does not arrive, so a keyboard that never comes has a
+        // place to look: the report reached Henge (204), or it did not.
+        if (status != 204)
+            hengeLog(@"input method: the focus report %@ did not reach Henge (status %d)", focused ? @"1" : @"0", status);
     });
 }
 
@@ -383,14 +387,17 @@ static void reportKeyboardFocus(BOOL focused) {
 /* Make Henge Input the current source. macOS adds a new third-party source to the enabled list
    only at the next login, so the set up command cannot select it in the session it installed
    into; calling this once after login is what turns the auto keyboard on without a trip to the
-   input menu. */
+   input menu. The source is looked for among every installed one, not only the enabled: a mode
+   the system has registered but not yet listed as enabled is still the one to select. */
 static BOOL selectHengeInput(void) {
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, false));
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
     if (!sources.count) return NO;
     TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
     TISEnableInputSource(input);
-    return TISSelectInputSource(input) == noErr;
+    OSStatus status = TISSelectInputSource(input);
+    if (status != noErr) hengeLog(@"input method: could not select Henge Input (%d)", (int)status);
+    return status == noErr;
 }
 
 static int runInputMethod(void) {
@@ -403,14 +410,18 @@ static int runInputMethod(void) {
     static IMKServer *server;
     server = [[IMKServer alloc] initWithName:HENGE_INPUT_CONNECTION bundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
     if (!server) {
-        hengeLog(@"could not start the input method server");
+        hengeLog(@"input method: could not start the input method server");
         return 1;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         for (int attempt = 0; attempt < 10; attempt++) {
-            if (selectHengeInput()) break;
+            if (selectHengeInput()) {
+                hengeLog(@"input method: Henge Input is the current input source");
+                return;
+            }
             sleep(1);
         }
+        hengeLog(@"input method: Henge Input could not be made the current input source; choose it in the input menu");
     });
     [NSApplication sharedApplication];
     [NSApp run];
