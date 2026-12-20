@@ -108,6 +108,27 @@ Every change keeps its original author in the git history.
   or short it prints the raw bytes instead of nothing (`core/exception.c`), so the next
   such panic says zeroed buffer against a short name against a pointer nothing can
   read.
+- And the next build's boots with the fallback live went wrong in their own way, which
+  is what the fallback has to answer for now: two boots at 4 CPUs / 4096 MB started,
+  ran the kernel far enough to enumerate the USB and rewrite the trees, and then went
+  nearly idle for half a minute -- `blocks/s` 86 k falling to 936 -- with `boot_args`
+  only after a 33-second stall in one and never in the other, and the secondary cores
+  never seen on, so the app's own watch called it `the guest isn't starting` and the
+  boots were stopped and retried -- the loop. The third boot, at the ordinary 3 CPUs /
+  6144 MB, never even left iBoot: stage 1 panicked inside Apple's own allocator
+  (`__firebloom_panic: ptr_oob`). The one thing every one of these boots shares that
+  every healthy boot before it lacked is guest RAM backed by the unlinked file. Two
+  things in the fallback were wrong and are fixed (`devices/vmapple.c`): the prefault
+  thread touched every page with an atomic add of zero, and an RMW marks a
+  `MAP_SHARED` page **dirty** -- so the whole 4-6 GB of guest RAM sat in the kernel's
+  write-back queue from the boot's first seconds, gigabytes of flash writes racing
+  the boot's own disk reads. It reads the pages now: they are paged in, clean, and
+  the kernel has nothing to write back. And `HV_RAM_ANON=1` keeps the machine on the
+  anonymous region exactly as before the fallback (it still sits outside the
+  footprint; the protect is still refused, the log says so) -- the A/B that tells the
+  file's own behaviour from the boot's other variables: a boot that loops on the file
+  and runs with `HV_RAM_ANON=1` names the file, and one that loops either way names
+  something else.
 
 ### A quick tap on Start starts the Mac again, with the bounce kept
 - The Start button's under-finger press came back (the preview takes the hero's place and
