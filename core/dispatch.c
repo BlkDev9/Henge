@@ -2163,6 +2163,26 @@ static int run_loop(HvCpu *cpu, int one) {
                 for (int k = 0; k < 16; k++)
                     fprintf(stderr, " %llx", (unsigned long long)p->recent[(p->nrecent + k) & 15]);
                 fprintf(stderr, "\n");
+                /* The branch that put us here: a direct B or B.cond names the va it goes to, and
+                   a register branch (BR/BLR/RET) says the guest's own register chose a user
+                   address -- its data, not a placement of ours. The encoding decides which. */
+                if (prev_b && prev_b->code) {
+                    uint32_t n = prev_b->ninsns < 4 ? prev_b->ninsns : 4, last = prev_b->code[prev_b->ninsns - 1];
+                    fprintf(stderr, "  its last words (va %llx):", (unsigned long long)((int64_t)prev_b->va + ((int64_t)prev_b->ninsns - n) * 4));
+                    for (uint32_t k = prev_b->ninsns - n; k < prev_b->ninsns; k++)
+                        fprintf(stderr, " %08x", prev_b->code[k]);
+                    if ((last & 0x7c000000u) == 0x14000000u)
+                        fprintf(stderr, " -- B to va %llx", (unsigned long long)((int64_t)prev_b->va + ((int64_t)prev_b->ninsns - 1 + ((int64_t)(last << 6) >> 6)) * 4));
+                    else if ((last & 0xff000010u) == 0x54000000u)
+                        fprintf(stderr, " -- B.cond to va %llx", (unsigned long long)((int64_t)prev_b->va + ((int64_t)prev_b->ninsns - 1 + ((int64_t)(int32_t)(last << 8) >> 13)) * 4));
+                    else if ((last & 0xfffffc1fu) == 0xd61f0000u)
+                        fprintf(stderr, " -- BR x%u", (last >> 5) & 31);
+                    else if ((last & 0xfffffc1fu) == 0xd63f0000u)
+                        fprintf(stderr, " -- BLR x%u", (last >> 5) & 31);
+                    else if ((last & 0xfffffc1fu) == 0xd65f0000u)
+                        fprintf(stderr, " -- RET x%u", (last >> 5) & 31);
+                    fprintf(stderr, "\n");
+                }
             }
         }
         if (m->log && !cpu->el && ((cpu->pc >> 55) & 1)) { /* EL0 can never run kernel code: say how we got here */

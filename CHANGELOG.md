@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Three corruption shapes now on record, and the el1-at-user-pc dump names its branch
+- The resumed session (a snapshot 37 minutes old) put a fourth guest corruption on record:
+  the engine's own warning fired -- EL1 code's next pc was a user address -- and the kernel
+  then panicked executing `launchd`'s user text at EL1 (`Kernel instruction fetch abort at
+  pc 0x1000843f4`, pid 1, EC 0x21 same-EL). The dump's `elr`/`spsr` show exception-return
+  state that does not match where the branch went, and the kernel stack's frame above the
+  trap holds `launchd`'s user return address where a kernel one belonged: a corrupted
+  kernel stack, not a legitimate ERET. The cold boot after it added a fifth: `opendirectoryd`
+  through `AppleVPKeyStore` reading **14338 bytes past a 96-byte `kalloc.type4.96`
+  element** -- a corrupted buffer length, an order of magnitude past the 2-byte edge of the
+  first panic -- with the AES device's driver having started a command 94 ms before that
+  the ring never saw complete. The syspolicyd crypto panic stays the third shape. What the
+  audit says so far: the AES device's own DMA is bounds-checked on both sides
+  (`hv_phys_ptr` on src and dst, the store-IV write bounded), and its keys are
+  self-consistent inside the VM (the credentials were encrypted with these same builtin
+  keys at install), so the corruption is not an out-of-bounds engine write; all three
+  shapes are the guest reading its own memory as something else.
+- The `el1 at user pc` dump now prints the branch that put the guest there: the previous
+  block's last words, and the encoding's meaning -- a direct `B`/`B.cond` names the va it
+  goes to (a placement of ours would show as a target that is not the guest's), a
+  `BR`/`BLR`/`RET` names the register whose value the guest itself chose. That one line
+  decides translator-versus-guest for this shape
+  (`core/dispatch.c`).
+
 ### The fresh panic is named, and the trap dumps the text its argument points at
 - Printing every distinct panic text did its job: the boot after it showed the persisted
   `opendirectoryd` copy and its own -- `panic: non-sensical crypto hash method: ` in
@@ -27,8 +51,10 @@ Every change keeps its original author in the git history.
   Image…" and a bare "Enabling JIT…" stood in before any status arrived. The screen now
   opens on "Starting Henge's JIT helper" with "Mounting DDI, this will take a few
   seconds" under it — the first step's own lines, which also stand in while no status
-  has arrived yet, on the session's overlay and the walkthrough's alike — and the rest
-  of the sequence follows unchanged (`ios/Henge/JIT/JITSetup.swift`,
+  has arrived yet, on the session's overlay and the walkthrough's alike. The helper's
+  enable opens on the same pair (a launch or a Turn On JIT never ran the check step,
+  so its hold-still line came up first); the hold-still line moves to the attach wait,
+  where the hold actually happens (`ios/Henge/JIT/JITSetup.swift`,
   `ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
 
 ### A guest RAM page the system took back stopped the whole app; now it stops the Mac

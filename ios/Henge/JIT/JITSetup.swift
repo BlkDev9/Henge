@@ -394,8 +394,14 @@ final class JITCoordinator: ObservableObject {
         error = nil
         connectionProblem = nil
         advice = nil
-        if attempt == 1 { status = "Starting Henge's JIT helper…" }
-        detail = "The screen may hold still while the debugger attaches."
+        // The first pair is the helper starting and mounting; the hold-still line waits
+        // for the attach, where the hold actually happens.
+        if attempt == 1 {
+            status = "Starting Henge's JIT helper"
+            detail = "Mounting DDI, this will take a few seconds"
+        } else {
+            detail = "The screen may hold still while the debugger attaches."
+        }
         log("enabling JIT with the built-in helper" + (attempt > 1 ? " (attempt \(attempt))" : ""))
         var readiness: Timer?
         var finished = false
@@ -420,6 +426,7 @@ final class JITCoordinator: ObservableObject {
                 .enable(targetPID: getpid(), pairingData: pairing, scriptBase64: script, rsdPort: port),
                 started: { [weak self] in
                     if attempt == 1 { self?.status = "Waiting for the helper to attach…" }
+                    self?.detail = "The screen may hold still while the debugger attaches."
                     readiness = Self.waitForDebugger { attached in
                         finish(attached ? nil : "The helper did not attach within 90 seconds. "
                                               + "Check that LocalDevVPN is connected, then try again.")
