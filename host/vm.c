@@ -193,13 +193,17 @@ static int fail(char *err, size_t n, const char *msg) {
 /* An 8-4-4-4-12 UUID in text into its sixteen bytes. 1 if it reads as one. */
 static int parse_uuid(const char *s, uint8_t out[16]) {
     if (!s || strlen(s) != 36) return 0;
-    int j = 0;
+    int j = 0, hi = 1; /* hi: this nibble is a byte's first; a byte starts after every two hex
+                          characters, not only after a dash -- taking the dash as the only
+                          boundary counted 27 bytes into out[16] and wrote eleven past it,
+                          over the fields that follow in HvPlatformId (the ROM among them). */
     for (int i = 0; i < 36; i++) {
         if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return 0; continue; }
         int c = (unsigned char)s[i];
         int v = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
         if (v < 0) return 0;
-        if (i == 0 || s[i - 1] == '-') out[j] = (uint8_t)(v << 4); else { out[j] |= (uint8_t)v; j++; }
+        if (hi) { out[j] = (uint8_t)(v << 4); hi = 0; }
+        else { out[j++] |= (uint8_t)v; hi = 1; }
     }
     return j == 16;
 }

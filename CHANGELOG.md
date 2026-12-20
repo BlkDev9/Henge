@@ -6,6 +6,46 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Generate New Serials wrote a corrupted identity, and the boot's UUID overflowed the ROM
+- The About This Mac card's identity path had one bug with three faces. The UUID text parser
+  treated a dash as the only place a byte starts, but in an 8-4-4-4-12 UUID a byte starts
+  after every two hex characters: of thirty-two nibbles only five landed in the
+  first-nibble branch, so the parse counted 27 bytes into `out[16]` and wrote eleven past
+  it (`host/vm.c` `parse_uuid`, `ios/Henge/Native/henge-vm.c` `henge_vm_machine_identity`).
+  The settings copy wrote its overflow over the stack beside it -- the identity being built,
+  its serial first -- so pressing Generate New Serials with a UUID set wrote a corrupted
+  serial home (`FK1YYZHMSR` came back `GO?__ZHMWR`): the letters-with-`?`-and-`_` strings
+  the fields showed, and the model number with `^=` in it, that no generator here can make.
+  `generateSerials` saved that output, so every boot after it reported the corrupted
+  identity; and `parse_uuid`'s overflow ran on the boot path too, where `out` is the
+  identity's UUID field itself -- the eleven bytes landed in the ROM beside it, which is
+  the firmware address the guest boots with. The panicking boots' log shows a ROM that is
+  not one of Apple's OUIs (`d8:63:75:2f:ff:7f`) beside a `Z^=` model number: the corrupted
+  SMBIOS this build booted with. The `j == 16` guard also meant a valid UUID never parsed
+  at all, so the guest kept the machine identifier's UUID however the field was set.
+- The parse now counts each byte from its own nibble parity in both copies; a valid UUID
+  parses to its exact bytes, `j` is 16, and nothing is written past the array. The same run
+  reproduced all three states of the settings path: with the last boot's applied identity
+  present, the corrupted serial; after the fix, the applied values whole, with the UUID
+  override now reaching the guest.
+- Generate New Serials also drew the Mac's last applied identity back instead of a new one:
+  `MachineIdentity.fresh` called the settings' `henge_vm_machine_identity`, which reads the
+  values `MachineIdentity.apply` left for the boot, and mixes them into the result -- the
+  button left the board serial and the rest unchanged and could write a blend of old and
+  new. It calls `henge_vm_generated_identity` now, the call the changelog already named and
+  the one function that reads neither the applied identity nor the Mac's stored fields
+  (`ios/Henge/Machines.swift`).
+- Verified on the build Mac: the harness over the real functions shows the corrupted serial
+  before the fix and the clean paths after, `parse_uuid` returns the exact bytes of the
+  UUID it reads and refuses short, bad-character and bad-dash strings; `vm.o` builds for
+  macOS and iPhoneOS 27.2, `henge-vm.o` for the app, `test_jit`, `test_mmu` (292),
+  `test_platform`, `test_devices` (550) and `test_dt_fixup` all pass. A Mac whose fields
+  were filled by the old button should press Revert to Generated or Generate again before
+  its next boot: the corrupted values are stored in the machine and the fix does not
+  rewrite them. The `syspolicyd` panic sits on the identity-verification path these
+  corrupted values feed, so the next boot with a whole identity is also that panic's
+  first test.
+
 ### Guest Tools from an older Henge build is told so, and the Touch Bar asks for its update
 - The Mac's Touch Bar never showed on a Mac whose Guest Tools was installed before the
   Touch Bar existed: the helper from before never asks for the bar, and the app read it as a

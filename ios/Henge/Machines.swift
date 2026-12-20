@@ -153,9 +153,18 @@ enum MachineIdentity {
     /// The identity a fresh machine identifier makes for the fields' "Generate New Serials":
     /// the serial, board serial, model number, UUID and MAC of a new ECID (a random seed), for
     /// the model the Mac reports. The same seed makes the same identity, so a new serial typed
-    /// in by hand is not regenerated behind the user's back.
+    /// in by hand is not regenerated behind the user's back. The generated-identity call, not
+    /// the settings one: that reads the identity the last boot applied, so a Generate drew the
+    /// Mac's old values back (and mixed them with the seed's) instead of a new identity.
     static func fresh(_ mac: VirtualMac, seed: UInt64) -> Generated {
-        identity(ecid: seed, software: nil, model: pickedModel(mac))
+        var serialText = [CChar](repeating: 0, count: 13), mlbText = [CChar](repeating: 0, count: 18)
+        var modelNumberText = [CChar](repeating: 0, count: 12), uuidText = [CChar](repeating: 0, count: 37)
+        var macText = [CChar](repeating: 0, count: 18)
+        henge_vm_generated_identity(seed, pickedModel(mac).flatMap { $0 }, &serialText, &mlbText,
+                                    &modelNumberText, &uuidText, &macText)
+        return Generated(serial: String(cString: serialText), boardSerial: String(cString: mlbText),
+                         modelNumber: String(cString: modelNumberText), uuid: String(cString: uuidText),
+                         mac: String(cString: macText))
     }
 
     /// The model the guest's identity follows from the model picker, or nil for the device's own

@@ -110,14 +110,18 @@ void henge_vm_machine_identity(uint64_t ecid, const char *software_serial, const
     if (identity_mlb[0]) snprintf(id.mlb, sizeof id.mlb, "%s", identity_mlb);
     if (identity_model_number[0]) snprintf(id.model_number, sizeof id.model_number, "%s", identity_model_number);
     if (identity_uuid[0] && strlen(identity_uuid) == 36) {
+        /* A byte starts after every two hex characters, not only after a dash: taking the dash
+           as the only boundary counted 27 bytes into parsed[16] and wrote eleven past it, over
+           the stack beside it (id.serial among it) -- a Generate with a UUID set wrote a
+           corrupted serial home. The nibble's place in its byte is its own count's parity. */
         uint8_t parsed[16];
-        int ok = 1, j = 0;
+        int ok = 1, j = 0, hi = 1;
         for (int i = 0; i < 36 && ok; i++) {
             if (i == 8 || i == 13 || i == 18 || i == 23) { ok = identity_uuid[i] == '-'; continue; }
             unsigned v;
             if (sscanf(identity_uuid + i, "%1x", &v) != 1) ok = 0;
-            else if (i == 0 || identity_uuid[i - 1] == '-') parsed[j] = (uint8_t)(v << 4);
-            else parsed[j++] |= (uint8_t)v;
+            else if (hi) { parsed[j] = (uint8_t)(v << 4); hi = 0; }
+            else { parsed[j++] |= (uint8_t)v; hi = 1; }
         }
         if (ok && j == 16) memcpy(id.uuid, parsed, 16);
     }
