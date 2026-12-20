@@ -59,11 +59,13 @@ struct RootView: View {
     /// faded out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
-    /// The preview's own bounce: it gives inward (1 → 0.93 → 1, inside the hero's frame),
-    /// never over 1 — the bounce scales inside, not outside. The give is a straight 0.3 s
-    /// (no ease); the rise back takes the zoom's sharp ease over 0.3 s. A start gives
-    /// first and the zoom picks up from the bottom of it, the rise back running with the
-    /// scale up; a close gives after the zoom has shrunk home. 1 at rest.
+    /// The preview's own bounce: it gives inward (1 → 0.97 → 1, inside the hero's frame),
+    /// never over 1 — the bounce scales inside, not outside. A light breath, not a flinch:
+    /// 3% inward, and the give and the rise back each an ease-out over 0.2 s, so it moves
+    /// at once and comes off smoothly. A start's give happens while the Start button is
+    /// held (`startPressed`), so the lift starts the zoom from the bottom of the bounce
+    /// at once, the rise back running with the scale up; a close gives after the zoom has
+    /// shrunk home. 1 at rest.
     @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
@@ -139,11 +141,14 @@ struct RootView: View {
                     ZStack(alignment: .top) {
                         pages
                         scrollEdge
-                        // The preview flies above the page but under the tab pill and the
-                        // page title: they leave upward out of the view as it grows, never
-                        // covered by it.
+                        // The preview flies above the page's idle title — the title fades
+                        // and scales down with the page under it like the rest of the page —
+                        // and under the pinned mini title, which leaves upward with the tab
+                        // pill instead (the `zIndex`es below).
                         bootZoomOverlay
+                            .zIndex(1)
                         pageTitle
+                            .zIndex(zoomOut && titlePinned ? 2 : 0)
                         tabBar
                             // Two points down: the bar's top line sits level with the
                             // page's own back button and the window's controls beside it
@@ -151,6 +156,7 @@ struct RootView: View {
                             // the pill is centred on its labels and the row's padding is
                             // even all round, so the bar meets them on one line.
                             .padding(.top, 2)
+                            .zIndex(3)
                     }
                 } else {
                     // The page's own colour fades up over the last of the page, behind the
@@ -165,14 +171,21 @@ struct RootView: View {
                     // at the top of a page (the page's own colour is all there is) and
                     // fades in as the title collapses, growing taller behind it, so the
                     // pinned title is readable over content scrolling under it.
-                    pages
-                        .overlay(alignment: .top) { topEdge }
-                        .overlay(alignment: .bottom) { bottomEdge }
-                        .overlay { bootZoomOverlay }
-                        .overlay(alignment: .top) { pageTitle }
-                        .safeAreaInset(edge: .bottom, spacing: 0) {
-                            tabBar.padding(.bottom, 4)
-                        }
+                    ZStack(alignment: .top) {
+                        pages
+                            .overlay(alignment: .top) { topEdge }
+                            .overlay(alignment: .bottom) { bottomEdge }
+                        // As on iPad: the idle title stays under the flying preview and
+                        // fades and scales down with its page, while a pinned mini title
+                        // rides above the preview and leaves with the tab pill.
+                        bootZoomOverlay
+                            .zIndex(1)
+                        pageTitle
+                            .zIndex(zoomOut && titlePinned ? 2 : 0)
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        tabBar.padding(.bottom, 4)
+                    }
                 }
             }
             // The page colour fills the window outside the blur: with the background under
@@ -309,7 +322,8 @@ struct RootView: View {
     /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(start: startMac, zoomingID: bootZoom?.id ?? running?.id,
+            page(HomeView(start: startMac, press: startPressed,
+                          zoomingID: bootZoom?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
@@ -368,7 +382,7 @@ struct RootView: View {
         zoomBounce = 1
         withAnimation(reduceMotion ? nil : DeskMotion.give) { sessionDown = true }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard bootZoom?.id == mac.id, sessionDown else { return }
             // Released without animation while the page is still hidden: snapping back to
             // full size there cannot be seen, and the fade below runs at full size.
@@ -385,20 +399,49 @@ struct RootView: View {
             }
             try? await Task.sleep(nanoseconds: 320_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The close's bounce: the preview gives inward over a straight 0.3 s to 93%,
-            // then the scale up carries it back to full on the zoom's own sharp ease over
-            // 0.3 s — inside the hero's frame, never shrunk to nothing — and then the
-            // overlay clears, the hero picture taking its place at the same size the frame
-            // after.
-            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.93 }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            // The close's bounce: the preview gives inward over an ease-out 0.2 s to 97%,
+            // then the rise carries it back to full on the same ease-out over 0.2 s —
+            // inside the hero's frame, never shrunk to nothing — and then the overlay
+            // clears, the hero picture taking its place at the same size the frame after.
+            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard bootZoom?.id == mac.id else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
             zoomBounce = 1
+        }
+    }
+
+    /// The Start button under the finger: while it is held the preview takes the hero's
+    /// place and gives inward on the bounce's own ease (`DeskMotion.give`), so the lift
+    /// starts the zoom from the bottom of the bounce at once (`startMac`) — it scales up
+    /// the moment the finger comes off, never waiting out a give after the tap. Let go
+    /// without a start (the finger slid off the button), the bounce comes back to full and
+    /// the preview leaves the hero as if it was never pressed.
+    private func startPressed(_ mac: VirtualMac, down: Bool) {
+        if down {
+            guard running == nil, bootZoom == nil else { return }
+            zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+            guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else { return }
+            zoomBounce = 1
+            bootZoom = mac
+            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
+            return
+        }
+        // The finger left the button: a lift inside it has already started the zoom in
+        // the button's own action (`startMac` sets `zoomOut`), so only a press that never
+        // became a start comes back. Waited a tick, so the action's call lands first.
+        DispatchQueue.main.async {
+            guard running == nil, bootZoom?.id == mac.id, !zoomOut else { return }
+            withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard running == nil, bootZoom?.id == mac.id, !zoomOut else { return }
+                bootZoom = nil
+                zoomBounce = 1
+            }
         }
     }
 
@@ -411,7 +454,15 @@ struct RootView: View {
     /// top first. Without a preview to fly, or with Reduce Motion, the session opens with
     /// its own fade-in.
     private func startMac(_ mac: VirtualMac) {
-        guard running == nil, bootZoom == nil else { return }
+        guard running == nil else { return }
+        // The Start button was held: the bounce has already given inward under the finger
+        // (`startPressed`), so the zoom picks up from its bottom the moment it lifts —
+        // it scales up at once, with no give to wait out after the tap.
+        if bootZoom?.id == mac.id, !zoomOut {
+            flyStart(mac)
+            return
+        }
+        guard bootZoom == nil else { return }
         zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
         guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else {
             // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
@@ -428,32 +479,42 @@ struct RootView: View {
             }
             return
         }
-        // The copy takes the hero's place in the same frame it is asked for, at the hero's
-        // own size — no jump — then gives inward: a straight 0.3 s carries it down to 93%
-        // inside the hero's frame, and the zoom picks up from the bottom of it — the
-        // bounce's rise to full (0.32 s) runs with the start of the scale up (0.32 s, the
-        // sharp ease: slow for its first 0.13 s, quick through the middle and slow to its
-        // end), while the page fades out and settles smaller behind. The bounce is 0.62 s
-        // in all (0.3 + 0.32); one movement start to finish, with no pause at 93%
-        // and none at full size.
+        // A start with no press before it (a dialog's own button, say): the copy takes
+        // the hero's place in the same frame it is asked for, at the hero's own size — no
+        // jump — then gives inward: an ease-out 0.2 s carries it down to 97% inside the
+        // hero's frame, and the zoom picks up from the bottom of it — the bounce's rise to
+        // full (ease-out 0.2 s) runs with the start of the scale up (0.32 s, the sharp
+        // ease: slow for its first 0.13 s, quick through the middle and slow to its end),
+        // while the page fades out and settles smaller behind. The bounce is 0.4 s in all
+        // (0.2 + 0.2), a light breath rather than a stiff flinch; one movement start to
+        // finish, with no pause at 97% and none at full size.
         zoomBounce = 1
         bootZoom = mac
-        withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.93 }
+        withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
         Task { @MainActor in
-            // The give takes 0.3 s; the zoom begins from the bottom of it, the rise back
+            // The give takes 0.2 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard bootZoom?.id == mac.id else { return }
-            // The zoom's own curve, carried by the flip itself: the zoom's position,
-            // scale and corners ride this transaction, and the animatable modifiers that
-            // draw the scale and corners carry the same curve on their own changes too
-            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes 0.32 s.
-            withAnimation(reduceMotion ? nil : DeskMotion.zoom) { zoomOut = true }
-            withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
-            withAnimation(reduceMotion ? nil : DeskMotion.zoom.delay(0.08)) {
-                pageHidden = true
-                pageScaled = true
-            }
+            flyStart(mac)
+        }
+    }
+
+    /// The zoom from the bounce's bottom: the flight to the screen with the bounce's rise
+    /// to full, the page fading out and settling smaller behind, then the session under
+    /// the black and the overlay cleared.
+    private func flyStart(_ mac: VirtualMac) {
+        // The zoom's own curve, carried by the flip itself: the zoom's position, scale
+        // and corners ride this transaction, and the animatable modifiers that draw the
+        // scale and corners carry the same curve on their own changes too (`BootZoom`,
+        // `BootZoomScreenCorner`) — the scale up takes 0.32 s.
+        withAnimation(reduceMotion ? nil : DeskMotion.zoom) { zoomOut = true }
+        withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
+        withAnimation(reduceMotion ? nil : DeskMotion.zoom.delay(0.08)) {
+            pageHidden = true
+            pageScaled = true
+        }
+        Task { @MainActor in
             // The zoom (0.32 s) and the page's fade behind it (80 ms later): the flight
             // is landed, the black it fades into is on screen, and the session can open
             // under it unseen.
@@ -541,11 +602,11 @@ struct RootView: View {
                                    endCorner: Device.screenCornerRadius,
                                    band: band, innerCorner: innerCorner, grow: grow,
                                    glow: DeskGlow.shared.color(for: bootZoom)))
-                // The bounce: the preview gives inward (1 → 0.93 → 1) inside the hero's
-                // frame — never over 1, never scaled outside it — and its rise runs with
-                // the zoom: a start's scale up picks up from the bottom of the give, a
-                // close's gives after the zoom has shrunk home. Scaled about the
-                // picture's centre, before it is placed.
+                // The bounce: the preview gives inward (1 → 0.97 → 1) inside the hero's
+                // frame — never over 1, never scaled outside it — a light 3% breath, and
+                // its rise runs with the zoom: a start's scale up picks up from the bottom
+                // of the give, a close's gives after the zoom has shrunk home. Scaled
+                // about the picture's centre, before it is placed.
                 .scaleEffect(zoomBounce)
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
@@ -755,12 +816,13 @@ struct RootView: View {
             if size.width > 0 { titleSize = size }
         }
         .blur(radius: reduceMotion ? 0 : 12 * (1 - titleOpacity))
-        // While a start's preview flies, the page behind it fades out and settles
-        // smaller (`pageHidden`, `pageScaled`, on the zoom's ease 0.08 s in): the title
-        // stays with the page and takes the same fade and bottom-anchored scale,
-        // instead of leaving upward with the tab pill.
-        .opacity((edgeCovered || pageHidden) ? 0 : titleOpacity)
-        .scaleEffect(pageScaled ? 0.96 : 1, anchor: .bottom)
+        // A start's preview flight hides the title the way its own page does: the large
+        // title fades and scales down with the page behind the preview, while a pinned
+        // mini title leaves upward with the tab pill it sits under — and comes back down
+        // with it on a close.
+        .opacity((edgeCovered || (pageHidden && !(zoomOut && titlePinned))) ? 0 : titleOpacity)
+        .scaleEffect(pageScaled && !(zoomOut && titlePinned) ? 0.96 : 1, anchor: .bottom)
+        .offset(y: zoomOut && titlePinned ? -Desk.zoomHide : 0)
         .allowsHitTesting(false)
     }
 

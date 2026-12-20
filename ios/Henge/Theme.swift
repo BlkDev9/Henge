@@ -542,6 +542,10 @@ struct DeskButtonStyle: ButtonStyle {
     /// flight has landed. Nil: the recorded glow's accent, as always.
     var accent: Color? = nil
     var accentLight: Color? = nil
+    /// Called when the press begins or ends: the finger on the button, and off it again.
+    /// The Start button tells the root, so the preview's bounce gives while it is held and
+    /// the zoom starts from the bottom of it the moment the finger lifts. Nil: the button alone.
+    var press: ((Bool) -> Void)? = nil
     /// The screen's light: what the accent follows. Observed here, so a button redraws the
     /// moment the glow is recorded, instead of waiting for its page to re-render for
     /// another reason (a hover, a scroll).
@@ -570,6 +574,7 @@ struct DeskButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
+            .onChange(of: configuration.isPressed) { _, down in press?(down) }
     }
 }
 
@@ -614,17 +619,22 @@ enum DeskMotion {
     /// no bounce, over 0.32 s — slow for its first 0.13 s, quick through the middle, and
     /// slow to its end (the curve steep in the middle, flat at either end).
     static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.32) }
-    /// The preview giving inward at the start or close, and the session veil fading: a
-    /// straight 0.3 s, no ease — an ease-in-out there held the give still for its first
-    /// moments, which read as a pause before the bounce moved at all.
-    static var give: Animation { .linear(duration: 0.3) }
-    /// The preview coming back to full size after that give: the bounce's scale up, on
-    /// the zoom's own sharp ease over 0.3 s — the ease belongs to the scale up alone,
-    /// which lands smoothly, never to the give before it.
-    static var recover: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.3) }
+    /// The preview giving inward at the start or close, and the session veil fading: an
+    /// ease-out over 0.2 s — it moves from the first frame and glides to rest at the
+    /// bottom, where the straight 0.3 s run stopped dead at its 7% and read as a stiff
+    /// flinch. The bounce itself is lighter now: 3% inward (`zoomBounce`'s 0.97).
+    static var give: Animation { .easeOut(duration: 0.2) }
+    /// The preview coming back to full size after that give: the bounce's rise on the same
+    /// ease-out over 0.2 s — off the bottom at once and landing soft, where the sharp
+    /// spring curve held still, then jumped and stopped hard.
+    static var recover: Animation { .easeOut(duration: 0.2) }
     /// A page leaving on a tab switch, and the session veil's short fade: an ease-out
     /// so the leaving page is never slow to start.
     static var dismiss: Animation { .easeOut(duration: 0.2) }
+    /// The typing loupe leaving as the keyboard minimizes: an ease-out over 0.15 s — quicker
+    /// than the keyboard's own hide — so the loupe is gone as the keyboard goes down, never
+    /// sitting at the screen's bottom for the last of the panel spring.
+    static var loupeOut: Animation { .easeOut(duration: 0.15) }
     /// One Mac handing the hero to another: the incoming Mac's picture flies from its row
     /// up into the hero slot while the outgoing one sinks back into the row it now owns.
     /// An ease, not a spring: the two pictures cross, and neither may overshoot the slot
@@ -1289,6 +1299,36 @@ struct DeskSubtitle: View {
             if pin != pinned {
                 withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
             }
+        }
+    }
+}
+
+/// Calls back the moment a pushed page starts to leave: the navigation stack calls
+/// the hosted view controller's `viewWillDisappear` before the pop animation runs,
+/// while the page's path binding only changes once the pop has settled. A tab page
+/// clears its `pushed` flag there, so its title and scroll edge come back with the
+/// page under the closing one instead of appearing only when the transition ends.
+struct PageLeaving: UIViewControllerRepresentable {
+    let action: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller(action: action) }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.action = action }
+
+    final class Controller: UIViewController {
+        var action: () -> Void
+
+        init(action: @escaping () -> Void) {
+            self.action = action
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError("made in code") }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            // Only a pop removes the page from its parent; a page pushed over it keeps
+            // `pushed` set.
+            if isMovingFromParent { action() }
         }
     }
 }

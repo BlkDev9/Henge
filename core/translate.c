@@ -458,7 +458,13 @@ static uint32_t slot_take(HvMachine *m) {
 }
 
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
-    int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
+    /* plain 2: the exit of a conditional branch whose hot part hoisted the exit_req test (put_hoisted_check).
+       The hoisted test is skipped only on the *hot* side; the same slow code is what the hoisted check's asked
+       path (cold) jumps to when a request *is* pending, so this exit must still test exit_req itself -- a
+       chained exit with no test would take the guest's branch into the target block and go on running, which is
+       the state a request (an interrupt, a stop-the-world flush) exists to end. So only a plain 1 exits the test
+       here; a hoisted exit is emitted as if it were an ordinary one. */
+    int check = !(plain == 1 && (target > e->cur_pc) && !check_exits_always());
     int p0 = e->in_cold;
     e->site_direct = 0;
     uint32_t slot_index = ~0u;
@@ -1696,8 +1702,13 @@ static int translate_timer_read(Emit *e, uint32_t reg, int rt) {
         put(e, LDR_X(6, 28, physical ? HV_CPU_CNTP_CTL : HV_CPU_CNTV_CTL));
         put(e, UBFM_X(6, 6, 0, 1));                                /* ctl & 3 */
         put(e, LDR_X(7, 28, physical ? HV_CPU_CNTP_CVAL : HV_CPU_CNTV_CVAL));
-        put(e, 0xeb000000u | 7u << 16 | (uint32_t)r << 5 | 31u);      /* subs xzr, now, cval */
-        put(e, 0x9a9f37e0u | 7);                                    /* cset x7, hs */
+        /* ISTATUS: enabled and now >= cval, without touching the host's NZCV -- which is the guest's NZCV
+           while a block runs, and this is a read like any other (SUB/CMP with an S here silently changed a
+           condition the guest was about to branch on). A carry out of `cval - now` is now > cval (unsigned)
+           and `cval - now - 1` then reaches the borrow, i.e. now >= cval, with only ADD/SUB/AND/ORR/UBFM. */
+        put(e, SUB_X(7, 7, r));                                    /* cval - now */
+        put(e, 0xd1000000u | 1u << 10 | 7u << 5 | 7);             /* sub x7, x7, #1: no borrow iff now < cval */
+        put(e, UBFM_X(7, 7, 63, 63));                                  /* the borrow bit: 1 iff now >= cval */
         put(e, 0x8a000000u | 6u << 16 | 7u << 5 | 7);                 /* and x7, x7, x6: enabled too */
         put(e, UBFM_X(7, 7, 62, 61));                               /* lsl x7, x7, #2 */
         put(e, 0xaa000000u | 7u << 16 | 6u << 5 | 6);                 /* orr x6, x6, x7 */

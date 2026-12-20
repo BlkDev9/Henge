@@ -6,6 +6,90 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The ring stops trading slots, the hoisted exit checks exit_req again, and the inline timer read leaves NZCV alone
+- `hv_jit_evict_next` (`host/jit_region.c`) is FIFO again. `9991908` took back the least recently used segment and,
+  when that was not the oldest, **traded `seg_map` slots** between the segment being taken back and the cold one.
+  That moved a *live* segment to another ring slot while nothing bumped its `seg_epoch`: a CPU holding a cached
+  1 MB `chunk` in it passed `chunk_take`'s epoch test, kept writing into it, and the ring handed the slot over to
+  the writer, which refilled the same bytes — code placed on top of code that was still running. It is the shape
+  of every field log since: the guest gets through the boot and panics later in whatever the overwritten block
+  belonged to (`opendirectoryd` through `IOCrypteAcceleratorFamily`/`AppleS8000AES` in the 0.3.5 (101) logs, with
+  the AES engine idle 30.8 s before the dump and no failed command). A ring slot, the physical segment it names,
+  `seg_chunk_head`/`chunk_len`/`seg_slots` and a CPU's cached chunk are the same index only while `seg_map` is the
+  identity; the LRU order can return once the epoch and the slot lists move with a segment. `hv_jit_use`,
+  `seg_used` and `fill_seg` stay (the panic dump and `--stats` read them), and `evict_moved` is now always 0.
+  `tests/test_jit.c`'s `test_evict_uses` asserts the oldest is taken, that no slot moves, and that only the taken
+  segment's epoch moved.
+- `put_branch_exit` (`core/translate.c`) tests `exit_req` again for a branch whose hot part hoisted the test
+  (`plain == 2`). `9991908`'s hoisted asked path jumps to that exit's own slow code when a request is pending, and
+  the exit was emitted with `check = 0`, so the requested exit *chained into the target block and went on running*
+  — the one thing a request exists to prevent (an interrupt undelivered, a stop-the-world flush running while a
+  CPU keeps executing code it is about to rewrite). Only `plain == 1` skips the test now. This is the failure the
+  project recorded when it turned the hoop off (`8f9e492`: "macOS 27 panics in the guest with it on"), and the
+  asked path has been rewritten since (`9991908`) without ever being booted.
+- `HV_HOIST_CHECK` is off by default again (`core/machine.c`), as `8f9e492` had it: the knob's own comment says it
+  is not a supported setting for a macOS 27 boot, and a start should not get it from the default. `HV_HOIST_CHECK=1`
+  still asks for it, and the exit test above now makes that setting safe for the requested-exit case.
+- The inline `MRS` of `CNTV_CTL_EL0`/`CNTP_CTL_EL0` (9655bca, `translate_timer_read`) built ISTATUS with
+  `subs xzr, now, cval` + `cset`, which **wrote the host NZCV** — the guest's NZCV, which a block keeps in the
+  register for its whole run. A guest `cmp`/`b.cond` across that read could branch on the timer compare. It is now
+  the flag-free form (`sub`, `sub #1`, `lsr #63`, `and`, `orr`), same answer: bit 2 set iff enabled and
+  now >= cval.
+- Verified on the build Mac: `make build/vm.o build/dispatch.o build/mmu.o` and the iOS arm64 objects
+  (`build/ios/host/vm.o`, `build/ios/core/{dispatch,mmu,translate}.o`, `build/ios/host/jit_region.o`) compile with
+  the iPhoneOS 27.2 SDK and no new warnings; `test_jit` passes (12 programs x 2 seeds, 0 failures, ring: 122112
+  evictions, 0 moved, 0 full flushes), `test_mmu` 288 checks, `test_mem` 12 programs x 4 modes, `test_trans_cache`
+  0 failures. Not yet booted in a guest: the run that matters is a macOS 27 boot with `HV_HOIST_CHECK` left at its
+  default and the cache deleted, which should now reach the desktop.
+
+### The idle title stays under the flying preview while a pinned mini title rides above it with the pill
+- During a start's zoom the title was always drawn above the preview. Now its layer follows its
+  state: the idle title sits under the preview and fades and scales down with the page like the rest
+  of Home, while a pinned mini title stays above the preview and leaves upward with the tab pill —
+  on iPad and iPhone alike (`zIndex` in `ios/Henge/HengeApp.swift`).
+
+### A tab page's title comes back as a pushed page starts to close, not only after it has settled
+- Closing Machine settings, Engine settings or Keyboard left the tab page's title invisible for the
+  whole pop: the tab's `pushed` flag only cleared when the navigation path changed after the
+  transition settled, so the root kept the title hidden until then. The pushed pages now report
+  their pop the moment it starts (`PageLeaving`, the hosted view controller's `viewWillDisappear`),
+  and the tab clears `pushed` there, so its title returns with the page under the closing one
+  (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/SettingsView.swift`).
+
+### A pinned mini title leaves with the tab pill on a start, while the large title still scales down with its page
+- The large Home title fades and scales down with its page behind a start's preview, but a pinned
+  mini title now leaves upward with the tab pill it sits under (`Desk.zoomHide`), opaque on the way
+  up, and comes back down with the pill on a close — instead of scaling down with the page
+  (`ios/Henge/HengeApp.swift`).
+
+### The preview's bounce is lighter, shorter and eased, so it comes off smooth rather than stiff
+- The bounce dipped 7% inward (to 93%) over a straight 0.3 s run and rose back on the zoom's
+  sharp curve over 0.3 s — it stopped dead at the bottom and the rise held still before
+  hopping back, which read as a stiff flinch. It now dips 3% (to 97%) and both halves are an
+  ease-out over 0.2 s (`DeskMotion.give`/`recover`): it moves from the first frame and
+  glides to rest, a soft breath in 0.4 s instead of 0.62 s. The start's and close's waits
+  follow the shorter give and rise (0.2 s each), the close's bounce still after the zoom's
+  0.32 s (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+- The start's bounce now happens under the finger: holding the Start button gives the
+  preview inward at once (`DeskButtonStyle`'s press callback, `RootView.startPressed`), and
+  the lift starts the zoom from the bottom of the bounce the moment it comes off — it scales
+  up without waiting out the give after the tap. A press let go without a start (the finger
+  slid off) brings the bounce back and leaves the preview on the hero. A start with no press
+  before it (the Start Up Fresh dialog) still gives and then flies as before; the close is
+  unchanged (`ios/Henge/Theme.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
+### The typing loupe opens at the login screen wherever the pointer is, and leaves before the keyboard does
+- The loupe only opened when the pointer was in the lower half of the Mac's screen — the
+  half the keyboard usually covers — so at the login screen, with the pointer in the upper
+  half, it never came up. At the login screen (`henge_vm_login_screen_seen`) it now opens
+  wherever the pointer is, as it only looks at the bottom centre there anyway
+  (`loupeWanted` in `ios/Henge/SessionView.swift`).
+- Minimizing the keyboard left the loupe fading out on the panel spring (0.4 s with bounce)
+  while the keyboard was already down: it slid to the screen's bottom and sat there for the
+  last of the spring. It now leaves on a shorter ease-out (`DeskMotion.loupeOut`, 0.15 s),
+  quicker than the keyboard's own minimize, so it is gone as the keyboard goes down; it
+  still arrives on the panel spring (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+
 ### The crash handler reconstructs the inline TLB check that faulted, and the switch-flush check says what it found
 - The `HV_SWITCH_FLUSH=2` run of 0.3.5 (101) `36842d18d64a` (same knobs: `HV_WC=1`, `HV_WC_CHECK=1`,
   `HV_WALK_LOG=1`, `HV_SWITCH_FLUSH=2`, `HV_STATS=10`, 4 CPUs, 7168 MB, 1843 MB code cache) made one

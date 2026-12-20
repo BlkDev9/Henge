@@ -10,6 +10,10 @@ struct HomeView: View {
     /// Starts a Mac: the root plays the opening — the hero's preview flying from its place
     /// to the screen, the page fading out under it — and opens the session when it is done.
     let start: (VirtualMac) -> Void
+    /// The Start button's finger: true while it is down on the button, false when it leaves.
+    /// The root gives the preview's bounce inward while it is held, so the zoom scales up
+    /// from the bottom of it the moment the finger lifts.
+    let press: (VirtualMac, Bool) -> Void
     /// The Mac whose picture is flying to the screen, or the one a session is running:
     /// its hero slot holds empty for the while.
     let zoomingID: UUID?
@@ -199,7 +203,13 @@ struct HomeView: View {
                 .allowsHitTesting(flying == nil)
                 // The bar would only ever be an empty slab over the title when this scrolls.
                 .deskBarless()
-                .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
+                .navigationDestination(for: VirtualMac.self) { mac in
+                    MacSettingsView(mac: mac)
+                        // The tab is no longer sitting on a pushed page as the pop
+                        // starts, so its title comes back with it instead of appearing
+                        // only once the transition has settled.
+                        .background { PageLeaving { if pushed { pushed = false } } }
+                }
                 .onPreferenceChange(HeroSwitchFrameKey.self) { frames in
                     for (id, frame) in frames where frame.width > 0 { heroFrames[id] = frame }
                 }
@@ -689,6 +699,7 @@ struct HomeView: View {
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
         MacHero(mac: mac, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
+                press: { down in press(mac, down) },
                 turnOnJIT: { jit.enable() },
                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
@@ -822,6 +833,9 @@ private struct MacHero: View {
     let zoomingID: UUID?
     let jitReady: Bool
     let start: () -> Void
+    /// The Start button's finger, down and up: passed to the button's style, which tells
+    /// the root as the press changes.
+    let press: (Bool) -> Void
     let turnOnJIT: () -> Void
     let jitNote: String?
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
@@ -888,7 +902,7 @@ private struct MacHero: View {
                         }
                     }
                     .buttonStyle(DeskButtonStyle(corner: 16, accent: deskAccentValue.accent,
-                                                 accentLight: deskAccentValue.accentLight))
+                                                 accentLight: deskAccentValue.accentLight, press: press))
                     .padding(.top, 15)
                     if pausedAt != nil {
                         Button("Start Up Fresh Instead") { confirmFresh = true }

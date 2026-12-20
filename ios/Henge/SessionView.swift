@@ -1356,11 +1356,14 @@ struct SessionView: View {
                 RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
             }
             // Its own animation on the flag, so it plays both ways however the keyboard
-            // was closed — the keyboard's own hide key or the pill's button.
+            // was closed — the keyboard's own hide key or the pill's button. In on the
+            // panel spring; out quicker than the keyboard's own minimize, so it has faded
+            // before the keyboard reaches the bottom instead of sitting there for the last
+            // of the spring.
             .scaleEffect(shown ? 1 : 0.92)
             .opacity(shown ? 1 : 0)
             .position(x: layout.touch.midX, y: room.maxY - height / 2 - 10)
-            .animation(reduceMotion ? nil : DeskMotion.panel, value: shown)
+            .animation(reduceMotion ? nil : shown ? DeskMotion.panel : DeskMotion.loupeOut, value: shown)
             .allowsHitTesting(false)
             .accessibilityHidden(!shown)
         }
@@ -1394,10 +1397,12 @@ struct SessionView: View {
                 // first tick while the guest still shows its cursor, and held while the
                 // keyboard stays up. Typed text hides the cursor and the guest parks it
                 // at the screen's corner, so later readings are that parked cursor and
-                // do not decide it.
+                // do not decide it. At the login screen it opens wherever the pointer
+                // is, the upper half too: the pointer may be there, and the loupe does
+                // not look at it at login anyway (below).
                 if !loupePlaced, havePointer {
                     loupePlaced = true
-                    loupeWanted = CGFloat(y) >= CGFloat(mac.screen.height) / 2
+                    loupeWanted = login || CGFloat(y) >= CGFloat(mac.screen.height) / 2
                 }
                 // It stands still where it opened, not following the pointer: after the
                 // field is being typed in, the parked cursor sat at 0, 0 and following

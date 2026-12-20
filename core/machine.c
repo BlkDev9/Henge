@@ -506,10 +506,12 @@ static int init_rest(HvMachine *m) {
     /* HV_HOIST_CHECK: a loop's conditional branch back tests exit_req in the hot part instead of its exit
        doing so, which lets chaining take the guest's branch straight to the target block (one taken branch an
        iteration instead of two). Mac bench 2026-12-11, 25 rounds, median JIT/native: a two-instruction chained
-       loop 2.02x -> 1.12x, a jump-table loop 1.09x -> 0.96x; nothing else moved (see the PR). It was off for a
-       day after a macOS 27 boot panic was reported with it on (8f9e492) and on is the default again; a boot that
-       still panics with it points at the guest, not the knob. HV_EXIT_CHECKS still overrides it either way. */
-    hv_knob[HV_K_HOIST] = getenv("HV_HOIST_CHECK") ? atoi(getenv("HV_HOIST_CHECK")) : 1;
+       loop 2.02x -> 1.12x, a jump-table loop 1.09x -> 0.96x; nothing else moved (see the PR).
+       OFF by default again: a macOS 27 boot panics in the guest with it on (8f9e492), and that was never
+       explained -- the knob's exit no longer tests exit_req (fixed in put_branch_exit, which now tests it on
+       the hoisted path too), but until a 27 boot with it on is seen to reach the desktop it is not a setting
+       a start gets by default. HV_HOIST_CHECK=1 asks for it. HV_EXIT_CHECKS still overrides it either way. */
+    hv_knob[HV_K_HOIST] = getenv("HV_HOIST_CHECK") ? atoi(getenv("HV_HOIST_CHECK")) : 0;
     /* On unless asked: a code change used to drop every CPU's whole branch cache (~100/s with JavaScriptCore's JIT
        on the Mac bench, 300-390K refills/s after); now only the page's targets (Mac 2026-11-09: resets 195 -> 2/s,
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */

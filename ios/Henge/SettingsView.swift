@@ -125,10 +125,16 @@ struct SettingsView: View {
                 .deskPage()
                 .deskBarless()
                 .navigationDestination(for: Page.self) { page in
-                    switch page {
-                    case .keyboard: KeyboardSettingsView()
-                    case .engine: EngineSettingsView()
+                    Group {
+                        switch page {
+                        case .keyboard: KeyboardSettingsView()
+                        case .engine: EngineSettingsView()
+                        }
                     }
+                    // The tab is no longer sitting on a pushed page as the pop
+                    // starts, so its title comes back with it instead of appearing
+                    // only once the transition has settled.
+                    .background { PageLeaving { if pushed { pushed = false } } }
                 }
                 .onChange(of: popToken) { _ in
                     // The pill of the page already on: back to the top of the stack, and up to
