@@ -29,6 +29,12 @@
 
 #define HOST "10.0.2.4"
 
+// The helper's interface version, sent as X-Henge-Agent: 1 on every request. It is the first
+// to report one, and it streams the Mac's Touch Bar when the device asks for it; a helper
+// from before sends no such header, which is how Henge tells an older Guest Tools from the
+// current one (host/share.c).
+#define HENGE_AGENT_VERSION 1
+
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
 // which only keeps the session; the same lines are appended to helper.log in
 // ~/Library/Application Support/Henge (cut when it passes 256 KB), and the set up command
@@ -112,8 +118,8 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
         return nil;
     }
     atomic_store(&lastConnectionError, 0);
-    NSString *head = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: " HOST "\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n", method, path,
-                                                (unsigned long)body.length];
+    NSString *head = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: " HOST "\r\nX-Henge-Agent: %d\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n", method, path,
+                                                HENGE_AGENT_VERSION, (unsigned long)body.length];
     const char *text = head.UTF8String;
     if (send_all(fd, text, strlen(text)) != 0 || (body.length && send_all(fd, body.bytes, body.length) != 0)) {
         close(fd);
@@ -544,6 +550,14 @@ static void touchBarStart(void) {
     });
     if (tbStream) CGDisplayStreamStart(tbStream);
     hengeLog(@"Touch Bar: %@", tbStream ? @"streaming" : @"no stream");
+    if (tbStream) {
+        // A stream can run while the Mac draws nothing into it (a window server that keeps
+        // the DFR display empty): one line after a few seconds says so, so helper.log tells
+        // a Mac that has not drawn its bar from a helper whose stream never started.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (tbLastFrame == 0) hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet");
+        });
+    }
 }
 
 static void touchBarStop(void) {

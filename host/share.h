@@ -24,6 +24,9 @@ void *hv_share_take_clipboard_items(size_t *n);
 char *hv_share_take_clipboard(void);
 /* Seconds since the helper in macOS was last heard from, or -1. */
 long hv_share_agent_seen(void);
+/* The helper's interface version, as its X-Henge-Agent header reports it: 1 streams the
+   Mac's Touch Bar; 0 is a helper from before that header (Guest Tools out of date). */
+int hv_share_agent_version(void);
 
 /* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
 void hv_share_set_status(const char *json);

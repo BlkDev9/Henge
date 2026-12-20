@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Guest Tools from an older Henge build is told so, and the Touch Bar asks for its update
+- The Mac's Touch Bar never showed on a Mac whose Guest Tools was installed before the
+  Touch Bar existed: the helper from before never asks for the bar, and the app read it as a
+  helper that had simply not sent one yet. The helper now reports its interface version
+  (`X-Henge-Agent: 1` on every request, `tools/henge-agent.m`), the share server keeps the
+  version of the helper that is answering (`host/share.c`, `host/share.h`), and the app reads
+  it (`ios/Henge/Native/henge-vm.h`, `ios/Henge/Native/henge-vm.c`, `ios/Henge/Sharing.swift`).
+  With Guest Tools running an older helper, Details › Sharing says "Needs update" and offers
+  **Update Guest Tools** (the set up command, typed into the Mac; press Return there),
+  and the waiting Touch Bar strip says "Update Guest Tools to show the Touch Bar"
+  instead of waiting for Guest Tools that is already there. A current helper that has not
+  drawn the bar yet reads "Waiting for the Mac to draw its Touch Bar"
+  (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`).
+- The helper also writes a line to `helper.log` when its Touch Bar stream is running and the
+  Mac has drawn no strip after a few seconds (`tools/henge-agent.m`).
+- Verified on the build Mac: `make build/henge-agent` compiles clean, `make build/test_share`
+  passes (57 checks, 0 failures, covering the helper's version header and an older helper
+  reading as version 0), and the iOS Swift typecheck passes. Not yet run in a guest: the next
+  boot with the updated Guest Tools is what shows the Touch Bar.
+
 ### The ring stops trading slots, the hoisted exit checks exit_req again, and the inline timer read leaves NZCV alone
 - `hv_jit_evict_next` (`host/jit_region.c`) is FIFO again. `9991908` took back the least recently used segment and,
   when that was not the oldest, **traded `seg_map` slots** between the segment being taken back and the cold one.

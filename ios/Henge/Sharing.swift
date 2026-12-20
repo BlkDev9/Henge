@@ -45,6 +45,14 @@ enum Sharing {
         return helperRunningCached
     }
 
+    /// The helper's interface version at which it streams the Mac's Touch Bar: a helper
+    /// from before that header reports none (0), so Guest Tools is installed but out of
+    /// date, and running the set up command again updates it (host/share.c).
+    static let touchBarHelperVersion: Int32 = 1
+    /// The Guest Tools helper's interface version, as its X-Henge-Agent header reports it:
+    /// 0 until one reports it (an older helper, or none running).
+    static var helperVersion: Int32 { henge_share_agent_version() }
+
     /// "Send iPad copies to the Mac" (on unless turned off): what is copied on this device goes to the Mac's clipboard as
     /// well, checked whenever Henge is in front, so also on coming back to it. iPadOS asks each time an app reads the
     /// clipboard on its own, unless Paste from Other Apps is set to Allow for Henge.

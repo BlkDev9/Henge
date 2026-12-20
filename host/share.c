@@ -61,6 +61,9 @@ static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
 static char *keyboard_source; /* the Mac's input source id, as the helper reports it */
 static int keyboard_focus = -1; /* 1: a text field in the Mac has the text, 0: none has, -1: nothing new */
+/* The sharing helper's interface version, as its X-Henge-Agent header reports it (0 until a
+   helper from before that header, or none yet). Version 1 streams the Mac's Touch Bar. */
+static int agent_version;
 /* The Touch Bar: the device's switch, the newest strip the helper sent (JPEG), and the touches
    the device made, waiting for the helper's poll. tb_seq moves on every change the poll should
    wake for — the switch, a touch — and each queued touch carries the seq it was given, so a
@@ -169,6 +172,13 @@ long hv_share_agent_seen(void) {
     long ago = last ? (long)(time(NULL) - last) : -1;
     pthread_mutex_unlock(&clip_mu);
     return ago;
+}
+
+int hv_share_agent_version(void) {
+    pthread_mutex_lock(&clip_mu);
+    int version = agent_version;
+    pthread_mutex_unlock(&clip_mu);
+    return version;
 }
 
 void hv_share_set_status(const char *json) {
@@ -309,6 +319,7 @@ typedef struct Request {
     char if_header[256];
     char content_type[64];
     char helper[32];   /* X-Henge-Helper: the menu bar helper's version, on its requests */
+    char agent[16];    /* X-Henge-Agent: the sharing helper's interface version, on its requests */
     long long length;
     int chunked, expect_continue, close, overwrite, depth;
     long long range_from, range_to; /* -1: none */
@@ -1064,7 +1075,13 @@ static int serve_resource(Conn *c, Request *r, const char *path) {
 /* Called with clip_mu held, by any request from a helper. */
 static void heard_from(const Request *r) {
     if (r->helper[0]) helper_seen = time(NULL);
-    else agent_seen = time(NULL);
+    else {
+        agent_seen = time(NULL);
+        /* The version of the helper that is answering: a helper from before the Touch Bar
+           streams sends no X-Henge-Agent header, so its requests read as version 0 even
+           beside a newer one that reported 1 on another Mac before. */
+        agent_version = r->agent[0] ? atoi(r->agent) : 0;
+    }
 }
 
 /* Waits (clip_mu held) until *seq is past since, at most 25 s. */
@@ -1431,6 +1448,7 @@ static int read_request(Conn *c, Request *r) {
         else if (header_is(line, "If", &v)) snprintf(r->if_header, sizeof r->if_header, "%s", v);
         else if (header_is(line, "Content-Type", &v)) snprintf(r->content_type, sizeof r->content_type, "%s", v);
         else if (header_is(line, "X-Henge-Helper", &v)) snprintf(r->helper, sizeof r->helper, "%s", v);
+        else if (header_is(line, "X-Henge-Agent", &v)) snprintf(r->agent, sizeof r->agent, "%s", v);
         else if (header_is(line, "Destination", &v)) {
             const char *p = v;
             if (!strncasecmp(p, "http://", 7) || !strncasecmp(p, "https://", 8)) {

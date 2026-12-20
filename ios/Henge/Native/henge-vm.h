@@ -97,6 +97,9 @@ void henge_vm_share(const char *folder, const char *socket_path, const char *age
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
+/* The guest helper's interface version (host/share.h): 1 streams the Mac's Touch Bar; 0 is a
+   helper from before that header, so Guest Tools needs the set up command run again. */
+int henge_share_agent_version(void);
 /* The status a helper's menu shows (JSON), the clipboard as typed items (host/share.h), and what it asked for
    (HV_SHARE_PAUSE = 1). */
 void henge_share_set_status(const char *json);

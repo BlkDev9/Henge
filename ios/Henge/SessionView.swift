@@ -130,6 +130,10 @@ struct SessionView: View {
     @State private var loupeShown = false
     @State private var nativeTouch = NativeTouchSession()
     @State private var helperRunning = false
+    /// The Guest Tools helper's interface version (Sharing.helperVersion): below
+    /// `Sharing.touchBarHelperVersion` the installed helper predates the Touch Bar, and
+    /// running the set up command again updates it.
+    @State private var helperVersion: Int32 = 0
     @State private var softwareIdentityRequested = false
     @State private var softwareIdentityActive = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
@@ -1500,6 +1504,7 @@ struct SessionView: View {
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
+        helperVersion = Sharing.helperVersion
         if mac.softwareIdentity != nil {
             let status = henge_vm_software_identity_status()
             softwareIdentityRequested = status >= 1
@@ -1616,10 +1621,19 @@ struct SessionView: View {
                         .deskCard()
                     }
                     VStack(spacing: 0) {
-                        SettingsValueRow(title: "Guest Tools", value: helperRunning ? "On" : "Not set up")
+                        SettingsValueRow(title: "Guest Tools", value: helperRunning ? (helperVersion < Sharing.touchBarHelperVersion ? "Needs update" : "On") : "Not set up")
                         if !helperRunning {
                             SettingsNote("Open a Terminal window on the Mac. Then come back here and press Paste command. Choose Allow when macOS asks about Guest Tools and local networks. Guest Tools is required for native touch to work on macOS 27 guests.")
                             Button("Paste command") {
+                                typeDetailsCommand(Sharing.setUpCommand)
+                            }
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Desk.accentLight)
+                            .settingsRow()
+                            .contentShape(Rectangle())
+                        } else if helperVersion < Sharing.touchBarHelperVersion {
+                            SettingsNote("Guest Tools is from an older Henge build, so the Mac's Touch Bar cannot be shown. Open a Terminal window on the Mac, tap Update Guest Tools here, then press Return on the Mac. The update keeps the shared folder, the clipboard and native touch.")
+                            Button("Update Guest Tools") {
                                 typeDetailsCommand(Sharing.setUpCommand)
                             }
                             .font(.system(size: 16, weight: .semibold))

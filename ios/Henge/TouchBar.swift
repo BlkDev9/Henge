@@ -28,6 +28,13 @@ import UIKit
     /// its place then — before that there is no Touch Bar to stand above, so the loupe sits
     /// right over the keyboard and rises when the bar comes in.
     @Published private(set) var ready = false
+    /// What Guest Tools can do for the Touch Bar, as the helper's version says: not running
+    /// (`missing`), running an older helper that never asks for the bar (`outdated`: the set
+    /// up command run again updates it), or a current helper (`current`). The waiting strip
+    /// says which, so an installed Guest Tools from an older build no longer reads as a Mac
+    /// without it.
+    enum MacHelper: Equatable { case unknown, missing, outdated, current }
+    @Published private(set) var helper: MacHelper = .unknown
     /// The last strip ever taken, kept after `strip` goes: its shape is what the guest's
     /// Touch Bar really is, so the waiting strip stands as tall as the bar before the
     /// first frame of a boot arrives (a Mac's DFR is not always the 2170 x 60 guess).
@@ -72,6 +79,7 @@ import UIKit
             strip = nil
             ready = false
             last = nil
+            helper = .unknown
         }
     }
 
@@ -83,6 +91,7 @@ import UIKit
     /// Draws the newest frame the guest sent, if one came since the last poll.
     private func take() {
         if !ready && henge_share_touchbar_ready() != 0 { ready = true }
+        checkHelper()
         var n = 0
         var w: Int32 = 0, h: Int32 = 0
         guard let p = henge_share_take_touchbar_frame(&n, &w, &h) else { return }
@@ -97,6 +106,35 @@ import UIKit
         }
         self.strip = strip
         ready = true
+    }
+
+    /// Which Guest Tools the Mac has, from what the share server has heard of it and the
+    /// version its requests carry: a helper that has answered the Touch Bar ask is current
+    /// (even before its first versioned request is read back), one heard from within the
+    /// last 40 s whose version is below `Sharing.touchBarHelperVersion` is an older
+    /// build, and one not heard from is not running. A change is logged once, so the
+    /// session's log says why no bar came.
+    private func checkHelper() {
+        let seen = henge_share_agent_seen()
+        let running = seen >= 0 && seen < 40
+        let state: MacHelper
+        if ready || (running && henge_share_agent_version() >= Sharing.touchBarHelperVersion) {
+            state = .current
+        } else if running {
+            state = .outdated
+        } else {
+            state = .missing
+        }
+        guard state != helper else { return }
+        helper = state
+        switch state {
+        case .outdated:
+            HengeLog.log("touchbar", "Guest Tools is out of date: its helper has no Touch Bar; run Set Up Guest Tools again")
+        case .current:
+            HengeLog.log("touchbar", "Guest Tools is current")
+        case .missing, .unknown:
+            break
+        }
     }
 }
 
@@ -149,6 +187,7 @@ struct TouchBarStrip: View {
 /// five seconds; then the line blurs away by the page titles' own swap (`deskTitle`) and
 /// the strip closes downward out of the way, until a real strip arrives and takes its place.
 struct TouchBarWaitingStrip: View {
+    let text: String
     let onShown: () -> Void
     @State private var line = true
     @State private var closed = false
@@ -162,7 +201,7 @@ struct TouchBarWaitingStrip: View {
             if line {
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle.fill")
-                    Text("Waiting for Guest Tools in order to display a Touch Bar")
+                    Text(text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                 }
@@ -217,8 +256,19 @@ struct TouchBarShelf: View {
         if let strip = relay.strip {
             placed(TouchBarStrip(strip: strip), height: Self.height(full: full, strip: strip))
         } else if !relay.noticeShown {
-            placed(TouchBarWaitingStrip(onShown: { relay.noticeShownNow() }),
+            placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), onShown: { relay.noticeShownNow() }),
                    height: Self.height(full: full, strip: relay.strip ?? relay.lastStrip))
+        }
+    }
+
+    /// The waiting strip's line, as Guest Tools is: not running (it is what to install),
+    /// running an older helper that never asks for the bar (the set up command run again
+    /// updates it), or current (the ask is with the Mac, and its bar is not drawn yet).
+    static func waitingText(_ helper: TouchBarRelay.MacHelper) -> String {
+        switch helper {
+        case .outdated: return "Update Guest Tools to show the Touch Bar"
+        case .current: return "Waiting for the Mac to draw its Touch Bar"
+        case .missing, .unknown: return "Waiting for Guest Tools in order to display a Touch Bar"
         }
     }
 

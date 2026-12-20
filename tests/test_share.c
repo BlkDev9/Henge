@@ -162,6 +162,17 @@ int main(void) {
         check("ready once the helper answered", hv_share_touchbar_ready() == 1);
         free(bb);
         bb = NULL;
+        /* The helper's version: a current one sends X-Henge-Agent, an older one sends no
+           such header and reads as version 0 beside it. */
+        check("an old helper reads as version 0", hv_share_agent_version() == 0);
+        check("the helper's version is reported",
+              http("PUT", "/.henge/focus", "X-Henge-Agent: 1\r\n", "1", 1, NULL, 0, NULL, NULL) == 204 &&
+                  hv_share_take_keyboard_focus() == 1 && hv_share_agent_version() == 1);
+        check("an old helper after a current one reads as version 0",
+              http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
+                  hv_share_agent_version() == 0);
+        free(bb);
+        bb = NULL;
         hv_share_touchbar_touch(0, 0.25, 0.5);
         check("poll brings the touch", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
                                             strstr(bb, "[0,0.2500,0.5000]"));

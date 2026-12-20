@@ -635,6 +635,7 @@ char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
 void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
+int henge_share_agent_version(void) { return hv_share_agent_version(); }
 void henge_share_set_touchbar(int on) { hv_share_set_touchbar(on ? 1 : 0); }
 void henge_share_touchbar_touch(int phase, double x, double y) { hv_share_touchbar_touch(phase, x, y); }
 void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h) { return hv_share_take_touchbar_frame(n, w, h); }
