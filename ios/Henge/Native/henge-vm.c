@@ -630,6 +630,25 @@ int henge_vm_login_screen_seen(void) {
     pthread_rwlock_unlock(&api_lock);
     return seen;
 }
+/* 1 once the login screen is over: after the latch, three of the engine's process-list
+   walks in a row entered the list and found no SecurityAgent (core/machine.c) -- the Mac
+   is logged in. 0 while the login screen is up, and after henge_vm_login_reset. */
+int henge_vm_login_screen_gone(void) {
+    if (!lock_running()) return 0;
+    int gone = hv_vm_machine()->login_gone;
+    pthread_rwlock_unlock(&api_lock);
+    return gone;
+}
+/* A console lock event: the login screen may be up again. The gone latch clears, so the
+   engine's walk looks for SecurityAgent again and finds it at the re-locked screen; the
+   streak of absences starts over with it. */
+void henge_vm_login_reset(void) {
+    if (!lock_running()) return;
+    HvMachine *m = hv_vm_machine();
+    __atomic_store_n(&m->login_gone, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->login_absent, 0, __ATOMIC_RELAXED);
+    pthread_rwlock_unlock(&api_lock);
+}
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);

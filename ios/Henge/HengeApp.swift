@@ -330,7 +330,8 @@ struct RootView: View {
     /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(start: startMac, press: { _, _ in },
+            page(HomeView(start: startMac,
+                          press: { mac, down in startPressed(mac, down: down) },
                           zoomingID: bootZoom?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)

@@ -1024,8 +1024,17 @@ static void *kicker_thread(void *unused) {
                                      now >= __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED))))
                     hv_machine_kick_cpu(&m, i);
             }
-            /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
-            if ((m.stats_interval || m.qos.on) && sample) hv_proc_sample_all(&m);
+            /* Which guest processes and QoS the CPUs run: --stats, the efficiency cores'
+               load (HvQos), and the login screen's search. The sampler is what runs
+               SecurityAgent's process-list walk, and the Face ID unlock's trigger is the
+               latch it sets, so it runs while the login screen is unresolved -- not seen,
+               or seen and the Mac not logged in yet -- even with the stats and efficiency
+               knobs off (HV_STATS's default is 0 now, and HV_EFFICIENCY is off on iOS).
+               Seen and gone together, the walk inside is done and a boot with both knobs
+               off pays for the sampler no longer. */
+            int login_resolved = __atomic_load_n(&m.login_screen_seen, __ATOMIC_RELAXED) &&
+                                 __atomic_load_n(&m.login_gone, __ATOMIC_RELAXED);
+            if ((m.stats_interval || m.qos.on || !login_resolved) && sample) hv_proc_sample_all(&m);
         }
     }
     return NULL;

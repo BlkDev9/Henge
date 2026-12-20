@@ -89,6 +89,14 @@ unsigned henge_vm_lock_events(void);
    SecurityAgent (the password field's process) was named by a process sample or found on
    the guest's process list. The biometric unlock's trigger. */
 int henge_vm_login_screen_seen(void);
+/* 1 once the login screen is over: after the latch, three of the engine's process-list
+   walks in a row entered the list and found no SecurityAgent -- the Mac is logged in.
+   The typing loupe's last look at the password box, and the session's sign the login
+   screen is no longer there. */
+int henge_vm_login_screen_gone(void);
+/* A console lock event: the login screen may be up again. The gone latch clears, so the
+   engine's walk looks for SecurityAgent again. */
+void henge_vm_login_reset(void);
 
 /* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */
 /* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent and audio_tool may be NULL.

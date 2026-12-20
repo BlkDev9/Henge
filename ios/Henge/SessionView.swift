@@ -767,12 +767,12 @@ struct SessionView: View {
     @State private var loginScreenAsked = false
     /// Whether the Mac is at its login screen now. The Face ID latch only says the
     /// login screen has been seen since boot, not that it is still there, so the loupe's
-    /// bottom-centre look cannot key off it forever. This clears once the unlock has
-    /// typed the password in, or once the pointer is away from the bottom-centre box
-    /// while the keyboard is down; a console lock event arms it again.
+    /// bottom-centre look cannot key off it forever. This clears when the engine's own
+    /// walk finds no SecurityAgent any more — three process-list walks in a row, the Mac
+    /// logged in — or once the biometric unlock has typed the password in; a console
+    /// lock event arms it again, and the engine's gone latch clears with it.
     @State private var atLoginScreen = false
     @State private var loginCleared = false
-    @State private var loginAway = 0
     /// This session picked the Mac up from a save: its picture is already on screen
     /// (no paint to wait for), and its login screen, if it was at one, is the same one.
     @State private var macResumed = false
@@ -782,39 +782,30 @@ struct SessionView: View {
         loginScreenAsked = false
         atLoginScreen = false
         loginCleared = false
-        loginAway = 0
         var lockEvents: UInt32 = 0
         while !Task.isCancelled {
             let events = henge_vm_lock_events()
             let login = henge_vm_login_screen_seen() == 1
+            var relocked = false
             if events > lockEvents {
                 lockEvents = events
+                relocked = true
+                // The screen may be locked again: the engine's gone latch clears, so its
+                // walk looks for SecurityAgent at the re-locked screen, and the loupe
+                // watches its password box until the next unlock.
+                henge_vm_login_reset()
                 loginCleared = false
-                loginAway = 0
                 atLoginScreen = true
             }
             if login, !loginCleared, !atLoginScreen {
                 atLoginScreen = true
             }
-            if atLoginScreen, !loginCleared {
-                if typing {
-                    loginAway = 0
-                } else {
-                    var x: Int32 = 0, y: Int32 = 0
-                    if henge_vm_pointer(&x, &y) == 0 {
-                        let px = CGFloat(x) / CGFloat(mac.screen.width)
-                        let py = CGFloat(y) / CGFloat(mac.screen.height)
-                        if py < 0.72 || abs(px - 0.5) > 0.3 {
-                            loginAway += 1
-                            if loginAway >= 3 {
-                                loginCleared = true
-                                atLoginScreen = false
-                            }
-                        } else {
-                            loginAway = 0
-                        }
-                    }
-                }
+            // The Mac is logged in: three of the engine's walks entered the process list
+            // and found no SecurityAgent. Not the tick of a re-lock — that reset is the
+            // walk's own order to look again.
+            if atLoginScreen, !loginCleared, !relocked, henge_vm_login_screen_gone() == 1 {
+                loginCleared = true
+                atLoginScreen = false
             }
             // Either sign is the one login screen: both are marked together, so the console
             // event and the latch never ask twice for the same screen. A later lock's own
@@ -1586,10 +1577,7 @@ struct SessionView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    // The pinned title sits on the one line every title pins on, not a
-                    // fixed travel above its rest place: the bar over this page is the
-                    // system's, and its height is whatever iPadOS draws.
-                    DeskSubtitle("Details", key: "details", pinTo: Desk.titlePinnedTop)
+                    DeskSubtitle("Details", key: "details", travel: 8)
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {

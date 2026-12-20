@@ -1234,39 +1234,34 @@ struct DeskSubtitle: View {
 
     private let font = Font.system(.largeTitle, design: .rounded, weight: .bold)
 
-    /// How far the title travels to its pinned place: `Desk.subtitleCollapse` for the
-    /// pushed pages (30 points on iPad, 8 on a phone). The tab pages pass
-    /// `Desk.titleCollapse` (30) and their own 15-point threshold, so they pin exactly as
-    /// the tab titles always did. A page whose bar is the system's (the session's Details)
-    /// passes `pinTo` instead: its pinned place is a line, not a travel.
+    /// How far the title travels to its pinned place: `Desk.subtitleCollapse` for the tab
+    /// and pushed pages (30 points on iPad, 8 on a phone) — only until the rest place is
+    /// measured. From then on every title travels down to the one line all of them pin
+    /// on, `Desk.titlePinnedTop`: 10 points under the chrome on iPad, 10 below the safe
+    /// area on a phone, from the top of the page's own scroll. However tall the bar over
+    /// the page is drawn — the system's, over the pushed pages and the session's Details —
+    /// the pinned place does not move with it, and every page's pinned title sits on the
+    /// line the root draws the tab titles on.
     let travel: CGFloat
     /// How far the page scrolls before the title pins.
     let threshold: CGFloat
-    /// The line, from the page's own top, the title pins on: passed where the rest place
-    /// sits under a bar whose height is the system's, so a fixed travel cannot know where
-    /// the pinned place lands. The Details sheet passes `Desk.titlePinnedTop`, and pins on
-    /// the one line every other title pins on, however tall its bar is drawn.
-    let pinTo: CGFloat?
 
     init(_ title: String, key: String, travel: CGFloat = Desk.subtitleCollapse,
-         threshold: CGFloat = Desk.subtitlePinThreshold, reportKey: String? = nil,
-         pinTo: CGFloat? = nil) {
+         threshold: CGFloat = Desk.subtitlePinThreshold, reportKey: String? = nil) {
         self.title = title
         self.key = key
         self.travel = travel
         self.threshold = threshold
         self.reportKey = reportKey
-        self.pinTo = pinTo
     }
 
     /// How far the title is pinned: 0 at rest, 1 once pinned.
     private var collapse: CGFloat { pinned ? 1 : 0 }
-    /// How far the title travels to its pinned place: the passed `travel`, or — with a
-    /// `pinTo` line — the distance from the rest place down to that line, read once the
-    /// rest place is known.
+    /// How far the title travels to its pinned place: from its rest place down to the one
+    /// line every title pins on (`Desk.titlePinnedTop`), read once the rest place is known.
     private var travelDistance: CGFloat {
-        if let pinTo, let rest { return max(rest - pinTo, 0) }
-        return travel
+        guard let rest else { return travel }
+        return max(rest - Desk.titlePinnedTop, 0)
     }
     /// The title's own scale: `Desk.titleScale`, the pinned or resting scale, with the
     /// overscroll's growth spread across the whole pull.

@@ -6,39 +6,73 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### A reboot after a panic read the panic before it, and the cache refusal names its reason now
-- The panicking log's second boot showed the first boot's panic dump: the same Boot session
-  UUID, the same mach_absolute_time, the same saved-state address, at a different physical
-  address. A guest restart boots a new kernel into RAM that still holds the last boot's
-  panic text, and the scan for `panic(cpu ` prints the first hit -- the old one -- so the
-  boot's own panic message never shows. The scanner now remembers the physical addresses it
-  has dumped (eight, ring), and every new machine zeroes them as its RAM is set up, before
-  anything runs: the next panic's text is the first one in RAM
-  (`devices/vmapple.c`).
-- A cache file that fails to load was reported as "not one of this build's" whatever the
-  reason. The boot after this log's first panic refused its predecessor's file on the same
-  build with the same settings -- the dump had raced the machine's teardown and left a torn
-  file. The refusal now says which: a header that does not read as a cache, a fingerprint
-  from another build or another set of engine settings, or a file that is short or torn
-  (`core/machine.c`).
-- What that log otherwise establishes: the identity fix is confirmed (clean part number, an
-  Apple OUI as the ROM, a coherent UUID; the `Z^=` garbage and the foreign ROM are gone),
-  and the panic is not the translation cache's alone -- the boot that refused the cache and
-  translated everything fresh reached further than any before it (the display drew, the
-  login window and Installer Progress ran, the walk cache opened for the first time with
-  GPU frames) and still panicked, about eighty seconds in, with the AES device's last
-  operation a zero-key in-place command. That panic's message is what the fix above is for:
-  the next log names it. The walk cache's first real run makes `HV_WC_CHECK=1` meaningful
-  for the first time too, and one boot with `HV_WC=0` would exclude it outright.
+### Face ID asks again, and the typing loupe stays at the login screen until the Mac is logged in
+- The Face ID ask stopped firing: the engine's process sampler (`hv_proc_sample_all`, which
+  both samples `SecurityAgent` and walks the guest's process list to latch
+  `login_screen_seen`) was only called by the kicker when the stats or efficiency knobs were
+  on — `HV_STATS`'s default went from 10 to 0 this build and `HV_EFFICIENCY` is off on iOS,
+  so nothing sampled, the latch was never set, and no ask ever came (`host/vm.c`). The
+  sampler now runs while the login screen is unresolved — not seen, or seen and the Mac not
+  logged in yet — whatever the knobs sit at; once the screen is resolved, a boot with both
+  off pays for it no longer.
+- The login screen is now resolved by the engine itself, not the session: after the latch,
+  the process-list walk keeps going until three walks in a row entered the list and found no
+  `SecurityAgent` — the Mac is logged in (`login_gone` in `core/machine.c`,
+  `henge_vm_login_screen_gone` in `ios/Henge/Native/henge-vm.c`). A walk that could not read
+  the list decides nothing, so one unreadable pass cannot call a login screen gone that is
+  still there, and a console lock event clears the latch (`henge_vm_login_reset`) so a
+  re-locked screen is searched for again.
+- The loupe's bottom-centre watch at the login screen clears on that signal instead of the
+  pointer's move: the loupe now shows at the login screen wherever the cursor is — upper
+  half included — and keeps watching the password box until the Mac is actually logged in,
+  or the biometric unlock has typed the password in (`ios/Henge/SessionView.swift`).
 
-### The Details page's pinned title pins on the line every other title pins on
-- A `DeskSubtitle` title pins a fixed travel above its own rest place, which sits under
-  its page's bar — and the Details page's bar is the system's, its height whatever
-  iPadOS draws, so the pinned title landed wherever that bar put it, lower than the
-  pinned titles everywhere else. A title can now pin on an absolute line
-  (`Desk.titlePinnedTop`, `pageTop` less the collapse travel) instead: the Details sheet
-  passes it, and its pinned place no longer depends on the bar's height
-  (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+### The panic the log kept showing was the guest's persisted copy of an older panic
+- The panic dumps read the same across boots and builds -- the same Boot session UUID, the
+  same mach_absolute_time, the same kernel slide, the same kalloc element address -- which
+  was first read as RAM outliving a restart and then as determinism. Neither: the guest
+  keeps its last panic in a store that survives a restart and copies it back into RAM at
+  every boot, at whatever address the copy lands. The scan for `panic(cpu ` printed the
+  first hit, so every panic after the first `opendirectoryd` abort was reported with that
+  first one's dump and its own message never showed -- including boots whose trap context
+  (a kernel pointer one past a 128-byte allocation's end on the stack) says the same fault
+  class is still happening. The zeroing of remembered addresses added for this could not
+  work and is gone: the guest re-copies the text after the machine's RAM is set up.
+- The scan now prints up to three distinct texts, skipping a hit whose first bytes match
+  one already printed. A boot after a panic shows the persisted copy and its own, each with
+  its physical address; the one whose Boot session UUID is new is the boot's own. To stop
+  the persisted copy shadowing every future panic, collect it in the guest: reach the
+  desktop and let macOS report the "restarted because of a problem" panic, which empties
+  the store (`devices/vmapple.c`).
+- What the logs around it establish: the session before this one reached the desktop and
+  ran there (Finder, SystemUIServer, ControlCenter, account compatibility reading VMM=1
+  across the system agents) -- the identity-fixed build does boot fully. The boot that
+  panicked in this log did so with the walk cache live and `HV_WC_CHECK=1` finding no bad
+  entry (`0 bad checked`, thousands live and hitting), and with the AES device quiet for
+  the last twenty seconds -- neither the walk cache nor an AES operation in flight explains
+  that panic, and its message is what the fix above is for.
+- A cache file that fails to load is reported with its reason now: a header that does not
+  read as a cache, a fingerprint from another build or another set of engine settings, or
+  a file that is short or torn (its last write did not finish) -- the boot after this
+  log's first panic refused its predecessor's file on the same build, a torn dump
+  (`core/machine.c`).
+
+### Every page's pinned title pins on the same line, however tall its bar is drawn
+- A `DeskSubtitle` title pinned a fixed travel above its own rest place, which sits under
+  its page's bar — and the pushed pages' and the session Details' bars are the system's,
+  taller than the 44 the 30-point travel was built around, so their pinned titles landed
+  lower than the tab pages' ones the root draws. Every `DeskSubtitle` title now travels
+  down to the one line they all pin on (`Desk.titlePinnedTop`, `pageTop` less the
+  collapse travel, from the top of the page's own scroll): the tab pages travel the same
+  30 they always did, and the pushed pages and the Details pin on the tab titles' line
+  whatever their bar's height (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+
+### The Start button's press bounce is wired again
+- `HomeView` was constructed with a no-op press callback, so the root never heard the
+  finger: the preview stopped giving inward while the Start button was held, and the
+  whole opening waited for the lift. The callback runs `startPressed` again — the bounce
+  gives under the finger, and the lift scales up from its bottom at once
+  (`ios/Henge/HengeApp.swift`).
 
 ### The scroll-edge gradient no longer draws over a pinned page title
 - The scroll edge sits above the pages (root chrome, so no page scale can move it), but

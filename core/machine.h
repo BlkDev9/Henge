@@ -421,6 +421,8 @@ typedef struct HvMachine {
     uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
     uint32_t proc_gen;        /* the same for the CPUs' procs */
     int login_screen_seen;    /* the login screen is up: SecurityAgent sampled or found on the process list since this boot (latched) */
+    int login_gone;           /* the login screen is over: after the latch, three process-list walks in a row entered the list and found no SecurityAgent -- the Mac is logged in. Reset by a console lock event (henge_vm_login_reset), so a re-lock is searched for again */
+    uint32_t login_absent;    /* the process-list walk's streak of absences since the latch */
     uint64_t proc_sample_ptr; /* the last proc_t a running-CPU sample read: the process-list walk's start (a live process) */
     uint64_t proc_walk_at;    /* mach_absolute_time of the last process-list walk (kept 250 ms apart) */
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */

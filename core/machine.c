@@ -393,12 +393,19 @@ void hv_proc_sample_all(HvMachine *m) {
     q->sampled_at = now;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i], w);
-    /* The process list is checked for the login screen's SecurityAgent until it is seen:
-       a running-CPU sample only catches a process while a CPU runs it, and the login
-       window's agent sleeps at the login screen, so the sample alone catches it only when
-       a key press wakes it — after the user has begun typing. Every 250 ms. */
-    if (!__atomic_load_n(&m->login_screen_seen, __ATOMIC_RELAXED) &&
-        (!m->proc_walk_at || now - m->proc_walk_at >= 6000000ull)) {
+    /* The process list is checked for the login screen's SecurityAgent until the login
+       screen is resolved: not seen yet, or seen and the Mac not logged in yet. Seen and
+       gone together the walk is done, and host/vm.c's kicker calls none of this any
+       more with the stats and efficiency knobs off -- the sampler's whole cost goes
+       with the boot's login. A running-CPU sample only catches a process while a CPU
+       runs it, and the login window's agent sleeps at the login screen, so the sample
+       alone catches it only when a key press wakes it -- after the user has begun
+       typing. Every 250 ms. A walk counts an absence only when it entered the list (the
+       start proc read and named), so a walk that could not read it decides nothing;
+       three absences in a row call the login screen gone, the Mac logged in. */
+    int seen = __atomic_load_n(&m->login_screen_seen, __ATOMIC_RELAXED);
+    int gone = __atomic_load_n(&m->login_gone, __ATOMIC_RELAXED);
+    if (!(seen && gone) && (!m->proc_walk_at || now - m->proc_walk_at >= 6000000ull)) {
         m->proc_walk_at = now;
         uint64_t start = __atomic_load_n(&m->proc_sample_ptr, __ATOMIC_RELAXED);
         HvCpu *c = NULL;
@@ -408,9 +415,26 @@ void hv_proc_sample_all(HvMachine *m) {
         if (!c && start)
             for (int i = 0; i < m->ncpus && !c; i++)
                 if (m->cpus[i] && m->cpus[i]->pc_state) c = m->cpus[i];
-        if (start && c && hv_proc_list_has("SecurityAgent", start, proc_mem_read, c) &&
-            !__atomic_exchange_n(&m->login_screen_seen, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "hengevm: the guest's process list has SecurityAgent: the login screen is up\n");
+        int entered = 0, has = 0;
+        if (start && c) {
+            uint8_t window[0x1000]; /* proc_scan.c's PROC_WINDOW: enough to name the start proc */
+            size_t got = proc_mem_read(c, start, window, sizeof window);
+            entered = got && hv_proc_name_offset(window, got) != 0;
+            has = entered && hv_proc_list_has("SecurityAgent", start, proc_mem_read, c);
+        }
+        if (has) {
+            __atomic_store_n(&m->login_absent, 0, __ATOMIC_RELAXED);
+            if (!__atomic_exchange_n(&m->login_screen_seen, 1, __ATOMIC_RELAXED))
+                fprintf(stderr, "hengevm: the guest's process list has SecurityAgent: the login screen is up\n");
+        } else if (seen && entered) {
+            if (__atomic_fetch_add(&m->login_absent, 1, __ATOMIC_RELAXED) >= 2 &&
+                !__atomic_exchange_n(&m->login_gone, 1, __ATOMIC_RELAXED))
+                fprintf(stderr, "hengevm: three walks found no SecurityAgent: the Mac is logged in\n");
+        } else if (!entered) {
+            /* No list entered, no absence decided: the streak starts over, so a run of
+               unreadable walks cannot bank a gone that a later readable one contradicts. */
+            __atomic_store_n(&m->login_absent, 0, __ATOMIC_RELAXED);
+        }
     }
     if (!q->win_start) q->win_start = now;
     if (now - q->win_start >= 24000000) { /* a second: publish its busiest foreground thread, start the next */
