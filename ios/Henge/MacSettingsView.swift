@@ -25,7 +25,7 @@ struct MacSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle(mac.name, key: "mac")
+                DeskSubtitle(mac.name, key: "mac", reportKey: "mac-settings")
                 nameSection
                 memorySection
                 processorsSection
@@ -43,6 +43,9 @@ struct MacSettingsView: View {
         }
         .coordinateSpace(name: "page scroll")
         .deskPage()
+        // The page's own top edge and pinned title, above the scrolling content: the
+        // root's scroll edge stands down over a pushed page, so this page draws its own.
+        .overlay(alignment: .top) { DeskPageEdge(title: mac.name, key: "mac-settings") }
         .deskClearBar()
         .onAppear {
             guestPassword = GuestPassword.load(for: mac.id) ?? ""

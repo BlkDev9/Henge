@@ -412,7 +412,7 @@ private struct KeyboardSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle("Keyboard", key: "keyboard")
+                DeskSubtitle("Keyboard", key: "keyboard", reportKey: "keyboard-settings")
                 // The gap every other page keeps between its title and its first card:
                 // the heading's own 18 above and 12 below, standing in this zero-spacing
                 // stack — the same as every section heading in the app. Without it the
@@ -460,6 +460,9 @@ private struct KeyboardSettingsView: View {
         }
         .coordinateSpace(name: "page scroll")
         .deskPage()
+        // The page's own top edge and pinned title, above the scrolling content: the
+        // root's scroll edge stands down over a pushed page, so this page draws its own.
+        .overlay(alignment: .top) { DeskPageEdge(title: "Keyboard", key: "keyboard-settings") }
         .deskClearBar()
     }
 }

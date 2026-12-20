@@ -139,7 +139,9 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                    the registers alone cannot. Kernel pointers only; each stops at its NUL or
                    at the first byte that is not text. */
                 {
-                    static const int text_regs[] = {1, 2, 19};
+                    /* x3 sits at sp + 0x198 in both fresh dumps of this panic: a stack slot
+                       by the panic's argument area, where a formatted name would live. */
+                    static const int text_regs[] = {1, 2, 3, 19};
                     for (unsigned t = 0; t < sizeof text_regs / sizeof *text_regs; t++) {
                         uint64_t va = cpu->x[text_regs[t]];
                         if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;

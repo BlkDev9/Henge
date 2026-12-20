@@ -267,6 +267,22 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
             return NULL;
         }
     }
+    /* The pages are owned by nobody and outside the app's ledger, so the system may take
+       them back under its own pressure -- and an anonymous page that comes back refaults
+       ZEROED: the guest's key material reads as zeros (an AES key of all zeros decrypting
+       its credentials), kernel metadata is gone (the use-after-free and over-read faces of
+       the login panics), and sometimes the page is inaccessible outright (the "the system
+       took guest RAM back" fault). PROTECT asks the kernel to leave the region unpaged.
+       When it is refused, file-backed RAM is the safe shape: an evicted page of a file
+       comes back with its contents, not zeroes. */
+    /* 1024 is MADV_PROTECT: the iPhoneOS SDK's header omits it, the kernel knows it. */
+#ifndef MADV_PROTECT
+#define MADV_PROTECT 1024
+#endif
+    if (madvise((void *)base, size, MADV_PROTECT) != 0)
+        fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); the system may take its pages back under pressure, and a page returns zeroed -- consider HV_RAM_FILE\n", strerror(errno));
+    else
+        fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
     fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
     return (uint8_t *)base;
 }

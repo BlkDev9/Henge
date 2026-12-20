@@ -551,7 +551,25 @@ struct RootView: View {
     /// frame around it all the way up, while the corner the picture is clipped to travels
     /// from the hero's 18 points to the host screen's own radius, so the shape it hands
     /// over to the session is the device's screen (`BootZoom`).
-    @ViewBuilder private var bootZoomOverlay: some View {
+    /// The flying preview's place, always in the stack: an empty, clear stand-in while
+    /// nothing flies. The press-down fills it while the finger is still on the Start
+    /// button, and a child inserted into the pages' stack over an active press is what
+    /// swallowed a quick tap's action — the touch-up then found a rebuilt tree and its
+    /// button was no longer the press's target — while the empty stand-in changes
+    /// nothing under the finger. The preview still takes the hero's place on the same
+    /// frame, in the same picture.
+    private var bootZoomOverlay: some View {
+        ZStack {
+            bootZoomCopy
+                // No fade on the way in or out: the page must never show through the zoom.
+                .transition(.identity)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var bootZoomCopy: some View {
         if let bootZoom, let zoomImage, let source = previewFrames[bootZoom.id] {
             GeometryReader { geo in
                 let origin = geo.frame(in: .global).origin
@@ -628,12 +646,6 @@ struct RootView: View {
                 // out inside the zoom. Reduce Motion drops the run.
                 .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
             }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            // It takes the hero's place in the same frame, at the same picture: no fade,
-            // which would let the page show through the zoom.
-            .transition(.identity)
         }
     }
 

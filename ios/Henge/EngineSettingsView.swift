@@ -14,7 +14,7 @@ struct EngineSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle("Engine settings", key: "engine")
+                DeskSubtitle("Engine settings", key: "engine", reportKey: "engine-settings")
                 ForEach(EngineTuning.knobSections) { section in
                     DeskHeading(section.title, symbol: section.symbol)
                     VStack(spacing: 0) {
@@ -50,6 +50,9 @@ struct EngineSettingsView: View {
         }
         .coordinateSpace(name: "page scroll")
         .deskPage()
+        // The page's own top edge and pinned title, above the scrolling content: the
+        // root's scroll edge stands down over a pushed page, so this page draws its own.
+        .overlay(alignment: .top) { DeskPageEdge(title: "Engine settings", key: "engine-settings") }
         .deskClearBar()
     }
 }

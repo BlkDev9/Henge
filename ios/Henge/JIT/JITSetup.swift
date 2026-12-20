@@ -250,7 +250,13 @@ final class JITCoordinator: ObservableObject {
                 showSetup = true
                 return
             }
-            enableBuiltIn()
+            if prepared {
+                enableBuiltIn()
+            } else {
+                // The walkthrough's check step is the enable's first step too: the mount
+                // the screen names is really run, and the attach follows it.
+                prepareBuiltIn { [weak self] in self?.enableBuiltIn() }
+            }
         }
     }
 
@@ -345,8 +351,13 @@ final class JITCoordinator: ObservableObject {
         error = nil
     }
 
-    /// Check LocalDevVPN and the Developer Disk Image, mounting it when needed. `attempt` counts tries; see JITRetryPolicy.
-    func prepareBuiltIn(attempt: Int = 1) {
+    /// Check LocalDevVPN and the Developer Disk Image, mounting it when needed. `attempt`
+    /// counts tries; see JITRetryPolicy. `then` runs once the check has passed, in the same
+    /// breath — the enable's own chain: a launch or a Turn On JIT runs the walkthrough's
+    /// check step first, so the mount the wait names is really what is waited on, and the
+    /// screen holds its first lines for the mount's whole length instead of swapping them
+    /// out the moment the helper answers.
+    func prepareBuiltIn(attempt: Int = 1, then: (() -> Void)? = nil) {
         guard let pairing = builtInPairing() else { return }
         busy = true
         error = nil
@@ -364,14 +375,25 @@ final class JITCoordinator: ObservableObject {
                 case .success(let response):
                     log("setup check \(response.success ? "passed" : "failed"): \(response.message)")
                     if !response.success,
-                       retryIfAdvised(helperMessage: response.message, attempt: attempt, retry: { [weak self] in self?.prepareBuiltIn(attempt: $0) }) {
+                       retryIfAdvised(helperMessage: response.message, attempt: attempt, retry: { [weak self] in self?.prepareBuiltIn(attempt: $0, then: then) }) {
                         return
                     }
-                    busy = false
                     txmPresent = response.txmPresent
                     prepared = response.success
-                    status = response.success ? response.message : nil
-                    error = response.success ? nil : helperFailure(response.message)
+                    guard response.success else {
+                        busy = false
+                        status = nil
+                        error = helperFailure(response.message)
+                        return
+                    }
+                    if let then {
+                        // The mount is done: straight on to the next step, the screen
+                        // never dropping between them.
+                        then()
+                    } else {
+                        busy = false
+                        status = response.message
+                    }
                 case .failure(let failure):
                     busy = false
                     prepared = false

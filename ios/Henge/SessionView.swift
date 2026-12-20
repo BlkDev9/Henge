@@ -1577,7 +1577,7 @@ struct SessionView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    DeskSubtitle("Details", key: "details", travel: 8)
+                    DeskSubtitle("Details", key: "details", travel: 8, reportKey: "details")
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {
@@ -1739,6 +1739,12 @@ struct SessionView: View {
                 .deskColumn()
             }
             .coordinateSpace(name: "page scroll")
+            // The page's own top edge and pinned title, above the scrolling content: the
+            // edge dissolves into the wash the page itself is, not the app's page colour.
+            .overlay(alignment: .top) {
+                DeskPageEdge(title: "Details", key: "details",
+                             tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8))
+            }
             .deskClearBar()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

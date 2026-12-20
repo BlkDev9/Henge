@@ -6,6 +6,95 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The zeroed key was the tell: the host OS reclaims pages of the no-footprint RAM, and the region is protected now
+- With the walk cache off (`HV_WC=0` panicked) and the switch skip off
+  (`HV_SWITCH_FLUSH=0` panicked), the login panics kept their shape -- and one boot
+  finally caught the AES engine red-handed: the guest submitted a key command whose
+  sixteen bytes were **all zeros** (`aes cmd 20000000 00000000 …`, where every healthy
+  boot shows the real key `d300f79a …`) and decrypted its credential in place with it.
+  The guest's key material had been zeroed in memory. That is the face every panic has
+  sampled: a zeroed key decrypting a blob into garbage (the hash method, the corrupted
+  length), zeroed kernel metadata (the use-after-free and the over-read), and a zeroed
+  stack (the branch into user text). The one thing left that zeroes guest memory is the
+  host OS: guest RAM is held outside the app's footprint as an anonymous region owned by
+  nobody, and the system reclaims such pages first under its own pressure -- an anonymous
+  page that comes back refaults ZEROED, and sometimes it is inaccessible outright, which
+  is the "the system took guest RAM back" fault the crash handler already reports. The
+  panics landing at login, when the host's memory pressure peaks (footprint 5.4 GB of
+  7.5 GB, battery and Low Power Mode), fit the same mechanism.
+- `alloc_no_footprint` now asks the kernel to leave the region unpaged
+  (`madvise(MADV_PROTECT)`, value 1024: the iPhoneOS SDK's header omits it, the kernel
+  knows it) and logs which way that went. If the system refuses, the log names the risk
+  and the alternative: file-backed RAM (`HV_RAM_FILE`) -- an evicted page of a file comes
+  back with its contents, not zeroes (`devices/vmapple.c`).
+
+### A quick tap on Start starts the Mac again, with the bounce kept
+- The Start button's under-finger press came back (the preview takes the hero's place and
+  gives inward while it is held), and with it the quick tap stopped starting the Mac: the
+  press-down sets `bootZoom`, which inserted the flying-preview overlay into the pages'
+  stack while the finger was still down, and on a quick tap that structural change landed
+  in the same frames as the touch-up — the button's action never dispatched, and the press
+  only unwound. The overlay now stands in the stack always, empty and clear while nothing
+  flies (`ios/Henge/HengeApp.swift`), so a press-down fills it instead of building it, and
+  the touch-up still finds the button it pressed. On screen it is the same: the preview
+  takes the hero's place in one frame, no fade either way.
+
+### The walk cache is out, and the panic is not it
+- The `HV_WC=0` boot panicked with the same `syspolicyd` crypto panic
+  (`non-sensical crypto hash method`, its own Boot session UUID, about twenty-one seconds
+  in, CPU 0): the walk cache is exonerated as the read path. With it off, the remaining
+  reader of guest memory in the engine is the TLB the translated code fills itself -- and
+  the one knob that keeps entries alive across the address-space churn a login is,
+  `HV_SWITCH_FLUSH=2` (the checked skip of the guest's post-switch flush), is at its most
+  active exactly when every one of these panics lands. One boot with
+  `HV_SWITCH_FLUSH=0` is the next discriminator: if the panic goes, the skip's kept
+  entries are what the login-crypto path read as garbage; if it stays, the skip is out
+  too and the candidates are the TLB's own fill and invalidate paths.
+- The trap dump gained one more register in its text scan: `x3` sits at `sp + 0x198` in
+  both fresh dumps of this panic -- a stack slot by the panic's argument area, where the
+  formatted method name would live. The dump so far found only the fixed strings (x1
+  "panic", and x2 the same slide-relative kernel address in every fresh dump, a rodata
+  pointer, not the dynamic value) (`core/exception.c`).
+
+### The pushed pages and the Details draw their own top edge and pinned title above the content
+- The scroll edge the tab pages dissolve their content under is root chrome and stands
+  down over a pushed page, so Machine settings, Engine settings, Keyboard and the
+  session's Details scrolled raw under their pinned titles. Each of those pages now
+  draws its own edge (the page's colour on the pushed pages, the Details its wash) with
+  the pinned title above it, layered like the root's: the title inside the scroll hands
+  over to the page's copy in one frame at the pin, and the copy mirrors the hidden
+  copy's reported place frame by frame, so the handover is the same invisible swap the
+  tab pages' titles make to the root's (`ios/Henge/Theme.swift`,
+  `ios/Henge/MacSettingsView.swift`, `ios/Henge/EngineSettingsView.swift`,
+  `ios/Henge/SettingsView.swift`, `ios/Henge/SessionView.swift`).
+
+### The Details page's pinned title pins tight under its own bar
+- The shared line carried past the bar by the window's safe top never fit the Details:
+  its window has no status bar above the bar for the subtraction to take, so the title
+  pinned 14 points low while every other view was finally right. A page whose scroll
+  view starts at the safe top itself (the tab pages) pins at the 56-point line; a page
+  whose scroll view starts under a bar pins tight under that bar, whatever sits above
+  it (`ios/Henge/Theme.swift`).
+
+### The corruption's shape is a use-after-free, and the device writers are all bounded
+- The boot after the branch-encoding dump panicked with a fresh GZAlloc verdict:
+  **use-after-free**. `opendirectoryd` through `AppleVPKeyStore` read at one past the end
+  of a 96-byte `kalloc.type.var3.96` element the kernel had already freed (the report
+  carries the free-list stamp, medium confidence), on the login-screen phase, walk cache
+  closed, no eviction, no resume, AES idle. With the earlier shapes -- a corrupted kernel
+  stack branching into `launchd`'s user text, and a 14338-byte over-read past a 96-byte
+  blob -- every panic is now the guest reading its own memory as something else, and all
+  hit the same login-crypto path (`opendirectoryd`, `AppleVPKeyStore`,
+  `AppleVPCredentialManager`, `syspolicyd`).
+- The device side is cleared by audit: every host-to-guest writer -- the AES engine (src
+  and dst through `hv_phys_ptr`, the stored IV bounded), virtio-blk/net/input/balloon,
+  bdif, xhci, and the display's shared pages -- bounds-checks its guest memory, and the
+  AES engine's builtin keys are self-consistent inside the VM (the credentials were
+  encrypted with these same keys at install). This panic also ran with the walk cache
+  closed, so the cached-walk read path is not the common factor either. What is left for
+  the next runs: one boot with `HV_WC=0` (the whole walk cache out, however the reads are
+  served), and collecting the guest's panic dialog, which empties the persisted store.
+
 ### Three corruption shapes now on record, and the el1-at-user-pc dump names its branch
 - The resumed session (a snapshot 37 minutes old) put a fourth guest corruption on record:
   the engine's own warning fired -- EL1 code's next pc was a user address -- and the kernel
@@ -52,10 +141,12 @@ Every change keeps its original author in the git history.
   opens on "Starting Henge's JIT helper" with "Mounting DDI, this will take a few
   seconds" under it — the first step's own lines, which also stand in while no status
   has arrived yet, on the session's overlay and the walkthrough's alike. The helper's
-  enable opens on the same pair (a launch or a Turn On JIT never ran the check step,
-  so its hold-still line came up first); the hold-still line moves to the attach wait,
-  where the hold actually happens (`ios/Henge/JIT/JITSetup.swift`,
-  `ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+  enable runs that check as its first step now (a launch or a Turn On JIT never ran it,
+  so the helper answered at once and the mount's lines were swapped out while the screen
+  was still arriving — step 2's description read first, and the arrival played half a
+  swap); the hold-still line moves to the attach wait, where the hold actually happens
+  (`ios/Henge/JIT/JITSetup.swift`, `ios/Henge/JIT/JITSetupView.swift`,
+  `ios/Henge/HengeApp.swift`).
 
 ### A guest RAM page the system took back stopped the whole app; now it stops the Mac
 - The session that panicked the app ran fine for over nine minutes on the desktop first:
