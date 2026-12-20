@@ -132,7 +132,33 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                     }
                     fprintf(stderr, " %llx", (unsigned long long)v);
                 }
-                fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
+                fprintf(stderr, "\n");
+                /* The panic's formatted argument: a panic that names a value -- "non-sensical
+                   crypto hash method: <name>" -- holds the name in a register or in the buffer
+                   one points at, and the text there says which value was out of range where
+                   the registers alone cannot. Kernel pointers only; each stops at its NUL or
+                   at the first byte that is not text. */
+                {
+                    static const int text_regs[] = {1, 2, 19};
+                    for (unsigned t = 0; t < sizeof text_regs / sizeof *text_regs; t++) {
+                        uint64_t va = cpu->x[text_regs[t]];
+                        if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;
+                        char text[65];
+                        unsigned n = 0;
+                        while (n < 64) {
+                            uint64_t pa;
+                            uint8_t c;
+                            if (hv_mmu_access(cpu, va + n, HV_ACC_READ, 1, &pa) || hv_phys_read(cpu->m, pa, &c, 1)) break;
+                            if (c == 0) break;
+                            if (c < 32 || c >= 127) { n = 0; break; }
+                            text[n++] = (char)c;
+                        }
+                        text[n] = 0;
+                        if (n >= 4)
+                            fprintf(stderr, "  text at x%d %llx: \"%s\"\n", text_regs[t], (unsigned long long)va, text);
+                    }
+                }
+                fprintf(stderr, "  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
             }
         } else if ((n & (HV_UNDEF_EVERY - 1)) == 0) {
             fprintf(stderr, "undefined: %llu so far, the last at pc %llx el%u (the first %u printed in full)\n",

@@ -352,7 +352,10 @@ final class JITCoordinator: ObservableObject {
         error = nil
         connectionProblem = nil
         advice = nil
-        if attempt == 1 { status = "Checking LocalDevVPN and the Developer Disk Image…" }
+        // The first step reads as the helper starting up, its description naming the
+        // mount the wait is for; the check's own internals (LocalDevVPN, the DDI's name)
+        // are the log's business, not the screen's.
+        if attempt == 1 { status = "Starting Henge's JIT helper" }
         detail = "Mounting DDI, this will take a few seconds"
         RemotePairingPortDiscovery.resolve { port in
             HengeBuiltInJIT.send(.prepare(pairingData: pairing, rsdPort: port)) { [weak self] result in

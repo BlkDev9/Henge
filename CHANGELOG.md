@@ -6,6 +6,31 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The fresh panic is named, and the trap dumps the text its argument points at
+- Printing every distinct panic text did its job: the boot after it showed the persisted
+  `opendirectoryd` copy and its own -- `panic: non-sensical crypto hash method: ` in
+  `syspolicyd`, through `AppleVPCredentialManager` → `AppleVPBootPolicy` → `AppleImage4` →
+  the kernel's corecrypto, on its own Boot session UUID with its own slide and timestamps,
+  at about thirty-five seconds in on the login-screen phase. The walk cache was closed, no
+  eviction had run and the AES device was idle for the last eleven seconds, so none of
+  those is the carrier. The message ends with an empty formatted argument: the method name
+  the panic was handing corecrypto never reached the text.
+- The undefined-instruction dump now also reads the text at x1, x2 and x19 when they hold
+  kernel pointers -- the panic's formatted argument lives in one of them, and both fresh
+  dumps so far show x2 a kernel-data pointer at the same offset from x1. Each stops at its
+  NUL or at the first byte that is not text, through the walk, while the guest's memory is
+  still whole (`core/exception.c`). The next boot with this panic names the method, and
+  with it where it came from.
+
+### The JIT screen's first lines are the helper starting up, not a placeholder or internals
+- The setup screen's first step read "Checking LocalDevVPN and the Developer Disk
+  Image…" and a bare "Enabling JIT…" stood in before any status arrived. The screen now
+  opens on "Starting Henge's JIT helper" with "Mounting DDI, this will take a few
+  seconds" under it — the first step's own lines, which also stand in while no status
+  has arrived yet, on the session's overlay and the walkthrough's alike — and the rest
+  of the sequence follows unchanged (`ios/Henge/JIT/JITSetup.swift`,
+  `ios/Henge/JIT/JITSetupView.swift`, `ios/Henge/HengeApp.swift`).
+
 ### A guest RAM page the system took back stopped the whole app; now it stops the Mac
 - The session that panicked the app ran fine for over nine minutes on the desktop first:
   login, account compatibility reading VMM=1 everywhere, native touch, Guest Tools, GPU

@@ -50,8 +50,12 @@ struct JITSetupFlow: View {
             // and down as it comes and goes, and a status that changes swaps by the
             // titles' blur (see `JITStatusOverlay`).
             JITStatusOverlay(busy: jit.busy,
-                             title: jit.status ?? "Enabling JIT…",
-                             subtext: jit.detail,
+                             title: jit.status ?? "Starting Henge's JIT helper",
+                             // Before the coordinator has named a step, the first step's
+                             // own lines stand in, so the screen never opens on a bare
+                             // placeholder.
+                             subtext: jit.detail ?? (jit.status == nil
+                                 ? "Mounting DDI, this will take a few seconds" : nil),
                              done: jit.done)
         }
         // A soft entry, gated by Reduce Motion: the page behind the walkthrough bands
