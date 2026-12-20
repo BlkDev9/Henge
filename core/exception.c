@@ -156,8 +156,28 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                             text[n++] = (char)c;
                         }
                         text[n] = 0;
-                        if (n >= 4)
+                        if (n >= 4) {
                             fprintf(stderr, "  text at x%d %llx: \"%s\"\n", text_regs[t], (unsigned long long)va, text);
+                            continue;
+                        }
+                        /* An empty or short name is a fact too: this panic has printed with
+                           nothing after its colon ("hash method: "), which a zeroed buffer
+                           also gives, so the bytes say zeroed memory against a short name.
+                           And a kernel-shaped pointer nothing can read from is its own kind
+                           of answer. */
+                        unsigned char raw[16];
+                        unsigned rn = 0;
+                        while (rn < 16) {
+                            uint64_t pa;
+                            if (hv_mmu_access(cpu, va + rn, HV_ACC_READ, 1, &pa) || hv_phys_read(cpu->m, pa, &raw[rn], 1)) break;
+                            rn++;
+                        }
+                        if (!rn) fprintf(stderr, "  text at x%d %llx: nothing readable there\n", text_regs[t], (unsigned long long)va);
+                        else {
+                            fprintf(stderr, "  text at x%d %llx: %u bytes:", text_regs[t], (unsigned long long)va, rn);
+                            for (unsigned k = 0; k < rn; k++) fprintf(stderr, " %02x", raw[k]);
+                            fprintf(stderr, "\n");
+                        }
                     }
                 }
                 fprintf(stderr, "  vbar %llx\n", (unsigned long long)cpu->vbar_el1);

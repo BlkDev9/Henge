@@ -279,10 +279,12 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
 #ifndef MADV_PROTECT
 #define MADV_PROTECT 1024
 #endif
-    if (madvise((void *)base, size, MADV_PROTECT) != 0)
-        fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); the system may take its pages back under pressure, and a page returns zeroed -- consider HV_RAM_FILE\n", strerror(errno));
-    else
-        fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
+    if (madvise((void *)base, size, MADV_PROTECT) != 0) {
+        fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); the system may take its pages back under pressure, and a page returns zeroed -- falling back to file-backed RAM\n", strerror(errno));
+        vm_deallocate(mach_task_self(), base, size);
+        return NULL; /* hv_vmapple_create goes on to the file-backed RAM instead */
+    }
+    fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
     fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
     return (uint8_t *)base;
 }
@@ -363,6 +365,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
        drop by itself, so the guest can have more RAM than the app may hold.
        The file is unlinked at once and goes away with the process. */
     const char *ram_file = getenv("HV_RAM_FILE");
+    /* HV_RAM_FILE unset: the file the host named (beside the disk's image), so the
+       fallback for RAM the system refuses to keep out of paging reaches this too. */
+    if ((!ram_file || !*ram_file) && cfg->ram_file && *cfg->ram_file) ram_file = cfg->ram_file;
     b->ram = MAP_FAILED;
     if (!getenv("HV_RAM_NO_LEDGER")) {
         uint8_t *free_of_footprint = alloc_no_footprint(ram_size);

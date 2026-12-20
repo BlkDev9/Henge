@@ -54,6 +54,10 @@ struct SessionView: View {
     @State private var log: [String] = []
     @State private var started = Date()
     @State private var thermalState = ProcessInfo.processInfo.thermalState
+    /// Whether the Details page's own title has pinned, read from its folded report: the
+    /// page's top edge and pinned title are an overlay beside the scroll view, which no
+    /// preference reaches, so the page passes the pin down itself.
+    @State private var detailsTitlePinned = false
     @State private var bootSound = true
     @State private var bootRAM: UInt64 = 0 /* what the Mac was started with, which a save is for */
     @AppStorage("henge.cpus") private var cpus = 3 // see MacSettingsView: 3 keeps the host a core
@@ -1653,7 +1657,7 @@ struct SessionView: View {
                     }
                     .deskCard()
 
-                    DeskHeading("Sharing", symbol: "square.and.arrow.up")
+                    DeskHeading("Helper", symbol: "terminal")
                     if mac.softwareIdentity != nil {
                         VStack(spacing: 0) {
                             SettingsValueRow(title: "Apple Account compatibility",
@@ -1674,7 +1678,7 @@ struct SessionView: View {
                             .settingsRow()
                             .contentShape(Rectangle())
                         } else if helperVersion < Sharing.touchBarHelperVersion {
-                            SettingsNote("Guest Tools is from an older Henge build, so the Mac's Touch Bar cannot be shown. Open a Terminal window on the Mac, tap Update Guest Tools here, then press Return on the Mac. The update keeps the shared folder, the clipboard and native touch.")
+                            SettingsNote("Guest Tools is from an older Henge build, so the Mac's Touch Bar cannot be shown. Open a Terminal window on the Mac, tap Update Guest Tools here, and the update runs itself. It keeps the shared folder, the clipboard and native touch.")
                             Button("Update Guest Tools") {
                                 typeDetailsCommand(Sharing.setUpCommand)
                             }
@@ -1710,7 +1714,7 @@ struct SessionView: View {
                         .foregroundStyle(Desk.accentLight)
                         .settingsRow()
                         .contentShape(Rectangle())
-                        SettingsNote("For sign-in errors. In Terminal on the Mac: tap this, press Return, then enter your password.")
+                        SettingsNote("For sign-in errors. In Terminal on the Mac: tap this and the command runs itself, then enter your password.")
                     }
                     .deskCard()
 
@@ -1742,10 +1746,13 @@ struct SessionView: View {
             // The page's own top edge and pinned title, above the scrolling content: the
             // edge dissolves into the wash the page itself is, not the app's page colour.
             .overlay(alignment: .top) {
-                DeskPageEdge(title: "Details", key: "details",
+                DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
                              tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8))
             }
             .deskClearBar()
+            .onPreferenceChange(DeskPageTitleKey.self) { info in
+                detailsTitlePinned = (info["details"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { closeDetails() }
@@ -1778,6 +1785,9 @@ struct SessionView: View {
         Task {
             try? await Task.sleep(nanoseconds: 600_000_000)
             await Keys.typeSlowly(command)
+            // The command runs itself: Return after the paste, as the user's own
+            // instructions said to press.
+            Keys.type("\n")
         }
     }
 
@@ -2253,14 +2263,17 @@ struct SessionView: View {
             .background(GeometryReader { g in
                 Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
             })
-            .offset(x: left, y: top)
             // The question pops out of the pressed button with a bounce: small and
             // transparent first, then past its own size on the bounce spring before it
             // settles — never just eased into place. It grows out of the button's edge —
             // its top when the card hangs below it, its bottom when the card sits above —
-            // and leaves the same spring reversed, shrinking back and fading out.
+            // and leaves the same spring reversed, shrinking back and fading out. The
+            // scale rides inside the offset: a transition above it would scale the
+            // offset too, and the card would start pulled toward the stack's leading
+            // edge instead of out of the button.
             .transition(reduceMotion ? .opacity
                 : .scale(scale: 0.6, anchor: fitsBelow ? .top : .bottom).combined(with: .opacity))
+            .offset(x: left, y: top)
             .zIndex(3) // over the dim
         }
     }

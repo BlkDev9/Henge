@@ -59,9 +59,9 @@ struct RootView: View {
     /// faded out behind it.
     @State private var bootZoom: VirtualMac?
     @State private var zoomOut = false
-    /// The preview's own bounce: it gives inward (1 → 0.97 → 1, inside the hero's frame),
+    /// The preview's own bounce: it gives inward (1 → 0.95 → 1, inside the hero's frame),
     /// never over 1 — the bounce scales inside, not outside. A light breath, not a flinch:
-    /// 3% inward, and the give and the rise back each an ease-out over 0.2 s, so it moves
+    /// 5% inward, and the give and the rise back each an ease-out over 0.2 s, so it moves
     /// at once and comes off smoothly. A start's give happens while the Start button is
     /// held (`startPressed`), so the lift starts the zoom from the bottom of the bounce
     /// at once, the rise back running with the scale up; a close gives after the zoom has
@@ -75,6 +75,17 @@ struct RootView: View {
     /// under the shrinking picture — a jiggle in the middle of the animation.
     @State private var pageScaled = false
     @State private var zoomImage: UIImage?
+    /// The Start button's held press, waiting to fill the overlay: a quick tap must have
+    /// nothing change under it before its action lands — a change in those frames is what
+    /// swallowed the tap — so the fill is armed and only a press still down 0.15 s later
+    /// fills the overlay. The lift cancels the arm.
+    @State private var startPressArm: Task<Void, Never>?
+    /// A start the button's own action has asked for, still in its give (a quick tap's
+    /// path: the bounce plays after the lift and the zoom waits 0.2 s for it). The press's
+    /// recovery reads it: a press that came back must never clear the `bootZoom` such a
+    /// start is waiting on — the recovery's clear raced the delayed zoom and the start
+    /// was lost. Set by the action's own path, cleared when the flight ends.
+    @State private var startPending = false
     /// Where each hero picture sits in the window, in global points: the start's flying
     /// copy leaves from exactly that rectangle, corner radius and all.
     @State private var previewFrames: [UUID: CGRect] = [:]
@@ -415,7 +426,7 @@ struct RootView: View {
             // then the rise carries it back to full on the same ease-out over 0.2 s —
             // inside the hero's frame, never shrunk to nothing — and then the overlay
             // clears, the hero picture taking its place at the same size the frame after.
-            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
+            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard bootZoom?.id == mac.id else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
@@ -433,24 +444,38 @@ struct RootView: View {
     /// the moment the finger comes off, never waiting out a give after the tap. Let go
     /// without a start (the finger slid off the button), the bounce comes back to full and
     /// the preview leaves the hero as if it was never pressed.
+    ///
+    /// The fill is armed, not immediate: a quick tap's action lands in the same frames as
+    /// its press-down, and a state change in those frames swallowed the tap — the button's
+    /// action never dispatched. So nothing happens under the finger until it has been down
+    /// 0.15 s; a tap shorter than that never changes the tree at all and always starts
+    /// (`startMac` gives its own bounce after the lift), a hold fills the overlay while it
+    /// is still down and starts from the bounce's bottom.
     private func startPressed(_ mac: VirtualMac, down: Bool) {
+        startPressArm?.cancel()
+        startPressArm = nil
         if down {
             guard running == nil, bootZoom == nil else { return }
-            zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-            guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else { return }
-            zoomBounce = 1
-            bootZoom = mac
-            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
+            startPressArm = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, running == nil, bootZoom == nil else { return }
+                zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+                guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else { return }
+                zoomBounce = 1
+                bootZoom = mac
+                withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
+            }
             return
         }
         // The finger left the button: a lift inside it has already started the zoom in
-        // the button's own action (`startMac` sets `zoomOut`), so only a press that never
-        // became a start comes back. Waited a tick, so the action's call lands first.
+        // the button's own action (`startMac` sets `zoomOut`, or armed its own give for
+        // the delayed zoom — `startPending`), so only a press that never became a start
+        // comes back. Waited a tick, so the action's call lands first.
         DispatchQueue.main.async {
-            guard running == nil, bootZoom?.id == mac.id, !zoomOut else { return }
+            guard running == nil, bootZoom?.id == mac.id, !zoomOut, !startPending else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                guard running == nil, bootZoom?.id == mac.id, !zoomOut else { return }
+                guard running == nil, bootZoom?.id == mac.id, !zoomOut, !startPending else { return }
                 bootZoom = nil
                 zoomBounce = 1
             }
@@ -499,15 +524,21 @@ struct RootView: View {
         // ease: slow for its first 0.13 s, quick through the middle and slow to its end),
         // while the page fades out and settles smaller behind. The bounce is 0.4 s in all
         // (0.2 + 0.2), a light breath rather than a stiff flinch; one movement start to
-        // finish, with no pause at 97% and none at full size.
+        // finish, with no pause at 95% and none at full size.
         zoomBounce = 1
         bootZoom = mac
-        withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.97 }
+        // The action's own start is under way: the press's recovery must not clear this
+        // bootZoom while the give runs (`startPending`).
+        startPending = true
+        withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
         Task { @MainActor in
             // The give takes 0.2 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard bootZoom?.id == mac.id else { return }
+            guard bootZoom?.id == mac.id else {
+                startPending = false
+                return
+            }
             flyStart(mac)
         }
     }
@@ -531,13 +562,17 @@ struct RootView: View {
             // is landed, the black it fades into is on screen, and the session can open
             // under it unseen.
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard bootZoom?.id == mac.id else { return }
+            guard bootZoom?.id == mac.id else {
+                startPending = false
+                return
+            }
             // The black the picture faded into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
             // crossfade can show the page between the two.
             running = mac
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard bootZoom?.id == mac.id else { return }
+            startPending = false
             bootZoom = nil
             zoomOut = false
             zoomBounce = 1
@@ -632,8 +667,8 @@ struct RootView: View {
                                    endCorner: Device.screenCornerRadius,
                                    band: band, innerCorner: innerCorner, grow: grow,
                                    glow: DeskGlow.shared.color(for: bootZoom)))
-                // The bounce: the preview gives inward (1 → 0.97 → 1) inside the hero's
-                // frame — never over 1, never scaled outside it — a light 3% breath, and
+                // The bounce: the preview gives inward (1 → 0.95 → 1) inside the hero's
+                // frame — never over 1, never scaled outside it — a 5% breath, and
                 // its rise runs with the zoom: a start's scale up picks up from the bottom
                 // of the give, a close's gives after the zoom has shrunk home. Scaled
                 // about the picture's centre, before it is placed.

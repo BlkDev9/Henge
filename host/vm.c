@@ -257,15 +257,29 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
        else chains to the crash handler below, as before. */
     if (sig == SIGSEGV && hv_self) {
         HvMachine *em = hv_self->m;
+        int in_ram = 0;
         for (int r = 0; r < em->nram; r++) {
             uint64_t base = (uint64_t)(uintptr_t)em->ram[r].host;
             if (far - base >= em->ram[r].size) continue;
+            in_ram = 1;
             char w1[64];
             fprintf(stderr, "hengevm: the system took guest RAM back: %s at host %llx (cpu %d at pc %llx el%u); the Mac is stopped\n",
                     host_where(far, w1, sizeof w1), (unsigned long long)far,
                     hv_self->index, (unsigned long long)hv_self->pc, hv_self->el);
             if (hv_run_no_ram_unwind()) return; /* the thread left; the machine stop follows it */
-            break; /* not armed: report it like any other fault */
+            /* The unwinder was not armed (the thread was not inside hv_run): the fault goes to
+               the app's crash handler, and the log has to say why the recovery passed on it. */
+            fprintf(stderr, "hengevm: the guest RAM fault's unwinder was not armed (cpu %d was not inside hv_run); the app's crash handler takes the fault\n", hv_self->index);
+            break; /* report it like any other fault */
+        }
+        if (!in_ram) {
+            /* Not in RAM: this was never a page the system took back, and nothing below prints
+               for a data abort outside translated code, so the log needs this line to know the
+               recovery looked at the fault and declined it. */
+            fprintf(stderr, "hengevm: the fault at %llx is in no guest RAM region: not a page the system took back; the app's crash handler takes the fault\n", (unsigned long long)far);
+            for (int r = 0; r < em->nram; r++)
+                fprintf(stderr, "  ram [%d] host %llx size %llx\n", r,
+                        (unsigned long long)(uintptr_t)em->ram[r].host, (unsigned long long)em->ram[r].size);
         }
     }
     if (sig == SIGILL || in_rx || fetch) {
@@ -806,9 +820,17 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.model_number, sizeof id.model_number, "%s", c->model_number);
     if (c->identity_uuid) parse_uuid(c->identity_uuid, id.uuid);
     legacy_identity = c->legacy_identity != 0;
+    /* A name for guest RAM in a file, beside the disk's image (deleted as soon as it is
+       mapped): the fallback when the system refuses to keep the anonymous RAM out of paging
+       (devices/vmapple.c), since a file's evicted pages come back with their contents where
+       an anonymous page returns zeroed. HV_RAM_FILE still wins when the caller names one. */
+    char ram_file_own[1040];
+    ram_file_own[0] = 0;
+    if (c->disk && *c->disk) snprintf(ram_file_own, sizeof ram_file_own, "%s.hengeram", c->disk);
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = id.model, .soc_name = id.soc_name, .model_number = id.model_number};
+                       .model = id.model, .soc_name = id.soc_name, .model_number = id.model_number,
+                       .ram_file = ram_file_own};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */

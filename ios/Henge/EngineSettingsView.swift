@@ -10,6 +10,10 @@ struct EngineSettingsView: View {
     /// Bumped by the reset button: the switches keep their own copies of the stored choice, so a
     /// new id is how they read it again.
     @State private var reload = 0
+    /// Whether the page's own title has pinned, read from its folded report: the page's
+    /// top edge and pinned title are an overlay beside the scroll view, which no
+    /// preference reaches, so the page passes the pin down itself.
+    @State private var titlePinned = false
 
     var body: some View {
         ScrollView {
@@ -52,8 +56,11 @@ struct EngineSettingsView: View {
         .deskPage()
         // The page's own top edge and pinned title, above the scrolling content: the
         // root's scroll edge stands down over a pushed page, so this page draws its own.
-        .overlay(alignment: .top) { DeskPageEdge(title: "Engine settings", key: "engine-settings") }
+        .overlay(alignment: .top) { DeskPageEdge(title: "Engine settings", pinned: titlePinned) }
         .deskClearBar()
+        .onPreferenceChange(DeskPageTitleKey.self) { info in
+            titlePinned = (info["engine-settings"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
+        }
     }
 }
 

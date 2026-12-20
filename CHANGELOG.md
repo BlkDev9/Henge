@@ -24,6 +24,20 @@ Every change keeps its original author in the git history.
   installs the new bundle, so run it once and choose Henge Input in the input menu if the
   keyboard does not open by itself.
 
+### A quick tap on Start starts the Mac: the under-finger fill waits out the tap, and the give is deeper
+- The quick tap still did not start the Mac even with the flying-preview overlay standing
+  in the stack: the press-down's state change itself — in the same frames as the tap's
+  touch-up — was what swallowed the button's action, so the fill is armed now instead of
+  immediate (`ios/Henge/HengeApp.swift`). Nothing changes under the finger until it has
+  been down 0.15 s; a tap shorter than that never changes the tree before its action lands
+  and starts through `startMac`'s own give (bounce after the lift, zoom 0.2 s later), a
+  hold fills the overlay while it is still down and starts from the bounce's bottom. The
+  press's recovery — the bounce back and the overlay's clear when the finger slid off —
+  also reads `startPending`, the flag the action's own start sets for its delayed zoom, so
+  the recovery's clear can no longer race that zoom and take the start with it.
+- The preview's give inward is deeper: 5% (0.95) instead of 3% (0.97), in the press's
+  under-finger fill, the tap's own bounce and the close's give — one breath, all of it.
+
 ### The Touch Bar streams through the second generation of the DFR simulator, as macOS 11 and later make it
 - With Guest Tools current and macOS showing the DFR display on (its Touch Bar settings and
   Customize Control Strip are there), the strip still did not come: macOS 27 answered the
@@ -60,9 +74,40 @@ Every change keeps its original author in the git history.
   7.5 GB, battery and Low Power Mode), fit the same mechanism.
 - `alloc_no_footprint` now asks the kernel to leave the region unpaged
   (`madvise(MADV_PROTECT)`, value 1024: the iPhoneOS SDK's header omits it, the kernel
-  knows it) and logs which way that went. If the system refuses, the log names the risk
-  and the alternative: file-backed RAM (`HV_RAM_FILE`) -- an evicted page of a file comes
-  back with its contents, not zeroes (`devices/vmapple.c`).
+  knows it) and logs which way that went.
+- And the system does refuse: this run, with the Mac on the desktop for thirteen clean
+  minutes, `madvise(MADV_PROTECT)` came back `Invalid argument` (the kernel does not
+  protect a mapping that backs a named memory entry), the region stayed reclaimable --
+  and the host died with `FATAL SIGNAL 11` in `hv_translate_place`, a data abort reading
+  guest RAM that the recovery handler passed to the app's crash handler, the shape
+  predicted for a page taken back mid-run. So the refusal is no longer the end of the
+  road: when the protect is refused, the region is given back and the machine builds on
+  file-backed RAM instead. The file is named from the disk's image (`<disk>.hengeram`,
+  `HvCfgParams.ram_file`, set by `host/vm.c`; `HV_RAM_FILE` still wins when the caller
+  names one), created, unlinked at once and mapped -- the shape the balloon test already
+  exercises: an evicted page of a file comes back with its contents, not zeroes. The
+  boot log now says which way the RAM went: `guest RAM is protected from paging out`, or
+  `guest RAM (6144 MB) is backed by a file`.
+- The recovery's passing of that fault was silent, which is how it reached the app's
+  handler with no engine line in the log at all. It now says why it declined: the fault
+  address fell in no guest RAM region (with the regions listed, `host/vm.c`), or the
+  region matched but the unwinder was not armed (the CPU thread was not inside
+  `hv_run`).
+- More from the same build's last run: the first boot ran sixteen and a half clean
+  minutes on the desktop and was shut down by hand -- the longest a reclaimable RAM has
+  gone -- and the next boot, on a device with less free memory than the one before
+  (4.7 GB available, the Macs' boots leave the device fuller each time), panicked
+  twenty-one seconds in, long before any login pressure, with the crypto panic again
+  (`syspolicyd` / AppleImage4, "non-sensical crypto hash method") -- and the AES ring
+  healthy the whole seventeen seconds it covers: the key command carries the real key
+  `d300f79a …` right to the trap. Reclaim takes pages one at a time, and a single page
+  is enough; the key page simply was not the victim. The panic itself points the same
+  way: its message ends with a colon and prints nothing -- the name it wanted to say
+  came out empty -- and an argument that should be text reading as empty is what a
+  zeroed buffer gives. The trap dump now answers that directly: when the name is empty
+  or short it prints the raw bytes instead of nothing (`core/exception.c`), so the next
+  such panic says zeroed buffer against a short name against a pointer nothing can
+  read.
 
 ### A quick tap on Start starts the Mac again, with the bounce kept
 - The Start button's under-finger press came back (the preview takes the hero's place and
@@ -97,12 +142,15 @@ Every change keeps its original author in the git history.
   down over a pushed page, so Machine settings, Engine settings, Keyboard and the
   session's Details scrolled raw under their pinned titles. Each of those pages now
   draws its own edge (the page's colour on the pushed pages, the Details its wash) with
-  the pinned title above it, layered like the root's: the title inside the scroll hands
-  over to the page's copy in one frame at the pin, and the copy mirrors the hidden
-  copy's reported place frame by frame, so the handover is the same invisible swap the
-  tab pages' titles make to the root's (`ios/Henge/Theme.swift`,
-  `ios/Henge/MacSettingsView.swift`, `ios/Henge/EngineSettingsView.swift`,
-  `ios/Henge/SettingsView.swift`, `ios/Henge/SessionView.swift`).
+  the pinned title above it, layered like the root's. An overlay is beside the scroll
+  view, not above it, so no preference reaches one: the page reads the title's folded
+  report itself and passes the pin in, and the title inside the scroll hands over to
+  the page's copy in one frame at the pin — both at the title's pinned place, the very
+  top of the page's scroll, since a page under a bar now pins when its title has
+  travelled all the way there instead of easing the last stretch on the spring
+  (`ios/Henge/Theme.swift`, `ios/Henge/MacSettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`, `ios/Henge/SettingsView.swift`,
+  `ios/Henge/SessionView.swift`).
 
 ### The Details page's pinned title pins tight under its own bar
 - The shared line carried past the bar by the window's safe top never fit the Details:

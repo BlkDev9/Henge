@@ -1095,18 +1095,6 @@ struct DeskPageTitleKey: PreferenceKey {
     }
 }
 
-/// Where a page's drawn title copy sits in the window, reported frame by frame for the
-/// page's own pinned copy to mirror: the handover between the two is then the same place
-/// in the same frame, and the page's copy follows the hidden copy through the pin's
-/// spring. The root does not read this key, so a scroll frame never re-runs it.
-struct DeskTitlePlaceKey: PreferenceKey {
-    static var defaultValue: [String: CGFloat] = [:]
-    static func reduce(value: inout [String: CGFloat],
-                       nextValue: () -> [String: CGFloat]) {
-        value.merge(nextValue()) { _, new in new }
-    }
-}
-
 /// How far the page title has collapsed: 0 at its rest place, 1 pinned at the top. The Home
 /// page reads it so the version and JIT badge beside the title blur out as the title pins.
 private struct DeskTitleCollapsedKey: EnvironmentKey {
@@ -1358,10 +1346,6 @@ struct DeskSubtitle: View {
                     GeometryReader { geo in
                         Color.clear.preference(key: DeskSubtitleKey.self,
                                                value: [key: DeskSubtitleInfo(size: geo.size)])
-                        // The drawn copy's own place in the window, for the page's pinned
-                        // copy to mirror (see `DeskPageEdge`).
-                        Color.clear.preference(key: DeskTitlePlaceKey.self,
-                                               value: [reportKey ?? key: geo.frame(in: .global).minY])
                     }
                 }
                 .scaleEffect(scale, anchor: scroll < 0 ? .bottomLeading : .topLeading)
@@ -1394,7 +1378,12 @@ struct DeskSubtitle: View {
             if rest == nil { rest = y }
             guard let base = rest else { return }
             scroll = base - y
-            let pin = scroll >= min(threshold, travelDistance)
+            // A page whose scroll view starts under its bar pins when the title has
+            // travelled all the way to it — the page's own copy takes over at that exact
+            // place, so the handover is one swap, not a jump. The tab pages ease the last
+            // half of their travel on the pin spring, as they always did.
+            let limit = pinnedPlace == 0 ? travelDistance : min(threshold, travelDistance)
+            let pin = scroll >= limit
             if pin != pinned {
                 withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
             }
@@ -1404,59 +1393,46 @@ struct DeskSubtitle: View {
 
 /// A page's own top edge and pinned title, layered the way the root layers the tab
 /// pages': the page's colour runs from the top down over the scrolling content, and the
-/// pinned title draws above it. The title inside the scroll hands over to this copy in
-/// one frame at the pin (its own opacity has no animation), and this copy rides the
-/// hidden copy's reported place frame by frame, so the handover is the same invisible
-/// swap the tab pages' titles make to the root's copy — through the pin and the let-go
-/// both. The root does not read the place key, so a scroll frame never re-runs it.
-/// Never takes a tap.
+/// pinned title draws above it. The page reads the title's folded report itself — an
+/// overlay is beside the scroll view, not above it, so a preference never reaches one —
+/// and passes the pin in; the title inside the scroll hands over to this copy in one
+/// frame at the pin (its own opacity has no animation), both at the title's pinned
+/// place, the very top of the page's scroll. The edge's height eases behind the title;
+/// the handover does not. Never takes a tap.
 struct DeskPageEdge: View {
     let title: String
-    /// The key the page's `DeskSubtitle` reports its pin and its place under.
-    let key: String
+    /// Whether the page's title has pinned, read by the page from its own title's report.
+    let pinned: Bool
     /// The colour the edge dissolves the content into: the page's own on the pushed
     /// pages, the wash on the session's Details.
     var tint: Color = Desk.page
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Whether the page's title has pinned: the edge grows behind the title and the copy
-    /// shows, eased on the pin spring from the title's own report.
-    @State private var pinned = false
-    /// Where the title inside the scroll sits in the window: this copy mirrors it, so
-    /// the handover happens at the travelling title's own place, mid-spring and all.
-    @State private var place: CGFloat?
+    /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is
+    /// instant, the edge growing behind it is not.
+    @State private var eased = false
 
     var body: some View {
-        GeometryReader { geo in
-            let top = geo.frame(in: .global).minY
-            ZStack(alignment: .top) {
-                LinearGradient(stops: [
-                    .init(color: tint.opacity(0.96), location: 0),
-                    .init(color: tint.opacity(0), location: 1),
-                ], startPoint: .top, endPoint: .bottom)
-                .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (pinned ? 1 : 0))
-                .frame(maxWidth: .infinity)
-                .ignoresSafeArea(edges: .top)
-                Text(title)
-                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                    .foregroundStyle(Desk.text)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .scaleEffect(Desk.titlePinnedScale, anchor: .top)
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .offset(y: place.map { max($0 - top, 0) } ?? 0)
-                    .opacity(pinned ? 1 : 0)
-                    .transaction { $0.animation = nil }
-                    .accessibilityHidden(true)
-            }
+        ZStack(alignment: .top) {
+            LinearGradient(stops: [
+                .init(color: tint.opacity(0.96), location: 0),
+                .init(color: tint.opacity(0), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+            .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
+            .frame(maxWidth: .infinity)
+            .ignoresSafeArea(edges: .top)
+            Text(title)
+                .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                .foregroundStyle(Desk.text)
+                .lineLimit(1)
+                .fixedSize()
+                .scaleEffect(Desk.titlePinnedScale, anchor: .top)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .opacity(pinned ? 1 : 0)
+                .transaction { $0.animation = nil }
+                .accessibilityHidden(true)
         }
-        .onPreferenceChange(DeskPageTitleKey.self) { info in
-            let pin = (info[key]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
-            if pin != pinned {
-                withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
-            }
-        }
-        .onPreferenceChange(DeskTitlePlaceKey.self) { places in
-            place = places[key]
+        .onChange(of: pinned) { _, on in
+            withAnimation(reduceMotion ? nil : DeskMotion.pin) { eased = on }
         }
         .allowsHitTesting(false)
     }

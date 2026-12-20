@@ -20,6 +20,10 @@ struct MacSettingsView: View {
     @State private var generated = MachineIdentity.Generated(serial: "", boardSerial: "", modelNumber: "", uuid: "", mac: "")
     @State private var growTo: Int?
     @State private var grew = false
+    /// Whether the page's own title has pinned, read from its folded report: the page's
+    /// top edge and pinned title are an overlay beside the scroll view, which no
+    /// preference reaches, so the page passes the pin down itself.
+    @State private var titlePinned = false
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
 
     var body: some View {
@@ -45,8 +49,11 @@ struct MacSettingsView: View {
         .deskPage()
         // The page's own top edge and pinned title, above the scrolling content: the
         // root's scroll edge stands down over a pushed page, so this page draws its own.
-        .overlay(alignment: .top) { DeskPageEdge(title: mac.name, key: "mac-settings") }
+        .overlay(alignment: .top) { DeskPageEdge(title: mac.name, pinned: titlePinned) }
         .deskClearBar()
+        .onPreferenceChange(DeskPageTitleKey.self) { info in
+            titlePinned = (info["mac-settings"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
+        }
         .onAppear {
             guestPassword = GuestPassword.load(for: mac.id) ?? ""
             generated = MachineIdentity.generated(mac)
