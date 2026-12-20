@@ -67,6 +67,35 @@ static uint64_t pvpanic_read(void *opaque, uint64_t off, unsigned size) {
     return 3;
 }
 
+/* The panic texts already dumped, by guest physical address. A restart boots a new kernel into
+   RAM that still holds the last boot's dump -- the RAM outlives the machine, and the log then
+   reads its predecessor's panic back (same Boot session UUID, same mach_absolute_time) while
+   the fresh panic's own text never shows: a reboot after a panic was reported with the panic
+   before it. The spots are zeroed as the new machine's RAM is set up, before anything runs --
+   plain RAM at that point, and everything that needs it writes it. Eight cover the boots a
+   session has; the ring drops the oldest. */
+#define HV_PANIC_TEXT_SPOTS 8
+static uint64_t panic_text_pa[HV_PANIC_TEXT_SPOTS];
+static unsigned panic_text_spots, panic_text_next;
+
+static void remember_panic_text(uint64_t pa) {
+    for (unsigned i = 0; i < panic_text_spots; i++)
+        if (panic_text_pa[i] == pa) return;
+    panic_text_pa[panic_text_next] = pa;
+    panic_text_next = (panic_text_next + 1) % HV_PANIC_TEXT_SPOTS;
+    if (panic_text_spots < HV_PANIC_TEXT_SPOTS) panic_text_spots++;
+}
+
+static void clear_panic_texts(uint8_t *ram, uint64_t ram_size) {
+    for (unsigned i = 0; i < panic_text_spots; i++) {
+        if (panic_text_pa[i] < VMAPPLE_MEM || panic_text_pa[i] - VMAPPLE_MEM >= ram_size) continue;
+        uint8_t *p = ram + (panic_text_pa[i] - VMAPPLE_MEM);
+        size_t n = 1u << 16; /* the dump's own reach, and the buffer around it */
+        if ((size_t)(ram + ram_size - p) < n) n = (size_t)(ram + ram_size - p);
+        memset(p, 0, n);
+    }
+}
+
 /* The panic text, wherever the kernel formatted it (pram is not always where the log ends up,
    e.g. in the restore OS). `limit` bounds the scan; 0 means all of guest RAM. */
 static void dump_panic_text(HvVmapple *b, uint64_t limit) {
@@ -89,6 +118,7 @@ static void dump_panic_text(HvVmapple *b, uint64_t limit) {
             }
             out[k] = 0;
             fprintf(stderr, "hengevm: panic text at PA %llx:\n%s\n", (unsigned long long)(VMAPPLE_MEM + (uint64_t)(p - b->ram)), out);
+            remember_panic_text(VMAPPLE_MEM + (uint64_t)(p - b->ram));
             break;
         }
         p += sizeof key - 1;
@@ -363,6 +393,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* QEMU maps the firmware as RAM, and so do we. */
     hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
     hv_machine_add_ram(m, VMAPPLE_MEM, ram_size, b->ram, 0);
+    clear_panic_texts(b->ram, ram_size); /* the boots before this one left their panic text in it */
 
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
     hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");

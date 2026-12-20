@@ -147,7 +147,10 @@ struct RootView: View {
                         // with the tab pill instead (the `zIndex`es below).
                         bootZoomOverlay
                             .zIndex(1)
-                        if zoomOut && titlePinned {
+                        // A pinned title draws above the scroll edge: the pages draw their
+                        // own titles at rest, and hand the pinned state over to this copy —
+                        // the same place and size, over the gradient instead of under it.
+                        if titlePinned {
                             pageTitle
                                 .zIndex(3)
                         }
@@ -181,7 +184,8 @@ struct RootView: View {
                             .zIndex(1)
                         topEdge
                             .zIndex(2)
-                        if zoomOut && titlePinned {
+                        // A pinned title draws above the top edge, as on iPad.
+                        if titlePinned {
                             pageTitle
                                 .zIndex(3)
                         }
@@ -782,8 +786,9 @@ struct RootView: View {
     /// there. It never follows the scroll point by point; only the overscroll still carries it
     /// down with the page and grows it slightly, grown upward from the header's bottom (the same
     /// anchor the page scales its whole header with, so it stays on the version and JIT badge
-    /// beside it). The tab page's own title is only a placeholder (`DeskTitlePlaceholder`); this
-    /// is the copy drawn over everything the page scrolls under, and under the tab bar.
+    /// beside it). The pages draw their own titles at rest and fade the pinned ones out on the
+    /// pin spring; this is the copy drawn over everything the page scrolls under — above the
+    /// scroll edge, and above a start's preview.
     private var pageTitle: some View {
         let raw = titleScroll
         let overscroll = min(raw, 0)

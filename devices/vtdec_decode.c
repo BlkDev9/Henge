@@ -23,15 +23,95 @@ typedef struct {
     uint8_t have; /* bit PS_SPS, PS_PPS, PS_VPS: set */
 } PsSet;
 
+/* The decoder's output formats the engine reads, and how each lays a picture out: its CoreVideo
+   pixel format, the picture's fourcc, the bits a sample, the range (full or video) and the chroma's
+   subsampling across and down. Only the formats whose tight picture is no bigger than x420's (the
+   picture buffer's size): 8-bit 4:4:4 is 3 bytes a luma pixel too, 10-bit 4:4:4 is 6. BGRA is the
+   CPU fallback, converted into x420. */
+#define VTDEC_FOURCC(a, b, c, d) \
+    ((uint32_t)(uint8_t)(a) << 24 | (uint32_t)(uint8_t)(b) << 16 | (uint32_t)(uint8_t)(c) << 8 | (uint32_t)(uint8_t)(d))
+typedef struct {
+    int32_t cv;
+    uint32_t fourcc;
+    uint8_t bits, full, across, down;
+} VtDecodeFormat;
+
+static const VtDecodeFormat vt_decode_formats[] = {
+    {kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, VTDEC_FOURCC('4', '2', '0', 'f'), 8, 1, 2, 2},
+    {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, VTDEC_FOURCC('4', '2', '0', 'v'), 8, 0, 2, 2},
+    {kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, VTDEC_FOURCC('4', '4', '4', 'f'), 8, 1, 1, 1},
+    {kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, VTDEC_FOURCC('4', '4', '4', 'v'), 8, 0, 1, 1},
+    {kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, VTDEC_FOURCC('x', '4', '2', '0'), 10, 0, 2, 2},
+    {kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, VTDEC_FOURCC('x', 'f', '2', '0'), 10, 1, 2, 2},
+    {kCVPixelFormatType_32BGRA, VTDEC_FOURCC('B', 'G', 'R', 'A'), 8, 1, 2, 2},
+};
+
+static const VtDecodeFormat *format_of_cv(int32_t cv) {
+    for (size_t i = 0; i < sizeof vt_decode_formats / sizeof vt_decode_formats[0]; i++)
+        if (vt_decode_formats[i].cv == cv) return &vt_decode_formats[i];
+    return NULL;
+}
+
+static const VtDecodeFormat *format_of_fourcc(uint32_t fourcc) {
+    for (size_t i = 0; i < sizeof vt_decode_formats / sizeof vt_decode_formats[0]; i++)
+        if (vt_decode_formats[i].fourcc == fourcc) return &vt_decode_formats[i];
+    return NULL;
+}
+
+/* The formats a decoder session tries, in order: the guest's surface format first (the same stream
+   decoded into a 420f surface is a row copy when the hardware gives 420f), then the other formats
+   of its chroma and depth, then BGRA. With the surface unknown, x420 then BGRA as before. */
+static int output_candidates(uint32_t prefer, uint32_t *out) {
+    int n = 0;
+#define ADD(f) do { \
+        uint32_t f_ = (f); \
+        if (format_of_fourcc(f_)) { \
+            int seen_ = 0; \
+            for (int i_ = 0; i_ < n; i_++) if (out[i_] == f_) seen_ = 1; \
+            if (!seen_) out[n++] = f_; \
+        } \
+    } while (0)
+    if (prefer == VTDEC_FOURCC('4', '2', '0', 'f') || prefer == VTDEC_FOURCC('4', '2', '0', 'v')) {
+        ADD(VTDEC_FOURCC('4', '2', '0', 'f'));
+        ADD(VTDEC_FOURCC('4', '2', '0', 'v'));
+        ADD(VTDEC_FOURCC('x', '4', '2', '0'));
+        ADD(VTDEC_FOURCC('x', 'f', '2', '0'));
+    } else if (prefer == VTDEC_FOURCC('4', '4', '4', 'f') || prefer == VTDEC_FOURCC('4', '4', '4', 'v')) {
+        ADD(VTDEC_FOURCC('4', '4', '4', 'f'));
+        ADD(VTDEC_FOURCC('4', '4', '4', 'v'));
+        ADD(VTDEC_FOURCC('4', '2', '0', 'f'));
+        ADD(VTDEC_FOURCC('4', '2', '0', 'v'));
+        ADD(VTDEC_FOURCC('x', '4', '2', '0'));
+        ADD(VTDEC_FOURCC('x', 'f', '2', '0'));
+    } else if (prefer == VTDEC_FOURCC('x', '4', '2', '0') || prefer == VTDEC_FOURCC('x', 'f', '2', '0')) {
+        ADD(VTDEC_FOURCC('x', '4', '2', '0'));
+        ADD(VTDEC_FOURCC('x', 'f', '2', '0'));
+        ADD(VTDEC_FOURCC('4', '2', '0', 'f'));
+        ADD(VTDEC_FOURCC('4', '2', '0', 'v'));
+    } else {
+        ADD(VTDEC_FOURCC('x', '4', '2', '0'));
+        ADD(VTDEC_FOURCC('B', 'G', 'R', 'A'));
+        return n;
+    }
+    ADD(VTDEC_FOURCC('B', 'G', 'R', 'A'));
+#undef ADD
+    return n;
+}
+
 typedef struct {
     PsSet ps;                     /* the sets the session was made from */
     CMVideoFormatDescriptionRef fd;
     VTDecompressionSessionRef session;
     int codec;                    /* HV_VTDEC_H264 or HV_VTDEC_HEVC (the sets' codec) */
+    uint32_t fourcc;              /* the picture format the decoder gives */
+    int tile;                     /* made for a tile session: kept in the pool on forget */
 } VtStream;
 
 struct HvVtdecDecode {
     VtStream s[HV_VTDEC_DECODE_SLOTS]; /* one guest session each */
+    VtStream pool[HV_VTDEC_DECODE_POOL]; /* tile sessions whose guest session went */
+    int pool_used[HV_VTDEC_DECODE_POOL];
+    int pool_next;
 };
 
 static int fail(char *err, size_t errlen, const char *fmt, ...) {
@@ -103,6 +183,9 @@ static void drop_stream(VtStream *s) {
         s->fd = NULL;
     }
     memset(&s->ps, 0, sizeof s->ps);
+    s->codec = 0;
+    s->fourcc = 0;
+    s->tile = 0;
 }
 
 /* One frame the decoder's output callback fills in, waited for on its condition variable. */
@@ -126,11 +209,11 @@ static void decoded(void *refcon, void *source, OSStatus status, VTDecodeInfoFla
     pthread_mutex_unlock(&w->mu);
 }
 
-/* Makes the format description and the decoder session from ps for pictures of `format`
-   (CoreVideo's pixel format), requiring the hardware decoder: a stream the host has none for
-   fails here rather than decoding in software. */
-static int make_session_format(VtStream *s, int codec, const PsSet *ps, int32_t format,
-                               char *err, size_t errlen) {
+/* Makes the format description and the decoder session from ps for pictures of `f`'s output
+   format, requiring the hardware decoder: a stream the host has none for fails here rather than
+   decoding in software. */
+static int make_session_format(VtStream *s, int codec, const PsSet *ps, const VtDecodeFormat *f,
+                               int tile, char *err, size_t errlen) {
     const char *name = codec == HV_VTDEC_H264 ? "H.264" : "HEVC";
     drop_stream(s);
     const uint8_t *ptrs[3];
@@ -159,7 +242,8 @@ static int make_session_format(VtStream *s, int codec, const PsSet *ps, int32_t 
     }
     CFMutableDictionaryRef spec = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
-    CFNumberRef format_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &format);
+    int32_t cv = f->cv;
+    CFNumberRef format_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &cv);
     CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
     if (!spec || !format_number || !attrs) {
@@ -187,21 +271,83 @@ static int make_session_format(VtStream *s, int codec, const PsSet *ps, int32_t 
     }
     s->ps = *ps;
     s->codec = codec;
+    s->fourcc = f->fourcc;
+    s->tile = tile;
     return 0;
 }
 
-/* Makes the decoder session for the guest's output buffer's format: x420 (10-bit two-plane
-   4:2:0), the picture copied into the guest's surface with no conversion. A host whose hardware
-   decoder gives no x420 picture falls back to 8-bit BGRA, which the copy converts into x420. */
-static int make_session(VtStream *s, int codec, const PsSet *ps, char *err, size_t errlen) {
-    char first[200] = "";
-    if (make_session_format(s, codec, ps, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, first,
-                            sizeof first) == 0)
-        return 0;
-    if (make_session_format(s, codec, ps, kCVPixelFormatType_32BGRA, err, errlen) == 0) return 0;
-    /* both failed: the first format's failure is the one that names why */
-    if (err && errlen && first[0]) snprintf(err, errlen, "%s", first);
+/* Makes the decoder session, trying the output formats in turn: the guest's surface format first,
+   then the rest (output_candidates). Keeps the first failure for the error, unless one of them was
+   the hardware decoder missing, which is the one that names why. */
+static int make_session(VtStream *s, int codec, const PsSet *ps, uint32_t prefer, int tile,
+                        char *err, size_t errlen) {
+    uint32_t cand[8];
+    int n = output_candidates(prefer, cand);
+    char first[200] = "", nohw[200] = "";
+    for (int i = 0; i < n; i++) {
+        const VtDecodeFormat *f = format_of_fourcc(cand[i]);
+        char e[200] = "";
+        if (!f) continue;
+        if (make_session_format(s, codec, ps, f, tile, e, sizeof e) == 0) return 0;
+        if (!first[0]) snprintf(first, sizeof first, "%s", e);
+        if (!nohw[0] && strstr(e, "no hardware")) snprintf(nohw, sizeof nohw, "%s", e);
+    }
+    if (err && errlen) snprintf(err, errlen, "%s", nohw[0] ? nohw : first[0] ? first : "no decoder output format");
     return -1;
+}
+
+/* ---- the pool: tile sessions kept when their guest session closes ---- */
+
+static void pool_clear(HvVtdecDecode *d, int i) {
+    if (!d->pool_used[i]) return;
+    drop_stream(&d->pool[i]);
+    memset(&d->pool[i], 0, sizeof d->pool[i]);
+    d->pool_used[i] = 0;
+}
+
+/* Takes a tile session whose guest session went and keeps it for the next one. A stream that is not
+   a tile session's, or has no session, is dropped. */
+static void pool_put(HvVtdecDecode *d, VtStream *s) {
+    if (!s->session || !s->tile) {
+        drop_stream(s);
+        memset(s, 0, sizeof *s);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < HV_VTDEC_DECODE_POOL; i++)
+        if (!d->pool_used[i]) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        slot = d->pool_next;
+        d->pool_next = (d->pool_next + 1) % HV_VTDEC_DECODE_POOL;
+        pool_clear(d, slot);
+    }
+    d->pool[slot] = *s;
+    d->pool_used[slot] = 1;
+    memset(s, 0, sizeof *s);
+}
+
+/* Takes a pooled tile session with the same codec and parameter sets into `s`: the guest's surface
+   format when one has it, else the first. 1 taken, 0 none matched. */
+static int pool_take(HvVtdecDecode *d, VtStream *s, int codec, const PsSet *ps, uint32_t prefer) {
+    int best = -1;
+    for (int i = 0; i < HV_VTDEC_DECODE_POOL; i++) {
+        if (!d->pool_used[i]) continue;
+        VtStream *p = &d->pool[i];
+        if (p->codec != codec || !ps_same(&p->ps, ps)) continue;
+        if (prefer && p->fourcc == prefer) {
+            best = i;
+            break;
+        }
+        if (best < 0) best = i;
+    }
+    if (best < 0) return 0;
+    *s = d->pool[best];
+    memset(&d->pool[best], 0, sizeof d->pool[best]);
+    d->pool_used[best] = 0;
+    return 1;
 }
 
 HvVtdecDecode *hv_vtdec_decode_new(void) {
@@ -211,12 +357,14 @@ HvVtdecDecode *hv_vtdec_decode_new(void) {
 void hv_vtdec_decode_free(HvVtdecDecode *d) {
     if (!d) return;
     for (int i = 0; i < HV_VTDEC_DECODE_SLOTS; i++) drop_stream(&d->s[i]);
+    for (int i = 0; i < HV_VTDEC_DECODE_POOL; i++)
+        if (d->pool_used[i]) drop_stream(&d->pool[i]);
     free(d);
 }
 
 void hv_vtdec_decode_forget(HvVtdecDecode *d, int slot) {
     if (!d || slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return;
-    drop_stream(&d->s[slot]);
+    pool_put(d, &d->s[slot]);
 }
 
 size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height) {
@@ -225,28 +373,39 @@ size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height) {
     return luma + chroma;
 }
 
-/* Copies the x420 picture from the hardware decoder's pixel buffer `pb` into `out`'s planes,
-   each at its own tight pitch: the luma's `width` samples of 2 bytes, the chroma's ceil(width/2)
-   CbCr pairs of 2 bytes, at the pixel buffer's pitches. */
-static int copy_x420(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t width,
-                     uint32_t height, char *err, size_t errlen) {
-    if (!CVPixelBufferIsPlanar(pb)) return fail(err, errlen, "an x420 picture that is not planar");
-    for (int plane = 0; plane < 2; plane++) {
-        const char *name = plane ? "chroma" : "luma";
-        uint32_t w = plane ? (width + 1) / 2 : width, h = plane ? (height + 1) / 2 : height;
-        size_t unit = plane ? 4 : 2; /* bytes a pixel: a CbCr pair, or a 10-bit luma sample */
-        size_t pw = CVPixelBufferGetWidthOfPlane(pb, plane), ph = CVPixelBufferGetHeightOfPlane(pb, plane);
-        if (pw < w || ph < h)
-            return fail(err, errlen, "the %s plane is %zux%zu, not %ux%u", name, pw, ph, w, h);
-        const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
-        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
-        if (!src || stride < (size_t)w * unit)
-            return fail(err, errlen, "the %s plane has no rows of %zu bytes", name, (size_t)w * unit);
-        uint8_t *dst = plane ? out->chroma : out->luma;
-        size_t pitch = plane ? out->chroma_pitch : out->luma_pitch;
-        for (uint32_t y = 0; y < h; y++)
-            memcpy(dst + (size_t)y * pitch, src + (size_t)y * stride, (size_t)w * unit);
-    }
+/* Copies the picture from the hardware decoder's pixel buffer `pb` into `out`'s planes, in its own
+   format `f`, each at its tight pitch: luma rows of `width` samples, chroma rows of ceil(width /
+   across) CbCr pairs, 1 byte a sample at 8 bits and 2 at 10. */
+static int copy_planar(CVPixelBufferRef pb, HvVtdecPicture *out, uint32_t width,
+                        uint32_t height, const VtDecodeFormat *f, char *err, size_t errlen) {
+    if (!CVPixelBufferIsPlanar(pb)) return fail(err, errlen, "a picture that is not planar");
+    if (CVPixelBufferGetPlaneCount(pb) < 2) return fail(err, errlen, "a picture of fewer than two planes");
+    size_t unit = f->bits == 10 ? 2 : 1;
+    uint32_t cw = (width + f->across - 1) / f->across;
+    uint32_t ch = (height + f->down - 1) / f->down;
+    size_t pw = CVPixelBufferGetWidthOfPlane(pb, 0), ph = CVPixelBufferGetHeightOfPlane(pb, 0);
+    if (pw < width || ph < height)
+        return fail(err, errlen, "the luma plane is %zux%zu, not %ux%u", pw, ph, width, height);
+    const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t lp = (size_t)width * unit;
+    if (!src || stride < lp) return fail(err, errlen, "the luma plane has no rows of %zu bytes", lp);
+    uint8_t *luma = out->luma;
+    for (uint32_t y = 0; y < height; y++) memcpy(luma + (size_t)y * lp, src + (size_t)y * stride, lp);
+    size_t cpw = CVPixelBufferGetWidthOfPlane(pb, 1), cph = CVPixelBufferGetHeightOfPlane(pb, 1);
+    if (cpw < cw || cph < ch)
+        return fail(err, errlen, "the chroma plane is %zux%zu, not %ux%u", cpw, cph, cw, ch);
+    src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    size_t cp = (size_t)cw * 2 * unit;
+    if (!src || stride < cp) return fail(err, errlen, "the chroma plane has no rows of %zu bytes", cp);
+    uint8_t *chroma = luma + lp * height;
+    for (uint32_t y = 0; y < ch; y++) memcpy(chroma + (size_t)y * cp, src + (size_t)y * stride, cp);
+    out->luma = luma;
+    out->luma_pitch = lp;
+    out->chroma = chroma;
+    out->chroma_pitch = cp;
+    out->fourcc = f->fourcc;
     return 0;
 }
 
@@ -316,7 +475,7 @@ static int convert_bgra(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t
 
 int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
                           uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
-                          char *err, size_t errlen) {
+                          uint32_t surface_fourcc, int tile, char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (!d) return fail(err, errlen, "no decoder engine");
     if (slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return fail(err, errlen, "no decoder session at slot %d", slot);
@@ -332,6 +491,7 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
     out->chroma_pitch = (size_t)((width + 1) / 2) * 4;
     out->width = width;
     out->height = height;
+    out->fourcc = VTDEC_FOURCC('x', '4', '2', '0');
 
     /* Split the access unit into its parameter sets and its NAL units for the sample buffer
        (each length-prefixed with 4 bytes, as the format description says). */
@@ -388,11 +548,18 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
                 merged.have |= (uint8_t)(1u << i);
             }
         if (!s->session || s->codec != codec || !ps_same(&merged, &s->ps)) {
-            int r = make_session(s, codec, &merged, err, errlen);
-            if (r != 0) {
+            int from_pool = 0;
+            if (s->session) drop_stream(s);
+            /* A tile session's decoder from the pool is one the hardware already made: the guest
+               opens a decoder session for each tile, and making a hardware session costs more than
+               the tile to decode. */
+            if (tile) from_pool = pool_take(d, s, codec, &merged, surface_fourcc);
+            if (!from_pool && make_session(s, codec, &merged, surface_fourcc, tile, err, errlen) != 0) {
                 free(avcc);
-                return r;
+                return -1;
             }
+        } else if (tile) {
+            s->tile = 1; /* the guest closed it from a tile session: keep it in the pool */
         }
     } else if (now.have) {
         free(avcc);
@@ -484,9 +651,10 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
     }
 
     int32_t format = (int32_t)CVPixelBufferGetPixelFormatType(pb);
-    if (format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange && format != kCVPixelFormatType_32BGRA) {
+    const VtDecodeFormat *f = format_of_cv(format);
+    if (!f) {
         CVPixelBufferRelease(pb);
-        return fail(err, errlen, "picture is 0x%x, not x420 or BGRA", (unsigned)format);
+        return fail(err, errlen, "picture is 0x%x, not a format this host reads", (unsigned)format);
     }
     size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
     if (pw != width || ph != height) {
@@ -498,9 +666,12 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         CVPixelBufferRelease(pb);
         return fail(err, errlen, "locking the picture failed (%d)", (int)kr);
     }
-    int r = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                ? copy_x420(pb, out, width, height, err, errlen)
-                : convert_bgra(pb, out, width, height, err, errlen);
+    int r;
+    if (f->fourcc == VTDEC_FOURCC('B', 'G', 'R', 'A')) {
+        r = convert_bgra(pb, out, width, height, err, errlen);
+    } else {
+        r = copy_planar(pb, out, width, height, f, err, errlen);
+    }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferRelease(pb);
     return r;

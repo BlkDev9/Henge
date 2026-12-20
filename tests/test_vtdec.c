@@ -448,6 +448,7 @@ static void check_lent(void) {
         pic.luma = pixels, pic.luma_pitch = 16;
         pic.chroma = pixels + 64, pic.chroma_pitch = 16;
         pic.width = 8, pic.height = 4;
+        pic.fourcc = VT_FOURCC('x', '4', '2', '0');
         FakeLent f;
         memset(&f, 0, sizeof f);
         f.info.fourcc = VT_FOURCC('4', '4', '4', 'f');
@@ -496,6 +497,25 @@ static void check_lent(void) {
             f.info.plane[1].width = 4, f.info.plane[1].height = 2;
             CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
             CHECK(memcmp(f.mem, pixels, sizeof pixels) == 0);
+            /* a 420f picture drawn into a 420f surface (a wallpaper tile's own format): copied row
+               for row, luma and chroma as they are */
+            uint8_t tile[8 * 4 + 4 * 2 * 2];
+            for (size_t i = 0; i < sizeof tile; i++) tile[i] = (uint8_t)(i * 7 + 1);
+            HvVtdecPicture p420f;
+            memset(&p420f, 0, sizeof p420f);
+            p420f.luma = tile, p420f.luma_pitch = 8;
+            p420f.chroma = tile + 32, p420f.chroma_pitch = 8;
+            p420f.width = 8, p420f.height = 4;
+            p420f.fourcc = VT_FOURCC('4', '2', '0', 'f');
+            memset(f.mem, 0, sizeof f.mem);
+            f.info.fourcc = VT_FOURCC('4', '2', '0', 'f');
+            f.info.plane[0].offset = 0, f.info.plane[0].row = 8;
+            f.info.plane[0].width = 8, f.info.plane[0].height = 4;
+            f.info.plane[1].offset = 32, f.info.plane[1].row = 8;
+            f.info.plane[1].width = 4, f.info.plane[1].height = 2;
+            CHECK(hv_vtdec_write_lent(d, 12, &p420f, NULL, 0) == 1);
+            CHECK(memcmp(f.mem, tile, sizeof tile) == 0);
+            CHECK(f.mem[48] == 0); /* nothing past the surface is written */
             /* another format, a surface too small, or a surface the mapper does not have: not written */
             memset(f.mem, 0, sizeof f.mem);
             f.info.fourcc = VT_FOURCC('B', 'G', 'R', 'A');
@@ -505,7 +525,7 @@ static void check_lent(void) {
             CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 0);
             f.info.width = 8, f.info.height = 4;
             CHECK(hv_vtdec_write_lent(d, 99, &pic, NULL, 0) == 0);
-            CHECK(f.opens == 6 && f.closes == 5);
+            CHECK(f.opens == 7 && f.closes == 6);
             free(d);
         }
     }
@@ -1097,7 +1117,7 @@ static void check_parse(void) {
     /* a slice with no parameter sets before it */
     const uint8_t slice[] = {0, 0, 0, 1, 0x65, 0x88};
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "no parameter sets", __LINE__);
     /* H.264: SPS alone (its PPS was never sent) with a picture */
     static const uint8_t sps[] = {0x67, 0x42, 0xc0, 0x1e, 0xf4, 0x21, 0x22};
@@ -1108,7 +1128,7 @@ static void check_parse(void) {
     memcpy(sps_slice + n, sc, 4), n += 4;
     memcpy(sps_slice + n, slice + 4, sizeof slice - 4), n += sizeof slice - 4;
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, sps_slice, n, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, sps_slice, n, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "incomplete", __LINE__);
     /* H.264: SPS and PPS in one NAL unit with the picture in none */
     static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
@@ -1119,7 +1139,7 @@ static void check_parse(void) {
     memcpy(ps_only + n, sc, 4), n += 4;
     memcpy(ps_only + n, pps, sizeof pps), n += sizeof pps;
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, ps_only, n, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, ps_only, n, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "no picture", __LINE__);
     /* HEVC: VPS, SPS and PPS (the NAL type in bits 1..6) with no picture */
     const uint8_t hevc_ps_only[] = {
@@ -1128,28 +1148,28 @@ static void check_parse(void) {
         0, 0, 0, 1, 0x44, 0x01,
     };
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_HEVC, hevc_ps_only, sizeof hevc_ps_only, pixels, 16, 16, &pic, err,
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_HEVC, hevc_ps_only, sizeof hevc_ps_only, pixels, 16, 16, &pic, 0, 0, err,
                                 sizeof err) == -1);
     has_reason(err, "no picture", __LINE__);
     /* arguments the engine refuses before it looks at the access unit */
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, 2, slice, sizeof slice, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, 2, slice, sizeof slice, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "unknown codec", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, 0, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, 0, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "empty access unit", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 0, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 0, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "empty", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, NULL, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(d, 0, HV_VTDEC_H264, slice, sizeof slice, NULL, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "no output buffer", __LINE__);
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(NULL, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, err, sizeof err) == -1);
+    CHECK(hv_vtdec_decode_frame(NULL, 0, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, 0, 0, err, sizeof err) == -1);
     has_reason(err, "no decoder engine", __LINE__);
     /* a slot outside the engine's table: the whole table has one decoder each */
     err[0] = 0;
-    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_DECODE_SLOTS, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, err,
+    CHECK(hv_vtdec_decode_frame(d, HV_VTDEC_DECODE_SLOTS, HV_VTDEC_H264, slice, sizeof slice, pixels, 16, 16, &pic, 0, 0, err,
                                 sizeof err) == -1);
     has_reason(err, "slot", __LINE__);
     /* a session let go when none stands yet, and no engine at all: no trouble */
@@ -1233,7 +1253,7 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
     if (d && pixels) {
         HvVtdecPicture pic;
         char err[256] = "";
-        int r = hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, H, &pic, err, sizeof err);
+        int r = hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, H, &pic, 0, 0, err, sizeof err);
         if (r) fprintf(stderr, "%s: decode: %s\n", name, err);
         CHECK(r == 0);
         if (r == 0) {
@@ -1243,25 +1263,25 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
         }
         /* a second picture through the same session (its parameter sets unchanged) */
         err[0] = 0;
-        r = hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, H, &pic, err, sizeof err);
+        r = hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, H, &pic, 0, 0, err, sizeof err);
         if (r) fprintf(stderr, "%s: second decode: %s\n", name, err);
         CHECK(r == 0);
         /* garbage is refused, with a reason */
         const uint8_t junk[] = {0, 0, 0, 1, 0x67, 0x42};
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, 0, codec, junk, sizeof junk, pixels, W, H, &pic, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, junk, sizeof junk, pixels, W, H, &pic, 0, 0, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* a picture of another size is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W / 2, H, &pic, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W / 2, H, &pic, 0, 0, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* an empty picture is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, 0, &pic, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, 0, &pic, 0, 0, err, sizeof err) == -1);
         CHECK(err[0] != 0);
         /* an empty access unit is refused */
         err[0] = 0;
-        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, 0, pixels, W, H, &pic, err, sizeof err) == -1);
+        CHECK(hv_vtdec_decode_frame(d, 0, codec, au, 0, pixels, W, H, &pic, 0, 0, err, sizeof err) == -1);
     }
     free(pixels);
     hv_vtdec_decode_free(d);

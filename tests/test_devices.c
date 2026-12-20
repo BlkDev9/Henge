@@ -1070,6 +1070,7 @@ static void test_virtio_vtdec(void) {
             pic.luma = pixels, pic.luma_pitch = 32 * 2;
             pic.chroma = pixels + 32 * 2 * 16, pic.chroma_pitch = 16 * 4;
             pic.width = 32, pic.height = 16;
+            pic.fourcc = VT_FOURCC('x', '4', '2', '0');
             HvVtdecSurfaceLayout small, wide;
             hv_vtdec_surface_layout(32, 16, hv_vtdec_frame_row_alignment(16), &small);
             check("surface layout: rows of 512 bytes", small.pitch, 512);
@@ -1175,6 +1176,7 @@ static void test_virtio_vtdec(void) {
             pic.luma = pixels, pic.luma_pitch = 16;
             pic.chroma = pixels + 64, pic.chroma_pitch = 16;
             pic.width = 8, pic.height = 4;
+            pic.fourcc = VT_FOURCC('x', '4', '2', '0');
             memset(ram(tab), 0, 0x4000);
             uint32_t entry = (uint32_t)(descp >> 12) | 1;
             memcpy(ram(tab), &entry, 4); /* mapping 12: table entry 0, descriptor 12 */

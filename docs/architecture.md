@@ -311,9 +311,15 @@ limits — 8-pixel and 64-byte alignment, pictures 16x16 to 16384x16384), decode
 with the host's hardware decoder and emits the tile (`TDem`, with the tile's UUID where its picture
 landed). Each tile's picture is written into the guest's surface the `dtil` lent — its `subs`
 atom names the IOSurface ID, which is the PVG mapper's mapping id, and the mapper's descriptor
-lays the `444f` tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`) — its region
-(`,tco`, `,tcd` and `,obp`) at its place in the surface, converted from the `x420` picture the
-hardware decoder returned, as a frame's is; the log says the same of a tile (luma samples
+lays the tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`; the wallpaper's tiles are
+`444f` and `420f`) — its region (`,tco`, `,tcd` and `,obp`) at its place in the surface. The
+device asks the mapper for the surface's format (`hv_vtdec_lent_format`) before decoding and has
+the hardware decoder return the picture in that format first, so a tile of the same format is
+copied row for row; only a host that gives another format converts, as a frame's is (below). The
+guest opens a decoder session for each tile; its hardware decoder session is kept in a pool
+(`HV_VTDEC_DECODE_POOL`, 4) when the guest closes the session and taken again by the next tile
+session with the same parameter sets, so the tiles do not each make a
+`VTDecompressionSession`. The log says the same of a tile (its picture's format, luma samples
 counted, failures named, and whether it was written), and `dtfi` answers noErr.
 `HV_VTDEC_TILES=0` refuses `dsts` again, for the run that says whether the fallback is gone.
 
@@ -323,13 +329,16 @@ codes 00 00 01, parameter sets ahead of the picture) for the guest session's own
 session per guest session, `HV_VTDEC_DECODE_SLOTS` of them), makes one `VTDecompressionSession` per
 slot with `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` so a host without the
 hardware decoder fails instead of decoding in software, decodes synchronously and copies the picture
-into its planes as `x420` (10-bit two-plane 4:2:0, the guest's output buffer's format): it asks the
-hardware for `x420` output first, and a host whose hardware decoder gives no `x420` picture falls
-back to 8-bit BGRA, which it converts on the CPU (BT.709, video range, 10-bit in the high end of
+into its planes in the format the hardware returned: `420f`/`420v` (8-bit 4:2:0), `444f`/`444v`
+(8-bit 4:4:4) or `x420`/`xf20` (10-bit 4:2:0). The engine's caller passes the guest surface's
+format (`surface_fourcc`, 0 when unknown) and the decoder asks the hardware for it first, then the
+other planar formats, and only a host whose hardware decoder gives none of them falls back to 8-bit
+BGRA, which it converts on the CPU into `x420` (BT.709, video range, 10-bit in the high end of
 each 16-bit word). A slot's session is
 made again where its parameter sets (or codec) changed, and dropped when the guest closes its
 session, a new format description replaces its stream, or the
-device goes (`hv_vtdec_decode_forget`). Two guest sessions of one codec never share a decoder: when
+device goes (`hv_vtdec_decode_forget`); a tile session's decoder goes into the pool
+(`HV_VTDEC_DECODE_POOL`) instead. Two guest sessions of one codec never share a decoder: when
 one decoder for each codec was shared, the second stream's parameter sets rebuilt the session under
 the first, and every frame after that failed with `kVTVideoDecoderReferenceMissingErr` (-17694) —
 the run that said so: 319 frames decoded, 507 failed, every failing one `decoder returned -17694`.
@@ -353,8 +362,9 @@ sample buffer (including a TSA NAL unit put from TemporalId 5 to 4, one left at 
 it is where the record has no SPS), the frame's way to the decoder, where no decoder runs, the
 slot's bounds, and the surface layout the guest lays a buffer out by; it reads a synthetic 1 KB
 PVG mapper descriptor (the 512x512 `444f` tile surface: 768 KB, 48 pages, its planes) and the
-leading `subs` atom, and checks the picture converted into a synthetic `444f` surface and copied
-into an `x420` one, whole and for a tile's region; `tests/test_devices.c` writes a picture into a
+leading `subs` atom, and checks a picture converted into a synthetic `444f` surface, copied into
+an `x420` one and copied row for row into a `420f` one, whole and for a tile's region;
+`tests/test_devices.c` writes a picture into a
 synthetic lent surface's runs, a tile's region into another, and an `444f` surface's page from
 the mapper's descriptor and page list, checking the bytes and that a surface too small is left
 alone.

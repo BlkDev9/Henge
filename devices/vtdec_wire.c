@@ -788,9 +788,37 @@ static uint16_t chroma_to(const VtLentFormat *f, uint16_t v) {
     return (uint16_t)clamp_int(out, 0, f->bits == 10 ? 1023 : 255);
 }
 
-/* Writes the picture (or its region) into the surface `s`, the guest's own layout: `x420`
-   pictures are copied row for row, and every other format is converted (the wallpaper's
-   tiles are 444f: 8-bit 4:4:4 full range, its chroma duplicated from 4:2:0). */
+/* A sample of the source picture's format `f` as a 10-bit video-range value: what luma_to and
+   chroma_to take (luma 64..940, chroma 64..960 with 512 neutral). An x420 picture is already
+   there; an 8-bit or full-range one (420f, 444f) is mapped back. */
+static uint16_t luma10_of(const VtLentFormat *f, uint16_t v) {
+    int out;
+    if (f->bits == 10) out = f->full ? 64 + round_div((int)v * 876, 1023) : (int)v;
+    else out = f->full ? 64 + round_div((int)v * 876, 255)
+                       : 64 + round_div(((int)v - 16) * 876, 219);
+    return (uint16_t)clamp_int(out, 64, 940);
+}
+
+static uint16_t chroma10_of(const VtLentFormat *f, uint16_t v) {
+    int out;
+    if (f->bits == 10) out = f->full ? 512 + round_div(((int)v - 512) * 896, 1023) : (int)v;
+    else out = f->full ? 512 + round_div(((int)v - 128) * 896, 255)
+                       : 512 + round_div(((int)v - 128) * 896, 224);
+    return (uint16_t)clamp_int(out, 64, 960);
+}
+
+/* The luma sample at (x, y) of `pic` as a 10-bit video-range value: the log's lit count. */
+static uint32_t picture_luma10(const HvVtdecPicture *pic, uint32_t x, uint32_t y) {
+    const VtLentFormat *f = vt_lent_format(pic->fourcc);
+    if (!f) return 0;
+    const uint8_t *p = pic->luma + (size_t)y * pic->luma_pitch + (size_t)x * (f->bits == 10 ? 2 : 1);
+    return luma10_of(f, f->bits == 10 ? read10(p) : *p);
+}
+
+/* Writes the picture (or its region) into the surface `s`, the guest's own layout. A picture
+   already in the surface's format is copied row for row; any other format is converted (the
+   wallpaper's tiles are 444f: 8-bit 4:4:4 full range, its chroma duplicated from 4:2:0; a 420f
+   tile is 8-bit 4:2:0 full, its range mapped from the decoder's video range). */
 static int write_lent_surface(HvVtdec *d, const HvVtdecSurface *s, uint64_t surface,
                                const HvVtdecPicture *pic, const HvVtdecRegion *region, int log) {
     const VtLentFormat *f = vt_lent_format(s->fourcc);
@@ -801,6 +829,16 @@ static int write_lent_surface(HvVtdec *d, const HvVtdecSurface *s, uint64_t surf
         if (log && said_format++ < 4)
             fprintf(stderr, "vtdec: the lent surface %llu is '%s', not a format this host writes "
                             "(the picture stays on the host)\n", (unsigned long long)surface, fc);
+        return 0;
+    }
+    const VtLentFormat *src = vt_lent_format(pic->fourcc);
+    if (!src) {
+        char pc[5];
+        hv_vtdec_fourcc_str(pic->fourcc, pc);
+        static int said_picture;
+        if (log && said_picture++ < 4)
+            fprintf(stderr, "vtdec: the picture is '%s', not a planar format this host writes "
+                            "(the picture stays on the host)\n", pc);
         return 0;
     }
     uint32_t sx = region ? region->source_x : 0, sy = region ? region->source_y : 0;
@@ -826,8 +864,9 @@ static int write_lent_surface(HvVtdec *d, const HvVtdecSurface *s, uint64_t surf
         why = "a luma row shorter than the region";
     else if (!why && s->plane[1].row < (uint64_t)(cx + wc) * pair)
         why = "a chroma row shorter than the region";
-    uint32_t scw = (pic->width + 1) / 2, sch = (pic->height + 1) / 2;
-    if (!why && (sx / 2 + (w + 1) / 2 > scw || sy / 2 + (h + 1) / 2 > sch))
+    uint32_t scw = (pic->width + src->across - 1) / src->across;
+    uint32_t sch = (pic->height + src->down - 1) / src->down;
+    if (!why && ((sx + w - 1) / src->across >= scw || (sy + h - 1) / src->down >= sch))
         why = "a region past the picture's chroma plane";
     if (why) {
         static int said_region;
@@ -837,21 +876,24 @@ static int write_lent_surface(HvVtdec *d, const HvVtdecSurface *s, uint64_t surf
                     (unsigned long long)surface, why);
         return 0;
     }
-    int direct = f->fourcc == VT_FOURCC('x', '4', '2', '0');
+    int direct = src->fourcc == f->fourcc;
     uint8_t *row = NULL;
     if (direct) {
+        /* The same format: luma and chroma rows are copied as they are, a region at its place in
+           the surface. */
+        uint32_t spx = src->bits == 10 ? 2 : 1, spair = 2 * spx;
         for (uint32_t r = 0; r < h; r++) {
-            const uint8_t *src = pic->luma + (size_t)(sy + r) * pic->luma_pitch + (size_t)sx * 2;
+            const uint8_t *rsrc = pic->luma + (size_t)(sy + r) * pic->luma_pitch + (size_t)sx * spx;
             uint64_t at = s->first + s->plane[0].offset + (uint64_t)(dy + r) * s->plane[0].row +
-                          (uint64_t)dx * 2;
-            if (!d->lent.write(d->lent.ctx, s, at, src, (uint64_t)w * 2)) goto failed;
+                          (uint64_t)dx * pix;
+            if (!d->lent.write(d->lent.ctx, s, at, rsrc, (uint64_t)w * pix)) goto failed;
         }
         for (uint32_t r = 0; r < hc; r++) {
-            const uint8_t *src = pic->chroma + (size_t)(sy / 2 + r) * pic->chroma_pitch +
-                                 (size_t)(sx / 2) * 4;
-            uint64_t at = s->first + s->plane[1].offset + (uint64_t)(dy / 2 + r) * s->plane[1].row +
-                          (uint64_t)(dx / 2) * 4;
-            if (!d->lent.write(d->lent.ctx, s, at, src, (uint64_t)wc * 4)) goto failed;
+            const uint8_t *crsrc = pic->chroma + (size_t)(sy / src->down + r) * pic->chroma_pitch +
+                                   (size_t)(sx / src->across) * spair;
+            uint64_t at = s->first + s->plane[1].offset + (uint64_t)(cy + r) * s->plane[1].row +
+                          (uint64_t)cx * pair;
+            if (!d->lent.write(d->lent.ctx, s, at, crsrc, (uint64_t)wc * pair)) goto failed;
         }
         return 1;
     }
@@ -865,25 +907,38 @@ static int write_lent_surface(HvVtdec *d, const HvVtdecSurface *s, uint64_t surf
     uint64_t lrow = (uint64_t)w * pix, crow = (uint64_t)wc * pair, room = lrow > crow ? lrow : crow;
     row = malloc((size_t)(room ? room : 1));
     if (!row) return 0;
+    uint32_t spix = src->bits == 10 ? 2 : 1;
     for (uint32_t r = 0; r < h; r++) {
-        const uint8_t *src = pic->luma + (size_t)(sy + r) * pic->luma_pitch + (size_t)sx * 2;
+        const uint8_t *rsrc = pic->luma + (size_t)(sy + r) * pic->luma_pitch + (size_t)sx * spix;
         if (f->bits == 10) {
-            for (uint32_t x = 0; x < w; x++)
-                md_put16(row + (size_t)x * 2, (uint16_t)(luma[read10(src + (size_t)x * 2)] << 6));
+            for (uint32_t x = 0; x < w; x++) {
+                uint16_t v = src->bits == 10 ? read10(rsrc + (size_t)x * 2) : rsrc[x];
+                md_put16(row + (size_t)x * 2, (uint16_t)(luma[luma10_of(src, v)] << 6));
+            }
         } else {
-            for (uint32_t x = 0; x < w; x++) row[x] = (uint8_t)luma[read10(src + (size_t)x * 2)];
+            for (uint32_t x = 0; x < w; x++) {
+                uint16_t v = src->bits == 10 ? read10(rsrc + (size_t)x * 2) : rsrc[x];
+                row[x] = (uint8_t)luma[luma10_of(src, v)];
+            }
         }
         uint64_t at = s->first + s->plane[0].offset + (uint64_t)(dy + r) * s->plane[0].row +
                       (uint64_t)dx * pix;
         if (!d->lent.write(d->lent.ctx, s, at, row, lrow)) goto failed;
     }
     for (uint32_t r = 0; r < hc; r++) {
-        uint32_t srow = (sy + r * f->down) / 2;
+        uint32_t srow = (sy + r * f->down) / src->down;
         const uint8_t *csrc = pic->chroma + (size_t)srow * pic->chroma_pitch;
         for (uint32_t x = 0; x < wc; x++) {
-            uint32_t scol = (sx + x * f->across) / 2;
-            uint16_t cb = chroma[read10(csrc + (size_t)scol * 4)];
-            uint16_t cr = chroma[read10(csrc + (size_t)scol * 4 + 2)];
+            uint32_t scol = (sx + x * f->across) / src->across;
+            uint16_t s0, s1;
+            if (src->bits == 10) {
+                s0 = chroma10_of(src, read10(csrc + (size_t)scol * 4));
+                s1 = chroma10_of(src, read10(csrc + (size_t)scol * 4 + 2));
+            } else {
+                s0 = chroma10_of(src, csrc[(size_t)scol * 2]);
+                s1 = chroma10_of(src, csrc[(size_t)scol * 2 + 1]);
+            }
+            uint16_t cb = chroma[s0], cr = chroma[s1];
             if (f->bits == 10) {
                 md_put16(row + (size_t)x * 4, (uint16_t)(cb << 6));
                 md_put16(row + (size_t)x * 4 + 2, (uint16_t)(cr << 6));
@@ -922,6 +977,15 @@ int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
     int written = write_lent_surface(d, &s, surface, pic, region, log);
     if (d->lent.close) d->lent.close(d->lent.ctx, &s);
     return written;
+}
+int hv_vtdec_lent_format(HvVtdec *d, uint64_t surface, uint32_t *fourcc) {
+    if (!d || !fourcc || !surface || !d->lent.open) return 0;
+    HvVtdecSurface s;
+    memset(&s, 0, sizeof s);
+    if (!d->lent.open(d->lent.ctx, surface, &s)) return 0;
+    *fourcc = s.fourcc;
+    if (d->lent.close) d->lent.close(d->lent.ctx, &s);
+    return 1;
 }
 
 /* Dpba: the attributes the guest's buffers are to have. The format is the one the host's
@@ -1667,8 +1731,13 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
             } else {
                 HvVtdecPicture pic;
                 char derr[200] = "";
+                /* the guest's surface format, so the hardware decodes into it directly when it
+                   takes it (a wallpaper tile is HEVC 420f or 444f) */
+                uint32_t guest_fourcc = 0;
+                if (m->surface && d->lent.open)
+                    (void)hv_vtdec_lent_format(d, m->surface, &guest_fourcc);
                 if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, s->codec, au, au_len, pixels,
-                                           w, h, &pic, derr, sizeof derr) != 0) {
+                                           w, h, &pic, guest_fourcc, 1, derr, sizeof derr) != 0) {
                     hv_vtdec_log(d, "a tile fails: %s", derr);
                     d->decode_failed++;
                 } else {
@@ -1695,15 +1764,16 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
                     uint32_t lit = 0, n = 0;
                     unsigned long long sum = 0;
                     for (size_t i = 0; i < (size_t)w * h; i += 101) {
-                        const uint16_t y =
-                            (uint16_t)((pixels[i * 2] | pixels[i * 2 + 1] << 8) >> 6);
+                        const uint32_t y = picture_luma10(&pic, (uint32_t)(i % w), (uint32_t)(i / w));
                         if (y > 64) lit++;
                         sum += y;
                         n++;
                     }
-                    hv_vtdec_log(d, "decoded a %ux%u tile from %u bytes of access unit: %u of %u sampled "
-                                    "luma samples lit, sum %llu; %s",
-                                 w, h, au_len, lit, n, sum,
+                    char pf[5];
+                    hv_vtdec_fourcc_str(pic.fourcc, pf);
+                    hv_vtdec_log(d, "decoded a %ux%u tile ('%s') from %u bytes of access unit: %u of %u "
+                                    "sampled luma samples lit, sum %llu; %s",
+                                 w, h, pf, au_len, lit, n, sum,
                                  written ? "the picture is written into the guest's surface"
                                          : "the picture stays on the host");
                 }
@@ -2088,8 +2158,11 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                 } else {
                     HvVtdecPicture pic;
                     char derr[200] = "";
+                    uint32_t guest_fourcc = 0;
+                    if (m->surface && d->lent.open)
+                        (void)hv_vtdec_lent_format(d, m->surface, &guest_fourcc);
                     if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
-                                               pixels, w, h, &pic, derr, sizeof derr) != 0) {
+                                               pixels, w, h, &pic, guest_fourcc, 0, derr, sizeof derr) != 0) {
                         hv_vtdec_log(d, "the frame fails: %s", derr);
                         d->decode_failed++;
                     } else {
@@ -2111,15 +2184,16 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                         uint32_t lit = 0, n = 0;
                         unsigned long long sum = 0;
                         for (size_t i = 0; i < (size_t)w * h; i += 101) {
-                            const uint16_t y =
-                                (uint16_t)((pixels[i * 2] | pixels[i * 2 + 1] << 8) >> 6);
+                            const uint32_t y = picture_luma10(&pic, (uint32_t)(i % w), (uint32_t)(i / w));
                             if (y > 64) lit++;
                             sum += y;
                             n++;
                         }
-                        hv_vtdec_log(d, "decoded a %ux%u frame from %u bytes of access unit: %u of %u "
+                        char pf[5];
+                        hv_vtdec_fourcc_str(pic.fourcc, pf);
+                        hv_vtdec_log(d, "decoded a %ux%u frame ('%s') from %u bytes of access unit: %u of %u "
                                         "sampled luma samples lit, sum %llu; %s",
-                                     w, h, au_len, lit, n, sum,
+                                     w, h, pf, au_len, lit, n, sum,
                                      written ? "the picture is written into the guest's surface"
                                              : "the picture stays on the host");
                     }

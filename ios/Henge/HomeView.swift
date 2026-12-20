@@ -344,12 +344,18 @@ struct HomeView: View {
                 }
                 .scaleEffect(pinScale, anchor: .topLeading)
                 .offset(x: x, y: y)
+                // Pinned, the title is the root's copy above the scroll edge; this one fades
+                // out on the same pin spring, so the two never show at once.
+                .opacity(1 - collapsed)
         }
         // Pulled down past its top, the whole header scales as one piece, anchored at its
         // bottom: the title, the version and the JIT badge grow upward together.
         .scaleEffect(blockScale, anchor: .bottomLeading)
         .padding(.leading, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Above the content under the title: once pinned, the hero and the rows scroll
+        // under it instead of over it (the same lift the shared title modifier carries).
+        .zIndex(1)
         // Read scrolled and unscaled, outside the scale above: a reading inside the scaled
         // header followed the scale and fed it back.
         .background {

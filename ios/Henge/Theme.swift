@@ -1294,6 +1294,10 @@ struct DeskSubtitle: View {
                 }
                 .scaleEffect(scale, anchor: scroll < 0 ? .bottomLeading : .topLeading)
                 .offset(offset)
+                // A tab page's pinned title is the root's copy above the scroll edge; this
+                // one fades out on the same pin spring. A pushed page or the Details sheet
+                // keeps its own — no root copy is drawn over them.
+                .opacity(reportKey == nil ? 1 : 1 - collapse)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // Above the cards under the title: once pinned, they scroll under it.

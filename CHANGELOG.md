@@ -6,6 +6,77 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A reboot after a panic read the panic before it, and the cache refusal names its reason now
+- The panicking log's second boot showed the first boot's panic dump: the same Boot session
+  UUID, the same mach_absolute_time, the same saved-state address, at a different physical
+  address. A guest restart boots a new kernel into RAM that still holds the last boot's
+  panic text, and the scan for `panic(cpu ` prints the first hit -- the old one -- so the
+  boot's own panic message never shows. The scanner now remembers the physical addresses it
+  has dumped (eight, ring), and every new machine zeroes them as its RAM is set up, before
+  anything runs: the next panic's text is the first one in RAM
+  (`devices/vmapple.c`).
+- A cache file that fails to load was reported as "not one of this build's" whatever the
+  reason. The boot after this log's first panic refused its predecessor's file on the same
+  build with the same settings -- the dump had raced the machine's teardown and left a torn
+  file. The refusal now says which: a header that does not read as a cache, a fingerprint
+  from another build or another set of engine settings, or a file that is short or torn
+  (`core/machine.c`).
+- What that log otherwise establishes: the identity fix is confirmed (clean part number, an
+  Apple OUI as the ROM, a coherent UUID; the `Z^=` garbage and the foreign ROM are gone),
+  and the panic is not the translation cache's alone -- the boot that refused the cache and
+  translated everything fresh reached further than any before it (the display drew, the
+  login window and Installer Progress ran, the walk cache opened for the first time with
+  GPU frames) and still panicked, about eighty seconds in, with the AES device's last
+  operation a zero-key in-place command. That panic's message is what the fix above is for:
+  the next log names it. The walk cache's first real run makes `HV_WC_CHECK=1` meaningful
+  for the first time too, and one boot with `HV_WC=0` would exclude it outright.
+
+### The scroll-edge gradient no longer draws over a pinned page title
+- The scroll edge sits above the pages (root chrome, so no page scale can move it), but
+  the pages draw their own titles in the scroll — so once a title pinned under the pill,
+  the gradient's 96%-page-colour top washed it out. The pinned state is now handed to the
+  root's own copy, the one a start's preview already uses: it draws above the gradient in
+  the same place, size and centring, while the page's pinned copy fades out on the same
+  pin spring and back in on the way down. Home's header and the tab pages' shared title
+  modifier fade their drawn titles when pinned; pushed pages and the session's Details
+  keep their own, nothing is drawn over them (`ios/Henge/HengeApp.swift`,
+  `ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
+
+### The Macs page's pinned title scrolls above the hero instead of under it
+- The header draws its title in the page itself, so it pins on its own scroll reading —
+  but it sat as the first child of the scroll's column with the hero after it, so once
+  pinned the hero passed over the title. The header carries the same `.zIndex(1)` lift
+  the shared title modifier does, and the hero, the tiles and the rows now scroll under
+  the title (`ios/Henge/HomeView.swift`).
+
+### The wallpaper's tiles ask for their own format, and a tile's decoder session is kept and reused
+- The `HV_VTDEC_LOG=1` boot showed the hardware decoder working and the wallpapers still slow:
+  `vtdec: 106b:1a03 at PCI slot 8 (2 queues, features 0x0; answers vtpv, opens sessions and
+  decodes frames), hardware decoders: H.264 yes, HEVC yes`, every `dtil` decoded with no `a tile
+  fails` and every `TDem` no error — but the guest opened and closed a decoder session for each
+  tile (`+dec` with a new UUID, one `dtil`, then `-dec`/`-uui`), so the host made a
+  `VTDecompressionSession` per tile; and the engine always asked the hardware for `x420`
+  (10-bit) first, so every 8-bit `420f`/`444f` tile went through a conversion it did not need.
+- `HvVtdecPicture` now names the picture's format (`fourcc`), the caller passes the guest
+  surface's format (`surface_fourcc`, from the PVG mapper's descriptor through
+  `hv_vtdec_lent_format`) and the decoder asks the hardware for that format first — `420f`/`420v`
+  for a 4:2:0 surface, `444f`/`444v` for a 4:4:4 one, then the other planar formats, and `x420`
+  before BGRA — so a tile decoded into the surface's own format is copied row for row
+  (`devices/vtdec_decode.c`, `devices/vtdec_decode.h`, `devices/vtdec.h`,
+  `devices/vtdec_wire.c`). Any planar source format (`420f`, `420v`, `444f`, `444v`, `x420`,
+  `xf20`) is converted to any destination format it does not match; the log's `decoded a ...`
+  lines now name the picture's format, and the lit count reads the picture in its own format.
+- A tile session's hardware decoder is kept in a pool (`HV_VTDEC_DECODE_POOL`, 4) when the guest
+  closes the session and taken again by the next tile session whose codec and parameter sets match
+  (the one in the surface's format preferred), so the wallpaper's tiles reuse one
+  `VTDecompressionSession`. Another guest session's decoder is still its own.
+- `tests/test_vtdec.c` and `tests/test_devices.c` set the picture's format on their synthetic
+  pictures and check a `420f` picture copied row for row into a `420f` surface beside the existing
+  `444f` and `x420` checks (`test_vtdec` all pass on the build Mac, its hardware round trip
+  skipped; `test_devices` 550 checks, 0 failures; the iOS arm64 objects compile). Not yet booted
+  in a guest: the next boot's log with `HV_VTDEC_LOG=1` says whether the tiles read their own
+  format and the wallpaper is faster.
+
 ### Generate New Serials wrote a corrupted identity, and the boot's UUID overflowed the ROM
 - The About This Mac card's identity path had one bug with three faces. The UUID text parser
   treated a dash as the only place a byte starts, but in an 8-4-4-4-12 UUID a byte starts

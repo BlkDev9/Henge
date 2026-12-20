@@ -646,8 +646,26 @@ static int init_rest(HvMachine *m) {
                         (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
             else if (!present)
                 fprintf(stderr, "hengevm: trans cache: no file at %s yet; translating everything once\n", lp);
-            else
-                fprintf(stderr, "hengevm: trans cache: %s is not one of this build's; translating everything\n", lp);
+            else {
+                /* What failed says what to do about it: a header that does not read as a cache is
+                   another build's or a write that never finished; a differing fingerprint is another
+                   build's or another set of engine settings; a whole header with a short tail is a
+                   write that was cut (the machine's own dump races its teardown). */
+                unsigned char head[24];
+                FILE *probe = fopen(lp, "rb");
+                size_t got = probe ? fread(head, 1, sizeof head, probe) : 0;
+                if (probe) fclose(probe);
+                uint32_t magic = got >= 8 ? (uint32_t)(head[0] | head[1] << 8 | head[2] << 16 | (uint32_t)head[3] << 24) : 0;
+                uint32_t version = got >= 8 ? (uint32_t)(head[4] | head[5] << 8 | head[6] << 16 | (uint32_t)head[7] << 24) : 0;
+                uint64_t fp = 0;
+                if (got >= 24) for (int i = 0; i < 8; i++) fp |= (uint64_t)head[16 + i] << (8 * i);
+                if (magic != HV_TRANS_CACHE_MAGIC || version != HV_TRANS_CACHE_VERSION)
+                    fprintf(stderr, "hengevm: trans cache: %s does not read as a cache (another format, or a write that never finished); translating everything\n", lp);
+                else if (fp != m->trans_cache.fingerprint)
+                    fprintf(stderr, "hengevm: trans cache: %s is from another build or another set of engine settings; translating everything\n", lp);
+                else
+                    fprintf(stderr, "hengevm: trans cache: %s is short or torn (its last write did not finish); translating everything\n", lp);
+            }
         }
         /* HV_TRANS_CACHE_SPILL_MB: keep the plans that making room drops, in `<cache path>.spill`,
            instead of losing them (core/trans_cache.h). 256 MB holds a few hundred thousand plans --

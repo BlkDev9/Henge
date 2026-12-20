@@ -182,6 +182,10 @@ void hv_vtdec_destroy(HvVtdec *d);
    atom names them by IOSurface ID, which is the mapper's mapping id. The device reads their
    descriptors and pages through pvg (devices/vtdec.c; NULL where there is none). */
 void hv_vtdec_set_pvg(HvVtdec *d, void *pvg);
+/* The format of the guest surface a message lends (its IOSurface fourcc): 1 and *fourcc when
+   the mapper has its descriptor, 0 otherwise. The decoder engine asks the hardware for that
+   output format first (devices/vtdec_decode.h). */
+int hv_vtdec_lent_format(HvVtdec *d, uint64_t surface, uint32_t *fourcc);
 /* a host-initiated message to the guest on queue 1 (a reply or a request of ours): 1 if a receive
    buffer took it now, 0 if it waits in the outbox for the next one */
 int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len);
