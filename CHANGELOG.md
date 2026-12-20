@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A guest RAM page the system took back stopped the whole app; now it stops the Mac
+- The session that panicked the app ran fine for over nine minutes on the desktop first:
+  login, account compatibility reading VMM=1 everywhere, native touch, Guest Tools, GPU
+  frames. Then the host process died with two CPU threads at once in `hv_translate_place`,
+  both reading the same host address inside the guest RAM mapping -- `si_code 2`, a page
+  that is mapped but inaccessible. The reading path is placement's hash of the guest bytes
+  for the translation cache (`record_plan`, inlined); the two threads were translating the
+  same guest page, so both read the same host page. The page's mapping was made
+  inaccessible from outside: guest RAM is held outside the app's footprint (a ledger-tagged
+  named entry), and the system can take those pages back under its own pressure -- battery
+  was at 40% and the footprint at its highest of the session when it happened. The walk
+  cache's own check fired three times in the same minutes and found only the safe direction
+  of staleness (a cached entry said read-only where a fresh walk says writable: the write
+  takes the slow path, it cannot land anywhere wrong), so the walk cache is not implicated.
+- The engine's `on_ill` already owns SIGSEGV and chained every fault it did not recognize
+  to the app's crash handler. It now recognizes this one: a fault whose address is inside
+  one of the machine's RAM host ranges, on an engine CPU thread. The guest cannot carry on
+  -- its memory is gone -- but the process can: the thread's dispatcher run is armed with a
+  recovery jump, the unwind returns `HV_EXIT_NO_RAM` from `hv_run` (releasing the big lock
+  and the FP context on the way out), CPU 0's exit path halts the machine, and the app
+  shows the Mac stopped with the reason "the system took guest RAM back", where the old
+  behaviour was the whole app dying and the log with it. Faults on other threads or outside
+  the RAM ranges chain to the crash handler unchanged
+  (`host/vm.c`, `core/dispatch.c`, `core/cpu.h`).
+- The panic dialog macOS itself showed during the session is the guest's persisted
+  `opendirectoryd` report from days ago (Boot session UUID 2B3AFDC0), not a new one: no
+  guest panic ran in this whole session. Collecting it in the guest (report it, or remove
+  it from the guest's panic reports) empties the store.
+
 ### Face ID asks again, and the typing loupe stays at the login screen until the Mac is logged in
 - The Face ID ask stopped firing: the engine's process sampler (`hv_proc_sample_all`, which
   both samples `SecurityAgent` and walks the guest's process list to latch
@@ -57,15 +86,28 @@ Every change keeps its original author in the git history.
   log's first panic refused its predecessor's file on the same build, a torn dump
   (`core/machine.c`).
 
-### Every page's pinned title pins on the same line, however tall its bar is drawn
+### The pinned title's handover plays as one travelling title
+- The root's copy appeared the frame the pin flipped — an inserted view has no previous
+  place, so it popped in already pinned while the page's own copy was still large at its
+  rest place, and both faded — two titles, the illusion broken. The copy is always
+  present now: at rest it sits unseen on the page title's own place, the fold reports the
+  threshold the frame the pin flips so it starts the spring from the very place the page
+  title left, and the two copies' opacity flips in one frame on both sides (their own
+  `transaction`s) — one title travels through the pin and the let-go both
+  (`ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`, `ios/Henge/Theme.swift`).
+
+### Every page's pinned title pins just under its own chrome, however tall it is drawn
 - A `DeskSubtitle` title pinned a fixed travel above its own rest place, which sits under
   its page's bar — and the pushed pages' and the session Details' bars are the system's,
   taller than the 44 the 30-point travel was built around, so their pinned titles landed
-  lower than the tab pages' ones the root draws. Every `DeskSubtitle` title now travels
-  down to the one line they all pin on (`Desk.titlePinnedTop`, `pageTop` less the
-  collapse travel, from the top of the page's own scroll): the tab pages travel the same
-  30 they always did, and the pushed pages and the Details pin on the tab titles' line
-  whatever their bar's height (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+  lower than the tab pages' ones. Worse, the first fix pinned them 56 points under the
+  scroll view's top — and a pushed page's scroll view starts *below* its bar, so they
+  landed lower still. Each page's scroll space now reports its own origin in the window
+  beside the rest place, and the one line every title pins on
+  (`Desk.titlePinnedTop`, `pageTop` less the collapse travel, above the safe top) is
+  carried past whatever chrome sits above the scroll view: the tab pages travel the same
+  30 they always did, and the pushed pages and the Details pin tight under their bar
+  whatever its height (`ios/Henge/Theme.swift`).
 
 ### The Start button's press bounce is wired again
 - `HomeView` was constructed with a no-op press callback, so the root never heard the

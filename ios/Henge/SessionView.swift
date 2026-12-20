@@ -2250,9 +2250,11 @@ struct SessionView: View {
             .offset(x: left, y: top)
             // The question pops out of the pressed button with a bounce: small and
             // transparent first, then past its own size on the bounce spring before it
-            // settles — never just eased into place. It leaves the same spring reversed,
-            // shrinking back and fading out.
-            .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            // settles — never just eased into place. It grows out of the button's edge —
+            // its top when the card hangs below it, its bottom when the card sits above —
+            // and leaves the same spring reversed, shrinking back and fading out.
+            .transition(reduceMotion ? .opacity
+                : .scale(scale: 0.6, anchor: fitsBelow ? .top : .bottom).combined(with: .opacity))
             .zIndex(3) // over the dim
         }
     }

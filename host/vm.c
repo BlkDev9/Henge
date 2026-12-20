@@ -140,6 +140,7 @@ const char *hv_vm_reason_name(int r) {
     case HV_EXIT_WFI: return "wfi with nothing to wake it";
     case HV_EXIT_UNSUPPORTED: return "unsupported";
     case HV_EXIT_FAULT_LOOP: return "fault on the exception vector";
+    case HV_EXIT_NO_RAM: return "the system took guest RAM back";
     default: return "other";
     }
 }
@@ -247,6 +248,25 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 (ec == 0x20 || ec == 0x21) ? "IFSC" : "DFSC", fsc,
                 (ec == 0x24 || ec == 0x25) ? ((esr >> 6) & 1 ? ", write" : ", read") : "",
                 (unsigned long long)far, (int)info->si_code);
+    }
+    /* A guest RAM page the system took back: mapped but inaccessible, so any read of guest RAM
+       faults with it -- this run: two CPUs translating the same page, both in placement's hash
+       of the guest bytes, at the same host address. The guest cannot carry on -- its memory is
+       gone -- but the process can: unwind the CPU thread and let the machine stop with its own
+       reason, instead of dying and taking the log with it. Engine threads only; everything
+       else chains to the crash handler below, as before. */
+    if (sig == SIGSEGV && hv_self) {
+        HvMachine *em = hv_self->m;
+        for (int r = 0; r < em->nram; r++) {
+            uint64_t base = (uint64_t)(uintptr_t)em->ram[r].host;
+            if (far - base >= em->ram[r].size) continue;
+            char w1[64];
+            fprintf(stderr, "hengevm: the system took guest RAM back: %s at host %llx (cpu %d at pc %llx el%u); the Mac is stopped\n",
+                    host_where(far, w1, sizeof w1), (unsigned long long)far,
+                    hv_self->index, (unsigned long long)hv_self->pc, hv_self->el);
+            if (hv_run_no_ram_unwind()) return; /* the thread left; the machine stop follows it */
+            break; /* not armed: report it like any other fault */
+        }
     }
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",

@@ -7,6 +7,10 @@
 /* Runs translated code until the CPU halts, the test stop PC is reached, or
    something the dispatcher cannot handle happens. Returns the HV_EXIT_* reason. */
 int hv_run(HvCpu *cpu);
+/* The fault handler's recovery: whether this thread's dispatcher run is armed to unwind
+   (the thread is inside hv_run), and the unwind itself -- it does not return when it works. */
+int hv_run_no_ram_armed(void);
+int hv_run_no_ram_unwind(void);
 /* Runs a single block (after interrupt checks). */
 int hv_run_one(HvCpu *cpu);
 

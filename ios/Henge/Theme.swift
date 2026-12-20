@@ -1184,6 +1184,9 @@ extension View {
 /// the placeholder's report and the drawn title's size arrive together.
 private struct DeskSubtitleInfo: Equatable {
     var y: CGFloat?
+    /// The same view's place in the window: beside `y`, it gives the scroll space's own
+    /// origin — the chrome above the scroll view — which the pinned line is carried by.
+    var globalY: CGFloat?
     var width: CGFloat = 0
     var size: CGSize = .zero
 }
@@ -1195,6 +1198,7 @@ private struct DeskSubtitleKey: PreferenceKey {
         for (key, next) in nextValue() {
             var kept = value[key] ?? DeskSubtitleInfo()
             if let y = next.y { kept.y = y }
+            if let globalY = next.globalY { kept.globalY = globalY }
             if next.width > 0 { kept.width = next.width }
             if next.size.width > 0 { kept.size = next.size }
             value[key] = kept
@@ -1224,6 +1228,11 @@ struct DeskSubtitle: View {
     /// scroll is measured against it, so a bar's inset above the page never counts as a
     /// scroll of its own.
     @State private var rest: CGFloat?
+    /// The page's scroll space's own origin in the window: what sits above the scroll
+    /// view — the safe top alone on the tab pages, the safe top plus the bar on the pushed
+    /// pages and the session's Details. Both frames move with the scroll by the same
+    /// amount, so their difference is the origin at any scroll position.
+    @State private var origin: CGFloat?
     /// The width of the title's column, and the title's own drawn size (large, unscaled):
     /// its centre is where it settles once pinned.
     @State private var width: CGFloat = 0
@@ -1237,11 +1246,11 @@ struct DeskSubtitle: View {
     /// How far the title travels to its pinned place: `Desk.subtitleCollapse` for the tab
     /// and pushed pages (30 points on iPad, 8 on a phone) — only until the rest place is
     /// measured. From then on every title travels down to the one line all of them pin
-    /// on, `Desk.titlePinnedTop`: 10 points under the chrome on iPad, 10 below the safe
-    /// area on a phone, from the top of the page's own scroll. However tall the bar over
-    /// the page is drawn — the system's, over the pushed pages and the session's Details —
-    /// the pinned place does not move with it, and every page's pinned title sits on the
-    /// line the root draws the tab titles on.
+    /// on, `Desk.titlePinnedTop` above the safe top, carried past whatever chrome sits
+    /// above the page's own scroll view: a bar on the pushed pages and the session's
+    /// Details, however tall the system draws it, nothing on the tab pages, whose scroll
+    /// view starts at the safe top itself. A title never travels above its scroll view's
+    /// own top edge.
     let travel: CGFloat
     /// How far the page scrolls before the title pins.
     let threshold: CGFloat
@@ -1257,11 +1266,33 @@ struct DeskSubtitle: View {
 
     /// How far the title is pinned: 0 at rest, 1 once pinned.
     private var collapse: CGFloat { pinned ? 1 : 0 }
-    /// How far the title travels to its pinned place: from its rest place down to the one
-    /// line every title pins on (`Desk.titlePinnedTop`), read once the rest place is known.
+    /// The safe top of the window the page lives in: where the tab pages' pinned line is
+    /// measured from, and where their scroll views start.
+    private var safeTop: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets.top ?? 0
+    }
+    /// How much chrome sits above the page's scroll view: its origin past the safe top —
+    /// the bar's height on the pushed pages and the session's Details, nothing on the tab
+    /// pages, whose scroll view starts at the safe top itself.
+    private var chromeAbove: CGFloat {
+        guard let origin else { return 0 }
+        return max(origin - safeTop, 0)
+    }
+    /// Where the pinned title sits in the page's own scroll space: the one line every
+    /// title pins on, `Desk.titlePinnedTop` above the safe top, carried down past the
+    /// chrome above the scroll view — the tab pages pin exactly `titlePinnedTop` in, and
+    /// a page whose scroll view starts under its bar pins tight under that bar, however
+    /// tall it is drawn. Never above the scroll view's own top edge.
+    private var pinnedPlace: CGFloat {
+        max(Desk.titlePinnedTop - chromeAbove, 0)
+    }
+    /// How far the title travels to its pinned place: from its rest place up to the
+    /// pinned place, read once the rest place is known.
     private var travelDistance: CGFloat {
         guard let rest else { return travel }
-        return max(rest - Desk.titlePinnedTop, 0)
+        return max(rest - pinnedPlace, 0)
     }
     /// The title's own scale: `Desk.titleScale`, the pinned or resting scale, with the
     /// overscroll's growth spread across the whole pull.
@@ -1292,7 +1323,9 @@ struct DeskSubtitle: View {
                     GeometryReader { geo in
                         let y = geo.frame(in: .named("page scroll")).minY
                         Color.clear.preference(key: DeskSubtitleKey.self,
-                                               value: [key: DeskSubtitleInfo(y: y, width: geo.size.width)])
+                                               value: [key: DeskSubtitleInfo(y: y,
+                                                                             globalY: geo.frame(in: .global).minY,
+                                                                             width: geo.size.width)])
                     }
                 }
             Text(title)
@@ -1300,6 +1333,14 @@ struct DeskSubtitle: View {
                 .foregroundStyle(Desk.text)
                 .lineLimit(1)
                 .fixedSize()
+                // A tab page's pinned title is the root's copy above the scroll edge: the
+                // handover swaps the two copies' opacity in one frame (its own
+                // `transaction`), so one title travels through the pin and the let-go
+                // both. A pushed page or the Details sheet keeps its own throughout — no
+                // root copy is drawn over them.
+                .opacity(reportKey == nil ? 1 : 1 - collapse)
+                .transaction { $0.animation = nil }
+                .accessibilityHidden(reportKey != nil && collapse > 0.5)
                 .background {
                     GeometryReader { geo in
                         Color.clear.preference(key: DeskSubtitleKey.self,
@@ -1308,10 +1349,6 @@ struct DeskSubtitle: View {
                 }
                 .scaleEffect(scale, anchor: scroll < 0 ? .bottomLeading : .topLeading)
                 .offset(offset)
-                // A tab page's pinned title is the root's copy above the scroll edge; this
-                // one fades out on the same pin spring. A pushed page or the Details sheet
-                // keeps its own — no root copy is drawn over them.
-                .opacity(reportKey == nil ? 1 : 1 - collapse)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // Above the cards under the title: once pinned, they scroll under it.
@@ -1336,6 +1373,7 @@ struct DeskSubtitle: View {
             }
             if mine.size.width > 0, mine.size != titleSize { titleSize = mine.size }
             guard let y = mine.y else { return }
+            if let globalY = mine.globalY { origin = globalY - y }
             if rest == nil { rest = y }
             guard let base = rest else { return }
             scroll = base - y

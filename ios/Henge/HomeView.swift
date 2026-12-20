@@ -336,6 +336,14 @@ struct HomeView: View {
                 .foregroundStyle(Desk.text)
                 .lineLimit(1)
                 .fixedSize()
+                // Pinned, the title is the root's copy above the scroll edge: the handover
+                // swaps the two copies' opacity in one frame (its own `transaction`), so
+                // one title travels through the pin and the let-go both, and nothing
+                // appears early or fades. Hidden from reading while the root's copy is
+                // the title.
+                .opacity(1 - collapsed)
+                .transaction { $0.animation = nil }
+                .accessibilityHidden(collapsed > 0.5)
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: HomeHeaderKey.self,
@@ -344,9 +352,6 @@ struct HomeView: View {
                 }
                 .scaleEffect(pinScale, anchor: .topLeading)
                 .offset(x: x, y: y)
-                // Pinned, the title is the root's copy above the scroll edge; this one fades
-                // out on the same pin spring, so the two never show at once.
-                .opacity(1 - collapsed)
         }
         // Pulled down past its top, the whole header scales as one piece, anchored at its
         // bottom: the title, the version and the JIT badge grow upward together.

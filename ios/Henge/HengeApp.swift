@@ -147,13 +147,14 @@ struct RootView: View {
                         // with the tab pill instead (the `zIndex`es below).
                         bootZoomOverlay
                             .zIndex(1)
-                        // A pinned title draws above the scroll edge: the pages draw their
-                        // own titles at rest, and hand the pinned state over to this copy —
-                        // the same place and size, over the gradient instead of under it.
-                        if titlePinned {
-                            pageTitle
-                                .zIndex(3)
-                        }
+                        // The pinned title draws above the scroll edge, and is always
+                        // present: at rest it sits unseen on the page title's own place,
+                        // and at the pin it takes the travelling title's path over from
+                        // it — the handover swaps the two copies' opacity in one frame
+                        // (the `transaction` in `pageTitle`), so one title travels and
+                        // nothing appears early or fades.
+                        pageTitle
+                            .zIndex(3)
                         tabBar
                             // Two points down: the bar's top line sits level with the
                             // page's own back button and the window's controls beside it
@@ -184,11 +185,10 @@ struct RootView: View {
                             .zIndex(1)
                         topEdge
                             .zIndex(2)
-                        // A pinned title draws above the top edge, as on iPad.
-                        if titlePinned {
-                            pageTitle
-                                .zIndex(3)
-                        }
+                        // The pinned title draws above the top edge, as on iPad — always
+                        // present, handed over in one frame at the pin.
+                        pageTitle
+                            .zIndex(3)
                     }
                     .overlay(alignment: .bottom) { bottomEdge }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -787,12 +787,19 @@ struct RootView: View {
     /// there. It never follows the scroll point by point; only the overscroll still carries it
     /// down with the page and grows it slightly, grown upward from the header's bottom (the same
     /// anchor the page scales its whole header with, so it stays on the version and JIT badge
-    /// beside it). The pages draw their own titles at rest and fade the pinned ones out on the
-    /// pin spring; this is the copy drawn over everything the page scrolls under — above the
-    /// scroll edge, and above a start's preview.
+    /// beside it). The pages draw their own titles at rest; this copy sits unseen on the same
+    /// place and takes the travelling title's path over at the pin — the fold reports the
+    /// threshold the frame the pin flips, so both copies start the spring from the same place —
+    /// and gives it back the same way when the pin lets go. Drawn over everything the page
+    /// scrolls under: above the scroll edge, and above a start's preview.
     private var pageTitle: some View {
         let raw = titleScroll
         let overscroll = min(raw, 0)
+        // The place the copy starts the pin's spring from: the pin flips the moment the
+        // fold reports the threshold, so half the travel is already behind the title —
+        // starting here, the copy continues the page title's travel instead of jumping
+        // to its end.
+        let carried = titlePinned ? CGFloat(1) : max(min(raw, 1), 0)
         let centered: CGFloat = titlePinned ? 1 : 0
         let scale = titleScale
         // The page's whole header — the title alone on Install and Settings, the title with
@@ -801,7 +808,7 @@ struct RootView: View {
         // title's own top, it grew down over the version beside it.
         let block = titleBlock[pageKey] ?? titleSize.height
         let lift = raw < 0 ? block * (scale - 1) : 0
-        let top = Desk.pageTop - Desk.titleCollapse * (titlePinned ? 1 : 0)
+        let top = Desk.pageTop - Desk.titleCollapse * carried
             - Desk.titleCollapse * overscroll - lift
         return GeometryReader { geo in
             let column = min(geo.size.width, 680)
@@ -814,6 +821,12 @@ struct RootView: View {
                 .lineLimit(1)
                 .contentTransition(.identity)
                 .fixedSize()
+                // The handover's own switch, and nothing else: it flips in the same frame
+                // the page's copy lets go (its own `transaction`), so one title is on
+                // screen through the pin and the let-go both. The travel, the scale and
+                // the centring ride the pin spring outside it.
+                .opacity(titlePinned ? 1 : 0)
+                .transaction { $0.animation = nil }
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: DeskTitleSizeKey.self, value: proxy.size)
@@ -829,11 +842,13 @@ struct RootView: View {
         // A start's preview flight hides the title the way its own page does: the large
         // title fades and scales down with the page behind the preview, while a pinned
         // mini title leaves upward with the tab pill it sits under — and comes back down
-        // with it on a close.
+        // with it on a close. These hide it over a pushed page and through a tab switch
+        // too, on their own animations.
         .opacity((edgeCovered || (pageHidden && !(zoomOut && titlePinned))) ? 0 : titleOpacity)
         .scaleEffect(pageScaled && !(zoomOut && titlePinned) ? 0.96 : 1, anchor: .bottom)
         .offset(y: zoomOut && titlePinned ? -Desk.zoomHide : 0)
         .allowsHitTesting(false)
+        .accessibilityHidden(!titlePinned)
     }
 
     /// The page colour the top and bottom edges share: 96% of the page at the very top, fading

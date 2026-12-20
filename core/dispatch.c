@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <setjmp.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -2018,16 +2019,41 @@ static void stop_the_world(HvCpu *cpu) {
     }
 }
 
+/* The fault handler's unwind (host/vm.c's on_ill): the system took a page of guest RAM back
+   and a read of it faulted -- the page is mapped but inaccessible, so any engine path that
+   reads guest RAM can hit it, and two CPUs translating the same page fault together. The
+   guest cannot carry on -- its memory is gone -- but the process can: the CPU thread leaves
+   like a fatal execution error and the machine stops with its own reason, instead of dying
+   and taking the log with it. One buffer per thread: the thread that armed it is the thread
+   that unwinds. */
+static __thread jmp_buf no_ram_recover;
+static __thread int no_ram_armed;
+
+int hv_run_no_ram_armed(void) { return no_ram_armed; }
+
+int hv_run_no_ram_unwind(void) {
+    if (!no_ram_armed) return 0;
+    no_ram_armed = 0;
+    siglongjmp(no_ram_recover, 1);
+}
+
 int hv_run(HvCpu *cpu) {
     if (cpu->pc_state) {
         cpu->pc_state->thread = mach_thread_self();
         cpu->pc_state->qos_have = HV_QOS_FAST; /* a new thread (a resume makes them anew) starts with the base class */
     }
+    if (sigsetjmp(no_ram_recover, 1) != 0) { /* the fault handler unwound this thread */
+        hv_fp_leave(cpu);
+        hv_big_unlock(cpu->m);
+        return HV_EXIT_NO_RAM;
+    }
+    no_ram_armed = 1;
     hv_big_lock(cpu->m);
     hv_fp_enter(cpu);
     int r = run(cpu, 0);
     hv_fp_leave(cpu);
     hv_big_unlock(cpu->m);
+    no_ram_armed = 0;
     return r;
 }
 
