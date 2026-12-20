@@ -465,46 +465,74 @@ static int enableInputMethod(void) {
 // While the device's Settings › Keyboard asks for it, the Mac's own Touch Bar is streamed to
 // the device: the system keeps a simulated DFR display — the Touch Bar Xcode's window shows,
 // drawn with the Control Strip and the focused app's items — that any process can turn on and
-// read through two private interfaces: SkyLight's SLSDFRDisplayStreamCreate (a CGDisplayStream
-// of the strip) and DFRFoundation's status and event calls. What the system draws there is the
-// real Touch Bar, so every Mac model has one, hardware or not. Its frames go to the device as
-// JPEG and the device's touches come back as the DFR's own mouse events.
+// read through two private interfaces. The second generation (DFRFoundation's simulator:
+// DFRTouchBarSimulatorCreate, DFRTouchBarSimulatorGetTouchBar and
+// DFRTouchBarCreateDisplayStream) is what the system's own Touch Bar window is made of on
+// macOS 11 and later (and the one macOS 27's Touch Bar settings belong to). The first
+// generation (DFRFoundation's global DFRSetStatus and SkyLight's SLSDFRDisplayStreamCreate) is
+// all an older macOS offers. What the system draws is the real Touch Bar, so every Mac model
+// has one, hardware or not. Its frames go to the device as JPEG and the device's touches come
+// back as the DFR's own mouse events.
 
 typedef CGSize (*HGTouchBarSizeFn)(void);
 typedef void (*HGTouchBarSetStatusFn)(int);
 typedef int (*HGTouchBarStatusFn)(void);
 typedef void (*HGTouchBarPostEventFn)(NSEventType, CGPoint);
 typedef CGDisplayStreamRef (*HGTouchBarStreamFn)(int, dispatch_queue_t, CGDisplayStreamFrameAvailableHandler);
+typedef void *(*HGTouchBarSimCreateFn)(int, id, int);
+typedef void *(*HGTouchBarSimGetTouchBarFn)(void *);
+typedef CGDisplayStreamRef (*HGTouchBarSimStreamFn)(void *, int, dispatch_queue_t, CGDisplayStreamFrameAvailableHandler);
+typedef void (*HGTouchBarSimPostEventFn)(void *, NSEventType, CGPoint);
+typedef void (*HGTouchBarSimInvalidateFn)(void *);
 
 static HGTouchBarSizeFn tbSize;
 static HGTouchBarStatusFn tbStatus;
 static HGTouchBarSetStatusFn tbSetStatus;
 static HGTouchBarPostEventFn tbPostEvent;
 static HGTouchBarStreamFn tbStreamCreate;
-static int tbLoadTried;
+static HGTouchBarSimCreateFn tbSimCreate;
+static HGTouchBarSimGetTouchBarFn tbSimGetTouchBar;
+static HGTouchBarSimStreamFn tbSimStreamCreate;
+static HGTouchBarSimPostEventFn tbSimPostEvent;
+static HGTouchBarSimInvalidateFn tbSimInvalidate;
+static int tbLoaded, tbUsable;
 static CGDisplayStreamRef tbStream;
+static void *tbSimulator; /* the second generation's simulator, or NULL on the first */
 static int tbInitialStatus;
 static double tbLastFrame;
 
+/* Looks for both generations' symbols in both private frameworks (the second generation's are
+   DFRFoundation's, the first generation's stream SkyLight's), once. Either generation is
+   enough: the second is used when all of its calls are there, the first otherwise. */
 static int loadTouchBar(void) {
-    if (tbStreamCreate && tbSize && tbStatus && tbSetStatus && tbPostEvent) return 1;
-    if (tbLoadTried) return 0;
-    tbLoadTried = 1;
-    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) ?:
-               dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW);
-    void *dfr = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW) ?:
-                dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/Versions/A/DFRFoundation", RTLD_NOW);
-    if (sl) tbStreamCreate = (HGTouchBarStreamFn)dlsym(sl, "SLSDFRDisplayStreamCreate");
-    if (dfr) {
-        tbSize = (HGTouchBarSizeFn)dlsym(dfr, "DFRGetScreenSize");
-        tbStatus = (HGTouchBarStatusFn)dlsym(dfr, "DFRGetStatus");
-        tbSetStatus = (HGTouchBarSetStatusFn)dlsym(dfr, "DFRSetStatus");
-        tbPostEvent = (HGTouchBarPostEventFn)dlsym(dfr, "DFRFoundationPostEventWithMouseActivity");
+    if (!tbLoaded) {
+        tbLoaded = 1;
+        void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW) ?:
+                   dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW);
+        void *dfr = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_NOW) ?:
+                    dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/Versions/A/DFRFoundation", RTLD_NOW);
+        void *libs[2] = {sl, dfr};
+        for (int i = 0; i < 2; i++) {
+            if (!libs[i]) continue;
+            if (!tbSize) tbSize = (HGTouchBarSizeFn)dlsym(libs[i], "DFRGetScreenSize");
+            if (!tbStatus) tbStatus = (HGTouchBarStatusFn)dlsym(libs[i], "DFRGetStatus");
+            if (!tbSetStatus) tbSetStatus = (HGTouchBarSetStatusFn)dlsym(libs[i], "DFRSetStatus");
+            if (!tbPostEvent) tbPostEvent = (HGTouchBarPostEventFn)dlsym(libs[i], "DFRFoundationPostEventWithMouseActivity");
+            if (!tbStreamCreate) tbStreamCreate = (HGTouchBarStreamFn)dlsym(libs[i], "SLSDFRDisplayStreamCreate");
+            if (!tbSimCreate) tbSimCreate = (HGTouchBarSimCreateFn)dlsym(libs[i], "DFRTouchBarSimulatorCreate");
+            if (!tbSimGetTouchBar) tbSimGetTouchBar = (HGTouchBarSimGetTouchBarFn)dlsym(libs[i], "DFRTouchBarSimulatorGetTouchBar");
+            if (!tbSimStreamCreate) tbSimStreamCreate = (HGTouchBarSimStreamFn)dlsym(libs[i], "DFRTouchBarCreateDisplayStream");
+            if (!tbSimPostEvent) tbSimPostEvent = (HGTouchBarSimPostEventFn)dlsym(libs[i], "DFRTouchBarSimulatorPostEventWithMouseActivity");
+            if (!tbSimInvalidate) tbSimInvalidate = (HGTouchBarSimInvalidateFn)dlsym(libs[i], "DFRTouchBarSimulatorInvalidate");
+        }
+        int second = tbSimCreate && tbSimGetTouchBar && tbSimStreamCreate && tbSimPostEvent;
+        int first = tbStreamCreate && tbSize && tbStatus && tbSetStatus && tbPostEvent;
+        tbUsable = second || first;
+        if (!tbUsable)
+            hengeLog(@"Touch Bar: this macOS offers no DFR display (SkyLight %@, DFRFoundation %@, second generation %@, first generation %@)",
+                      sl ? @"found" : @"missing", dfr ? @"found" : @"missing", second ? @"yes" : @"no", first ? @"yes" : @"no");
     }
-    int ok = tbStreamCreate && tbSize && tbStatus && tbSetStatus && tbPostEvent;
-    if (!ok) hengeLog(@"Touch Bar: this macOS no longer offers the DFR display (SkyLight %@, DFRFoundation %@)",
-                      sl ? @"found" : @"missing", dfr ? @"found" : @"missing");
-    return ok;
+    return tbUsable;
 }
 
 static void sendTouchBarFrame(IOSurfaceRef surface) {
@@ -537,19 +565,40 @@ static void sendTouchBarFrame(IOSurfaceRef surface) {
     request(@"POST", [NSString stringWithFormat:@"/.henge/touchbar/frame?w=%zu&h=%zu", w, h], jpeg, &status, NULL);
 }
 
+/* The simulator's calls are made on the main thread, as the apps that show the DFR display
+   make them, and its display stream belongs to the main run loop. `tbStream` and `tbSimulator`
+   are the main thread's alone: touchBarLoop hands the start, the stop and the touches over
+   with dispatch_async. */
 static void touchBarStart(void) {
     if (tbStream || !loadTouchBar()) return;
-    tbInitialStatus = tbStatus();
-    if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
     tbLastFrame = 0;
     dispatch_queue_t queue = dispatch_queue_create("henge.touchbar", DISPATCH_QUEUE_SERIAL);
-    tbStream = tbStreamCreate(0, queue, ^(CGDisplayStreamFrameStatus status, uint64_t time,
-                                          IOSurfaceRef surface, CGDisplayStreamUpdateRef update) {
+    CGDisplayStreamFrameAvailableHandler handler = ^(CGDisplayStreamFrameStatus status, uint64_t time,
+                                                     IOSurfaceRef surface, CGDisplayStreamUpdateRef update) {
         (void)time; (void)update;
         if (status == kCGDisplayStreamFrameStatusFrameComplete && surface) sendTouchBarFrame(surface);
-    });
+    };
+    /* The second generation first: it is what the system's own Touch Bar window is made of on
+       macOS 11 and later (its simulator object, that object's touch bar, and a display stream of
+       it). Only when it is not there, or gives no touch bar or stream, the first generation's
+       global switch and SkyLight's stream. */
+    if (tbSimCreate && tbSimGetTouchBar && tbSimStreamCreate && tbSimPostEvent) {
+        tbSimulator = tbSimCreate(3, nil, 3);
+        void *bar = tbSimulator ? tbSimGetTouchBar(tbSimulator) : NULL;
+        if (bar) tbStream = tbSimStreamCreate(bar, 0, queue, handler);
+        if (!tbStream && tbSimulator) {
+            if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
+            tbSimulator = NULL;
+        }
+    }
+    if (!tbStream && tbStreamCreate && tbSetStatus) {
+        tbInitialStatus = tbStatus ? tbStatus() : 0;
+        if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
+        tbStream = tbStreamCreate(0, queue, handler);
+    }
     if (tbStream) CGDisplayStreamStart(tbStream);
-    hengeLog(@"Touch Bar: %@", tbStream ? @"streaming" : @"no stream");
+    hengeLog(@"Touch Bar: %@ (%@)", tbStream ? @"streaming" : @"no stream",
+              tbSimulator ? @"second generation" : @"first generation");
     if (tbStream) {
         // A stream can run while the Mac draws nothing into it (a window server that keeps
         // the DFR display empty): one line after a few seconds says so, so helper.log tells
@@ -565,8 +614,23 @@ static void touchBarStop(void) {
     CGDisplayStreamStop(tbStream);
     CFRelease(tbStream);
     tbStream = NULL;
-    if (tbStatus && tbStatus() != tbInitialStatus) tbSetStatus(tbInitialStatus);
+    if (tbSimulator) {
+        if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
+        tbSimulator = NULL;
+    } else if (tbStatus && tbSetStatus && tbStatus() != tbInitialStatus) {
+        tbSetStatus(tbInitialStatus);
+    }
     hengeLog(@"Touch Bar: stopped");
+}
+
+/* Main thread: one touch on the strip, as the DFR display's own mouse event. */
+static void postTouch(NSEventType type, CGPoint point) {
+    if (!tbStream) return;
+    if (tbSimulator) {
+        if (tbSimPostEvent) tbSimPostEvent(tbSimulator, type, point);
+    } else if (tbPostEvent) {
+        tbPostEvent(type, point);
+    }
 }
 
 static void touchBarLoop(void) {
@@ -588,16 +652,15 @@ static void touchBarLoop(void) {
         id message = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
         if (![message isKindOfClass:NSDictionary.class]) continue;
         BOOL on = [message[@"on"] boolValue];
-        if (on) touchBarStart(); else touchBarStop();
-        if (!tbStream || !tbPostEvent) continue;
-        CGSize size = tbSize();
+        dispatch_async(dispatch_get_main_queue(), ^{ if (on) touchBarStart(); else touchBarStop(); });
+        CGSize size = tbSize ? tbSize() : CGSizeMake(1085, 30);
         for (id item in message[@"touches"]) {
             if (![item isKindOfClass:NSArray.class] || [item count] != 3) continue;
             NSArray *touch = item;
             NSInteger phase = [touch[0] integerValue];
             CGPoint point = CGPointMake([touch[1] doubleValue] * size.width, [touch[2] doubleValue] * size.height);
             NSEventType type = phase <= 0 ? NSEventTypeLeftMouseDown : phase == 1 ? NSEventTypeLeftMouseDragged : NSEventTypeLeftMouseUp;
-            tbPostEvent(type, point);
+            dispatch_async(dispatch_get_main_queue(), ^{ postTouch(type, point); });
         }
     }
 }

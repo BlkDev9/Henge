@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar streams through the second generation of the DFR simulator, as macOS 11 and later make it
+- With Guest Tools current and macOS showing the DFR display on (its Touch Bar settings and
+  Customize Control Strip are there), the strip still did not come: macOS 27 answered the
+  first generation's calls — `DFRSetStatus(2)` turned that display on — yet SkyLight's
+  `SLSDFRDisplayStreamCreate` delivered no frame on it. The helper now uses the second
+  generation (`DFRTouchBarSimulatorCreate(3, nil, 3)`, its touch bar and
+  `DFRTouchBarCreateDisplayStream`, the API the system's own Touch Bar window and Xcode's
+  are made of), falling back to the first generation only when that interface is not there
+  (`tools/henge-agent.m`). Its calls are made on the main thread, as the apps that show the
+  DFR display make them, and the touches go back through the same generation's event call.
+- The helper logs which generation it streams with in `helper.log` (`Touch Bar: streaming
+  (second generation)` or `(first generation)`), and whether the Mac drew a strip within a
+  few seconds.
+- Verified on the build Mac: `make build/henge-agent` compiles clean with `-Wall -Wextra`;
+  all five second-generation symbols (and the first generation's) are present in
+  DFRFoundation and SkyLight on macOS 27.2.1. Not yet run in a guest: the next boot with the
+  updated Guest Tools is what shows the Touch Bar.
+
 ### The zeroed key was the tell: the host OS reclaims pages of the no-footprint RAM, and the region is protected now
 - With the walk cache off (`HV_WC=0` panicked) and the switch skip off
   (`HV_SWITCH_FLUSH=0` panicked), the login panics kept their shape -- and one boot
