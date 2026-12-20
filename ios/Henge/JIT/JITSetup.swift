@@ -89,6 +89,14 @@ final class JITCoordinator: ObservableObject {
     @Published private(set) var advice: JITAdvice?
     @Published private(set) var busy = false
     @Published private(set) var status: String?
+    /// The line under the status on the overlay: what the step being waited on does. A
+    /// check says it mounts the Developer Disk Image and will take a few seconds; a wait
+    /// on the debugger says the screen may hold still while it attaches; nothing once
+    /// JIT is on.
+    @Published private(set) var detail: String?
+    /// JIT is on and the overlay still stands saying so: its wheel swaps for a checkmark
+    /// and the description is gone (`jitIsOn`).
+    @Published private(set) var done = false
     @Published private(set) var error: String?
     @Published private(set) var txmPresent: Bool?
     /// The setup check passed for the current pairing file.
@@ -254,6 +262,8 @@ final class JITCoordinator: ObservableObject {
     /// first, is held a beat, and then the screen leaves as it always did.
     private func jitIsOn() {
         status = "JIT is on."
+        detail = nil
+        done = true
         error = nil
         attachGeneration += 1
         Task { @MainActor [weak self] in
@@ -270,6 +280,7 @@ final class JITCoordinator: ObservableObject {
     private func awaitTrollStore() {
         busy = true
         status = "Waiting for TrollStore to enable JIT…"
+        detail = "The screen may hold still while the debugger attaches."
         log("waiting for TrollStore's attach")
         _ = Self.waitForDebugger(timeout: 60) { [weak self] attached in
             guard let self else { return }
@@ -292,6 +303,7 @@ final class JITCoordinator: ObservableObject {
     private func awaitStikDebug() {
         busy = true
         status = "Waiting for StikDebug to attach…"
+        detail = "The screen may hold still while the debugger attaches."
         log("waiting for StikDebug's attach")
         _ = Self.waitForDebugger(timeout: 60) { [weak self] attached in
             guard let self else { return }
@@ -341,6 +353,7 @@ final class JITCoordinator: ObservableObject {
         connectionProblem = nil
         advice = nil
         if attempt == 1 { status = "Checking LocalDevVPN and the Developer Disk Image…" }
+        detail = "Mounting DDI, this will take a few seconds"
         RemotePairingPortDiscovery.resolve { port in
             HengeBuiltInJIT.send(.prepare(pairingData: pairing, rsdPort: port)) { [weak self] result in
                 guard let self else { return }
@@ -379,6 +392,7 @@ final class JITCoordinator: ObservableObject {
         connectionProblem = nil
         advice = nil
         if attempt == 1 { status = "Starting Henge's JIT helper…" }
+        detail = "The screen may hold still while the debugger attaches."
         log("enabling JIT with the built-in helper" + (attempt > 1 ? " (attempt \(attempt))" : ""))
         var readiness: Timer?
         var finished = false

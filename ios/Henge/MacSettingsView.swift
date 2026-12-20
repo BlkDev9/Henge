@@ -25,7 +25,7 @@ struct MacSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle(mac.name)
+                DeskSubtitle(mac.name, key: "mac")
                 nameSection
                 memorySection
                 processorsSection
@@ -41,6 +41,7 @@ struct MacSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
+        .coordinateSpace(name: "page scroll")
         .deskPage()
         .deskClearBar()
         .onAppear {

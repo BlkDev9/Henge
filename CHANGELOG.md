@@ -6,6 +6,131 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The eviction takes out any slot whose value names the segment, and the crash handler names the fault
+- The `HV_SWITCH_FLUSH=2` run (0.3.5 (101) `4eee52baba41`, `HV_WC=1`, `HV_WC_CHECK=1`,
+  `HV_WALK_LOG=1`, 7168 MB, 4 CPUs, 1843 MB JIT region) crashed in translated code twice (`signal
+  10`, `SIGBUS`) on CPU 2 and CPU 3, both in segment 3 after `evictions 4`, at `rx+0x2ca317c4` and
+  `rx+0x2ca246e0` (the same 1 MB chunk, chunk 23, and no block in that chunk was in the segment's
+  list), so both looked like a couple of CPUs running old code the writer had just refilled there.
+  The first fault was a data abort at `x7 + 0x600` (`x7 = 0x24ac707700` was not a TLB slot base
+  on that CPU) and the second had `si_addr == pc`; in the second the inline TLB check's
+  `add x7, x28, x7, lsl #5` should have put x7 within 1 MB of `x28`, yet `x7` was a guest-like
+  value, which says the CPU entered in the middle of a block. The eviction's late scan only looked
+  at slots whose `slot_tseg` still named the segment; a slot whose value pointed into the segment
+  while its tag was cleared or named another segment was missed, and its site's B stayed patched
+  into code the ring fills again.
+- `evict_drain` (`core/dispatch.c`) now reads each slot's value as well as its tag, over
+  `min(nslots, max_slots)` (the old loop went to `nslots`, which can run past `max_slots` when
+  several CPUs take a slot at once), and unchains any slot whose value is inside the segment being
+  taken back: the slot is cleared, its tag removed (and its bitmap bit and page list entry with it)
+  and its site's B rewritten to its stub and the conditional branch back to the site, whether or not
+  the tag said the segment. A count of those (`by value only`) and the first four are logged. The
+  drain also resets both halves of every CPU's branch cache and clears its front cache again before
+  the segment is handed back, next to the return-table clear, so an entry a CPU filled while the
+  eviction ran cannot name the segment either. `tests/test_jit.c` adds `test_evict_untagged`: two
+  exits in segment 1 pointing into segment 0 with no tag and with another segment's tag have their
+  slots cleared and their sites' Bs restored by the eviction.
+- `on_ill` (`host/vm.c`) now prints the faulting instruction's ESR (exception class, fault status
+  and read/write), FAR and `si_code`, where the fault address, PC and scratch registers land in
+  `m.ram`, every RAM region, the JIT ring's eviction state (`evict_seg`, state, scan/list/slot
+  cursors, `seg_map`/`seg_epoch`/`seg_used`, `fill_seg`, `wrapped`), the PC's segment, offset and
+  1 MB chunk, the TLB entry at `x7` only when `x7` is a real slot base (`x7 - x28` in the TLB's
+  4 MB, read with the layout's table/slot), any TLB entry whose host address covers the fault
+  address, any slot, return-table entry or branch-cache entry still naming code in the PC's page, and
+  each CPU's `last_stub`, `helper_ret` and `refill_ret`. The old `x7 <= sizeof(HvCpu) - ...` check
+  accepted offsets into the return tables as TLB slots, and `if x6 is the access address` now says
+  so instead of assuming `x6` is a guest VA (guest x6, x7 and x15 live in the HvCpu; host x6, x7 and
+  x15 are scratch).
+- Verified on the build Mac: `make build/test_jit build/test_mmu build/vm.o` builds with no new
+  warnings (the existing ones in `translate.c`, `dispatch.c`, `mmu.c`, `trans_cache.c` and
+  `test_jit.c` stay), the iOS arm64 objects `build/ios/host/vm.o` and `build/ios/core/dispatch.o`
+  compile with the iPhoneOS SDK, `./build/test_jit` passes every test including
+  `test_evict_untagged` (12 programs x 2 seeds, 0 failures, ring: 122112 evictions, 0 full flushes),
+  and `./build/test_mmu` reports 283 checks, 0 failures. Not yet booted in a guest: the next log's
+  `signal 10` dump (if any) now says whether the fault was an instruction or data abort and whether
+  a slot, return-table entry or branch-cache entry still named that chunk.
+
+### The Face ID prompt comes as the login window's picture begins to appear
+- The biometric unlock waited for the screen's lit share to pass 0.12 (`MacPreview.litShare`),
+  which the login window's wallpaper passed only once it had filled enough of the screen — a few
+  seconds behind the window. The wait keeps the boot screen's own share now, read on its first
+  sample (capped at 0.04, so a window already up when the wait starts cannot raise it out of
+  reach), and asks once the share rises 0.02 above it — 0.03 at least — so Face ID comes as the
+  picture begins to show, the few bright pixels of the Apple logo and the progress bar staying
+  under it (`ios/Henge/SessionView.swift`).
+
+### The typing loupe leaves animated, stays to the lower half, and looks at the login screen's password box
+- Minimizing the keyboard closed the typing loupe in one frame: the view left the hierarchy with
+  the typing flag and its transition never played. It is mounted now and driven by its own opacity
+  and small scale (the panel spring), so it shrinks and fades out while the keyboard slides away —
+  and in the same way when the keyboard's own hide key or the pill's button closes it
+  (`ios/Henge/SessionView.swift`).
+- The loupe now appears only when the pointer is in the lower half of the Mac's screen when the
+  keyboard comes up — the half the keyboard usually covers — read once and held while typing, so a
+  parked cursor at a corner does not hide it again (`loupeWanted` in `ios/Henge/SessionView.swift`).
+- At the login screen, told by the Face ID check (`henge_vm_login_screen_seen`), the loupe only
+  looks at the bottom centre of the display instead of the pointer, where the password box sits
+  (`ios/Henge/SessionView.swift`).
+- The loupe's picture no longer refreshes while the loupe is hidden — the pointer was above the
+  lower half, or the layout puts it away (portrait, or the zoom map in its corner) — so no frame is
+  cropped or waited on for nothing; it takes a fresh picture when it next shows
+  (`ios/Henge/SessionView.swift`).
+
+### The shut-down question bounces out of its button, and the shutting-down card arrives out of focus
+- The shut-down question (`stopPrompt`) eased in from 94% on the panel spring: it now pops out
+  of the pressed button on a bounce spring (`DeskMotion.bounce`, 0.5 s with bounce 0.4), from
+  60% and transparent past its own size and back, and still leaves on the panel spring.
+- The shutting-down card only faded in. It now arrives like a search opening (`deskFocus`): larger
+  (1.25×) and blurred (16 points) before it is seen, shrinking to its own size as it sharpens and
+  landing at normal size. The dim is its own full-screen layer that only fades — inside the card's
+  scale it would have shrunk from the screen's edges (`DeskFocus` in `ios/Henge/Theme.swift`,
+  `ios/Henge/SessionView.swift`).
+
+### The tab pill and title leave upward over the start zoom, which now lands in 0.32 s
+- When a start's preview zoomed to the screen it flew over the tab pill and the page title, cutting
+  them off for the whole flight. The preview now draws above the page but under the pill and the
+  title, and those two leave by moving up past the top of the view as the zoom runs
+  (`Desk.zoomHide`, 180 points), opaque on the way, so the zoom never covers them; on a close they
+  slide back down with the shrink (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+- The zoom and the bounce's rise back to full are a lot shorter: `DeskMotion.zoom` and
+  `DeskMotion.recover` run 0.32 s and 0.3 s (both were 0.7 s), and the start's and close's waits
+  follow them — the bounce is 0.62 s instead of a second, and a close's bounce in after the shrink
+  is 0.3 s instead of 0.7 s (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
+### The page's title swaps in one piece, never crossfading the old and new titles for a frame
+- At a tab switch the old title faded out (0.2 s) before the new page arrived, but the new title's
+  string changed inside the arrival's `withAnimation`, so SwiftUI crossfaded the two strings inside
+  the root's `Text` and one frame drew both titles over each other. The root now keeps the words it
+  draws (`shownTitle`) and swaps them while the title is at opacity 0 and outside the animation, so
+  only the new title fades in (`ios/Henge/HengeApp.swift`).
+
+### The JIT screen describes each step, and "JIT is on." drops the description for a checkmark
+- The JIT status overlay always showed the same description ("The screen may hold still while
+  the debugger attaches.") through every step, and its wheel kept turning while "JIT is on."
+  was read. The coordinator now carries the description beside the status (`detail`): the
+  check's step says "Mounting DDI, this will take a few seconds", the wait on the debugger
+  keeps the attaching line, and "JIT is on."
+  clears it — the overlay swaps its wheel for a green checkmark in the wheel's place for the
+  last second before it leaves (`JITCoordinator` in `ios/Henge/JIT/JITSetup.swift`,
+  `StatusOverlay`/`JITStatusOverlay` in `ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`,
+  `ios/Henge/JIT/JITSetupView.swift`).
+
+### Pushed pages pin their titles too, the pin lands 0.22 s, and the overscroll's growth takes the whole pull
+- The tab pages' title pinned and grew, while Machine settings, Engine settings, Keyboard and the
+  session's Details kept a plain title that scrolled away. `DeskSubtitle` now pins and shrinks under
+  its bar (`Desk.subtitleCollapse`: 30 points on iPad, 8 on a phone), centres itself, and grows
+  upward when the page overscrolls past its top — drawn by the page, since these views live in their
+  own navigation stacks and over the session, where the root's title never reaches. Each scroll view
+  names its scroll space ("page scroll") for it (`ios/Henge/Theme.swift`, `ios/Henge/MacSettingsView.swift`,
+  `ios/Henge/EngineSettingsView.swift`, `ios/Henge/SettingsView.swift`, `ios/Henge/SessionView.swift`).
+- The pin's transition is a 0.22 s spring with no bounce (`DeskMotion.pin`), instead of the 0.3 s
+  ease it took before, so it reads as one quicker, smoother motion of the title, its header and its
+  edges (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+- The overscroll's growth is 1.25× again (it had gone to 1.5×), but it now spans 160 points of
+  pull — smoothstep, slow at first and settling at the full quarter only at the end — instead of
+  reaching its old maximum after 15 points of drag, on the tab and pushed pages alike
+  (`Desk.titleOverscrollPull`/`Desk.titleScale` in `ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`).
+
 ### The crash handler names the TLB entry a translated crash read, and where its addend lands
 - The second host crash of the `HV_WC=0` run (`ldr x0, [x6, x15]` at `rx+0x498f5dc4`: its inline
   TLB check passed, the tag matched the page of `x6`, and `x6 + x15` from the entry's addend was
@@ -25,9 +150,10 @@ Every change keeps its original author in the git history.
   generate` the simulator build `xcodebuild -project ios/Henge.xcodeproj -scheme Henge
   -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'
   -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO build` reports BUILD SUCCEEDED, the engine
-  build script included, so the new dump compiles into the app. Not yet a guest run: the next
-  `HV_WC=0` crash's `tlb entry at ...` and `tlb slot ...` lines are what name the tag/addend
-  pair.
+  build script included, so the new dump compiles into the app. The next guest run (0.3.5 (101)
+  4eee52baba41) had no host crash — the guest panicked on its own and asked for a restart — so
+  this dump is still not exercised: the next `HV_WC=0` crash's `tlb entry at ...` and `tlb slot ...`
+  lines are what name the tag/addend pair.
 
 ### The walk cache reads the leaf descriptor again, so a page remapped or invalidated behind it is walked
 - The last checking run (`HV_WC=1`, `HV_WC_CHECK=1`, `HV_WALK_LOG=1`, 7168 MB, 4 CPUs, 0.3.5 (101)
@@ -73,9 +199,17 @@ Every change keeps its original author in the git history.
   `xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration Debug -sdk iphonesimulator
   -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO
   build` reports BUILD SUCCEEDED, the engine build script included, so the changed layout compiles
-  into the app. Not yet booted in a guest: the next `HV_WC=1 HV_WC_CHECK=1` log's `walk cache
-  check:` lines are what say whether the leaf answers are gone, and whether the guest's panic
-  follows them.
+  into the app. Booted in a guest: build 0.3.5 (101) 4eee52baba41 (`HV_WC=1`, `HV_WC_CHECK=1`,
+  `HV_WALK_LOG=1`, 7168 MB, 4 CPUs, macOS 27.3) ran to 293 s with no `walk cache check:` line and
+  `0 bad/s checked` on every stats line (hits 248K/s against 379K/s misses at 57 s, 53K/s against
+  163K/s at 190 s): every hit walked again gave the same answer, so the stale leaf answers the
+  check had found are gone. The guest still panicked at 293 s with the same deterministic data
+  abort (`pc 0xfffffe001281bb48`, `far 0xfffffe2305d94001`, pid 69 `opendirectoryd`, 2 bytes past
+  the `kalloc.type.var2.128` element `[0xfffffe2305d93f80, 0xfffffe2305d94000)` whose next page
+  `0xfffffe2305d94000` is unmapped); no host crash happened, so the crash-handler dump was not
+  exercised. The AES ring at the panic put its last event 84.7 s before the dump, its last work two
+  completed 32-byte CBC jobs (no failed command, engine idle), so this panic is neither a stale
+  walk-cache answer nor an AES command still in flight.
 
 ### "JIT is on." stays up to be read, and the status overlay swaps the description with the title
 - The overlay's two lines were separate: the title swapped by the blur, and the description
@@ -264,6 +398,12 @@ Every change keeps its original author in the git history.
   the centring, the pinned size and the version/JIT badge's blur all ease with that state change; only
   the overscroll still carries the title down with the page and grows it (`ios/Henge/Theme.swift`,
   `ios/Henge/HengeApp.swift`).
+- Pulled down past its top, the header scales upward as one piece now: the title (drawn by the root)
+  scaled from its top edge while the version and JIT badge each had a scale of their own from their
+  leading edge, so the title grew down over the version beside it. Now the whole header on Home —
+  title, version and JIT badge — scales around its bottom-left (`DeskTitleBlockKey` reports its
+  height), and the root lifts the title it draws to that same bottom anchor, so they grow together
+  upward (`ios/Henge/Theme.swift`, `ios/Henge/HengeApp.swift`, `ios/Henge/HomeView.swift`).
 - Switching back to a tab page that had been scrolled down bounced its title from pinned to idle: the
   page arrived at its top (the settle's frame change), but the title still held the pin from before,
   so it eased back to rest while coming into view. The pin is now dropped as the new page arrives,

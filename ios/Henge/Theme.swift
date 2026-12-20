@@ -69,17 +69,46 @@ enum Desk {
     /// How small the title is drawn once pinned: 49% of its large size — two points smaller than
     /// the 55% before, still bold enough to read as the page's name.
     static let titlePinnedScale: CGFloat = 0.49
-    /// The largest scale the title takes while the page overscrolls down past its top: quite a bit
-    /// more than its rest size, with the JIT badge and version scaling up alongside it.
+    /// The largest scale the title takes while the page overscrolls down past its top: a
+    /// quarter more than its rest size, with the JIT badge and version scaling up alongside it.
     static let titleOverscrollScale: CGFloat = 1.25
+    /// How far the page is pulled down past its top for the title to reach that largest
+    /// scale: 160 points, so the growth spans a long pull instead of topping out at the 15
+    /// points it took before — the title grows through the drag and settles at
+    /// `titleOverscrollScale` only at the end of the pull.
+    static let titleOverscrollPull: CGFloat = 160
     /// The share of the title's collapse travel at which it pins: past half of it (15 points), the
     /// title eases from its large rest state to its pinned one — it never follows the scroll
     /// point by point.
     static let titlePinFraction: CGFloat = 0.5
+    /// How far a pushed page's or the Details sheet's title travels to its pinned place: the
+    /// same 30 points on iPad (10 points under the pill, as a tab page's title pins); 8 points
+    /// on a phone, the gap it starts with under its bar, so it never slides under the bar.
+    static let subtitleCollapse: CGFloat = Device.isPad ? titleCollapse : 8
+    /// How far a pushed page's title scrolls before it pins: half its travel on iPad (15
+    /// points, as a tab page's title); the whole 8-point gap on a phone, where half of it
+    /// (4 points) is a breath of a scroll and pinned the title at the first nudge.
+    static let subtitlePinThreshold: CGFloat = Device.isPad ? titleCollapse * titlePinFraction : subtitleCollapse
     /// The scroll-edge gradient's height at rest, and its height once the title is pinned: the
     /// taller gradient keeps the pinned title readable over scrolling content.
     static let edgeHeight: CGFloat = 96
     static let edgePinnedHeight: CGFloat = 160
+    /// How far the tab pill and the page title move up as a preview takes the screen:
+    /// 180 points, past the top edge of the view, so the zoom never covers them — they
+    /// leave upward while it runs and slide back down as it shrinks home.
+    static let zoomHide: CGFloat = 180
+
+    /// The title's scale at a page's scroll offset, in points (negative while the page
+    /// overscrolls down past its top): the pinned or resting scale at rest, and over 1 while
+    /// it is pulled — spread across `titleOverscrollPull` points on an ease that starts
+    /// gently, grows through the pull and reaches `titleOverscrollScale` only at its end.
+    /// Shared by the root's title and the pushed pages' titles so both follow one curve.
+    static func titleScale(pinned: Bool, offset: CGFloat) -> CGFloat {
+        guard offset < 0 else { return pinned ? titlePinnedScale : 1 }
+        let t = min(-offset / titleOverscrollPull, 1)
+        let eased = t * t * (3 - 2 * t)
+        return 1 + (titleOverscrollScale - 1) * eased
+    }
 
     private static func tone(light: (Int, Int, Int), dark: (Int, Int, Int)) -> Color {
         func ui(_ c: (Int, Int, Int)) -> UIColor {
@@ -546,6 +575,9 @@ enum DeskMotion {
     static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
     /// A panel the user asked for or dismissed: the screen's own furniture moving over.
     static var panel: Animation { .spring(duration: 0.4, bounce: 0.16) }
+    /// A notice popping out to ask — the shut-down question out of its pressed button: a
+    /// spring with a real bounce, so the card pops past its own size and lands back at it.
+    static var bounce: Animation { .spring(duration: 0.5, bounce: 0.4) }
     /// The Home page's Mac swapping for another: deeper, so the blur has room to read.
     static var swap: Animation { .spring(duration: 0.55, bounce: 0.12) }
     /// A card taking the finger: it gives under it and holds for as long as it is held.
@@ -555,23 +587,28 @@ enum DeskMotion {
     /// A figure or a bar moving to its next value: a short ease-out, no bounce. It is
     /// going to a known place, and many of them arrive one after another.
     static var glide: Animation { .easeOut(duration: 0.3) }
+    /// A page's title pinning to its smaller place, or coming back to its rest: a quick
+    /// spring with no bounce, 0.22 s instead of the 0.3 s ease it took before — it leaves
+    /// at once and lands soft, so the pin reads as one motion of the title, its header and
+    /// its edges rather than a late settle.
+    static var pin: Animation { .spring(duration: 0.22, bounce: 0) }
     /// A screen arriving or leaving over the blur: an ease-out, no bounce, so the
     /// page behind is never left moving in the wrong direction.
     static var enter: Animation { .easeOut(duration: 0.35) }
     /// The same, shorter, for a screen leaving.
     static var leave: Animation { .easeOut(duration: 0.3) }
     /// The start's and close's zoom, and the scroll edge behind it: one sharp ease-in-out,
-    /// no bounce, over 0.7 s — slow for its first 0.28 s, quick through the middle, and
+    /// no bounce, over 0.32 s — slow for its first 0.13 s, quick through the middle, and
     /// slow to its end (the curve steep in the middle, flat at either end).
-    static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.7) }
+    static var zoom: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.32) }
     /// The preview giving inward at the start or close, and the session veil fading: a
     /// straight 0.3 s, no ease — an ease-in-out there held the give still for its first
     /// moments, which read as a pause before the bounce moved at all.
     static var give: Animation { .linear(duration: 0.3) }
     /// The preview coming back to full size after that give: the bounce's scale up, on
-    /// the zoom's own sharp ease over 0.7 s — the ease belongs to the scale up alone,
+    /// the zoom's own sharp ease over 0.3 s — the ease belongs to the scale up alone,
     /// which lands smoothly, never to the give before it.
-    static var recover: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.7) }
+    static var recover: Animation { .timingCurve(0.7, 0, 0.3, 1, duration: 0.3) }
     /// A page leaving on a tab switch, and the session veil's short fade: an ease-out
     /// so the leaving page is never slow to start.
     static var dismiss: Animation { .easeOut(duration: 0.2) }
@@ -653,6 +690,27 @@ extension AnyTransition {
             insertion: .modifier(active: DeskRise(active: true), identity: DeskRise(active: false)),
             removal: .opacity)
     }
+
+    /// A notice arriving out of focus, the way a search opens: larger and blurred before
+    /// it is seen, shrinking to its own size as it sharpens. It leaves on a plain fade.
+    static var deskFocus: AnyTransition {
+        .asymmetric(
+            insertion: .modifier(active: DeskFocus(active: true), identity: DeskFocus(active: false)),
+            removal: .opacity)
+    }
+}
+
+/// One half of a notice coming into focus as it arrives: `active` is the hidden state —
+/// larger than its place (1.25) and blurred, transparent — and identity the shown one, at
+/// its own size and sharp.
+struct DeskFocus: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(active ? 0 : 1)
+            .scaleEffect(active ? 1.25 : 1)
+            .blur(radius: active ? 16 : 0)
+    }
 }
 
 /// One half of a card settling into its place: `active` is the hidden state — a little
@@ -719,8 +777,9 @@ struct ActivityWheel: UIViewRepresentable {
 
 /// The full-screen status the JIT walkthrough and a starting Mac share: a dark wash over the
 /// page blurred beneath it, then the wheel — or, where the thing waited on failed, a danger
-/// sign in its place — over a large light line and a smaller one under it, close by. Sized
-/// like the setup screens' own lines: 34 point header, 17 point subtext.
+/// sign in its place, or, where it is done, a checkmark in the wheel's — over a large light
+/// line and a smaller one under it, close by. Sized like the setup screens' own lines: 34
+/// point header, 17 point subtext.
 struct StatusOverlay: View {
     var danger = false
     var title: String
@@ -728,6 +787,9 @@ struct StatusOverlay: View {
     /// screens' 34 point heading.
     var titleFont: Font = .system(size: 34, weight: .medium)
     var subtext: String? = nil
+    /// JIT is on: a checkmark in the wheel's place, and the description is gone
+    /// (`subtext` nil), so the line stands alone until the screen leaves.
+    var done = false
     /// How far the stack sits above the middle. Every caller at rest leaves this at 0,
     /// centred; it exists for a caller that must clear something in the centre.
     var lift: CGFloat = 0
@@ -792,6 +854,10 @@ struct StatusOverlay: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 42, weight: .semibold))
                             .foregroundStyle(Color(red: 1, green: 0.8, blue: 0.25))
+                    } else if done {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 42, weight: .semibold))
+                            .foregroundStyle(Desk.good)
                     } else {
                         ActivityWheel()
                     }
@@ -867,11 +933,12 @@ struct StatusOverlay: View {
 }
 
 /// The JIT screen while JIT is being turned on: `StatusOverlay` over the blurred page,
-/// with its content — the wheel and the two lines — scaling up as it arrives and back
-/// down and away as it leaves. The wash itself never scales: it only fades, so it stays
-/// full-screen all the while. Mounted for good and driven by `busy`, so the arrival and
-/// the leave both have a screen to play on, and a status that changes while it stands
-/// swaps by the overlay's own blur — the title and the description together.
+/// with its content — the wheel, or a checkmark once JIT is on, and the two lines —
+/// scaling up as it arrives and back down and away as it leaves. The wash itself never
+/// scales: it only fades, so it stays full-screen all the while. Mounted for good and
+/// driven by `busy`, so the arrival and the leave both have a screen to play on, and a
+/// status that changes while it stands swaps by the overlay's own blur — the title and
+/// the description together.
 ///
 /// The reveal is one progress the body reads — 0 hidden, 1 standing — not two flags a
 /// task stepped through. A task's wait was cancelled the moment the view was rebuilt for
@@ -881,13 +948,15 @@ struct StatusOverlay: View {
 struct JITStatusOverlay: View {
     let busy: Bool
     let title: String
-    let subtext: String
+    let subtext: String?
+    /// JIT is on: the wheel swaps for a checkmark (`StatusOverlay.done`).
+    let done: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// How far the screen is in: 0 hidden, 1 standing.
     @State private var shown: Double = 0
 
     var body: some View {
-        StatusOverlay(title: title, subtext: subtext,
+        StatusOverlay(title: title, subtext: subtext, done: done,
                       contentScale: reduceMotion ? 1 : 0.9 + 0.1 * shown)
             .opacity(shown)
             .allowsHitTesting(busy)
@@ -981,10 +1050,10 @@ extension EnvironmentValues {
         set { self[DeskTitleCollapsedKey.self] = newValue }
     }
 
-    /// The title's own scale: over 1 while the page overscrolls down (the title follows the page
-    /// down and grows, to 1.25 at most), 1 at rest, below 1 as it shrinks to its pinned 49%. The
-    /// Home page reads it so the JIT badge and version scale up with the title and blur out as it
-    /// pins.
+    /// The title's own scale: over 1 while the page overscrolls down (the title grows with
+    /// its header, up to 1.25× at most), 1 at rest, below 1 as it shrinks to its pinned 49%.
+    /// The Home page reads it so the whole header around the title — the title, version and
+    /// JIT badge — scales as one and blurs out as it pins.
     var deskTitleScale: CGFloat {
         get { self[DeskTitleScaleKey.self] }
         set { self[DeskTitleScaleKey.self] = newValue }
@@ -993,6 +1062,19 @@ extension EnvironmentValues {
 
 private struct DeskTitleScaleKey: EnvironmentKey {
     static let defaultValue: CGFloat = 1
+}
+
+/// Measures the page's header around its title for the root: the title alone on Install and
+/// Settings, the title with the version and JIT badge on Home. While the page overscrolls, the
+/// page scales that whole header as one piece around its bottom-left, and the root scales the
+/// title it draws from the same bottom anchor — this height is what lifts it there — so the
+/// title, version and badge grow upward together instead of each scaling on its own and the
+/// title running down over the version beside it.
+struct DeskTitleBlockKey: PreferenceKey {
+    static var defaultValue: [String: CGFloat] = [:]
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
 }
 
 /// Measures the page title's drawn size (large, unscaled) for the root: its centre is where the
@@ -1040,19 +1122,137 @@ extension View {
     }
 }
 
-/// A pushed page's title, drawn as content the way the tab pages draw theirs, at the same
-/// size: the bar above it stays empty and clear, so scrolling draws no slab over the page
-/// and no title sits in the way of the floating pill.
+/// What a scrolling title reports to itself: where it sits in its page's scroll space
+/// (`y`), the width of its column, and the title's own drawn size. Partial values merge, so
+/// the placeholder's report and the drawn title's size arrive together.
+private struct DeskSubtitleInfo: Equatable {
+    var y: CGFloat?
+    var width: CGFloat = 0
+    var size: CGSize = .zero
+}
+
+private struct DeskSubtitleKey: PreferenceKey {
+    static var defaultValue: [String: DeskSubtitleInfo] = [:]
+    static func reduce(value: inout [String: DeskSubtitleInfo],
+                       nextValue: () -> [String: DeskSubtitleInfo]) {
+        for (key, next) in nextValue() {
+            var kept = value[key] ?? DeskSubtitleInfo()
+            if let y = next.y { kept.y = y }
+            if next.width > 0 { kept.width = next.width }
+            if next.size.width > 0 { kept.size = next.size }
+            value[key] = kept
+        }
+    }
+}
+
+/// A pushed page's title (Machine settings, Engine settings, Keyboard, the session's
+/// Details): it pins and shrinks under its bar as the page scrolls, centred like the tab
+/// pages' title, and grows upward when the page overscrolls past its top. The tab pages'
+/// titles are drawn by the root over the pages; these pages live in their own navigation
+/// stacks and over the session, where the root's title never reaches, so this draws its own.
+/// The page's scroll view names its scroll space "page scroll" (`coordinateSpace`), which is
+/// where this reads the scroll from.
 struct DeskSubtitle: View {
     let title: String
-    init(_ title: String) { self.title = title }
+    let key: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How far the page has scrolled from the title's rest place: negative while the page
+    /// overscrolls down past its top, 0 at rest, positive under the page's bar.
+    @State private var scroll: CGFloat = 0
+    /// Where the title rests in the page's scroll space, read on its first layout: the
+    /// scroll is measured against it, so a bar's inset above the page never counts as a
+    /// scroll of its own.
+    @State private var rest: CGFloat?
+    /// The width of the title's column, and the title's own drawn size (large, unscaled):
+    /// its centre is where it settles once pinned.
+    @State private var width: CGFloat = 0
+    @State private var titleSize: CGSize = .zero
+    /// Whether the page has scrolled past the pin threshold: false at rest, true once past
+    /// `Desk.subtitlePinThreshold`. Eased with the pin spring, never tracking the scroll.
+    @State private var pinned = false
+
+    private let font = Font.system(.largeTitle, design: .rounded, weight: .bold)
+
+    init(_ title: String, key: String) {
+        self.title = title
+        self.key = key
+    }
+
+    /// How far the title travels to its pinned place (`Desk.subtitleCollapse`): 30 points on
+    /// iPad, 10 under the pill; 8 on a phone, its gap under the bar.
+    private var travel: CGFloat { Desk.subtitleCollapse }
+    /// How far the title is pinned: 0 at rest, 1 once pinned.
+    private var collapse: CGFloat { pinned ? 1 : 0 }
+    /// The title's own scale: `Desk.titleScale`, the pinned or resting scale, with the
+    /// overscroll's growth spread across the whole pull.
+    private var scale: CGFloat {
+        Desk.titleScale(pinned: pinned, offset: scroll)
+    }
+    /// Where the drawn title sits: centred as it pins, and held `travel` points above its
+    /// rest place on screen while the page scrolls under it.
+    private var offset: CGSize {
+        let x = 8 + collapse * ((width - titleSize.width * scale) / 2 - 8)
+        let y = pinned ? scroll - travel : 0
+        return CGSize(width: x, height: y)
+    }
+
     var body: some View {
-        Text(title)
-            .font(.system(.largeTitle, design: .rounded, weight: .bold))
-            .foregroundStyle(Desk.text)
-            .lineLimit(1)
-            .padding(.leading, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        ZStack(alignment: .topLeading) {
+            // Keeps the title's place in the page and reports the scroll: pinning draws the
+            // title on its own and leaves the page's layout where it was, so the cards under
+            // it stay put and only the title moves.
+            Text(title)
+                .font(font)
+                .lineLimit(1)
+                .padding(.leading, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(0)
+                .accessibilityHidden(true)
+                .background {
+                    GeometryReader { geo in
+                        let y = geo.frame(in: .named("page scroll")).minY
+                        Color.clear.preference(key: DeskSubtitleKey.self,
+                                               value: [key: DeskSubtitleInfo(y: y, width: geo.size.width)])
+                    }
+                }
+            Text(title)
+                .font(font)
+                .foregroundStyle(Desk.text)
+                .lineLimit(1)
+                .fixedSize()
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: DeskSubtitleKey.self,
+                                               value: [key: DeskSubtitleInfo(size: geo.size)])
+                    }
+                }
+                .scaleEffect(scale, anchor: scroll < 0 ? .bottomLeading : .topLeading)
+                .offset(offset)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        // Above the cards under the title: once pinned, they scroll under it.
+        .zIndex(1)
+        .onPreferenceChange(DeskSubtitleKey.self) { info in
+            guard let mine = info[key] else { return }
+            if mine.width > 0, mine.width != width {
+                width = mine.width
+                // The column changed width (rotation): the title starts over at rest.
+                rest = nil
+                scroll = 0
+                if pinned {
+                    withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = false }
+                }
+            }
+            if mine.size.width > 0, mine.size != titleSize { titleSize = mine.size }
+            guard let y = mine.y else { return }
+            if rest == nil { rest = y }
+            guard let base = rest else { return }
+            scroll = base - y
+            let pin = scroll >= Desk.subtitlePinThreshold
+            if pin != pinned {
+                withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
+            }
+        }
     }
 }
 

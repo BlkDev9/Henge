@@ -540,34 +540,46 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
         return;
     }
-    /* Every slot chained into the segment should be unchained by now: evict_unchain walked the segment's incoming
-       bitmap, and the drain has cleared the tags of the segment's own slots. A slot chained into it after that
-       bitmap was read -- the bit a chain into the segment set in a word evict_bucket had just cleared, or one the
-       scan had passed -- still names the segment, and its site's B points into code the ring is about to hand out
-       again: the writer fills that segment next, and the old address can come to lie in the middle of a block.
-       The tag is what tells: only a slot the scan never saw still names the segment. Unchain those here, with
-       every CPU stopped, before the writer is let in, with the same rewrite evict_unchain does. */
+    /* Every slot whose value names a block in the segment being taken back must go back to its stub
+       before the segment is handed back: the ring fills it next and the old address can come to
+       lie in the middle of a block. Two kinds are left here: a slot chained into the segment
+       after its bitmap was read (the bit a chain into the segment set in a word evict_bucket had
+       just cleared, or one the scan had passed) still carries the segment in its tag, and a slot
+       whose tag was cleared or named another segment while its value still points into this one
+       (the tag and the value disagree, which the bitmap and the tag alone would not catch). Both
+       go: the site's B back to its stub (the slot's value no longer names a live block), the
+       slot cleared, the tag removed and the page list unlinked. The loop reads every slot's value
+       as well as its tag, so a slot the bitmap or the tag missed is still taken out. */
     {
         const uint8_t mine = (uint8_t)(seg + 1u);
         uint32_t *words[256];
-        size_t nwords = 0, late = 0;
-        for (uint32_t idx = 0; idx < m->nslots; idx++) {
+        size_t nwords = 0, late = 0, untagged = 0;
+        const uint64_t seg_base = (uint64_t)(uintptr_t)(m->jit.base + (size_t)seg * m->jit.seg_words);
+        const uint64_t seg_end = seg_base + (uint64_t)m->jit.seg_words * 4;
+        const uint32_t limit = m->nslots < m->max_slots ? m->nslots : m->max_slots;
+        for (uint32_t idx = 0; idx < limit; idx++) {
             uint8_t tag = m->slot_tseg[idx];
-            if ((tag & ~HV_SLOT_PATCHED) != mine) continue;
-            int patched = tag & HV_SLOT_PATCHED;
+            int tagged = (tag & ~HV_SLOT_PATCHED) == mine;
+            uint64_t val = m->slots[idx];
+            int valued = val >= seg_base && val < seg_end;
+            if (!tagged && !valued) continue;
             uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
             uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
             uint32_t xpa = m->slot_xpa[idx];
-            hv_slot_target_remove(m, idx);
+            if (tag) hv_slot_target_remove(m, idx);
             m->slots[idx] = 0;
             if (xpa) hv_slot_xlist_unlink(m, idx);
+            if (valued && !tagged) untagged++;
             if (late++ < 4)
-                fprintf(stderr, "hengevm: eviction: slot %u was still chained into segment %u (tag %x, site %p, stub %p)\n",
-                        idx, seg, tag, (void *)site, (void *)stub);
-            if (patched && site && stub) {
+                fprintf(stderr, "hengevm: eviction: slot %u %s segment %u (tag %x, value %llx, site %p, stub %p)\n",
+                        idx, valued ? "still held a block in" : "was still chained into", seg, tag,
+                        (unsigned long long)val, (void *)site, (void *)stub);
+            if (site && stub) {
                 uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
-                hv_jit_write(&m->jit, site, &insn, 4);
-                words[nwords++] = site;
+                if (*site != insn) {
+                    hv_jit_write(&m->jit, site, &insn, 4);
+                    words[nwords++] = site;
+                }
                 if (cond) {
                     insn = *cond;
                     if (hv_branch_retarget(&insn, site - cond)) {
@@ -579,8 +591,8 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
             if (nwords + 2 > sizeof words / sizeof *words) hv_jit_finish_words(&m->jit, words, nwords), nwords = 0;
         }
         if (nwords) hv_jit_finish_words(&m->jit, words, nwords);
-        if (late) fprintf(stderr, "hengevm: eviction: %zu slots chained into segment %u after its bitmap was read: unchained\n",
-                          late, seg);
+        if (late) fprintf(stderr, "hengevm: eviction: %zu slots still named segment %u after its bitmap was read (%zu by value only): unchained\n",
+                          late, seg, untagged);
     }
     /* Done: the entries added to the segment since this eviction began (none while the ring keeps the writer out;
        the tests place code here to check it is kept) move to the front and are the next eviction's. */
@@ -592,14 +604,21 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         m->gen_checks = 1;
         hv_jit_poison(&m->jit, m->jit.base + (size_t)seg * m->jit.seg_words, m->jit.seg_words);
     }
-    /* The return tables again, before the segment is handed to the writer: a call in a block the guest ran
-       in the segment during the eviction (the code is still there, and the ring keeps the writer out) pushed
-       its return entry after the first visit cleared the tables, and its address is the host code after the
-       call, in this segment. Filled again, that address is another block's middle: a return that still finds
-       its tag would jump there. Nothing names the segment by now: every chain into it is undone and its slots
-       freed, and every CPU is parked. */
+    /* The return tables, the branch caches and the front caches again, before the segment is handed
+       to the writer: a call in a block the guest ran in the segment during the eviction (the code is
+       still there, and the ring keeps the writer out) pushed its return entry after the first visit
+       cleared the tables, and its address is the host code after the call, in this segment. Filled
+       again, that address is another block's middle: a return that still finds its tag would jump
+       there. Nothing names the segment by now: every chain into it is undone and its slots freed,
+       and every CPU is parked. The branch and front caches are emptied here too, for any entry a
+       CPU filled while the eviction ran. */
     for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i]) hv_ret_clear(m->cpus[i]);
+        if (m->cpus[i]) {
+            hv_ijc_reset(m->cpus[i], 0);
+            hv_ijc_reset(m->cpus[i], 1);
+            hv_ret_clear(m->cpus[i]);
+            memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+        }
     m->evict_state = 0;
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED);
     hv_jit_evict_done(&m->jit); /* the writer may have the segment from here; its filling comes next */

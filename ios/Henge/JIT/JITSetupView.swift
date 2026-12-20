@@ -51,7 +51,8 @@ struct JITSetupFlow: View {
             // titles' blur (see `JITStatusOverlay`).
             JITStatusOverlay(busy: jit.busy,
                              title: jit.status ?? "Enabling JIT…",
-                             subtext: "The screen may hold still while the debugger attaches.")
+                             subtext: jit.detail,
+                             done: jit.done)
         }
         // A soft entry, gated by Reduce Motion: the page behind the walkthrough bands
         // if a spring overshoots after the blur.

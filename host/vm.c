@@ -208,21 +208,83 @@ static int parse_uuid(const char *s, uint8_t out[16]) {
    fetching one): say where, and which direct branches in translated code lead
    there, for a crash report cannot. */
 static struct sigaction prior_ill, prior_bus, prior_segv;
+
+/* Where a host address is in the machine's RAM, for the crash handler: "ram 1
+   +1a0 (pa ...)" or "not in ram". */
+static const char *host_where(uint64_t p, char *buf, size_t n) {
+    for (int r = 0; r < m.nram; r++) {
+        uint64_t base = (uint64_t)(uintptr_t)m.ram[r].host;
+        if (p >= base && p - base < m.ram[r].size) {
+            snprintf(buf, n, "ram %d +%llx (pa %llx)", r, (unsigned long long)(p - base),
+                     (unsigned long long)(m.ram[r].pa + (p - base)));
+            return buf;
+        }
+    }
+    snprintf(buf, n, "not in ram");
+    return buf;
+}
+
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
     uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
+    {
+        uint32_t esr = uc->uc_mcontext->__es.__esr;
+        uint64_t far = uc->uc_mcontext->__es.__far;
+        unsigned ec = (esr >> 26) & 0x3f, fsc = esr & 0x3f;
+        const char *what = ec == 0x20 ? "instruction abort, lower EL" : ec == 0x21 ? "instruction abort, same EL" :
+                           ec == 0x24 ? "data abort, lower EL" : ec == 0x25 ? "data abort, same EL" :
+                           ec == 0x22 ? "PC alignment" : ec == 0x26 ? "alignment" :
+                           ec == 0x2f ? "SError" : ec == 0x3c ? "BRK" : "other";
+        fprintf(stderr, "  exception: esr %08x (EC %x: %s, %s %x%s), far %llx, si_code %d\n", esr, ec, what,
+                (ec == 0x20 || ec == 0x21) ? "IFSC" : "DFSC", fsc,
+                (ec == 0x24 || ec == 0x25) ? ((esr >> 6) & 1 ? ", write" : ", read") : "",
+                (unsigned long long)far, (int)info->si_code);
+    }
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
                 (unsigned long long)m.stats.block_flushes, (unsigned long long)m.stats.evictions, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
         for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
-        fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
         {
-            int ci = -1;
+            char w1[64], w2[64], w3[64], w4[64], w5[64];
+            fprintf(stderr, "sp=%llx ram %llx size %llx (addr is %s; pc is %s; x6 %s; x7 %s; x15 %s)\n",
+                    (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram,
+                    (unsigned long long)board.ram_size,
+                    host_where((uint64_t)(uintptr_t)info->si_addr, w1, sizeof w1), host_where(pc, w2, sizeof w2),
+                    host_where(uc->uc_mcontext->__ss.__x[6], w3, sizeof w3),
+                    host_where(uc->uc_mcontext->__ss.__x[7], w4, sizeof w4),
+                    host_where(uc->uc_mcontext->__ss.__x[15], w5, sizeof w5));
+            fprintf(stderr, "  ram regions:");
+            for (int r = 0; r < m.nram; r++)
+                fprintf(stderr, " [%d] pa %llx size %llx host %llx", r, (unsigned long long)m.ram[r].pa,
+                        (unsigned long long)m.ram[r].size, (unsigned long long)(uintptr_t)m.ram[r].host);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "jit: evict seg %u state %d, ring %u x %zu words (%llu bytes), used %zu end %zu wrapped %d fill seg %u, seq %u moved %llu, blocks %d\n",
+                m.evict_seg, m.evict_state, m.jit.nseg, m.jit.seg_words,
+                (unsigned long long)((uint64_t)m.jit.seg_words * m.jit.nseg * 4), m.jit.used, m.jit.end,
+                m.jit.wrapped, m.jit.fill_seg, m.jit.evict_seq, (unsigned long long)m.jit.evict_moved, m.nblocks);
+        fprintf(stderr, "  eviction: scan %u/%u done %d, list %u/%u, slots %u/%u, resume %llu; pc is seg %u",
+                m.evict_scan_at, m.evict_scan_words, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
+                m.evict_slots_at, m.evict_slots_n, (unsigned long long)m.evict_resume_at,
+                hv_jit_seg_of(&m, (const uint32_t *)(uintptr_t)pc));
+        if (in_rx && m.jit.seg_words) {
+            uint64_t segb = (uint64_t)m.jit.seg_words * 4, off = pc - rx;
+            fprintf(stderr, " (offset +%llx, chunk %llu +%llx)", (unsigned long long)(off % segb),
+                    (unsigned long long)((off % segb) >> 20), (unsigned long long)((off % segb) & 0xfffff));
+        }
+        fprintf(stderr, "\n  ring slots (slot:segment/epoch/used):");
+        for (uint32_t k = 0; k < m.jit.nseg && k < HV_JIT_MAX_SEGS; k++) {
+            uint32_t s2 = m.jit.seg_map[k];
+            fprintf(stderr, " %u:%u/%u/%u", k, s2, m.jit.seg_epoch[s2], m.jit.seg_used[s2]);
+        }
+        fprintf(stderr, "\n");
+        int ci = -1;
+        {
             uint64_t x6 = uc->uc_mcontext->__ss.__x[6], x7 = uc->uc_mcontext->__ss.__x[7],
                      x28 = uc->uc_mcontext->__ss.__x[28];
             for (int i = 0; i < ncpus && i < HV_MAX_CPUS; i++)
@@ -232,49 +294,101 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 /* x7 is the slot base put_tlb_slot computed: its entry is HV_CPU_TLB past it,
                    in the layout in force when the block was made (table-major adds the table to x7). */
                 uint64_t off = x7 >= x28 ? x7 - x28 : ~0ull;
-                if (off != ~0ull && off <= sizeof(HvCpu) - HV_CPU_TLB - sizeof(HvTlbEntry)) {
-                    int tables = hv_tlb_tmajor ? 1 : 3;
-                    fprintf(stderr, "tlb entry at +%llx (cpu %d, x7 slot base +%llx, %s):",
-                            (unsigned long long)(off + HV_CPU_TLB), ci, (unsigned long long)off,
-                            hv_tlb_tmajor ? "table-major, the table x7 names" : "slot-major, table 0");
-                    for (int t = 0; t < tables; t++) {
-                        if (off + HV_CPU_TLB + (uint64_t)(t + 1) * sizeof(HvTlbEntry) > sizeof(HvCpu)) break;
-                        const HvTlbEntry *e = (const HvTlbEntry *)(uintptr_t)(x7 + HV_CPU_TLB + (uint64_t)t * sizeof(HvTlbEntry));
-                        fprintf(stderr, " [read %llx write %llx exec %llx addend %llx]",
+                uint64_t tlbsz = (uint64_t)HV_TLB_SIZE * 32u * 4u;
+                if (off != ~0ull && off < tlbsz) {
+                    if (hv_tlb_tmajor) {
+                        uint32_t table = (uint32_t)(off / ((uint64_t)HV_TLB_SIZE * 32u));
+                        uint32_t slot = (uint32_t)((off % ((uint64_t)HV_TLB_SIZE * 32u)) / 32u);
+                        const HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
+                        fprintf(stderr, "tlb entry at +%llx (cpu %d, table %u slot %u, table-major): read %llx write %llx exec %llx addend %llx\n",
+                                (unsigned long long)(off + HV_CPU_TLB), ci, table, slot,
                                 (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
                                 (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend);
+                    } else {
+                        uint32_t slot = (uint32_t)(off / 128u);
+                        fprintf(stderr, "tlb entry at +%llx (cpu %d, slot %u, slot-major):", (unsigned long long)(off + HV_CPU_TLB), ci, slot);
+                        for (int t = 0; t < 3; t++) {
+                            const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
+                            fprintf(stderr, " [table %d read %llx write %llx exec %llx addend %llx]", t,
+                                    (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
+                                    (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend);
+                        }
+                        fprintf(stderr, "\n");
                     }
-                    fprintf(stderr, "\n");
                 }
-                /* The slot the guest VA in x6 (the load's base, ldr x0, [x6, x15]) indexes,
-                   in every table, and where each addend would put it: the tag and addend of the
-                   entry the inline check passed must name the same page and a host address in RAM. */
+                /* The TLB entry, if any, whose guest VA + addend is the fault address (or the page of it):
+                   a data fault inside the translated range can be a stale or wrong addend. */
+                {
+                    uint64_t want = (uint64_t)(uintptr_t)info->si_addr, wp = want & ~(uint64_t)0x3fffu;
+                    char wb[64];
+                    int shown = 0;
+                    for (int t = 0; t < 3 && shown < 4; t++)
+                        for (uint32_t slot = 0; slot < HV_TLB_SIZE && shown < 4; slot++) {
+                            const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
+                            uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+                            if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
+                            uint64_t va = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : wt != HV_TLB_INVALID ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
+                            uint64_t host = va + (uint64_t)e->addend;
+                            if (host != want && !(host >= wp && host < wp + 0x4000)) continue;
+                            fprintf(stderr, "  addr is mapped by tlb table %d slot %u: va %llx host %llx %s; read %llx write %llx exec %llx addend %llx\n",
+                                    t, slot, (unsigned long long)va, (unsigned long long)host, host_where(host, wb, sizeof wb),
+                                    (unsigned long long)rt, (unsigned long long)wt, (unsigned long long)xt,
+                                    (unsigned long long)(uint64_t)e->addend);
+                            shown++;
+                        }
+                }
+                /* The slot the guest VA in x6 would index (x6 is host scratch: it is an address only
+                   when the faulting instruction is an inline TLB check's compare), in every table, and
+                   where each addend would put it. */
                 uint32_t slot = (uint32_t)((x6 >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1));
-                fprintf(stderr, "tlb slot %u for va %llx (cpu %d, x6):\n", slot, (unsigned long long)x6, ci);
+                fprintf(stderr, "if x6 is the access address: tlb slot %u for va %llx (cpu %d):\n", slot, (unsigned long long)x6, ci);
                 for (int t = 0; t < 3; t++) {
                     const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
                     uint64_t host = x6 + (uint64_t)e->addend;
-                    int region = -1;
-                    uint64_t roff = 0;
-                    for (int r = 0; r < m.nram; r++) {
-                        const HvRam *ram = &m.ram[r];
-                        uint64_t base = (uint64_t)(uintptr_t)ram->host;
-                        if (host >= base && host - base < ram->size) { region = r; roff = host - base; break; }
-                    }
-                    fprintf(stderr, "  table %d: read %llx write %llx exec %llx addend %llx; x6+addend %llx ",
+                    char wb[64];
+                    fprintf(stderr, "  table %d: read %llx write %llx exec %llx addend %llx; x6+addend %llx %s\n",
                             t, (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
                             (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend,
-                            (unsigned long long)host);
-                    if (region >= 0)
-                        fprintf(stderr, "is ram %d at +%llx (pa %llx)\n", region, (unsigned long long)roff,
-                                (unsigned long long)(m.ram[region].pa + roff));
-                    else
-                        fprintf(stderr, "is not in any ram\n");
+                            (unsigned long long)host, host_where(host, wb, sizeof wb));
+                }
+                /* Which return-table and branch-cache entries still name code in pc's page. */
+                {
+                    uint64_t pg = pc & ~(uint64_t)0x3fffull;
+                    int rshown = 0, ishown = 0;
+                    for (int t = 0; t < HV_IJC_TABLES && rshown < 4; t++) {
+                        const uint64_t *tab = (const uint64_t *)cpu->ret_tab[t];
+                        for (size_t k = 0; k < ((size_t)1 << HV_RET_BITS) && rshown < 4; k++) {
+                            uint64_t host = tab[k * 2 + 1];
+                            if (host < pg || host >= pg + 0x4000) continue;
+                            fprintf(stderr, "  return table %d entry %zu holds rx+%llx (tag %llx, salt now %llx)\n",
+                                    t, k, (unsigned long long)(host - rx), (unsigned long long)tab[k * 2],
+                                    (unsigned long long)cpu->ret_salt[t & 1]);
+                            rshown++;
+                        }
+                    }
+                    if (cpu->pc_state && cpu->pc_state->ijc) {
+                        for (int t = 0; t < HV_IJC_TABLES && ishown < 8; t++) {
+                            const uint64_t *tab = (const uint64_t *)(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
+                            for (size_t i = 0; i < HV_IJC_TABLE_BYTES / 8 && ishown < 8; i += 4) {
+                                for (int w = 0; w < 2 && ishown < 8; w++) {
+                                    uint64_t tag = tab[i + w * 2], host = tab[i + w * 2 + 1];
+                                    if (!tag || host < pg || host >= pg + 0x4000) continue;
+                                    fprintf(stderr, "  ijc table %d set %zu way %d holds rx+%llx (tag %llx, salt now %llx)\n",
+                                            t, i / 4, w, (unsigned long long)(host - rx), (unsigned long long)tag,
+                                            (unsigned long long)cpu->ijc_salt[(t & 1)]);
+                                    ishown++;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         for (int i = 0; i < ncpus; i++)
-            fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx\n", i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site);
+            fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx last stub %llx helper ret %llx refill ret %llx\n",
+                    i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site,
+                    (unsigned long long)cpus[i].last_stub, (unsigned long long)cpus[i].helper_ret,
+                    (unsigned long long)cpus[i].refill_ret);
         { /* Which translated block owns the code it is running (its slow path may run past its end). */
             HvBlock *blk = hv_block_at(&m, (uint32_t *)(uintptr_t)pc);
             if (blk) fprintf(stderr, "  owning block: va %llx flags %x, %u insns, gen %u, code at rx+%llx, pc is rx%+lld into it\n",
@@ -330,23 +444,46 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 fprintf(stderr, "\n");
             }
             if (!found) fprintf(stderr, "  no direct branch in %llu MB of code leads there\n", (unsigned long long)(used >> 20));
-            /* Which slot or cache entry holds it? */
-            for (uint32_t k = 0; k < m.max_slots; k++)
-                if (m.slots && m.slots[k] == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
+            /* Which slot holds it, or names code in its chunk or its page? */
+            {
+                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
+                uint64_t chunk = pc & ~(uint64_t)0xfffffull, page = pc & ~(uint64_t)0x3fffull;
+                int same = 0, near = 0;
+                for (uint32_t k = 0; m.slots && k < lim; k++) {
+                    uint64_t v = m.slots[k];
+                    if (!v) continue;
+                    if (v == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
+                    if (near < 8 && v >= chunk && v < chunk + 0x100000) {
+                        const uint32_t *ss = hv_slot_dec(&m, m.slot_site[k]), *st = hv_slot_dec(&m, m.slot_stub[k]);
+                        fprintf(stderr, "  chain slot %u names rx+%llx%s (tseg %x, site rx%+lld, stub rx%+lld, xa %llx)\n", k,
+                                (unsigned long long)(v - rx), v >= page && v < page + 0x4000 ? ", same page" : "",
+                                m.slot_tseg[k],
+                                ss ? (long long)((intptr_t)ss - (intptr_t)rx) : -1,
+                                st ? (long long)((intptr_t)st - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
+                        near++;
+                    }
+                    if (v >= page && v < page + 0x4000) same++;
+                }
+                if (same) fprintf(stderr, "  %d slot(s) name code in pc's page\n", same);
+            }
             /* And which names what x15 holds: the chain thunk enters the code a slot names with x15 that address,
                so a slot that still names a block of a segment taken back and filled again leads into another
                block's middle (its first word is then no block entry). */
             {
+                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
                 uint64_t landing = uc->uc_mcontext->__ss.__x[15];
-                if (m.slots && landing && landing != pc && landing >= rx && landing < rx + size)
-                    for (uint32_t k = 0; k < m.max_slots; k++)
+                if (m.slots && landing && landing != pc && landing >= rx && landing < rx + size) {
+                    int shown = 0;
+                    for (uint32_t k = 0; k < lim && shown < 8; k++)
                         if (m.slots[k] == landing) {
                             const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
                             fprintf(stderr, "  chain slot %u holds x15 (%llx): tseg %x, site rx%+lld, stub rx%+lld, xa %llx\n", k,
                                     (unsigned long long)landing, m.slot_tseg[k],
                                     site ? (long long)((intptr_t)site - (intptr_t)rx) : -1,
                                     stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
+                            shown++;
                         }
+                }
             }
         }
         fflush(stderr);

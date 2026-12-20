@@ -289,18 +289,25 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 // As the title pins, the version and commit blur out with it, so neither stands
-                // beside the pinned title on its own. When the page overscrolls and the title
-                // scales up, they scale up with it. A tap only answers while it is still read.
-                .scaleEffect(max(1, titleScale), anchor: .leading)
+                // beside the pinned title on its own. A tap only answers while it is still read.
                 .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
                 .opacity(1 - titleCollapsed)
                 .allowsHitTesting(titleCollapsed < 0.5)
                 .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
             }
             JITBadge(ready: jitReady)
-                .scaleEffect(max(1, titleScale), anchor: .leading)
                 .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
                 .opacity(1 - titleCollapsed)
+        }
+        // Pulled down past its top, the whole header scales as one piece, anchored at its
+        // bottom: the title, the version and the JIT badge grow upward together, so the version
+        // never ends up under the title growing on its own by its own top edge. The root scales
+        // the title it draws from the same anchor; this height is what lifts it there.
+        .scaleEffect(max(1, titleScale), anchor: .bottomLeading)
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: DeskTitleBlockKey.self, value: ["macs": geo.size.height])
+            }
         }
         .padding(.leading, 8)
         .frame(maxWidth: .infinity, alignment: .leading)

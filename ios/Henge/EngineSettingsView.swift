@@ -14,7 +14,7 @@ struct EngineSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle("Engine settings")
+                DeskSubtitle("Engine settings", key: "engine")
                 ForEach(EngineTuning.knobSections) { section in
                     DeskHeading(section.title, symbol: section.symbol)
                     VStack(spacing: 0) {
@@ -48,6 +48,7 @@ struct EngineSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
+        .coordinateSpace(name: "page scroll")
         .deskPage()
         .deskClearBar()
     }

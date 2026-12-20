@@ -61,7 +61,7 @@ struct RootView: View {
     @State private var zoomOut = false
     /// The preview's own bounce: it gives inward (1 → 0.93 → 1, inside the hero's frame),
     /// never over 1 — the bounce scales inside, not outside. The give is a straight 0.3 s
-    /// (no ease); the rise back takes the zoom's sharp ease over 0.7 s. A start gives
+    /// (no ease); the rise back takes the zoom's sharp ease over 0.3 s. A start gives
     /// first and the zoom picks up from the bottom of it, the rise back running with the
     /// scale up; a close gives after the zoom has shrunk home. 1 at rest.
     @State private var zoomBounce: Double = 1
@@ -101,9 +101,18 @@ struct RootView: View {
     /// The width of the page's title as drawn (large, unscaled): its centre is where the title
     /// settles once pinned, so the title can be centred without guessing its width.
     @State private var titleSize: CGSize = .zero
+    /// The height of each page's header around its title (the title alone on Install and
+    /// Settings, the title with its version and JIT badge on Home): the title grows upward
+    /// from that header's bottom while the page overscrolls, so the root lifts the title it
+    /// draws to the same anchor the page scales its header with.
+    @State private var titleBlock: [String: CGFloat] = [:]
     /// The title's own opacity: 1 standing, 0 fully gone. A tab switch fades the old title out
     /// completely before the new page's title appears, never both at once.
     @State private var titleOpacity: Double = 1
+    /// The words the root draws for the page's title. Changed outside the arrival's animation,
+    /// while the title is at opacity 0, so the swap is never a crossfade of the old and new
+    /// strings: inside `withAnimation`, SwiftUI drew both titles over each other for a frame.
+    @State private var shownTitle = "Henge"
     /// Whether the page has scrolled past the pin threshold: false at rest, true once past
     /// `Desk.titlePinFraction` of its collapse travel. Eased from one state to the other — the
     /// title does not follow the scroll point by point.
@@ -130,6 +139,10 @@ struct RootView: View {
                     ZStack(alignment: .top) {
                         pages
                         scrollEdge
+                        // The preview flies above the page but under the tab pill and the
+                        // page title: they leave upward out of the view as it grows, never
+                        // covered by it.
+                        bootZoomOverlay
                         pageTitle
                         tabBar
                             // Two points down: the bar's top line sits level with the
@@ -154,8 +167,9 @@ struct RootView: View {
                     // pinned title is readable over content scrolling under it.
                     pages
                         .overlay(alignment: .top) { topEdge }
-                        .overlay(alignment: .top) { pageTitle }
                         .overlay(alignment: .bottom) { bottomEdge }
+                        .overlay { bootZoomOverlay }
+                        .overlay(alignment: .top) { pageTitle }
                         .safeAreaInset(edge: .bottom, spacing: 0) {
                             tabBar.padding(.bottom, 4)
                         }
@@ -182,8 +196,8 @@ struct RootView: View {
             // the titles' blur (see `JITStatusOverlay`).
             JITStatusOverlay(busy: jit.busy,
                              title: jit.status ?? "Enabling JIT…",
-                             subtext: "The screen may hold still while the debugger attaches.")
-            bootZoomOverlay
+                             subtext: jit.detail,
+                             done: jit.done)
             if let running {
                 SessionView(mac: running) { closeSession() }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
@@ -219,11 +233,17 @@ struct RootView: View {
         }
         .onPreferenceChange(DeskPageTitleKey.self) { info in
             pageInfo = info
+            // A title that changes while its page is on (Install's "Installing") swaps the
+            // same way: outside any animation, in one piece.
+            if let title = info[pageKey]?.title, title != shownTitle { shownTitle = title }
             let offset = info[pageKey]?.offset ?? 0
             let pin = offset >= Desk.titleCollapse * Desk.titlePinFraction
             if pin != titlePinned {
-                withAnimation(reduceMotion ? nil : DeskMotion.glide) { titlePinned = pin }
+                withAnimation(reduceMotion ? nil : DeskMotion.pin) { titlePinned = pin }
             }
+        }
+        .onPreferenceChange(DeskTitleBlockKey.self) { block in
+            titleBlock = block
         }
         .onPreferenceChange(PreviewFrameKey.self) { frames in
             // Where the hero's pictures sit: the start's flying copy leaves from exactly
@@ -305,8 +325,9 @@ struct RootView: View {
         // landed a hair off it, and the page's own scroll rode the scale for a jiggle.
         .opacity(pageHidden ? 0 : 1)
         .scaleEffect(pageScaled ? 0.96 : 1, anchor: .bottom)
-        // The Home page blurs the version and JIT badge out as the title pins, and scales them
-        // up with it while the page overscrolls, so they never stand independent of the title.
+        // The Home page blurs the version and JIT badge out as the title pins, and scales its
+        // whole header — title, version and badge — up as one while the page overscrolls, so
+        // nothing stands independent of the title.
         .environment(\.deskTitleCollapsed, titleCollapse)
         .environment(\.deskTitleScale, titleScale)
     }
@@ -356,24 +377,24 @@ struct RootView: View {
             // it held down come back under the picture, and the page re-lays unseen.
             running = nil
             sessionDown = false
-            // The zoom shrinks home over 0.7 s, on the sharp ease, with the page fading
+            // The zoom shrinks home over 0.32 s, on the sharp ease, with the page fading
             // in behind.
             withAnimation(reduceMotion ? nil : DeskMotion.zoom) {
                 zoomOut = false
                 pageHidden = false
             }
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            try? await Task.sleep(nanoseconds: 320_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The close's bounce: the preview gives inward over a straight 0.3 s to 93%,
             // then the scale up carries it back to full on the zoom's own sharp ease over
-            // 0.7 s — inside the hero's frame, never shrunk to nothing — and then the
+            // 0.3 s — inside the hero's frame, never shrunk to nothing — and then the
             // overlay clears, the hero picture taking its place at the same size the frame
             // after.
             withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.93 }
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard bootZoom?.id == mac.id else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard bootZoom?.id == mac.id else { return }
             bootZoom = nil
             zoomOut = false
@@ -410,10 +431,10 @@ struct RootView: View {
         // The copy takes the hero's place in the same frame it is asked for, at the hero's
         // own size — no jump — then gives inward: a straight 0.3 s carries it down to 93%
         // inside the hero's frame, and the zoom picks up from the bottom of it — the
-        // bounce's rise to full (0.7 s) runs with the start of the scale up (0.7 s, the
-        // sharp ease: slow for its first 0.28 s, quick through the middle and slow to its
-        // end), while the page fades out and settles smaller behind. The bounce is one
-        // second in all (0.3 + 0.7); one movement start to finish, with no pause at 93%
+        // bounce's rise to full (0.32 s) runs with the start of the scale up (0.32 s, the
+        // sharp ease: slow for its first 0.13 s, quick through the middle and slow to its
+        // end), while the page fades out and settles smaller behind. The bounce is 0.62 s
+        // in all (0.3 + 0.32); one movement start to finish, with no pause at 93%
         // and none at full size.
         zoomBounce = 1
         bootZoom = mac
@@ -426,17 +447,17 @@ struct RootView: View {
             // The zoom's own curve, carried by the flip itself: the zoom's position,
             // scale and corners ride this transaction, and the animatable modifiers that
             // draw the scale and corners carry the same curve on their own changes too
-            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes 0.7 s.
+            // (`BootZoom`, `BootZoomScreenCorner`) — the scale up takes 0.32 s.
             withAnimation(reduceMotion ? nil : DeskMotion.zoom) { zoomOut = true }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
             withAnimation(reduceMotion ? nil : DeskMotion.zoom.delay(0.08)) {
                 pageHidden = true
                 pageScaled = true
             }
-            // The zoom (0.7 s) and the page's fade behind it (80 ms later): the flight is
-            // landed, the black it fades into is on screen, and the session can open
+            // The zoom (0.32 s) and the page's fade behind it (80 ms later): the flight
+            // is landed, the black it fades into is on screen, and the session can open
             // under it unseen.
-            try? await Task.sleep(nanoseconds: 780_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             guard bootZoom?.id == mac.id else { return }
             // The black the picture faded into is on screen: the session opens under it,
             // and the copy leaves only once the session has drawn its own black, so no
@@ -529,7 +550,7 @@ struct RootView: View {
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
                 // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over 0.7 s.
+                // scale and the corner all ride this one curve over 0.32 s.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself
                 // out inside the zoom. Reduce Motion drops the run.
                 .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
@@ -616,6 +637,7 @@ struct RootView: View {
             return
         }
         guard !reduceMotion else {
+            if let title = pageInfo[pageKey(for: new)]?.title { shownTitle = title }
             pageOn = new
             pageLeaving = false
             titleOpacity = 1
@@ -638,6 +660,10 @@ struct RootView: View {
             // back at rest before it fades in, while the title is still at opacity 0, so the
             // pin is dropped without animation and no move shows as the title appears.
             titlePinned = false
+            // The title's words swap now, while it is still at opacity 0 and outside the
+            // arrival's animation, so the change is never animated and no frame shows both
+            // titles — the page's settle and the new title's fade then run together.
+            if let title = pageInfo[pageKey(for: new)]?.title { shownTitle = title }
             withAnimation(DeskMotion.arrive) {
                 pageOn = new
                 pageLeaving = false
@@ -678,40 +704,44 @@ struct RootView: View {
         titlePinned ? 1 : 0
     }
 
-    /// The title's own scale: the pinned or resting scale (`titlePinnedScale` or 1), with the
-    /// overscroll's slight growth on top while the page is dragged down past its top.
+    /// The title's own scale: `Desk.titleScale`, the pinned or resting scale, with the
+    /// overscroll's growth spread across a long pull while the page is dragged down past
+    /// its top.
     private var titleScale: CGFloat {
-        let base = titlePinned ? Desk.titlePinnedScale : 1
-        let raw = titleScroll
-        return raw < 0
-            ? min(1 - (1 - Desk.titlePinnedScale) * raw, Desk.titleOverscrollScale)
-            : base
+        Desk.titleScale(pinned: titlePinned, offset: pageInfo[pageKey]?.offset ?? 0)
     }
 
     /// The page's title at the top of the screen: it holds its large rest state until the page has
     /// scrolled half its collapse travel, then eases to its pinned state — 10 points below the
     /// tabs on iPad, 10 below the safe area on iPhone, shrunk to 49% and centred — and stays
     /// there. It never follows the scroll point by point; only the overscroll still carries it
-    /// down with the page and grows it slightly. The tab page's own title is only a placeholder
-    /// (`DeskTitlePlaceholder`); this is the copy drawn over everything the page scrolls under,
-    /// and under the tab bar.
+    /// down with the page and grows it slightly, grown upward from the header's bottom (the same
+    /// anchor the page scales its whole header with, so it stays on the version and JIT badge
+    /// beside it). The tab page's own title is only a placeholder (`DeskTitlePlaceholder`); this
+    /// is the copy drawn over everything the page scrolls under, and under the tab bar.
     private var pageTitle: some View {
-        let info = pageInfo[pageKey] ?? DeskPageTitleState()
         let raw = titleScroll
         let overscroll = min(raw, 0)
         let centered: CGFloat = titlePinned ? 1 : 0
         let scale = titleScale
+        // The page's whole header — the title alone on Install and Settings, the title with
+        // its version and JIT badge on Home — so the overscroll's growth rises from the
+        // header's bottom, the anchor the page scales that header with; anchored at the
+        // title's own top, it grew down over the version beside it.
+        let block = titleBlock[pageKey] ?? titleSize.height
+        let lift = raw < 0 ? block * (scale - 1) : 0
         let top = Desk.pageTop - Desk.titleCollapse * (titlePinned ? 1 : 0)
-            - Desk.titleCollapse * overscroll
+            - Desk.titleCollapse * overscroll - lift
         return GeometryReader { geo in
             let column = min(geo.size.width, 680)
             let leading = (geo.size.width - column) / 2 + 24
             let middle = (geo.size.width - titleSize.width * scale) / 2
             let x = leading + (middle - leading) * centered
-            Text(info.title)
+            Text(shownTitle)
                 .font(.system(.largeTitle, design: .rounded, weight: .bold))
                 .foregroundStyle(Desk.text)
                 .lineLimit(1)
+                .contentTransition(.identity)
                 .fixedSize()
                 .background {
                     GeometryReader { proxy in
@@ -725,7 +755,10 @@ struct RootView: View {
             if size.width > 0 { titleSize = size }
         }
         .blur(radius: reduceMotion ? 0 : 12 * (1 - titleOpacity))
-        .opacity((pageHidden || edgeCovered) ? 0 : titleOpacity)
+        // The preview flies under the title; while it takes the screen the title leaves
+        // upward out of the view with the pill, staying readable over it on the way.
+        .opacity((edgeCovered || (pageHidden && !zoomOut)) ? 0 : titleOpacity)
+        .offset(y: zoomOut ? -Desk.zoomHide : 0)
         .allowsHitTesting(false)
     }
 
@@ -814,7 +847,11 @@ struct RootView: View {
         TabPill(tab: $tab, reselect: { popToRoot[$0, default: 0] += 1 },
                 accent: accentBlend?.accent, accentLight: accentBlend?.accentLight)
             .padding(.horizontal, 16)
-            .opacity(pageHidden ? 0 : 1)
+            // While the preview takes the screen the pill leaves upward out of the view —
+            // the zoom draws under it, never over it — fully opaque on the way up; once the
+            // session is up (`pageHidden`), it is simply gone.
+            .offset(y: zoomOut ? -Desk.zoomHide : 0)
+            .opacity((pageHidden && !zoomOut) ? 0 : 1)
             .allowsHitTesting(!pageHidden)
             .accessibilityHidden(pageHidden)
     }
@@ -906,7 +943,7 @@ private struct BootZoom: ViewModifier, Animatable {
             .scaleEffect(scale)
             // The flight's own curve, on the modifiers that draw it: the scale and the
             // corner are this modifier's animatable data, and the change is animated here
-            // too, so the flight eases over 0.7 s whichever way the state flip arrives —
+            // too, so the flight eases over 0.32 s whichever way the state flip arrives —
             // an update without a transaction cannot leave it travelling straight and
             // snapping home. Reduce Motion drops the run.
             .animation(reduceMotion ? nil : DeskMotion.zoom, value: t == 1)
@@ -934,7 +971,7 @@ private struct BootZoomScreenCorner: ViewModifier, Animatable {
                                         style: .continuous))
             // The same curve the frame's own clip rides (`BootZoom`), attached to the
             // clip it draws, so the screen's corner eases with the rest of the flight over
-            // 0.7 s. Reduce Motion drops the run.
+            // 0.32 s. Reduce Motion drops the run.
             .animation(reduceMotion ? nil : DeskMotion.zoom, value: t == 1)
     }
 }

@@ -495,6 +495,45 @@ static int test_evict_late_chain(void) {
     return bad;
 }
 
+/* A slot whose value still points into the segment being taken back while its tag does not name
+   it at all (cleared, or another segment's) is not seen by the bitmap or the tag: the drain looks
+   at every slot's value too, and takes those out before the writer fills the segment again. */
+static int test_evict_untagged(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit */
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        /* Segment 0 is the one the first eviction takes back. Two exits of blocks in segment 1
+           point into it: one with no tag, one tagged for segment 2. Each has its B patched. */
+        uint32_t *target[2] = {m.jit.base + 4, m.jit.base + 8};
+        uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
+        const uint8_t tags[2] = {0, 3};
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t *s = site + 8 * k, *b = stub + 8 * k;
+            uint32_t branch = 0x14000000u | (uint32_t)((target[k] - s) & 0x3ffffff);
+            hv_jit_write(&m.jit, s, &branch, 4);
+            m.slots[k] = (uint64_t)(uintptr_t)target[k];
+            m.slot_site[k] = hv_slot_enc(&m, s);
+            m.slot_stub[k] = hv_slot_enc(&m, b);
+            m.slot_tseg[k] = tags[k];
+        }
+        m.nslots = 2;
+        hv_evict_blocks(&m);
+        bad |= m.evict_state != 0;
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t *s = site + 8 * k, *b = stub + 8 * k;
+            uint32_t back = 0x14000000u | (uint32_t)((b - s) & 0x3ffffff);
+            bad |= m.slots[k] != 0 || m.slot_tseg[k] != 0 || m.jit.base[s - m.jit.base] != back;
+        }
+    }
+    hv_machine_free(&m);
+    printf("an exit whose slot's tag lost the segment is unchained by its value: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* A call in a block the guest still runs in the segment being evicted pushes its return entry after the
    eviction's first visit cleared the tables. Its address is the host code after the call, in that segment,
    which the writer fills again next: a return that still finds its tag would jump into another block's middle.
@@ -551,7 +590,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_late_chain() + test_evict_return() + test_replayed_chain() +
+                 test_evict_uses() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {

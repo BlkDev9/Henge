@@ -405,7 +405,7 @@ private struct KeyboardSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                DeskSubtitle("Keyboard")
+                DeskSubtitle("Keyboard", key: "keyboard")
                 // The gap every other page keeps between its title and its first card:
                 // the heading's own 18 above and 12 below, standing in this zero-spacing
                 // stack — the same as every section heading in the app. Without it the
@@ -451,6 +451,7 @@ private struct KeyboardSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
+        .coordinateSpace(name: "page scroll")
         .deskPage()
         .deskClearBar()
     }
