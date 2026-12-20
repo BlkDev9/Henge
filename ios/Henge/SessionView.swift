@@ -1586,7 +1586,10 @@ struct SessionView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    DeskSubtitle("Details", key: "details", travel: 8)
+                    // The pinned title sits on the one line every title pins on, not a
+                    // fixed travel above its rest place: the bar over this page is the
+                    // system's, and its height is whatever iPadOS draws.
+                    DeskSubtitle("Details", key: "details", pinTo: Desk.titlePinnedTop)
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {

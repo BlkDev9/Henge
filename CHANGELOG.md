@@ -31,6 +31,15 @@ Every change keeps its original author in the git history.
   the next log names it. The walk cache's first real run makes `HV_WC_CHECK=1` meaningful
   for the first time too, and one boot with `HV_WC=0` would exclude it outright.
 
+### The Details page's pinned title pins on the line every other title pins on
+- A `DeskSubtitle` title pins a fixed travel above its own rest place, which sits under
+  its page's bar — and the Details page's bar is the system's, its height whatever
+  iPadOS draws, so the pinned title landed wherever that bar put it, lower than the
+  pinned titles everywhere else. A title can now pin on an absolute line
+  (`Desk.titlePinnedTop`, `pageTop` less the collapse travel) instead: the Details sheet
+  passes it, and its pinned place no longer depends on the bar's height
+  (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+
 ### The scroll-edge gradient no longer draws over a pinned page title
 - The scroll edge sits above the pages (root chrome, so no page scale can move it), but
   the pages draw their own titles in the scroll — so once a title pinned under the pill,
