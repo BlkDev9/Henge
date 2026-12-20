@@ -453,8 +453,7 @@ static int test_evict_uses(void) {
         bad |= p != m.jit.base + 3 * seg || m.jit.fill_seg != 3;
         /* What runs in the segment being filled now (3, after the reservation above) is not what keeps it;
            what runs in one kept (0) marks it used. */
-        bad |= m.jit.seg_used[3] != m.jit.evict_seq;   /* when it was taken back */
-        m.jit.seg_used[3] = 0;
+        bad |= m.jit.seg_used[3] != 0;   /* never taken back, and the one being filled: not marked */
         hv_jit_use(&m.jit, m.jit.base + 3 * seg + 8);
         bad |= m.jit.seg_used[3] != 0;
         hv_jit_use(&m.jit, m.jit.base + 0);

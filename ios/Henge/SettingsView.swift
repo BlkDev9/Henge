@@ -98,10 +98,11 @@ struct SettingsView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        // The title is the page's first row, as on the Home and Install pages, so it
-                        // scrolls away with the options and DeskTitle puts it at the same height.
-                        DeskTitle("Settings", key: "settings")
-                            .deskTitleBlur(active: active)
+                        // The title is the page's first row and is drawn here like every
+                        // other view of the page: it scrolls, pins and scales with it.
+                        DeskSubtitle("Settings", key: "settings", travel: Desk.titleCollapse,
+                                     threshold: Desk.titleCollapse * Desk.titlePinFraction,
+                                     reportKey: "settings")
                         jitSection
                         memorySection
                         keyboardCard

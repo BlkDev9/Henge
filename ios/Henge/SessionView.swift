@@ -110,14 +110,11 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var loupeCentre = CGPoint(x: 0.5, y: 0.5) // where the typing loupe looks, 0...1 of the Mac's screen
     @State private var loupeImage: UIImage?
-    /// Whether the loupe is wanted for this keyboard: it shows only when the pointer
-    /// was in the lower half of the Mac's screen when the keyboard came up — the half
-    /// the keyboard usually covers. Read once and held while typing: typed text parks
-    /// the hidden cursor at a corner.
+    /// Whether the loupe is wanted for this keyboard: it shows once the pointer is in
+    /// the lower half of the Mac's screen — the half the keyboard usually covers — or
+    /// at the login screen (or where the guest reports no pointer), and stays for the
+    /// rest of the keyboard: typed text parks the hidden cursor at a corner.
     @State private var loupeWanted = false
-    /// Whether the pointer has decided `loupeWanted` for this keyboard: the first
-    /// reading sets it, and later readings are the parked cursor and leave it be.
-    @State private var loupePlaced = false
     /// Where the loupe opened: its centre read once, when the keyboard came up and the
     /// pointer still had its place, and held while the keyboard stays. While text is typed
     /// the guest parks its hidden cursor at the screen's corner, and following that word
@@ -417,7 +414,9 @@ struct SessionView: View {
         }
         .onChange(of: zoomed) { on in
             zoomFollowing?.cancel()
-            loupeFollowing?.cancel()
+            // The loupe's task is `loupeActive`'s to start and stop (`!zoomed` is part
+            // of it): cancelling it here too could kill the one just started when the
+            // zoom ends with the keyboard still up.
             zoomFollowing = on ? Task { await followPointer() } : nil
         }
         .onChange(of: loupeActive) { active in
@@ -426,7 +425,6 @@ struct SessionView: View {
                 // The next keyboard opens where its pointer is, not where this one did,
                 // and decides again whether the loupe is wanted.
                 loupeHome = nil
-                loupePlaced = false
                 loupeWanted = false
             }
             loupeFollowing = active ? Task { await followTypingLoupe() } : nil
@@ -475,11 +473,13 @@ struct SessionView: View {
         // can never sit set under a card that is not there.
         .onChange(of: stopAnchor) { anchor in
             if anchor == nil && confirmStop {
-                withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+                withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
             }
         }
         .onChange(of: typing) { up in
-            if up && confirmStop { confirmStop = false }
+            if up && confirmStop {
+                withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
+            }
         }
         .onPreferenceChange(StopAnchorKey.self) { stopAnchor = $0 }
         .onPreferenceChange(StopPromptHeightKey.self) { if $0 > 0 { stopPromptHeight = $0 } }
@@ -765,6 +765,14 @@ struct SessionView: View {
     /// The login-screen latch has already asked this boot: a later sample or walk must
     /// not ask a second time.
     @State private var loginScreenAsked = false
+    /// Whether the Mac is at its login screen now. The Face ID latch only says the
+    /// login screen has been seen since boot, not that it is still there, so the loupe's
+    /// bottom-centre look cannot key off it forever. This clears once the unlock has
+    /// typed the password in, or once the pointer is away from the bottom-centre box
+    /// while the keyboard is down; a console lock event arms it again.
+    @State private var atLoginScreen = false
+    @State private var loginCleared = false
+    @State private var loginAway = 0
     /// This session picked the Mac up from a save: its picture is already on screen
     /// (no paint to wait for), and its login screen, if it was at one, is the same one.
     @State private var macResumed = false
@@ -772,9 +780,42 @@ struct SessionView: View {
     private func watchBiometricUnlock() async {
         lockEventsSeen = 0
         loginScreenAsked = false
+        atLoginScreen = false
+        loginCleared = false
+        loginAway = 0
+        var lockEvents: UInt32 = 0
         while !Task.isCancelled {
             let events = henge_vm_lock_events()
             let login = henge_vm_login_screen_seen() == 1
+            if events > lockEvents {
+                lockEvents = events
+                loginCleared = false
+                loginAway = 0
+                atLoginScreen = true
+            }
+            if login, !loginCleared, !atLoginScreen {
+                atLoginScreen = true
+            }
+            if atLoginScreen, !loginCleared {
+                if typing {
+                    loginAway = 0
+                } else {
+                    var x: Int32 = 0, y: Int32 = 0
+                    if henge_vm_pointer(&x, &y) == 0 {
+                        let px = CGFloat(x) / CGFloat(mac.screen.width)
+                        let py = CGFloat(y) / CGFloat(mac.screen.height)
+                        if py < 0.72 || abs(px - 0.5) > 0.3 {
+                            loginAway += 1
+                            if loginAway >= 3 {
+                                loginCleared = true
+                                atLoginScreen = false
+                            }
+                        } else {
+                            loginAway = 0
+                        }
+                    }
+                }
+            }
             // Either sign is the one login screen: both are marked together, so the console
             // event and the latch never ask twice for the same screen. A later lock's own
             // console event still counts again after that.
@@ -851,6 +892,13 @@ struct SessionView: View {
             HengeLog.log("input", "biometric unlock: typing the password into the login screen")
             await Keys.typeSlowly(password)
             Keys.type("\n")
+            // The password is in and Return goes to the login window: it closes within
+            // a moment, so the loupe stops looking at the password box once it is gone.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                loginCleared = true
+                atLoginScreen = false
+            }
         } catch {
             HengeLog.log("input", "biometric unlock: \(error.localizedDescription)")
         }
@@ -1165,7 +1213,8 @@ struct SessionView: View {
             typing = false
             // The question hangs from the pressed button; hiding the rows takes it away
             // with them, so it is answered as gone rather than left set with no anchor.
-            confirmStop = false
+            // Its own bounce reversed, as every way out of it is.
+            withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
         }
         guard revealHintsShown < 3 else { return }
         revealHintsShown += 1
@@ -1394,19 +1443,19 @@ struct SessionView: View {
                 ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
                                                 y: CGFloat(y) / CGFloat(mac.screen.height)))
                 : loupeCentre
-            let login = henge_vm_login_screen_seen() == 1
+            let login = atLoginScreen
             if loupeActive {
-                // The loupe opens only when the pointer is in the lower half of the
-                // display — the half the keyboard usually covers — read once, in the
-                // first tick while the guest still shows its cursor, and held while the
-                // keyboard stays up. Typed text hides the cursor and the guest parks it
-                // at the screen's corner, so later readings are that parked cursor and
-                // do not decide it. At the login screen it opens wherever the pointer
-                // is, the upper half too: the pointer may be there, and the loupe does
-                // not look at it at login anyway (below).
-                if !loupePlaced, havePointer {
-                    loupePlaced = true
-                    loupeWanted = login || CGFloat(y) >= CGFloat(mac.screen.height) / 2
+                // The loupe opens when the pointer is in the lower half of the display —
+                // the half the keyboard usually covers — or at the login screen, wherever
+                // the pointer is. A Mac that reports no pointer (the guest hides it) still
+                // opens it, looking at the middle, as it did before the rule. The pointer
+                // is read every tick until it opens, so a keyboard opened before the
+                // field is tapped opens the loupe once the pointer is there; once it has
+                // opened for this keyboard it stays for it, since typed text hides the
+                // cursor and the guest parks it at the screen's corner, and a later
+                // reading of that corner must not hide it again.
+                if login || !havePointer || CGFloat(y) >= CGFloat(mac.screen.height) / 2 {
+                    loupeWanted = true
                 }
                 // It stands still where it opened, not following the pointer: after the
                 // field is being typed in, the parked cursor sat at 0, 0 and following
@@ -1422,8 +1471,10 @@ struct SessionView: View {
                 // No frame is cropped while the loupe is hidden: not wanted (the
                 // pointer was above the lower half), or the page is not the one that
                 // draws it (portrait, or the zoom map in its corner). Its picture is
-                // taken again when it next shows, so nothing stale can appear.
-                if loupeShown && loupeWanted && fullSize.width > fullSize.height {
+                // taken again when it next shows, so nothing stale can appear. The
+                // window's size is not read until it has been laid out (zero), and
+                // then nothing is put away yet.
+                if loupeShown && loupeWanted && (fullSize == .zero || fullSize.width > fullSize.height) {
                     let drawn = henge_vm_gpu_frames()
                     if !havePicture || drawn != frames {
                         frames = drawn
@@ -1925,7 +1976,7 @@ struct SessionView: View {
                 QuickActions.clear()
                 typing = false
                 showDetails = false
-                confirmStop = false
+                withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
                 zoomFollowing?.cancel()
                 StickyKeys.shared.releaseAll()
                 HardwareKeys.releaseAll()
@@ -1995,9 +2046,9 @@ struct SessionView: View {
         guard state == 1, screenIn else { finish(); return }
         typing = false
         showDetails = false
-        // The prompt's own dismissal (the answer's button wrapped it); the same spring here
-        // for the paths that reach the state without the card up.
-        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+        // The prompt's own dismissal (the answer's button wrapped it); the same bounce
+        // here, reversed, for the paths that reach the state without the card up.
+        withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
         zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
@@ -2070,7 +2121,7 @@ struct SessionView: View {
         typing = false
         showDetails = false
         // The prompt's own dismissal, as in shutDown.
-        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+        withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
         zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
@@ -2168,46 +2219,50 @@ struct SessionView: View {
             let top = fitsBelow ? belowTop : anchor.minY - 10 - stopPromptHeight
             let left = min(max(anchor.midX - width / 2, layout.insets.leading + 12),
                            layout.touch.width - layout.insets.trailing - width - 12)
-            ZStack(alignment: .topLeading) {
-                // The dim is what takes the taps that would have gone to the session (or
-                // to the pill's other tools) while the question is up — the way the
-                // confirmation dialog's shade did.
-                Color.black.opacity(0.25)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
-                    }
-                    .transition(.opacity)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Shut down \(mac.name)?")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text("macOS will shut down and save its own state, so the next start is clean. Henge asks before it turns the Mac off by force. Pausing saves the Mac as it is, to pick up where you left off.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Desk.dim)
-                    HStack(spacing: 10) {
-                        promptAction("Pause Instead", tint: .white, fill: .white.opacity(0.16)) { pauseTapped() }
-                        promptAction("Shut Down", tint: .white, fill: Desk.bad) { shutDown() }
-                    }
-                    .padding(.top, 4)
+            // The dim and the card are siblings of the session's own stack, not children
+            // of a card stack that arrives with them: a transition only plays for a view
+            // inserted into a container that stays, and the whole stack's arrival left the
+            // question unanimated. Each is its own layer here, the dim below the card.
+            //
+            // The dim is what takes the taps that would have gone to the session (or to
+            // the pill's other tools) while the question is up — the way the
+            // confirmation dialog's shade did.
+            Color.black.opacity(0.25)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
                 }
-                .padding(16)
-                .frame(width: width, alignment: .leading)
-                // The card's radius is a step above the page cards': its pills are the card's
-                // radius under its 16 of padding, and at 22 under 16 they read as squares —
-                // 28 gives the answers 12.
-                .deskGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .background(GeometryReader { g in
-                    Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
-                })
-                .offset(x: left, y: top)
-                // The question pops out of the pressed button with a bounce: small and
-                // transparent first, then past its own size on the bounce spring before it
-                // settles — never just eased into place.
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+                .transition(.opacity)
+                .zIndex(2) // over the Touch Bar's shelf, whose own zIndex lifts it above the rows
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Shut down \(mac.name)?")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text("macOS will shut down and save its own state, so the next start is clean. Henge asks before it turns the Mac off by force. Pausing saves the Mac as it is, to pick up where you left off.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Desk.dim)
+                HStack(spacing: 10) {
+                    promptAction("Pause Instead", tint: .white, fill: .white.opacity(0.16)) { pauseTapped() }
+                    promptAction("Shut Down", tint: .white, fill: Desk.bad) { shutDown() }
+                }
+                .padding(.top, 4)
             }
-            .zIndex(2) // over the Touch Bar's shelf, whose own zIndex lifts it above the rows
-            .animation(reduceMotion ? nil : confirmStop ? DeskMotion.bounce : DeskMotion.panel, value: confirmStop)
+            .padding(16)
+            .frame(width: width, alignment: .leading)
+            // The card's radius is a step above the page cards': its pills are the card's
+            // radius under its 16 of padding, and at 22 under 16 they read as squares —
+            // 28 gives the answers 12.
+            .deskGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .background(GeometryReader { g in
+                Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
+            })
+            .offset(x: left, y: top)
+            // The question pops out of the pressed button with a bounce: small and
+            // transparent first, then past its own size on the bounce spring before it
+            // settles — never just eased into place. It leaves the same spring reversed,
+            // shrinking back and fading out.
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            .zIndex(3) // over the dim
         }
     }
 
@@ -2217,7 +2272,7 @@ struct SessionView: View {
     /// width so the pair splits the card evenly, the answer's own colour on the fill.
     private func promptAction(_ label: String, tint: Color, fill: Color, action: @escaping () -> Void) -> some View {
         Button {
-            withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmStop = false }
+            withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
             action()
         } label: {
             Text(label)

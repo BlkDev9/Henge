@@ -453,9 +453,18 @@ void hv_tlb_flush(HvCpu *cpu) {
     hv_ijc_reset(cpu, 1);
     wc_drop_all(cpu, 0); /* and so are the walks of either half: what they answered is about to be old */
     wc_drop_all(cpu, 1);
-    /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
+    /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). The logs are
+       written by the fill and by a process switch's restore; a count past its cap means "clear everything", and so
+       does a code that is not a slot of the TLB (a log written wrongly would otherwise clear the wrong entry and
+       leave a live one behind -- a whole-TLB flush that does not flush, which at the ~800 a second a macOS 27 boot
+       sends would leave stale translations in use). */
     uint32_t nu = cpu->nuser_fills, nk = cpu->nkernel_fills;
-    if (!hv_knob[HV_K_FLUSHALL] && nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
+    int all = hv_knob[HV_K_FLUSHALL] || nu > (uint32_t)HV_USER_FILLS || nk > (uint32_t)HV_KERNEL_FILLS;
+    for (uint32_t k = 0; k < nu && !all; k++)
+        if (cpu->user_fills[k] >= HV_TLB_SIZE * 4u) all = 1;
+    for (uint32_t k = 0; k < nk && !all; k++)
+        if (cpu->kernel_fills[k] >= HV_TLB_SIZE * 4u) all = 1;
+    if (!all) {
         for (uint32_t k = 0; k < nu; k++) memset(&cpu->tlb[cpu->user_fills[k]], 0x80, sizeof cpu->tlb[0]);
         for (uint32_t k = 0; k < nk; k++) memset(&cpu->tlb[cpu->kernel_fills[k]], 0x80, sizeof cpu->tlb[0]);
     } else {
@@ -1821,7 +1830,12 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 continue; /* its page had a TLBI while it was put aside (stash_drop_va) */
             HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
             *e = *from;
-            cpu->user_fills[cpu->nuser_fills++] = r->slot[j];
+            /* The log is what the flush trusts: it must never be written past its end, and a full one is marked by
+               the count going one past HV_USER_FILLS, which makes the flush clear every table instead. A restore can
+               bring HV_STASH_CAP entries in at once on top of the fills since the last switch, so it takes the same
+               two steps the fill does (write while there is room, then the marker). */
+            if (cpu->nuser_fills < (uint32_t)HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = r->slot[j];
+            if (cpu->nuser_fills <= (uint32_t)HV_USER_FILLS) cpu->nuser_fills++;
             if (e->write_tag != HV_TLB_INVALID) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
                 HvRam *ram = ram_of_host(m, host);

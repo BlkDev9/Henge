@@ -1013,6 +1013,50 @@ int main(void) {
         }
     }
 
+    /* A whole-TLB flush clears every entry it cannot vouch for. Its fill log is written by tlb_fill and by a
+       process switch's restore; a restore that runs past HV_USER_FILLS used to be written past the array, and the
+       flush then cleared the slot that garbage named and left the restored entries live -- a flush that does not
+       flush, which at the ~800 a second a macOS 27 boot sends leaves stale translations in use. The log must stop
+       at the array (with the count one past the cap as the "clear everything" marker), and a log holding a code
+       that is not a TLB slot makes the flush clear all four tables rather than trust it. */
+    {
+        static HvCpu cpu7;
+        hv_cpu_reset_index(&cpu7, &m, 1);
+        const uint64_t va = 0x900000000ull;
+        uint32_t code = hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+        HvTlbEntry *e = &cpu7.tlb[0] + code;
+        e->read_tag = e->write_tag = va - HV_TLB_ADJ;
+        e->addend = 0;
+        /* A log written the way the fill writes it, twice with the code and once with the marker: the array is not
+           written past its end and the count ends one past the cap, which is what makes the flush clear all four
+           tables. */
+        cpu7.nuser_fills = HV_USER_FILLS - 1;
+        cpu7.user_fills[HV_USER_FILLS - 1] = code;
+        cpu7.nuser_fills++;
+        if (cpu7.nuser_fills < (uint32_t)HV_USER_FILLS) cpu7.user_fills[cpu7.nuser_fills] = code;
+        if (cpu7.nuser_fills <= (uint32_t)HV_USER_FILLS) cpu7.nuser_fills++;
+        checks++;
+        if (cpu7.nuser_fills != (uint32_t)HV_USER_FILLS + 1)
+            printf("  FAIL a full fill log was not marked (%u)\n", cpu7.nuser_fills), failures++;
+        hv_tlb_flush(&cpu7);
+        checks++;
+        if (e->read_tag != HV_TLB_INVALID)
+            printf("  FAIL a flush left the entry live with its log full\n"), failures++;
+        checks++;
+        if (cpu7.nuser_fills || cpu7.nkernel_fills)
+            printf("  FAIL a flush left the fill logs set (%u, %u)\n", cpu7.nuser_fills, cpu7.nkernel_fills), failures++;
+        /* A log whose code is not a slot: the flush clears the tables instead of clearing that "entry". */
+        HvTlbEntry *f = &cpu7.tlb[0] + code;
+        f->read_tag = f->write_tag = va - HV_TLB_ADJ;
+        f->addend = 0;
+        cpu7.nuser_fills = 1;
+        cpu7.user_fills[0] = HV_TLB_SIZE * 4u + 8; /* past the array of entries */
+        hv_tlb_flush(&cpu7);
+        checks++;
+        if (f->read_tag != HV_TLB_INVALID)
+            printf("  FAIL a flush trusted a log code that is not a TLB slot\n"), failures++;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -111,6 +111,27 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                     if (fr[0] <= fp) break;
                     fp = fr[0];
                 }
+                /* The trap's registers and the first words at sp, while the guest's context is
+                   still untouched (the exception is taken after this report). A kernel panic
+                   that names no value -- "non-sensical crypto hash method" -- is decided by
+                   one of these: the bad method is in a register or on the stack right here,
+                   and a dump says where it came from where the panic text alone cannot. */
+                fprintf(stderr, "\n  regs:");
+                for (int i = 0; i <= 30; i++) {
+                    if (i && (i & 7) == 0) fprintf(stderr, "\n   ");
+                    fprintf(stderr, " x%d=%llx", i, (unsigned long long)cpu->x[i]);
+                }
+                fprintf(stderr, " sp=%llx\n", (unsigned long long)cpu->sp);
+                fprintf(stderr, "  stack at sp:");
+                for (int i = 0; i < 24; i++) {
+                    uint64_t va = cpu->sp + (uint64_t)i * 8, spa;
+                    uint64_t v;
+                    if (hv_mmu_access(cpu, va, HV_ACC_READ, 1, &spa) || hv_phys_read(cpu->m, spa, &v, 8)) {
+                        fprintf(stderr, " --");
+                        break;
+                    }
+                    fprintf(stderr, " %llx", (unsigned long long)v);
+                }
                 fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
             }
         } else if ((n & (HV_UNDEF_EVERY - 1)) == 0) {

@@ -52,10 +52,10 @@ enum Desk {
 
     /// How far a page's content starts from the top. A tab page keeps the pill's clearance
     /// here; a pushed page already sits below its 44-point bar — 16 below it on a phone, and
-    /// the remaining 40 on iPad (the bar takes the pill's clearance of the tab page), so its
-    /// title starts at the same height as a tab page's and pins just under the pill.
+    /// the remaining 42 on iPad (the bar takes most of the tab page's 86), so its title
+    /// starts at the same height as a tab page's and pins just under the pill.
     static func contentTop(pushed: Bool) -> CGFloat {
-        pushed ? (Device.isPad ? pageTop - tabPillClearance : 16) : pageTop
+        pushed ? (Device.isPad ? pageTop - 44 : 16) : pageTop
     }
 
     /// How far a sheet's page starts from its top. A sheet has no tab pill over it — its own
@@ -715,11 +715,10 @@ extension AnyTransition {
     }
 
     /// A notice arriving out of focus, the way a search opens: larger and blurred before
-    /// it is seen, shrinking to its own size as it sharpens. It leaves on a plain fade.
+    /// it is seen, shrinking to its own size as it sharpens. It leaves the same way back —
+    /// larger again and blurred as it fades, the reverse of its arrival.
     static var deskFocus: AnyTransition {
-        .asymmetric(
-            insertion: .modifier(active: DeskFocus(active: true), identity: DeskFocus(active: false)),
-            removal: .opacity)
+        .modifier(active: DeskFocus(active: true), identity: DeskFocus(active: false))
     }
 }
 
@@ -813,6 +812,10 @@ struct StatusOverlay: View {
     /// JIT is on: a checkmark in the wheel's place, and the description is gone
     /// (`subtext` nil), so the line stands alone until the screen leaves.
     var done = false
+    /// A token the caller bumps as it brings the overlay in: the held lines are let go
+    /// at once, so the lines it arrives with are drawn directly — never swapped in from
+    /// the ones it sat hidden with (a placeholder's, or the last run's).
+    var reset = 0
     /// How far the stack sits above the middle. Every caller at rest leaves this at 0,
     /// centred; it exists for a caller that must clear something in the centre.
     var lift: CGFloat = 0
@@ -943,6 +946,15 @@ struct StatusOverlay: View {
                             withAnimation(DeskMotion.enter) { linesOpacity = 1 }
                         }
                     }
+                    // The overlay is arriving: whatever pair the swap above just held
+                    // is let go, so the lines it comes in with are the ones on screen
+                    // at once. Run after the swap above in the same update, it undoes
+                    // its hold.
+                    .onChange(of: reset) { _, _ in
+                        linesSwap?.cancel()
+                        visible = nil
+                        linesOpacity = 1
+                    }
                     .onDisappear { linesSwap?.cancel() }
                     buttons()
                 }
@@ -986,18 +998,15 @@ struct JITStatusOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// How far the screen is in: 0 hidden, 1 standing.
     @State private var shown: Double = 0
-    /// Bumped each time the screen comes in: the lines it arrives with are drawn
-    /// directly, never swapped in from the placeholder it sat hidden with — that swap
-    /// read as a ghost step ahead of the first ("Enabling JIT…" blurring out into the
-    /// real one, with its description only arriving then).
+    /// Bumped each time the screen comes in: `StatusOverlay` lets its held lines go at
+    /// once, so the lines it arrives with are drawn directly, never swapped in from the
+    /// ones it sat hidden with — that swap read as a ghost step ahead of the first, and
+    /// then as the last run's description under the new step's title.
     @State private var arrival = 0
 
     var body: some View {
-        StatusOverlay(title: title, subtext: subtext, done: done,
+        StatusOverlay(title: title, subtext: subtext, done: done, reset: arrival,
                       contentScale: reduceMotion ? 1 : 0.9 + 0.1 * shown)
-            // A fresh overlay for each arrival, so the lines it comes in with are on
-            // screen at once; while it stands, changes still swap by the blur.
-            .id(arrival)
             .opacity(shown)
             .allowsHitTesting(busy)
             .accessibilityHidden(!busy)
@@ -1198,6 +1207,10 @@ private struct DeskSubtitleKey: PreferenceKey {
 struct DeskSubtitle: View {
     let title: String
     let key: String
+    /// The tab key this title reports its pinned state under for the root: the tab
+    /// pages pass their own key, so the root knows a mini title is pinned and can draw
+    /// it above a start's preview while the page below keeps it under the preview.
+    let reportKey: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// How far the page has scrolled from the title's rest place: negative while the page
     /// overscrolls down past its top, 0 at rest, positive under the page's bar.
@@ -1219,13 +1232,19 @@ struct DeskSubtitle: View {
     /// How far the title travels to its pinned place: `Desk.subtitleCollapse` for the
     /// pushed pages (30 points on iPad, 8 on a phone); the Details sheet starts only
     /// `Desk.sheetTop` below its bar, so it passes a shorter travel (8) and never pins
-    /// up into the bar.
+    /// up into the bar. The tab pages pass `Desk.titleCollapse` (30) and their own 15-point
+    /// threshold, so they pin exactly as the tab titles always did.
     let travel: CGFloat
+    /// How far the page scrolls before the title pins.
+    let threshold: CGFloat
 
-    init(_ title: String, key: String, travel: CGFloat = Desk.subtitleCollapse) {
+    init(_ title: String, key: String, travel: CGFloat = Desk.subtitleCollapse,
+         threshold: CGFloat = Desk.subtitlePinThreshold, reportKey: String? = nil) {
         self.title = title
         self.key = key
         self.travel = travel
+        self.threshold = threshold
+        self.reportKey = reportKey
     }
 
     /// How far the title is pinned: 0 at rest, 1 once pinned.
@@ -1279,6 +1298,13 @@ struct DeskSubtitle: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // Above the cards under the title: once pinned, they scroll under it.
         .zIndex(1)
+        .background {
+            if let reportKey {
+                Color.clear.preference(key: DeskPageTitleKey.self,
+                                       value: [reportKey: DeskPageTitleState(title: title,
+                                                                             offset: pinned ? Desk.titleCollapse * Desk.titlePinFraction : 0)])
+            }
+        }
         .onPreferenceChange(DeskSubtitleKey.self) { info in
             guard let mine = info[key] else { return }
             if mine.width > 0, mine.width != width {
@@ -1295,7 +1321,7 @@ struct DeskSubtitle: View {
             if rest == nil { rest = y }
             guard let base = rest else { return }
             scroll = base - y
-            let pin = scroll >= min(Desk.subtitlePinThreshold, travel)
+            let pin = scroll >= min(threshold, travel)
             if pin != pinned {
                 withAnimation(reduceMotion ? nil : DeskMotion.pin) { pinned = pin }
             }

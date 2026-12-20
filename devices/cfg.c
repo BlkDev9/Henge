@@ -113,7 +113,12 @@ uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p) {
        boots and different for every machine (devices/serial.c). */
     if (p->serial && *p->serial) put_str(c->serial, p->serial);
     else hv_serial_from_ecid(c->serial, p->ecid);
-    put_str(c->unk8, "D/A");
+    /* The "Mod#" slot: the tree's model-number is a reference into it ("syscfg/Mod#/0x20,
+       zeroes/0x20"), which the firmware resolves to whatever is here, and System Information
+       reads that as the Model Number. QEMU leaves "D/A", the tail of a part number with
+       nothing before it -- a guest printed that with the bytes after it as symbols. The Mac's
+       own model number goes in whole, as the serial and the model identifier do. */
+    put_str(c->unk8, p->model_number && *p->model_number ? p->model_number : "D/A");
     put_str(c->model, p->model ? p->model : "VM0001");
     c->unk10 = 1;
     put_str(c->soc_name, p->soc_name ? p->soc_name : "Apple M1 (Virtual)");

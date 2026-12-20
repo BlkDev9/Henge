@@ -362,9 +362,11 @@ static int identity_prop(const char *name, uint8_t *data, uint32_t len, uint32_t
     if (!strcmp(name, "mlb-serial-number")) return replace_identity(data, len, name, identity.mlb, grown, 1);
     /* The part number System Information shows beside the model identifier. The firmware's tree
        may leave it as a reference into its own configuration ("syscfg/Mod#/..."), which no guest
-       reads as a model number, so it is replaced by name like the serials. */
+       reads as a model number, so it is replaced by name like the serials -- and like them, a
+       slot too short for the whole value takes a NUL-terminated prefix instead of keeping the
+       firmware's bytes. */
     if (!strcmp(name, "model-number") && identity.model_number[0])
-        return replace_identity(data, len, name, identity.model_number, grown, 0);
+        return replace_identity(data, len, name, identity.model_number, grown, 1);
     if (!strcmp(name, "system-id") && len == 16 && memcmp(data, identity.uuid, 16)) {
         memcpy(data, identity.uuid, 16); /* sixteen raw bytes, as the firmware writes it */
         return 1;

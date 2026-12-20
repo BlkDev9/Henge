@@ -26,6 +26,90 @@ Every change keeps its original author in the git history.
   reading as version 0), and the iOS Swift typecheck passes. Not yet run in a guest: the next
   boot with the updated Guest Tools is what shows the Touch Bar.
 
+### What a guest kernel panic trap was holding is in the log now
+- The `syspolicyd` panic this build reached on every boot after a session that ran fine
+  (`panic: non-sensical crypto hash method`, through `AppleVPCredentialManager` →
+  `AppleVPBootPolicy` → `AppleImage4` → the kernel's corecrypto) names no value: the kernel
+  traps on `e7ffdeff` and prints only the backtrace, so the bad hash method corecrypto was
+  handed is gone by the time the panic text is read. The trap site is the same kernel function
+  each time (text exec + 0x5ede0 on both boots), and the trap is taken before the guest's
+  exception is delivered, so its registers and stack are still untouched there. The undefined
+  instruction report now prints the guest's x0-x30, sp and the first 24 stack words at sp in
+  the same window that already prints a kernel backtrace (the first four undefined
+  instructions of the app, `core/exception.c`). The panic's next run says which value was
+  out of range and what produced it.
+- Everything else in that log reads as guest state, not translated code: the trap sits inside
+  the panic backtrace (it is xnu's own panic trap), the walk cache never opened (the gate is
+  the first GPU frame and both boots panicked before presenting, `GPU frames/10s 0`), no
+  eviction ran (`0 full flushes, 0 evictions`), and the panic came at a fixed guest uptime
+  (~31 s and ~20 s) on boots that replayed wildly different amounts of the translation cache
+  (2092 spill hits against 38876), which rules the replay volume out as the carrier. What the
+  two panicking boots share and the 12-minute session before them did not is the state that
+  persists across a stop and a start: the guest's own disk and the translation cache files.
+  The next run with `HV_TRANS_CACHE` unset answers the cache half of that from one boot.
+
+### The guest's Model Number is the Mac's own model number, not the config region's placeholder
+- System Information showed the Model Number with odd symbols before a part-number tail: the
+  vmapple config region's `Mod#` slot (`unk8` in `devices/cfg.c`) still held QEMU's literal
+  `"D/A"` placeholder, and the firmware resolves the tree's `model-number` from it
+  (`syscfg/Mod#/0x20,zeroes/0x20`), so the guest got that placeholder's bytes instead of the
+  model number Henge generates and the Mac's settings show. The config region now carries the
+  Mac's model number in that slot (`HvCfgParams.model_number` in `devices/cfg.h`,
+  `host/vm.c`), as it already carries the serial and the model identifier, and QEMU's `"D/A"`
+  stays only when nothing names one. The device tree's model-number replacement also takes a
+  slot too short for the whole value as a NUL-terminated prefix now, like the serials, instead
+  of leaving the firmware's bytes there (`host/dt_fixup.c`).
+- `test_dt_fixup` all pass, `test_devices` 550 checks and `test_platform` all pass on the
+  build Mac. Not yet booted in a guest: the next boot's System Information Model Number is
+  what confirms it.
+
+### The typing loupe stops looking at the login password box once the Mac is logged in
+- The loupe kept looking at the display's bottom centre after a successful login: the Face ID
+  login latch (`henge_vm_login_screen_seen`) stays set for the whole boot, so the loupe keyed
+  off it forever. The session now tracks the login screen itself (`atLoginScreen`): it is armed
+  by the latch or a console lock event and clears once the unlock has typed the password in and
+  Return, or once the pointer has moved away from the bottom-centre box with the keyboard down
+  (`ios/Henge/SessionView.swift`).
+
+### The typing loupe shows its picture again when the keyboard opens
+- The loupe's picture only refreshed once the pointer had decided the loupe was wanted, and
+  that decision was taken only when the guest reported a pointer (`havePointer`): a Mac that
+  hid its cursor (or reported it in the upper half, or a keyboard opened before the field was
+  tapped) left `loupeWanted` false for the whole keyboard — the loupe hidden and the capture
+  loop in its "hidden, so no frame is cropped" branch, so no frame ever showed. The pointer
+  is read every tick until the loupe opens (the lower half, the login screen, or no pointer
+  reported at all, looking at the middle as before), and once opened for the keyboard it
+  stays: a parked corner cannot hide it again. The window's size no longer gates the crop
+  before it has been laid out (zero reads as landscape), and zooming out with the keyboard
+  up no longer cancels the loupe task that `loupeActive` has just started
+  (`ios/Henge/SessionView.swift`).
+
+### Every page draws its own title again, and a quick tap on Start always starts the Mac
+- The tab pages' titles (Home, Install, Settings) were drawn by the root as one overlay above
+  the pages and moved by hand — so Home's title stayed put while the page moved or scaled (a
+  start's flight, the pop back from Machine settings) and its scroll reading went back to the
+  root on every frame. The title is now a view of the page itself: Home's header draws and
+  pins its title from its own scroll reading, with the version and JIT badge blurring as it
+  pins and the whole header scaling on overscroll; Install and Settings draw theirs with
+  `DeskSubtitle` (the same local title the pushed pages use). The root's title overlay is
+  gone, so the title fades, scales and slides with its page (`ios/Henge/HomeView.swift`,
+  `ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`, `ios/Henge/HengeApp.swift`).
+- Pushed and sheet titles are placed from their bar: iPad's pushed pages start 42 points below
+  the 44-point bar (was 40, 2 points off the tab height) and Details pins 8 points below its
+  bar (`ios/Henge/Theme.swift`).
+- A quick tap on Start gave the preview's bounce under the finger and then never started the
+  Mac: the press-down state change could swallow the button's short tap. The Start button no
+  longer drives the under-finger bounce, so its action always lands and the start runs its own
+  give and flight (`ios/Henge/HengeApp.swift`).
+- During a start's zoom the preview was drawn above the scroll-edge gradient and a pinned mini
+  title again once the titles moved into their pages. The gradient now sits above the preview
+  (`scrollEdge`/`topEdge` at `zIndex(2)`, the preview at 1), and the tab pages report their
+  pinned state to the root (`DeskSubtitle`'s `reportKey`, Home's header), which draws the pinned
+  mini title above the preview and the gradient (`zIndex(3)`) and leaves it upward with the tab
+  pill; the idle title stays under the preview with its page (`ios/Henge/Theme.swift`,
+  `ios/Henge/HomeView.swift`, `ios/Henge/InstallView.swift`, `ios/Henge/SettingsView.swift`,
+  `ios/Henge/HengeApp.swift`).
+
 ### The ring stops trading slots, the hoisted exit checks exit_req again, and the inline timer read leaves NZCV alone
 - `hv_jit_evict_next` (`host/jit_region.c`) is FIFO again. `9991908` took back the least recently used segment and,
   when that was not the oldest, **traded `seg_map` slots** between the segment being taken back and the cold one.
@@ -47,20 +131,50 @@ Every change keeps its original author in the git history.
   CPU keeps executing code it is about to rewrite). Only `plain == 1` skips the test now. This is the failure the
   project recorded when it turned the hoop off (`8f9e492`: "macOS 27 panics in the guest with it on"), and the
   asked path has been rewritten since (`9991908`) without ever being booted.
-- `HV_HOIST_CHECK` is off by default again (`core/machine.c`), as `8f9e492` had it: the knob's own comment says it
-  is not a supported setting for a macOS 27 boot, and a start should not get it from the default. `HV_HOIST_CHECK=1`
-  still asks for it, and the exit test above now makes that setting safe for the requested-exit case.
+- `HV_HOIST_CHECK` stays **on** by default (`core/machine.c`, `ios/Henge/EngineTuning.swift`): the panic that
+  had it turned off in `8f9e492` is the skipped exit test above, and a macOS 27 boot with it on now reaches the
+  desktop. Its row's detail says the exit still tests the request itself.
+- The diagnostic and measuring knobs are off by default now, each still one switch away
+  (`ios/Henge/EngineTuning.swift`): `HV_WC_CHECK`, `HV_PREDSTAT`, `HV_TLB_FLUSH_ALL`, `HV_JIT_CAP`,
+  `HV_VTDEC_LOG`/`HV_VTDEC_TRACE` were already off and `HV_STATS`/`HV_STATS_HASH` now default to 0 — a start no
+  longer writes a stats block every ten seconds to its log. `HV_WALK_LOG` stays on: it is not a log but the race
+  rule a remote flush uses to skip another page's walk, and off it costs a CPU's time in a login's switch storm.
+- `HV_SWITCH_FLUSH` is **2**, the checked skip, by default (`core/machine.c`, `ios/Henge/EngineTuning.swift`).
+  It is not a diagnostic: it declines a guest `TLBI VMALLE1`. But a macOS 27 boot **panics in the guest with the
+  skip off and reaches the desktop with it on** — with the skip off, xnu's post-switch flush executes about 800
+  times a second — so doing that flush is what the boot cannot survive, and the skip (one in 128 verified against
+  the page tables with `hv_tlb_check_all`, the flush done when anything kept is out of date) is the configuration
+  that runs. The switch used to write `1`, the unchecked skip; it writes `2` now, and its row says why it is on.
+- A whole-TLB flush can no longer miss an entry (`core/mmu.c`). `hv_tlb_flush` clears only the entries named in the
+  fill logs, which holds only if every valid entry is logged. A process switch's restore appended its entries to
+  `user_fills` with **no bound check** (up to `HV_STASH_CAP` entries on top of the fills since the switch), so the
+  log could be written past its end and the flush then both trusted a garbage slot and left restored entries
+  live: a whole-TLB flush that does not flush. The restore now takes the fill's two steps (write while there is
+  room, then the count one past the cap as the "clear everything" marker), and `hv_tlb_flush` clears all four
+  tables when either log is over its cap or holds a code that is not a TLB slot, instead of trusting it.
+  `tests/test_mmu.c` checks the log's marker, that a full log's flush leaves nothing live, and that a log holding
+  a code past the array makes the flush clear the tables rather than clear that "entry" (292 checks).
+- Verified on the build Mac: `make build/mmu.o build/vm.o build/dispatch.o build/translate.o build/jit_region.o`
+  and the iOS arm64 objects (`build/ios/host/vm.o`, `build/ios/core/{dispatch,mmu,translate}.o`,
+  `build/ios/host/jit_region.o`) compile with the iPhoneOS 27.2 SDK and no new warnings (the pre-existing ones in
+  `translate.c`, `dispatch.c`, `mmu.c`, `trans_cache.c` and `test_jit.c` stay); `test_jit` passes both with the
+  hoist on and off (12 programs x 2 seeds, ring: 122112 evictions, 0 moved, 0 full flushes), `test_mmu` 292 checks,
+  `test_mem` 12 programs x 4 modes, `test_exc` 100 checks, `test_trans_cache` and `test_devices` (550 checks) 0
+  failures. Booted on the iPad with the hoist and revive on: the guest reaches the desktop, no `Kernel
+  data abort`/`pvpanic`, and the ring logs `0 moved`; and with `HV_SWITCH_FLUSH` off it panics, which is what
+  pointed at the flush above.
 - The inline `MRS` of `CNTV_CTL_EL0`/`CNTP_CTL_EL0` (9655bca, `translate_timer_read`) built ISTATUS with
   `subs xzr, now, cval` + `cset`, which **wrote the host NZCV** — the guest's NZCV, which a block keeps in the
   register for its whole run. A guest `cmp`/`b.cond` across that read could branch on the timer compare. It is now
   the flag-free form (`sub`, `sub #1`, `lsr #63`, `and`, `orr`), same answer: bit 2 set iff enabled and
   now >= cval.
-- Verified on the build Mac: `make build/vm.o build/dispatch.o build/mmu.o` and the iOS arm64 objects
-  (`build/ios/host/vm.o`, `build/ios/core/{dispatch,mmu,translate}.o`, `build/ios/host/jit_region.o`) compile with
-  the iPhoneOS 27.2 SDK and no new warnings; `test_jit` passes (12 programs x 2 seeds, 0 failures, ring: 122112
-  evictions, 0 moved, 0 full flushes), `test_mmu` 288 checks, `test_mem` 12 programs x 4 modes, `test_trans_cache`
-  0 failures. Not yet booted in a guest: the run that matters is a macOS 27 boot with `HV_HOIST_CHECK` left at its
-  default and the cache deleted, which should now reach the desktop.
+- Verified on the build Mac: `make build/vm.o build/dispatch.o build/translate.o build/jit_region.o` and the iOS
+  arm64 objects (`build/ios/host/vm.o`, `build/ios/core/{dispatch,mmu,translate}.o`,
+  `build/ios/host/jit_region.o`) compile with the iPhoneOS 27.2 SDK and no new warnings; `test_jit` passes both
+  with the hoist on and off (12 programs x 2 seeds, ring: 122112 evictions, 0 moved, 0 full flushes),
+  `test_mmu` 288 checks, `test_mem` 12 programs x 4 modes, `test_exc` 100 checks, `test_trans_cache` and
+  `test_devices` (550 checks) 0 failures. Booted on the iPad with the hoist and revive on: the guest reaches the
+  desktop, no `Kernel data abort`/`pvpanic`, and the ring logs `0 moved`.
 
 ### The idle title stays under the flying preview while a pinned mini title rides above it with the pill
 - During a start's zoom the title was always drawn above the preview. Now its layer follows its
@@ -256,12 +370,20 @@ Every change keeps its original author in the git history.
 ### The shut-down question bounces out of its button, and the shutting-down card arrives out of focus
 - The shut-down question (`stopPrompt`) eased in from 94% on the panel spring: it now pops out
   of the pressed button on a bounce spring (`DeskMotion.bounce`, 0.5 s with bounce 0.4), from
-  60% and transparent past its own size and back, and still leaves on the panel spring.
+  60% and transparent past its own size and back.
+- The dim and the card were children of a stack that appeared with them, and a transition
+  only plays for a view arriving in a container that stays: the question arrived unanimated.
+  They are siblings of the session's own stack now (the dim under the card, `zIndex` 2 and
+  3), so the bounce plays.
+- Every way out of the question — tapping elsewhere, answering it, the keyboard or the rows
+  hiding, the stop — now closes it on the same bounce reversed (it shrinks back to 60% and
+  fades), never the panel spring.
 - The shutting-down card only faded in. It now arrives like a search opening (`deskFocus`): larger
   (1.25×) and blurred (16 points) before it is seen, shrinking to its own size as it sharpens and
-  landing at normal size. The dim is its own full-screen layer that only fades — inside the card's
-  scale it would have shrunk from the screen's edges (`DeskFocus` in `ios/Henge/Theme.swift`,
-  `ios/Henge/SessionView.swift`).
+  landing at normal size. It leaves the same way back — larger and blurred again as it fades, the
+  reverse of its arrival — and the dim is its own full-screen layer that only fades, inside the
+  card's scale it would have shrunk from the screen's edges (`DeskFocus` in
+  `ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
 
 ### The tab pill and title leave upward over the start zoom, which now lands in 0.32 s
 - When a start's preview zoomed to the screen it flew over the tab pill and the page title, cutting
@@ -293,9 +415,11 @@ Every change keeps its original author in the git history.
   `ios/Henge/JIT/JITSetupView.swift`).
 - The overlay is mounted while hidden, so the step it arrived with swapped in from the
   placeholder it sat with ("Enabling JIT…", no description) — a ghost step before the
-  first, its description only appearing at that swap. `JITStatusOverlay` now counts its
-  arrivals (`arrival`, `.id`) so each arrival draws its lines directly; changes while it
-  stands still swap by the blur.
+  first, its description only appearing at that swap, and the last run's description under
+  the new step's title while it held. `JITStatusOverlay` now counts its arrivals
+  (`arrival`) and `StatusOverlay` lets its held lines go the moment it comes in
+  (`reset`), so each arrival draws its lines directly; changes while it stands still
+  swap by the blur.
 - The checkmark popped in at once, ahead of the words. The symbol is now part of the
   swapped value (`StatusLines.done`): the wheel blurs out with the old lines and the
   checkmark blurs in with "JIT is on." on the same progress.

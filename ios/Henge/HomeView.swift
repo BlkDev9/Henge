@@ -54,8 +54,15 @@ struct HomeView: View {
     /// side of a swap are measured against it, never guessed.
     @State private var heroPictureHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.deskTitleCollapsed) private var titleCollapsed
-    @Environment(\.deskTitleScale) private var titleScale
+    /// How far the page has scrolled from the header's rest place: negative while the
+    /// page overscrolls down past its top, 0 at rest, positive under the tabs. The
+    /// title is drawn in the header itself, one view with the page — it moves, fades
+    /// and scales exactly as the page does — so the reading stays here.
+    @State private var headerScroll: CGFloat = 0
+    @State private var headerRest: CGFloat?
+    @State private var headerWidth: CGFloat = 0
+    @State private var headerTitleSize: CGSize = .zero
+    @State private var headerPinned = false
     /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
     /// and the copy icon is a checkmark while it says so.
     @State private var commitShown = false
@@ -273,68 +280,109 @@ struct HomeView: View {
     /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
     /// with a copy icon beside it), and the JIT state under it.
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text("Henge")
-                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                    .foregroundStyle(Desk.text)
-                    .deskTitleBlur(active: tab == .macs)
-                    // The root draws the page's title over the content: this copy is
-                    // only the header's layout place. It is hidden here rather than
-                    // through `DeskTitlePlaceholder`, whose scroll reading inside the
-                    // scaled header below would follow that scale and feed it back —
-                    // the title drifted away from its version and the page lagged.
-                    .opacity(0)
-                    .accessibilityHidden(true)
-                Button {
-                    if commitShown { copyCommit() } else { showCommit() }
-                } label: {
-                    ZStack(alignment: .leading) {
-                        Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
-                        HStack(spacing: 4) {
-                            Text(HengeBuild.commit)
-                            Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11, weight: .semibold))
-                                .accessibilityHidden(true)
+        let collapsed: CGFloat = headerPinned ? 1 : 0
+        let scroll = headerScroll
+        let blockScale: CGFloat = scroll < 0
+            ? Desk.titleScale(pinned: false, offset: scroll) : 1
+        let pinScale: CGFloat = headerPinned ? Desk.titlePinnedScale : 1
+        // Centred as it pins, and held `titleCollapse` points above its rest place on
+        // screen while the page scrolls under it — the same pin the tab title had.
+        let x = collapsed * ((headerWidth - headerTitleSize.width * pinScale) / 2 - 8)
+        let y = headerPinned ? scroll - Desk.titleCollapse : 0
+        return ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    // The title's layout place: its width keeps the version beside it.
+                    Text("Henge")
+                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                        .lineLimit(1)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    Button {
+                        if commitShown { copyCommit() } else { showCommit() }
+                    } label: {
+                        ZStack(alignment: .leading) {
+                            Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
+                            HStack(spacing: 4) {
+                                Text(HengeBuild.commit)
+                                Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .opacity(commitShown ? 1 : 0)
                         }
-                        .opacity(commitShown ? 1 : 0)
+                        .font(.system(size: 15, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Desk.dim)
+                        .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
                     }
-                    .font(.system(size: 15, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Desk.dim)
-                    .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
+                    .buttonStyle(.plain)
+                    // As the title pins, the version and commit blur out with it, so neither
+                    // stands beside the pinned title on its own. A tap only answers while it
+                    // is still read.
+                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
+                    .opacity(1 - collapsed)
+                    .allowsHitTesting(collapsed < 0.5)
+                    .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
                 }
-                .buttonStyle(.plain)
-                // As the title pins, the version and commit blur out with it, so neither stands
-                // beside the pinned title on its own. A tap only answers while it is still read.
-                .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
-                .opacity(1 - titleCollapsed)
-                .allowsHitTesting(titleCollapsed < 0.5)
-                .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
+                JITBadge(ready: jitReady)
+                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
+                    .opacity(1 - collapsed)
             }
-            JITBadge(ready: jitReady)
-                .blur(radius: reduceMotion ? 0 : 10 * titleCollapsed)
-                .opacity(1 - titleCollapsed)
+            // The title itself, drawn here in the page: it leaves, scales and fades with
+            // the page like any other view (a tab switch, a start's flight, the page under
+            // a closing pushed view), and pins on its own scroll reading.
+            Text("Henge")
+                .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                .foregroundStyle(Desk.text)
+                .lineLimit(1)
+                .fixedSize()
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: HomeHeaderKey.self,
+                                               value: HomeHeaderInfo(size: proxy.size))
+                    }
+                }
+                .scaleEffect(pinScale, anchor: .topLeading)
+                .offset(x: x, y: y)
         }
         // Pulled down past its top, the whole header scales as one piece, anchored at its
-        // bottom: the title, the version and the JIT badge grow upward together, so the version
-        // never ends up under the title growing on its own by its own top edge. The root scales
-        // the title it draws from the same anchor; this height is what lifts it there.
-        .scaleEffect(max(1, titleScale), anchor: .bottomLeading)
-        // Read scrolled and unscaled, outside the scale above: the root places and scales
-        // the title it draws from the header's own height and the page's scroll, and a
-        // reading inside the scaled header followed the scale and fed it back.
+        // bottom: the title, the version and the JIT badge grow upward together.
+        .scaleEffect(blockScale, anchor: .bottomLeading)
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Read scrolled and unscaled, outside the scale above: a reading inside the scaled
+        // header followed the scale and fed it back.
         .background {
             GeometryReader { geo in
                 let y = geo.frame(in: .named("page scroll")).minY
-                Color.clear
+                Color.clear.preference(key: HomeHeaderKey.self,
+                                       value: HomeHeaderInfo(y: y, width: geo.size.width))
                     .preference(key: DeskPageTitleKey.self,
                                 value: ["macs": DeskPageTitleState(title: "Henge",
-                                                                    offset: Desk.reportedTitleOffset(Desk.pageTop - y))])
-                    .preference(key: DeskTitleBlockKey.self, value: ["macs": geo.size.height])
+                                                                    offset: headerPinned ? Desk.titleCollapse * Desk.titlePinFraction : 0)])
             }
         }
-        .padding(.leading, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .onPreferenceChange(HomeHeaderKey.self) { info in
+            if info.width > 0, info.width != headerWidth {
+                headerWidth = info.width
+                // The column changed width (rotation): the title starts over at rest.
+                headerRest = nil
+                headerScroll = 0
+                if headerPinned {
+                    withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = false }
+                }
+            }
+            if info.size.width > 0, info.size != headerTitleSize { headerTitleSize = info.size }
+            guard let y = info.y else { return }
+            if headerRest == nil { headerRest = y }
+            guard let base = headerRest else { return }
+            let scroll = base - y
+            headerScroll = scroll
+            let pin = scroll >= Desk.titleCollapse * Desk.titlePinFraction
+            if pin != headerPinned {
+                withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = pin }
+            }
+        }
     }
 
     private func showCommit() {
@@ -1211,5 +1259,24 @@ struct NoticeRow: View {
         }
         .padding(14)
         .deskCard()
+    }
+}
+
+/// What the Home header reports to itself: where it sits in the page's scroll space (`y`),
+/// the width of its column, and the title's own drawn size. Partial values merge, so the
+/// header's reading and the title's size arrive together.
+private struct HomeHeaderInfo: Equatable {
+    var y: CGFloat?
+    var width: CGFloat = 0
+    var size: CGSize = .zero
+}
+
+private struct HomeHeaderKey: PreferenceKey {
+    static var defaultValue: HomeHeaderInfo = HomeHeaderInfo()
+    static func reduce(value: inout HomeHeaderInfo, nextValue: () -> HomeHeaderInfo) {
+        let next = nextValue()
+        if let y = next.y { value.y = y }
+        if next.width > 0 { value.width = next.width }
+        if next.size.width > 0 { value.size = next.size }
     }
 }

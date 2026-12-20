@@ -76,7 +76,7 @@ enum EngineTuning {
                  detail: "Builds constants in registers instead of loading them from the literal pool.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_HOIST_CHECK", title: "Hoist the loop's exit check",
-                 detail: "A loop's conditional branch back tests the exit request in the hot part instead of its exit check, so chaining takes the guest's branch straight to the target block: one taken branch an iteration instead of two.",
+                 detail: "A loop's conditional branch back tests the exit request in the hot part instead of its exit check, so chaining takes the guest's branch straight to the target block: one taken branch an iteration instead of two. Its exit still tests the request itself, so a pending interrupt or flush leaves the block as it should.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
@@ -86,8 +86,8 @@ enum EngineTuning {
             Knob(name: "HV_WC", title: "Remember page-table walks",
                  detail: "A TLB miss asks a per-CPU cache of the page-table walks it already did, instead of walking the guest's tables again.",
                  on: "1", off: "0", defaultOn: true),
-            Knob(name: "HV_WALK_LOG", title: "Log walks for remote TLB flushes",
-                 detail: "A remote TLB flush skips the walks another CPU had already redone.",
+            Knob(name: "HV_WALK_LOG", title: "Let a remote flush skip other pages' walks",
+                 detail: "A remote TLB flush whose walk was under way only for another page is let through instead of waiting for that CPU. Off, every such flush waits for the walking CPU, which costs a CPU's time during a login's switch storm.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WC_CHECK", title: "Check page-table walks against the tables",
                  detail: "Every walk the cache answers is also walked for real: a hit whose cached answer the tables no longer give is logged with its va, the cached pa and the walk's pa, and TTBR0/TTBR1. Slow: for a run that has to name a stale walk.",
@@ -105,8 +105,8 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's branch-cache targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "Skips the TLBI VMALLE1 xnu sends after a process switch, so a process's TLB entries and cached walks stay across the switch.",
-                 on: "1", off: "0", defaultOn: true),
+                 detail: "xnu sends a local TLBI VMALLE1 within about 20 us of a process switch, about 800 times a second; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. One in 128 is checked against the page tables first, and the flush is done when any entry it kept is out of date. On: a macOS 27 boot panics in the guest when every one of those flushes is executed, and reaches the desktop with the checked skip.",
+                 on: "2", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
             // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,
@@ -240,7 +240,7 @@ enum EngineTuning {
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
         // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
         "HV_GROUPS": "1",
-        "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_STATS": "0",       // seconds between engine stats lines in the log; 0 = off (a diagnostic: turn it on for a run that has to be read)
         "HV_STATS_HASH": "0",  // 1 also walks the full translated-block table on the guest CPU thread
         "HV_SCROLL_TRACE": "0", // 1 records displayed frame gaps and kernel scan time during hardware scrolling
     ]

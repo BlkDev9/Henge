@@ -42,10 +42,12 @@ struct InstallView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        // The title lives in the content, as the home page's does, with the same
-                        // empty bar above it, so it starts at the same height on every page.
-                        DeskTitle(installer.busy ? "Installing" : "Create a new Mac", key: "install")
-                            .deskTitleBlur(active: active)
+                        // The title lives in the page, drawn with the page: it scrolls,
+                        // pins and scales along with the rest of it and the view.
+                        DeskSubtitle(installer.busy ? "Installing" : "Create a new Mac", key: "install",
+                                     travel: Desk.titleCollapse,
+                                     threshold: Desk.titleCollapse * Desk.titlePinFraction,
+                                     reportKey: "install")
                         // Each card settles into its place as the one before gives
                         // way: pressing Install fades the choosing card out and settles
                         // the install screen — with its steps — into place, a fade with a

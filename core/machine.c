@@ -32,10 +32,17 @@ static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
-    /* HV_SWITCH_FLUSH (skipping the local TLBI VMALLE1 xnu issues right after a process switch) is off unless asked
-       since 2026-11-09: a checked skip on the phone found a kept user entry out of date (a stack page, no mapping),
-       the stale state that flush exists to retire (xnu reusing a hardware ASID, which can leave every process's kept
-       entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
+    /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
+       skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
+       It used to be off unless asked, after a checked skip on the phone found a kept user entry out of date (a
+       stack page, no mapping) -- the stale state that flush exists to retire, since xnu reusing a hardware ASID
+       can leave every process's kept entries stale, not just the incoming one's. But with the skip off, macOS 27
+       panics in the guest and with it checked it reaches the desktop: xnu issues that flush about 800 times a
+       second, so doing it each time is what the boot cannot survive. What is wrong with a whole-TLB flush at that
+       rate is the next thing to find (HV_TLB_FLUSH_ALL=1 clears all four tables instead of the entries logged as
+       filled since the last flush, and is the first test: an entry installed without being logged would then be
+       the one that never goes). 1: skip unchecked; 3: also the 20-200 us ones at a switch PC. */
+    hv_knob[HV_K_SWITCHFLUSH] = getenv("HV_SWITCH_FLUSH") ? atoi(getenv("HV_SWITCH_FLUSH")) : 2;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
@@ -506,12 +513,12 @@ static int init_rest(HvMachine *m) {
     /* HV_HOIST_CHECK: a loop's conditional branch back tests exit_req in the hot part instead of its exit
        doing so, which lets chaining take the guest's branch straight to the target block (one taken branch an
        iteration instead of two). Mac bench 2026-12-11, 25 rounds, median JIT/native: a two-instruction chained
-       loop 2.02x -> 1.12x, a jump-table loop 1.09x -> 0.96x; nothing else moved (see the PR).
-       OFF by default again: a macOS 27 boot panics in the guest with it on (8f9e492), and that was never
-       explained -- the knob's exit no longer tests exit_req (fixed in put_branch_exit, which now tests it on
-       the hoisted path too), but until a 27 boot with it on is seen to reach the desktop it is not a setting
-       a start gets by default. HV_HOIST_CHECK=1 asks for it. HV_EXIT_CHECKS still overrides it either way. */
-    hv_knob[HV_K_HOIST] = getenv("HV_HOIST_CHECK") ? atoi(getenv("HV_HOIST_CHECK")) : 0;
+       loop 2.02x -> 1.12x, a jump-table loop 1.09x -> 0.96x; nothing else moved (see the PR). ON, which it was
+       not between 8f9e492 (a macOS 27 boot panicked in the guest with it on) and this: that panic was the
+       hoisted exit's own exit_req test being skipped -- the slow code its asked path jumps to chained into the
+       target block and went on running with a request pending (put_branch_exit emits the test again now). A 27
+       boot with it on reaches the desktop. HV_HOIST_CHECK=0 turns it off; HV_EXIT_CHECKS overrides it either way. */
+    hv_knob[HV_K_HOIST] = getenv("HV_HOIST_CHECK") ? atoi(getenv("HV_HOIST_CHECK")) : 1;
     /* On unless asked: a code change used to drop every CPU's whole branch cache (~100/s with JavaScriptCore's JIT
        on the Mac bench, 300-390K refills/s after); now only the page's targets (Mac 2026-11-09: resets 195 -> 2/s,
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */

@@ -141,14 +141,16 @@ struct RootView: View {
                     ZStack(alignment: .top) {
                         pages
                         scrollEdge
-                        // The preview flies above the page's idle title — the title fades
-                        // and scales down with the page under it like the rest of the page —
-                        // and under the pinned mini title, which leaves upward with the tab
-                        // pill instead (the `zIndex`es below).
+                            .zIndex(2)
+                        // The preview flies above the page and its idle title, and under the
+                        // scroll-edge gradient and a pinned mini title, which leaves upward
+                        // with the tab pill instead (the `zIndex`es below).
                         bootZoomOverlay
                             .zIndex(1)
-                        pageTitle
-                            .zIndex(zoomOut && titlePinned ? 2 : 0)
+                        if zoomOut && titlePinned {
+                            pageTitle
+                                .zIndex(3)
+                        }
                         tabBar
                             // Two points down: the bar's top line sits level with the
                             // page's own back button and the window's controls beside it
@@ -173,16 +175,18 @@ struct RootView: View {
                     // pinned title is readable over content scrolling under it.
                     ZStack(alignment: .top) {
                         pages
-                            .overlay(alignment: .top) { topEdge }
-                            .overlay(alignment: .bottom) { bottomEdge }
-                        // As on iPad: the idle title stays under the flying preview and
-                        // fades and scales down with its page, while a pinned mini title
-                        // rides above the preview and leaves with the tab pill.
+                        // As on iPad: the preview flies above the page and its idle title,
+                        // and under the top gradient and a pinned mini title.
                         bootZoomOverlay
                             .zIndex(1)
-                        pageTitle
-                            .zIndex(zoomOut && titlePinned ? 2 : 0)
+                        topEdge
+                            .zIndex(2)
+                        if zoomOut && titlePinned {
+                            pageTitle
+                                .zIndex(3)
+                        }
                     }
+                    .overlay(alignment: .bottom) { bottomEdge }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         tabBar.padding(.bottom, 4)
                     }
@@ -322,7 +326,7 @@ struct RootView: View {
     /// their navigation bar (the back button) is never drawn under it.
     private var pages: some View {
         ZStack {
-            page(HomeView(start: startMac, press: startPressed,
+            page(HomeView(start: startMac, press: { _, _ in },
                           zoomingID: bootZoom?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
