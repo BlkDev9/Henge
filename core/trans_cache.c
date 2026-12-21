@@ -310,18 +310,33 @@ static int make_room_locked(HvTransCache *c, size_t need) {
 static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p, int used) {
     size_t need = plan_bytes(p->nhot, p->pool_at, p->npool, p->nrel, p->nsite);
     if (need > HV_TRANS_CACHE_MAX_PLAN || need > c->arena_capacity) return -1;
-    if (c->count >= c->capacity || align8(c->arena_len) + need > c->arena_capacity) {
-        /* A loaded cache arrives with its entry table exactly as full as the file: making room has
-           to be asked, not skipped. It used to skip it whenever the table was full, so a boot that
-           loaded a cache recorded nothing at all. */
+    size_t at = align8(c->arena_len);
+    if (c->count >= c->capacity || at + need > c->arena_capacity) {
+        /* Making room may move the plans of the arena, or write the ones it drops into the spill, and
+           the plan being added can be one of those: a plan the spill handed back and the replay is
+           promoting views its record there, and the ring appending what the arena drops wraps over
+           its oldest records. So the blob is built in the thread's own buffer before that, and copied
+           in once the room is made. A loaded cache arrives with its entry table exactly as full as
+           the file: making room has to be asked, not skipped. It used to skip it whenever the table
+           was full, so a boot that loaded a cache recorded nothing at all. */
+        static __thread unsigned char *blob;
+        static __thread size_t blob_cap;
+        if (need > blob_cap) {
+            unsigned char *grown = realloc(blob, need);
+            if (!grown) return -1;
+            blob = grown, blob_cap = need;
+        }
+        memset(blob, 0, need);
+        plan_write(blob, p);
         if (make_room_locked(c, need) != 0 || c->count >= c->capacity ||
             align8(c->arena_len) + need > c->arena_capacity)
             return -1;
+        at = align8(c->arena_len);
+        memcpy(c->arena + at, blob, need);
+    } else {
+        memset(c->arena + at, 0, need);
+        plan_write(c->arena + at, p);
     }
-    size_t at = align8(c->arena_len);
-    unsigned char *b = c->arena + at;
-    memset(b, 0, need);
-    plan_write(b, p);
     c->arena_len = at + need;
     HvTransCacheEntry x = *e;
     x.plan_off = (uint32_t)at;

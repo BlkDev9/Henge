@@ -334,7 +334,7 @@ struct RootView: View {
         ZStack {
             page(HomeView(start: startMac,
                           press: { mac, down in startPressed(mac, down: down) },
-                          zoomingID: BootFlight.shared.mac?.id ?? running?.id,
+                          zoomingID: running?.id,
                           zoomingOut: zoomOut,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)

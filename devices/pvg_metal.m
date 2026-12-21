@@ -1467,17 +1467,6 @@ static IOSurfaceRef make_iosurface(HvObject *to, const uint8_t *desc, uint64_t a
     return made;
 }
 
-/* A sample of every 64th byte, to tell cheaply whether pixels changed. */
-static uint64_t hash_bytes(const uint8_t *from, uint64_t len) {
-    uint64_t hash = 0xcbf29ce484222325ull;
-    for (uint64_t i = 0; i + 8 <= len; i += 64) {
-        uint64_t v;
-        memcpy(&v, from + i, 8);
-        hash = (hash ^ v) * 0x100000001b3ull;
-    }
-    return hash;
-}
-
 /* The same, over a range of any size: at most ~65536 samples, so even a 60 MB surface costs a fraction of a
    millisecond. Coarser than every 64th byte for a big one, which is what a redrawn picture changes. */
 static uint64_t hash_sample(const uint8_t *from, uint64_t len, uint64_t step) {
@@ -1491,7 +1480,20 @@ static uint64_t hash_sample(const uint8_t *from, uint64_t len, uint64_t step) {
     return hash;
 }
 
-static uint64_t guest_hash(HvObject *s) { return hash_bytes(s->mapped + s->first, s->alloc); }
+/* A range's change check: at least every 64th byte (what the check did before), and at most 2048 samples, so
+   a multi-plane surface's host IOSurface copy (sync_iosurface, at most twenty times a second while the
+   GPU uses it, page_check_due) costs a few cache lines a plane rather than every one: the 4K surface
+   15's 17.7 MB chroma plane goes from 276,000 samples to 2,048 (its 8.8 MB luma plane from 138,000
+   to 2,048), a 1.5 MB wallpaper tile from 24,000 to 4,096 and a 768 KB tile from 12,000 to 4,096;
+   all of them from about 1.8M samples every 50 ms to 330,000. A redrawn picture changes whole rows
+   and pages, which a sample per 8 KB at most still catches, as every 64th byte did. */
+static uint64_t hash_range(const uint8_t *from, uint64_t len) {
+    uint64_t step = len / 2048;
+    if (step < 64) step = 64;
+    return hash_sample(from, len, step);
+}
+
+static uint64_t guest_hash(HvObject *s) { return hash_range(s->mapped + s->first, s->alloc); }
 
 /* Plane i of a multi-plane surface in the guest's memory, or 0 bytes if its layout does not fit the allocation. */
 static uint64_t plane_bytes(HvObject *s, uint32_t i) {
@@ -1510,7 +1512,7 @@ static void sync_iosurface(HvObject *s) {
     uint64_t *have = s->shared_hashes ? (uint64_t *)s->shared_hashes.mutableBytes : s->plane_hash;
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
-            hashes[i] = hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
+            hashes[i] = hash_range(from + s->plane_from[i], plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
         if (!changed) return;
@@ -1979,7 +1981,12 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
             if (!plane) mapped_textures[@(h.mapping)] = o->object;
             return;
         }
-        /* From here on this surface's GPU writes stay in the host copy, as they all did before. */
+        /* From here on this surface's GPU writes stay in the host copy, as they all did before: the
+           wallpaper's Metal textures are its two-plane formats (542 RGB8_444_2P on the 444f tiles, 540
+           RGB8_420_2P on the 420f ones, 503 YCBCR8_444_2P on the 4K surface 15), which neither a linear
+           texture over the guest's buffer nor a private texture answers (the log of build 0.3.5 (101):
+           every tile surface "cannot sit on its pages; host copy"); only the single-plane views (13 R8Uint,
+           23 R16Uint) sit on the pages. */
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu on plane %u cannot sit on its pages; host copy", h.mapping, (unsigned long)t.pixelFormat, plane]];
         [self newIOSurface:surface mapping:h.mapping];
     }

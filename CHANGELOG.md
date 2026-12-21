@@ -6,6 +6,47 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Replay: a content hit keeps the RAM base and its code map as they are, and a promoted plan's blob is built before making room
+- A pool value that was a host pointer is stored as its region, its kind and an offset, and a content hit (the
+  same VA and bytes in another physical page) moved each of them by the page delta. The RAM region's base and
+  its per-page code map are offset 0 there, and they are the same pointer at every page of the region: the
+  emitted IC IVAU works the page index out as the access's host address less the base, so a base moved with
+  the page made the code read the code map of the page the plan was made in, and a content hit was refused
+  for every block whose page was not the region's first (`use_plan`'s moved case treated the base as a value
+  that names a page). Placement now leaves offset 0 where it is, checking only that the new page is in that
+  region (`core/translate.c`); a value that names a page keeps its checks and moves by the delta as before.
+  `HV_TRANS_CACHE_VERSION` is 10 (`henge-trans-10`), so a version 9 file is made again
+  (`core/trans_cache.h`).
+- Making room for a new plan moved the arena's blobs and appended the plans it dropped to the spill, and
+  the plan being added was written afterwards from a view it still held: a plan the spill handed back and
+  the replay was promoting views its record in the spill, and the ring appending what is dropped can wrap
+  over its oldest records, so the plan written could be another record's bytes; a plan of the arena itself
+  would have moved under the copy. `add_plan_locked` now builds the blob in the thread's own buffer before
+  making room, and copies it into the arena once there is room (`core/trans_cache.c`).
+- Verified on the build Mac: `make -B build/translate.o build/ios/core/translate.o build/trans_cache.o
+  build/ios/core/trans_cache.o` compiles clean (only the pre-existing `s->base` comparison warning),
+  `build/test_trans_cache` reports 0 failures, and `build/test_jit` passes (12 programs x 2 seeds, 0
+  failures, 360 blocks). Not booted in a guest: the next loaded-cache boot is what says whether a replayed
+  plan runs right, and whether the log names a refused plan (`HvStats.plan_bad`) at all.
+
+### The multi-plane surface's change check samples each plane at most 2048 times
+- The log of build `0.3.5 (101)` shows the video decoder fixed: `vtdec: end` reads 236 requests
+  answered, 0 refused; 80 frames decoded, 0 failed to decode, and both wallpaper sessions written
+  into the guest's surfaces (44 512x512 `444f` tiles and 36 1024x1024 `420f` tiles). What is left
+  in it is the multi-plane surfaces' host IOSurface copy: the guest's two-plane Metal formats (542
+  `RGB8_444_2P`, 540 `RGB8_420_2P` and 503 `YCBCR8_444_2P`) cannot sit on the guest's pages, so
+  every wallpaper tile surface is a host copy (`pvg-metal: surface N: format 542 on plane 0 cannot
+  sit on its pages; host copy`), and `sync_iosurface` compared its planes' bytes every 50 ms
+  (`HV_PVG_PAGE_CHECK_MS`, `hash_bytes` every 64th byte: 276,000 samples for the 4K surface 15's
+  17.7 MB chroma plane, 24,000 for a 1.5 MB `420f` tile and about 1.8M samples of all of them
+  every 50 ms). The check now samples a range at most 2048 times (`hash_range`, still at least
+  every 64th byte), so the 4K surface's planes cost a 67th to a 135th of that, a `420f` tile a
+  sixth and a `444f` tile a third (330,000 samples of all of them), and a redrawn picture, which
+  changes whole rows and pages, is caught as before.
+- `devices/pvg_metal.m` (`hash_range`, `guest_hash`, `sync_iosurface`). Not run on a device: the
+  next log's `pvg-metal` lines and image times say how much it helps; the two-plane formats still
+  take the host copy (`newIOSurface`).
+
 ### A wallpaper tile that fails on a pooled decoder is tried again on a fresh one
 - The log from build 40fd8b2 shows the hardware decoder decoding the tiles it shows directly
   (`decoded a 512x512 tile ('444f')` and `('420f')`, written into the guest's surface), but the
@@ -47,6 +88,15 @@ Every change keeps its original author in the git history.
   (`zoomingOut`), showing the giving picture otherwise. The reported slot frame is measured
   outside the bounce so the copy still leaves from the full rectangle.
   (`ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+- The root still fed that slot `BootFlight.shared.mac?.id ?? running?.id`, a value read
+  only when the root's state changed — after a close it stayed at the Mac's id, so the slot
+  stood empty (missing) until a scroll. It now carries `running?.id` alone (a session's
+  slot), and the flight is the `HeroPreview`'s own to read.
+- Pressing Start teleported the picture to 95% instead of giving along the button: the
+  hero's card sits under the page's `.transaction { $0.animation = nil }`, which stripped
+  the bounce's ease. The transaction now puts `DeskMotion.give` back while a press or a
+  flight holds the picture (`BootFlight.pressed` or `mac`), so it scales with the press
+  and the close's bounce as before.
 
 ### The Details page's spacing no longer counts the Done button
 - The Details sheet's bar exists for the Done button alone, and the pinned title hung a

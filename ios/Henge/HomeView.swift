@@ -14,8 +14,11 @@ struct HomeView: View {
     /// The root gives the preview's bounce inward while it is held, so the zoom scales up
     /// from the bottom of it the moment the finger lifts.
     let press: (VirtualMac, Bool) -> Void
-    /// The Mac whose picture is flying to the screen, or the one a session is running:
-    /// its hero slot holds empty for the while.
+    /// The Mac a session is running: its hero slot holds empty for the while. A flight's own
+    /// slot is the `HeroPreview`'s to read from `BootFlight` itself — this was
+    /// `BootFlight.shared.mac?.id ?? running?.id`, read only when the root's state changed,
+    /// and it stayed at the Mac's id after the flight cleared at a close: the slot stood
+    /// empty until a scroll redrew the root.
     let zoomingID: UUID?
     /// A start's (or close's) copy is flying between the hero and the screen: the hero
     /// slot holds its shape, empty, so the picture's own light flies with the copy.
@@ -176,6 +179,20 @@ struct HomeView: View {
                             .transaction { swap in
                                 if swap.animation == nil, let flight = flying, flight.flying {
                                     swap.animation = reduceMotion ? nil : DeskMotion.switchFly
+                                }
+                            }
+                            // The Start button's press is the other exception, and the one
+                            // that was missing: the hero's picture gives inward on the
+                            // flight's bounce (`BootFlight`), and this cancelled transaction
+                            // snapped it to its giving size in the frame the press began —
+                            // it teleported rather than scaling along the button. The bounce's
+                            // own ease is put back while a press or a flight holds the
+                            // picture (the press's give, a close's bounce); the bounce ramps
+                            // at 1 at rest, so nothing else here is animated.
+                            .transaction { swap in
+                                if swap.animation == nil,
+                                   BootFlight.shared.pressed != nil || BootFlight.shared.mac != nil {
+                                    swap.animation = reduceMotion ? nil : DeskMotion.give
                                 }
                             }
                             .transition(.opacity)
@@ -891,7 +908,7 @@ extension VirtualMac {
 /// The picture of the Mac, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
-    /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
+    /// The Mac a session is running: the slot holds its shape.
     let zoomingID: UUID?
     /// A start's (or close's) copy is flying between the hero and the screen: the slot
     /// holds its shape, empty.
@@ -1049,8 +1066,7 @@ private struct HeroPreview: View {
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
     /// the slot holds its shape, empty.
     let pictureHidden: Bool
-    /// The Mac whose picture is flying to the screen (a start), from the root: the slot
-    /// holds its shape.
+    /// The Mac a session is running, from the root: the slot holds its shape.
     let zoomingID: UUID?
     /// A start's (or close's) copy is flying between the hero and the screen: the slot
     /// holds its shape, empty.

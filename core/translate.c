@@ -2780,9 +2780,11 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    file that keeps what making room dropped. Both are placed by exactly the same code.
    `from_pa` is the physical page the plan was made in: the block's own page for the exact lookups,
    an entry's page for the content lookup, whose page holds the same bytes. A pool value that was a
-   host pointer is the region offset of a byte of a page, so a content hit moves it by the page
-   delta: the same byte of the same code at the new page. A value that names another page than the
-   plan's cannot be moved that way -- it is not this plan at the new page -- and refuses the hit. */
+   host pointer naming a page (the code map's entry of one, a byte of the region) is moved by the page
+   delta for a content hit: the same byte of the same code at the new page. A value that names another
+   page than the plan's cannot be moved that way -- it is not this plan at the new page -- and refuses
+   the hit. The region's base and its code map name no page: every page shares them, so they stay as
+   they are (the code finds the page from the base it already holds). */
 static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa) {
     Emit *e = &E;
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
@@ -2800,20 +2802,23 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
         if (!r->host) return 1;
         uint64_t off = p->pool[k];
         if (moved) {
-            /* A code map is one byte a page, so its offset is a page index: 0 is the region's array
-               itself, which every page of it shares. Any other value names one page, and this plan
-               can only move when that page is the one it was made from and the new page is in the
-               same region (the delta is the region's). */
+            /* The page this plan is placed in is another one, in the same region (the delta is the
+               region's). A code map is one byte a page, so its offset is a page index: 0 is the
+               region's array itself, and the RAM region's base is 0 as well. Both are the same
+               pointer at every page of the region (the code works the page out from the base: the
+               host address of the access less the base), so neither moves with the page. Any other
+               value names one page, and this plan can only move when that page is the one it was
+               made from (a code map's entry is its page, a RAM value its byte). */
+            if (b->pa < r->pa || b->pa - r->pa >= r->size) return 1;
+            if (off == 0) {
+                e->pool[k] = (uint64_t)(uintptr_t)((kind & 0x80u) ? r->code_pages : r->host);
+                continue;
+            }
             if (!(kind & 0x80u)) {
                 if (((r->pa + off) & ~page_mask) != (from_pa & ~page_mask)) return 1;
-                if (b->pa < r->pa || b->pa - r->pa >= r->size) return 1;
                 off += delta;
-            } else if (off == 0) {
-                e->pool[k] = (uint64_t)(uintptr_t)r->code_pages;
-                continue;
             } else {
                 if (r->pa + (off << HV_TLB_PAGE_BITS) != from_pa) return 1;
-                if (b->pa < r->pa || b->pa - r->pa >= r->size) return 1;
                 off += delta >> HV_TLB_PAGE_BITS;
             }
         }

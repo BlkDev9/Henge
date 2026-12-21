@@ -28,7 +28,7 @@
    emitter. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 9u
+#define HV_TRANS_CACHE_VERSION 10u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -49,10 +49,13 @@
    the bump that follows the pool's host pointers being marked where the emitter puts them (put_lit_ptr)
    instead of being taken for host pointers by their number: a version 8 plan can hold a guest
    address that fell inside a RAM mapping's range, kept as a pointer into it, which a replay on the
-   next boot would move to another mapping's address. hv_translate_emitter_stamp
+   next boot would move to another mapping's address. Version 10 is the bump that follows a content
+   hit leaving the region's base and its code map where they are (use_plan): a version 9 plan's
+   IC IVAU that moved to another page had its base moved with it, which read the code map of the
+   page the plan was made in. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-9"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-10"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
