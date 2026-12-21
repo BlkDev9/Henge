@@ -289,6 +289,11 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
        it here because the mapping backs a named memory entry. The file-backed shape that
        replaced both costs more than it saves -- see hv_vmapple_create -- so the refusal is
        logged and the region kept, and guest RAM is a file only when HV_RAM_FILE names one. */
+    /* Wired memory is never taken back, so ask for that before the weaker advice: it is the
+       only other answer the kernel has. On the device the wired-page limit refuses a region
+       this size, and the log says so; a refusal costs nothing but the call. */
+    if (mlock((void *)base, size) != 0) fprintf(stderr, "hengevm: guest RAM could not be wired (%s)\n", strerror(errno));
+    else fprintf(stderr, "hengevm: guest RAM is wired\n");
     /* 1024 is MADV_PROTECT: the iPhoneOS SDK's header omits it, the kernel knows it. */
 #ifndef MADV_PROTECT
 #define MADV_PROTECT 1024

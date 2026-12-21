@@ -6,6 +6,27 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The pages come back even when the task owns them: a canary and a wire
+- This build's boots ran with `guest RAM (6144 MB) is outside the footprint, owned by this
+  task` -- the ownership call was accepted -- and the system took the pages back anyway.
+  The AES ring caught it this time instead of leaving it to inference: a healthy
+  `20000000 d300f79a 154f4297 8717fc9b edf937ae` early in the ring, and 29 seconds later
+  `20000000 00000000 00000000 00000000 00000000` -- the guest writing an all-zero key it
+  had read from its own RAM -- with `softwareupdated` panicking on `non-sensical crypto
+  hash method` at 68 seconds, and the second boot stopped by hand. So an owner is not what
+  the pressure handler asks; the ledger tag is, and `LEDGER_NO_FOOTPRINT` means the pages
+  are not the app's to keep.
+- Two things from that. The last standard lever is tried in `devices/vmapple.c`: guest RAM
+  is `mlock`ed where the region is built, since wired memory is the one shape the system
+  cannot take, and the boot log says whether it took (it is expected to be refused by the
+  wired-page limit, which the log will name).
+- And the taking is watched now rather than inferred. The first bytes of the held device
+  tree are the root node's header: this file never writes them and the guest only reads
+  the tree, so a change there means the page changed under both. That canary is compared
+  every poll (`host/dt_fixup.c`), keeps being compared after the 120-second scan window
+  because the boots that die from this die minutes in, and prints both what it read and
+  what it should have read when it fires.
+
 ### Guest RAM outside the footprint is owned by the task now
 - The region outside the footprint booted a whole Mac and kept it: this build's first boot
   ran iBoot, the kernel, the login screen, hardware video decoding (512x512 tiles into the
