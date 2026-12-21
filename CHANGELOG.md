@@ -81,13 +81,13 @@ Every change keeps its original author in the git history.
   and the host died with `FATAL SIGNAL 11` in `hv_translate_place`, a data abort reading
   guest RAM that the recovery handler passed to the app's crash handler, the shape
   predicted for a page taken back mid-run. The answer tried first was file-backed RAM: the
-  region given back and the machine built on a file beside the disk's image, created,
-  unlinked at once and mapped -- the shape the balloon test already exercises, an evicted
-  page of a file coming back with its contents, not zeroes. It did not survive the
-  device: the boots that followed it are the entry below, and it is now opt-in behind
-  `HV_RAM_FILE` instead. The boot log still says which way the RAM went:
-  `guest RAM is protected from paging out`, `guest RAM (6144 MB) is backed by a file`, or
-  nothing beyond the refusal line when the region stayed as it was.
+  region given back and the machine built on a file, created, unlinked at once and mapped --
+  the shape the balloon test already exercises, an evicted page of a file coming back with
+  its contents, not zeroes. It did not survive the device: the boots that followed it are
+  the first entry below. What it taught is the order, and the region is kept now rather
+  than given back. The boot log says which of the three shapes guest RAM took:
+  `guest RAM is protected from paging out`, `guest RAM (6144 MB) is outside the footprint`,
+  or `guest RAM (6144 MB) is backed by a file`, with the reason when it is the file.
 - The recovery's passing of that fault was silent, which is how it reached the app's
   handler with no engine line in the log at all. It now says why it declined: the fault
   address fell in no guest RAM region (with the regions listed, `host/vm.c`), or the
@@ -124,28 +124,33 @@ Every change keeps its original author in the git history.
   write-back queue from the boot's first seconds, gigabytes of flash writes racing
   the boot's own disk reads. It reads the pages now: they are paged in, clean, and
   the kernel has nothing to write back.
-- The build with that fix answered the question, and the answer was no. The two earlier
-  runs' iBoot panic was the same instruction and the same stacktrace every time
-  (`0x70076678` down through `0x70081fc0`), and the fixed build got past exactly that
-  point in stage 1 -- the difference between runs was the host's own page-fault work
-  during the guest's first seconds, so the panic is a race, not bad data. What the boot
-  did next was worse than the panic: no frame was drawn for two and a half minutes
-  (`GPU frames/10s 0` throughout), `blocks/s` sat at 2-6 k against a healthy 50-250 k,
-  and the Mac died in `syspolicyd`'s crypto at about two minutes -- with the AES ring
-  healthy to the trap. Every guest write to a file-backed page dirties a page of the
-  file, so the whole of guest RAM goes through the filesystem during the boot and never
-  stops afterwards; that I/O is what the guest is starved on. So file-backed RAM is not
-  the answer on this device, and the automatic fallback is withdrawn: guest RAM is the
-  region outside the footprint again, exactly as the build that ran sixteen clean
-  minutes had it, and the file is an experiment behind `HV_RAM_FILE` (`devices/vmapple.c`,
-  `host/vm.c`). The prefault read fix and the refusal log stay.
-- The trap dump earned its keep on this run too: the crypto panic's format string reads
+- The build with that fix answered the question, and the answer was no: what the boot did
+  next was worse than the panic. No frame was drawn for two and a half minutes
+  (`GPU frames/10s 0` throughout), `blocks/s` sat at 2-6 k against a healthy 50-250 k, and
+  the Mac died in `syspolicyd`'s crypto (AppleImage4) at about two minutes -- with the AES
+  ring healthy to the trap, and the same instruction and caller offset as the run before.
+  Every guest write to a file-backed page dirties a page of the file, so the whole of guest
+  RAM goes through the filesystem during the boot and never stops afterwards; that I/O is
+  what the guest is starved on.
+- And the file was never only the fallback. The app names one on every boot
+  (`ios/Henge/Machines.swift`, unchanged since `6acb7ab`), and the engine's order is what
+  decides whether it is used: the region outside the footprint first, the file when the
+  kernel refuses that outright -- exactly as the app's own comment describes it. The two
+  builds that crawled reached the file (one because the refused region was given back, the
+  next because the file was tried first). The build that reached the desktop never reached
+  it at all: `6acb7ab` kept the region it had. So the order is the fix: `alloc_no_footprint`
+  keeps the region when `madvise(MADV_PROTECT)` is refused, logs the risk, and the file is
+  reached only when the region cannot be had (`devices/vmapple.c`); the boot log now names
+  which of the three shapes guest RAM took, and says why when it is the file.
+- The trap dump earned its keep on both runs: the crypto panic's format string reads
   `"%s"`, so the message ends with a colon because the name really is an empty string,
   and `x3` -- the stack slot at `sp + 0x198` the earlier dumps put the argument at --
-  holds two stack addresses, a saved frame, not a string buffer. Nothing at the trap
-  points at memory that was zeroed; the empty name is the guest's own table lookup. The
-  stale panic the guest persists (`2B3AFDC0`, an old `opendirectoryd` kalloc over-read)
-  is still printed beside the live one until the guest's panic dialog is collected.
+  holds stack addresses, a saved frame, not a string buffer. Nothing at the trap points at
+  memory that was zeroed; the empty name is the guest's own lookup. The second run's stack
+  head read as twenty zeroed words and four `ffffffff`, which is a stack page never written
+  below this frame, not a page taken back. The stale panic the guest persists (`2B3AFDC0`,
+  an old `opendirectoryd` kalloc over-read) is still printed beside the live one until the
+  guest's panic dialog is collected.
 
 ### A quick tap on Start starts the Mac again, with the bounce kept
 - The Start button's under-finger press came back (the preview takes the hero's place and

@@ -372,15 +372,21 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
        pages and not pages of a mapped file, which it can also write out and
        drop by itself, so the guest can have more RAM than the app may hold.
        The file is unlinked at once and goes away with the process.
-       Opt-in, and not the default: on the device every guest write dirties a page of the
-       file, so the whole of guest RAM (gigabytes) goes through the filesystem during the
-       boot and keeps going through it after -- boots that never draw a frame, run at a
-       thousand blocks a second and die in the guest's own crypto a couple of minutes in.
-       Until that cost has an answer, the ordinary shape stays: the region outside the
-       footprint, which the system may take back (see alloc_no_footprint). */
+       The app names one on every boot (ios/Henge/Machines.swift), and it is the second
+       choice, as it says there: the region outside the footprint first, the file only when
+       the kernel refuses that outright. It has to be that way round. Every guest write to a
+       file-backed page dirties a page of the file, so the whole of guest RAM goes through
+       the filesystem during the boot and keeps going through it after -- boots that never
+       draw a frame, run at a few thousand blocks a second and die in the guest's own crypto
+       a couple of minutes in, which is exactly what the two builds that preferred the file
+       did. */
     const char *ram_file = getenv("HV_RAM_FILE");
     b->ram = MAP_FAILED;
-    if (ram_file && *ram_file) {
+    if (!getenv("HV_RAM_NO_LEDGER")) {
+        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
+        if (free_of_footprint) b->ram = free_of_footprint;
+    }
+    if (b->ram == MAP_FAILED && ram_file && *ram_file) {
         int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
             unlink(ram_file);
@@ -389,9 +395,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
             else close(fd);
         }
-        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using the anonymous region\n", ram_file, strerror(errno));
+        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using anonymous memory\n", ram_file, strerror(errno));
         else {
-            fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(ram_size >> 20));
+            fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file (the region outside the footprint was refused)\n", (unsigned long long)(ram_size >> 20));
             if (!getenv("HV_RAM_NO_PREFAULT")) {
                 struct PrefaultArgs *a = malloc(sizeof *a);
                 a->ram = b->ram, a->size = ram_size;
@@ -399,10 +405,6 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
                 else free(a);
             }
         }
-    }
-    if (b->ram == MAP_FAILED && !getenv("HV_RAM_NO_LEDGER")) {
-        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
-        if (free_of_footprint) b->ram = free_of_footprint;
     }
     if (b->ram == MAP_FAILED) {
         b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
