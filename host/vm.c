@@ -822,7 +822,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     legacy_identity = c->legacy_identity != 0;
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = id.model, .soc_name = id.soc_name, .model_number = id.model_number};
+                       .model = id.model, .soc_name = id.soc_name};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */

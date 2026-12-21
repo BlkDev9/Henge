@@ -2831,21 +2831,33 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
     e->nsite = p->nsite;
     e->flat = p->flat;
     if (p->nsite) memcpy(e->site, p->site, (size_t)p->nsite * sizeof *e->site);
-    /* What the file's sites say must fit the words it holds: a site is a word of one part and the word it names is
+    /* What the file's records say must fit the words it holds: a site is a word of one part and the word it names is
        the exit's B (`put_branch_exit` writes `B_OP | 1`, and a plan is recorded before anything is patched, so the
-       site never holds anything else). A site or stub outside its own part, or a site word that is not a B, is not
-       this block's to place: chaining would write through it, so the block is decoded again and the rest of the
-       plan is not tried. */
+       site never holds anything else); its stub is a word too and its conditional branch is one chaining retargets
+       (hv_site_is_branch, hv_branch_retarget's kinds); and a cross-part link is a word of the part it is in. A
+       record that does not fit is not this block's to place: chaining or the link patch would write through it, so
+       the block is decoded again and the rest of the plan is not tried. */
+    for (uint32_t k = 0; k < e->nrel; k++) {
+        const HvTransCacheRel *r = &e->rel[k];
+        if (r->at < (r->from_cold ? e->pool_at : e->nhot)) continue;
+        if (m->stats.plan_bad++ < 4)
+            fprintf(stderr, "hengevm: trans cache: plan at va %llx: link %u at %u (cold %u) to %u, out of hot %u, cold %u; decoded again\n",
+                    (unsigned long long)b->va, k, r->at, (unsigned)r->from_cold, r->target, e->nhot, e->pool_at);
+        return 1;
+    }
     for (uint32_t k = 0; k < e->nsite; k++) {
         const HvTransCacheSite *s = &e->site[k];
         uint32_t code_words = s->cold ? e->pool_at : e->nhot, stub_words = s->stub_cold ? e->pool_at : e->nhot;
         int bad = s->at >= code_words || s->stub >= stub_words || (s->has_cond && s->cond_at >= e->nhot);
-        uint32_t word = bad ? 0 : (s->cold ? e->cold : e->hot)[s->at];
+        uint32_t word = bad ? 0 : (s->cold ? e->cold : e->hot)[s->at], cond = bad ? 0 : s->has_cond ? e->hot[s->cond_at] : 0;
+        uint32_t cand = cond;
         if (!bad) bad = !hv_site_is_branch(&word);
+        if (!bad && s->has_cond) bad = !hv_branch_retarget(&cand, 0);
         if (!bad) continue;
         if (m->stats.plan_bad++ < 4)
-            fprintf(stderr, "hengevm: trans cache: plan at va %llx: site %u (cold %u) at %u (word %08x) out of hot %u, cold %u or not a B; decoded again\n",
-                    (unsigned long long)b->va, k, (unsigned)s->cold, s->at, word, e->nhot, e->pool_at);
+            fprintf(stderr, "hengevm: trans cache: plan at va %llx: site %u at %u cold %u stub %u cold %u cond %u has %u target %llx: word %08x, cond word %08x; out of hot %u, cold %u or not a branch; decoded again\n",
+                    (unsigned long long)b->va, k, s->at, (unsigned)s->cold, s->stub, (unsigned)s->stub_cold,
+                    (unsigned)s->cond_at, (unsigned)s->has_cond, (unsigned long long)s->target, word, cond, e->nhot, e->pool_at);
         return 1;
     }
     b->ninsns = ninsns;

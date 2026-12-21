@@ -105,6 +105,7 @@ typedef struct {
     int codec;                    /* HV_VTDEC_H264 or HV_VTDEC_HEVC (the sets' codec) */
     uint32_t fourcc;              /* the picture format the decoder gives */
     int tile;                     /* made for a tile session: kept in the pool on forget */
+    uint32_t tiles;               /* tile decodes this guest session has made */
 } VtStream;
 
 struct HvVtdecDecode {
@@ -186,6 +187,7 @@ static void drop_stream(VtStream *s) {
     s->codec = 0;
     s->fourcc = 0;
     s->tile = 0;
+    s->tiles = 0;
 }
 
 /* One frame the decoder's output callback fills in, waited for on its condition variable. */
@@ -306,9 +308,12 @@ static void pool_clear(HvVtdecDecode *d, int i) {
 }
 
 /* Takes a tile session whose guest session went and keeps it for the next one. A stream that is not
-   a tile session's, or has no session, is dropped. */
+   a tile session's, has no session, or decoded several tiles is dropped: a session that decodes a
+   sequence of tiles keeps its references in its own decoder, so another guest session's stream must
+   not inherit them (the wallpaper HEICs decode every tile in one session; the desktop's tiles open
+   one session each). */
 static void pool_put(HvVtdecDecode *d, VtStream *s) {
-    if (!s->session || !s->tile) {
+    if (!s->session || !s->tile || s->tiles != 1) {
         drop_stream(s);
         memset(s, 0, sizeof *s);
         return;
@@ -347,6 +352,7 @@ static int pool_take(HvVtdecDecode *d, VtStream *s, int codec, const PsSet *ps, 
     *s = d->pool[best];
     memset(&d->pool[best], 0, sizeof d->pool[best]);
     d->pool_used[best] = 0;
+    s->tiles = 0; /* a new guest session's decodes start from none */
     return 1;
 }
 
@@ -539,8 +545,11 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
 
     VtStream *s = &d->s[slot];
     uint8_t needed = codec == HV_VTDEC_H264 ? (uint8_t)(1u << PS_SPS | 1u << PS_PPS) : 0x7;
+    PsSet merged;
+    memset(&merged, 0, sizeof merged);
+    int from_pool = 0;
     if ((now.have & needed) == needed) {
-        PsSet merged = s->ps;
+        merged = s->ps;
         for (int i = 0; i < PS_MAX; i++)
             if (now.have & (1u << i)) {
                 memcpy(merged.data[i], now.data[i], now.len[i]);
@@ -548,11 +557,12 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
                 merged.have |= (uint8_t)(1u << i);
             }
         if (!s->session || s->codec != codec || !ps_same(&merged, &s->ps)) {
-            int from_pool = 0;
             if (s->session) drop_stream(s);
             /* A tile session's decoder from the pool is one the hardware already made: the guest
-               opens a decoder session for each tile, and making a hardware session costs more than
-               the tile to decode. */
+               opens a decoder session for each wallpaper tile, and making a hardware session costs
+               more than the tile to decode. One the stream fails is replaced below by a fresh
+               decoder of this stream's own, so a pooled decoder cannot leave the tile to the guest's
+               software decoder. */
             if (tile) from_pool = pool_take(d, s, codec, &merged, surface_fourcc);
             if (!from_pool && make_session(s, codec, &merged, surface_fourcc, tile, err, errlen) != 0) {
                 free(avcc);
@@ -568,111 +578,146 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         free(avcc);
         return fail(err, errlen, "no parameter sets before the picture");
     }
+    if (tile) s->tiles++;
 
-    CMBlockBufferRef bb = NULL;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, navcc, kCFAllocatorDefault, NULL, 0, navcc,
-                                                     kCMBlockBufferAssureMemoryNowFlag, &bb);
-    if (st == noErr) st = CMBlockBufferReplaceDataBytes(avcc, bb, 0, navcc);
-    free(avcc);
-    if (st != noErr) {
-        if (bb) CFRelease(bb);
-        return fail(err, errlen, "sample buffer's block failed (%d)", (int)st);
-    }
-    CMSampleBufferRef sample = NULL;
-    size_t sample_size = navcc;
-    st = CMSampleBufferCreate(kCFAllocatorDefault, bb, true, NULL, NULL, s->fd, 1, 0, NULL, 1, &sample_size, &sample);
-    CFRelease(bb);
-    if (st != noErr) {
-        if (sample) CFRelease(sample);
-        return fail(err, errlen, "sample buffer failed (%d)", (int)st);
-    }
+    /* One decode on the session made (or taken from the pool). A tile a pooled session fails is
+       tried once more on a decoder made fresh from this stream's own parameter sets: the pooled one
+       may hold another stream's reference frames or output. */
+    for (int attempt = 0;; attempt++) {
+        CMBlockBufferRef bb = NULL;
+        OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, navcc, kCFAllocatorDefault, NULL, 0, navcc,
+                                                         kCMBlockBufferAssureMemoryNowFlag, &bb);
+        if (st == noErr) st = CMBlockBufferReplaceDataBytes(avcc, bb, 0, navcc);
+        if (st != noErr) {
+            if (bb) CFRelease(bb);
+            fail(err, errlen, "sample buffer's block failed (%d)", (int)st);
+            goto retry_or_return;
+        }
+        CMSampleBufferRef sample = NULL;
+        size_t sample_size = navcc;
+        st = CMSampleBufferCreate(kCFAllocatorDefault, bb, true, NULL, NULL, s->fd, 1, 0, NULL, 1, &sample_size, &sample);
+        CFRelease(bb);
+        if (st != noErr) {
+            if (sample) CFRelease(sample);
+            fail(err, errlen, "sample buffer failed (%d)", (int)st);
+            goto retry_or_return;
+        }
 
-    DecodeWait w;
-    memset(&w, 0, sizeof w);
-    pthread_mutex_init(&w.mu, NULL);
-    pthread_cond_init(&w.cv, NULL);
-    VTDecodeInfoFlags info = 0;
-    st = VTDecompressionSessionDecodeFrame(s->session, sample, 0, &w, &info);
-    CFRelease(sample);
-    if (st != noErr) {
-        pthread_cond_destroy(&w.cv);
-        pthread_mutex_destroy(&w.mu);
-        return fail(err, errlen, "decoding failed (%d)", (int)st);
-    }
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct timespec until = {tv.tv_sec + 5, (long)tv.tv_usec * 1000};
-    pthread_mutex_lock(&w.mu);
-    while (!w.done) {
-        if (pthread_cond_timedwait(&w.cv, &w.mu, &until) == ETIMEDOUT) break;
-    }
-    int done = w.done;
-    OSStatus status = w.status;
-    CVImageBufferRef pb = w.image;
-    w.image = NULL;
-    pthread_mutex_unlock(&w.mu);
-    if (!done) {
-        /* The decoder stalled: finish what it still holds and drop the session, so nothing comes
-           back into w after it goes. */
-        VTDecompressionSessionWaitForAsynchronousFrames(s->session);
-        VTDecompressionSessionInvalidate(s->session);
-        CFRelease(s->session);
-        s->session = NULL;
+        DecodeWait w;
+        memset(&w, 0, sizeof w);
+        pthread_mutex_init(&w.mu, NULL);
+        pthread_cond_init(&w.cv, NULL);
+        VTDecodeInfoFlags info = 0;
+        st = VTDecompressionSessionDecodeFrame(s->session, sample, 0, &w, &info);
+        CFRelease(sample);
+        if (st != noErr) {
+            pthread_cond_destroy(&w.cv);
+            pthread_mutex_destroy(&w.mu);
+            fail(err, errlen, "decoding failed (%d)", (int)st);
+            goto retry_or_return;
+        }
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct timespec until = {tv.tv_sec + 5, (long)tv.tv_usec * 1000};
         pthread_mutex_lock(&w.mu);
-        CVImageBufferRef late = w.image;
+        while (!w.done) {
+            if (pthread_cond_timedwait(&w.cv, &w.mu, &until) == ETIMEDOUT) break;
+        }
+        int done = w.done;
+        OSStatus status = w.status;
+        CVImageBufferRef pb = w.image;
         w.image = NULL;
         pthread_mutex_unlock(&w.mu);
-        if (late) CVPixelBufferRelease(late);
+        if (!done) {
+            /* The decoder stalled: finish what it still holds and drop the session, so nothing comes
+               back into w after it goes. */
+            VTDecompressionSessionWaitForAsynchronousFrames(s->session);
+            VTDecompressionSessionInvalidate(s->session);
+            CFRelease(s->session);
+            s->session = NULL;
+            pthread_mutex_lock(&w.mu);
+            CVImageBufferRef late = w.image;
+            w.image = NULL;
+            pthread_mutex_unlock(&w.mu);
+            if (late) CVPixelBufferRelease(late);
+            pthread_cond_destroy(&w.cv);
+            pthread_mutex_destroy(&w.mu);
+            fail(err, errlen, "no picture from the decoder after 5 s");
+            goto retry_or_return;
+        }
         pthread_cond_destroy(&w.cv);
         pthread_mutex_destroy(&w.mu);
-        return fail(err, errlen, "no picture from the decoder after 5 s");
-    }
-    pthread_cond_destroy(&w.cv);
-    pthread_mutex_destroy(&w.mu);
-    if (status != noErr || !pb) {
-        if (pb) CVPixelBufferRelease(pb);
-        /* the sample's NAL count, its first NAL's type and the first bytes of that NAL: 19/20/21
-           an IDR frame, 1 a P frame (a P frame with no reference of its own is
-           kVTVideoDecoderReferenceMissingErr); the bytes say what the slice names — a bad
-           picture names a PPS or a size the format description's parameter sets do not have.
-           HEVC also says the NAL header's TemporalId and the sub-layers its SPS names: a
-           TSA picture of a sub-layer past them is what the wallpaper's failed frames are. */
-        char head[3 * 8 + 1];
-        size_t n = first_len < 8 ? first_len : 8, at = 0;
-        for (size_t i = 0; i < n; i++)
-            at += (size_t)snprintf(head + at, sizeof head - at, i ? " %02x" : "%02x", first[i]);
-        char tid[80] = "";
-        if (codec == HV_VTDEC_HEVC && first_len >= 2 && (s->ps.have & (1u << PS_SPS)) &&
-            s->ps.len[PS_SPS] >= 3)
-            snprintf(tid, sizeof tid, "; its TemporalId %d, of the SPS's %u sub-layers",
-                     (int)(first[1] & 7) - 1, (unsigned)((s->ps.data[PS_SPS][2] >> 1) & 7) + 1);
-        return fail(err, errlen, "decoder returned %d (%zu NAL units, the first type %d, its first bytes %s%s)",
-                    (int)status, npic, first_type, n ? head : "-", tid);
-    }
+        if (status != noErr || !pb) {
+            if (pb) CVPixelBufferRelease(pb);
+            /* the sample's NAL count, its first NAL's type and the first bytes of that NAL: 19/20/21
+               an IDR frame, 1 a P frame (a P frame with no reference of its own is
+               kVTVideoDecoderReferenceMissingErr); the bytes say what the slice names — a bad
+               picture names a PPS or a size the format description's parameter sets do not have.
+               HEVC also says the NAL header's TemporalId and the sub-layers its SPS names: a
+               TSA picture of a sub-layer past them is what the wallpaper's failed frames are. */
+            char head[3 * 8 + 1];
+            size_t n = first_len < 8 ? first_len : 8, at = 0;
+            for (size_t i = 0; i < n; i++)
+                at += (size_t)snprintf(head + at, sizeof head - at, i ? " %02x" : "%02x", first[i]);
+            char tid[80] = "";
+            if (codec == HV_VTDEC_HEVC && first_len >= 2 && (s->ps.have & (1u << PS_SPS)) &&
+                s->ps.len[PS_SPS] >= 3)
+                snprintf(tid, sizeof tid, "; its TemporalId %d, of the SPS's %u sub-layers",
+                         (int)(first[1] & 7) - 1, (unsigned)((s->ps.data[PS_SPS][2] >> 1) & 7) + 1);
+            fail(err, errlen, "decoder returned %d (%zu NAL units, the first type %d, its first bytes %s%s)",
+                 (int)status, npic, first_type, n ? head : "-", tid);
+            goto retry_or_return;
+        }
 
-    int32_t format = (int32_t)CVPixelBufferGetPixelFormatType(pb);
-    const VtDecodeFormat *f = format_of_cv(format);
-    if (!f) {
+        int32_t format = (int32_t)CVPixelBufferGetPixelFormatType(pb);
+        const VtDecodeFormat *f = format_of_cv(format);
+        if (!f) {
+            CVPixelBufferRelease(pb);
+            fail(err, errlen, "picture is 0x%x, not a format this host reads", (unsigned)format);
+            goto retry_or_return;
+        }
+        size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
+        if (pw != width || ph != height) {
+            CVPixelBufferRelease(pb);
+            fail(err, errlen, "picture is %zux%zu, not %ux%u", pw, ph, width, height);
+            goto retry_or_return;
+        }
+        CVReturn kr = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        if (kr != kCVReturnSuccess) {
+            CVPixelBufferRelease(pb);
+            fail(err, errlen, "locking the picture failed (%d)", (int)kr);
+            goto retry_or_return;
+        }
+        int r;
+        if (f->fourcc == VTDEC_FOURCC('B', 'G', 'R', 'A')) {
+            r = convert_bgra(pb, out, width, height, err, errlen);
+        } else {
+            r = copy_planar(pb, out, width, height, f, err, errlen);
+        }
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(pb);
-        return fail(err, errlen, "picture is 0x%x, not a format this host reads", (unsigned)format);
+        free(avcc);
+        return r;
+
+    retry_or_return:
+        if (attempt == 0 && from_pool) {
+            /* the pooled decoder failed the stream: a fresh decoder of this stream's own is made,
+               and the picture is tried on it once more */
+            char why[200];
+            snprintf(why, sizeof why, "%s", err && errlen && err[0] ? err : "the decoder failed the picture");
+            drop_stream(s);
+            from_pool = 0;
+            if (make_session(s, codec, &merged, surface_fourcc, tile, err, errlen) != 0) {
+                free(avcc);
+                return -1;
+            }
+            s->tiles = 1; /* this is the first tile of the decoder just made */
+            static int said_retry;
+            if (said_retry++ < 8)
+                fprintf(stderr, "vtdec: a tile fails on its pooled decoder (%s); a fresh one is made\n", why);
+            continue;
+        }
+        free(avcc);
+        return -1;
     }
-    size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
-    if (pw != width || ph != height) {
-        CVPixelBufferRelease(pb);
-        return fail(err, errlen, "picture is %zux%zu, not %ux%u", pw, ph, width, height);
-    }
-    CVReturn kr = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    if (kr != kCVReturnSuccess) {
-        CVPixelBufferRelease(pb);
-        return fail(err, errlen, "locking the picture failed (%d)", (int)kr);
-    }
-    int r;
-    if (f->fourcc == VTDEC_FOURCC('B', 'G', 'R', 'A')) {
-        r = convert_bgra(pb, out, width, height, err, errlen);
-    } else {
-        r = copy_planar(pb, out, width, height, f, err, errlen);
-    }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferRelease(pb);
-    return r;
 }

@@ -16,10 +16,8 @@ typedef struct HvCfgParams {
     uint32_t rnd;
     uint8_t mac_en0[6], mac_en1[6], mac_wifi0[6], mac_bt0[6];
     /* NULL or empty serial: derived from the ECID (devices/serial.c), not QEMU's "1234". model
-       and soc_name fall back to QEMU's defaults. model_number is the "Mod#" syscfg slot the
-       firmware resolves the tree's model-number from: the part number System Information shows.
-       NULL: QEMU's "D/A" placeholder, as before. */
-    const char *serial, *model, *soc_name, *model_number;
+       and soc_name fall back to QEMU's defaults. */
+    const char *serial, *model, *soc_name;
     uint64_t seed;  /* nonzero: `rnd` gives a reproducible sequence (for debugging) */
 } HvCfgParams;
 

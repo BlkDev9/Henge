@@ -66,7 +66,8 @@ int main(void) {
     memcpy(proc + HV_LEGACY_PROC_COMM + 17, "AppleIDSettings", 16);
     check("account settings extension", hv_legacy_vmm_process(proc, sizeof proc, &name), 1);
     const char *services[] = {"mobileactivationd", "fairplaydeviceidentityd", "AKFollowUpExtension",
-        "appstoreagent", "Messages", "FaceTime", "cloudd", "CloudKeychainProxy", "cdpd", "secd", "Passwords"};
+        "appstoreagent", "Messages", "FaceTime", "cloudd", "CloudKeychainProxy", "cdpd", "secd", "Passwords",
+        "AppSSOAgent", "AppSSODaemon", "itunescloudd"};
     for (unsigned i = 0; i < sizeof services / sizeof *services; i++) {
         size_t n = strlen(services[i]), short_n = n < 16 ? n : 16;
         memset(proc, 0, sizeof proc);

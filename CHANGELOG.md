@@ -6,6 +6,34 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A wallpaper tile that fails on a pooled decoder is tried again on a fresh one
+- The log from build 40fd8b2 shows the hardware decoder decoding the tiles it shows directly
+  (`decoded a 512x512 tile ('444f')` and `('420f')`, written into the guest's surface), but the
+  first boot's `vtdec: end` reads 166 frames decoded, 208 failed to decode: the failures came
+  after the log's 1000-line cap, the desktop wallpaper's first 48 tiles having used it up. With a
+  failed tile the guest's CMPhoto fell back to software HEVC decoding (blocks/s 80-90 k with
+  `GPU frames/10s 0` for minutes with the display still), the long wait in the Settings
+  Wallpapers pane.
+- The wallpaper HEICs decode many tiles in one guest session; the pool had kept the first
+  session's decoder and reused it for the next stream whose parameter sets matched, and a tile
+  the reused decoder failed was not retried. `devices/vtdec_decode.c` now pools only a tile
+  session that decoded one tile (a desktop wallpaper's one session per tile), drops a multi-tile
+  session's decoder with its references, and retries a tile a pooled decoder fails once on a fresh
+  decoder of the stream's own, logging the failure and the fresh decoder past the cap (8 lines).
+  `devices/vtdec_decode.h`, `docs/architecture.md`. `tests/test_vtdec.c` (all pass) and
+  `tests/test_devices.c` (550 checks, 0 failures) pass on the build Mac, the iOS simulator objects
+  compile. Not yet booted with this build: the next log's `vtdec: end` line (0 failed to decode)
+  and the `blocks/s` while the Settings Wallpapers pane loads say whether it is fixed.
+
+### Apple Account sign-in daemons answer as a Mac
+- The account compatibility policy routed the account, activation and App Store daemons, but
+  not `AppSSOAgent`, `AppSSODaemon` or `itunescloudd`: the macOS 27 boot log shows all
+  three reading `kern.hv_vmm_present` = 1 while the Mac signs in (with `akd`, `adid`, `apsd`,
+  `System Settings` and `AppleIDSettings` reading the policy's 0), so the SSO and iCloud
+  paths still saw a virtual machine when the Mac is validated during login. The three are
+  in the policy's list now (`host/legacy_vmm_policy.c`), and `tests/test_legacy_vmm.c`
+  checks them with the other account and cloud services.
+
 ### The hero picture gives for the Start press, and the slot follows the flight itself
 - Pressing Start drew the flying copy at 95% over the hero picture that stayed at 100% —
   two bezels, one inside the other. The press now holds the hero's own picture
@@ -33,6 +61,25 @@ Every change keeps its original author in the git history.
   line (`DeskPageEdge`'s `pinnedTop`); the pushed pages, whose scroll views start under a
   bar, still pin on their top.
 
+### A blank `HV_TRANS_CACHE` alone is enough now: the ring is clean, and only a replayed plan is left
+- With the translation cache off (`HV_TRANS_CACHE=` blank) and the ring on -- 24 segments, the default for
+  the 1.5 GB region -- this build runs: the ring is exonerated since its fixes (`hv_jit_evict_next` FIFO
+  again, the hoisted exit's own `exit_req` test, the flag-free timer read, the bounded TLB fill log), as
+  the last log's recording-only boot agreed with -- its file was refused, nothing was replayed, and it ran
+  ten minutes with the ring on. The one path left is loading the cache file and replaying its plans: the
+  boot that loaded 315302 plans panicked in a minute, the boot that only wrote them did not.
+- The next log with a loaded cache says whether a plan's records are malformed (`use_plan`'s new check,
+  `HvStats.plan_bad`) or whether it is what well-formed words do.
+- The refusal names the record as it was written -- a site's at, cold, stub, stub_cold, cond_at, has_cond and
+  target with the site and cond words, and a link's at, from_cold and target -- beside the block's hot and
+  cold sizes, so a malformed record can be read against its fields in one log and the place that wrote it
+  found.
+- A refused plan is not placed at all: the block is decoded fresh instead, and that fresh translation
+  records a plan again (`record_plan`), so if recording is what writes the malformation, the same bad
+  record is written each boot and refused each time -- the block still runs right, but never from the
+  cache. If the log stays silent, the records fit their words and the fault is in what a well-formed
+  plan carries (pool values, links, flags or targets), which this check does not judge.
+
 ### A boot that replays its cache still panics; a plan whose site is not a B is decoded again
 - The last log's failing boot is the one that loaded its translation cache: 315302 plans (212.3 MB) read from
   the file and replayed. It panicked 55 s after the session began (34 s after the login screen) at the same
@@ -47,12 +94,14 @@ Every change keeps its original author in the git history.
   loading it did reach the device (1694 requests answered, 166 frames decoded, 208 failed). That boot, which
   wrote the file and replayed nothing, ran ten minutes; the next, loading what it wrote, died in a minute.
   The replay is what the fault follows.
-- `use_plan` (`core/translate.c`) now refuses a plan whose sites do not fit the words it holds: a site or
-  stub outside its part (cold uses `pool_at`, hot `nhot`), or a site word that is not a B, sends the block
-  back to be decoded again, and the first four are named (`HvStats.plan_bad`, `core/machine.h`). A record
-  keeps `B_OP | 1` at every site -- it is written before placement patches anything -- so a plan that says
-  otherwise cannot be this block's. Verified on the build Mac: `build/translate.o` and
-  `build/ios/core/translate.o` compile clean (the one pre-existing warning only); the tests were not run.
+- `use_plan` (`core/translate.c`) now refuses a plan whose records do not fit the words it holds: a site or
+  stub outside its part (cold uses `pool_at`, hot `nhot`), a site word that is not a B, a conditional
+  branch's word (`cond_at`) that is not one of the kinds `hv_branch_retarget` retargets, or a cross-part link
+  (`rel`) whose `at` is outside its part, sends that block back to be decoded again, and the first four are
+  named (`HvStats.plan_bad`, `core/machine.h`). A record keeps `B_OP | 1` at every site -- it is written
+  before placement patches anything -- so a plan that says otherwise cannot be this block's. Verified on the
+  build Mac: `build/translate.o` and `build/ios/core/translate.o` compile clean (the one pre-existing warning
+  only); the tests were not run.
 
 ### The clean pair's log has the wallpaper hardware-decoded, and chain() names a site that is no longer a B
 - The clean pair's log (`HV_JIT_SEGMENTS=1`, `HV_TRANS_CACHE=` blank) shows the video decoder at work at the
@@ -837,17 +886,18 @@ Every change keeps its original author in the git history.
   persists across a stop and a start: the guest's own disk and the translation cache files.
   The next run with `HV_TRANS_CACHE` unset answers the cache half of that from one boot.
 
-### The guest's Model Number is the Mac's own model number, not the config region's placeholder
+### The guest's Model Number is the Mac's own model number, once and whole
 - System Information showed the Model Number with odd symbols before a part-number tail: the
-  vmapple config region's `Mod#` slot (`unk8` in `devices/cfg.c`) still held QEMU's literal
-  `"D/A"` placeholder, and the firmware resolves the tree's `model-number` from it
-  (`syscfg/Mod#/0x20,zeroes/0x20`), so the guest got that placeholder's bytes instead of the
-  model number Henge generates and the Mac's settings show. The config region now carries the
-  Mac's model number in that slot (`HvCfgParams.model_number` in `devices/cfg.h`,
-  `host/vm.c`), as it already carries the serial and the model identifier, and QEMU's `"D/A"`
-  stays only when nothing names one. The device tree's model-number replacement also takes a
-  slot too short for the whole value as a NUL-terminated prefix now, like the serials, instead
-  of leaving the firmware's bytes there (`host/dt_fixup.c`).
+  firmware resolves the tree's `model-number` reference (`syscfg/Mod#/0x20,zeroes/0x20`) by
+  appending the vmapple config region's `Mod#` slot (`unk8` in `devices/cfg.c`) to the property,
+  and that slot still held QEMU's literal `"D/A"` placeholder — the tail of a part number with
+  nothing before it. The device tree's model-number replacement also takes a slot too short for
+  the whole value as a NUL-terminated prefix now, like the serials, instead of leaving the
+  firmware's bytes there (`host/dt_fixup.c`). That alone put the whole generated model number in
+  the tree, and the config region's model number in its `Mod#` slot as well then showed it twice
+  (`ZJXYYBAZXA6ZJXYYBAZXA6`). The slot stays empty now, so the firmware appends nothing and
+  the tree's value (the identity's model number — generated, or edited in the Mac's settings)
+  is the whole Model Number (`devices/cfg.c`, `host/dt_fixup.c`).
 - `test_dt_fixup` all pass, `test_devices` 550 checks and `test_platform` all pass on the
   build Mac. Not yet booted in a guest: the next boot's System Information Model Number is
   what confirms it.

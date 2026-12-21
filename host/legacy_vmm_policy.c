@@ -59,6 +59,9 @@ int hv_legacy_vmm_process_at(const uint8_t *proc, size_t size, size_t off, const
         "accountsd", "appleaccountd", "amsaccountsd", "storeaccountd", "System Settings",
         "AppleIDSettings", "AKFollowUpExtension", "AAUIFollowUpExtension",
         "AuthenticationServicesAgent", "identityservicesd", "apsd",
+        /* Apple Account sign-in's SSO and iCloud daemons: signing in validates this Mac as
+           a virtual one when they read the truthful answer. */
+        "AppSSOAgent", "AppSSODaemon", "itunescloudd",
         /* Purchase and device-activation helpers also choose an identity route. */
         "App Store", "appstoreagent", "storekitd", "storedownloadd", "storeassetd",
         "storeuid", "commerce", "mobileactivationd", "fairplaydeviceidentityd",

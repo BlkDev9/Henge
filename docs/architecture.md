@@ -315,11 +315,14 @@ lays the tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`; the wall
 `444f` and `420f`) — its region (`,tco`, `,tcd` and `,obp`) at its place in the surface. The
 device asks the mapper for the surface's format (`hv_vtdec_lent_format`) before decoding and has
 the hardware decoder return the picture in that format first, so a tile of the same format is
-copied row for row; only a host that gives another format converts, as a frame's is (below). The
-guest opens a decoder session for each tile; its hardware decoder session is kept in a pool
-(`HV_VTDEC_DECODE_POOL`, 4) when the guest closes the session and taken again by the next tile
-session with the same parameter sets, so the tiles do not each make a
-`VTDecompressionSession`. The log says the same of a tile (its picture's format, luma samples
+copied row for row; only a host that gives another format converts, as a frame's is (below). Only
+a tile session that decoded one tile is kept in a pool (`HV_VTDEC_DECODE_POOL`, 4) when the guest
+closes it and taken again by the next single-tile session with the same parameter sets, so a
+desktop wallpaper's one session per tile does not make a `VTDecompressionSession` each; a session
+that decoded a sequence of tiles (a wallpaper HEIC's grid, whose tiles share one session) is
+dropped with its references, and a tile a pooled decoder fails is decoded once more on a fresh
+decoder of the stream's own (the failure and the fresh decoder are logged, up to 8 times, past the
+log's cap). The log says the same of a tile (its picture's format, luma samples
 counted, failures named, and whether it was written), and `dtfi` answers noErr.
 `HV_VTDEC_TILES=0` refuses `dsts` again, for the run that says whether the fallback is gone.
 
@@ -337,12 +340,20 @@ BGRA, which it converts on the CPU into `x420` (BT.709, video range, 10-bit in t
 each 16-bit word). A slot's session is
 made again where its parameter sets (or codec) changed, and dropped when the guest closes its
 session, a new format description replaces its stream, or the
-device goes (`hv_vtdec_decode_forget`); a tile session's decoder goes into the pool
-(`HV_VTDEC_DECODE_POOL`) instead. Two guest sessions of one codec never share a decoder: when
+device goes (`hv_vtdec_decode_forget`); a tile session's decoder that decoded one tile goes into
+the pool (`HV_VTDEC_DECODE_POOL`) instead. Two guest sessions of one codec never share a decoder: when
 one decoder for each codec was shared, the second stream's parameter sets rebuilt the session under
 the first, and every frame after that failed with `kVTVideoDecoderReferenceMissingErr` (-17694) —
 the run that said so: 319 frames decoded, 507 failed, every failing one `decoder returned -17694`.
-A decode the decoder refuses now carries the sample's NAL count, its first NAL's type (19/20/21
+The `HV_VTDEC_LOG=1` run after the surface's format was asked for decoded the tiles it showed
+directly (`decoded a 512x512 tile ('444f')` and `('420f')`, written into the guest's surface), but
+its end line reads 166 frames decoded, 208 failed to decode: the failures came after the log's
+1000-line cap, the desktop wallpaper's first 48 tiles having used it up. The guest then decoded
+those tiles in software (blocks/s 80-90 k with `GPU frames/10s 0` for minutes), which is what made
+the Settings Wallpapers pane take forever. The wallpaper HEICs decode many tiles in one guest
+session; the pool had kept the first one's decoder and reused it for the next stream whose
+parameter sets matched, and a tile the reused decoder failed was not retried. A decode the decoder
+refuses now carries the sample's NAL count, its first NAL's type (19/20/21
 an IDR frame, 1 a P frame) and that NAL's first bytes (8 of them, hex), which say whether a frame
 failed for its reference or was never a keyframe at all, and what the slice names; for HEVC also
 the NAL header's TemporalId and the number of temporal sub-layers the stream's SPS names. The
