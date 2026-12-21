@@ -81,15 +81,6 @@ static uint64_t final_span; /* the held ADT's walked size; a short slot can grow
 static uint64_t final_pub_len; /* DeviceTree length as boot_args publishes it */
 static uint64_t final_len_off; /* RAM offset of that length field, if boot_args named the tree */
 static int have_final_len_off;
-/* A canary for guest RAM the system takes back. The first bytes of the held tree are the
-   root node's header, which this file never writes and the guest never writes either: it
-   reads the tree and leaves it. So a change there means the page itself changed under
-   both of them, and what it changes to says how (zeros: a page the system took back and
-   the guest refaulted). Watched for as long as the machine runs, past the 120-second scan
-   window, because the boots that die from this die minutes in. */
-static uint8_t canary[16];
-static uint64_t canary_off;
-static int canary_set, canary_lost, give_up_logged;
 /* ADTs found by the scan anchors (not boot_args): patched once is not enough, because iBoot
    writes its placeholders (the eight-character serial, the stock target-type) into the buffer
    when it finalizes the tree, after an early patch. Remembered and re-patched every pass. */
@@ -969,8 +960,6 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     final_off = final_len = final_span = 0;
     final_pub_len = final_len_off = 0;
     have_final_len_off = 0;
-    canary_set = canary_lost = give_up_logged = 0;
-    canary_off = 0;
     ntracked_adt = 0;
     grow_root = NULL;
     grow_final_only = 0;
@@ -1322,11 +1311,6 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     have_final_len_off = 0;
     final_span = span;
     final_adt = adt;
-    if (!canary_set) {
-        canary_off = offset;
-        memcpy(canary, ram + offset, sizeof canary);
-        canary_set = 1;
-    }
     fprintf(stderr, "hengevm: device tree: holding the final tree at RAM +%llx (%llu bytes, %s)\n",
             (unsigned long long)offset, (unsigned long long)len, adt ? "Apple ADT" : "FDT");
     if (!cpus_logged) { /* read-only look at what iBoot built, once, after the identity is in */
@@ -1669,31 +1653,12 @@ static int repatch_tracked_adts(void) {
     return changed;
 }
 
-/* One read of the held tree's header, compared with what it was when it was held. */
-static void canary_check(void) {
-    if (!canary_set || canary_lost || !ram) return;
-    const uint8_t *now_bytes = ram + canary_off;
-    if (!memcmp(now_bytes, canary, sizeof canary)) return;
-    canary_lost = 1;
-    fprintf(stderr, "hengevm: guest RAM lost its contents: the device tree at RAM +%llx now reads", (unsigned long long)canary_off);
-    for (size_t i = 0; i < sizeof canary; i++) fprintf(stderr, " %02x", now_bytes[i]);
-    fprintf(stderr, " where it read");
-    for (size_t i = 0; i < sizeof canary; i++) fprintf(stderr, " %02x", canary[i]);
-    fprintf(stderr, " -- the page changed under the guest\n");
-}
-
 void hv_dt_fixup_poll(void) {
     if (!atomic_load(&active)) return;
-    canary_check();
     double t = now();
     if (t - started > GIVE_UP) {
-        if (!give_up_logged) {
-            fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", GIVE_UP, total_changed);
-            give_up_logged = 1;
-        }
-        /* The scan is done; the canary is not. A tree that is still there is worth watching
-           for as long as the machine runs, and this thread already reads guest RAM. */
-        if (!canary_set) active = 0;
+        fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", GIVE_UP, total_changed);
+        active = 0;
         return;
     }
     if (ntracked_adt) repatch_tracked_adts();

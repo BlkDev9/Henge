@@ -6,6 +6,57 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### 9950ef5 boots three times clean and the builds after it do not: the TLBI-by-ASID skip is reverted
+- `9950ef5` (2026-12-18) booted three times in a row with no crypto panic, and everything after
+  it dies the same way 60-120 s in, so the regression is in `310d156` and later, not in the
+  guest and not in the memory shape. The engine changes in that window are: the code-cache
+  ring's LRU (`hv_jit_use`), replayed-block chaining (`hv_translate_place`'s addend loop,
+  `evict_drain` clearing `slot_xa`, `hv_translate_replay` clearing its slots), the flat-plan
+  fix in the trans-cache, the smaller hoisted asked path (`put_branch_exit`/`Ool.ask`), the
+  walk-cache window moved inside `walk_lookup`, the `DZE`/`UCI` block flags with `sysreg.c`'s
+  `SCTLR` dependency bits, the `PAR_EL1` result of `AT`, and the TLBI changes below.
+- The one that can corrupt a running guest is the TLBI-by-ASID skip: `ASIDE1` now flushed the
+  live TLB only when its ASID matched `ttbr0_el1 >> 48`, on the reasoning that the live TLB
+  holds only the current space's user entries. A switch stashes one space and brings another
+  back, so that reasoning does not hold in general, and the `HV_SWITCH_FLUSH=2` check found the
+  result out loud: `switch-flush check: live entry (table 2, va …, ttbr0 …) is out of date: no
+  mapping (fsc 7)` -- a live translation for a page the guest's own tables no longer map. With
+  `HV_SWITCH_FLUSH=1` (the knob `9950ef5` ran with) that same flush is skipped *without* the
+  check, which is why the good build could look fine while the guest ran on a stale entry.
+  `ASIDE1` flushes the user half again, as before, and the =2 check stays the one place a flush
+  is left out (`core/sysreg.c`).
+- Reverted with it, since they were experiments and not fixes: the `mlock` attempt and the
+  `MADV_PROTECT` call in `devices/vmapple.c`, and the device-tree canary in `host/dt_fixup.c`
+  (its first field test fired on this file's own `rom` insert into the root node, 0x14 -> 0x15,
+  so it could not tell a legitimate write from a page taken back). Kept: the SMBIOS and
+  identity work (the UUID nibble-parity parse, the generated-identity path, `Mod#`), the
+  prefault read instead of an RMW, the refusal log, the trap dumps, the no-RAM unwinder and its
+  decline lines, and the account-compatibility stand-down guard.
+- `test_mmu` 292 checks, `test_exc` 100, `test_jit` 12x2 programs and `test_devices` 550, all
+  with 0 failures; `sysreg.o` compiles on both targets.
+
+### The hook stands down when the kernel's own answer is 0
+- 310d156's dt_fixup half is the display identity keys (`artwork-device-subtype`, the corner
+  radius, the `/product` inserts). It writes only inside the device tree's own span -- the
+  tree, its slack, and the identity strings in it -- and account compatibility reads the
+  kernel's `vmm-present` handler and the `vmm-present` key string out of kernel text with
+  the walk cache. There is no path from one to the other, so the tree is not what made every
+  process read `VMM=0`.
+- The hook itself could. Its own answer is the test it never made: `vmm-present` on a
+  virtual platform is 1, so a site whose CSET yields 0 is not that handler -- and the
+  relaxed matcher (the answer instruction plus a `vmm-present` ADRP/ADD pair within 56
+  bytes) can land on a neighbouring one when a release reshapes the handler. Answering 0 at
+  such a site is exactly how every process came to read `VMM=0`, and a guest told it is not
+  a VM sends Image4 down the hardware manifest path, which is where
+  `non-sensical crypto hash method` comes from. Now the first execution whose own answer is
+  0 makes the hook stand down for the rest of the boot, pass every site through untouched,
+  and say so: `the kernel's own answer at ... is 0, so this is not the vmm-present handler`
+  (`host/legacy_vmm.c`).
+- `test_legacy_vmm` still passes (180 checks). The next boot says it in one line: if that
+  line appears, the matcher is the bug; if it does not, the hook is in the right place and
+  the answers it logs (`1 -> 0` for the account daemons, `1 -> 1` for everyone else) are the
+  ones to compare against the boot that ran nine minutes.
+
 ### The VMM answer is the line between a boot that runs and a boot that dies
 - Put the field logs side by side and the crypto panic stops being about memory. The boot
   that reached the dock and ran nine minutes logged `apsd reads VMM=0` and then the truth

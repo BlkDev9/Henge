@@ -83,6 +83,21 @@ static void legacy_apply(HvCpu *c) {
     unsigned truth = result;
     uint64_t proc = 0;
     size_t comm = __atomic_load_n(&c->m->compat_proc_comm, __ATOMIC_ACQUIRE);
+    /* The kernel's own answer at this instruction decides whether the hook is even in the right place.
+       The vmm-present handler runs on a virtual platform, so its own CSET yields 1 there; an answer of
+       0 means this site is not that handler (the relaxed shape matched a neighbouring one on another
+       release, or the kernel is already reporting bare metal), and answering 0 at such a site changes
+       something the guest needs left alone -- on macOS 27.3 that showed up as every process reading
+       VMM=0 and the boot dying in Image4's manifest check. Once seen, the hook steps out of the way of
+       every site for the rest of the boot and says so. */
+    if (!result) {
+        static int refused;
+        if (!__atomic_exchange_n(&refused, 1, __ATOMIC_ACQ_REL))
+            fprintf(stderr, "hengevm: account compatibility: the kernel's own answer at %llx is 0, so this is not the "
+                            "vmm-present handler; the hook is leaving every site alone\n", (unsigned long long)c->pc);
+        c->x[8] = result;
+        return;
+    }
     /* x19 holds this call's process in the measured handlers. Read it as a pointer and check the
        result is a kernel address too, so a handler that keeps something else in x19 on another
        release simply keeps the truthful answer instead of scanning the wrong buffer. */

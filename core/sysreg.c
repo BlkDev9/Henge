@@ -390,14 +390,16 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
-        /* The live TLB holds only the current address space's user entries (a switch stashes the
-           rest): an ASIDE1 for another ASID has nothing in it to drop, and flushing the current
-           process's entries for it was a TLB miss and a walk for every user access after it. */
-        int asid = (int)(xt >> 48);
-        int current = hv_tlb_current_asid(cpu);
-        if (asid == current || current < 0) hv_tlb_flush_user(cpu);
-        hv_tlb_stash_drop(cpu, asid);
-        hv_wc_drop_asid(cpu, asid); /* the named space's walks too, running or not */
+        /* An ASIDE1 drops one address space's user entries, and the live TLB is not guaranteed to
+           hold only the current space's: a switch stashes the old space's entries and brings them
+           back, and the space an ASID names can still be live here. Deciding that it cannot be --
+           and flushing only when the ASID matches ttbr0_el1's -- left those entries live for a page
+           the guest had unmapped, which the HV_SWITCH_FLUSH=2 check caught as `live entry ... is out
+           of date: no mapping`. Flush as before: the check is the one place that leaves a flush out,
+           and only when it has walked every entry and found nothing stale. */
+        hv_tlb_flush_user(cpu);
+        hv_tlb_stash_drop(cpu, (int)(xt >> 48));
+        hv_wc_drop_asid(cpu, (int)(xt >> 48)); /* the named space's walks too, running or not */
         cpu->m->stats.reset_why[1]++;
         if (cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[2]++;
         hv_ijc_drop_asid(cpu, (uint16_t)(xt >> 48));
