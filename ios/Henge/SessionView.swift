@@ -1749,16 +1749,20 @@ struct SessionView: View {
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
             // edge dissolves into the wash the page itself is, not the app's page colour.
-            // The Done stays the system's, in the sheet's own bar — but the page's spacing
-            // does not count it: the title rests at the pages' height and pins up on the
-            // Done's row, which both copies are told (the edge's copy hangs on the scroll
-            // view's top, lower than the line the page's own copy travels to).
+            // The Done is the system's, in the sheet's own bar — and the title pins up on
+            // the row that button floats on, which both copies are told (the edge's copy
+            // hangs on the scroll view's top, lower than the line the page's own copy
+            // travels to).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
                              tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8),
                              pinnedTop: Desk.detailsPinTop)
             }
             .deskClearBar()
+            // The bar's row is not the page's to respect: the content runs under the clear
+            // bar, so the bar — there for the Done alone — counts none of its height in
+            // the page's spacing, and the pinned title can climb to the Done's row.
+            .ignoresSafeArea(edges: .top)
             .onPreferenceChange(DeskPageTitleKey.self) { info in
                 detailsTitlePinned = (info["details"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
             }
@@ -1768,11 +1772,11 @@ struct SessionView: View {
                 }
             }
         }
-        // The page's surface, behind the navigation stack itself: the bar above it is
-        // clear (`deskClearBar`), so the blurred session shows through the bar as it does
-        // under the rows — the JIT attach screen's look, its wash over the blur
-        // (`StatusOverlay`), and it reaches past the safe area, over the status bar's
-        // strip, the way the app's pages cover the device.
+        // The page's surface, behind the navigation stack itself: the page has no bar, so
+        // the blurred session shows through the top as it does under the rows — the JIT
+        // attach screen's look, its wash over the blur (`StatusOverlay`), and it reaches
+        // past the safe area, over the status bar's strip, the way the app's pages cover
+        // the device.
         .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 

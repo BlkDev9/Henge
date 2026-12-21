@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Details page's Done is the real bar button, and the bar's row stops counting
+- The Details sheet's Done stays the system's own toolbar button (`ios/Henge/SessionView.swift`)
+  — no stand-in — but the bar it lives in no longer counts its row in the page's spacing:
+  the page's content runs under the clear bar (`ignoresSafeArea` on the scroll view), so
+  the title rests at `Desk.pageTop` as on every page, and the pinned title climbs to the
+  row the system's floating Done occupies (`Desk.detailsPinTop`, `DeskSubtitle`'s `pinTo`,
+  `DeskPageEdge`'s `pinnedTop`) instead of hanging a row under it. The bar's empty strip
+  still answers touches first, as it always did.
+
 ### Replay: a content hit keeps the RAM base and its code map as they are, and a promoted plan's blob is built before making room
 - A pool value that was a host pointer is stored as its region, its kind and an offset, and a content hit (the
   same VA and bytes in another physical page) moved each of them by the page delta. The RAM region's base and
@@ -97,19 +106,6 @@ Every change keeps its original author in the git history.
   the bounce's ease. The transaction now puts `DeskMotion.give` back while a press or a
   flight holds the picture (`BootFlight.pressed` or `mac`), so it scales with the press
   and the close's bounce as before.
-
-### The Details page's spacing no longer counts the Done button
-- The Details sheet's bar exists for the Done button alone, and the pinned title hung a
-  row under it, off the button's own row. The Done stays the system's, in the sheet's own
-  bar (`ios/Henge/SessionView.swift`), but the page's spacing does not count it: the title
-  rests at `Desk.pageTop`, the height every page starts its title at, and pins up on the
-  Done's row.
-- A title can pin on its own line now (`DeskSubtitle`'s `pinTo`,
-  `ios/Henge/Theme.swift`) — the Details sheet passes `Desk.detailsPinTop`, the drawn top
-  that centres the small title on the system's floating Done — instead of the tab pages'
-  line it pinned on first, a row below the button. The page's edge copy takes the same
-  line (`DeskPageEdge`'s `pinnedTop`); the pushed pages, whose scroll views start under a
-  bar, still pin on their top.
 
 ### A blank `HV_TRANS_CACHE` alone is enough now: the ring is clean, and only a replayed plan is left
 - With the translation cache off (`HV_TRANS_CACHE=` blank) and the ring on -- 24 segments, the default for
