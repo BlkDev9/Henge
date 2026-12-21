@@ -6,6 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Guest RAM outside the footprint is owned by the task now
+- The region outside the footprint booted a whole Mac and kept it: this build's first boot
+  ran iBoot, the kernel, the login screen, hardware video decoding (512x512 tiles into the
+  guest's surfaces), login, the dock and Finder -- nine minutes of `blocks/s` between 4 k
+  and 240 k and `GPU frames/10s` up to 277, all of it on the anonymous region, with the
+  file-backed shape nowhere in the log. So the order the engine picks is right and the
+  region is fast enough for a desktop.
+- What it does not survive is the system taking pages back. That boot then went quiet at
+  about seven and a half minutes -- `blocks/s` from 17 k to 648 and never back, 277 pointer
+  events queued and none delivered, the display still refreshing at 1000/10 s, no panic --
+  and the next boot in the same process died in thirty seconds: `opendirectoryd`,
+  `kalloc.type.var2.6144`, out of bounds 2 bytes past, the fingerprint of every reclaim
+  face. The two boots differ in one number, and it is the one that matters: `available
+  memory 6589 MB` before the good boot, `4761 MB` before the short one.
+- The pages were owned by nobody (`TASK_NULL`), and orphan pages are what the pressure
+  handler frees without asking anyone. The same entry handed to this task, still tagged out
+  of the footprint, gives them an owner the system has to go through: the tag keeps them
+  out of the app's limit, the owner stops them being freed behind its back
+  (`devices/vmapple.c`). `TASK_NULL` stays as the fallback, the boot log names which one
+  took, and the refusal line is unchanged.
+- The trap dump from that second boot read `"%s at pc 0x%016l"` at `x2` and stack addresses
+  at `x3` again: the same shape as the crypto panic, an argument that is not in the frame.
+
 ### Henge Input is a UI element app, and selects itself from the installed sources
 - Henge Input was installed as `LSBackgroundOnly`, so it had no window server connection:
   macOS listed it in the input menu and enabled it, but no text field ever activated it and
