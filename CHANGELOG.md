@@ -19,6 +19,21 @@ Every change keeps its original author in the git history.
   Liquid Glass with the setting on — and the sheet's content starts where a page without a
   Done button would start it.
 
+### The clean pair's log has the wallpaper hardware-decoded, and chain() names a site that is no longer a B
+- The clean pair's log (`HV_JIT_SEGMENTS=1`, `HV_TRANS_CACHE=` blank) shows the video decoder at work at the
+  login window: `vtdec: end` closes the first boot with 237 requests answered, 0 refused, 80 frames decoded,
+  0 failed to decode, every `dsts` tile session taking its `TDrs` and each `dtil` decoding a 512x512 `444f` tile
+  and writing the picture into the guest's surface. The guest reached its login screen (Golden Gate) 19 s after
+  the session began and ran, shut down, booted again and came back to its login screen, clean.
+- The boots that later panic or loop play the same wallpaper at software-decoding speed at that same login
+  window, so the damage is already there within the first seconds of guest userspace, before the wallpaper --
+  where the trans cache replays its loaded plans and the ring makes its first evictions, neither of which the
+  clean pair does. That is the window the slot-state fix below is for.
+- `chain()` now counts and names the first four exits whose slot's site no longer holds a B
+  (`HvStats.chain_stale_site`, `core/machine.h`), and the stats line prints the count, so a run's log says
+  whether a stale slot was met at all. Verified on the build Mac: `build/dispatch.o` and
+  `build/ios/core/dispatch.o` compile clean (the two pre-existing warnings only); the tests were not run.
+
 ### A branch is only rewritten where a B still is, and a replayed plan's slots are clean the moment they are taken
 - The corruption the last logs show -- a block entered at its start whose second word is not an instruction
   (`signal 4 in translated code`, `esr 02000000`, the block's own `va`/`insn` count in the dump) -- can only come

@@ -1736,8 +1736,8 @@ static void print_stats(HvCpu *cpu) {
                 RATE(wfe_waits), RATE(wfe_idle), RATE(isr_waits), RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kicker %.0f (exit requests, one CPU each since the staggered kicker), own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
-        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
-                RATE(ijc_light) / 1e3, RATE(xchained));
+        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s, %llu chain site(s) not a B\n", RATE(refills) / 1e3,
+                RATE(ijc_light) / 1e3, RATE(xchained), (unsigned long long)s->chain_stale_site);
         fprintf(stderr, "  walk cache: hits %.0fK/s, misses %.0fK/s (%.0f%% hit, %.0fK/s into a full set, %.0f bad/s checked; HV_WC=0 would walk all of them)\n",
                 RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3,
                 100.0 * RATE(wc_hits) / (RATE(wc_hits) + RATE(wc_misses) + 1e-9), RATE(wc_replaced) / 1e3,
@@ -1938,7 +1938,14 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
        there would land in the middle of another block. It is left to its stub, as an exit that could not reach is. */
     site = hv_slot_dec(m, m->slot_site[idx]);
     int64_t off = site ? b->code - site : 0;
-    if (hv_site_is_branch(site) && off >= -(1 << 25) && off < (1 << 25)) {
+    if (!hv_site_is_branch(site)) {
+        /* The site names no B: the word belongs to another block than this exit's, so the write is skipped. The first
+           few say so in the log, so a run's log tells whether a stale slot was met at all. */
+        if (site && m->stats.chain_stale_site++ < 4)
+            fprintf(stderr, "hengevm: chain: slot %u's site rx+%llx is not a B (word %08x); block rx+%llx's exit left to its stub\n",
+                    idx, (unsigned long long)(site - m->jit.base) * 4, *site,
+                    (unsigned long long)(b->code - m->jit.base) * 4);
+    } else if (off >= -(1 << 25) && off < (1 << 25)) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
         patched = 1;
