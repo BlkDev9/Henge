@@ -55,4 +55,11 @@ const char *hv_translate_emitter_stamp(void);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 
+/* An exit's site always holds a B: put_branch_exit emits B_OP there, and only chaining rewrites that word (0x14000000
+   with the offset). A word at the address a slot's site names that is not one means the slot no longer describes an
+   exit of the code it points at -- it was handed out again (a flush restarts the slot numbers, a replay takes a slot
+   another exit had before) and the ring has since placed other code over the old site -- so the callers skip it:
+   writing a branch there would land in the middle of a block that is running. */
+static inline int hv_site_is_branch(const uint32_t *w) { return w && (*w & 0x7c000000u) == 0x14000000u; }
+
 #endif

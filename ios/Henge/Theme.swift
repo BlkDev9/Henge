@@ -1407,6 +1407,12 @@ struct DeskPageEdge: View {
     /// The colour the edge dissolves the content into: the page's own on the pushed
     /// pages, the wash on the session's Details.
     var tint: Color = Desk.page
+    /// Where the pinned title sits in this overlay's own space, from its top: the
+    /// overlay hangs on the page's scroll view, and a page whose scroll view starts under
+    /// a bar pins just under that bar — its top — while a barless page pins on the one
+    /// line every title pins on (`Desk.titlePinnedTop`), lower than its scroll view's
+    /// top. The pushed pages pass nothing: their line is their top.
+    var pinnedTop: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is
     /// instant, its travel and the edge's growth behind it are not.
@@ -1444,7 +1450,7 @@ struct DeskPageEdge: View {
                         }
                     }
                     .scaleEffect(scale, anchor: .topLeading)
-                    .offset(x: leading + (middle - leading) * (eased ? 1 : 0), y: 0)
+                    .offset(x: leading + (middle - leading) * (eased ? 1 : 0), y: pinnedTop)
                     .accessibilityHidden(true)
             }
             .onPreferenceChange(DeskEdgeTitleSizeKey.self) { size in

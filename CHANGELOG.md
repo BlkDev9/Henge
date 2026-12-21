@@ -6,7 +6,131 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### 9950ef5 boots three times clean and the builds after it do not: the TLBI-by-ASID skip is reverted
+### The Details page's spacing no longer counts the Done button
+- The Details sheet kept its navigation bar for the Done button alone, and the bar's
+  height counted in the page's spacing: the title and the cards started under it, and the
+  pinned title pinned just under a bar whose only content floats at the corner. The page
+  is barless like every other page now (`ios/Henge/SessionView.swift`): the title rests at
+  `Desk.pageTop` and pins on the one line every title pins on (`Desk.titlePinnedTop`),
+  which the page's edge copy is told (`DeskPageEdge`'s new `pinnedTop` — a barless page's
+  pinned line is lower than its scroll view's top; the pushed pages, whose scroll views
+  start under a bar, still pin on their top). The Done button floats over the wash at the
+  sheet's corner instead — the session's own overlays' look, thin material or the system's
+  Liquid Glass with the setting on — and the sheet's content starts where a page without a
+  Done button would start it.
+
+### A branch is only rewritten where a B still is, and a replayed plan's slots are clean the moment they are taken
+- The corruption the last logs show -- a block entered at its start whose second word is not an instruction
+  (`signal 4 in translated code`, `esr 02000000`, the block's own `va`/`insn` count in the dump) -- can only come
+  from a word written into code that is not the writer's. Four writers take the address they write out of a slot:
+  `chain()`'s B at the exit's site, `evict_unchain` and `evict_drain`'s late sweep, and `hv_invalidate_code`'s page
+  list. All of them trusted it. An exit's site always holds a B (`put_branch_exit` emits `B_OP` there, and chaining
+  only ever rewrites that word as `0x14000000 | offset`), so a slot whose `slot_site` names anything else no longer
+  describes an exit of the block it points at, and the word at that address belongs to whatever the ring placed
+  since. Each of them now checks (`hv_site_is_branch`, `core/translate.h`) and skips the write, leaving that exit to
+  its stub -- where an exit that could not reach already goes -- so a stale slot can no longer reach a running
+  block's code (`core/dispatch.c`, `core/machine.c`).
+- What it was reading, `hv_translate_replay` was leaving behind: it took each site's slot and cleared `slots`,
+  `slot_tseg` and `slot_xpa`, but not `slot_site`, `slot_stub`, `slot_cond`, `slot_xa` or the two page-list links.
+  Placement does not give those back until the block is about to be written, and what it leaves in between -- an
+  empty slot with no tag -- is exactly what `chain()` takes as "this exit has not chained yet": a stub that reached
+  it would rewrite the word the slot's *last* owner named. A replayed block is the case the loop at the end of
+  `hv_translate_replay` creates, millions of times a boot, and `put_branch_exit` has always zeroed every one of those
+  fields for an exit of its own (the comment there is why). The replay now zeroes them too, in the same order
+  (`core/translate.c`).
+- `evict_drain` unlinks a slot's page-list entry even when its tag was already cleared (`core/dispatch.c`). A slot
+  whose tag a chain or an invalidation removed is still a node of that list, and it was freed with `slot_xpa` still
+  naming it: handed out again, the translator clears its links, and the next unlink then splices a stranger out of
+  the list -- the exits behind it are never unchained when their page is written, and run code for bytes the guest
+  no longer has there.
+- `hv_branch_retarget` refuses a word that is not a branch (`core/translate.c`). It rewrote bits 23:5 of whatever it
+  was handed, so a stale `slot_cond` could turn another block's instruction into a different one, or a pool literal
+  into neither. It now accepts a B (imm26), a B.cond and a CBZ/CBNZ (imm19) and returns 0 for anything else, which
+  every caller already treats as "leave it alone"; TBZ/TBNZ are refused rather than patched through the wrong field
+  (their bit number sits at 23:19, and no site's conditional branch is one: `link_site` routes a TBZ hop through an
+  alignment word that is a plain B).
+- `tests/test_jit`'s eviction harnesses already write a B at every site they set a slot for, so the new check is a
+  no-op there, and `test_replayed_chain` still passes: placement gives the slots `slot_xa` back before the block is
+  written, so a replay's exits chain like a fresh block's. Verified on the build Mac: `make build/translate.o
+  build/dispatch.o build/machine.o`, the iOS arm64 objects of the same three, `build/test_jit` (12 programs x 2 seeds,
+  0 failures), `test_mmu` 292 checks, `test_devices` 550 checks, `test_trans_cache` and `test_exc` 100, all with 0
+  failures. Not booted in a guest: the next run with the ring and the cache both on is what says whether the panic
+  was a stale site at all -- if it was, the four guards turn it into a missed chain rather than a broken block.
+
+### Found: `HV_JIT_SEGMENTS=1` with a blank `HV_TRANS_CACHE` boots twice in a row, and the Mac is faster
+- Both alone still panicked: a blank `HV_TRANS_CACHE` with the ring on, and `HV_JIT_SEGMENTS=1`
+  with the trans cache on (323564 plans replayed). The pair -- no ring, no recording, no spill, no
+  replay -- booted clean twice in a row, so each of the two paths 9991908 changed is broken on
+  its own, not one of them: the replayed block (`hv_translate_place`'s addend loop,
+  `hv_translate_replay`'s slot clears, `slot_xa`) and the ring's eviction (`evict_unchain`'s
+  per-slot lock and tag re-check, `evict_drain`'s sweep, `evict_bucket`'s atomic clears,
+  `hv_jit_use`).
+- What the two share is the slot state -- `slot_xa` above all: the eviction clears it with the
+  slot, the replay writes it per site, and `chain()` trusts it (a wrong one sends the exit to its
+  stub for ever, or chains it to a page it is not in). That is the one thing to look at first.
+- And the speed: what the ring's eviction costs a boot (the scan of the incoming bitmap, the
+  unchains, the stop-the-world visits) is paid on every block placed while the region fills.
+
+### The eviction is exonerated too: `HV_JIT_SEGMENTS=1` panics with 0 evictions, and a block's second word is not an instruction
+- `HV_JIT_SEGMENTS=1` took as intended -- `jit: evict seg 0 state 0, ring 0 x 0 words (0
+  bytes), used 68157440 end 0 wrapped 0 fill seg 0, seq 0 moved 0` and the crash dump's
+  `full flushes 0, evictions 0` (272 MB used of 1.5 GiB, so nothing was ever taken back) --
+  and the guest still panicked at the same place: `pc 0xfffffe001281bb48`, `far
+  0xfffffe2305d94001`, the same in the second boot at `slide 0x1b8e8000`
+  (`0xfffffe0026093b48` / `0xfffffe2315ed0001`), where the GZAlloc report now names a
+  `kalloc.type.var2.16` element, use-after-free (medium). The guest restarts itself after
+  each panic (`guest requested restart on cpu 0`), so this is the loop. With no eviction and
+  no flush in the run, 9991908's eviction rework is out as well.
+- The run also caught the app itself in translated code: `signal 4 in translated code` at
+  `rx+1032618c` (`pc 1118ea18c`), `x15 1118ea188` its block's start, the owning block `va
+  1007c0074 flags 30, 9 insns, gen 0, code at rx+10326188, pc is rx+4 into it` -- the CPU
+  entered at the block's start and its second word is not an instruction. `esr 02000000` (EC
+  0), `far 0`, `si_code 2`.
+- That run is not a clean A/B: the trans cache was on again -- `[tuning] HV_TRANS_CACHE=` on
+  the per-Mac file, and the restart loaded 323564 plans (217.6 MB) and kept the ring, which
+  replayed blocks. The next run pairs the two: `HV_JIT_SEGMENTS=1` (no ring) with `HV_TRANS_CACHE=`
+  blank (no recording, no replay, no spill). Still panics -- and the SIGILL with it -- and the
+  emitter is the only thing left; clean, and the replayed block's words are the suspect.
+
+### Both caches are exonerated: `HV_WC=0` and a blank `HV_TRANS_CACHE` still panic
+- With the walk cache off and the translation cache off -- a blank `HV_TRANS_CACHE`
+  makes `recording` false, so `record_plan` returns at its first line: no arena, no
+  spill, no replay -- the guest still dies 60-120 s in, so the whole cache layer
+  since `9950ef5` is out: the walk cache's window moved into `walk_lookup`, the
+  flat-plan fix, the spill's direct put, and the replayed block's addend loop
+  (`hv_translate_place` runs it only when `e->replaying`).
+- What is left after `9950ef5` and still runs with every knob tried: the eviction
+  rework in `core/dispatch.c` (`evict_unchain`'s per-slot lock and tag re-check,
+  `evict_drain`'s sweep by value, the atomic bitmap and tag stores, `HV_EVICT_OWN`,
+  the `evict_hurry` early return in `lookup` and `request_evict`'s state-1 skip),
+  the ring bookkeeping left in `host/jit_region.c` (`hv_jit_use`, `seg_map`,
+  `fill_seg`), the emitter's timer ISTATUS rewrite (SUB/UBFM instead of SUBS/CSET on
+  every CNTV_CTL/TVAL read at EL1), the AES2 register file and the CBC chaining-IV
+  write-back (`devices/aes.c`), and the display identity values
+  (`devices/platform.c`, `host/dt_fixup.c`).
+- Next is a bisect rather than another knob: `9950ef5` is good and `310d156` is bad,
+  and only four commits lie between them (9991908, b713d36, 5d47d40, fb39df6).
+  9991908's Swift does not build (the duplicate definition fixed in b713d36), so
+  b713d36 is the first that does: a boot there that runs clean puts the fault in
+  `310d156`'s diff, one that panics in `9991908`'s. `HV_JIT_SEGMENTS=1` (no ring: a
+  full region flushes whole, so no eviction unchain runs) and `HV_VTDEC=0` cover the
+  other two without a build.
+
+### The under-finger fill is instant again, and a quick tap still starts the Mac
+- The arm (nothing under the finger for the first 0.15 s of a press) made the fill start
+  late. It is not needed: the fill does not have to avoid the root's state — it has to
+  avoid changing it. The flying preview's Mac, picture and bounce live in one observed
+  model now (`BootFlight.shared` in `ios/Henge/HengeApp.swift`) that only the overlay
+  draws from, and the root reads without observing in the paths that react to it; the
+  press-down fills the model at once, which re-renders the overlay alone, and nothing
+  under the pressed button — whose subtree a change in the root's state rebuilt, taking
+  the quick tap's action with it — moves until the finger is up. The press-down state
+  (`zoomOut`, `pageHidden`, `running`) still lives in the root: it changes on the lift.
+- The recovery's race against the action's own delayed zoom is unchanged
+  (`startPending`), the give stays 5% inward, and the hold's fill and the close's give
+  read exactly as before.
+
+### 9950ef5 boots three times clean and the builds after it do not; the TLBI-by-ASID skip is reverted, and it is not the regression
 - `9950ef5` (2026-12-18) booted three times in a row with no crypto panic, and everything after
   it dies the same way 60-120 s in, so the regression is in `310d156` and later, not in the
   guest and not in the memory shape. The engine changes in that window are: the code-cache
@@ -15,16 +139,23 @@ Every change keeps its original author in the git history.
   fix in the trans-cache, the smaller hoisted asked path (`put_branch_exit`/`Ool.ask`), the
   walk-cache window moved inside `walk_lookup`, the `DZE`/`UCI` block flags with `sysreg.c`'s
   `SCTLR` dependency bits, the `PAR_EL1` result of `AT`, and the TLBI changes below.
-- The one that can corrupt a running guest is the TLBI-by-ASID skip: `ASIDE1` now flushed the
-  live TLB only when its ASID matched `ttbr0_el1 >> 48`, on the reasoning that the live TLB
-  holds only the current space's user entries. A switch stashes one space and brings another
-  back, so that reasoning does not hold in general, and the `HV_SWITCH_FLUSH=2` check found the
-  result out loud: `switch-flush check: live entry (table 2, va …, ttbr0 …) is out of date: no
-  mapping (fsc 7)` -- a live translation for a page the guest's own tables no longer map. With
-  `HV_SWITCH_FLUSH=1` (the knob `9950ef5` ran with) that same flush is skipped *without* the
-  check, which is why the good build could look fine while the guest ran on a stale entry.
-  `ASIDE1` flushes the user half again, as before, and the =2 check stays the one place a flush
-  is left out (`core/sysreg.c`).
+- The first suspect was the TLBI-by-ASID skip, the only change in that window that can corrupt
+  a running guest on its own: `ASIDE1` flushed the live TLB only when its ASID matched
+  `ttbr0_el1 >> 48`, on the reasoning that the live TLB holds only the current space's user
+  entries. A switch stashes one space and brings another back, so that reasoning does not hold
+  in general, and the `HV_SWITCH_FLUSH=2` check found the result out loud: `switch-flush check:
+  live entry (table 2, va …, ttbr0 …) is out of date: no mapping (fsc 7)` -- a live translation
+  for a page the guest's own tables no longer map. `ASIDE1` flushes the user half again, as
+  before, and the =2 check stays the one place a flush is left out (`core/sysreg.c`).
+- It is not the regression, and the logs say so: with the skip reverted the guest panics in the
+  same 60-120 s, at the same `pc`, with the ring on and with the trans cache on. The skip is a
+  real defect of that window (a live translation kept for a page the guest no longer maps) and
+  stays fixed, but it was not what killed the boot, so the engine changes listed above are back
+  on the list. `592f622` (2026-12-20) already took two of them apart -- the ring's LRU traded
+  `seg_map` slots between the segment being taken back and a live one, so a CPU's cached chunk
+  went on writing into a segment the ring had handed over, and the hoisted exit was emitted with
+  no `exit_req` test -- and the runs since still fail, so what is left is the slot state the two
+  paths share (see the newest sections above).
 - Reverted with it, since they were experiments and not fixes: the `mlock` attempt and the
   `MADV_PROTECT` call in `devices/vmapple.c`, and the device-tree canary in `host/dt_fixup.c`
   (its first field test fired on this file's own `rom` insert into the root node, 0x14 -> 0x15,
@@ -983,6 +1114,13 @@ Every change keeps its original author in the git history.
   only plays for a view arriving in a container that stays: the question arrived unanimated.
   They are siblings of the session's own stack now (the dim under the card, `zIndex` 2 and
   3), so the bounce plays.
+- The bounce still grew the card out of the screen's middle-left, never from above the
+  Shut down button: a transition's `.scale(anchor:)` is read across the stack — a share of
+  the screen, not of the card — so the card's top-centre anchor landed at the screen's
+  top-centre, beside the button it hangs from. The question is mounted with the session and
+  moves by its own state now: a scale effect on the card itself, anchored at its own top
+  edge (its bottom edge above the button), so the bounce grows the card straight out of the
+  pressed button and shrinks it back into it.
 - Every way out of the question — tapping elsewhere, answering it, the keyboard or the rows
   hiding, the stop — now closes it on the same bounce reversed (it shrinks back to 60% and
   fades), never the panel spring.

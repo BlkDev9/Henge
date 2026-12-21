@@ -447,8 +447,10 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
                     if (!grown) abort();
                     words = grown, nwords_cap = cap;
                 }
-                /* A branch that could not reach its target still points to the stub. */
-                if (*site != insn) {
+                /* A branch that could not reach its target still points to the stub, and one whose site no longer
+                   holds a B (hv_site_is_branch: the slot was handed out again and the ring refilled the old site) is
+                   not this exit's to rewrite. */
+                if (*site != insn && hv_site_is_branch(site)) {
                     hv_jit_write(r, site, &insn, 4);
                     words[nwords++] = site;
                 }
@@ -520,9 +522,14 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
            again when the translator takes the slot. Only live links need undoing. */
         if (m->slot_tseg[idx]) {
             hv_slot_target_remove(m, idx);
-            if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
             m->slots[idx] = 0;
         }
+        /* Its page's list entry is undone whether or not the tag was still set: a slot whose tag a chain or an
+           invalidation cleared is still a node of that list (slot_xpa names it), and a freed slot that is handed out
+           again has its links cleared by the translator while the list keeps pointing at it -- the next unlink then
+           splices a stranger out of the list, and the exits left on it are never unchained when their page is
+           written. hv_slot_xlist_unlink is a no-op when slot_xpa is 0. */
+        if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
         /* The slot was this segment's own, so its exit went with the code: free for the next translation.
            Its cross-page addend is cleared with it: the slot handed out again may be another exit's, and
            placement gives its own (translate.c), but nothing else reads a freed slot's before it is placed. */
@@ -577,7 +584,7 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
                         (unsigned long long)val, (void *)site, (void *)stub);
             if (site && stub) {
                 uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
-                if (*site != insn) {
+                if (*site != insn && hv_site_is_branch(site)) {
                     hv_jit_write(&m->jit, site, &insn, 4);
                     words[nwords++] = site;
                 }
@@ -1926,10 +1933,12 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code) */
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-    /* And the stub's B, when the target is in its range: a direct branch, no load. */
+    /* And the stub's B, when the target is in its range: a direct branch, no load. Only where the exit's site still
+       holds a B (hv_site_is_branch): a slot whose site no longer names one is not this exit's any more, and a write
+       there would land in the middle of another block. It is left to its stub, as an exit that could not reach is. */
     site = hv_slot_dec(m, m->slot_site[idx]);
     int64_t off = site ? b->code - site : 0;
-    if (site && off >= -(1 << 25) && off < (1 << 25)) {
+    if (hv_site_is_branch(site) && off >= -(1 << 25) && off < (1 << 25)) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
         patched = 1;

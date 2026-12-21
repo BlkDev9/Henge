@@ -1581,7 +1581,10 @@ struct SessionView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    DeskSubtitle("Details", key: "details", travel: 8, reportKey: "details")
+                    DeskSubtitle("Details", key: "details",
+                                 travel: Desk.titleCollapse,
+                                 threshold: Desk.titleCollapse * Desk.titlePinFraction,
+                                 reportKey: "details")
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {
@@ -1738,32 +1741,48 @@ struct SessionView: View {
                     .deskCard()
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, Desk.sheetTop)
+                .padding(.top, Desk.pageTop) // the same title height as every barless page
                 .padding(.bottom, 24)
                 .deskColumn()
             }
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
             // edge dissolves into the wash the page itself is, not the app's page colour.
+            // The page is barless like every other page — the Done button is the sheet's
+            // own floating pill below — so its title pins on the one line they all pin on,
+            // which the edge's copy is told (a barless page's line is not its top).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
-                             tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8))
+                             tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8),
+                             pinnedTop: Desk.titlePinnedTop)
             }
-            .deskClearBar()
+            .overlay(alignment: .topTrailing) {
+                // The Done: it lived in the sheet's navigation bar, and the bar's height
+                // counted in the page's spacing as if it were content — the title and the
+                // cards started under it. The page is barless now and the button floats
+                // over the wash at the corner, like the session's own floating overlays.
+                Button { closeDetails() } label: {
+                    Text("Done")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                }
+                .buttonStyle(.plain)
+                .deskGlass(in: Capsule(), liquid: liquidGlass)
+                .padding(.trailing, 16)
+                .padding(.top, 8)
+            }
+            .deskBarless()
             .onPreferenceChange(DeskPageTitleKey.self) { info in
                 detailsTitlePinned = (info["details"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
             }
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { closeDetails() }
-                }
-            }
         }
-        // The page's surface, behind the navigation stack itself: the bar above it is
-        // clear (`deskClearBar`), so the blurred session shows through the bar as it does
-        // under the rows — the JIT attach screen's look, its wash over the blur
-        // (`StatusOverlay`), and it reaches past the safe area, over the status bar's
-        // strip, the way the app's pages cover the device.
+        // The page's surface, behind the navigation stack itself: the page has no bar, so
+        // the blurred session shows through the top as it does under the rows — the JIT
+        // attach screen's look, its wash over the blur (`StatusOverlay`), and it reaches
+        // past the safe area, over the status bar's strip, the way the app's pages cover
+        // the device.
         .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 
@@ -2218,7 +2237,7 @@ struct SessionView: View {
     /// safe answer while nothing has been measured yet, and the entrance's fade covers the
     /// single frame the measurement arrives in.
     @ViewBuilder private func stopPrompt(_ layout: Layout) -> some View {
-        if confirmStop, let anchor = stopAnchor {
+        if let anchor = stopAnchor {
             let width = min(layout.touch.width - 32, 320)
             let belowTop = anchor.maxY + 10
             let room = layout.touch.height - layout.insets.bottom - 8
@@ -2226,20 +2245,24 @@ struct SessionView: View {
             let top = fitsBelow ? belowTop : anchor.minY - 10 - stopPromptHeight
             let left = min(max(anchor.midX - width / 2, layout.insets.leading + 12),
                            layout.touch.width - layout.insets.trailing - width - 12)
-            // The dim and the card are siblings of the session's own stack, not children
-            // of a card stack that arrives with them: a transition only plays for a view
-            // inserted into a container that stays, and the whole stack's arrival left the
-            // question unanimated. Each is its own layer here, the dim below the card.
+            // The question is mounted with the session and moves by its own state, not by a
+            // transition: `.scale(anchor:)` on a transition is read across the stack — a
+            // share of the screen, not of the card — so `.top` scaled about the screen's
+            // top centre, and a card under the Shut down button grew out of the screen's
+            // middle-left, never from above the button. A scale effect on the card is its
+            // own, anchored at its own top edge (its bottom edge when it sits above the
+            // button) — the bounce's origin wherever the button or the screen is.
             //
-            // The dim is what takes the taps that would have gone to the session (or to
-            // the pill's other tools) while the question is up — the way the
-            // confirmation dialog's shade did.
-            Color.black.opacity(0.25)
+            // The dim below is the taps' own layer: it takes the taps that would have gone to
+            // the session (or to the pill's other tools) while the question is up — the way
+            // the confirmation dialog's shade did.
+            Color.black.opacity(confirmStop ? 0.25 : 0)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     withAnimation(reduceMotion ? nil : DeskMotion.bounce) { confirmStop = false }
                 }
-                .transition(.opacity)
+                .allowsHitTesting(confirmStop)
+                .animation(reduceMotion ? nil : DeskMotion.bounce, value: confirmStop)
                 .zIndex(2) // over the Touch Bar's shelf, whose own zIndex lifts it above the rows
             VStack(alignment: .leading, spacing: 10) {
                 Text("Shut down \(mac.name)?")
@@ -2263,16 +2286,16 @@ struct SessionView: View {
             .background(GeometryReader { g in
                 Color.clear.preference(key: StopPromptHeightKey.self, value: g.size.height)
             })
-            // The question pops out of the pressed button with a bounce: small and
-            // transparent first, then past its own size on the bounce spring before it
-            // settles — never just eased into place. It grows out of the button's edge —
-            // its top when the card hangs below it, its bottom when the card sits above —
-            // and leaves the same spring reversed, shrinking back and fading out. The
-            // scale rides inside the offset: a transition above it would scale the
-            // offset too, and the card would start pulled toward the stack's leading
-            // edge instead of out of the button.
-            .transition(reduceMotion ? .opacity
-                : .scale(scale: 0.6, anchor: fitsBelow ? .top : .bottom).combined(with: .opacity))
+            // The question pops out of the pressed button with a bounce: small and transparent
+            // first, then past its own size on the bounce spring before it settles — never
+            // just eased into place. It grows out of the button's edge — its top when the
+            // card hangs below it, its bottom when the card sits above — and leaves the same
+            // spring reversed, shrinking back and fading out.
+            .scaleEffect(confirmStop ? 1 : 0.6, anchor: fitsBelow ? .top : .bottom)
+            .opacity(confirmStop ? 1 : 0)
+            .allowsHitTesting(confirmStop)
+            .accessibilityHidden(!confirmStop)
+            .animation(reduceMotion ? nil : DeskMotion.bounce, value: confirmStop)
             .offset(x: left, y: top)
             .zIndex(3) // over the dim
         }

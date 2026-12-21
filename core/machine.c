@@ -1215,9 +1215,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
         /* Both ends are checked, as evict's unchain checks them (dispatch.c): a slot on the list whose stub was
            never recorded (slot_stub 0, a slot still being set up) would otherwise write `NULL - site`, taken as a
-           26-bit branch offset, into live code at `site`. */
+           26-bit branch offset, into live code at `site`. And the word at `site` must still be a B
+           (hv_site_is_branch): a slot that was handed out again after a flush leaves this list entry behind, and
+           the ring fills the old site with another block's code. */
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
-        if (site && stub) {
+        if (stub && hv_site_is_branch(site)) {
             uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
             if (!hv_knob[HV_K_REVIVE]) hv_jit_finish(&m->jit, site, 1);

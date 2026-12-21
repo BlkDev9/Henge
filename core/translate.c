@@ -2454,7 +2454,15 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
 
-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. A word that is none of those is
+   left alone and 0 is returned: the callers rewrite the branch a slot names after finding it by an offset that
+   slot keeps (slot_cond), and a stale one -- a slot handed out again after a flush, or a plan replayed into it --
+   can name a word that is not a branch at all. Rewriting its bits 23:5 as if it were one, which is what this did
+   for every word it was given, turns an instruction of some other block into a different one, and a pool literal
+   there into neither: the guest takes an illegal instruction in code that was never meant to change. TBZ/TBNZ are
+   not accepted either -- their immediate is 14 bits at 18:5 and its own field sits at 23:19 -- and nothing asks
+   for one: a site's conditional branch is a B.cond, CBZ or CBNZ (put_branch_exit's has_cond), and a TBZ hop goes
+   through an alignment word that is a plain B (link_site). */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {
@@ -2462,9 +2470,12 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
         *w = (op & 0xfc000000) | (off & 0x3ffffff);
         return 1;
     }
-    if (off < -(1 << 18) || off >= (1 << 18)) return 0;
-    *w = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5;
-    return 1;
+    if ((op & 0x7e000000) == 0x34000000 || (op & 0xff000010) == 0x54000000) { /* CBZ/CBNZ, B.cond */
+        if (off < -(1 << 18) || off >= (1 << 18)) return 0;
+        *w = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5;
+        return 1;
+    }
+    return 0;
 }
 
 /* Each CPU places code in its own 1 MB at a time. */
@@ -2918,10 +2929,21 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
         e->site[k].patched = 0; /* placement chains it again if it can now */
         /* A slot from the free list is clean; one handed out again after a flush is not -- a flush drops
            the blocks without clearing the slot arrays, so a chain or a page's list entry it left would read
-           as this exit's (the block was never a hit on it, its slot pointer is stale). */
+           as this exit's (the block was never a hit on it, its slot pointer is stale). Everything put_branch_exit
+           zeroes for an exit of its own is zeroed here for the same reason and in the same order: slot_site,
+           slot_stub and slot_cond are what chain() and the eviction write a branch through, and placement does not
+           give them back until the block is about to be written. Left from the slot's last owner they name code the
+           ring has since refilled, so a chain() that found this slot empty meanwhile would rewrite a word of
+           whatever block sits there now. */
         m->slots[slot] = 0;
+        m->slot_site[slot] = 0;
+        m->slot_stub[slot] = 0;
+        m->slot_cond[slot] = 0;
+        m->slot_xa[slot] = 0;
         m->slot_tseg[slot] = 0;
         m->slot_xpa[slot] = 0;
+        m->slot_xnext[slot] = 0;
+        m->slot_xprev[slot] = 0;
     }
     e->replaying = 1;
     return 0;
