@@ -1396,9 +1396,10 @@ struct DeskSubtitle: View {
 /// pinned title draws above it. The page reads the title's folded report itself — an
 /// overlay is beside the scroll view, not above it, so a preference never reaches one —
 /// and passes the pin in; the title inside the scroll hands over to this copy in one
-/// frame at the pin (its own opacity has no animation), both at the title's pinned
-/// place, the very top of the page's scroll. The edge's height eases behind the title;
-/// the handover does not. Never takes a tap.
+/// frame at the pin (both at the title's place and size at that moment), and this copy
+/// then makes the trip the copy inside the scroll can no longer make: shrinking to the
+/// pinned size and centring, on the pin spring. The edge's height eases behind it.
+/// Never takes a tap.
 struct DeskPageEdge: View {
     let title: String
     /// Whether the page's title has pinned, read by the page from its own title's report.
@@ -1408,8 +1409,10 @@ struct DeskPageEdge: View {
     var tint: Color = Desk.page
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is
-    /// instant, the edge growing behind it is not.
+    /// instant, its travel and the edge's growth behind it are not.
     @State private var eased = false
+    /// The title's drawn size (large, unscaled): its centred place comes from it.
+    @State private var titleSize: CGSize = .zero
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -1420,21 +1423,46 @@ struct DeskPageEdge: View {
             .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
             .frame(maxWidth: .infinity)
             .ignoresSafeArea(edges: .top)
-            Text(title)
-                .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                .foregroundStyle(Desk.text)
-                .lineLimit(1)
-                .fixedSize()
-                .scaleEffect(Desk.titlePinnedScale, anchor: .top)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .opacity(pinned ? 1 : 0)
-                .transaction { $0.animation = nil }
-                .accessibilityHidden(true)
+            GeometryReader { geo in
+                let column = min(geo.size.width, 680)
+                let leading = (geo.size.width - column) / 2 + 24
+                let scale = eased ? Desk.titlePinnedScale : 1
+                let middle = (geo.size.width - titleSize.width * scale) / 2
+                Text(title)
+                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    .foregroundStyle(Desk.text)
+                    .lineLimit(1)
+                    .fixedSize()
+                    // The handover's own switch, and nothing else: it flips in the same
+                    // frame the copy inside the scroll lets go (its own `transaction`),
+                    // both at the title's place and size at that moment.
+                    .opacity(pinned ? 1 : 0)
+                    .transaction { $0.animation = nil }
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: DeskEdgeTitleSizeKey.self, value: proxy.size)
+                        }
+                    }
+                    .scaleEffect(scale, anchor: .topLeading)
+                    .offset(x: leading + (middle - leading) * (eased ? 1 : 0), y: 0)
+                    .accessibilityHidden(true)
+            }
+            .onPreferenceChange(DeskEdgeTitleSizeKey.self) { size in
+                if size.width > 0 { titleSize = size }
+            }
         }
         .onChange(of: pinned) { _, on in
             withAnimation(reduceMotion ? nil : DeskMotion.pin) { eased = on }
         }
         .allowsHitTesting(false)
+    }
+}
+
+/// The pinned copy's title's drawn size, for its centred place in `DeskPageEdge`.
+private struct DeskEdgeTitleSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        if nextValue().width > 0 { value = nextValue() }
     }
 }
 

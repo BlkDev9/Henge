@@ -80,14 +80,14 @@ Every change keeps its original author in the git history.
   protect a mapping that backs a named memory entry), the region stayed reclaimable --
   and the host died with `FATAL SIGNAL 11` in `hv_translate_place`, a data abort reading
   guest RAM that the recovery handler passed to the app's crash handler, the shape
-  predicted for a page taken back mid-run. So the refusal is no longer the end of the
-  road: when the protect is refused, the region is given back and the machine builds on
-  file-backed RAM instead. The file is named from the disk's image (`<disk>.hengeram`,
-  `HvCfgParams.ram_file`, set by `host/vm.c`; `HV_RAM_FILE` still wins when the caller
-  names one), created, unlinked at once and mapped -- the shape the balloon test already
-  exercises: an evicted page of a file comes back with its contents, not zeroes. The
-  boot log now says which way the RAM went: `guest RAM is protected from paging out`, or
-  `guest RAM (6144 MB) is backed by a file`.
+  predicted for a page taken back mid-run. The answer tried first was file-backed RAM: the
+  region given back and the machine built on a file beside the disk's image, created,
+  unlinked at once and mapped -- the shape the balloon test already exercises, an evicted
+  page of a file coming back with its contents, not zeroes. It did not survive the
+  device: the boots that followed it are the entry below, and it is now opt-in behind
+  `HV_RAM_FILE` instead. The boot log still says which way the RAM went:
+  `guest RAM is protected from paging out`, `guest RAM (6144 MB) is backed by a file`, or
+  nothing beyond the refusal line when the region stayed as it was.
 - The recovery's passing of that fault was silent, which is how it reached the app's
   handler with no engine line in the log at all. It now says why it declined: the fault
   address fell in no guest RAM region (with the regions listed, `host/vm.c`), or the
@@ -123,12 +123,29 @@ Every change keeps its original author in the git history.
   `MAP_SHARED` page **dirty** -- so the whole 4-6 GB of guest RAM sat in the kernel's
   write-back queue from the boot's first seconds, gigabytes of flash writes racing
   the boot's own disk reads. It reads the pages now: they are paged in, clean, and
-  the kernel has nothing to write back. And `HV_RAM_ANON=1` keeps the machine on the
-  anonymous region exactly as before the fallback (it still sits outside the
-  footprint; the protect is still refused, the log says so) -- the A/B that tells the
-  file's own behaviour from the boot's other variables: a boot that loops on the file
-  and runs with `HV_RAM_ANON=1` names the file, and one that loops either way names
-  something else.
+  the kernel has nothing to write back.
+- The build with that fix answered the question, and the answer was no. The two earlier
+  runs' iBoot panic was the same instruction and the same stacktrace every time
+  (`0x70076678` down through `0x70081fc0`), and the fixed build got past exactly that
+  point in stage 1 -- the difference between runs was the host's own page-fault work
+  during the guest's first seconds, so the panic is a race, not bad data. What the boot
+  did next was worse than the panic: no frame was drawn for two and a half minutes
+  (`GPU frames/10s 0` throughout), `blocks/s` sat at 2-6 k against a healthy 50-250 k,
+  and the Mac died in `syspolicyd`'s crypto at about two minutes -- with the AES ring
+  healthy to the trap. Every guest write to a file-backed page dirties a page of the
+  file, so the whole of guest RAM goes through the filesystem during the boot and never
+  stops afterwards; that I/O is what the guest is starved on. So file-backed RAM is not
+  the answer on this device, and the automatic fallback is withdrawn: guest RAM is the
+  region outside the footprint again, exactly as the build that ran sixteen clean
+  minutes had it, and the file is an experiment behind `HV_RAM_FILE` (`devices/vmapple.c`,
+  `host/vm.c`). The prefault read fix and the refusal log stay.
+- The trap dump earned its keep on this run too: the crypto panic's format string reads
+  `"%s"`, so the message ends with a colon because the name really is an empty string,
+  and `x3` -- the stack slot at `sp + 0x198` the earlier dumps put the argument at --
+  holds two stack addresses, a saved frame, not a string buffer. Nothing at the trap
+  points at memory that was zeroed; the empty name is the guest's own table lookup. The
+  stale panic the guest persists (`2B3AFDC0`, an old `opendirectoryd` kalloc over-read)
+  is still printed beside the live one until the guest's panic dialog is collected.
 
 ### A quick tap on Start starts the Mac again, with the bounce kept
 - The Start button's under-finger press came back (the preview takes the hero's place and

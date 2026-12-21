@@ -272,27 +272,23 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
        ZEROED: the guest's key material reads as zeros (an AES key of all zeros decrypting
        its credentials), kernel metadata is gone (the use-after-free and over-read faces of
        the login panics), and sometimes the page is inaccessible outright (the "the system
-       took guest RAM back" fault). PROTECT asks the kernel to leave the region unpaged.
-       When it is refused, file-backed RAM is the safe shape: an evicted page of a file
-       comes back with its contents, not zeroes. */
+       took guest RAM back" fault). PROTECT asks the kernel to leave the region unpaged,
+       and the kernel refuses it here: it does not protect a mapping that backs a named
+       memory entry. The file-backed shape that was meant to answer the refusal costs more
+       than it saves on the device -- see hv_vmapple_create -- so the refusal is logged and
+       the region given back, and guest RAM is anonymous unless HV_RAM_FILE names a file. */
     /* 1024 is MADV_PROTECT: the iPhoneOS SDK's header omits it, the kernel knows it. */
 #ifndef MADV_PROTECT
 #define MADV_PROTECT 1024
 #endif
     if (madvise((void *)base, size, MADV_PROTECT) != 0) {
-        if (getenv("HV_RAM_ANON")) {
-            /* The A/B for the fallback's own questions: the region as it was before any of
-               this -- anonymous, outside the footprint, reclaimable. A boot that loops on
-               file-backed RAM and runs on with this names the file as the cause. */
-            fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); HV_RAM_ANON keeps the anonymous region\n", strerror(errno));
-            fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
-            return (uint8_t *)base;
-        }
-        fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); the system may take its pages back under pressure, and a page returns zeroed -- falling back to file-backed RAM\n", strerror(errno));
-        vm_deallocate(mach_task_self(), base, size);
-        return NULL; /* hv_vmapple_create goes on to the file-backed RAM instead */
+        /* Refused, every boot: the kernel does not protect a mapping that backs a named
+           memory entry. The region is kept -- it is what makes guest RAM fit next to the
+           JIT region at all -- and the log names what that leaves open. */
+        fprintf(stderr, "hengevm: guest RAM could not be protected from paging out (%s); the system may take its pages back under pressure, and a page returns zeroed\n", strerror(errno));
+    } else {
+        fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
     }
-    fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
     fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
     return (uint8_t *)base;
 }
@@ -375,18 +371,16 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* HV_RAM_FILE: guest RAM in a file. iOS's memory limit counts anonymous
        pages and not pages of a mapped file, which it can also write out and
        drop by itself, so the guest can have more RAM than the app may hold.
-       The file is unlinked at once and goes away with the process. */
+       The file is unlinked at once and goes away with the process.
+       Opt-in, and not the default: on the device every guest write dirties a page of the
+       file, so the whole of guest RAM (gigabytes) goes through the filesystem during the
+       boot and keeps going through it after -- boots that never draw a frame, run at a
+       thousand blocks a second and die in the guest's own crypto a couple of minutes in.
+       Until that cost has an answer, the ordinary shape stays: the region outside the
+       footprint, which the system may take back (see alloc_no_footprint). */
     const char *ram_file = getenv("HV_RAM_FILE");
-    /* HV_RAM_FILE unset: the file the host named (beside the disk's image), so the
-       fallback for RAM the system refuses to keep out of paging reaches this too.
-       HV_RAM_ANON keeps the machine off the file entirely (the A/B for the fallback). */
-    if ((!ram_file || !*ram_file) && !getenv("HV_RAM_ANON") && cfg->ram_file && *cfg->ram_file) ram_file = cfg->ram_file;
     b->ram = MAP_FAILED;
-    if (!getenv("HV_RAM_NO_LEDGER")) {
-        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
-        if (free_of_footprint) b->ram = free_of_footprint;
-    }
-    if (b->ram == MAP_FAILED && ram_file && *ram_file) {
+    if (ram_file && *ram_file) {
         int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
             unlink(ram_file);
@@ -395,7 +389,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
             else close(fd);
         }
-        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using anonymous memory\n", ram_file, strerror(errno));
+        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using the anonymous region\n", ram_file, strerror(errno));
         else {
             fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(ram_size >> 20));
             if (!getenv("HV_RAM_NO_PREFAULT")) {
@@ -406,7 +400,18 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             }
         }
     }
-    if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (b->ram == MAP_FAILED && !getenv("HV_RAM_NO_LEDGER")) {
+        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
+        if (free_of_footprint) b->ram = free_of_footprint;
+    }
+    if (b->ram == MAP_FAILED) {
+        b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        /* The ordinary shape: guest RAM as anonymous pages of this process, counted in its
+           footprint (the app's raised limit is what makes it fit) and reclaim-safe in the
+           sense that matters -- the system does not take back what the app is charged for. */
+        if (b->ram != MAP_FAILED && m->log)
+            fprintf(stderr, "hengevm: guest RAM (%llu MB) is anonymous, in the footprint\n", (unsigned long long)(ram_size >> 20));
+    }
     if (b->ram == MAP_FAILED) return -1;
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->rom == MAP_FAILED) return -1;

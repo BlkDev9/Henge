@@ -820,17 +820,9 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.model_number, sizeof id.model_number, "%s", c->model_number);
     if (c->identity_uuid) parse_uuid(c->identity_uuid, id.uuid);
     legacy_identity = c->legacy_identity != 0;
-    /* A name for guest RAM in a file, beside the disk's image (deleted as soon as it is
-       mapped): the fallback when the system refuses to keep the anonymous RAM out of paging
-       (devices/vmapple.c), since a file's evicted pages come back with their contents where
-       an anonymous page returns zeroed. HV_RAM_FILE still wins when the caller names one. */
-    char ram_file_own[1040];
-    ram_file_own[0] = 0;
-    if (c->disk && *c->disk) snprintf(ram_file_own, sizeof ram_file_own, "%s.hengeram", c->disk);
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = id.model, .soc_name = id.soc_name, .model_number = id.model_number,
-                       .ram_file = ram_file_own};
+                       .model = id.model, .soc_name = id.soc_name, .model_number = id.model_number};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */

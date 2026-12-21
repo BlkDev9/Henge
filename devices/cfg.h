@@ -21,9 +21,6 @@ typedef struct HvCfgParams {
        NULL: QEMU's "D/A" placeholder, as before. */
     const char *serial, *model, *soc_name, *model_number;
     uint64_t seed;  /* nonzero: `rnd` gives a reproducible sequence (for debugging) */
-    /* The file to back guest RAM with when it is asked for (host/vm.c derives it from
-       the disk's path). Empty and no HV_RAM_FILE: RAM stays anonymous. */
-    const char *ram_file;
 } HvCfgParams;
 
 /* Returns the host copy of the region (64 KB). */
