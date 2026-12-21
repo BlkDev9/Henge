@@ -54,19 +54,13 @@ struct RootView: View {
     /// The session faded out and ready to leave: closing drives the fade-out with state,
     /// because a removal transition froze halfway whenever another update landed during it.
     @State private var sessionDown = false
-    /// The start's opening: the Mac whose preview flies from the hero to cover the screen,
-    /// how far it has grown and faded into black, the picture itself, and the page
-    /// faded out behind it.
-    @State private var bootZoom: VirtualMac?
+    /// The start's opening: how far the flying preview has grown and faded into black,
+    /// and the page faded out behind it. The Mac the preview carries, its picture and its
+    /// bounce live in `BootFlight.shared` instead of here: what fills them is the Start
+    /// button's press-down, and a change in the root's state while the finger is still
+    /// down is what swallowed a quick tap's action — the model's changes re-render only
+    /// the overlay that draws them.
     @State private var zoomOut = false
-    /// The preview's own bounce: it gives inward (1 → 0.95 → 1, inside the hero's frame),
-    /// never over 1 — the bounce scales inside, not outside. A light breath, not a flinch:
-    /// 5% inward, and the give and the rise back each an ease-out over 0.2 s, so it moves
-    /// at once and comes off smoothly. A start's give happens while the Start button is
-    /// held (`startPressed`), so the lift starts the zoom from the bottom of the bounce
-    /// at once, the rise back running with the scale up; a close gives after the zoom has
-    /// shrunk home. 1 at rest.
-    @State private var zoomBounce: Double = 1
     @State private var pageHidden = false
     /// The page settles a little smaller as a start's preview flies out over it, and is
     /// released in the same frame as a close begins — no animation: snapping back to full
@@ -74,17 +68,11 @@ struct RootView: View {
     /// at full size. Held on the close too, the scale animated the page's own scroll up
     /// under the shrinking picture — a jiggle in the middle of the animation.
     @State private var pageScaled = false
-    @State private var zoomImage: UIImage?
-    /// The Start button's held press, waiting to fill the overlay: a quick tap must have
-    /// nothing change under it before its action lands — a change in those frames is what
-    /// swallowed the tap — so the fill is armed and only a press still down 0.15 s later
-    /// fills the overlay. The lift cancels the arm.
-    @State private var startPressArm: Task<Void, Never>?
     /// A start the button's own action has asked for, still in its give (a quick tap's
     /// path: the bounce plays after the lift and the zoom waits 0.2 s for it). The press's
-    /// recovery reads it: a press that came back must never clear the `bootZoom` such a
-    /// start is waiting on — the recovery's clear raced the delayed zoom and the start
-    /// was lost. Set by the action's own path, cleared when the flight ends.
+    /// recovery reads it: a press that came back must never clear the flight such a start
+    /// is waiting on — the recovery's clear raced the delayed zoom and the start was
+    /// lost. Set by the action's own path, cleared when the flight ends.
     @State private var startPending = false
     /// Where each hero picture sits in the window, in global points: the start's flying
     /// copy leaves from exactly that rectangle, corner radius and all.
@@ -258,9 +246,9 @@ struct RootView: View {
         // Dark only while a Mac's session is up and no zoom covers the page: the window's
         // style turns dynamic colours dark with it, and the page behind a closing session
         // would turn dark in light mode until the session cleared. While the zoom runs
-        // (`bootZoom`), the page behind stays the appearance's own, and the session inside
+        // (`BootFlight.shared.mac`), the page behind stays the appearance's own, and the session inside
         // keeps its dark environment either way.
-        .background(WindowStyle(style: running != nil && bootZoom == nil ? .dark : appearance.style))
+        .background(WindowStyle(style: running != nil && BootFlight.shared.mac == nil ? .dark : appearance.style))
         // The pages lighten behind the zoom as the root's own background does.
         .environment(\.deskZooming, zoomOut)
         .onPreferenceChange(DeskAccentBlendKey.self) { blend in
@@ -346,7 +334,7 @@ struct RootView: View {
         ZStack {
             page(HomeView(start: startMac,
                           press: { mac, down in startPressed(mac, down: down) },
-                          zoomingID: bootZoom?.id ?? running?.id,
+                          zoomingID: BootFlight.shared.mac?.id ?? running?.id,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
@@ -399,14 +387,14 @@ struct RootView: View {
             return
         }
         // Under the session, which still covers the screen: unseen until it fades.
-        zoomImage = picture
-        bootZoom = mac
+        BootFlight.shared.image = picture
+        BootFlight.shared.mac = mac
         zoomOut = true
-        zoomBounce = 1
+        BootFlight.shared.bounce = 1
         withAnimation(reduceMotion ? nil : DeskMotion.give) { sessionDown = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard bootZoom?.id == mac.id, sessionDown else { return }
+            guard BootFlight.shared.mac?.id == mac.id, sessionDown else { return }
             // Released without animation while the page is still hidden: snapping back to
             // full size there cannot be seen, and the fade below runs at full size.
             pageScaled = false
@@ -421,20 +409,20 @@ struct RootView: View {
                 pageHidden = false
             }
             try? await Task.sleep(nanoseconds: 320_000_000)
-            guard bootZoom?.id == mac.id else { return }
-            // The close's bounce: the preview gives inward over an ease-out 0.2 s to 97%,
+            guard BootFlight.shared.mac?.id == mac.id else { return }
+            // The close's bounce: the preview gives inward over an ease-out 0.2 s to 95%,
             // then the rise carries it back to full on the same ease-out over 0.2 s —
             // inside the hero's frame, never shrunk to nothing — and then the overlay
             // clears, the hero picture taking its place at the same size the frame after.
-            withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
+            withAnimation(reduceMotion ? nil : DeskMotion.give) { BootFlight.shared.bounce = 0.95 }
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard bootZoom?.id == mac.id else { return }
-            withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
+            guard BootFlight.shared.mac?.id == mac.id else { return }
+            withAnimation(reduceMotion ? nil : DeskMotion.recover) { BootFlight.shared.bounce = 1 }
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard bootZoom?.id == mac.id else { return }
-            bootZoom = nil
+            guard BootFlight.shared.mac?.id == mac.id else { return }
+            BootFlight.shared.mac = nil
             zoomOut = false
-            zoomBounce = 1
+            BootFlight.shared.bounce = 1
         }
     }
 
@@ -445,26 +433,19 @@ struct RootView: View {
     /// without a start (the finger slid off the button), the bounce comes back to full and
     /// the preview leaves the hero as if it was never pressed.
     ///
-    /// The fill is armed, not immediate: a quick tap's action lands in the same frames as
-    /// its press-down, and a state change in those frames swallowed the tap — the button's
-    /// action never dispatched. So nothing happens under the finger until it has been down
-    /// 0.15 s; a tap shorter than that never changes the tree at all and always starts
-    /// (`startMac` gives its own bounce after the lift), a hold fills the overlay while it
-    /// is still down and starts from the bounce's bottom.
+    /// The fill is instant, and safe to be: it changes `BootFlight.shared` alone, which
+    /// only the flying preview observes — the root's state, under the pressed button, is
+    /// untouched, and a change there in the same frames as the touch-up was what
+    /// swallowed a quick tap's action.
     private func startPressed(_ mac: VirtualMac, down: Bool) {
-        startPressArm?.cancel()
-        startPressArm = nil
         if down {
-            guard running == nil, bootZoom == nil else { return }
-            startPressArm = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, running == nil, bootZoom == nil else { return }
-                zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-                guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else { return }
-                zoomBounce = 1
-                bootZoom = mac
-                withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
-            }
+            guard running == nil, BootFlight.shared.mac == nil else { return }
+            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+            guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else { return }
+            BootFlight.shared.bounce = 1
+            BootFlight.shared.image = image
+            BootFlight.shared.mac = mac
+            withAnimation(reduceMotion ? nil : DeskMotion.give) { BootFlight.shared.bounce = 0.95 }
             return
         }
         // The finger left the button: a lift inside it has already started the zoom in
@@ -472,12 +453,14 @@ struct RootView: View {
         // the delayed zoom — `startPending`), so only a press that never became a start
         // comes back. Waited a tick, so the action's call lands first.
         DispatchQueue.main.async {
-            guard running == nil, bootZoom?.id == mac.id, !zoomOut, !startPending else { return }
-            withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
+            guard running == nil, BootFlight.shared.mac?.id == mac.id,
+                  !zoomOut, !startPending else { return }
+            withAnimation(reduceMotion ? nil : DeskMotion.recover) { BootFlight.shared.bounce = 1 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                guard running == nil, bootZoom?.id == mac.id, !zoomOut, !startPending else { return }
-                bootZoom = nil
-                zoomBounce = 1
+                guard running == nil, BootFlight.shared.mac?.id == mac.id,
+                      !zoomOut, !startPending else { return }
+                BootFlight.shared.mac = nil
+                BootFlight.shared.bounce = 1
             }
         }
     }
@@ -495,13 +478,13 @@ struct RootView: View {
         // The Start button was held: the bounce has already given inward under the finger
         // (`startPressed`), so the zoom picks up from its bottom the moment it lifts —
         // it scales up at once, with no give to wait out after the tap.
-        if bootZoom?.id == mac.id, !zoomOut {
+        if BootFlight.shared.mac?.id == mac.id, !zoomOut {
             flyStart(mac)
             return
         }
-        guard bootZoom == nil else { return }
-        zoomImage = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-        guard !reduceMotion, zoomImage != nil, previewFrames[mac.id] != nil else {
+        guard BootFlight.shared.mac == nil else { return }
+        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else {
             // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
             // The page and the pill are hidden first so `pageHidden` means one thing —
             // a session is up — and the pill fades back in with the page when it closes
@@ -525,17 +508,18 @@ struct RootView: View {
         // while the page fades out and settles smaller behind. The bounce is 0.4 s in all
         // (0.2 + 0.2), a light breath rather than a stiff flinch; one movement start to
         // finish, with no pause at 95% and none at full size.
-        zoomBounce = 1
-        bootZoom = mac
+        BootFlight.shared.bounce = 1
+        BootFlight.shared.image = image
+        BootFlight.shared.mac = mac
         // The action's own start is under way: the press's recovery must not clear this
-        // bootZoom while the give runs (`startPending`).
+        // flight while the give runs (`startPending`).
         startPending = true
-        withAnimation(reduceMotion ? nil : DeskMotion.give) { zoomBounce = 0.95 }
+        withAnimation(reduceMotion ? nil : DeskMotion.give) { BootFlight.shared.bounce = 0.95 }
         Task { @MainActor in
             // The give takes 0.2 s; the zoom begins from the bottom of it, the rise back
             // to full with it.
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard bootZoom?.id == mac.id else {
+            guard BootFlight.shared.mac?.id == mac.id else {
                 startPending = false
                 return
             }
@@ -552,7 +536,7 @@ struct RootView: View {
         // scale and corners carry the same curve on their own changes too (`BootZoom`,
         // `BootZoomScreenCorner`) — the scale up takes 0.32 s.
         withAnimation(reduceMotion ? nil : DeskMotion.zoom) { zoomOut = true }
-        withAnimation(reduceMotion ? nil : DeskMotion.recover) { zoomBounce = 1 }
+        withAnimation(reduceMotion ? nil : DeskMotion.recover) { BootFlight.shared.bounce = 1 }
         withAnimation(reduceMotion ? nil : DeskMotion.zoom.delay(0.08)) {
             pageHidden = true
             pageScaled = true
@@ -562,7 +546,7 @@ struct RootView: View {
             // is landed, the black it fades into is on screen, and the session can open
             // under it unseen.
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard bootZoom?.id == mac.id else {
+            guard BootFlight.shared.mac?.id == mac.id else {
                 startPending = false
                 return
             }
@@ -571,11 +555,11 @@ struct RootView: View {
             // crossfade can show the page between the two.
             running = mac
             try? await Task.sleep(nanoseconds: 80_000_000)
-            guard bootZoom?.id == mac.id else { return }
+            guard BootFlight.shared.mac?.id == mac.id else { return }
             startPending = false
-            bootZoom = nil
+            BootFlight.shared.mac = nil
             zoomOut = false
-            zoomBounce = 1
+            BootFlight.shared.bounce = 1
         }
     }
 
@@ -585,103 +569,11 @@ struct RootView: View {
     /// fades to black: the device's outline rides outside both and stays a sharp black
     /// frame around it all the way up, while the corner the picture is clipped to travels
     /// from the hero's 18 points to the host screen's own radius, so the shape it hands
-    /// over to the session is the device's screen (`BootZoom`).
-    /// The flying preview's place, always in the stack: an empty, clear stand-in while
-    /// nothing flies. The press-down fills it while the finger is still on the Start
-    /// button, and a child inserted into the pages' stack over an active press is what
-    /// swallowed a quick tap's action — the touch-up then found a rebuilt tree and its
-    /// button was no longer the press's target — while the empty stand-in changes
-    /// nothing under the finger. The preview still takes the hero's place on the same
-    /// frame, in the same picture.
+    /// over to the session is the device's screen (`BootZoom`). Always in the stack, and
+    /// drawn from `BootFlight.shared` (`BootZoomOverlay`): the press-down that fills it
+    /// re-renders the overlay alone, nothing under the pressed button.
     private var bootZoomOverlay: some View {
-        ZStack {
-            bootZoomCopy
-                // No fade on the way in or out: the page must never show through the zoom.
-                .transition(.identity)
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private var bootZoomCopy: some View {
-        if let bootZoom, let zoomImage, let source = previewFrames[bootZoom.id] {
-            GeometryReader { geo in
-                let origin = geo.frame(in: .global).origin
-                // The hero picture's rectangle in this overlay's own space, wherever the
-                // window's safe areas put the overlay's edges.
-                let start = source.offsetBy(dx: -origin.x, dy: -origin.y)
-                let screen = CGRect(origin: .zero, size: geo.size)
-                // The outer frame's bezel: the picture is the screen inside it, so the
-                // bezel is round the whole frame and the screen inside keeps its own
-                // aspect. The screen fills the device at the end of the zoom, so the
-                // frame grows enough for the *screen* to cover the display — the bezel
-                // then rides off the display's edges, held all the way through the zoom
-                // rather than faded away in the middle of it.
-                let band = PreviewBezel.width(for: start.width)
-                let innerWidth = start.width - 2 * band
-                let innerHeight = start.height - 2 * band
-                let innerCorner = max(PreviewBezel.corner(for: start.width) - band, 0)
-                let grow = max(screen.width / innerWidth, screen.height / innerHeight)
-                ZStack {
-                    Color.black
-                    ZStack {
-                        Image(uiImage: zoomImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: innerWidth, height: innerHeight)
-                            // The blur applies to the picture alone, in dark mode: the clip
-                            // below (`BootZoomScreenCorner` on this stack) holds it at the
-                            // picture's own edge, so the bezel — the black band outside —
-                            // stays a sharp frame round a dissolving picture. In light mode
-                            // there is none: the picture fades into the session's black
-                            // either way.
-                            .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
-                        // The session's own black the picture fades into, under the bezel
-                        // and clipped with the screen: the outline is never blackened by
-                        // it — it is already black, and stays round the fading picture to
-                        // the end. It stays black, not lightening toward the app's page
-                        // (16): the fade leaves a black screen, like a device turned off,
-                        // where a grey behind it read as the app's page rather than the
-                        // session's black still to open.
-                        Color.black
-                            .opacity(zoomOut ? 1 : 0)
-                            // Faded in with the zoom's own sharp ease-in-out, 0.02 s in,
-                            // and opaque as the flight ends — the preview fades out with
-                            // it, and the session opens under the black unseen. Reduce
-                            // Motion simply shows it.
-                            .animation(reduceMotion ? nil : DeskMotion.zoom.delay(0.02), value: zoomOut)
-                    }
-                    .frame(width: innerWidth, height: innerHeight)
-                    // The screen inside the bezel is clipped to the same travelling corner
-                    // the frame is (`BootZoomScreenCorner`): at rest the hero's own, at the
-                    // end the host screen's, so the picture's corners grow with the zoom
-                    // instead of holding the hero's while the frame around them travels.
-                    .modifier(BootZoomScreenCorner(t: zoomOut ? 1 : 0,
-                                                   startCorner: innerCorner,
-                                                   endCorner: Device.screenCornerRadius))
-                    .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
-                }
-                .frame(width: start.width, height: start.height)
-                .modifier(BootZoom(t: zoomOut ? 1 : 0,
-                                   endCorner: Device.screenCornerRadius,
-                                   band: band, innerCorner: innerCorner, grow: grow,
-                                   glow: DeskGlow.shared.color(for: bootZoom)))
-                // The bounce: the preview gives inward (1 → 0.95 → 1) inside the hero's
-                // frame — never over 1, never scaled outside it — a 5% breath, and
-                // its rise runs with the zoom: a start's scale up picks up from the bottom
-                // of the give, a close's gives after the zoom has shrunk home. Scaled
-                // about the picture's centre, before it is placed.
-                .scaleEffect(zoomBounce)
-                .position(x: zoomOut ? screen.midX : start.midX,
-                          y: zoomOut ? screen.midY : start.midY)
-                // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over 0.32 s.
-                // The picture's frame is fixed at its own size, so nothing re-lays itself
-                // out inside the zoom. Reduce Motion drops the run.
-                .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
-            }
-        }
+        BootZoomOverlay(zoomOut: zoomOut, previewFrames: previewFrames)
     }
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
@@ -1023,6 +915,136 @@ struct PageArrive: ViewModifier, Animatable {
             // The same curve on the modifier that draws it, keyed to its own progress,
             // so the settle eases it whichever way the state flip arrives.
             .animation(reduceMotion ? nil : DeskMotion.arrive, value: t == 1)
+    }
+}
+
+/// The start's and close's flying preview: which Mac it carries, its picture, and its
+/// bounce. Held in one observed model instead of the root's state, because what fills it
+/// is the Start button's press-down — and a change in the root's state while the finger
+/// is still down was what swallowed a quick tap's action. The model's changes re-render
+/// only the overlay that draws it (`BootZoomOverlay`); the root reads it without
+/// observing, in the paths that react to it, and its own flight flags (`zoomOut`,
+/// `pageHidden`, `running`) change only once the finger is up. nil at rest.
+@MainActor final class BootFlight: ObservableObject {
+    static let shared = BootFlight()
+    /// The Mac the preview flies for: the guard every step of a start and a close reads,
+    /// and the flight's own Mac. nil at rest and once the flight is done.
+    @Published var mac: VirtualMac?
+    /// The Mac's saved picture, read when the flight is asked for.
+    @Published var image: UIImage?
+    /// The preview's own bounce: it gives inward (1 → 0.95 → 1, inside the hero's frame),
+    /// never over 1 — the bounce scales inside, not outside. A light breath, not a flinch:
+    /// 5% inward, and the give and the rise back each an ease-out over 0.2 s, so it moves
+    /// at once and comes off smoothly. A start's give happens while the Start button is
+    /// held (`startPressed`), so the lift starts the zoom from the bottom of the bounce
+    /// at once, the rise back running with the scale up; a close gives after the zoom has
+    /// shrunk home. 1 at rest.
+    @Published var bounce: Double = 1
+}
+
+/// The start's and close's flying preview, always in the stack: an empty, clear stand-in
+/// while nothing flies. It draws from `BootFlight.shared` — the Mac, the picture and the
+/// bounce the press-down fills — plus the root's flight flags, passed in: the model's
+/// changes re-render this view alone, so filling it under a pressed Start button rebuilds
+/// nothing the button's action needs, and a quick tap still lands. No fade on the way in
+/// or out: the page must never show through the zoom.
+private struct BootZoomOverlay: View {
+    @ObservedObject private var flight = BootFlight.shared
+    let zoomOut: Bool
+    let previewFrames: [UUID: CGRect]
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            previewCopy
+                // No fade on the way in or out: the page must never show through the zoom.
+                .transition(.identity)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var previewCopy: some View {
+        if let mac = flight.mac, let image = flight.image,
+           let source = previewFrames[mac.id] {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                // The hero picture's rectangle in this overlay's own space, wherever the
+                // window's safe areas put the overlay's edges.
+                let start = source.offsetBy(dx: -origin.x, dy: -origin.y)
+                let screen = CGRect(origin: .zero, size: geo.size)
+                // The outer frame's bezel: the picture is the screen inside it, so the
+                // bezel is round the whole frame and the screen inside keeps its own
+                // aspect. The screen fills the device at the end of the zoom, so the
+                // frame grows enough for the *screen* to cover the display — the bezel
+                // then rides off the display's edges, held all the way through the zoom
+                // rather than faded away in the middle of it.
+                let band = PreviewBezel.width(for: start.width)
+                let innerWidth = start.width - 2 * band
+                let innerHeight = start.height - 2 * band
+                let innerCorner = max(PreviewBezel.corner(for: start.width) - band, 0)
+                let grow = max(screen.width / innerWidth, screen.height / innerHeight)
+                ZStack {
+                    Color.black
+                    ZStack {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: innerWidth, height: innerHeight)
+                            // The blur applies to the picture alone, in dark mode: the clip
+                            // below (`BootZoomScreenCorner` on this stack) holds it at the
+                            // picture's own edge, so the bezel — the black band outside —
+                            // stays a sharp frame round a dissolving picture. In light mode
+                            // there is none: the picture fades into the session's black
+                            // either way.
+                            .blur(radius: zoomOut && colorScheme == .dark ? 20 : 0)
+                        // The session's own black the picture fades into, under the bezel
+                        // and clipped with the screen: the outline is never blackened by
+                        // it — it is already black, and stays round the fading picture to
+                        // the end. It stays black, not lightening toward the app's page
+                        // (16): the fade leaves a black screen, like a device turned off,
+                        // where a grey behind it read as the app's page rather than the
+                        // session's black still to open.
+                        Color.black
+                            .opacity(zoomOut ? 1 : 0)
+                            // Faded in with the zoom's own sharp ease-in-out, 0.02 s in,
+                            // and opaque as the flight ends — the preview fades out with
+                            // it, and the session opens under the black unseen. Reduce
+                            // Motion simply shows it.
+                            .animation(reduceMotion ? nil : DeskMotion.zoom.delay(0.02), value: zoomOut)
+                    }
+                    .frame(width: innerWidth, height: innerHeight)
+                    // The screen inside the bezel is clipped to the same travelling corner
+                    // the frame is (`BootZoomScreenCorner`): at rest the hero's own, at the
+                    // end the host screen's, so the picture's corners grow with the zoom
+                    // instead of holding the hero's while the frame around them travels.
+                    .modifier(BootZoomScreenCorner(t: zoomOut ? 1 : 0,
+                                                   startCorner: innerCorner,
+                                                   endCorner: Device.screenCornerRadius))
+                    .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
+                }
+                .frame(width: start.width, height: start.height)
+                .modifier(BootZoom(t: zoomOut ? 1 : 0,
+                                   endCorner: Device.screenCornerRadius,
+                                   band: band, innerCorner: innerCorner, grow: grow,
+                                   glow: DeskGlow.shared.color(for: mac)))
+                // The bounce: the preview gives inward (1 → 0.95 → 1) inside the hero's
+                // frame — never over 1, never scaled outside it — a 5% breath, and
+                // its rise runs with the zoom: a start's scale up picks up from the bottom
+                // of the give, a close's gives after the zoom has shrunk home. Scaled
+                // about the picture's centre, before it is placed.
+                .scaleEffect(flight.bounce)
+                .position(x: zoomOut ? screen.midX : start.midX,
+                          y: zoomOut ? screen.midY : start.midY)
+                // One motion, from the picture's place to the screen: the position, the
+                // scale and the corner all ride this one curve over 0.32 s.
+                // The picture's frame is fixed at its own size, so nothing re-lays itself
+                // out inside the zoom. Reduce Motion drops the run.
+                .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
+            }
+        }
     }
 }
 
