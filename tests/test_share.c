@@ -146,6 +146,11 @@ int main(void) {
     check("focus let go taken", hv_share_take_keyboard_focus() == 0);
     check("bad focus refused", http("PUT", "/.henge/focus", NULL, "2", 1, NULL, 0, NULL, NULL) == 400);
 
+    /* One line of the Mac's helper's log: taken, and put in henge.log beside the app's lines. */
+    check("helper log line accepted", http("PUT", "/.henge/log", "X-Henge-Agent: 1\r\n", "Touch Bar: streaming (second generation)", 40, NULL, 0, NULL, NULL) == 204);
+    check("empty log line accepted", http("POST", "/.henge/log", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
+    check("log is written, not read", http("GET", "/.henge/log", NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
+
     /* The Touch Bar: the device's switch, the strip the helper sends, and the touches the
        device makes, handed over by the poll. */
     {

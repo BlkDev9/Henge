@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar's chain is in henge.log now: every step says where a strip that never came stopped
+- With Guest Tools current and the Touch Bar switch on, no strip came, and henge.log had no
+  line from the Mac's helper either: the helper's own helper.log is on the Mac, out of the
+  device's reach, and its requests carried nothing into the host's log. The app's log could
+  say Guest Tools was current and nothing more — whether the helper had asked for the strip,
+  whether its DFR stream started and what its DFR status was were nowhere in it.
+- Every line the helper logs now goes to Henge too (`hengeReport` in `tools/henge-agent.m`
+  PUTs it to `/.henge/log`, which `host/share.c` writes as `hengevm: helper: …`), so the
+  helper's Touch Bar lines land in henge.log beside the app's own — the generation it
+  streams with, why the second generation gave no stream (its simulator or its touch bar
+  missing), when the stream fails to start (`the stream did not start (N)`), when only the
+  first generation is on this macOS, and the DFR status after three seconds with no strip.
+- The host logs the two steps it can see itself: the device's switch (`hengevm: touch bar:
+  the device asked for the strip`) and the helper's first ask (`hengevm: touch bar: the
+  Mac's helper asked for the strip`), so one log says where the chain stopped — the
+  device's ask, the helper's ask, the helper's stream, or the Mac's drawing — and the
+  frame lines that follow say when it went through.
+- Verified on the build Mac: `make build/henge-agent` compiles clean with `-Wall -Wextra`;
+  `make build/test_share` passes (60 checks, 0 failures; the log route is checked). Not
+  yet run in a guest: the next boot with the updated Guest Tools is what puts the
+  helper's Touch Bar lines in henge.log.
+
 ### The Details page's spacing no longer counts the Done button
 - The Details sheet kept its navigation bar for the Done button alone, and the bar's
   height counted in the page's spacing: the title and the cards started under it, and the

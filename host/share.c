@@ -236,6 +236,7 @@ void hv_share_set_touchbar(int on) {
     pthread_mutex_lock(&clip_mu);
     if (!!on != touchbar_wanted) {
         touchbar_wanted = on ? 1 : 0;
+        int asked = touchbar_wanted;
         tb_answered = 0;
         tb_seq++;
         tb_touch_count = 0;
@@ -248,6 +249,10 @@ void hv_share_set_touchbar(int on) {
             tb_frame_seq++;
         }
         pthread_cond_broadcast(&clip_cond);
+        pthread_mutex_unlock(&clip_mu);
+        /* The chain's first step, so the log says where a strip that never came stopped. */
+        fprintf(stderr, "hengevm: touch bar: the device %s\n", asked ? "asked for the strip" : "stopped asking for the strip");
+        return;
     }
     pthread_mutex_unlock(&clip_mu);
 }
@@ -1181,6 +1186,7 @@ static int touchbar_get(Conn *c, Request *r) {
     unsigned long since = since_of(r);
     pthread_mutex_lock(&clip_mu);
     heard_from(r);
+    int asked = touchbar_wanted && !tb_answered;
     if (touchbar_wanted) tb_answered = 1;
     if (since < (1ul << 60)) wait_past(&tb_seq, since);
     heard_from(r);
@@ -1197,6 +1203,7 @@ static int touchbar_get(Conn *c, Request *r) {
     }
     addf(&t, "]}");
     pthread_mutex_unlock(&clip_mu);
+    if (asked) fprintf(stderr, "hengevm: touch bar: the Mac's helper asked for the strip\n");
     char headers[80];
     snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\nContent-Type: application/json\r\n", seq);
     int rc = respond(c, r, 200, "OK", headers, t.s, t.len);
@@ -1385,6 +1392,19 @@ static int serve_henge(Conn *c, Request *r) {
     if (!strcmp(what, "clipboard") && !strcmp(r->method, "PUT")) return clipboard_put(c, r);
     if (!strcmp(what, "touchbar") && !strcmp(r->method, "GET")) return touchbar_get(c, r);
     if (!strcmp(what, "touchbar/frame") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return touchbar_frame_put(c, r);
+    if (!strcmp(what, "log") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* one line of the Mac's helper.log, for henge.log */
+        size_t n = 0;
+        char *body = body_small(c, r, &n);
+        if (!body) return respond_empty(c, r, 400, "Bad Request");
+        if (n > 512) n = 512;
+        for (size_t i = 0; i < n; i++) if ((unsigned char)body[i] < ' ' || body[i] == 127) body[i] = ' ';
+        if (n) fprintf(stderr, "hengevm: helper: %.*s\n", (int)n, body);
+        free(body);
+        pthread_mutex_lock(&clip_mu);
+        heard_from(r);
+        pthread_mutex_unlock(&clip_mu);
+        return respond_empty(c, r, 204, "No Content");
+    }
     if (body_discard(c, r) != 0) return -1;
     return respond_empty(c, r, 404, "Not Found");
 }

@@ -50,6 +50,7 @@ static NSString *helperDirectory;
 // exists once there is a window server session for this user; login-done says the desktop is up.
 #define HENGE_SESSION_WAIT 20
 static void hengeLog(NSString *format, ...);
+static void hengeReport(NSString *message);
 static void waitForSession(void) {
     for (int second = 0; second < HENGE_SESSION_WAIT; second++) {
         CFDictionaryRef copied = CGSessionCopyCurrentDictionary();
@@ -70,6 +71,7 @@ static void hengeLog(NSString *format, ...) {
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSLog(@"Henge sharing: %@", message);
+    hengeReport(message);
     if (!helperDirectory) return;
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *path = [helperDirectory stringByAppendingPathComponent:@"helper.log"];
@@ -103,7 +105,7 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     static _Atomic int lastConnectionError;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
-    struct timeval timeout = {.tv_sec = [path hasPrefix:@"/.henge/native-touch"] ? 1 : 40};
+    struct timeval timeout = {.tv_sec = [path hasPrefix:@"/.henge/native-touch"] || [path isEqualToString:@"/.henge/log"] ? 1 : 40};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     int on = 1;
@@ -141,6 +143,22 @@ static NSData *request(NSString *method, NSString *path, NSData *body, int *stat
     if (found.location != NSNotFound && seq) *seq = strtoul(headers.UTF8String + NSMaxRange(found), NULL, 10);
     NSUInteger start = NSMaxRange(end);
     return [all subdataWithRange:NSMakeRange(start, all.length - start)];
+}
+
+// Every line this helper logs goes to Henge too: henge.log on the device is the file that gets
+// shared first, and the helper's own helper.log is on the Mac, out of the device's reach. So
+// what the helper says about a thing that failed -- the Touch Bar stream it could not make, the
+// input method it could not select -- is in the same log as the app's own lines (host/share.c
+// PUT /.henge/log). Sent off the caller's thread: a log line must never wait on the host, and
+// the main thread writes some of them.
+static void hengeReport(NSString *message) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("henge.report", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        int status = 0;
+        request(@"PUT", @"/.henge/log", [message dataUsingEncoding:NSUTF8StringEncoding], &status, NULL);
+    });
 }
 
 static NSInteger lastChange;
@@ -542,6 +560,9 @@ static int loadTouchBar(void) {
         if (!tbUsable)
             hengeLog(@"Touch Bar: this macOS offers no DFR display (SkyLight %@, DFRFoundation %@, second generation %@, first generation %@)",
                       sl ? @"found" : @"missing", dfr ? @"found" : @"missing", second ? @"yes" : @"no", first ? @"yes" : @"no");
+        else if (!second)
+            hengeLog(@"Touch Bar: no second generation DFR simulator on this macOS (SkyLight %@, DFRFoundation %@); the first generation only",
+                      sl ? @"found" : @"missing", dfr ? @"found" : @"missing");
     }
     return tbUsable;
 }
@@ -597,6 +618,9 @@ static void touchBarStart(void) {
         tbSimulator = tbSimCreate(3, nil, 3);
         void *bar = tbSimulator ? tbSimGetTouchBar(tbSimulator) : NULL;
         if (bar) tbStream = tbSimStreamCreate(bar, 0, queue, handler);
+        if (!tbStream)
+            hengeLog(@"Touch Bar: the second generation gave no stream (simulator %@, touch bar %@)",
+                      tbSimulator ? @"yes" : @"no", bar ? @"yes" : @"no");
         if (!tbStream && tbSimulator) {
             if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
             tbSimulator = NULL;
@@ -607,15 +631,18 @@ static void touchBarStart(void) {
         if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
         tbStream = tbStreamCreate(0, queue, handler);
     }
-    if (tbStream) CGDisplayStreamStart(tbStream);
+    CGError started = tbStream ? CGDisplayStreamStart(tbStream) : kCGErrorSuccess;
     hengeLog(@"Touch Bar: %@ (%@)", tbStream ? @"streaming" : @"no stream",
               tbSimulator ? @"second generation" : @"first generation");
+    if (tbStream && started != kCGErrorSuccess) hengeLog(@"Touch Bar: the stream did not start (%d)", (int)started);
     if (tbStream) {
         // A stream can run while the Mac draws nothing into it (a window server that keeps
         // the DFR display empty): one line after a few seconds says so, so helper.log tells
-        // a Mac that has not drawn its bar from a helper whose stream never started.
+        // a Mac that has not drawn its bar from a helper whose stream never started. The
+        // DFR's own status says whether the display was ever turned on.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (tbLastFrame == 0) hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet");
+            if (tbLastFrame == 0)
+                hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet (DFR status %d)", tbStatus ? tbStatus() : -1);
         });
     }
 }
