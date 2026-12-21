@@ -661,34 +661,33 @@ static int init_rest(HvMachine *m) {
             /* A fresh install has no file at all, and the first boot's file is the only one there
                can be: say which it is, so "not one of this build's" is not printed for the ordinary
                case of a cache that has never been written and nobody goes looking for a version
-               mismatch that is not there. */
-            int present = 0;
-            FILE *probe = fopen(lp, "rb");
-            if (probe) { present = 1; fclose(probe); }
-            if (hv_trans_cache_load(&m->trans_cache, lp) == 0)
+               mismatch that is not there. What refused the file, when it did, says what to do about
+               it: the check that failed, from hv_trans_cache_load_why (core/trans_cache.c). A probe
+               that read the file's header here took the plan count for the fingerprint -- the
+               count is at +16, the fingerprint at +8 -- so a file this build refused for its plans
+               was named another build's. */
+            int refused = HV_TRANS_CACHE_LOADED;
+            if (hv_trans_cache_load_why(&m->trans_cache, lp, &refused) == 0)
                 fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
                         (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
-            else if (!present)
+            else if (refused == HV_TRANS_CACHE_LOAD_MISSING)
                 fprintf(stderr, "hengevm: trans cache: no file at %s yet; translating everything once\n", lp);
             else {
-                /* What failed says what to do about it: a header that does not read as a cache is
-                   another build's or a write that never finished; a differing fingerprint is another
-                   build's or another set of engine settings; a whole header with a short tail is a
-                   write that was cut (the machine's own dump races its teardown). */
-                unsigned char head[24];
-                FILE *probe = fopen(lp, "rb");
-                size_t got = probe ? fread(head, 1, sizeof head, probe) : 0;
-                if (probe) fclose(probe);
-                uint32_t magic = got >= 8 ? (uint32_t)(head[0] | head[1] << 8 | head[2] << 16 | (uint32_t)head[3] << 24) : 0;
-                uint32_t version = got >= 8 ? (uint32_t)(head[4] | head[5] << 8 | head[6] << 16 | (uint32_t)head[7] << 24) : 0;
-                uint64_t fp = 0;
-                if (got >= 24) for (int i = 0; i < 8; i++) fp |= (uint64_t)head[16 + i] << (8 * i);
-                if (magic != HV_TRANS_CACHE_MAGIC || version != HV_TRANS_CACHE_VERSION)
-                    fprintf(stderr, "hengevm: trans cache: %s does not read as a cache (another format, or a write that never finished); translating everything\n", lp);
-                else if (fp != m->trans_cache.fingerprint)
-                    fprintf(stderr, "hengevm: trans cache: %s is from another build or another set of engine settings; translating everything\n", lp);
-                else
-                    fprintf(stderr, "hengevm: trans cache: %s is short or torn (its last write did not finish); translating everything\n", lp);
+                static const char *const why[] = {
+                    [HV_TRANS_CACHE_LOAD_OPEN] = "cannot be read (an I/O error)",
+                    [HV_TRANS_CACHE_LOAD_FORMAT] = "does not read as a cache (another format, or a write that never finished)",
+                    [HV_TRANS_CACHE_LOAD_HEADER] = "is short of its header (a write that stopped partway)",
+                    [HV_TRANS_CACHE_LOAD_FINGERPRINT] = "is from another build or another set of engine settings",
+                    [HV_TRANS_CACHE_LOAD_COUNT] = "names more plans or a longer arena than this build writes",
+                    [HV_TRANS_CACHE_LOAD_LENGTH] = "is short or torn (its header, entries and plans do not add up)",
+                    [HV_TRANS_CACHE_LOAD_ENTRY] = "has an entry that names a plan outside its arena",
+                    [HV_TRANS_CACHE_LOAD_MEMORY] = "could not be given the memory it needs",
+                    [HV_TRANS_CACHE_LOAD_PLAN] = "has a plan that does not read as this build's",
+                    [HV_TRANS_CACHE_LOAD_INDEX] = "could not be indexed",
+                };
+                const char *w = refused > 0 && (size_t)refused < sizeof why / sizeof why[0] && why[refused]
+                                     ? why[refused] : "was refused";
+                fprintf(stderr, "hengevm: trans cache: %s %s; translating everything\n", lp, w);
             }
         }
         /* HV_TRANS_CACHE_SPILL_MB: keep the plans that making room drops, in `<cache path>.spill`,

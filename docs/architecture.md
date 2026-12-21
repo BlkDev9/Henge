@@ -465,12 +465,28 @@ The tree is only moved once iBoot has finalized it: `boot_args` can name the tre
 while its template still carries iBoot's own references into its configuration
 (`syscfg/...`, e.g. `/chosen`'s `mac-address-ethernet0`, the root's `config-number`
 and `region-info`), and iBoot then writes the resolved values into the tree.
-An insert or a grown slot moves the tree's tail under those references, so the
-resolved value lands where the property was before the move (the AppleImage4
-"non-sensical crypto hash method" panic, 2026-12-15). While a `syscfg/` reference
-is left the pass only patches values in place; the ROM (44 bytes at the root) and
-the display identity keys are inserted, and a short slot grows, once iBoot has
-resolved them and the tree has stood settled for 20 ms. The tree's length is
+A grown slot or the root's `rom` insert (44 bytes) moves every byte after the
+root's properties, `/chosen` included, so it runs only once iBoot has resolved
+its references and the tree has stood settled for 20 ms (an early one wrote the
+resolved values over the shifted bytes: the AppleImage4 "non-sensical crypto
+hash method" panic, 2026-12-15). That wait came from 41c18ae (12-16, the
+rounded-corners commit), and it also caught the `/product` display identity
+insert, which had run at the first poll after `boot_args` named the tree,
+while iBoot still ran. The display identity insert is back at that time (the
+tall menu bar and Dynamic Island worked there, and need no knob); the root's
+rom insert is off unless `HV_DT_INSERTS=1` (or `on`): it waits for iBoot's
+finalize, so it lands after the guest's kernel has the tree, and the log of
+22:01 shows it: the kernel's own vmm-present answer was 1 for apsd and
+WindowServer until `root gains rom` (the root's rom moved every child node by
+44 bytes, `/chosen` among them), then 0 at the hook's block, the hook took 0
+for not being the handler and stood down, and the guest -- answering bare
+metal -- died in Image4's manifest check with "non-sensical crypto hash
+method". Nothing needs it: the guest's ROM already comes from `/chosen`'s
+`mac-address-ethernet0`, which iBoot resolves from the config region `vm.c`
+fills with the same NIC address. In-place writes (the identity strings, and
+display keys the tree already carries, `display-corner-radius` among them)
+are made either way; a short slot still grows where the slack is all zero.
+The tree's length is
 `boot_args`' `deviceTreeLength`, a 32-bit field
 at +104 (with `CommandLine` at +108); after a grow it is republished there as a
 uint32, every poll while the fixup stands, so a length iBoot wrote from before the

@@ -268,6 +268,26 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path);
    failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
+/* The same, and which check refused the file: `*refused` is one of the values below (LOADED when
+   it loaded), so a boot that refuses a file says which check it was -- another format, another
+   build's or another set of engine settings, cut short, an entry, a plan that does not read as
+   this build's -- beside the path it prints. */
+enum {
+    HV_TRANS_CACHE_LOADED = 0,
+    HV_TRANS_CACHE_LOAD_MISSING,     /* there is no file at the path yet (the first boot's ordinary case) */
+    HV_TRANS_CACHE_LOAD_OPEN,        /* it cannot be read (an I/O error) */
+    HV_TRANS_CACHE_LOAD_FORMAT,      /* it does not read as a cache (another format, or a write that never finished) */
+    HV_TRANS_CACHE_LOAD_HEADER,      /* it is short of its header (a write that stopped partway) */
+    HV_TRANS_CACHE_LOAD_FINGERPRINT, /* it is from another build or another set of engine settings */
+    HV_TRANS_CACHE_LOAD_COUNT,       /* it names more plans or a longer arena than this build writes */
+    HV_TRANS_CACHE_LOAD_LENGTH,      /* it is short or torn (its header, entries and plans do not add up) */
+    HV_TRANS_CACHE_LOAD_ENTRY,       /* it has an entry that names a plan outside its arena */
+    HV_TRANS_CACHE_LOAD_MEMORY,      /* it could not be given the memory it needs */
+    HV_TRANS_CACHE_LOAD_PLAN,        /* it has a plan that does not read as this build's */
+    HV_TRANS_CACHE_LOAD_INDEX,       /* it could not be indexed */
+};
+int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused);
+
 /* Keep the plans that making room drops, in `path` + ".spill":
    a ring of `mb` megabytes that a replay which misses the arena asks. Nothing is read at start-up
    -- the file is mapped -- and it is never rewritten, so a plan costs one write in the boot that

@@ -60,6 +60,10 @@ static size_t read_kernel_up_to(HvCpu *c, uint64_t va, void *out, size_t n) {
 static pthread_mutex_t scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static char scope_names[64][33];
 static unsigned scope_count;
+/* The hook saw the kernel's own answer 0 at the handler: it is not the vmm-present handler, and it
+   leaves every site alone from then on. Cleared for each new boot (hv_legacy_vmm_configure), so one
+   release's shape does not turn the hook off for every later machine in the same app run. */
+static int refused;
 
 static void log_scope(const char *caller, unsigned truth, unsigned result) {
     pthread_mutex_lock(&scope_lock);
@@ -91,10 +95,11 @@ static void legacy_apply(HvCpu *c) {
        VMM=0 and the boot dying in Image4's manifest check. Once seen, the hook steps out of the way of
        every site for the rest of the boot and says so. */
     if (!result) {
-        static int refused;
         if (!__atomic_exchange_n(&refused, 1, __ATOMIC_ACQ_REL))
-            fprintf(stderr, "hengevm: account compatibility: the kernel's own answer at %llx is 0, so this is not the "
-                            "vmm-present handler; the hook is leaving every site alone\n", (unsigned long long)c->pc);
+            fprintf(stderr, "hengevm: account compatibility: the kernel's own answer at the block %llx (the handler "
+                            "at %llx) is 0, so this is not the vmm-present handler; the hook is leaving every site "
+                            "alone\n", (unsigned long long)c->pc,
+                    (unsigned long long)__atomic_load_n(&c->m->compat_pc, __ATOMIC_ACQUIRE));
         c->x[8] = result;
         return;
     }
@@ -211,6 +216,7 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
 void hv_legacy_vmm_configure(HvMachine *m) {
     if (!m) return;
     scope_count = 0;
+    __atomic_store_n(&refused, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&m->compat_proc_comm, 0, __ATOMIC_RELEASE);
     /* HV_LEGACY_VMM=0 leaves the guest's answer untouched (the matcher stays NULL, so the
        translator never emits the helper). This is the one-knob test for a guest that stops

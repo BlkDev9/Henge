@@ -11,6 +11,13 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
+/* The root's rom insert waits for iBoot's finalize, so it lands after the guest's kernel has
+   the tree: it is off unless HV_DT_INSERTS asks for it (host/dt_fixup.c, rom_insert). The
+   tests that check the rom turn the knob on, and off again: a real boot's default is off.
+   The /product display identity insert runs without the knob, as it always did. */
+static void inserts_on(void) { setenv("HV_DT_INSERTS", "1", 1); }
+static void inserts_off(void) { unsetenv("HV_DT_INSERTS"); }
+
 static uint8_t blob[8192];
 static uint32_t spos, stroff, strpos, last_len_off;
 
@@ -367,8 +374,9 @@ static void test_adt(void) {
    30814ab scoped the insert away from. A model with no cut-out (the Neo)
    gets nothing either way. Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
-    /* A tree with none of the slots: the holding pass inserts nothing; the
-       final-tree patch on the next poll does. */
+    /* A tree with none of the slots: the holding pass inserts nothing; the final-tree
+       patch on the next poll does, with no knob and no wait for iBoot (the timing it
+       worked at before 41c18ae). */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
@@ -494,6 +502,18 @@ static void test_rom_insert_final_only(void) {
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x4321, mac, NULL);
     CHECK(memcmp(id.rom, mac, 6) == 0);
+    /* Off by default: neither the holding pass nor the final tree's poll moves the tail. */
+    build_no_rom_adt();
+    uint32_t still = apos;
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    CHECK(count_rom_props() == 0);
+    CHECK(le32t(adt) == 3);
+    CHECK(apos == still);
+    /* HV_DT_INSERTS=1: held as the final tree, not yet patched as one. */
+    inserts_on();
     build_no_rom_adt();
     uint32_t before = apos;
     hv_dt_fixup_set_identity(&id);
@@ -541,6 +561,7 @@ static void test_rom_insert_final_only(void) {
     /* The tree did not grow past the builder's slack in the first case: the
        insert took its 44 bytes from the buffer the final tree publishes. */
     CHECK(before > 0);
+    inserts_off();
 }
 
 /* The rest of the identity (devices/platform.c) in the tree's own properties: a string where the
@@ -1128,13 +1149,15 @@ static void test_more_than_eight_tree_copies(void) {
 
 /* While iBoot's own references ("syscfg/...") are still in the tree it has not finalized it:
    the pass only patches in place (a short serial is cut, nothing grows, no rom is inserted)
-   until iBoot resolves them; then the slot grows and the root gains its rom. */
+   until iBoot resolves them; then the slot grows and, when HV_DT_INSERTS=1 asks for the
+   inserts, the root gains its rom. */
 static void test_waits_for_iboot_finalize(void) {
     static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42};
     static const uint8_t stub[8] = {'C', '0', '2', 'D', '5', 'T', '2', 'M'};
     static const uint8_t cfgreg[29] = "syscfg/CFG#/0x40,zeroes/0x40";
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x7778, mac, NULL);
+    inserts_on();
     apos = 0;
     memset(adt, 0, sizeof adt);
     a_u32(2);
@@ -1159,15 +1182,18 @@ static void test_waits_for_iboot_finalize(void) {
     CHECK(!memcmp(adt + 44, id.serial, strlen(id.serial) + 1));
     CHECK(memmem(adt, sizeof adt, "rom\0", 4));
     hv_dt_fixup_stop();
+    inserts_off();
 }
 
 /* The length boot_args publishes is a uint32 at +104, with the first bytes of CommandLine
    right behind it at +108: publishing a grown tree's length must not take CommandLine's
-   first four characters as the length's high half. */
+   first four characters as the length's high half. The rom's insert that grows the tree is
+   made only when HV_DT_INSERTS=1 asks for it. */
 static void test_final_length_keeps_command_line(void) {
     static const uint8_t mac[6] = {0x3c, 0x22, 0xfb, 0x10, 0xaa, 0x42};
     HvPlatformId id;
     hv_platform_from_ecid(&id, 0x7779, mac, NULL);
+    inserts_on();
     uint64_t size = 4 << 20, ba = 0x8000, tree = 0x20000;
     uint8_t *ram = calloc(1, size);
     CHECK(ram != NULL);
@@ -1205,6 +1231,7 @@ static void test_final_length_keeps_command_line(void) {
     CHECK(ram[ba + 112] == 0);
     hv_dt_fixup_stop();
     free(ram);
+    inserts_off();
 }
 
 /* The display identity values follow the model's real tree: the 14-inch Pro's

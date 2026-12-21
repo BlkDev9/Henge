@@ -103,6 +103,22 @@ static int grow_final_only;
    property is a string (replace_identity's may_truncate), or left as the
    firmware wrote it. */
 static int grow_ok;
+/* Whether the finished tree gains the root's six-byte rom (the second insert;
+   the /product display identity is inserted either way, at the first poll
+   after `boot_args` names the tree, as it has been since 30814ab -- the tall
+   menu bar it gives worked). This insert waits for iBoot's finalize
+   (grow_ok, the ready gate), so it lands after iBoot has handed the kernel
+   the tree: in the log of 22:01 `root gains rom` (the root's rom moved every
+   child node by 44 bytes, /chosen among them) was logged, and the kernel's
+   own vmm-present answer at the hook's block turned 0 right after -- the
+   hook took it for not being the handler, stood out of the way, and the
+   guest, answering bare metal, died in Image4's manifest check with
+   "non-sensical crypto hash method" (syspolicyd). So it is off unless
+   HV_DT_INSERTS=1 (or "on") asks for it, set per start in
+   hv_dt_fixup_start. It is belt to braces: the guest's ROM already comes
+   from /chosen's mac-address-ethernet0, which iBoot resolves from the
+   config region vm.c fills with the same NIC address. */
+static int rom_insert;
 /* The /product display identity is inserted where the tree carries none of the
    keys -- but only on the finished tree `boot_args` names, which exists after
    iBootStage1: the insert moves the tree's tail (about 296 bytes), and an old
@@ -468,7 +484,11 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        follows (patch_final republishes it). The Mac's occlusion key goes
        first: it is the one that turns the tall menu bar and the island on.
        Only on the finished tree `boot_args` names (grow_final_only), never on
-       a copy iBoot still builds in iBootStage1. */
+       a copy iBoot still builds in iBootStage1: patch_final passes
+       final_only=1 and does not wait for iBoot's finalize, so this insert
+       runs at the first poll after `boot_args` names the tree, while iBoot
+       still runs -- before the kernel exists, and before the 20 ms wait
+       41c18ae added around it. That is the timing the tall bar worked at. */
     if (apply && display_on && parent_is_product && want_island_pt && grow_root && grow_final_only) {
         static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
                                             "artwork-scale-factor", "front-cam-offset-from-center",
@@ -531,10 +551,13 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        may move -- the root gains a six-byte rom holding the NIC's own address,
        so a reader of the root finds the same value either way. It is not done
        on a copy iBoot is still building in iBootStage1, and an identity built
-       without a MAC (an all-zero rom) gains nothing. The grow slack covers it:
-       slack_after's cap carries the display insert's 296 bytes and this one's
-       44. */
-    if (apply && depth == 0 && id_active && grow_root && grow_final_only &&
+       without a MAC (an all-zero rom) gains nothing. It waits for iBoot's
+       finalize (grow_ok, the ready gate: the root's rom moves every child
+       node, so iBoot's own references into /chosen would be left at where
+       they were before the move), and is off unless HV_DT_INSERTS=1 asks for
+       it (see rom_insert). The grow slack covers it: slack_after's cap
+       carries the display insert's 296 bytes and this one's 44. */
+    if (apply && depth == 0 && id_active && grow_root && grow_final_only && grow_ok && rom_insert &&
         (identity.rom[0] | identity.rom[1] | identity.rom[2] | identity.rom[3] | identity.rom[4] | identity.rom[5])) {
         uint64_t at = (uint64_t)(p - grow_root);
         static const char rom_name[] = "rom";
@@ -977,6 +1000,12 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
         fprintf(stderr, "hengevm: device tree: off (HV_DT_FIXUP=%s)\n", env);
         return 0;
     }
+    /* The root's rom is the insert that waits for iBoot's finalize, and so lands
+       after the kernel has the tree (see rom_insert above): off unless
+       HV_DT_INSERTS=1 (or "on") asks for it. The /product display identity is
+       inserted either way, at the first poll after boot_args names the tree. */
+    const char *ins = getenv("HV_DT_INSERTS");
+    rom_insert = ins && (!strcmp(ins, "1") || !strcmp(ins, "on"));
     if (!r) return 0;
     if (product_name && *product_name) {
         /* Longer than the firmware's slot is fine, and is what Apple's own names are: where the
@@ -1029,11 +1058,11 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
 }
 
 /* Patch an ADT, measuring it first so a value can grow within `room` bytes of root (0: only the
-   tree's own span, so nothing outside it can move). `final_only` allows the inserts (the
-   /product display identity, and the root's rom where the tree carries none; see
-   grow_final_only); only patch_final passes it, so a tree copy iBoot is still building in
-   iBootStage1 never grows past its own span here. `may_grow` allows a value too long for its
-   slot to move the tail: only the tree `boot_args` names may (grow_ok). Returns strings
+   tree's own span, so nothing outside it can move). `final_only` allows the /product display
+   identity insert (see grow_final_only); only patch_final passes it, so a tree copy iBoot is
+   still building in iBootStage1 never grows past its own span here. The root's rom insert
+   also needs grow_ok and rom_insert (see rom_insert). `may_grow` allows a value too long for
+   its slot to move the tail: only the tree `boot_args` names may (grow_ok). Returns strings
    changed, or -1 for no tree. */
 static int adt_patch(uint8_t *root, uint64_t avail, uint64_t room, uint64_t *span_out, int final_only,
                      int may_grow) {
@@ -1226,11 +1255,14 @@ static int patch_final(void) {
         uint64_t bound = base + slack_after(final_off, base);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
         if (bound < walked) bound = walked;
-        /* A tree iBoot is still finalizing is only patched in place: its references into the
-           tree would be left pointing at where a property was before the tail moved. Once its
-           references are resolved and it has stood settled for a moment, the inserts and a
-           grown slot may move the tail. */
-        int ch = adt_patch(ram + final_off, bound, bound, &span, ready, ready);
+        /* The /product display identity is inserted as soon as boot_args names the tree
+           (final_only=1, no wait: it is the tall bar's own insert, which worked at this
+           timing before 41c18ae). A tree iBoot is still finalizing is otherwise only
+           patched in place: a grown slot or the root's rom would leave iBoot's references
+           pointing at where a property was before the tail moved. Those two wait for the
+           references to be resolved and the tree to have stood settled for a moment
+           (may_grow=ready). */
+        int ch = adt_patch(ram + final_off, bound, bound, &span, 1, ready);
         if (ch < 0) return 0;
         /* A grown tree is longer than the length boot_args published: publish the new length
            there too, or the kernel copies a tree missing its tail. Checked every poll, so a

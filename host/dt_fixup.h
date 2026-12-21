@@ -46,8 +46,24 @@
    "Finished" means iBoot has resolved its own references in the tree
    (`syscfg/...`): boot_args can name the tree before iBoot finalizes it, and
    moving the tail while one is left leaves iBoot writing its resolved value
-   over the bytes that shifted there. While one is left the pass only patches
-   in place; the inserts and a grown slot wait for iBoot to resolve them.
+   over the bytes that shifted there. The /product display identity insert
+   runs on the tree `boot_args` names at the first poll after it is named,
+   while iBoot still runs (no wait: that is the timing the tall bar worked
+   at); a grown slot and the root's rom insert wait for iBoot to resolve the
+   references. The root's rom (44 bytes, the second insert) is off unless
+   HV_DT_INSERTS=1 (or "on") asks for it: it waits for iBoot's finalize, so
+   it lands after the kernel has the tree, and the log of 22:01 shows what
+   that did: the kernel's own vmm-present answer was 1 for apsd and
+   WindowServer until `root gains rom` (the root's rom moved every child node
+   by 44 bytes, /chosen among them), then 0 at the hook's block, the hook took
+   the 0 for not being the handler and stood down, and the guest -- answering
+   bare metal -- died in Image4's manifest check with "non-sensical crypto
+   hash method". The guest's ROM already comes from /chosen's
+   mac-address-ethernet0, which iBoot resolves from the config region vm.c
+   fills with the same address, so nothing needs the insert. In-place writes
+   (the identity strings, and display keys the tree already carries) are made
+   either way; a slot too short for its value still grows where the slack is
+   all zero.
    HV_DT_FIXUP=0 (or "off") turns the whole pass off for one boot. All of
    /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
    (the Mac's own switch; on when it is not called). Resolution, the selected

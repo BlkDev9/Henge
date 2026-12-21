@@ -6,6 +6,84 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Image4 panic was the root's rom insert after iBoot's finalize: the tall menu bar stays, the rom is off unless asked for
+- This boot (`c6342ef395bc`, 22:01) loaded nothing: `trans cache: no file at ... yet; translating
+  everything once`. The previous run died at 15 s (its last lines are the JIT attach), before the
+  cache's first save (300 s, on backgrounding, or at the machine's end), so nothing was replayed
+  and the guest panicked anyway: `opendirectoryd`, the same pc/lr as every failing boot (kernel
+  text exec + `0x8b3b48` / `0x8b3b28`), a kernel data abort reading at `far` = a guard page's
+  first byte + 1, element `kalloc.type.var2.128` (an older panic text still in RAM, Boot
+  `0x6b21f1e7`, has the same pc/lr with `early.kalloc.288`, access 14338 bytes past). So the
+  replay is not the (only) cause; the replay fixes of the last build are still unexercised, and
+  this boot wrote 315124 plans (213.1 MB) at its end, so the next boot with the same build is
+  their first test. Guest RAM was still outside the footprint (`guest RAM (6144 MB) is outside
+  the footprint`), so `HV_RAM_NO_LEDGER=1` skips that for a boot.
+- What the guest prints about that other panic is exact: the `Probabilistic GZAlloc Report` names
+  the allocation the read landed past: `kalloc.type.var2.128`, element `[0xfffffe2305d93f80,
+  0xfffffe2305d94000)`, out-of-bounds (high confidence), access 2 bytes past (`far
+  0xfffffe2305d94001`); the older panic text in RAM (Boot `0x6b21f1e7`) has the same pc/lr with
+  `early.kalloc.288`, access 14338 bytes past. Both backtraces go through `AppleVPKeyStore` and
+  `IOCryptoAcceleratorFamily` (the first through `AppleS8000AES`), and both the panic's `x21` and
+  `x16` (`0x2bad` in the top half of `x21`) point at the element's guard page. The guest kernel
+  (or kext) reads out of bounds of a kalloc element at that one instruction every time; the
+  signature fits a zeroed guest object as much as a guest bug. The log has 7455 MiB physical,
+  the app's footprint 2828 MB at 96 s (1590 MB JIT, 213 MB trans cache) and the guest RAM
+  6144 MB more, outside it.
+- The rest of that log named the Image4 panic's cause: the account-compatibility hook's first
+  lines read `apsd reads VMM=0 (the kernel's own answer was 1)` and `WindowServer reads VMM=1
+  (the kernel's own answer was 1)`, so the guest answered a virtual machine -- until
+  `hengevm: device tree: root gains rom` and `hengevm: device tree (final) at RAM +3260000:
+  rewrote 6 strings` were logged, and the next hook line says the kernel's own answer at the
+  block `fffffe0028a71b88` was 0. The insert had moved the finished tree's tail (the root's
+  44-byte rom moved every child node, /chosen among them), and the kernel's device-tree
+  pointers point into the bytes that moved: the hook took 0 for `not the vmm-present handler`
+  and stood down, the guest answered bare metal, and Image4's manifest check died with
+  `non-sensical crypto hash method` (`syspolicyd`, `AppleImage4`/`AppleVPBootPolicy`/
+  `AppleVPCredentialManager`, Boot `0x6b29a300` and `0x6b29a63a`). The hook's stand-down flag
+  was a function static the next boot never cleared; it is reset per boot now
+  (`host/legacy_vmm.c`), so boots 2 and 4 ran with the hook gone.
+- The regression is the rounded-corners commit, `41c18ae` (12-16, "Wait for iBoot to finalize
+  the device tree, spend trans-cache marks, fit device corners"): its `settled_at`/`ready` wait
+  deferred every insert (and a grown slot) to 20 ms after iBoot has finalized the tree, when
+  the kernel is already starting and reading it. The `/product` display identity insert was not
+  the culprit: the tall menu bar worked at its old timing (the first poll after `boot_args`
+  names the tree, while iBoot still runs), and that is the code the commit changed around --
+  it was the only insert before `366ddf9` (12-14). What moved `/chosen` after the kernel had
+  the tree is the root's rom insert: it has to wait for iBoot's finalize because it moves
+  every byte after the root's properties, and that wait puts it after the kernel starts.
+  `9991908` (12-18, "the display's corners are the device's") is in place and stays: its
+  `display-corner-radius` writes (and `artwork-device-subtype`'s 1665 for the Airs, the
+  `model-number` prefix) move nothing (`want_island_pt` comes from the cut-out dimensions in
+  `hv_platform_model_display`, not from the DisplayID table that commit extended).
+- Boot 2 (4 CPUs, cache version 10, 315124 plans replayed) died ~9 s in with that Image4
+  panic; boot 4 (`HV_RAM_NO_LEDGER=1`, file-backed RAM -- `the region outside the footprint
+  was refused` -- 21601 plans replayed) ran ~2.5 min, to the login screen, then the same
+  panic: file-backed RAM does not stop it. Boot 3 (270616 ms) sat in iBootStage1 (no kernel;
+  stopped by the host, halt reason 3), and its cache file (321948 plans, 211.2 MB, boot 2's)
+  was refused as `from another build or another set of engine settings` -- the probe's bug: it
+  read the plan count at +16 as the fingerprint (the fingerprint is at +8, the count at +16).
+  `hv_trans_cache_load_why` now names the check that refused a file, and the log's line prints
+  it (`core/trans_cache.c`, `core/trans_cache.h`, `core/machine.c`).
+- The two inserts are split now (`host/dt_fixup.c`): the `/product` display identity is back
+  at its old timing -- inserted on the final tree `boot_args` names, at the first poll after it
+  is named (no wait for iBoot's finalize, no knob), so the tall menu bar and the island are on
+  as before `41c18ae`. The root's rom insert is the one that waits for iBoot's finalize
+  (`grow_ok`, the `ready` gate), so it is off unless `HV_DT_INSERTS=1` (or `on`) asks for it;
+  nothing needs it, since the guest's ROM already comes from `/chosen`'s
+  `mac-address-ethernet0`, which iBoot resolves from the config region `vm.c` fills with the
+  same NIC address. A grown slot still waits for iBoot's finalize, and in-place writes are
+  made either way: the identity strings (serial, board serial, model, chip, board, model
+  number, UUID, ROM where the tree carries a slot), the display keys a tree already carries,
+  the compatible list and the display corner. `host/dt_fixup.h` and `docs/architecture.md` say
+  the same.
+- Verified on the build Mac: `make -B build/trans_cache.o build/ios/core/trans_cache.o
+  build/machine.o build/ios/core/machine.o build/dt_fixup.o build/ios/host/dt_fixup.o
+  build/test_trans_cache build/test_dt_fixup` compiles clean, `build/test_trans_cache` reports
+  0 failures and `build/test_dt_fixup` passes (the display identity insert runs with no knob;
+  the rom tests set `HV_DT_INSERTS`, and the rom test checks the default off). Not booted in a
+  guest: the next boot should keep the tall menu bar and the kernel's own vmm-present answer
+  1 (so the account hook stays on), and `HV_DT_INSERTS=1` is the A/B for the root's rom.
+
 ### The Details page's Done is the real bar button, and the bar's row stops counting
 - The Details sheet's Done stays the system's own toolbar button (`ios/Henge/SessionView.swift`)
   — no stand-in — but the bar it lives in no longer counts its row in the page's spacing:

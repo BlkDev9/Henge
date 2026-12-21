@@ -1045,8 +1045,12 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     return ok ? 0 : -1;
 }
 
-int hv_trans_cache_load(HvTransCache *c, const char *path) {
-    if (!c || !path || !*path) return -1;
+int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
+    if (refused) *refused = HV_TRANS_CACHE_LOADED;
+    if (!c || !path || !*path) {
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_MISSING;
+        return -1;
+    }
     /* A dump that was killed mid-write leaves its half beside the file; it is never read, so it is
        only wasted space, and picking it up here keeps a device from carrying 24 MB of it for ever. */
     {
@@ -1060,29 +1064,42 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
         }
     }
     FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    if (!f) {
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_MISSING;
+        return -1;
+    }
     int ok = 1;
     unsigned char head[8], word[8];
     uint64_t fingerprint = 0, count = 0, arena_len = 0;
     if (fread(head, 1, 8, f) != 8 || get_u32(head) != HV_TRANS_CACHE_MAGIC ||
-        get_u32(head + 4) != HV_TRANS_CACHE_VERSION) ok = 0;
-    if (ok && (fread(word, 1, 8, f) != 8)) ok = 0;
+        get_u32(head + 4) != HV_TRANS_CACHE_VERSION) {
+        ok = 0;
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_FORMAT;
+    }
+    if (ok && (fread(word, 1, 8, f) != 8)) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_HEADER; }
     if (ok) fingerprint = get_u64(word);
-    if (ok && (fread(word, 1, 8, f) != 8)) ok = 0;
+    if (ok && (fread(word, 1, 8, f) != 8)) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_HEADER; }
     if (ok) count = get_u64(word);
-    if (ok && (fread(word, 1, 8, f) != 8)) ok = 0;
+    if (ok && (fread(word, 1, 8, f) != 8)) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_HEADER; }
     if (ok) arena_len = get_u64(word);
     /* A count or a plan arena larger than this build could ever write is not one of ours. */
-    if (ok && (count > (1u << 21) || count * 40ull + arena_len > (512ull << 20))) ok = 0;
-    if (ok && fingerprint != c->fingerprint) ok = 0;
+    if (ok && (count > (1u << 21) || count * 40ull + arena_len > (512ull << 20))) {
+        ok = 0;
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_COUNT;
+    }
+    if (ok && fingerprint != c->fingerprint) {
+        ok = 0;
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_FINGERPRINT;
+    }
     /* Exactly header, entries and plans, and nothing else. The length is checked here rather than
        by reading one byte past the arena, because the plans are mapped below, not read. */
     size_t arena_off = (size_t)FILE_HEADER + (size_t)count * ENTRY_BYTES;
     if (ok) {
-        if (fseek(f, 0, SEEK_END) != 0) ok = 0;
-        else {
-            long end = ftell(f);
-            if (end < 0 || (size_t)end != arena_off + (size_t)arena_len) ok = 0;
+        int seeked = fseek(f, 0, SEEK_END) == 0;
+        long end = seeked ? ftell(f) : -1;
+        if (!seeked || end < 0 || (size_t)end != arena_off + (size_t)arena_len) {
+            ok = 0;
+            if (refused) *refused = seeked && end >= 0 ? HV_TRANS_CACHE_LOAD_LENGTH : HV_TRANS_CACHE_LOAD_OPEN;
         }
     }
     HvTransCache n;
@@ -1094,14 +1111,21 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
         if (cap > (1u << 21)) cap = 1u << 21;
         if (cap < (size_t)count) cap = (size_t)count;
         n.entries = calloc(cap, sizeof *n.entries);
-        if (!n.entries) ok = 0;
+        if (!n.entries) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
         else n.capacity = cap;
-        if (ok && fseek(f, (long)FILE_HEADER, SEEK_SET) != 0) ok = 0;
+        if (ok && fseek(f, (long)FILE_HEADER, SEEK_SET) != 0) {
+            ok = 0;
+            if (refused) *refused = HV_TRANS_CACHE_LOAD_OPEN;
+        }
     }
     for (size_t i = 0; ok && i < (size_t)count; i++) {
         unsigned char rec[40];
         HvTransCacheEntry *e = &n.entries[i];
-        if (fread(rec, 1, sizeof rec, f) != sizeof rec) { ok = 0; break; }
+        if (fread(rec, 1, sizeof rec, f) != sizeof rec) {
+            ok = 0;
+            if (refused) *refused = HV_TRANS_CACHE_LOAD_LENGTH;
+            break;
+        }
         e->va = get_u64(rec + 0);
         e->pa = get_u64(rec + 8);
         e->hash = get_u64(rec + 16);
@@ -1111,7 +1135,11 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
         e->ninsns = rec[36];
         e->used = (uint8_t)(rec[37] & 1u);   /* what came back in the boot that wrote the file */
         if (e->plan_len == 0) continue;
-        if (e->plan_len > HV_TRANS_CACHE_MAX_PLAN || (size_t)e->plan_off + e->plan_len > arena_len) { ok = 0; break; }
+        if (e->plan_len > HV_TRANS_CACHE_MAX_PLAN || (size_t)e->plan_off + e->plan_len > arena_len) {
+            ok = 0;
+            if (refused) *refused = HV_TRANS_CACHE_LOAD_ENTRY;
+            break;
+        }
     }
     if (ok) {
         size_t want = c->arena_capacity;   /* the room this boot asked for */
@@ -1120,7 +1148,7 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
                read none of it. A plan is a fault into the file's own page when it is replayed, and
                a page that makes room has to move is copied once (MAP_PRIVATE). */
             void *base = mmap(NULL, arena_off + (size_t)arena_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fileno(f), 0);
-            if (base == MAP_FAILED) ok = 0;
+            if (base == MAP_FAILED) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
             else {
                 n.map_base = base;
                 n.map_len = arena_off + (size_t)arena_len;
@@ -1132,10 +1160,13 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
             /* A smaller file, or none at all, goes into the arena this boot configured: a boot that
                asks for 24 MB keeps recording into 24 MB instead of the few megabytes the file holds. */
             n.arena = calloc(want, 1);
-            if (!n.arena) ok = 0;
+            if (!n.arena) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
             else {
                 n.arena_capacity = want;
-                if (arena_len && fread(n.arena, 1, (size_t)arena_len, f) != (size_t)arena_len) ok = 0;
+                if (arena_len && fread(n.arena, 1, (size_t)arena_len, f) != (size_t)arena_len) {
+                    ok = 0;
+                    if (refused) *refused = HV_TRANS_CACHE_LOAD_LENGTH;
+                }
             }
         }
     }
@@ -1145,10 +1176,16 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
     for (size_t i = 0; ok && i < n.count; i++) {
         if (!n.entries[i].plan_len) continue;
         HvTransCachePlan p;
-        if (parse_plan(n.arena + n.entries[i].plan_off, n.entries[i].plan_len, &p) != 0) ok = 0;
+        if (parse_plan(n.arena + n.entries[i].plan_off, n.entries[i].plan_len, &p) != 0) {
+            ok = 0;
+            if (refused) *refused = HV_TRANS_CACHE_LOAD_PLAN;
+        }
     }
     fclose(f);
-    if (ok && hv_trans_cache_index(&n) != 0) ok = 0;   /* nothing is placed at load time: the index is all */
+    if (ok && hv_trans_cache_index(&n) != 0) {
+        ok = 0;
+        if (refused) *refused = HV_TRANS_CACHE_LOAD_INDEX;
+    }   /* nothing is placed at load time: the index is all */
     if (!ok) {
         free(n.entries);
         if (n.map_base) munmap(n.map_base, n.map_len);
@@ -1182,6 +1219,10 @@ int hv_trans_cache_load(HvTransCache *c, const char *path) {
        half full from the first block, as the boot that wrote it was. */
     c->warm = 1;
     return 0;
+}
+
+int hv_trans_cache_load(HvTransCache *c, const char *path) {
+    return hv_trans_cache_load_why(c, path, NULL);
 }
 
 static const char *env_first(const char **names, size_t nnames) {
