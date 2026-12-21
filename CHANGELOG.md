@@ -6,40 +6,53 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The Touch Bar's chain is in henge.log now: every step says where a strip that never came stopped
-- With Guest Tools current and the Touch Bar switch on, no strip came, and henge.log had no
-  line from the Mac's helper either: the helper's own helper.log is on the Mac, out of the
-  device's reach, and its requests carried nothing into the host's log. The app's log could
-  say Guest Tools was current and nothing more — whether the helper had asked for the strip,
-  whether its DFR stream started and what its DFR status was were nowhere in it.
-- Every line the helper logs now goes to Henge too (`hengeReport` in `tools/henge-agent.m`
-  PUTs it to `/.henge/log`, which `host/share.c` writes as `hengevm: helper: …`), so the
-  helper's Touch Bar lines land in henge.log beside the app's own — the generation it
-  streams with, why the second generation gave no stream (its simulator or its touch bar
-  missing), when the stream fails to start (`the stream did not start (N)`), when only the
-  first generation is on this macOS, and the DFR status after three seconds with no strip.
-- The host logs the two steps it can see itself: the device's switch (`hengevm: touch bar:
-  the device asked for the strip`) and the helper's first ask (`hengevm: touch bar: the
-  Mac's helper asked for the strip`), so one log says where the chain stopped — the
-  device's ask, the helper's ask, the helper's stream, or the Mac's drawing — and the
-  frame lines that follow say when it went through.
-- Verified on the build Mac: `make build/henge-agent` compiles clean with `-Wall -Wextra`;
-  `make build/test_share` passes (60 checks, 0 failures; the log route is checked). Not
-  yet run in a guest: the next boot with the updated Guest Tools is what puts the
-  helper's Touch Bar lines in henge.log.
+### The hero picture gives for the Start press, and the slot follows the flight itself
+- Pressing Start drew the flying copy at 95% over the hero picture that stayed at 100% —
+  two bezels, one inside the other. The press now holds the hero's own picture
+  (`BootFlight.pressed`, no copy drawn) and gives it inward on the bounce, so the copy that
+  takes over at the lift is the same picture at the same size, one bezel.
+- The hero slot's emptiness was read from the root's `zoomingID`, which the root only
+  recomputed when its own state changed: a close's end cleared the flight without the root
+  redrawing, so the slot stayed empty until a scroll redrew it. `HeroPreview` now watches
+  `BootFlight.shared` itself (no button inside it, so a press rebuilds nothing the Start
+  button needs), and the slot stands empty only while a copy is actually flying
+  (`zoomingOut`), showing the giving picture otherwise. The reported slot frame is measured
+  outside the bounce so the copy still leaves from the full rectangle.
+  (`ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
 
 ### The Details page's spacing no longer counts the Done button
-- The Details sheet kept its navigation bar for the Done button alone, and the bar's
-  height counted in the page's spacing: the title and the cards started under it, and the
-  pinned title pinned just under a bar whose only content floats at the corner. The page
-  is barless like every other page now (`ios/Henge/SessionView.swift`): the title rests at
-  `Desk.pageTop` and pins on the one line every title pins on (`Desk.titlePinnedTop`),
-  which the page's edge copy is told (`DeskPageEdge`'s new `pinnedTop` — a barless page's
-  pinned line is lower than its scroll view's top; the pushed pages, whose scroll views
-  start under a bar, still pin on their top). The Done button floats over the wash at the
-  sheet's corner instead — the session's own overlays' look, thin material or the system's
-  Liquid Glass with the setting on — and the sheet's content starts where a page without a
-  Done button would start it.
+- The Details sheet's bar exists for the Done button alone, and the pinned title hung a
+  row under it, off the button's own row. The Done stays the system's, in the sheet's own
+  bar (`ios/Henge/SessionView.swift`), but the page's spacing does not count it: the title
+  rests at `Desk.pageTop`, the height every page starts its title at, and pins up on the
+  Done's row.
+- A title can pin on its own line now (`DeskSubtitle`'s `pinTo`,
+  `ios/Henge/Theme.swift`) — the Details sheet passes `Desk.detailsPinTop`, the drawn top
+  that centres the small title on the system's floating Done — instead of the tab pages'
+  line it pinned on first, a row below the button. The page's edge copy takes the same
+  line (`DeskPageEdge`'s `pinnedTop`); the pushed pages, whose scroll views start under a
+  bar, still pin on their top.
+
+### A boot that replays its cache still panics; a plan whose site is not a B is decoded again
+- The last log's failing boot is the one that loaded its translation cache: 315302 plans (212.3 MB) read from
+  the file and replayed. It panicked 55 s after the session began (34 s after the login screen) at the same
+  kernel pc/lr as every failing build (text + 0x37a7b48 / 0x37a7b28), far one past a 16 KB page, esr
+  0x96000006, the opendirectoryd data abort now backtraced through IOCryptoAcceleratorFamily and
+  AppleVPKeyStore, and GZAlloc could name no zone (wild deref, missing or invalid metadata). No
+  `hengevm: chain: slot ...` line was logged: the slot-site check never met a stale slot, so that path is not
+  what this boot hit.
+- The same boot shows why the decode is slow: `vtdec: end` reads 0 requests answered, 0 refused, 0 frames
+  decoded. The guest never called the video decoder at all -- not even `decs` -- so the wallpaper was decoded
+  in software rather than hardware being tried and falling back; the boot that recorded the cache without
+  loading it did reach the device (1694 requests answered, 166 frames decoded, 208 failed). That boot, which
+  wrote the file and replayed nothing, ran ten minutes; the next, loading what it wrote, died in a minute.
+  The replay is what the fault follows.
+- `use_plan` (`core/translate.c`) now refuses a plan whose sites do not fit the words it holds: a site or
+  stub outside its part (cold uses `pool_at`, hot `nhot`), or a site word that is not a B, sends the block
+  back to be decoded again, and the first four are named (`HvStats.plan_bad`, `core/machine.h`). A record
+  keeps `B_OP | 1` at every site -- it is written before placement patches anything -- so a plan that says
+  otherwise cannot be this block's. Verified on the build Mac: `build/translate.o` and
+  `build/ios/core/translate.o` compile clean (the one pre-existing warning only); the tests were not run.
 
 ### The clean pair's log has the wallpaper hardware-decoded, and chain() names a site that is no longer a B
 - The clean pair's log (`HV_JIT_SEGMENTS=1`, `HV_TRANS_CACHE=` blank) shows the video decoder at work at the

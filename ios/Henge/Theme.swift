@@ -62,6 +62,11 @@ enum Desk {
     /// bar sits at its top — so its title takes a plain gap below it: 8 points on a phone and
     /// 16 on an iPad, clear of the sheet's bar, without the pill's clearance a tab page keeps.
     static let sheetTop: CGFloat = Device.isPad ? 16 : 8
+    /// The line the session's Details sheet pins its title on: the row the system's own
+    /// floating Done button sits on, the drawn top that centres the small title on it —
+    /// not the tab pages' line, a row below, which had the pinned title hanging under the
+    /// Done instead of beside it.
+    static let detailsPinTop: CGFloat = 18
 
     /// How far a page's title travels to its pinned place: 30 points, two more from the top than
     /// the 32 before, so the title starts at `pageTop` and settles at 10 points under the tabs on
@@ -1254,14 +1259,20 @@ struct DeskSubtitle: View {
     let travel: CGFloat
     /// How far the page scrolls before the title pins.
     let threshold: CGFloat
+    /// The line, from the page's scroll view's top, the title pins on: passed where the
+    /// page pins on its own line instead of the one every page shares — the session's
+    /// Details sheet pins up on its Done pill's row (`Desk.detailsPinTop`).
+    let pinTo: CGFloat?
 
     init(_ title: String, key: String, travel: CGFloat = Desk.subtitleCollapse,
-         threshold: CGFloat = Desk.subtitlePinThreshold, reportKey: String? = nil) {
+         threshold: CGFloat = Desk.subtitlePinThreshold, reportKey: String? = nil,
+         pinTo: CGFloat? = nil) {
         self.title = title
         self.key = key
         self.travel = travel
         self.threshold = threshold
         self.reportKey = reportKey
+        self.pinTo = pinTo
     }
 
     /// How far the title is pinned: 0 at rest, 1 once pinned.
@@ -1285,7 +1296,10 @@ struct DeskSubtitle: View {
     /// whose scroll view starts under a bar pins tight under that bar, however tall it is
     /// drawn. Carrying the line past the bar by the safe top never fit the session's
     /// Details: its window has no status bar above the bar for the subtraction to take.
+    /// A `pinTo` line — from the scroll view's own top — overrides both: the Details
+    /// sheet's barless page pins up on its Done pill's row, not on the tab pages' line.
     private var pinnedPlace: CGFloat {
+        if let pinTo { return pinTo }
         guard let origin else { return Desk.titlePinnedTop }
         return origin > safeTop + 1 ? 0 : Desk.titlePinnedTop
     }
@@ -1407,11 +1421,11 @@ struct DeskPageEdge: View {
     /// The colour the edge dissolves the content into: the page's own on the pushed
     /// pages, the wash on the session's Details.
     var tint: Color = Desk.page
-    /// Where the pinned title sits in this overlay's own space, from its top: the
-    /// overlay hangs on the page's scroll view, and a page whose scroll view starts under
-    /// a bar pins just under that bar — its top — while a barless page pins on the one
-    /// line every title pins on (`Desk.titlePinnedTop`), lower than its scroll view's
-    /// top. The pushed pages pass nothing: their line is their top.
+    /// Where the pinned title sits in this overlay's own space, from its top: the overlay
+    /// hangs on the page's scroll view, and a page whose scroll view starts under a bar
+    /// pins just under that bar — its top — while a barless page pins on its own line,
+    /// lower than its scroll view's top (the session's Details pins on its Done pill's
+    /// row, `Desk.detailsPinTop`). The pushed pages pass nothing: their line is their top.
     var pinnedTop: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is

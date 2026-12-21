@@ -1584,7 +1584,8 @@ struct SessionView: View {
                     DeskSubtitle("Details", key: "details",
                                  travel: Desk.titleCollapse,
                                  threshold: Desk.titleCollapse * Desk.titlePinFraction,
-                                 reportKey: "details")
+                                 reportKey: "details",
+                                 pinTo: Desk.detailsPinTop)
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {
@@ -1748,41 +1749,30 @@ struct SessionView: View {
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
             // edge dissolves into the wash the page itself is, not the app's page colour.
-            // The page is barless like every other page — the Done button is the sheet's
-            // own floating pill below — so its title pins on the one line they all pin on,
-            // which the edge's copy is told (a barless page's line is not its top).
+            // The Done stays the system's, in the sheet's own bar — but the page's spacing
+            // does not count it: the title rests at the pages' height and pins up on the
+            // Done's row, which both copies are told (the edge's copy hangs on the scroll
+            // view's top, lower than the line the page's own copy travels to).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
                              tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8),
-                             pinnedTop: Desk.titlePinnedTop)
+                             pinnedTop: Desk.detailsPinTop)
             }
-            .overlay(alignment: .topTrailing) {
-                // The Done: it lived in the sheet's navigation bar, and the bar's height
-                // counted in the page's spacing as if it were content — the title and the
-                // cards started under it. The page is barless now and the button floats
-                // over the wash at the corner, like the session's own floating overlays.
-                Button { closeDetails() } label: {
-                    Text("Done")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                }
-                .buttonStyle(.plain)
-                .deskGlass(in: Capsule(), liquid: liquidGlass)
-                .padding(.trailing, 16)
-                .padding(.top, 8)
-            }
-            .deskBarless()
+            .deskClearBar()
             .onPreferenceChange(DeskPageTitleKey.self) { info in
                 detailsTitlePinned = (info["details"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
             }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { closeDetails() }
+                }
+            }
         }
-        // The page's surface, behind the navigation stack itself: the page has no bar, so
-        // the blurred session shows through the top as it does under the rows — the JIT
-        // attach screen's look, its wash over the blur (`StatusOverlay`), and it reaches
-        // past the safe area, over the status bar's strip, the way the app's pages cover
-        // the device.
+        // The page's surface, behind the navigation stack itself: the bar above it is
+        // clear (`deskClearBar`), so the blurred session shows through the bar as it does
+        // under the rows — the JIT attach screen's look, its wash over the blur
+        // (`StatusOverlay`), and it reaches past the safe area, over the status bar's
+        // strip, the way the app's pages cover the device.
         .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 

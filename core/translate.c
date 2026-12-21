@@ -2831,6 +2831,23 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
     e->nsite = p->nsite;
     e->flat = p->flat;
     if (p->nsite) memcpy(e->site, p->site, (size_t)p->nsite * sizeof *e->site);
+    /* What the file's sites say must fit the words it holds: a site is a word of one part and the word it names is
+       the exit's B (`put_branch_exit` writes `B_OP | 1`, and a plan is recorded before anything is patched, so the
+       site never holds anything else). A site or stub outside its own part, or a site word that is not a B, is not
+       this block's to place: chaining would write through it, so the block is decoded again and the rest of the
+       plan is not tried. */
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        const HvTransCacheSite *s = &e->site[k];
+        uint32_t code_words = s->cold ? e->pool_at : e->nhot, stub_words = s->stub_cold ? e->pool_at : e->nhot;
+        int bad = s->at >= code_words || s->stub >= stub_words || (s->has_cond && s->cond_at >= e->nhot);
+        uint32_t word = bad ? 0 : (s->cold ? e->cold : e->hot)[s->at];
+        if (!bad) bad = !hv_site_is_branch(&word);
+        if (!bad) continue;
+        if (m->stats.plan_bad++ < 4)
+            fprintf(stderr, "hengevm: trans cache: plan at va %llx: site %u (cold %u) at %u (word %08x) out of hot %u, cold %u or not a B; decoded again\n",
+                    (unsigned long long)b->va, k, (unsigned)s->cold, s->at, word, e->nhot, e->pool_at);
+        return 1;
+    }
     b->ninsns = ninsns;
     return 0;
 }

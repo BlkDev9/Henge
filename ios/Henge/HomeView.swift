@@ -17,6 +17,9 @@ struct HomeView: View {
     /// The Mac whose picture is flying to the screen, or the one a session is running:
     /// its hero slot holds empty for the while.
     let zoomingID: UUID?
+    /// A start's (or close's) copy is flying between the hero and the screen: the hero
+    /// slot holds its shape, empty, so the picture's own light flies with the copy.
+    let zoomingOut: Bool
     @Binding var tab: RootView.Tab
     /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top
     /// and the page scrolls up to its title.
@@ -756,7 +759,7 @@ struct HomeView: View {
     /// but its words stay the leaving Mac's (`heroWords`) until the flying pictures are
     /// over them, then cut over unseen. No fade, and never before or after that cover.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
-        MacHero(mac: mac, zoomingID: zoomingID,
+        MacHero(mac: mac, zoomingID: zoomingID, zoomingOut: zoomingOut,
                 jitReady: jitReady, start: { beginStart(mac) },
                 press: { down in press(mac, down) },
                 turnOnJIT: { jit.enable() },
@@ -890,6 +893,9 @@ private struct MacHero: View {
     let mac: VirtualMac
     /// The Mac whose picture is flying to the screen (a start): the slot holds its shape.
     let zoomingID: UUID?
+    /// A start's (or close's) copy is flying between the hero and the screen: the slot
+    /// holds its shape, empty.
+    let zoomingOut: Bool
     let jitReady: Bool
     let start: () -> Void
     /// The Start button's finger, down and up: passed to the button's style, which tells
@@ -1019,31 +1025,80 @@ private struct MacHero: View {
             .lineLimit(1)
     }
 
-    @ViewBuilder private var preview: some View {
-        if pictureHidden || zoomingID == mac.id {
-            // A flying copy has the picture: this slot holds the card's shape, empty — and
-            // bare. The screen's own light now flies with the picture itself (the swap's
-            // pictures and the start's zoom each bring it, in `SwitchTravel` and `BootZoom`),
-            // so this empty slot does not stand in place glowing while the picture is away
-            // and wait for the preview to come back with the light. The slot itself is
-            // `Desk.raised` at 0.75: at half strength it read as barely there at all.
-            PreviewShape()
-                .fill(Desk.raised.opacity(0.75))
-                .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
-                // The slot keeps reporting its rectangle with no picture in it: the close's
-                // flight lands on where the hero is now, not where it was when the start
-                // left — a page re-laid or the window resized through the session left
-                // the frame read at the start stale, and the picture landed beside the
-                // slot. The reading is the slot's, the same shape the picture fills.
+    private var preview: some View {
+        HeroPreview(mac: mac, pictureHidden: pictureHidden,
+                    zoomingID: zoomingID, zoomingOut: zoomingOut, ghost: ghost)
+    }
+}
+
+/// The hero slot's picture — or its empty shape while a flying copy has the picture: a swap's
+/// flying picture, or a start's (or close's) copy between the hero and the screen. It watches
+/// `BootFlight.shared` itself, so the slot follows the flight without the root re-rendering:
+/// the root's `zoomingID` was read only when its own state changed, so the slot stayed empty
+/// from the end of a close until a scroll redrew the root. It holds no button, so its updates
+/// under a pressed Start button rebuild nothing the button's action needs.
+///
+/// The picture gives inward on the flight's bounce: the Start button's press holds the hero's
+/// own picture, not the flying copy (`BootFlight.pressed`), and the picture gives with the
+/// copy that is held over it — the two stay one picture at the press, never the copy's bezel
+/// drawn over the picture's own. The bounce is 1 whenever no copy is held (the zoom's own
+/// rise brings it back), so the picture only gives for a press, and on a close's bounce at
+/// the end the copy gives with it.
+private struct HeroPreview: View {
+    let mac: VirtualMac
+    /// The card's picture is being carried by a flying copy (a hero swap, or a start):
+    /// the slot holds its shape, empty.
+    let pictureHidden: Bool
+    /// The Mac whose picture is flying to the screen (a start), from the root: the slot
+    /// holds its shape.
+    let zoomingID: UUID?
+    /// A start's (or close's) copy is flying between the hero and the screen: the slot
+    /// holds its shape, empty.
+    let zoomingOut: Bool
+    /// The card on its way out, drawn as a drawing only: it measures nothing and reports
+    /// no geometry.
+    let ghost: Bool
+    @ObservedObject private var flight = BootFlight.shared
+
+    var body: some View {
+        if pictureHidden || zoomingID == mac.id || (flight.mac?.id == mac.id && zoomingOut) {
+            slot
+        } else {
+            previewPicture
+                .scaleEffect(flight.bounce, anchor: .center)
+                // The copy leaves from the slot's own rectangle, never from the bounce: the
+                // frame a preference inside the scale reports is the giving picture's, and
+                // the copy would start smaller than the picture it takes the place of.
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: PreviewFrameKey.self,
                                                value: [mac.id: proxy.frame(in: .global)])
                     }
                 }
-        } else {
-            previewPicture
         }
+    }
+
+    /// A flying copy has the picture: this slot holds the card's shape, empty — and bare. The
+    /// screen's own light now flies with the picture itself (the swap's pictures and the
+    /// start's zoom each bring it, in `SwitchTravel` and `BootZoom`), so this empty slot
+    /// does not stand in place glowing while the picture is away and wait for the preview to
+    /// come back with the light. The slot itself is `Desk.raised` at 0.75: at half strength
+    /// it read as barely there at all.
+    private var slot: some View {
+        PreviewShape()
+            .fill(Desk.raised.opacity(0.75))
+            .aspectRatio(PreviewBezel.outerAspect(for: mac.aspect), contentMode: .fit)
+            // The slot keeps reporting its rectangle with no picture in it: the close's
+            // flight lands on where the hero is now, not where it was when the start left —
+            // a page re-laid or the window resized through the session left the frame read
+            // at the start stale, and the picture landed beside the slot. The reading is the
+            // slot's, the same shape the picture fills.
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PreviewFrameKey.self,
+                                           value: [mac.id: proxy.frame(in: .global)])
+                }
+            }
     }
 
     private var previewPicture: some View {

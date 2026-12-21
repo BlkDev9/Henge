@@ -335,6 +335,7 @@ struct RootView: View {
             page(HomeView(start: startMac,
                           press: { mac, down in startPressed(mac, down: down) },
                           zoomingID: BootFlight.shared.mac?.id ?? running?.id,
+                          zoomingOut: zoomOut,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
@@ -426,40 +427,42 @@ struct RootView: View {
         }
     }
 
-    /// The Start button under the finger: while it is held the preview takes the hero's
-    /// place and gives inward on the bounce's own ease (`DeskMotion.give`), so the lift
-    /// starts the zoom from the bottom of the bounce at once (`startMac`) — it scales up
-    /// the moment the finger comes off, never waiting out a give after the tap. Let go
-    /// without a start (the finger slid off the button), the bounce comes back to full and
-    /// the preview leaves the hero as if it was never pressed.
+    /// The Start button under the finger: while it is held the hero's own picture gives
+    /// inward on the bounce's own ease (`DeskMotion.give`), so the lift starts the zoom
+    /// from the bottom of the bounce at once (`startMac`) — it scales up the moment the
+    /// finger comes off, never waiting out a give after the tap. Let go without a start
+    /// (the finger slid off the button), the bounce comes back to full and the picture
+    /// leaves the hero as if it was never pressed. No copy is drawn under the finger: the
+    /// hero's picture gives itself, so the copy's own bezel never stands over it (two
+    /// bezels at the press).
     ///
     /// The fill is instant, and safe to be: it changes `BootFlight.shared` alone, which
-    /// only the flying preview observes — the root's state, under the pressed button, is
-    /// untouched, and a change there in the same frames as the touch-up was what
-    /// swallowed a quick tap's action.
+    /// only the flying preview and the hero picture observe — the root's state, under the
+    /// pressed button, is untouched, and a change there in the same frames as the touch-up
+    /// was what swallowed a quick tap's action.
     private func startPressed(_ mac: VirtualMac, down: Bool) {
         if down {
-            guard running == nil, BootFlight.shared.mac == nil else { return }
+            guard running == nil, BootFlight.shared.mac == nil,
+                  BootFlight.shared.pressed == nil else { return }
             let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
             guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else { return }
             BootFlight.shared.bounce = 1
             BootFlight.shared.image = image
-            BootFlight.shared.mac = mac
+            BootFlight.shared.pressed = mac
             withAnimation(reduceMotion ? nil : DeskMotion.give) { BootFlight.shared.bounce = 0.95 }
             return
         }
         // The finger left the button: a lift inside it has already started the zoom in
-        // the button's own action (`startMac` sets `zoomOut`, or armed its own give for
-        // the delayed zoom — `startPending`), so only a press that never became a start
-        // comes back. Waited a tick, so the action's call lands first.
+        // the button's own action (`startMac` takes `pressed`), so only a press that never
+        // became a start comes back. Waited a tick, so the action's call lands first.
         DispatchQueue.main.async {
-            guard running == nil, BootFlight.shared.mac?.id == mac.id,
-                  !zoomOut, !startPending else { return }
+            guard running == nil, BootFlight.shared.pressed?.id == mac.id,
+                  BootFlight.shared.mac == nil, !zoomOut, !startPending else { return }
             withAnimation(reduceMotion ? nil : DeskMotion.recover) { BootFlight.shared.bounce = 1 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                guard running == nil, BootFlight.shared.mac?.id == mac.id,
-                      !zoomOut, !startPending else { return }
-                BootFlight.shared.mac = nil
+                guard running == nil, BootFlight.shared.pressed?.id == mac.id,
+                      BootFlight.shared.mac == nil, !zoomOut, !startPending else { return }
+                BootFlight.shared.pressed = nil
                 BootFlight.shared.bounce = 1
             }
         }
@@ -475,12 +478,24 @@ struct RootView: View {
     /// its own fade-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil else { return }
-        // The Start button was held: the bounce has already given inward under the finger
-        // (`startPressed`), so the zoom picks up from its bottom the moment it lifts —
-        // it scales up at once, with no give to wait out after the tap.
-        if BootFlight.shared.mac?.id == mac.id, !zoomOut {
-            flyStart(mac)
-            return
+        // The Start button was held: the hero's picture has already given inward under the
+        // finger (`startPressed`), so the copy takes the hero's place at that bottom and
+        // the zoom picks up from it the moment it lifts — it scales up at once, with no
+        // give to wait out after the tap. The press's hold ends here.
+        if BootFlight.shared.pressed?.id == mac.id, BootFlight.shared.mac == nil, !zoomOut {
+            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+            if reduceMotion || image == nil || previewFrames[mac.id] == nil {
+                // The preview cannot fly after all: the bounce comes back and the start
+                // falls to the plain path below.
+                BootFlight.shared.pressed = nil
+                BootFlight.shared.bounce = 1
+            } else {
+                BootFlight.shared.image = image
+                BootFlight.shared.mac = mac
+                BootFlight.shared.pressed = nil
+                flyStart(mac)
+                return
+            }
         }
         guard BootFlight.shared.mac == nil else { return }
         let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
@@ -930,6 +945,11 @@ struct PageArrive: ViewModifier, Animatable {
     /// The Mac the preview flies for: the guard every step of a start and a close reads,
     /// and the flight's own Mac. nil at rest and once the flight is done.
     @Published var mac: VirtualMac?
+    /// The Start button under the finger: the preview gives inward on `bounce` while it is
+    /// held, and the copy is not drawn yet — the hero's own picture gives with it, so the
+    /// copy's bezel never stands over the picture's own. Set by the press, taken when the
+    /// lift starts the zoom (`startMac`) or let go without one. nil at rest.
+    @Published var pressed: VirtualMac?
     /// The Mac's saved picture, read when the flight is asked for.
     @Published var image: UIImage?
     /// The preview's own bounce: it gives inward (1 → 0.95 → 1, inside the hero's frame),
