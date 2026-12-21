@@ -249,25 +249,19 @@ extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner
 static uint8_t *alloc_no_footprint(uint64_t size) {
     enum { CHUNK = 128u << 20, MAP_MEM_LEDGER_TAGGED_ = 0x002000, MAP_MEM_NAMED_CREATE_ = 0x020000, LEDGER_TAG_DEFAULT = 1, LEDGER_NO_FOOTPRINT = 1 };
     vm_address_t base = 0;
-    int owned_by_task = 0;
     if (vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
     for (uint64_t off = 0; off < size; off += CHUNK) {
         uint64_t len = size - off < CHUNK ? size - off : CHUNK;
         memory_object_size_t got = len;
         mach_port_t entry = MACH_PORT_NULL;
         kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &got, 0, MAP_MEM_NAMED_CREATE_ | MAP_MEM_LEDGER_TAGGED_ | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
-        /* The pages the system takes back are the ones no task owns: with TASK_NULL the
-           object is an orphan, and orphan pages are freed by the pressure handler without
-           asking anyone. The same entry handed to this task, still tagged out of the
-           footprint, has an owner whose limits the system has to go through instead -- the
-           tag is what keeps the pages out of the app's limit, the owner is what stops them
-           being freed behind its back. TASK_NULL stays as the fallback, since the tag is
-           still the part that matters when the kernel will not take an owner. */
-        if (kr == KERN_SUCCESS) {
-            kr = mach_memory_entry_ownership(entry, mach_task_self(), LEDGER_TAG_DEFAULT, LEDGER_NO_FOOTPRINT);
-            if (kr == KERN_SUCCESS) owned_by_task = 1;
-            else kr = mach_memory_entry_ownership(entry, TASK_NULL, LEDGER_TAG_DEFAULT, LEDGER_NO_FOOTPRINT);
-        }
+        /* Owned by nobody, and that is deliberate -- it was given to this task once, and the
+           boots that followed were worse, not better: the same pages still came back, and
+           they came back sooner, twice in a row dying in the first minute of the login where
+           the unowned shape had run to the dock. So the ledger flag, not the owner, decides
+           whether the pressure handler may take a page, and handing it an owner only put the
+           6 GB somewhere it could be counted against us. TASK_NULL it is. */
+        if (kr == KERN_SUCCESS) kr = mach_memory_entry_ownership(entry, TASK_NULL, LEDGER_TAG_DEFAULT, LEDGER_NO_FOOTPRINT);
         if (kr == KERN_SUCCESS) {
             vm_address_t to = base + off;
             kr = vm_map(mach_task_self(), &to, len, 0, VM_FLAGS_OVERWRITE, entry, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
@@ -306,7 +300,7 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
     } else {
         fprintf(stderr, "hengevm: guest RAM is protected from paging out\n");
     }
-    fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint, owned by %s\n", (unsigned long long)(size >> 20), owned_by_task ? "this task" : "nobody");
+    fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
     return (uint8_t *)base;
 }
 

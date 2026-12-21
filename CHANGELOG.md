@@ -6,6 +6,54 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The VMM answer is the line between a boot that runs and a boot that dies
+- Put the field logs side by side and the crypto panic stops being about memory. The boot
+  that reached the dock and ran nine minutes logged `apsd reads VMM=0` and then the truth
+  for everyone else -- `AXVisualSupportAgent`, `loginwindow`, `SecurityAgent`,
+  `WindowServer`, `softwareupdated` all `reads VMM=1`. Both boots that died in the first
+  minute logged `VMM=0` for **every** process, including ones the policy does not route and
+  never should answer for. Image4's boot-policy stack (`AppleImage4`,
+  `AppleVPBootPolicy`, `AppleVPCredentialManager`) is exactly the code that asks whether it
+  is on a virtual platform, so a guest told "not a VM" takes the hardware path and its
+  manifest check ends in `non-sensical crypto hash method` -- which is why that panic
+  followed the memory shape around, file-backed included, and why no canary ever saw a page
+  go missing.
+- The hook now says which answer it gave and which answer the kernel itself had
+  (`host/legacy_vmm.c`): `%s reads VMM=%u (the kernel's own answer was %u)`, and the
+  handler line names the shape it matched, `the exact` or `a reshaped` one. The second
+  number is the one to read: `1 -> 0` for `apsd` is the policy doing its job, while a
+  caller the policy does not route showing `1 -> 0` is this hook answering a site it should
+  not have matched, and `0 -> 0` everywhere would mean the guest's own answer is no at that
+  instruction. `HV_LEGACY_VMM=0` remains the one-knob test that says whether the hook is
+  the cause of a boot that dies: the same build, the account answer left alone.
+
+### Two failures, not one: the crypto panic happens with proof against loss too
+- Wiring was refused -- `guest RAM could not be wired (Resource temporarily unavailable)` --
+  so that lever is closed: the wired-page limit will not take 6144 MB, whatever the app is
+  entitled to. Ownership is closed too, and it is worth saying how: this build is the
+  second that had `owned by this task`, and both of them died in the first minute of the
+  login screen (`softwareupdated`, 68 s and 62 s), where the unowned shape had run to the
+  dock, Finder and nine minutes of video. Handing the ledger an owner did not keep the
+  pages and did put 6 GB somewhere it could be counted against us, so the entries are
+  `TASK_NULL` again (`devices/vmapple.c`).
+- The canary from the last build did not fire, and this time the AES ring had no zeroed
+  key: the device tree page stayed as it was, and nothing at the trap showed lost memory.
+  Which, with the earlier runs, says something the last few builds were too close to see:
+  `non-sensical crypto hash method` has now happened in **every** shape guest RAM has had
+  -- file-backed (twice), outside the footprint owned by nobody, and outside the footprint
+  owned by the task -- at 60-120 s, always in whichever process does the boot's first
+  Image4 verification (`softwareupdated`, `syspolicyd`, both through
+  `AppleImage4`/`AppleVPBootPolicy`/`AppleVPCredentialManager`). A page cannot be lost
+  from a file that is paged back with its contents, so that panic is not the reclaim face.
+  It is a second, separate failure in the emulated boot-policy verification, and chasing
+  memory shapes will not move it.
+- The reclaim face is the other one, and it is unchanged: `opendirectoryd`, a
+  `kalloc.type.var2.*` element read 2 bytes past its end, sometimes with the guest's
+  translations pointing at a page the guest's own tables no longer map (the
+  `switch-flush check ... out of date: no mapping (fsc 7)` line 15 s before a freeze). It
+  took 7.5 minutes on a fresh boot and 30 seconds on the next boot in the same process,
+  when `available memory` had fallen from 6.6 GB to 4.8 GB.
+
 ### The pages come back even when the task owns them: a canary and a wire
 - This build's boots ran with `guest RAM (6144 MB) is outside the footprint, owned by this
   task` -- the ownership call was accepted -- and the system took the pages back anyway.

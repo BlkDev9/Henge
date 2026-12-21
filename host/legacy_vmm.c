@@ -61,14 +61,17 @@ static pthread_mutex_t scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static char scope_names[64][33];
 static unsigned scope_count;
 
-static void log_scope(const char *caller, unsigned result) {
+static void log_scope(const char *caller, unsigned truth, unsigned result) {
     pthread_mutex_lock(&scope_lock);
     unsigned i = 0;
     for (; i < scope_count; i++)
         if (!strcmp(caller, scope_names[i])) break;
     if (i == scope_count && i < sizeof scope_names / sizeof *scope_names) {
         memcpy(scope_names[scope_count++], caller, strlen(caller) + 1);
-        fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u\n", caller, result);
+        /* The kernel's own answer beside the one the policy gives: the two together say whether a
+           caller was routed, kept the truth, or -- the case worth seeing -- was given 0 when the
+           kernel itself had said 1, which is a caller this hook should not have touched. */
+        fprintf(stderr, "hengevm: account compatibility: %s reads VMM=%u (the kernel's own answer was %u)\n", caller, result, truth);
     }
     pthread_mutex_unlock(&scope_lock);
 }
@@ -77,6 +80,7 @@ static void log_scope(const char *caller, unsigned result) {
    effect stays as it was, including callers the policy does not route. */
 static void legacy_apply(HvCpu *c) {
     unsigned result = (c->nzcv & (1u << 30)) == 0;
+    unsigned truth = result;
     uint64_t proc = 0;
     size_t comm = __atomic_load_n(&c->m->compat_proc_comm, __ATOMIC_ACQUIRE);
     /* x19 holds this call's process in the measured handlers. Read it as a pointer and check the
@@ -96,7 +100,7 @@ static void legacy_apply(HvCpu *c) {
             /* The offset is known and this process really carries its name there. */
             const char *name = NULL;
             if (hv_legacy_vmm_process_at(fields, got, comm, &name)) result = 0;
-            log_scope(caller, result);
+            log_scope(caller, truth, result);
             c->x[8] = result;
             return;
         }
@@ -125,7 +129,7 @@ static void legacy_apply(HvCpu *c) {
             __atomic_store_n(&c->m->compat_proc_comm, found, __ATOMIC_RELEASE);
             result = 0;
             char caller[33];
-            if (hv_legacy_vmm_process_name_at(fields, got, found, caller)) log_scope(caller, result);
+            if (hv_legacy_vmm_process_name_at(fields, got, found, caller)) log_scope(caller, truth, result);
         }
     }
     c->x[8] = result;
@@ -184,8 +188,8 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
                  names_vmm_present(cpu, code, 28, va);
     if (!strict && !relaxed_handler(cpu, va)) return 0;
     if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
-        fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use (handler at %llx)\n",
-                (unsigned long long)pc);
+        fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use (handler at %llx, %s shape)\n",
+                (unsigned long long)pc, strict ? "the exact" : "a reshaped");
     return 1;
 }
 
