@@ -287,18 +287,23 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
     PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
-    /* The mode list: the user's selected size first (the first entry is macOS's
-       default, and it is the size the app asked for), then the HiDPI backings of
-       the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
+    /* The mode list: the largest mode first, then the scaled options down to 1/2, with the
+       user's selected size as one of them. Entries are 16 bytes at +0x210 -- {u16
        width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
        guest's createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4, the
        dimensions as u16s at +0/+2, the rate at +4, flags at +8 with both bits clear for a plain
        mode). macOS offers each mode's half-size points as a HiDPI option of a built-in display,
-       so the ladder gives Larger Text (2/3, 1/2) and More Space (6/5, 3/2) at twice their
-       points; with the native mode alone, macOS's own options drew one-to-one and only the
-       default was HiDPI. The old driver keeps the native mode alone: it read one mode there
-       before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
-       the ladder's first entry is.
+       so every mode draws at twice its points, where the selected size alone left macOS's own
+       options drawn one-to-one and only the default HiDPI. The old driver reads one mode only:
+       the user's selected size (the same bytes the ladder's first entry would be).
+       No mode is larger than the display's own size (the one the guest takes the first mode
+       for): the guest presets that first mode as its screen's maximum and scales every mode
+       off it, and a mode above it -- More Space's 6/5 and 3/2, which came after the selected
+       size here -- drew its desktop past the visible area, the guest scaling the bigger frame
+       off the smaller preset. The ladder is descending now, so the first mode is 3/2 of the
+       selected size (a mode nothing is larger than), and the selected size sits third; the
+       panel's physical size (above) is still the selected size's, so the density macOS works
+       out and the HiDPI options stay the ones the app chose.
        (The model's panel-native pixels were also offered here, first and then
        second, while chasing the taller menu bar / Dynamic Island: the menu bar
        did not change either way, and the island's identity is in /product
@@ -307,14 +312,17 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
-        static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
-        size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
+        static const int scales[][2] = {{3, 2}, {6, 5}, {1, 1}, {2, 3}, {1, 2}};
+        int legacy = legacy_display(p);
+        size_t modes = legacy ? 1 : sizeof scales / sizeof scales[0];
         for (size_t k = 0; k < modes; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
+            /* The old driver gets the selected size alone (the {1, 1} entry). */
+            int num = legacy ? 1 : scales[k][0], den = legacy ? 1 : scales[k][1];
             uint32_t w = display_w, h = display_h;
-            if (scales[k][0] != 1 || scales[k][1] != 1) {
-                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
-                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+            if (num != den) {
+                w = (uint32_t)(((uint64_t)display_w * num + den / 2) / den) & ~1u;
+                h = (uint32_t)(((uint64_t)display_h * num + den / 2) / den) & ~1u;
             }
             *(uint16_t *)(m + 0) = (uint16_t)w;
             *(uint16_t *)(m + 2) = (uint16_t)h;

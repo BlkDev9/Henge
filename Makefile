@@ -185,6 +185,10 @@ $(B)/test_proc_scan: tests/test_proc_scan.c core/proc_scan.c core/proc_scan.h | 
 # The failed-boot record in a Mac's NVRAM (auxiliary.bin's "3VVN" store), on a crafted image (no machine needed).
 $(B)/test_aux_nvram: tests/test_aux_nvram.c host/diskgrow.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tests/test_aux_nvram.c host/diskgrow.c -o $@
+# Debug tool: what a Mac's auxiliary storage (auxiliary.bin) holds -- the NVRAM the guest wrote,
+# malformed banks included, which Clear Errors refuses to touch (tools/auxdump.c).
+$(B)/auxdump: tools/auxdump.c host/diskgrow.c host/hvsparse.h | $(B)
+	$(CC) $(CFLAGS) tools/auxdump.c -o $@
 # The host's hardware video decoder (VideoToolbox): a frame encoded here, decoded back through the
 # engine; the vtpv wire (the answers, the reply writer and the binary property lists).
 $(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h devices/vtdec_wire.c \

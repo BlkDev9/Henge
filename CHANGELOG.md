@@ -6,6 +6,73 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### auxdump: what a Mac's auxiliary storage holds, the NVRAM banks Clear Errors refuses included
+- A user's Mac booted once through Setup (it died after language and region were chosen) and
+  every boot since panics inside iBoot Stage 2 with `stack corrupted` — the same stacktrace on
+  both identities it was given, before the kernel, with the AES ring holding a queued command.
+  What changed between the good boot and the rest is something Setup wrote that persists, and
+  the one thing iBoot Stage 2 reads that early is NVRAM: the guest's macOS keeps it in
+  `auxiliary.bin`, and iBoot reads it through the bdif before anything else. The app's own
+  *Clear Errors* agrees something is there and wrong: its scanner found no store it accepts
+  (`neither 3VVN nor 2nvram`) — and it refuses a malformed bank and changes nothing, so the
+  store the guest wrote could not be read anywhere.
+- `tools/auxdump.c` (read-only, debug tool) dumps what is actually there: every place after the
+  16 KB header that starts a bank, valid or not — a CHRP bank's signature, checksum, stored
+  adler32 against the one its bytes now give, its partitions and every `name=value` entry in
+  them; a v3 store's records with their state bytes and CRCs; and the later banks of a store,
+  as Clear Errors walks them. The parsers are `host/diskgrow.c`'s own, included whole, so what
+  it calls a bank is what the app calls one. A bank whose bytes changed under its checksum is
+  named so, with the entries that still read shown beside the verdict — the report to ask for
+  is `auxdump auxiliary.bin` of the reporter's file.
+- Verified on the build Mac: `make build/auxdump` compiles clean, `--make-chrp` and `--make-v3`
+  write known-good stores (two banks each, after the 16 KB header) that dump in full, a zeroed
+  file reports `the guest has never written NVRAM`, and a bank with one entry byte zeroed under
+  its checksum is refused by the scanner and shown anyway — the entries that still read, and
+  `the bytes and the checksum disagree`.
+
+### The display's largest mode is its own size, so a denser scaling no longer draws past it
+- Picking any scaling denser than the default in macOS 27's Displays settings drew the
+  desktop past the device screen: only its top-left part showed and the rest ran off the
+  edges. The mode list had the selected size first and More Space's 6/5 and 3/2 modes
+  (2304x1296 and 2880x1620 for a 1920x1080 screen) after it, and the guest takes the
+  first mode as its screen's own: a mode larger than it is unexpected, and the guest
+  scaled the bigger frame off the smaller preset. The ladder is descending now — 3/2,
+  6/5, the selected size, 2/3 and 1/2 — so the first mode is the largest offered and
+  nothing is larger than it (`devices/pvg_lite.c`). The selected size stays in the list
+  (third for a 1920x1080 screen), the old driver still reads it alone, and the panel's
+  physical size (mm) is still the selected size's, so the density macOS works out and
+  its HiDPI options stay the ones the app chose. `tests/test_pvg_mapper.c` checks the
+  five modes: the largest first, 6/5 second, the selected size third. Not run against a
+  guest: the next boot's Displays settings should list the three scaled options again,
+  each fitting the device.
+
+### Native touch: a lag no longer ends the session, and a re-agreement does not replug the touchscreen
+- The ready session lived on three seconds of the companion's reports: Henge's own busy
+  moments — a menu, a laggy frame — stalled the transport past it, the session was torn
+  down, and the re-setup that followed was the pointer hang of fifteen seconds and more.
+  The window is fifteen seconds now (`HV_TOUCH_READY_SECONDS`, `host/native_touch.c`), the
+  companion's own watchdog releases fingers after two seconds of silence instead of 0.7
+  (`tools/henge-touch-agent.swift`), and the touchscreen's held-contact watchdog lifts a
+  contact after ten instead of three (`devices/xhci.c`) — a busy moment is not a dead
+  companion on any of the three.
+- An expired session is disarmed, not torn down: the touchscreen stays attached and the
+  epoch stands (`host/native_touch.c`), and re-enarming re-arms the same session (`status`
+  waiting, the epoch kept) — the companion's report-rate and association waits answer on
+  their first look and the setup is one round trip, where a replug's USB enumeration was
+  the fifteen seconds. The detach and the new epoch are left to the calls that mean them:
+  a stop, a failed setup, a transport swap. The companion skips the replug when the
+  device is already attached (`tools/native-touch/USBTouchTransport.swift`).
+- A timed-out session re-arms itself now (`ios/Henge/NativeTouchSession.swift`): the old
+  path spun on the timeout forever without ever asking again, so a kill was final until
+  the user toggled; a device failure retries bounded as before, two seconds between tries.
+
+### The USB touchscreen is the HengeVM MultiTouch
+- The Mac's port-4 touchscreen named itself "Henge touchscreen", made by "Henge", beside
+  the keyboard and the pointer, whose maker is "HengeVM" (`devices/xhci.c`): the family's
+  own devices read as one maker and the touchscreen did not. It is `HengeVM MultiTouch`
+  now, made by `HengeVM`, like the keyboard and the USB pointer; its serial stays
+  `HengeTouch1`, which is the name the touch companion's log names the device by.
+
 ### A pass that loads a texture nothing has written loads zeros instead of undefined memory
 - The `0.3.5 (101)` log of 2026-12-22 (a macOS 15 guest) shows the artifact source plainly: `pass loads ref 29
   (960x24 format 80): a texture with no memory behind it, and nothing has written it`, and the same for the

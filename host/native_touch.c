@@ -32,7 +32,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 #define HV_TOUCH_SETUP_SECONDS 90.0
 #endif
 #ifndef HV_TOUCH_READY_SECONDS
-#define HV_TOUCH_READY_SECONDS 3.0
+#define HV_TOUCH_READY_SECONDS 15.0
 #endif
 static double env_seconds(const char *name, double fallback) {
     const char *v = getenv(name);
@@ -44,6 +44,17 @@ static void reset_locked(void) {
     queued = 0; memset(&current, 0, sizeof current);
     started = now(); last_helper = 0; picked = 0; taken = 0;
     status = enabled ? HV_TOUCH_WAITING : HV_TOUCH_OFF;
+    pthread_cond_broadcast(&changed);
+}
+/* An expired session is disarmed, not torn down: the touchscreen stays attached and the
+   epoch stands, so re-enarming agrees with the companion in one round trip instead of the
+   seconds-long USB enumeration a replug costs the pointer. Only a stop, a failure, or a
+   transport swap means the detach and the new epoch of a full reset. */
+static void disarm_locked(int with) {
+    enabled = 0;
+    queued = 0; memset(&current, 0, sizeof current);
+    started = now(); last_helper = 0; picked = 0; taken = 0;
+    status = with;
     pthread_cond_broadcast(&changed);
 }
 static void expire_locked(void) {
@@ -75,7 +86,7 @@ static void expire_locked(void) {
         t - last_helper > env_seconds("HV_TOUCH_READY_SECONDS", HV_TOUCH_READY_SECONDS)) {
         fprintf(stderr, "hengevm: native touch: the ready session ended; the Mac's companion went silent %.1f s (epoch %u)\n",
                 t - last_helper, epoch);
-        enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
+        disarm_locked(HV_TOUCH_TIMEOUT);
         return;
     }
     /* The guest's own setup runs four phases one after another -- the previous touchscreen
@@ -95,12 +106,30 @@ static void expire_locked(void) {
     if (enabled && status == HV_TOUCH_WAITING && t - (taken ? picked : started) >
                         (taken ? env_seconds("HV_TOUCH_SETUP_SECONDS", HV_TOUCH_SETUP_SECONDS)
                                : env_seconds("HV_TOUCH_ABSENT_SECONDS", HV_TOUCH_ABSENT_SECONDS))) {
-        enabled = 0; reset_locked(); status = HV_TOUCH_TIMEOUT;
+        disarm_locked(HV_TOUCH_TIMEOUT);
     }
 }
 uint32_t hv_native_touch_enable(int on) {
     pthread_mutex_lock(&mutex);
-    if (enabled != !!on || (!on && status != HV_TOUCH_OFF)) { enabled = !!on; reset_locked(); }
+    if (on) {
+        if (!enabled) {
+            if (usb.connected && usb.connected(usb.context)) {
+                /* Re-armed, not re-plugged: the touchscreen the last session left
+                   attached is still there, and with the epoch standing the companion's
+                   next round trip agrees at once — its report-rate and association
+                   waits answer on their first look. The replug and its seconds-long
+                   enumeration are for a device that is no longer there. */
+                queued = 0; memset(&current, 0, sizeof current);
+                started = now(); last_helper = 0; picked = 0; taken = 0;
+                enabled = 1; status = HV_TOUCH_WAITING;
+                pthread_cond_broadcast(&changed);
+            } else {
+                enabled = 1; reset_locked();
+            }
+        }
+    } else {
+        if (enabled || status != HV_TOUCH_OFF) { enabled = 0; reset_locked(); }
+    }
     uint32_t value = epoch; pthread_mutex_unlock(&mutex); return value;
 }
 uint32_t hv_native_touch_reset(void) {

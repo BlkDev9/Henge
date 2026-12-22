@@ -81,12 +81,20 @@ final class NativeTouchSession {
         status = hv_native_touch_status()
         ready = status == 2
         if status == 2 { retries = 0 }
-        // Only timeouts are transient. Permission and device errors
-        // remain visible until the user changes the setup or reconnects.
-        if status == 6 { retryAfter = now() + 2 }
+        // Device failures retry a bounded number of times: the Mac has to enumerate the
+        // USB device inside the helper's window, and an emulated macOS that is busy can
+        // miss it once. A timeout is not one of them: the helper was absent or silent,
+        // and re-arming on a short delay asks again for as long as it takes — the
+        // re-arm agrees in one round trip now that the touchscreen stays attached
+        // across an expired session. Permission and version failures are not retried.
         if status == 5, retries < Self.setupRetries {
             retries += 1
-            retryAfter = now() + 3
+            retryAfter = now() + 2
+            attempted = false
+        }
+        if status == 6 {
+            retryAfter = now() + 2
+            attempted = false
         }
         logStatus(status)
     }

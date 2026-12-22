@@ -235,7 +235,7 @@ static const uint8_t ts_config_desc[34] = {
     sizeof ts_report_desc & 0xff, sizeof ts_report_desc >> 8,
     7, 5, 0x81, 3, HV_TS_REPORT_LEN, 0, 4,
 };
-static const char *const ts_strings[] = {NULL, "Henge", "Henge touchscreen", "HengeTouch1"};
+static const char *const ts_strings[] = {NULL, "HengeVM", "HengeVM MultiTouch", "HengeTouch1"};
 
 /* Port 5: an iBridge-shaped composite device whose second interface is the DFR
    display (vendor class 0x10, one bulk out and one bulk in). macOS's
@@ -1432,10 +1432,10 @@ static uint64_t touchscreen_now(void) {
 /* How long a held contact may go without a fresh report or the companion's
    keepalive before the device lifts it by unplugging. The companion reports
    every poll cycle of its own, and the app's reports refresh it directly, so
-   three seconds means a companion or sender that really stopped -- not a busy
-   moment, which the old 0.7-second window misread and answered by tearing the
-   touchscreen out mid-touch. */
-#define TS_WATCHDOG_NS 3000000000ull
+   ten seconds means a companion or sender that really stopped -- the app's
+   menus and its busy moments stall this transport for seconds at a time, and
+   the 0.7-second window tore the touchscreen out mid-touch; three did too. */
+#define TS_WATCHDOG_NS 10000000000ull
 
 int hv_xhci_touchscreen_report(HvXhci *x, const uint8_t report[HV_TS_REPORT_LEN]) {
     if (!x || !x->ts_enabled || !report || report[0] != 1 || report[31] > HV_TS_FINGERS) return 0;

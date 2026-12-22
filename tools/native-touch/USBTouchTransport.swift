@@ -204,6 +204,15 @@ final class USBTouchTransport {
         let displayUUID = CFUUIDCreateString(nil, uuid) as String
         try mapper.start(displayUUID: displayUUID)
         do {
+            // The device is often still attached from the last session: the host keeps
+            // it across an expired session so a re-arm need not replug it. A replug is
+            // the seconds-long enumeration that hung the pointer; with the device
+            // attached, its display association is macOS's own and is still on it, so
+            // both waits of a fresh attach answer at once and the setup is one round
+            // trip. A fresh attach runs the three windows it always did.
+            if try await state().connected {
+                try await control(2)
+            } else {
             // Detach at the host, then attach again. Each of the three phases gets
             // its own window: on an emulated Mac the guest's USB stack can take
             // seconds for a single phase, and one shared deadline let the teardown
@@ -228,6 +237,7 @@ final class USBTouchTransport {
             // The Report Rate feature query holds event-driver initialization
             // until this acknowledgement, closing the publication/cache race.
             try await control(2)
+            }
             try await wait(for: "the display to associate the touchscreen") { !mapper.isAssociated() }
             /* The setup ends here, because everything after it is the desktop's and is not
                observable from here. macOS 27's NSScreen.touchCapabilities is not a per-screen

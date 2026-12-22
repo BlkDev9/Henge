@@ -119,6 +119,10 @@ int main(void) {
     submit(e, 0, 0);
     next(); assert(strstr(json, "\"contacts\":[]"));
 
+    // The ready window this test settles on: the session default is fifteen seconds now,
+    // which a four-second settle cannot reach. The env read is at expire time, so the
+    // window is a test's to set.
+    setenv("HV_TOUCH_READY_SECONDS", "0.5", 1);
     e = hv_native_touch_enable(1); hv_native_touch_report(e, HV_TOUCH_READY);
     // Alternating membership cannot be coalesced. Overflow releases instead of dropping a lift.
     for (int i=0; i<64; i++) submit(e, (size_t)(i%2 + 1), 0.5);
@@ -127,13 +131,15 @@ int main(void) {
     next(); assert(strstr(json, "\"contacts\":[]"));
     e = hv_native_touch_enable(1); hv_native_touch_report(e, HV_TOUCH_READY); submit(e, 1, 0.5);
     settle(HV_TOUCH_TIMEOUT); assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
-    assert(hv_native_touch_epoch() != e); next(); assert(strstr(json, "\"enabled\":false"));
+    /* An expired session is disarmed, not torn down: the epoch stands, so the next
+       enable re-arms the same session instead of replugging the touchscreen. */
+    assert(hv_native_touch_epoch() == e); next(); assert(strstr(json, "\"enabled\":false"));
 
     // An absent companion must also fall back without ever advertising readiness.
     e = hv_native_touch_enable(1);
     settle(HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
-    assert(hv_native_touch_epoch() != e);
+    assert(hv_native_touch_epoch() == e);
 
     // A companion that took the command is setting up, not absent: the guest's four
     // USB phases may each take seconds, and a window that only covers the first one
@@ -148,7 +154,7 @@ int main(void) {
     assert(hv_native_touch_epoch() == e);
     settle(HV_TOUCH_TIMEOUT);
     assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT);
-    assert(hv_native_touch_epoch() != e);
+    assert(hv_native_touch_epoch() == e);
     unsetenv("HV_TOUCH_SETUP_SECONDS");
 
     // A GET parked in the long poll is woken by the enable itself and serves the new
@@ -165,7 +171,7 @@ int main(void) {
     assert(hv_native_touch_status() == HV_TOUCH_WAITING);
     assert(hv_native_touch_epoch() == e);
     settle(HV_TOUCH_TIMEOUT);
-    assert(hv_native_touch_epoch() != e);
+    assert(hv_native_touch_epoch() == e);
 
     // Exercise the real guest HTTP endpoints and their status validation. The fixture
     // goes where TMPDIR says: a sandboxed build machine has no writable /tmp.
@@ -243,8 +249,16 @@ int main(void) {
     http_bytes("/.henge/native-touch-usb/report", packet, 35, response, sizeof response, socket_path);
     assert(strstr(response, "400 Bad Request"));
     settle(HV_TOUCH_TIMEOUT);
-    assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT && !usb.connected);
+    assert(hv_native_touch_status() == HV_TOUCH_TIMEOUT && usb.connected);
     assert(!hv_native_touch_usb_report(e, report));
+    /* An expired session is re-armed, not re-plugged: the touchscreen is still attached
+       and the epoch stands, so re-enabling agrees in one round trip — the seconds-long
+       enumeration a replug costs is what hung the pointer after every kill. */
+    assert(hv_native_touch_epoch() == e);
+    e = hv_native_touch_enable(1);
+    assert(hv_native_touch_status() == HV_TOUCH_WAITING && hv_native_touch_epoch() == e);
+    hv_native_touch_report(e, HV_TOUCH_READY);
+    assert(hv_native_touch_status() == HV_TOUCH_READY);
     hv_native_touch_set_usb(NULL);
     /* The guest's own words about a failure reach the engine's log and status: the
        phase it gave up on is the one thing a status number cannot say. */

@@ -85,11 +85,13 @@ private enum TouchAgent {
         await connection.start()
         let url = URL(string: "http://10.0.2.4/.henge/native-touch")!
         let state = AgentState()
-        // A hung network operation must not leave fingers held in the guest.
+        // A hung network operation must not leave fingers held in the guest. Two seconds:
+        // one slow round trip of this transport is ordinary while Henge or the guest is
+        // busy, and the 0.7-second window released healthy fingers under the hand.
         let watchdog = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
-                if ProcessInfo.processInfo.systemUptime-state.lastCommand > 0.7 {
+                if ProcessInfo.processInfo.systemUptime-state.lastCommand > 2.0 {
                     state.device?.releaseAll(); state.neutralRequired = true
                 }
                 if getppid() != parent || kill(parent, 0) != 0 { break }
