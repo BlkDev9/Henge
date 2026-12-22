@@ -86,58 +86,55 @@ for the strip); key presses and strip touches arrive as HID input, which
 
 ## What Henge builds
 
-A composite USB device on the guest's XHCI (same layer as the emulated
-touchscreen in `devices/xhci.c`):
+A composite USB device on the guest's XHCI (port 5, `devices/xhci.c`):
 
-1. **Display interface** — class 0x10, two bulk endpoints, plus enough of the
-   iBridge shape for macOS to treat the device as one (VID 0x05ac, a PID from
-   the iBridge family, composite with the HID interface). It answers `GINF`
-   with the strip's geometry (2170×60 at 2x, i.e. the 1085×30 points
-   `DFRGetScreenSize` reports), receives framebuffer updates, and hands each
-   frame to the host to POST to the device — the same route the helper's
-   touchbar frames take today (`/.henge/touchbar/frame`).
-2. **HID interface** — reports strip touches into the guest so taps on the
-   device's strip reach the Mac's apps and control strip. The existing
-   virtual touchscreen's report path is the model; the report descriptor is
-   the iBridge's Apple-vendor-page digitizer.
-3. The helper keeps its current role as the frame forwarder and touch source,
-   but stops trying to stream the DFR: on macOS 26/27 the frames come from the
-   emulated panel, and the DFR path stays as the fallback for older macOS.
+1. **Display interface** — class 0x10, one bulk out and one bulk in. It answers
+   `GINF` with the strip's geometry (2170×60, 24 bits a pixel), receives the
+   framebuffer requests, blits their frames into the strip and hands the whole
+   strip to the host on every request (`hv_share_touchbar_panel_frame`), and
+   answers each request with the `UDCL` ack carrying the request's timestamp.
+   Only the bulk-out's own doorbell brings new requests, so an IN doorbell
+   cannot replay the last one.
+2. **HID interface** — a two-finger digitizer whose X runs along the strip and
+   Y across it; the device's touches (`hv_share_touchbar_touch`, through a sink
+   the host registers) land there as report ID 1.
+3. **Presence** — the panel is on the bus while the device asks for the strip
+   (`hv_share_set_touchbar`); the CPU thread's poll syncs it
+   (`hv_xhci_touchbar_connect`). macOS's `TouchBarServer`, once the helper has
+   woken it with `DFRSetStatus(2)`, matches the interface whether it arrives
+   before or after the server starts, and drives it like the real iBridge.
 
-Because the guest renders the bar itself — `TouchBarServer`, `ControlStrip`,
-the per-app `NSTouchBar` items, the Customize flow — this shows the real bar,
-not an approximation, and it works on macOS 26/27 because it is the hardware
-path Apple still drives (the 2018–2019 Touch Bar MacBook Pros are supported
-through macOS 27).
+The frames reach the app through the same store the helper's JPEGs do
+(`tb_frame`, now carrying a format: 0 JPEG, 1 BGR888 rows), so the app's
+polls, waiting strip and touch routing all work unchanged; TouchBar.swift
+decodes the panel's rows as a 24-bit CGImage directly.
 
-## Tooling (committed under tools/)
+The helper keeps its DFR stream as the fallback for older macOS, and its
+`DFRSetStatus(2)` (three seconds after the ask, on the first-generation
+fallback) is what wakes `TouchBarServer` on macOS 26/27.
 
-* `tools/dsc/extract.c` — pulls one image's `__TEXT` out of the dyld shared
-  cache (the cryptex cache is readable; `/usr/libexec` and framework binaries
-  are not, on a sandboxed machine). Build it with
-  `dyld_cache_format.h` and `DyldSharedCache.h` (both from
-  apple-oss-distributions/dyld, fetched next to it), then:
-  `dscextract <cacheDir> dyld_shared_cache_arm64e DFRDisplay.framework/Versions/A/DFRDisplay out`
-* `tools/tbprobe.m` — dumps every ObjC class/protocol/method of any framework
-  or binary it can load (works headless; `dlopen` resolves from the cache).
-* `tools/tbhook.m` — a `DYLD_INSERT_LIBRARIES` interposer that logs
-  `CFNumberCreate` and the dictionary contents DFRDisplay builds.
+Tests: `make test-usb-touchbar` (enumeration, GINF, a framebuffer request
+drawn into the strip and forwarded, the ack, split requests, clear, HID
+touches, detach) and `make test-usb-touchscreen` (the shared plumbing).
 
-## Open questions for the implementation
+## Open questions for the first run on a device
 
 * The exact `bInterfaceSubClass`/`bInterfaceProtocol` values in DFRDisplay's
   match dictionary (class 0x10 is confirmed; the callback also re-checks only
-  idVendor in the disassembly read so far). The hook can read them once the
-  setup block runs with a display present — or the values may simply not
-  matter if macOS only filters on class + VID like appletbdrm does.
-* Whether `TouchBarServer` gates on the composite's HID interface existing
+  idVendor in the disassembly read so far). The device presents 0/0; if
+  macOS's dictionary wants more, the log's `DFR service matched` line never
+  comes and the hook can read the dictionary next.
+* Whether the frame rectangles arrive in the strip's own landscape space (the
+  Linux driver rotates the DRM plane into it; Apple's sender may differ) — the
+  first device log says so, and the app shows a rotated strip if not.
+* Whether TouchBarServer gates on the composite's HID interface existing
   before it drives the display interface (the real device always has both).
-* The T2 `GINF` response's exact reserved fields — the Linux driver reads
+* The T2 `GINF` response's reserved fields — the Linux driver reads
   width/height/bpp/bytes_per_row/pixel_format and ignores the rest, which is
   the guidance to follow.
 * Whether macOS 27 still auto-runs the configuration switch (the iBridge
   exposes two configurations; config 2 carries the display interface). Henge
-  can simply present config 2 as the only configuration, or both.
+  presents one configuration carrying both interfaces, so nothing to switch.
 
 ## References
 

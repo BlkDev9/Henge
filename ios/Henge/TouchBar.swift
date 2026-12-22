@@ -94,10 +94,26 @@ import UIKit
         checkHelper()
         var n = 0
         var w: Int32 = 0, h: Int32 = 0
-        guard let p = henge_share_take_touchbar_frame(&n, &w, &h) else { return }
+        var fmt: Int32 = 0
+        guard let p = henge_share_take_touchbar_frame(&n, &w, &h, &fmt) else { return }
         let data = Data(bytes: p, count: n)
         free(p)
-        guard data != last, let image = UIImage(data: data) else { return }
+        guard data != last else { return }
+        // fmt 0 is the helper's JPEG; fmt 1 is the emulated panel's BGR888 rows, so
+        // TouchBarServer's own drawing of the strip shows without an encoder between.
+        let image: UIImage?
+        if fmt == 1, w > 0, h > 0, data.count == Int(w) * Int(h) * 3,
+           let provider = CGDataProvider(data: data as CFData),
+           let cg = CGImage(width: Int(w), height: Int(h), bitsPerComponent: 8, bitsPerPixel: 24,
+                            bytesPerRow: Int(w) * 3, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                            provider: provider, decode: nil, shouldInterpolate: false,
+                            intent: .defaultIntent) {
+            image = UIImage(cgImage: cg)
+        } else {
+            image = UIImage(data: data)
+        }
+        guard let image else { return }
         last = data
         let strip = Strip(image: image, width: Int(w), height: Int(h))
         lastStrip = strip

@@ -119,11 +119,12 @@ char *henge_share_take_keyboard_layout(void);
 /* Whether a text field in the Mac has the text (host/share.h): 1, 0, or -1 if no new report. */
 int henge_share_take_keyboard_focus(void);
 /* The Mac's own Touch Bar (host/share.h; Settings › Keyboard): the switch, a touch the device
-   made (0 down, 1 drag, 2 up; x and y across the strip 0..1), and the newest frame the guest
-   helper sent — a malloc'd JPEG the caller frees, or NULL if none is new. */
+   made (0 down, 1 drag, 2 up; x and y across the strip 0..1), and the newest frame — a malloc'd
+   image the caller frees, or NULL if none is new. fmt: 0 the helper's JPEG, 1 the emulated
+   panel's BGR888 rows (w * 3 bytes each, top down). */
 void henge_share_set_touchbar(int on);
 void henge_share_touchbar_touch(int phase, double x, double y);
-void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h);
+void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt);
 /* The Mac's helper has answered the touch bar ask since it was turned on. */
 int henge_share_touchbar_ready(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);

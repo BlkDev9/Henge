@@ -80,8 +80,11 @@ static int tb_touch_count;
 static void *tb_frame;
 static size_t tb_frame_len;
 static int tb_frame_w, tb_frame_h;
+static int tb_frame_fmt; /* 0 the helper's JPEG, 1 the panel's BGR888 rows */
 static unsigned long tb_frame_seq, tb_frame_taken;
 static unsigned tb_frames_logged; /* reset when the device asks for the bar: a boot's own first lines */
+static void (*tb_touch_sink)(void *ctx, int phase, double x, double y);
+static void *tb_touch_sink_ctx;
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -287,10 +290,16 @@ void hv_share_touchbar_touch(int phase, double x, double y) {
         tb_touch_count++;
         pthread_cond_broadcast(&clip_cond);
     }
+    void (*sink)(void *, int, double, double) = tb_touch_sink;
+    void *sink_ctx = tb_touch_sink_ctx;
+    int wanted = touchbar_wanted;
     pthread_mutex_unlock(&clip_mu);
+    /* The emulated panel takes the touch on the spot, so a tap reaches the guest's
+       Touch Bar without waiting for a helper poll. The sink must not take the lock. */
+    if (wanted && sink) sink(sink_ctx, phase, x, y);
 }
 
-void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h) {
+void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt) {
     pthread_mutex_lock(&clip_mu);
     void *copy = NULL;
     if (tb_frame && tb_frame_len && tb_frame_seq != tb_frame_taken) {
@@ -300,11 +309,42 @@ void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h) {
             if (n) *n = tb_frame_len;
             if (w) *w = tb_frame_w;
             if (h) *h = tb_frame_h;
+            if (fmt) *fmt = tb_frame_fmt;
             tb_frame_taken = tb_frame_seq;
         }
     }
     pthread_mutex_unlock(&clip_mu);
     return copy;
+}
+
+/* The emulated panel's finished strip, from host/vm.c: raw BGR888 rows. The
+   device's own store, so the app's polls see it like a helper frame. */
+void hv_share_touchbar_panel_frame(int w, int h, const void *bgr, unsigned long n) {
+    if (w < 1 || h < 1 || w > 8192 || h > 8192 || !bgr || !n || n > (8u << 20)) return;
+    void *copy = malloc(n);
+    if (!copy) return;
+    memcpy(copy, bgr, n);
+    pthread_mutex_lock(&clip_mu);
+    if (!touchbar_wanted) { /* the device stopped asking while the panel drew */
+        free(copy);
+        pthread_mutex_unlock(&clip_mu);
+        return;
+    }
+    free(tb_frame);
+    tb_frame = copy, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 1;
+    tb_frame_seq++;
+    pthread_mutex_unlock(&clip_mu);
+    if (tb_frames_logged < 2) {
+        tb_frames_logged++;
+        fprintf(stderr, "hengevm: touch bar: frame %d x %d, %lu bytes (from the panel)\n", w, h, n);
+    }
+}
+
+void hv_share_touchbar_touch_sink(void (*fn)(void *ctx, int phase, double x, double y), void *ctx) {
+    pthread_mutex_lock(&clip_mu);
+    tb_touch_sink = fn;
+    tb_touch_sink_ctx = ctx;
+    pthread_mutex_unlock(&clip_mu);
 }
 
 /* ---- connections ---- */
@@ -1227,7 +1267,7 @@ static int touchbar_frame_put(Conn *c, Request *r) {
     }
     pthread_mutex_lock(&clip_mu);
     free(tb_frame);
-    tb_frame = body, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h;
+    tb_frame = body, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 0;
     tb_frame_seq++;
     heard_from(r);
     pthread_mutex_unlock(&clip_mu);

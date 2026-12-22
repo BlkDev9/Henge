@@ -156,10 +156,10 @@ int main(void) {
        device makes, handed over by the poll. */
     {
         size_t fn = 0;
-        int fw = 0, fh = 0;
+        int fw = 0, fh = 0, ff = 0;
         char hd[512], *bb = NULL;
         size_t bn = 0;
-        check("touch bar off to start", hv_share_touchbar_on() == 0 && hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        check("touch bar off to start", hv_share_touchbar_on() == 0 && hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff) == NULL);
         hv_share_set_touchbar(1);
         check("touch bar on", hv_share_touchbar_on() == 1);
         check("not ready before the helper answers", hv_share_touchbar_ready() == 0);
@@ -185,14 +185,20 @@ int main(void) {
         free(bb);
         bb = NULL;
         check("frame posted", http("POST", "/.henge/touchbar/frame?w=2170&h=60", NULL, "jpegdata", 8, NULL, 0, NULL, NULL) == 204);
-        void *f = hv_share_take_touchbar_frame(&fn, &fw, &fh);
-        check("frame taken as sent", f && fn == 8 && fw == 2170 && fh == 60 && !memcmp(f, "jpegdata", 8));
+        void *f = hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff);
+        check("frame taken as sent", f && fn == 8 && fw == 2170 && fh == 60 && ff == 0 && !memcmp(f, "jpegdata", 8));
         free(f);
-        check("frame taken once", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        check("frame taken once", hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff) == NULL);
         check("bad frame refused", http("POST", "/.henge/touchbar/frame?w=0&h=60", NULL, "jpeg", 4, NULL, 0, NULL, NULL) == 400);
+        /* The emulated panel's strip: raw BGR888 rows, dropped when the device is off. */
+        uint8_t px[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        hv_share_touchbar_panel_frame(3, 1, px, sizeof px);
+        f = hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff);
+        check("panel frame taken as rows", f && fn == 9 && fw == 3 && fh == 1 && ff == 1 && !memcmp(f, px, 9));
+        free(f);
         hv_share_set_touchbar(0);
         check("touch bar off", hv_share_touchbar_on() == 0 && hv_share_touchbar_ready() == 0);
-        check("frame dropped when off", hv_share_take_touchbar_frame(&fn, &fw, &fh) == NULL);
+        check("frame dropped when off", hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff) == NULL);
         hv_share_touchbar_touch(0, 0.5, 0.5);
         check("touch ignored while off", http("GET", "/.henge/touchbar?since=0", NULL, NULL, 0, hd, sizeof hd, &bb, &bn) == 200 &&
                                               strstr(bb, "\"on\":0") && strstr(bb, "\"touches\":[]"));

@@ -31,6 +31,7 @@
 #include "net_slirp.h"
 #include "sysreg.h"
 #include "native_touch.h"
+#include "share.h" /* the device's ask drives the panel's presence; its touches drive the panel's HID */
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
@@ -150,6 +151,21 @@ const char *hv_vm_reason_name(int r) {
    touchscreen ready: its digitizer contacts need a display UUID that the helper writes
    from inside the guest, while the absolute-pointer face needs nothing at all. */
 static int touch_native, touch_native_tick;
+static int touchbar_on;
+
+/* The emulated panel's finished strip goes to the device's frame store, where the
+   app's polls find it like a helper frame. */
+static void touchbar_frame_out(void *ctx, int w, int h, const unsigned char *bgr, unsigned long n) {
+    (void)ctx;
+    hv_share_touchbar_panel_frame(w, h, bgr, n);
+}
+
+/* A touch on the device's strip rides into the guest as the panel's HID report. */
+static void touchbar_touch_in(void *ctx, int phase, double x, double y) {
+    (void)ctx;
+    if (!board.usb) return;
+    hv_xhci_touchbar_touch(board.usb, phase, (int)(x * (HV_TB_W - 1) + 0.5), (int)(y * (HV_TB_H - 1) + 0.5));
+}
 
 /* Host-side device work on CPU 0's thread each tick. */
 static void board_poll(void) {
@@ -158,6 +174,12 @@ static void board_poll(void) {
     if (board.usb && !(touch_native_tick++ & 15)) {
         int native = hv_native_touch_status() == HV_TOUCH_READY;
         if (native != touch_native) { touch_native = native; hv_xhci_set_native_touch(board.usb, native); }
+        /* The panel is on the bus while the device asks for the strip. */
+        int on = hv_share_touchbar_on();
+        if (on != touchbar_on) {
+            touchbar_on = on;
+            hv_xhci_touchbar_connect(board.usb, on);
+        }
     }
     if (dt_fixup_on) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
@@ -851,10 +873,17 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
     touch_native = 0; /* a new controller starts on the absolute-pointer face */
+    touchbar_on = 0;  /* a new controller starts with the panel off the bus */
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     if (board.usb && board.usb->ts_enabled) {
         HvNativeTouchUSB transport = {board.usb, touch_usb_connect, touch_usb_connected, touch_usb_report, touch_usb_keepalive, touch_usb_mapped};
         hv_native_touch_set_usb(&transport);
+    }
+    if (board.usb && board.usb->tb_enabled) {
+        hv_xhci_touchbar_frame_out(board.usb, touchbar_frame_out, NULL);
+        hv_share_touchbar_touch_sink(touchbar_touch_in, NULL);
+    } else {
+        hv_share_touchbar_touch_sink(NULL, NULL);
     }
     hv_vmapple_reset_cpu(&board);
     hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */

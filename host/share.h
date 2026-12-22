@@ -57,13 +57,22 @@ int hv_share_take_keyboard_focus(void); /* 1, 0, or -1 if none is new: the repor
 /* The Mac's own Touch Bar (Settings › Keyboard, off by default): while the device asks for it,
    the guest helper turns on macOS's built-in Touch Bar simulator, sends the strip's frames here
    and posts the device's touches back into the Mac. The device's side: the switch, the newest
-   frame (JPEG, once, as sent) and a touch (0 down, 1 drag, 2 up; x and y across the strip 0..1). */
+   frame (once, as sent) and a touch (0 down, 1 drag, 2 up; x and y across the strip 0..1). */
 void hv_share_set_touchbar(int on);
 int hv_share_touchbar_on(void);
 /* The Mac's helper has answered the touch bar ask at least once this boot: the guest has the
    Touch Bar simulator running, so the strip will come when the guest's Touch Bar is drawn. */
 int hv_share_touchbar_ready(void);
 void hv_share_touchbar_touch(int phase, double x, double y);
-void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h); /* malloc'd JPEG, or NULL if none is new */
+/* The newest frame, once (malloc'd), or NULL if none is new. fmt: 0 the helper's JPEG,
+   1 the emulated panel's BGR888 rows, w * 3 bytes each, top down. */
+void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt);
+/* The emulated panel's finished strip: the guest's own TouchBarServer drew it into Henge's
+   panel device (host/vm.c forwards). Latest wins; only while the device asks for the strip. */
+void hv_share_touchbar_panel_frame(int w, int h, const void *bgr, unsigned long n);
+/* Where the device's strip touches should go besides the helper's poll: the host registers
+   a sink to feed the panel's HID digitizer. Called under the store's lock, so fn must not
+   take it again. */
+void hv_share_touchbar_touch_sink(void (*fn)(void *ctx, int phase, double x, double y), void *ctx);
 
 #endif

@@ -6,18 +6,18 @@
 #include "pcie.h"
 
 /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
-   INTx) with four USB HID devices: a boot keyboard on port 1, a Magic
+   INTx) with five USB devices: a boot keyboard on port 1, a Magic
    Trackpad 2 on port 2 and an absolute pointer on port 3: what
    Virtualization.framework gives a macOS guest as its "Virtual USB Keyboard",
    plus Apple's multitouch pad, so the guest's own gesture engine sees a real
    trackpad, plus a tablet that puts the pointer where the host's pointer is
-   when the host can't lock it. Port 4 is a deferred touchscreen. Changes come
-   from the host UI on any thread (hv_xhci_key, hv_xhci_touch, hv_xhci_pointer,
-   hv_xhci_touchscreen_report); the CPU thread delivers them
-   (hv_xhci_poll). */
+   when the host can't lock it. Port 4 is a deferred touchscreen; port 5 is the
+   emulated Touch Bar panel. Changes come from the host UI on any thread
+   (hv_xhci_key, hv_xhci_touch, hv_xhci_pointer, hv_xhci_touchscreen_report);
+   the CPU thread delivers them (hv_xhci_poll). */
 #define HV_XHCI_SLOTS 8
-#define HV_XHCI_PORTS 4
-#define HV_XHCI_DEVICES 4
+#define HV_XHCI_PORTS 5
+#define HV_XHCI_DEVICES 5
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -40,6 +40,16 @@
 #define HV_PT_CONTACTS 10
 #define HV_PT_UNITS 32767
 #define HV_PT_REPORT_LEN (4 + 6 * HV_PT_CONTACTS) /* report ID 0x0d */
+/* Port 5: the emulated Touch Bar panel. Interface 1 is the DFR display: the
+   packet protocol DFRDisplay.framework speaks to the real iBridge panel
+   (docs/touchbar-dfr.md). The strip's size is the real panel's. */
+#define HV_TB_W 2170
+#define HV_TB_H 60
+#define HV_TB_FB_BYTES (HV_TB_W * HV_TB_H * 3)          /* BGR888 rows */
+#define HV_TB_PKT_MAX (HV_TB_FB_BYTES + 65536)          /* one fb request fits */
+#define HV_TB_IN_PKTS 8                                 /* bulk-in replies waiting */
+#define HV_TB_IN_PKT_MAX 256                            /* GINF reply 65, UDCL 40 */
+#define HV_TB_TOUCHES 16                                /* HID touch reports waiting */
 /* What the guest sees on port 2's pointer device. */
 enum { HV_XHCI_POINTER_TRACKPAD = 0, HV_XHCI_POINTER_TOUCHSCREEN = 1 };
 
@@ -68,8 +78,11 @@ typedef struct HvXhci {
     /* device slots: -1 until the device on the slot's port is addressed */
     int slot_used[HV_XHCI_SLOTS + 1];
     struct HvXhciSlot {
-        int dev;         /* 0 keyboard, 1 trackpad, 2 pointer, 3 experimental touchscreen, -1 none */
+        int dev;         /* 0 keyboard, 1 trackpad, 2 pointer, 3 experimental touchscreen,
+                            4 the Touch Bar panel, -1 none */
         int configured;
+        int db_dci;      /* the last doorbell's endpoint: the panel's bulk out is processed
+                            once per ring of its own, not on every other doorbell */
         HvXhciRing ep[HV_XHCI_EPS];
         int ep_running[HV_XHCI_EPS];
     } slots[HV_XHCI_SLOTS + 1];
@@ -122,6 +135,25 @@ typedef struct HvXhci {
        the guest has yet to be told. Only the latest place matters, so there is no queue. */
     uint8_t ptr_report[5]; /* buttons (none: clicks go by the virtio mouse), X, Y (little-endian) */
     int ptr_pending;
+    /* Port 5, the emulated Touch Bar panel. The host attaches it when the device
+       wants the strip (hv_share_set_touchbar); the guest's own TouchBarServer
+       then drives it like the real iBridge panel and the frames go to the app. */
+    int tb_enabled;
+    int tb_connected, tb_wanted, tb_connection_pending;
+    uint8_t tb_pkt[HV_TB_PKT_MAX]; /* the bulk-out request being received */
+    unsigned tb_pkt_len;
+    uint8_t tb_in[HV_TB_IN_PKTS][HV_TB_IN_PKT_MAX]; /* bulk-in replies waiting */
+    unsigned tb_in_len[HV_TB_IN_PKTS];
+    uint32_t tb_rhead, tb_rtail;
+    uint8_t tb_fb[HV_TB_FB_BYTES]; /* the composed strip, BGR888 rows */
+    int tb_fb_w, tb_fb_h;
+    int tb_ginf_logged;          /* the log's one line that the panel was asked for its shape */
+    uint64_t tb_delivered;       /* HID touch reports handed to the guest, capped log */
+    uint8_t tb_touch_reports[HV_TB_TOUCHES][HV_TS_REPORT_LEN];
+    uint32_t tb_touch_rhead, tb_touch_rtail;
+    /* Where finished frames go (set by the host): the app's strip store. */
+    void (*tb_frame_out)(void *ctx, int w, int h, const uint8_t *bgr, unsigned long n);
+    void *tb_frame_ctx;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
@@ -171,6 +203,16 @@ void hv_xhci_pointer(HvXhci *x, int px, int py);
    screen are what put it there. Returns 1 when touch screen mode took the notch (0 in
    trackpad mode or with no notch, where the caller keeps the virtio mouse's). */
 int hv_xhci_scroll_at(HvXhci *x, int px, int py, int dy);
+/* Any thread: the emulated Touch Bar panel's presence follows the device's ask.
+   The CPU thread publishes the port change. */
+int hv_xhci_touchbar_connect(HvXhci *x, int connected);
+/* Any thread: a touch on the device's strip (phase 0 down, 1 move, 2 up; x along
+   the strip 0..HV_TB_W-1, y across it 0..HV_TB_H-1) as the panel's HID report. */
+void hv_xhci_touchbar_touch(HvXhci *x, int phase, int px, int py);
+/* Where finished frames go (host thread): w, h in pixels, then BGR888 rows. */
+void hv_xhci_touchbar_frame_out(HvXhci *x,
+                                void (*fn)(void *ctx, int w, int h, const uint8_t *bgr, unsigned long n),
+                                void *ctx);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
 

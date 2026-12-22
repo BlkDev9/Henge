@@ -237,18 +237,66 @@ static const uint8_t ts_config_desc[34] = {
 };
 static const char *const ts_strings[] = {NULL, "Henge", "Henge touchscreen", "HengeTouch1"};
 
+/* Port 5: an iBridge-shaped composite device whose second interface is the DFR
+   display (vendor class 0x10, one bulk out and one bulk in). macOS's
+   TouchBarServer, through DFRDisplay.framework, matches the interface by class,
+   asks it for its shape (GINF) and draws the real Touch Bar strip into it with
+   framebuffer requests -- the protocol the real panel speaks, as the Linux and
+   Windows drivers of that panel record it (docs/touchbar-dfr.md). The first
+   interface is the HID digitizer the strip's touches arrive through. */
+
+static const uint8_t tb_touch_report_desc[] = {
+    0x05, 0x0d, 0x09, 4, 0xa1, 1, 0x85, 1,
+    /* Two finger collections, X along the strip and Y across it, in pixels. */
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+    0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
+    0x75, 6, 0x95, 1, 0x81, 3,
+    0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00, /* X: 0..2169 */
+    0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,          /* Y: 0..59 */
+    0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+    0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
+    0x75, 6, 0x95, 1, 0x81, 3,
+    0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00,
+    0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,
+    0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
+    0x05, 0x0d, 0x09, 0x54, 0x15, 0, 0x25, 2, 0x75, 8, 0x95, 1, 0x81, 2, /* contact count */
+    0x85, 2, 0x09, 0x55, 0x75, 8, 0x95, 1, 0xb1, 2,                     /* scan time feature */
+    0xc0,
+};
+static const uint8_t tb_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64, /* USB 2.0; misc composite: one driver per interface */
+    0xac, 0x05, 0x02, 0x83,              /* Apple, the T2 iBridge's product ID */
+    0x00, 0x01, 1, 2, 3, 1,
+};
+static const uint8_t tb_config_desc[] = {
+    9, 2, 57, 0, 2, 1, 0, 0x80, 50,      /* two interfaces, bus powered */
+    9, 4, 0, 0, 1, 3, 0, 0, 0,           /* interface 0: HID, no boot protocol */
+    9, 0x21, 0x11, 1, 0, 1, 0x22,
+    sizeof tb_touch_report_desc & 0xff, sizeof tb_touch_report_desc >> 8,
+    7, 5, 0x81, 3, HV_TS_REPORT_LEN, 0, 4, /* EP1 IN, interrupt, 32 bytes, every 4 ms */
+    9, 4, 1, 0, 2, 0x10, 0, 0, 0,        /* interface 1: the DFR display, class 0x10 */
+    7, 5, 0x02, 2, 0x00, 0x02, 0,        /* EP2 OUT, bulk, 512 */
+    7, 5, 0x82, 2, 0x00, 0x02, 0,        /* EP2 IN, bulk, 512 */
+};
+static const char *const tb_strings[] = {NULL, "Apple Inc.", "Touch Bar Display", "HengeVM"};
+
 struct HvXhciDev {
     const char *const *strings;
     const uint8_t *device_desc;
     const uint8_t *config_desc;
     const uint8_t *report_desc;
     unsigned report_desc_len;
+    unsigned config_desc_len;
 };
-static const struct HvXhciDev kbd_dev = {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc};
-static const struct HvXhciDev trackpad_dev = {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc};
-static const struct HvXhciDev pointer_dev = {ptr_strings, ptr_device_desc, ptr_config_desc, ptr_report_desc, sizeof ptr_report_desc};
-static const struct HvXhciDev port4_ts_dev = {ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc};
-static const struct HvXhciDev port2_ts_dev = {pt_strings, pt_device_desc, pt_config_desc, pt_report_desc, sizeof pt_report_desc};
+static const struct HvXhciDev kbd_dev = {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc, sizeof kbd_config_desc};
+static const struct HvXhciDev trackpad_dev = {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc, sizeof tp_config_desc};
+static const struct HvXhciDev pointer_dev = {ptr_strings, ptr_device_desc, ptr_config_desc, ptr_report_desc, sizeof ptr_report_desc, sizeof ptr_config_desc};
+static const struct HvXhciDev port4_ts_dev = {ts_strings, ts_device_desc, ts_config_desc, ts_report_desc, sizeof ts_report_desc, sizeof ts_config_desc};
+static const struct HvXhciDev port2_ts_dev = {pt_strings, pt_device_desc, pt_config_desc, pt_report_desc, sizeof pt_report_desc, sizeof pt_config_desc};
+static const struct HvXhciDev tb_dev = {tb_strings, tb_device_desc, tb_config_desc, tb_touch_report_desc, sizeof tb_touch_report_desc, sizeof tb_config_desc};
 /* A HID report descriptor comes back through endpoint 0 in one transfer and macOS asks
    for all of it: the port-2 digitizer's is 677 bytes. The reply buffer used to be 512,
    so the guest received a short packet with the descriptor cut mid-collection, and a HID
@@ -262,6 +310,7 @@ static const struct HvXhciDev *device(HvXhci *x, int dev) {
     if (dev == 0) return &kbd_dev;
     if (dev == 1) return x && x->pointer_mode == HV_XHCI_POINTER_TOUCHSCREEN ? &port2_ts_dev : &trackpad_dev;
     if (dev == 2) return &pointer_dev;
+    if (dev == 4) return &tb_dev;
     return &port4_ts_dev;
 }
 
@@ -445,6 +494,202 @@ static void tp_select(HvXhci *x, int reg) {
     x->tp_f1_len = 5;
 }
 
+/* ---- port 5: the Touch Bar panel's packet protocol ---- */
+
+/* The protocol's frames, little-endian, as the Linux and Windows drivers of the real
+   panel record them (docs/touchbar-dfr.md). Request header: u16 2, u16 kind (0x1512 a
+   simple command, 0x12 a framebuffer request), u32, u32, u32 size (the payload after
+   the header). Response header: 16 bytes, then u32 msg. */
+#define TB_MSG_GINF 0x47494e46u /* Get INFormation */
+#define TB_MSG_REDY 0x52454459u /* host Readiness */
+#define TB_MSG_CLRD 0x434c5244u /* CLear Display */
+#define TB_MSG_UDCL 0x5544434cu /* UpDate Complete */
+#define TB_MSG_SBTN 0x4e544253u /* Set BroTness (brightness) */
+#define TB_MSG_WDSP 0x57445350u /* White DiSPlay */
+#define TB_MSG_STAT 0x53544154u /* STATs */
+
+/* The panel's own GINF reply: shape and pixel layout, 65 bytes. */
+static void tb_ginf_reply(uint8_t *r) {
+    memset(r, 0, 65);
+    memcpy(r + 16, &(uint32_t){TB_MSG_GINF}, 4);   /* the response header's msg */
+    memcpy(r + 32, &(uint32_t){HV_TB_W}, 4);       /* width */
+    memcpy(r + 36, &(uint32_t){HV_TB_H}, 4);       /* height */
+    r[40] = 24;                                    /* bits per pixel */
+    memcpy(r + 41, &(uint32_t){HV_TB_W * 3}, 4);   /* bytes per row */
+    memcpy(r + 45, &(uint32_t){0}, 4);             /* orientation */
+    memcpy(r + 49, &(uint32_t){0}, 4);             /* bitmap info */
+    memcpy(r + 53, &(uint32_t){0x52474241}, 4);    /* 'ABGR', the panel's fourcc */
+    memcpy(r + 57, &(uint32_t){0x40200000}, 4);    /* width inches: 2.5 (the real strip's) */
+    memcpy(r + 61, &(uint32_t){0x3d8d4fdf}, 4);    /* height inches: 0.069 */
+}
+
+/* The framebuffer request's ack: the header plus the request's timestamp, 40 bytes. */
+static void tb_udcl_reply(uint8_t *r, uint64_t timestamp) {
+    memset(r, 0, 40);
+    memcpy(r + 16, &(uint32_t){TB_MSG_UDCL}, 4);
+    memcpy(r + 32, &timestamp, 8);
+}
+
+static void tb_queue_in(HvXhci *x, const void *pkt, unsigned len) {
+    if (x->tb_rtail - x->tb_rhead >= HV_TB_IN_PKTS) { /* full: the oldest reply is stale */
+        x->tb_rhead = x->tb_rtail = 0;
+    }
+    unsigned at = x->tb_rtail++ % HV_TB_IN_PKTS;
+    memcpy(x->tb_in[at], pkt, len);
+    x->tb_in_len[at] = len;
+    if (x->tb_delivered < 4)
+        fprintf(stderr, "hengevm: xhci: touch bar: reply %u bytes queued (%u waiting)\n", len, x->tb_rtail - x->tb_rhead);
+}
+
+/* One framebuffer request has arrived whole: blit its frames into the strip and
+   hand the strip to the host. Returns 1 if a frame went out. */
+static int tb_draw_request(HvXhci *x) {
+    const uint8_t *p = x->tb_pkt;
+    unsigned total = 16 + (unsigned)(p[12] | p[13] << 8 | p[14] << 16 | p[15] << 24);
+    if (total > x->tb_pkt_len || total < 48 + 80) return 0;
+    const uint8_t *footer = p + total - 80;
+    uint64_t timestamp;
+    memcpy(&timestamp, footer + 44, 8);
+    unsigned off = 48; /* the header, the u16, the msg id and the 29 bytes */
+    unsigned end = total - 80;
+    int drew = 0;
+    while (off + 12 <= end) {
+        unsigned fx = p[off] | p[off + 1] << 8, fy = p[off + 2] | p[off + 3] << 8;
+        unsigned fw = p[off + 4] | p[off + 5] << 8, fh = p[off + 6] | p[off + 7] << 8;
+        unsigned bs = p[off + 8] | p[off + 9] << 8 | p[off + 10] << 16 | p[off + 11] << 24;
+        if (!fw || !fh || fw > HV_TB_W || fh > HV_TB_H || bs != fw * fh * 3 || off + 12 + bs > end) break;
+        const uint8_t *src = p + off + 12;
+        for (unsigned j = 0; j < fh; j++) {
+            unsigned y = fy + j;
+            if (y >= HV_TB_H) break;
+            unsigned w = fw, x0 = fx;
+            if (x0 + w > HV_TB_W) w = HV_TB_W - x0;
+            memcpy(x->tb_fb + (y * HV_TB_W + x0) * 3, src + j * fw * 3, w * 3);
+        }
+        drew = 1;
+        off += 12 + bs;
+    }
+    uint8_t ack[40];
+    tb_udcl_reply(ack, timestamp);
+    tb_queue_in(x, ack, sizeof ack);
+    if (drew && x->tb_frame_out) {
+        x->tb_frame_out(x->tb_frame_ctx, HV_TB_W, HV_TB_H, x->tb_fb, HV_TB_FB_BYTES);
+    }
+    return drew;
+}
+
+/* A whole request is in tb_pkt: answer it. */
+static void tb_parse(HvXhci *x) {
+    const uint8_t *p = x->tb_pkt;
+    if (x->tb_pkt_len < 20) return;
+    unsigned kind = p[2] | p[3] << 8;
+    unsigned total = 16 + (unsigned)(p[12] | p[13] << 8 | p[14] << 16 | p[15] << 24);
+    if (total > HV_TB_PKT_MAX) { /* nonsense: drop and start over */
+        x->tb_pkt_len = 0;
+        return;
+    }
+    if (x->tb_pkt_len < total) return; /* still arriving */
+    unsigned msg = p[16] | p[17] << 8 | p[18] << 16 | p[19] << 24;
+    if (kind == 0x1512) {
+        switch (msg) {
+        case TB_MSG_GINF: {
+            uint8_t r[65];
+            tb_ginf_reply(r);
+            tb_queue_in(x, r, sizeof r);
+            if (!x->tb_ginf_logged++) {
+                fprintf(stderr, "hengevm: touch bar: the Mac asked the panel for its shape (%d x %d)\n", HV_TB_W, HV_TB_H);
+            }
+            break;
+        }
+        case TB_MSG_REDY:
+            break;
+        case TB_MSG_CLRD:
+            memset(x->tb_fb, 0, sizeof x->tb_fb);
+            if (x->tb_frame_out) x->tb_frame_out(x->tb_frame_ctx, HV_TB_W, HV_TB_H, x->tb_fb, HV_TB_FB_BYTES);
+            break;
+        case TB_MSG_SBTN:
+        case TB_MSG_WDSP:
+            break;
+        default:
+            fprintf(stderr, "hengevm: touch bar: the Mac sent the panel command %08x\n", msg);
+            break;
+        }
+    } else if (kind == 0x12) {
+        tb_draw_request(x);
+    } else {
+        fprintf(stderr, "hengevm: touch bar: the Mac sent the panel packet kind %04x\n", kind);
+    }
+    x->tb_pkt_len = 0;
+}
+
+/* The panel's endpoints: bulk out (dci 4) takes the Mac's packets, bulk in
+   (dci 5) answers, the HID digitizer (dci 3) carries the strip's touches. */
+static void run_tb(HvXhci *x, int slot) {
+    struct HvXhciSlot *s = &x->slots[slot];
+    int out_rung = s->db_dci == 4; /* only the bulk-out's own doorbell brings new requests */
+    s->db_dci = 0;
+    pthread_mutex_lock(&x->mu);
+    if (out_rung && s->ep_running[4]) { /* bulk out: accumulate the request */
+        HvXhciRing *r = &s->ep[4];
+        uint32_t trb[4];
+        uint64_t at;
+        while (ring_peek(x, r, trb, &at)) {
+            int type = (trb[3] >> 10) & 0x3f;
+            ring_advance(r);
+            if (type != TRB_NORMAL) continue;
+            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+            uint32_t want = trb[2] & 0x1ffff;
+            unsigned space = (unsigned)(HV_TB_PKT_MAX - x->tb_pkt_len);
+            uint32_t n = want < space ? want : space;
+            if (n) rd(x, buf, x->tb_pkt + x->tb_pkt_len, n);
+            x->tb_pkt_len += n;
+            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, 4);
+            tb_parse(x);
+            if (n < want) break; /* the request did not fit: the rest is dropped */
+        }
+    }
+    if (s->ep_running[5]) { /* bulk in: the answers */
+        HvXhciRing *r = &s->ep[5];
+        uint32_t trb[4];
+        uint64_t at;
+        while (x->tb_rhead != x->tb_rtail && ring_peek(x, r, trb, &at)) {
+            int type = (trb[3] >> 10) & 0x3f;
+            ring_advance(r);
+            if (type != TRB_NORMAL) continue;
+            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+            uint32_t want = trb[2] & 0x1ffff;
+            unsigned len = x->tb_in_len[x->tb_rhead % HV_TB_IN_PKTS];
+            const uint8_t *pkt = x->tb_in[x->tb_rhead % HV_TB_IN_PKTS];
+            uint32_t n = want < len ? want : len;
+            wr(x, buf, pkt, n);
+            x->tb_rhead++;
+            if (x->tb_delivered < 4)
+                fprintf(stderr, "hengevm: xhci: touch bar: reply %u bytes delivered (%u left)\n", n, x->tb_rtail - x->tb_rhead);
+            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, 5);
+        }
+    }
+    if (s->ep_running[3]) { /* HID in: the strip's touches */
+        HvXhciRing *r = &s->ep[3];
+        uint32_t trb[4];
+        uint64_t at;
+        while (x->tb_touch_rhead != x->tb_touch_rtail && ring_peek(x, r, trb, &at)) {
+            ring_advance(r);
+            if (((trb[3] >> 10) & 0x3f) != TRB_NORMAL) continue;
+            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+            uint32_t want = trb[2] & 0x1ffff;
+            const uint8_t *report = x->tb_touch_reports[x->tb_touch_rhead % HV_TB_TOUCHES];
+            uint32_t n = want < HV_TS_REPORT_LEN ? want : HV_TS_REPORT_LEN;
+            wr(x, buf, report, n);
+            x->tb_touch_rhead++;
+            x->tb_delivered++;
+            if (x->tb_delivered <= 8)
+                fprintf(stderr, "hengevm: xhci: touch bar: %u bytes of touch delivered (%llu)\n", n, (unsigned long long)x->tb_delivered);
+            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, 3);
+        }
+    }
+    pthread_mutex_unlock(&x->mu);
+}
+
 /* Answer a SETUP on endpoint 0. Returns the reply length (data to send for IN
    requests), or -1 to stall. */
 static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, int max) {
@@ -463,13 +708,16 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
     if (x->slots[slot].dev == 3 && x->ts_reqs++ < 32)
         fprintf(stderr, "hengevm: xhci: touchscreen request %02x %02x value %04x len %u\n",
                 type, req, value, setup[6] | setup[7] << 8);
+    if (x->slots[slot].dev == 4 && x->ts_reqs++ < 60)
+        fprintf(stderr, "hengevm: xhci: touch bar: request %02x %02x value %04x index %04x len %u\n",
+                type, req, value, setup[4] | setup[5] << 8, setup[6] | setup[7] << 8);
     const uint8_t *src = NULL;
     int len = 0;
     uint8_t tmp[HV_TP_REPORT_LEN + 8];
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
         uint8_t dt = value >> 8, idx = value & 0xff;
         if (dt == 1) src = d->device_desc, len = 18;
-        else if (dt == 2) src = d->config_desc, len = 34;
+        else if (dt == 2) src = d->config_desc, len = (int)d->config_desc_len;
         else if (dt == 3) {
             if (idx == 0) {
                 tmp[0] = 4, tmp[1] = 3, tmp[2] = 0x09, tmp[3] = 0x04; /* English (US) */
@@ -538,6 +786,16 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
                 pthread_mutex_unlock(&x->mu);
                 src = tmp; len = HV_TS_REPORT_LEN;
             } else return -1;
+        } else if (x->slots[slot].dev == 4) {
+            if (value == 0x0302) { /* feature: contact count maximum */
+                tmp[0] = 2; tmp[1] = 2;
+                src = tmp; len = 2;
+            } else if (value == 0x0101) { /* input: the strip's touch state */
+                pthread_mutex_lock(&x->mu);
+                memcpy(tmp, x->tb_touch_reports[(x->tb_touch_rtail - 1) % HV_TB_TOUCHES], HV_TS_REPORT_LEN);
+                pthread_mutex_unlock(&x->mu);
+                src = tmp; len = HV_TS_REPORT_LEN;
+            } else return -1;
         } else {
             int rtype = value >> 8, rid = value & 0xff;
             if (rtype == 3) { /* feature: the sensor-configuration registers */
@@ -574,10 +832,13 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
         src = tmp, len = 1;
     } else if ((type & 0x60) == 0x20 || (type == 0x00 && (req == 1 || req == 3)) || (type == 0x01 && req == 11) ||
                (type == 0x02 && (req == 1 || req == 3)) ||
-               ((type & 0x60) == 0x40 && x->slots[slot].dev == 1)) {
+               ((type & 0x60) == 0x40 && x->slots[slot].dev == 1) ||
+               (x->slots[slot].dev == 4 && ((type & 0x60) == 0x20 || (type & 0x60) == 0x40))) {
         /* SET_IDLE, SET_PROTOCOL, SET_REPORT (the trackpad's multitouch switch and friends): accepted.
            Vendor requests to the trackpad too: stalling one may be what stops the guest's
-           driver handshake cold, and we cannot tell what it wants yet. */
+           driver handshake cold, and we cannot tell what it wants yet. Class and vendor
+           requests to the panel likewise: DFRDisplay's handshake with the real panel is
+           not all on the bulk pipes. */
         return 0;
     } else {
         if (x->m->log) fprintf(stderr, "hengevm: xhci: unhandled request %02x %02x value %04x (slot %d, device %d)\n",
@@ -661,6 +922,7 @@ static void run_ep0(HvXhci *x, int slot) {
 /* Give the device's waiting reports to the interrupt IN endpoint's posted transfers. */
 static void run_ep_in(HvXhci *x, int slot) {
     struct HvXhciSlot *s = &x->slots[slot];
+    if (s->dev == 4) { run_tb(x, slot); return; } /* the panel has several endpoints at once */
     int dci = -1;
     for (int d = 2; d < HV_XHCI_EPS; d++) if (s->ep_running[d]) { dci = d; break; }
     if (s->dev < 0 || dci < 0) return;
@@ -759,7 +1021,7 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     rd(x, input + 64, ep0, 32);
     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
     int dev = port - 1;
-    if (dev < 0 || dev >= HV_XHCI_DEVICES || (dev == 3 && !x->ts_enabled)) return CC_TRB_ERROR;
+    if (dev < 0 || dev >= HV_XHCI_DEVICES || (dev == 3 && !x->ts_enabled) || (dev == 4 && !x->tb_enabled)) return CC_TRB_ERROR;
     x->slots[slot].dev = dev;
     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
     memcpy(slot_ctx + 12, &dw3, 4);
@@ -904,11 +1166,12 @@ static void run_commands(HvXhci *x) {
 
 /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
    Magic Trackpad 2 is; port 3 is the full-speed pointer; port 4 is the optional
-   high-speed touchscreen. */
+   high-speed touchscreen; port 5 is the Touch Bar panel, high speed for its bulk
+   pipes, present while the device wants the strip. */
 static void port_connect(HvXhci *x) {
     for (int p = 0; p < HV_XHCI_PORTS; p++) {
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
-        if (p == 3 && !x->ts_connected) x->portsc[p] = PORT_PP;
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 || p == 4 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        if ((p == 3 && !x->ts_connected) || (p == 4 && !x->tb_connected)) x->portsc[p] = PORT_PP;
         else port_event(x, p);
     }
 }
@@ -968,8 +1231,14 @@ static void reset(HvXhci *x) {
     x->pt_last_x = x->pt_last_y = HV_PT_UNITS / 2; /* a lift before any finger must not aim at a corner */
     memset(x->ptr_report, 0, sizeof x->ptr_report);
     x->ptr_pending = 0;
+    /* The Touch Bar panel keeps its state across a controller reset: the guest's
+       re-enumeration finds the same strip and the same answers. */
+    x->tb_pkt_len = 0;
+    x->tb_rhead = x->tb_rtail = 0;
+    x->tb_touch_rhead = x->tb_touch_rtail = 0;
+    x->tb_delivered = 0;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 || p == 4 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     x->ts_rhead = x->ts_rtail = x->ts_reqs = 0;
     x->ts_delivered = 0;
     x->ts_deadline_ns = 0;
@@ -980,7 +1249,7 @@ static void reset(HvXhci *x) {
     memset(x->ts_state, 0, sizeof x->ts_state); x->ts_state[0] = 1;
     memset(x->ts_device_state, 0, sizeof x->ts_device_state); x->ts_device_state[0] = 1;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = p == 3 && !x->ts_connected ? PORT_PP :
+        x->portsc[p] = (p == 3 && !x->ts_connected) || (p == 4 && !x->tb_connected) ? PORT_PP :
             PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
 }
@@ -996,7 +1265,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     if (off < CAPLENGTH) {
         const uint32_t cap[8] = {
             CAPLENGTH | 0x0100u << 16,                           /* CAPLENGTH, HCIVERSION 1.0 */
-            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)(x->ts_enabled ? 4 : 3) << 24, /* slots, interrupters, ports */
+            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)(x->ts_enabled || x->tb_enabled ? 5 : 3) << 24, /* slots, interrupters, ports */
             1u << 4,                                             /* ERST max 2 segments */
             0,
             1u | (uint32_t)(XECP / 4) << 16,                     /* 64-bit addressing, extended caps */
@@ -1009,7 +1278,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
         v >>= 8 * (off & 3);
     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
-        const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | (uint32_t)(x->ts_enabled ? 4 : 3) << 8, 0};
+        const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | (uint32_t)(x->ts_enabled || x->tb_enabled ? 5 : 3) << 8, 0};
         uint32_t i = (uint32_t)(off - XECP) / 4;
         v = ext[i];
         if (size == 8 && i + 1 < 4) v |= (uint64_t)ext[i + 1] << 32;
@@ -1146,7 +1415,10 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             if (state != 1) set_ep_state(x, slot, dci, 1);
             x->slots[slot].ep_running[dci] = 1;
             if (dci == 1) run_ep0(x, slot);
-            else run_ep_in(x, slot);
+            else {
+                x->slots[slot].db_dci = dci; /* what was rung decides what runs */
+                run_ep_in(x, slot);
+            }
         }
     }
 }
@@ -1604,6 +1876,15 @@ void hv_xhci_poll(HvXhci *x) {
         }
     }
     int mapped = x->ts_mapped;
+    /* The panel's presence follows the device's ask; no contacts to land first. */
+    int tb_changed = 0;
+    if (x->tb_connection_pending) {
+        x->tb_connection_pending = 0;
+        if (x->tb_connected != x->tb_wanted) {
+            x->tb_connected = x->tb_wanted;
+            tb_changed = 1;
+        }
+    }
     pthread_mutex_unlock(&x->mu);
     if (changed) {
         x->portsc[3] = PORT_PP | PORT_CSC;
@@ -1614,6 +1895,24 @@ void hv_xhci_poll(HvXhci *x) {
             memset(x->slots[slot].ep_running, 0, sizeof x->slots[slot].ep_running);
         }
         port_event(x, 3);
+    }
+    if (tb_changed) {
+        x->portsc[4] = PORT_PP | PORT_CSC;
+        if (x->tb_connected)
+            x->portsc[4] |= PORT_CCS | SPEED_HIGH << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        else for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+            if (x->slots[slot].dev != 4) continue;
+            memset(x->slots[slot].ep_running, 0, sizeof x->slots[slot].ep_running);
+        }
+        if (!x->tb_connected) { /* detach: drop the request being received */
+            pthread_mutex_lock(&x->mu);
+            x->tb_pkt_len = 0;
+            x->tb_rhead = x->tb_rtail = 0;
+            x->tb_touch_rhead = x->tb_touch_rtail = 0;
+            pthread_mutex_unlock(&x->mu);
+        }
+        fprintf(stderr, "hengevm: touch bar: the panel is %s\n", x->tb_connected ? "on the bus" : "off the bus");
+        port_event(x, 4);
     }
     if (mapped && x->ts_ep0_waiting) {
         for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
@@ -1635,6 +1934,11 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
        Research runs can still request immediate attachment explicitly. */
     x->ts_unmanaged = touchscreen && !strcmp(touchscreen, "1") && !getenv("HV_USB_TOUCHSCREEN_DELAYED");
     x->ts_connected = x->ts_wanted = x->ts_unmanaged;
+    /* The panel's presence follows the device's ask, so it starts off. */
+    const char *touchbar = getenv("HV_USB_TOUCHBAR");
+    x->tb_enabled = !touchbar || strcmp(touchbar, "0");
+    x->tb_fb_w = HV_TB_W;
+    x->tb_fb_h = HV_TB_H;
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);
@@ -1679,5 +1983,55 @@ void hv_xhci_set_native_touch(HvXhci *x, int native) {
         x->native_touch = native;
         x->tp_rhead = x->tp_rtail = 0;
     }
+    pthread_mutex_unlock(&x->mu);
+}
+
+/* ---- port 5: the Touch Bar panel ---- */
+
+int hv_xhci_touchbar_connect(HvXhci *x, int connected) {
+    if (!x || !x->tb_enabled || (connected != 0 && connected != 1)) return 0;
+    pthread_mutex_lock(&x->mu);
+    if (x->tb_wanted != connected) {
+        x->tb_wanted = connected;
+        x->tb_connection_pending = 1;
+    }
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return 1;
+}
+
+void hv_xhci_touchbar_touch(HvXhci *x, int phase, int px, int py) {
+    if (!x || phase < 0 || phase > 2) return;
+    if (px < 0) px = 0;
+    if (px > HV_TB_W - 1) px = HV_TB_W - 1;
+    if (py < 0) py = 0;
+    if (py > HV_TB_H - 1) py = HV_TB_H - 1;
+    pthread_mutex_lock(&x->mu);
+    /* One contact: the strip is a row; report ID 1, one finger collection used. */
+    uint8_t report[HV_TS_REPORT_LEN] = {0};
+    report[0] = 1;
+    if (phase != 2) {
+        uint8_t *b = report + 2;
+        b[0] = phase == 0 ? 3 : 3;      /* tip down, in range */
+        b[1] = 1;                        /* contact id */
+        b[2] = (uint8_t)(px & 0xff);
+        b[3] = (uint8_t)((px >> 8) & 0xff);
+        b[4] = (uint8_t)(py & 0xff);
+        b[5] = (uint8_t)((py >> 8) & 0xff);
+    }
+    report[HV_TS_REPORT_LEN - 1] = phase == 2 ? 0 : 1; /* contact count */
+    if (x->tb_touch_rtail - x->tb_touch_rhead < HV_TB_TOUCHES)
+        memcpy(x->tb_touch_reports[x->tb_touch_rtail++ % HV_TB_TOUCHES], report, HV_TS_REPORT_LEN);
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
+void hv_xhci_touchbar_frame_out(HvXhci *x,
+                                void (*fn)(void *ctx, int w, int h, const uint8_t *bgr, unsigned long n),
+                                void *ctx) {
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    x->tb_frame_out = fn;
+    x->tb_frame_ctx = ctx;
     pthread_mutex_unlock(&x->mu);
 }

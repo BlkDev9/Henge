@@ -471,6 +471,14 @@ test-usb-touchscreen: $(B)/test_usb_touchscreen
 	./$(B)/test_usb_touchscreen
 .PHONY: test-usb-touchscreen
 
+# The emulated Touch Bar panel: its USB handshake and the strip's pixels.
+$(B)/test_usb_touchbar: tests/test_usb_touchbar.c $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
+
+test-usb-touchbar: $(B)/test_usb_touchbar
+	./$(B)/test_usb_touchbar
+.PHONY: test-usb-touchbar
+
 # Physical keyboard shortcut mapping and focus-loss cleanup, without an iOS device.
 $(B)/test_hardware_shortcuts: ios/Henge/HardwareShortcutMapper.swift tests/test_hardware_shortcuts.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@

@@ -69,16 +69,19 @@ int main(void) {
     /* Three ports without the optional touchscreen (keyboard, port 2, the absolute
        pointer), four with it. The assertion here said two until the fork's absolute
        pointer took port 3 and the touchscreen moved to port 4. */
-    assert((off->pci.bar_read(&off->pci, 0, 4, 4) >> 24) == 3);
-    assert(((off->pci.bar_read(&off->pci, 0, 0x808, 4) >> 8) & 255) == 3);
+    /* Three ports always (keyboard, port 2, the absolute pointer), the touchscreen on
+       port 4 and the Touch Bar panel on port 5; the panel is enabled unless
+       HV_USB_TOUCHBAR=0, so the controller declares five here. */
+    assert((off->pci.bar_read(&off->pci, 0, 4, 4) >> 24) == 5);
+    assert(((off->pci.bar_read(&off->pci, 0, 0x808, 4) >> 8) & 255) == 5);
     uint8_t up[HV_TS_REPORT_LEN] = {1};
     assert(!hv_xhci_touchscreen_report(off, up));
     assert(!hv_xhci_touchscreen_connect(off, 1));
     setenv("HV_USB_TOUCHSCREEN", "1", 1);
     HvXhci *x = hv_xhci_create(&machine, &bus);
     assert(x && x->ts_enabled);
-    assert((x->pci.bar_read(&x->pci, 0, 4, 4) >> 24) == 4); /* the fourth port is the touchscreen */
-    assert(((x->pci.bar_read(&x->pci, 0, 0x808, 4) >> 8) & 255) == 4);
+    assert((x->pci.bar_read(&x->pci, 0, 4, 4) >> 24) == 5); /* port 4 the touchscreen, port 5 the Touch Bar panel */
+    assert(((x->pci.bar_read(&x->pci, 0, 0x808, 4) >> 8) & 255) == 5);
     assert(x->pci.bar_read(&x->pci, 0, 0x470, 4) & 1);
 
     control(x, 0x80, 6, 0x0100, 18);
@@ -153,7 +156,7 @@ int main(void) {
     HvXhci *delayed = hv_xhci_create(&machine, &bus);
     unsetenv("HV_USB_TOUCHSCREEN_DELAYED");
     assert(delayed && delayed->ts_enabled && !delayed->ts_connected);
-    assert((delayed->pci.bar_read(&delayed->pci, 0, 4, 4) >> 24) == 4);
+    assert((delayed->pci.bar_read(&delayed->pci, 0, 4, 4) >> 24) == 5);
     assert(!hv_xhci_touchscreen_report(delayed, up));
     assert(hv_xhci_touchscreen_connect(delayed, 1)); hv_xhci_poll(delayed);
     assert(delayed->pci.bar_read(&delayed->pci, 0, 0x470, 4) & 1);
@@ -260,7 +263,7 @@ int main(void) {
     unsetenv("HV_USB_TOUCHSCREEN");
     HvXhci *normal = hv_xhci_create(&machine, &bus);
     assert(normal && normal->ts_enabled && !normal->ts_connected);
-    assert((normal->pci.bar_read(&normal->pci, 0, 4, 4) >> 24) == 4);
+    assert((normal->pci.bar_read(&normal->pci, 0, 4, 4) >> 24) == 5);
     puts("USB touchscreen: descriptors, transfers, lifts, validation, overflow, reset, hot-plug and watchdog passed");
     return 0;
 }
