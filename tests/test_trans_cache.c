@@ -782,6 +782,68 @@ int main(void) {
         hv_trans_cache_free(&pg);
     }
 
+    /* a turn-over after a load keeps every plan it keeps: a dump groups the blobs by page and VA while
+       the entry table stays in translation order, so compaction must move from the lowest source up
+       (or from a prefix), not in entry order over a blob that has not moved yet. Each plan keeps its
+       own words through repeated turn-overs, and the index names its entry again after each one. */
+    {
+        HvTransCache src, back;
+        enum { TN = 30 };
+        uint64_t tva[TN], tpa[TN];
+        uint32_t mark[TN];
+        CHECK(hv_trans_cache_init(&src, 64, 1 << 16) == 0);
+        src.fingerprint = 41;
+        HvTransCachePlan base = sample_plan();
+        for (int i = 0; i < TN; i++) {
+            int page = (i * 2 + i / 5) % 5, slot = i / 5;   /* five pages, their blocks interleaved */
+            tva[i] = 0xa0000 + (uint64_t)page * 0x4000 + (uint64_t)slot * 0x40;
+            tpa[i] = 0xb0000 + (uint64_t)page * 0x4000 + (uint64_t)slot * 0x40;
+            uint32_t hw[5] = { 0x44000000u + (uint32_t)i, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
+            HvTransCachePlan pp = base;
+            pp.hot = hw;
+            pp.nsite = (uint32_t)(i % 3);
+            HvTransCacheEntry te = { .va = tva[i], .pa = tpa[i], .flags = 1, .ninsns = 13, .hash = (uint64_t)(i + 1) };
+            CHECK(hv_trans_cache_add_plan(&src, &te, &pp) == 0);
+            mark[i] = 0x44000000u + (uint32_t)i;
+        }
+        CHECK(hv_trans_cache_dump(&src, tmp_path()) == 0);
+        hv_trans_cache_free(&src);
+        CHECK(hv_trans_cache_init(&back, 0, 0) == 0);   /* a mapped load: the arena is the file exactly */
+        back.fingerprint = 41;
+        CHECK(hv_trans_cache_load(&back, tmp_path()) == 0);
+        for (size_t i = 0; i < back.count; i++) back.entries[i].used = (i >= 3);   /* the three oldest go first */
+        uint64_t ex_va[16];
+        size_t last_ev = back.evicted;
+        for (int r = 0; r < 12; r++) {
+            uint32_t hw[5] = { 0x55000000u + (uint32_t)r, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
+            HvTransCachePlan pp = base;
+            pp.hot = hw;
+            pp.nsite = (uint32_t)(r % 3);
+            HvTransCacheEntry te = { .va = 0xc0000 + (uint64_t)r * 0x40, .pa = 0xd0000 + (uint64_t)r * 0x40,
+                                     .flags = 1, .ninsns = 13, .hash = 1000 + (uint64_t)r };
+            CHECK(hv_trans_cache_add_plan(&back, &te, &pp) == 0);
+            ex_va[r] = te.va;
+            if (back.evicted == last_ev) continue;
+            last_ev = back.evicted;
+            int bad = 0;
+            for (size_t i = 0; i < back.count; i++) {
+                HvTransCachePlan got;
+                if (hv_trans_cache_plan(&back, i, &got) != 0) { bad++; continue; }
+                uint32_t want = 0;
+                int known = 0;
+                for (int k = 0; k < TN; k++)
+                    if (tva[k] == back.entries[i].va) want = mark[k], known = 1;
+                for (int k = 0; k <= r; k++)
+                    if (ex_va[k] == back.entries[i].va) want = 0x55000000u + (uint32_t)k, known = 1;
+                if (!known || got.nhot != 5 || got.hot[0] != want || got.hot[4] != 0x14000001) bad++;
+                CHECK(hv_trans_cache_find_key(&back, back.entries[i].va, back.entries[i].pa, 1) == (int)i);
+            }
+            CHECK(bad == 0);
+        }
+        CHECK(back.evicted > 0);
+        hv_trans_cache_free(&back);
+    }
+
     /* rec[37] carries "something replayed it" across a boot, so a warm boot's first eviction does not
        throw away what the last one proved worth keeping ... */
     {
