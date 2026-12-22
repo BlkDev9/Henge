@@ -30,22 +30,6 @@ Every change keeps its original author in the git history.
   its checksum is refused by the scanner and shown anyway — the entries that still read, and
   `the bytes and the checksum disagree`.
 
-### The display's largest mode is its own size, so a denser scaling no longer draws past it
-- Picking any scaling denser than the default in macOS 27's Displays settings drew the
-  desktop past the device screen: only its top-left part showed and the rest ran off the
-  edges. The mode list had the selected size first and More Space's 6/5 and 3/2 modes
-  (2304x1296 and 2880x1620 for a 1920x1080 screen) after it, and the guest takes the
-  first mode as its screen's own: a mode larger than it is unexpected, and the guest
-  scaled the bigger frame off the smaller preset. The ladder is descending now — 3/2,
-  6/5, the selected size, 2/3 and 1/2 — so the first mode is the largest offered and
-  nothing is larger than it (`devices/pvg_lite.c`). The selected size stays in the list
-  (third for a 1920x1080 screen), the old driver still reads it alone, and the panel's
-  physical size (mm) is still the selected size's, so the density macOS works out and
-  its HiDPI options stay the ones the app chose. `tests/test_pvg_mapper.c` checks the
-  five modes: the largest first, 6/5 second, the selected size third. Not run against a
-  guest: the next boot's Displays settings should list the three scaled options again,
-  each fitting the device.
-
 ### Native touch: a lag no longer ends the session, and a re-agreement does not replug the touchscreen
 - The ready session lived on three seconds of the companion's reports: Henge's own busy
   moments — a menu, a laggy frame — stalled the transport past it, the session was torn
