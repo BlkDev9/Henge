@@ -6,6 +6,72 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The start's press gives along the finger, and the flight never leaves two previews behind
+- The hero slot's emptiness read the root's zoom flag, passed down as a property: on a
+  lift the hero re-rendered from its own observation of `BootFlight` in the same pass
+  the root's flag propagated, and with the stale flag it kept the picture drawn under
+  the flying copy — two previews at different scales until the root's update landed.
+  The flight's own Mac is the truth about whether a copy holds the picture now, and the
+  flag's plumbing is gone (`ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+- The press's give inward rode only the surrounding transaction, which the settled
+  page's cancelled one stripped — the picture snapped to its giving size instead of
+  scaling along the finger. The bounce's curve is carried on the change itself now,
+  the same ease-out the lift's rise and a close's bounce take
+  (`ios/Henge/HomeView.swift`).
+
+### The spill gives back everything written since its last release, and the save line says what it did
+- The release in `spill_sync` wrote out and gave back (MS_SYNC, MADV_DONTNEED) only the batch that
+  crossed `HV_SPILL_RELEASE_MB` (about 180 KB of the 64 MB), so the pages written before it stayed
+  in the mapping — the log of build 0929f69 reads `phys=5003.7 MiB resident=2484.5 MiB
+  available-before-jetsam=3188.3 MiB` at 1202507 ms — where what its own comment says is given
+  back is whatever has been written since the last release. The range written since then
+  (rel_lo to rel_hi, `HvTransSpill`) is the one msynced and given back now
+  (`core/trans_cache.c`).
+- The save line (every `HV_TRANS_CACHE_SAVE_SEC`, at a backgrounding and at the machine's end)
+  now ends with what the cache has done since the boot — `spill wrote`, `replayed`, `promoted`,
+  `evicted` — so a log with `HV_STATS=0` (the default) still says whether the spill pays: it is
+  what the cache costs once the arena is warm and at 198.1 MB of 256.0 MB, where the recording
+  gate sends every first-time block's plan to the 2 GB spill instead of the arena, and every miss
+  walks the spill's directory twice (`core/machine.c`, `docs/trans-cache.md`).
+- Verified on the build Mac: `make -B build/trans_cache.o build/ios/core/trans_cache.o
+  build/machine.o build/ios/core/machine.o build/test_trans_cache` compiles clean,
+  `build/test_trans_cache` reports 0 failures (its spill tests now run with
+  `HV_SPILL_RELEASE_MB=0`, so the release and the read-back from the file are covered). Not
+  booted in a guest: the next log's `trans cache: wrote ...` line says whether the spill is
+  paying.
+
+### The video decoder's waiting frames grow with the guest's, and a decoder that fails a frame is remade
+- The `0.3.5 (101)` log of 2026-12-22 (`HV_VTDEC_TRACE=1`, 63030 lines) had one 4K HEVC session
+  send 856 frames, ask for 81 buffers, decode 14 and fail 67 with `decoder returned -12909`
+  (`kVTVideoDecoderMalfunctionErr`) — and not one success after the first failure at line 14366.
+  The frames were not failing the decoder: they were never reaching it. A session holds one frame
+  in flight and kept at most 8 behind it, and the guest sends them about ten times faster than it
+  lends output buffers, so 775 of the 856 were answered `kVTVideoDecoderBadDataErr` and dropped
+  before a decode. Frames 181 and 182 are dropped at lines 14224 and 14333, and the first decode
+  after them — the buffer for request 164, line 14355 — is the first `-12909`: a frame missing from
+  the hardware decoder's reference frames leaves every frame that references it failing, and the
+  stream's decoder was never remade, so the other 66 failed the same way on it (`devices/vtdec.h`'s
+  `HV_VTDEC_LATER` was 8; `devices/vtdec_wire.c`'s `answer_dfrm`).
+- The waiting frames are now a queue that grows with the frames that arrive, up to
+  `HV_VTDEC_LATER_BYTES` (32 MB of sample buffers; a sample buffer is kilobytes, a picture is not),
+  so nothing is dropped while the guest takes its time to lend a buffer, and the reference frames
+  stay whole (`devices/vtdec.h`, `devices/vtdec_wire.c`'s `later_room`).
+- A frame the decoder fails is tried once more on a decoder made fresh from the stream's own
+  parameter sets, as a tile was; one that fails it too drops the decoder and leaves the stream
+  waiting for a keyframe, which makes it anew, instead of failing every frame the guest sends on a
+  decoder that cannot go on (`devices/vtdec_decode.c`: `VtStream.broken`, and the retry no longer
+  needs the frame to be a pooled tile's).
+- The same log's 14 frames that did decode are 462 to 438194 bytes of access unit and read
+  82110 of 82123 sampled luma samples lit, so the decode itself was sound and the wallpaper's
+  tiles (84 × 512x512 `444f`) never failed — the frame path is what dropped them.
+- Verified on the build Mac: `make -B build/vtdec.o build/vtdec_wire.o build/vtdec_decode.o
+  build/ios/devices/vtdec.o build/ios/devices/vtdec_wire.o build/ios/devices/vtdec_decode.o
+  build/test_vtdec build/test_devices` compiles clean, `build/test_vtdec` passes (all pass; its
+  hardware round trip is skipped, this Mac's VideoToolbox encoder cannot open, -12903) and
+  `build/test_devices` reports 550 checks, 0 failures. Not booted in a guest: the next log's
+  `vtdec:` lines say whether the 4K frames reach the decoder (no `kVTVideoDecoderBadDataErr` drop
+  of frames sent ahead) and whether any frame fails at all.
+
 ### The Image4 panic was the root's rom insert after iBoot's finalize: the tall menu bar stays, the rom is off unless asked for
 - This boot (`c6342ef395bc`, 22:01) loaded nothing: `trans cache: no file at ... yet; translating
   everything once`. The previous run died at 15 s (its last lines are the JIT attach), before the

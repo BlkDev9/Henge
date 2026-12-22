@@ -106,6 +106,11 @@ typedef struct {
     uint32_t fourcc;              /* the picture format the decoder gives */
     int tile;                     /* made for a tile session: kept in the pool on forget */
     uint32_t tiles;               /* tile decodes this guest session has made */
+    int broken;                   /* the decoder failed a frame and was dropped: this stream waits
+                                     for a keyframe, which makes the decoder anew. A frame missing
+                                     from a decoder's reference frames leaves every frame after it
+                                     failing (kVTVideoDecoderMalfunctionErr, -12909), so the next
+                                     decode is not to be tried on a decoder that cannot go on. */
 } VtStream;
 
 struct HvVtdecDecode {
@@ -544,6 +549,17 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
     }
 
     VtStream *s = &d->s[slot];
+    /* What the frame can start a stream from: an IDR (H.264 type 5, HEVC 19 or 20), or the
+       CRA/BLA pictures HEVC resumes at. A decoder that failed a frame leaves the frames after
+       it failing until one of these comes, so one is what the stream waits for. */
+    int key = codec == HV_VTDEC_H264 ? first_type == 5 : (first_type >= 16 && first_type <= 21);
+    if (s->broken) {
+        if (!key) {
+            free(avcc);
+            return fail(err, errlen, "the stream waits for a keyframe (a decoder it cannot go on from)");
+        }
+        s->broken = 0; /* the frame starts the decoder anew, made of the sets below */
+    }
     uint8_t needed = codec == HV_VTDEC_H264 ? (uint8_t)(1u << PS_SPS | 1u << PS_PPS) : 0x7;
     PsSet merged;
     memset(&merged, 0, sizeof merged);
@@ -696,14 +712,17 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         }
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(pb);
+        s->broken = 0; /* the decoder came through: the stream goes on from it */
         free(avcc);
         return r;
 
     retry_or_return:
-        if (attempt == 0 && from_pool) {
-            /* the pooled decoder failed the stream: a fresh decoder of this stream's own is made,
-               and the picture is tried on it once more */
+        if (attempt == 0) {
+            /* the decoder failed the picture: a fresh decoder of this stream's own is made, and
+               the picture is tried on it once more (a pooled one may hold another stream's
+               reference frames; a frame's own may have failed the one frame in it) */
             char why[200];
+            int pooled = from_pool;
             snprintf(why, sizeof why, "%s", err && errlen && err[0] ? err : "the decoder failed the picture");
             drop_stream(s);
             from_pool = 0;
@@ -711,12 +730,18 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
                 free(avcc);
                 return -1;
             }
-            s->tiles = 1; /* this is the first tile of the decoder just made */
+            if (tile) s->tiles = 1; /* this is the first tile of the decoder just made */
             static int said_retry;
             if (said_retry++ < 8)
-                fprintf(stderr, "vtdec: a tile fails on its pooled decoder (%s); a fresh one is made\n", why);
+                fprintf(stderr, "vtdec: a %s fails on its %s decoder (%s); a fresh one is made\n",
+                        tile ? "tile" : "frame", pooled ? "pooled" : "own", why);
             continue;
         }
+        /* the decoder made fresh for it fails it too: the stream cannot go on from here (a frame
+           it never decoded is missing from every frame after it), so the decoder goes and the
+           stream waits for a keyframe rather than failing the guest's frames one by one on it */
+        drop_stream(s);
+        s->broken = 1;
         free(avcc);
         return -1;
     }

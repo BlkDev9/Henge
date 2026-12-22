@@ -57,6 +57,7 @@ struct HvTransSpill {
     uint64_t at;                  /* where the next record goes */
     uint64_t sync_lo, sync_hi;    /* the record range written since the last msync */
     uint64_t dirty;               /* written since the pages were last given back: the app's memory limit counts them */
+    uint64_t rel_lo, rel_hi;      /* the record range written since then too, 0 when none: that is what is given back */
     uint32_t stamp;
     uint32_t unsynced;            /* records appended since the last spill_sync (direct puts sync every 256) */
     int fd;
@@ -550,10 +551,14 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
    Dirty pages of the mapping are what the app's memory limit counts (phys_footprint), and the app
    sizes the spill in gigabytes: without giving them back the process's footprint climbs for the
    whole session until iOS kills it, pausing and saving among the casualties. So once what has been
-   written since the last release is past the threshold, the range is written out (MS_SYNC -- the
-   readback must never see a torn record) and the pages are given back with MADV_DONTNEED; the next
-   hit of one faults it in from the file again. The records are written far more often than they are
-   read, and only the record region is given back: the directory is hit on every add and find.
+   written since the last release is past the threshold, the range all of it spans (rel_lo to rel_hi:
+   every batch since the last release, not only the one that crossed the threshold) is written out
+   (MS_SYNC -- the readback must never see a torn record) and the pages are given back with
+   MADV_DONTNEED; the next hit of one faults it in from the file again. Giving back only the batch
+   that crossed the threshold released 180 KB of every 64 MB, and the rest stayed in the mapping:
+   the log of build 0929f69 reads phys 5003.7 MiB, resident 2484.5 MiB, 3188.3 MiB before jetsam
+   (1202507 ms). The records are written far more often than they are read, and only the record
+   region is given back: the directory is hit on every add and find.
    HV_SPILL_RELEASE_MB=0 releases on every batch, which is how the tests read the path back. */
 static uint64_t spill_release_bytes(void) {
     static int mb = -2;
@@ -569,11 +574,26 @@ static void spill_sync(HvTransCache *c) {
         uintptr_t from = (uintptr_t)(s->base + s->sync_lo) & ~(uintptr_t)(SPILL_HEADER - 1);
         size_t len = (size_t)(s->base + s->sync_hi - (unsigned char *)from);
         msync((void *)from, len, MS_ASYNC);
-        s->dirty += len;
-        if (s->dirty >= spill_release_bytes() && (uint64_t)from >= s->base + s->data_off) {
-            msync((void *)from, len, MS_SYNC);
-            madvise((void *)from, len, MADV_DONTNEED);
-            s->dirty = 0;
+        uintptr_t base = (uintptr_t)s->base;
+        if (from >= base + (uintptr_t)s->data_off) {
+            /* The range to give back is everything written since the last release: a ring that
+               wrapped in between gives a range from its start to the highest written, and flushing
+               and giving back a clean page again is harmless. */
+            uint64_t lo = (uint64_t)(from - base), hi = lo + len;
+            if (!s->rel_hi) s->rel_lo = lo, s->rel_hi = hi;
+            else {
+                if (lo < s->rel_lo) s->rel_lo = lo;
+                if (hi > s->rel_hi) s->rel_hi = hi;
+            }
+            s->dirty += len;
+            if (s->dirty >= spill_release_bytes()) {
+                uintptr_t rfrom = base + (uintptr_t)s->rel_lo;
+                size_t rlen = (size_t)(s->rel_hi - s->rel_lo);
+                msync((void *)rfrom, rlen, MS_SYNC);
+                madvise((void *)rfrom, rlen, MADV_DONTNEED);
+                s->dirty = 0;
+                s->rel_lo = s->rel_hi = 0;
+            }
         }
         s->sync_lo = s->sync_hi = 0;
     }

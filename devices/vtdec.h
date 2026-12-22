@@ -74,17 +74,24 @@ typedef struct HvVtdecSession {
     /* Frames that came while the one before still waited for its buffer: the guest's
        VideoToolbox keeps several decodes in flight (each `dfrm` is answered at once), so each
        waits here, in the session's order, with its sample buffer, frame and info flags, until
-       the buffer request before it is answered. A frame past them fails at once (`Demt` with
-       kVTVideoDecoderBadDataErr, no buffer), so the guest's decode returns rather than wait
-       for a buffer the host cannot ask for yet. */
-#define HV_VTDEC_LATER 8
+       the buffer request before it is answered. The queue grows with the frames that come, up
+       to HV_VTDEC_LATER_BYTES of sample buffers: a frame dropped here is a frame the hardware
+       decoder never saw, and every frame after it that references it then fails
+       (kVTVideoDecoderMalfunctionErr, -12909: the 0.3.5 (101) log of 2026-12-22 dropped 775 of
+       856 frames on a queue of 8 and failed the 67 that followed). A sample buffer is
+       kilobytes, not a picture, so the room is there. Past it the newest frame fails at once
+       (`Demt` with kVTVideoDecoderBadDataErr, no buffer), so the guest's decode returns rather
+       than wait for a buffer the host cannot ask for yet, and a session cannot hold the
+       guest's whole stream. */
+#define HV_VTDEC_LATER_BYTES (32u << 20)
     struct {
         uint8_t *sbf;
         uint32_t sbf_len;
         int64_t frame_id;
         uint32_t info_flags;
-    } later[HV_VTDEC_LATER];
-    int nlater;
+    } *later;
+    int nlater, later_cap;
+    size_t later_bytes;
     /* The tile session a `dsts` opened (the still wallpaper's HEIC grid goes through this
        path): the format description it took, and its size, to decode `dtil`'s samples. */
     int tiles;

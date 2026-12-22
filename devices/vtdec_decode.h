@@ -77,7 +77,10 @@ size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height);
    `tile` is 1 for a tile session's `dtil`: when the guest closes the session, a decoder that
    decoded only that tile is kept in the pool for the next single-tile session with the same
    parameter sets rather than dropped. A tile the pooled decoder fails is decoded once more on a
-   decoder made fresh for this stream's parameter sets.
+   decoder made fresh for this stream's parameter sets, and so is a frame any decoder fails; one
+   that fails it too leaves the stream waiting for a keyframe (an IDR, or HEVC's CRA/BLA), which
+   makes the decoder anew — a frame a decoder never saw is missing from every frame after it, and
+   the frames that follow fail (`kVTVideoDecoderMalfunctionErr`, -12909) until one comes.
    The slot's session is made again where the stream's parameter sets changed (or the codec did,
    or no kept tile session matches). A picture of another size fails. Returns 0, or -1 with the
    reason in `err` (when given). */

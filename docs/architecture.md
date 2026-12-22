@@ -283,9 +283,13 @@ hardware decoder for its codec; the device reads its codec and size out of the I
 stores it), sends `Dpba` with the attributes the guest's output buffers are to have, and on a `dfrm`
 asks the guest for one buffer (`Dbuf`) and answers at once, and a frame the guest sends while the
 one before still waits for its buffer is kept behind it on the session (the guest's VideoToolbox
-keeps several decodes in flight, as each `dfrm` is answered at once), up to 8 of them; the next
-buffer is asked for when the frame before it is answered, and a frame past them fails at once
-(`Demt` with `kVTVideoDecoderBadDataErr`, no buffer). The frame's
+keeps several decodes in flight, as each `dfrm` is answered at once), up to 32 MB of sample buffers;
+the next buffer is asked for when the frame before it is answered, and a frame past them fails at
+once (`Demt` with `kVTVideoDecoderBadDataErr`, no buffer). The queue grows with the frames that come
+because one dropped here is a frame the hardware decoder never saw: the frames after it that
+reference it fail (`kVTVideoDecoderMalfunctionErr`, -12909), and until a keyframe comes the
+stream cannot go on from the decoder it left. The 0.3.5 (101) log of 2026-12-22 is that, measured:
+a queue of 8 dropped 775 of the guest's 856 frames and the 67 that followed all failed. The frame's
 sample buffer is kept on the session whole (the message joined from its fragments), and the guest's
 answer (`Dbuf`) decodes it: the device builds the frame's Annex B access unit from the sample
 buffer's `sdat` atom and the format description's record (`hvcC` or `avcC`), decodes it with the
@@ -295,7 +299,11 @@ The guest's buffer is the surface the `Dbuf` answer lent: its `subs` atom names 
 picture is written into its guest pages and converted into the surface's own format before the
 status comes back (a per-session word is not it: the last log's surface IDs were 12, 13, …). A
 frame the decoder fails fails (`Demt` with `kVTVideoDecoderBadDataErr`, no buffer) and its buffer
-is named unused (`Dfub`), so the guest shows nothing rather than a stale frame. The log says
+is named unused (`Dfub`), so the guest shows nothing rather than a stale frame. The frame is tried
+once more on a decoder made fresh from the stream's own parameter sets, as a tile is; a decoder that
+fails the picture twice goes, and the stream then waits for a keyframe, which makes the decoder
+anew. Without that, one frame failing left the guest's frames failing for the rest of the session.
+The log says
 whether the picture was written into the guest's surface or stays on the host (no surface named, no
 mapper descriptor, a format this host does not write, or one too small), why a decode did not come
 back, and counts the luma samples of one that did (every 101st, the 10-bit value in the high end,

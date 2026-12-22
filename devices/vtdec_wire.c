@@ -49,7 +49,24 @@ static void session_drop_frames(HvVtdecSession *s) {
     s->sbf = NULL;
     s->sbf_len = 0;
     for (int k = 0; k < s->nlater; k++) free(s->later[k].sbf);
+    free(s->later);
+    s->later = NULL;
     s->nlater = 0;
+    s->later_cap = 0;
+    s->later_bytes = 0;
+}
+
+/* Room for one more waiting frame: the queue made bigger when it is full. A frame kept here is
+   one the hardware decoder still gets, and a frame dropped here is one it never saw, which is
+   what left the frames after it failing (devices/vtdec.h's HV_VTDEC_LATER_BYTES). */
+static int later_room(HvVtdecSession *s) {
+    if (s->nlater < s->later_cap) return 1;
+    int cap = s->later_cap ? s->later_cap * 2 : 16;
+    void *p = realloc(s->later, (size_t)cap * sizeof *s->later);
+    if (!p) return 0;
+    s->later = p;
+    s->later_cap = cap;
+    return 1;
 }
 
 static void session_clear(HvVtdec *d, int i) {
@@ -1532,7 +1549,8 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
    buffer (`Dbuf`) and answers at once; the frame is emitted when the guest answers. A frame the
    guest sends while the one before still waits for its buffer is kept behind it (`later`, the guest's
    VideoToolbox keeps several decodes in flight: its `dfrm` is answered before the frame is done),
-   and a frame past the queue fails at once (`Demt` with kVTVideoDecoderBadDataErr, no buffer). `sbf`
+   and a frame past HV_VTDEC_LATER_BYTES of them fails at once (`Demt` with
+   kVTVideoDecoderBadDataErr, no buffer). `sbf`
    is the sample buffer's bytes (the message's `,sbf`, joined from its fragments): this takes
    ownership of them. One buffer a session is asked for, so a guest's lending pool cannot run dry. */
 static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t sbf_len,
@@ -1566,13 +1584,17 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     uint32_t inf = (dfl & 1) ? 1u : 0u; /* kVTDecodeInfo_Asynchronous */
     HvVtdecSession *s = &d->sessions[si];
     if (s->sbf) {
-        /* a frame is still waiting for its buffer: this one follows it in the session's order */
-        if (s->nlater < HV_VTDEC_LATER) {
+        /* a frame is still waiting for its buffer: this one follows it in the session's order.
+           The queue takes every frame that comes until it holds HV_VTDEC_LATER_BYTES of sample
+           buffers: dropping one here would take it out of the hardware decoder's reference
+           frames, and every frame after it would fail. */
+        if (s->later_bytes + sbf_len <= HV_VTDEC_LATER_BYTES && later_room(s)) {
             s->later[s->nlater].sbf = sbf;
             s->later[s->nlater].sbf_len = sbf_len;
             s->later[s->nlater].frame_id = frm;
             s->later[s->nlater].info_flags = inf;
             s->nlater++;
+            s->later_bytes += sbf_len;
         } else {
             free(sbf);
             uint64_t req = ++d->next_req_id;
@@ -2236,6 +2258,7 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
             s->info_flags = s->later[0].info_flags;
             for (int k = 1; k < s->nlater; k++) s->later[k - 1] = s->later[k];
             s->nlater--;
+            s->later_bytes -= s->sbf_len;
             uint64_t next = ++d->next_req_id;
             if (!d->next_req_id) d->next_req_id = 1;
             s->req_id = (uint32_t)next;

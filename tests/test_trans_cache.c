@@ -473,12 +473,15 @@ int main(void) {
 
     /* the spill file: what making room drops is appended to it instead of being lost, a replay finds
        it there, and it survives a close and a reopen -- which is what makes it a cache across the
-       ring's evictions and across boots */
+       ring's evictions and across boots. The release is on every batch here (HV_SPILL_RELEASE_MB=0):
+       the pages written since the last release are given back, and every record after that is read
+       back in from the file again, which is the path the log's release walks. */
     {
         char spill[280], spill_file[288];
         snprintf(spill, sizeof spill, "%shenge-trans-cache-test", fixture_root());
         snprintf(spill_file, sizeof spill_file, "%s.spill", spill);
         remove(spill_file);
+        setenv("HV_SPILL_RELEASE_MB", "0", 1);
         HvTransCache s;
         CHECK(hv_trans_cache_init(&s, 2, 4096) == 0);
         CHECK(s.spill == NULL);   /* off until asked for */
@@ -664,6 +667,7 @@ int main(void) {
             }
         }
         remove(spill_file);
+        unsetenv("HV_SPILL_RELEASE_MB"); /* spill_release_bytes keeps what it read: the release stays on */
     }
 
     /* a plan the spill hands back goes into the arena and is marked as one that came back: the next

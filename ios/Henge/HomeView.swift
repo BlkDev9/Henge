@@ -20,9 +20,6 @@ struct HomeView: View {
     /// and it stayed at the Mac's id after the flight cleared at a close: the slot stood
     /// empty until a scroll redrew the root.
     let zoomingID: UUID?
-    /// A start's (or close's) copy is flying between the hero and the screen: the hero
-    /// slot holds its shape, empty, so the picture's own light flies with the copy.
-    let zoomingOut: Bool
     @Binding var tab: RootView.Tab
     /// Bumped when the Macs pill is pressed while this tab is on: the stack pops to its top
     /// and the page scrolls up to its title.
@@ -776,7 +773,7 @@ struct HomeView: View {
     /// but its words stay the leaving Mac's (`heroWords`) until the flying pictures are
     /// over them, then cut over unseen. No fade, and never before or after that cover.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
-        MacHero(mac: mac, zoomingID: zoomingID, zoomingOut: zoomingOut,
+        MacHero(mac: mac, zoomingID: zoomingID,
                 jitReady: jitReady, start: { beginStart(mac) },
                 press: { down in press(mac, down) },
                 turnOnJIT: { jit.enable() },
@@ -910,9 +907,6 @@ private struct MacHero: View {
     let mac: VirtualMac
     /// The Mac a session is running: the slot holds its shape.
     let zoomingID: UUID?
-    /// A start's (or close's) copy is flying between the hero and the screen: the slot
-    /// holds its shape, empty.
-    let zoomingOut: Bool
     let jitReady: Bool
     let start: () -> Void
     /// The Start button's finger, down and up: passed to the button's style, which tells
@@ -1044,7 +1038,7 @@ private struct MacHero: View {
 
     private var preview: some View {
         HeroPreview(mac: mac, pictureHidden: pictureHidden,
-                    zoomingID: zoomingID, zoomingOut: zoomingOut, ghost: ghost)
+                    zoomingID: zoomingID, ghost: ghost)
     }
 }
 
@@ -1060,7 +1054,9 @@ private struct MacHero: View {
 /// copy that is held over it — the two stay one picture at the press, never the copy's bezel
 /// drawn over the picture's own. The bounce is 1 whenever no copy is held (the zoom's own
 /// rise brings it back), so the picture only gives for a press, and on a close's bounce at
-/// the end the copy gives with it.
+/// the end the copy gives with it. The bounce's curve is carried on the change itself
+/// (`.animation(_:value:)`, the give every bounce takes now), so a press scales along the
+/// finger even where the settled page's cancelled transaction reaches first.
 private struct HeroPreview: View {
     let mac: VirtualMac
     /// The card's picture is being carried by a flying copy (a hero swap, or a start):
@@ -1068,20 +1064,27 @@ private struct HeroPreview: View {
     let pictureHidden: Bool
     /// The Mac a session is running, from the root: the slot holds its shape.
     let zoomingID: UUID?
-    /// A start's (or close's) copy is flying between the hero and the screen: the slot
-    /// holds its shape, empty.
-    let zoomingOut: Bool
     /// The card on its way out, drawn as a drawing only: it measures nothing and reports
     /// no geometry.
     let ghost: Bool
     @ObservedObject private var flight = BootFlight.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if pictureHidden || zoomingID == mac.id || (flight.mac?.id == mac.id && zoomingOut) {
+        // The flight's own Mac is the truth about whether a copy holds the picture: the
+        // root's zoom flag, passed down as a property, could lag the flight by a render
+        // pass and leave the hero's picture drawn under the flying copy — two bezels at
+        // different scales.
+        if pictureHidden || zoomingID == mac.id || flight.mac?.id == mac.id {
             slot
         } else {
             previewPicture
                 .scaleEffect(flight.bounce, anchor: .center)
+                // The bounce's curve is carried here, on the change itself: the press's
+                // give, the lift's rise and a close's bounce are one ease-out now, and a
+                // curve riding only the surrounding transaction was stripped by the
+                // settled page's cancelled one — the picture snapped instead of giving.
+                .animation(reduceMotion ? nil : DeskMotion.give, value: flight.bounce)
                 // The copy leaves from the slot's own rectangle, never from the bounce: the
                 // frame a preference inside the scale reports is the giving picture's, and
                 // the copy would start smaller than the picture it takes the place of.

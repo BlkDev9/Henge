@@ -1020,15 +1020,24 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
 /* Write the persistent translation cache out now, for callers that save it before the machine ends
    (host/vm.c: a timer, and the app going to the background -- a Mac that is killed rather than shut
    down would otherwise lose everything this boot translated). Safe while the guest runs: the dump
-   copies under the cache's lock and writes the copy. Returns 0 when a file was written. */
+   copies under the cache's lock and writes the copy. Returns 0 when a file was written.
+
+   The line says what the cache has done since the boot as well, so a log without the interval
+   stats (HV_STATS=0, the default) still answers whether it pays: what the spill was handed
+   directly by the recording gate (spill_written), what came back from it (spill_hits: of them,
+   promoted = how many went back into the arena), and how many plans making room dropped
+   (evicted). A spill_written far past spill_hits is the gate writing plans nothing asks for. */
 int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
     if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
         fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
         return -1;
     }
-    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s\n", m->trans_cache.count,
-            (double)m->trans_cache.arena_len / (1024.0 * 1024.0), path);
+    HvTransCache *tc = &m->trans_cache;
+    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu, "
+                    "replayed %llu, promoted %llu, evicted %zu\n",
+            tc->count, (double)tc->arena_len / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
+            (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted);
     return 0;
 }
 

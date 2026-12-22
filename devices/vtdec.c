@@ -678,6 +678,8 @@ void hv_vtdec_destroy(HvVtdec *d) {
         free(d->sessions[i].fd);
         free(d->sessions[i].sbf);
         free(d->sessions[i].tiles_fd);
+        for (int k = 0; k < d->sessions[i].nlater; k++) free(d->sessions[i].later[k].sbf);
+        free(d->sessions[i].later);
     }
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
     free(d);

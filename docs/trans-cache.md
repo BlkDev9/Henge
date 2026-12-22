@@ -250,11 +250,13 @@ hengevm: trans cache: keeping what it drops in /var/mobile/.../Documents/tmp.cac
 ...
   trans cache: 24011 plans (256.0 MB of 256.0, 0 evicted), 340 from the file/s, of them 40 from the spill/s (40 promoted/s), 61%, 219 translated/s; spill: 18140 written, 12190 replayed
 ...
-hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache
+hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache; since this boot: spill wrote 18140, replayed 12190, promoted 40, evicted 0
 ```
 
 The spill's two numbers are what says whether it pays: plans appended since the boot, and replays
-that came from the file rather than the arena. `written` should stay close to the number of plans
+that came from the file rather than the arena. They are on the save line too (`spill wrote`,
+`replayed`, `promoted`, `evicted`, since this boot), so a log whose `HV_STATS` is off still has
+them at every save. `written` should stay close to the number of plans
 the arena dropped (the `evicted` count) plus the plans its recording gate skipped (which go
 straight to the spill), because every one of them is written; the recording
 gate is what keeps that number at hundreds a second rather than the translation rate. A `written`
@@ -276,7 +278,8 @@ arena is full, the file being replaced whole, a mapped load whose plans still re
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
 (all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
-copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, and the
+copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
+release giving back the range written since the last release (with `HV_SPILL_RELEASE_MB=0`), and the
 arena's turn-over gate are covered by `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
