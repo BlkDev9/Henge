@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// The Mac's own Touch Bar, streamed out of the guest and drawn above the on-screen keyboard.
+/// The Mac's own Touch Bar, streamed out of the guest and drawn in a popup above the on-screen keyboard.
 /// Henge Helper turns on macOS's built-in Touch Bar simulator — the DFR display the system
 /// draws its Touch Bar into for a Mac without the hardware — and posts the strip's frames
 /// here; the touches this device makes go back to the Mac as the Touch Bar display's own
@@ -46,11 +46,11 @@ import UIKit
     /// redrawn: most polls find nothing new at all.
     private var last: Data?
     /// Whether the waiting strip has had its say this boot (once only): it is set when its
-    /// five seconds are over and it has closed, never as it appears — the shelf is drawn
+    /// five seconds are over and it has closed, never as it appears — the popup is drawn
     /// again while the notice is up (the keyboard's own inset as it rises, the loupe's
     /// picture), and a flag set at the strip's first appearance took the waiting strip
     /// away before the first frame showed it. Deliberately not published: setting it must
-    /// not redraw the shelf that reads it as it appears.
+    /// not redraw the popup that reads it as it appears.
     private(set) var noticeShown = false
 
     /// A Mac session is starting: the waiting strip may show once this boot.
@@ -155,56 +155,80 @@ import UIKit
     }
 }
 
-/// The Touch Bar as a picture over the keyboard: the frame the Mac drew, and a finger's
+/// The popup's look: black fill — the strip's own black, and upright the window behind the
+/// popup is black as well — inside a rounded rectangle. Only in landscape, where the popup
+/// floats over the Mac's picture, it wears the display's faint rim so its edge reads.
+private struct TouchBarPopup: ViewModifier {
+    let landscape: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: TouchBarShelf.corner, style: .continuous)
+        content
+            .background(Color.black, in: shape)
+            .clipShape(shape)
+            .overlay {
+                if landscape {
+                    shape.stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                }
+            }
+    }
+}
+
+/// The Touch Bar as a picture inside its popup: the frame the Mac drew, and a finger's
 /// touches sent back across the strip. The bar is one row, so a touch's place along it is
 /// all that is sent; the taller frame is only a touchable margin for a thumb.
 struct TouchBarStrip: View {
     let strip: TouchBarRelay.Strip
+    let landscape: Bool
     @State private var touching = false
 
     var body: some View {
         GeometryReader { geo in
+            // The picture spans the popup's inner width at its own shape, and the touch is
+            // read over the picture's own frame. Dividing by a wider frame (the picture
+            // aspect-fit inside it) placed every touch left of where it landed, by more the
+            // further right it was; the popup's padding round the picture is not part of
+            // the Mac's strip either.
             let width = max(geo.size.width, 1)
-            ZStack {
-                // The strip's own black, edge to edge: the picture is aspect-fit in the
-                // middle of it, and what the frame's shape leaves is black as well, so
-                // the whole shelf reads as the Mac's strip however it was drawn.
-                Color.black
-                Image(uiImage: strip.image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(CGFloat(strip.width) / CGFloat(max(strip.height, 1)), contentMode: .fit)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let x = Double(min(max(value.location.x / width, 0), 1))
-                                if touching {
-                                    TouchBarRelay.shared.touch(1, x: x, y: 0.5)
-                                } else {
-                                    touching = true
-                                    TouchBarRelay.shared.touch(0, x: x, y: 0.5)
-                                }
+            let height = min(geo.size.height, width * CGFloat(max(strip.height, 1)) / CGFloat(max(strip.width, 1)))
+            Image(uiImage: strip.image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: width, height: height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let x = Double(min(max(value.location.x / width, 0), 1))
+                            if touching {
+                                TouchBarRelay.shared.touch(1, x: x, y: 0.5)
+                            } else {
+                                touching = true
+                                TouchBarRelay.shared.touch(0, x: x, y: 0.5)
                             }
-                            .onEnded { value in
-                                let x = Double(min(max(value.location.x / width, 0), 1))
-                                TouchBarRelay.shared.touch(2, x: x, y: 0.5)
-                                touching = false
-                            }
-                    )
-                    .accessibilityLabel("Mac Touch Bar")
-            }
+                        }
+                        .onEnded { value in
+                            let x = Double(min(max(value.location.x / width, 0), 1))
+                            TouchBarRelay.shared.touch(2, x: x, y: 0.5)
+                            touching = false
+                        }
+                )
+                .accessibilityLabel("Mac Touch Bar")
+                .frame(width: geo.size.width, height: geo.size.height)
         }
+        .padding(TouchBarShelf.padding)
+        .modifier(TouchBarPopup(landscape: landscape))
     }
 }
 
-/// The strip's place while the guest has not sent one: black, the shape of the Touch Bar,
-/// with an info sign and the line that says what is waited for. It shows once a boot for
-/// five seconds; then the line blurs away by the page titles' own swap (`deskTitle`) and
-/// the strip closes downward out of the way, until a real strip arrives and takes its place.
+/// The popup's place while the guest has not sent a strip: black, the shape of the Touch
+/// Bar, with an info sign and the line that says what is waited for. It shows once a boot
+/// for five seconds; then the line blurs away by the page titles' own swap (`deskTitle`)
+/// and the popup closes downward out of the way, until a real strip arrives and takes its
+/// place.
 struct TouchBarWaitingStrip: View {
     let text: String
+    let landscape: Bool
     let onShown: () -> Void
     @State private var line = true
     @State private var closed = false
@@ -212,9 +236,6 @@ struct TouchBarWaitingStrip: View {
 
     var body: some View {
         ZStack {
-            // The waiting strip's own black, edge to edge, square: it meets the keyboard
-            // flush, as the strip's own will.
-            Color.black
             if line {
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle.fill")
@@ -228,8 +249,12 @@ struct TouchBarWaitingStrip: View {
                 .transition(.deskTitle)
             }
         }
-        // Closing downward, from its top edge: the top drops to meet the bottom, the way the
-        // strip would sink back behind the keyboard.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(TouchBarShelf.padding)
+        .modifier(TouchBarPopup(landscape: landscape))
+        // Closing downward, from its top edge: the top drops to meet the bottom, the
+        // popup's black and rim with it, the way the strip would sink back behind the
+        // keyboard.
         .scaleEffect(x: 1, y: closed ? 0 : 1, anchor: .bottom)
         .task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -239,7 +264,7 @@ struct TouchBarWaitingStrip: View {
                 closed = true
             } completion: {
                 // Marked only when the notice is over, not as it appears: while it is up
-                // the shelf is drawn again (the keyboard's inset rising, the loupe's
+                // the popup is drawn again (the keyboard's inset rising, the loupe's
                 // picture), and a notice marked at its first appearance went on the next
                 // redraw, before anyone read it.
                 onShown()
@@ -250,31 +275,52 @@ struct TouchBarWaitingStrip: View {
     }
 }
 
-/// The strip over the keyboard: watches the relay itself, so a new frame redraws only this
-/// view, and sits just above the keyboard (its `keyboard` height at the bottom of the
-/// window). With no strip yet, the waiting strip takes its place until it has had its
-/// say once a boot.
+/// The Touch Bar's popup over the keyboard: watches the relay itself, so a new frame
+/// redraws only this view, and floats just above the keyboard (its `keyboard` height at
+/// the bottom of the window), a margin in from the window's sides. With no strip yet, the
+/// waiting popup takes its place until it has had its say once a boot.
 struct TouchBarShelf: View {
     let full: CGSize
     let keyboard: CGFloat
     @ObservedObject private var relay = TouchBarRelay.shared
 
-    /// The strip's height for a window `full` across: the Touch Bar's own shape — a strip the
-    /// helper sent is sized to the frame it named, the waiting strip takes the last one seen
-    /// (a Mac's DFR need not be 2170 x 60) — at least 26 points so its line stays legible.
-    /// The typing loupe leaves the strip its place (SessionView's `loupeRoom`).
+    /// The space between the strip's picture and the popup's rounded edge, so the corners
+    /// never cut the picture.
+    static let padding: CGFloat = 6
+    /// The space between the popup and the window's sides.
+    static let side: CGFloat = 16
+    /// How far the popup floats above the keyboard's top edge.
+    static let gap: CGFloat = 8
+    /// The popup's corner radius.
+    static let corner: CGFloat = 12
+
+    /// The popup's width for a window `full` across: the window less the margin at each side.
+    static func width(full: CGSize) -> CGFloat {
+        max(full.width - 2 * side, 1)
+    }
+
+    /// The popup's height for a window `full` across: the strip's picture at the Touch Bar's
+    /// own shape across the popup's inner width — a strip the helper sent is sized to the
+    /// frame it named, the waiting strip takes the last one seen (a Mac's DFR need not be
+    /// 2170 x 60) — at least 26 points so its line stays legible, and the padding above and
+    /// below it. The typing loupe leaves the popup and its gap their place (SessionView's
+    /// `loupeRoom`).
     static func height(full: CGSize, strip: TouchBarRelay.Strip?) -> CGFloat {
-        let width = full.width - 16
-        if let strip { return max(width * CGFloat(strip.height) / CGFloat(max(strip.width, 1)), 26) }
-        return max(width * 60 / 2170, 26)
+        let inner = max(width(full: full) - 2 * padding, 1)
+        let natural = strip.map { inner * CGFloat($0.height) / CGFloat(max($0.width, 1)) } ?? (inner * 60 / 2170)
+        return max(natural, 26) + 2 * padding
     }
 
     var body: some View {
+        let landscape = full.width > full.height
+        let width = Self.width(full: full)
+        let height = Self.height(full: full, strip: relay.strip ?? relay.lastStrip)
         if let strip = relay.strip {
-            placed(TouchBarStrip(strip: strip), height: Self.height(full: full, strip: strip))
+            placed(TouchBarStrip(strip: strip, landscape: landscape), width: width, height: height)
         } else if !relay.noticeShown {
-            placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), onShown: { relay.noticeShownNow() }),
-                   height: Self.height(full: full, strip: relay.strip ?? relay.lastStrip))
+            placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), landscape: landscape,
+                                        onShown: { relay.noticeShownNow() }),
+                   width: width, height: height)
         }
     }
 
@@ -289,13 +335,11 @@ struct TouchBarShelf: View {
         }
     }
 
-    /// The strip's place just over the keyboard's top edge: the strip draws its own black
-    /// edge to edge, and it meets the keyboard flush, no gap and no side insets, so the
-    /// strip and the keyboard read as one block.
-    private func placed<V: View>(_ content: V, height: CGFloat) -> some View {
+    /// The popup's place just above the keyboard: centred across the window, a `gap` clear
+    /// of the keyboard's top edge, with `side` clear at each side of the window.
+    private func placed<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> some View {
         content
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .position(x: full.width / 2, y: full.height - keyboard - height / 2)
+            .frame(width: width, height: height)
+            .position(x: full.width / 2, y: full.height - keyboard - Self.gap - height / 2)
     }
 }

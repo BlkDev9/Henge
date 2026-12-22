@@ -266,17 +266,17 @@ struct SessionView: View {
                 }
                 .allowsHitTesting(!veilDanger)
                 typingLoupe(layout)
-                // The Mac's Touch Bar, above the keyboard while it is up (Settings › Keyboard,
-                // off by default): the shelf watches the relay itself, so a new strip redraws
-                // only the strip. It stands over the loupe, and the loupe gives way to its
+                // The Mac's Touch Bar, a popup over the keyboard while it is up (Settings ›
+                // Keyboard, on by default): the popup watches the relay itself, so a new strip
+                // redraws only it. It stands over the loupe, and the loupe gives way to its
                 // place (`loupeRoom`): the strip is what says the screen's word while it is
                 // up, the loupe what shows the screen's picture.
                 if typing && touchBarOn {
                     TouchBarShelf(full: full, keyboard: insets.bottom)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
-                        // and the strip stands at the keyboard's edge — the strip stays on
-                        // top of it all.
+                        // and the popup stands at the keyboard's edge — it stays on top of
+                        // it all.
                         .zIndex(1)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
@@ -1357,17 +1357,17 @@ struct SessionView: View {
         max(200, min(full.width, full.height * aspect) * 0.42)
     }
 
-    /// The room the loupe has: the screen above the keyboard, less the Touch Bar's own
-    /// strip when one is there. Before the guest's Touch Bar is present (the helper has not
-    /// answered, no strip has come) the loupe sits right over the keyboard and rises when
-    /// the bar comes in. `touchBar` is the observed relay, so the room is laid out again as
-    /// the bar arrives and the loupe moves up with it.
+    /// The room the loupe has: the screen above the keyboard, less the Touch Bar's popup and
+    /// the gap it keeps over the keyboard when one is there. Before the guest's Touch Bar is
+    /// present (the helper has not answered, no strip has come) the loupe sits right over the
+    /// keyboard and rises when the bar comes in. `touchBar` is the observed relay, so the room
+    /// is laid out again as the bar arrives and the loupe moves up with it.
     private func loupeRoom(_ layout: Layout) -> CGRect {
         let relay = touchBar
-        // The strip's place held while the loupe fades out with the keyboard (`loupeShown`),
-        // so its last frames do not drop the strip's height in one step.
+        // The popup's place held while the loupe fades out with the keyboard (`loupeShown`),
+        // so its last frames do not drop the popup's height in one step.
         let bar = (typing || loupeShown) && touchBarOn && relay.ready
-            ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + 8 : 0
+            ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + TouchBarShelf.gap + 8 : 0
         return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
                       height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))
     }
@@ -1375,7 +1375,7 @@ struct SessionView: View {
     /// The zoom popup's shape again, turned inside out: the map showed the whole screen
     /// small, with the zoomed view marked on it; this shows a zoomed piece large, with
     /// nothing marked — the piece is the point. It sits just above the keyboard (and the
-    /// Touch Bar's strip, when the shelf is up), anchored to the bottom of the room they
+    /// Touch Bar's popup, when it is up), anchored to the bottom of the room they
     /// leave so it never hides under them, and it is mounted and driven by its own
     /// opacity and scale (`loupeShown`, `loupeWanted`), so closing the keyboard plays its
     /// small shrink and fade out while the keyboard slides away instead of the view
@@ -2257,7 +2257,7 @@ struct SessionView: View {
                 }
                 .allowsHitTesting(confirmStop)
                 .animation(reduceMotion ? nil : DeskMotion.bounce, value: confirmStop)
-                .zIndex(2) // over the Touch Bar's shelf, whose own zIndex lifts it above the rows
+                .zIndex(2) // over the Touch Bar's popup, whose own zIndex lifts it above the rows
             VStack(alignment: .leading, spacing: 10) {
                 Text("Shut down \(mac.name)?")
                     .font(.system(size: 17, weight: .semibold))

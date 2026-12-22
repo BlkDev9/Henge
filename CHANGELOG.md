@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar is a padded popup, and its touches land where they are made
+- The Touch Bar strip was drawn edge to edge over the keyboard with its height worked out from
+  `full.width - 16`, while its picture was fitted into the full window width and a touch's x was
+  divided by that wider frame: on a window wide enough for the 26-point minimum not to clamp the
+  height (landscape), every touch reached the Mac left of where it landed, by more the further
+  right it was — up to 8 points at the right edge, about 15 pixels along the 2170-pixel strip. It
+  is a floating popup now: a black rounded rectangle (12-point corners) with 6 points of padding
+  round the picture, 16 points in from the window's sides and 8 points above the keyboard. A
+  touch's x is read over the picture's own frame, which spans the popup's inner width, so 0..1
+  across it is 0..1 across the Mac's strip (`ios/Henge/TouchBar.swift`).
+- The popup wears the display's faint rim (`Color.white.opacity(0.16)`, 0.5 pt) only in landscape,
+  where it floats over the Mac's picture; upright the window behind it is already black, so the
+  black fill meets it without a line (`ios/Henge/TouchBar.swift`). The waiting strip is the same
+  popup and closes downward whole, rim included. The typing loupe leaves the popup and its gap
+  their room (`loupeRoom` in `ios/Henge/SessionView.swift`).
+- Not viewed on a device here: this sandbox has no Swift compiler, so the layout and touch mapping
+  were checked by reading the code only.
+
 ### A turn-over names its cost, keeps every plan after a load, and rebuilds its index in O(entries)
 - The `0.3.5 (101)` log of 2026-12-22 (`henge2.log`, iPad Pro M4, 10 turn-overs) shows the
   `making room took` lines still at 1512 to 4599 ms with `HV_SPILL_DROPS` off and every one of them
