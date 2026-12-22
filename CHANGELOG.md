@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A pass that loads a texture nothing has written loads zeros instead of undefined memory
+- The `0.3.5 (101)` log of 2026-12-22 (a macOS 15 guest) shows the artifact source plainly: `pass loads ref 29
+  (960x24 format 80): a texture with no memory behind it, and nothing has written it`, and the same for the
+  88x48, 1832x48, 44x24, 1876x24 and 1920x24 strips — exactly the menu bar and the notch shelf macOS 15's
+  WindowServer samples in its composite pass. Until a pass stores into a texture with no guest memory behind it
+  (a heap's, or one made private outright), or into a private copy that was never filled, a `Load` there reads
+  private Metal memory, which is undefined: whatever stale bytes were there are composited onto the screen. The
+  two checks only named the pass in the log (`devices/pvg_metal.m`).
+- Both now load defined zeros instead: the attachment's `loadAction` becomes `Clear` with a zero clear color
+  (transparent black; depth 0, stencil 0), so the read is what fresh memory would have returned. The clear
+  writes the tile for that pass only — the store action still decides what reaches the texture, so with
+  `DontCare` nothing does and the next load clears again rather than marking the texture written. The unfilled
+  copy's check also no longer skips a texture whose rows were found missing earlier: those load undefined memory
+  all the same. The messages keep their names, with `; loading zeros` on the end, so a log still traces what was
+  read as nothing.
+- Verified on the build Mac: `make -B build/pvg_metal.o build/ios/devices/pvg_metal.o` compiles clean (the three
+  `-Wshadow-ivar` warnings on `base` are pre-existing), `build/test_pvg_surface` reports 27 checks, 0 failures
+  and `build/test_pvg_mapper` 47 checks, 0 failures. `build/test_pvg_lifecycle` cannot run here ("Metal replay
+  unavailable; lifecycle test cannot run", the build Mac refuses the guest RAM footprint, as before this
+  change). Not booted in a guest: the next macOS 15 log is the measurement — those `pass loads ref` lines should
+  now read `; loading zeros`, and the menu-bar/notch garbage should be gone.
+
 ### A multi-plane surface's plane goes into its host IOSurface by the GPU, not by the CPU
 - The formats the wallpaper and video use are the two-plane Metal ones (542 `RGB8_444_2P` on the
   444f tiles, 540 `RGB8_420_2P` on the 420f ones, 503 `YCBCR8_444_2P` on the 4K surface): Metal

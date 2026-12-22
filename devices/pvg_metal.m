@@ -2424,16 +2424,25 @@ typedef struct {
         if (!o) {
             /* A texture with no guest memory behind it (a heap's, or one the guest made private outright) is filled by
                passes and by nothing else: until one stores into it, a load there reads private Metal memory, which is
-               undefined -- the rainbow of blocks a window's shadow or an icon's plate shows. There are no rows to read
-               in from anywhere, so the only thing to do is name the pass that loads it before anything wrote it. */
+               undefined -- the rainbow of blocks a window's shadow or an icon's plate shows. macOS 15's compositor
+               samples menu-bar and notch strips this way before anything writes them (macOS 26 writes them first), so
+               the garbage is on screen. There are no rows to read in from anywhere, so a pass that loads one before
+               anything wrote it loads zeros instead (transparent black, what fresh memory would have read), and the
+               pass is named in the log on the way. */
             if (direct && direct->object) {
                 if (kept.loadAction == MTLLoadActionLoad && !direct->gpu_wrote) {
                     static int told_nothing;
                     if (told_nothing++ < 20)
-                        [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu): a texture with no memory behind it, and nothing has written it",
+                        [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu): a texture with no memory behind it, and nothing has written it; loading zeros",
                                                                  ref, (unsigned long)[(id<MTLTexture>)direct->object width],
                                                                  (unsigned long)[(id<MTLTexture>)direct->object height],
                                                                  (unsigned long)[(id<MTLTexture>)direct->object pixelFormat]]];
+                    /* A defined load. The clear writes the tile for this pass only: the store below still decides
+                       what reaches the texture, and with DontCare nothing does, so the next load clears again. */
+                    kept.loadAction = MTLLoadActionClear;
+                    if (i == -2) d.depthAttachment.clearDepth = 0.0;
+                    else if (i == -1) d.stencilAttachment.clearStencil = 0;
+                    else d.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
                 }
                 if (kept.storeAction != MTLStoreActionDontCare || kept.resolveTexture) direct->gpu_wrote = YES;
             }
@@ -2462,25 +2471,31 @@ typedef struct {
         drawn[drawn_count++] = o;
     }
     /* A pass that LOADS an attachment whose private copy was never filled draws from whatever private Metal memory
-       that texture was given, which is the rainbow of uninitialised memory. Name it in the log, once each, rather
-       than leaving it for the screen to show: a copy that waits (`waits:`) says so already. */
+       that texture was given, which is the rainbow of uninitialised memory. Name it in the log, once each, and load
+       zeros instead: nothing has put bytes there (no guest rows to read in, none of the GPU's own), and a defined
+       load is what fresh memory would have read on the hardware the guest expects. A copy that waits (`waits:`)
+       says so already. */
     for (int i = -2; i < 8; i++) {
         uint32_t at = i == -2 ? 0 : i == -1 ? 0x28 : 0x4c + (uint32_t)i * 0x3c;
         if (at + 4 > r.size) continue;
         uint32_t ref = U32(at);
         HvObject *o = ref ? [self object:ref task:task] : nil;
         while (o && !o->copied_rows) o = o->parent;
-        if (!o || o->host_valid || o->rows_missing) continue;
+        if (!o || o->host_valid) continue;
         if (o->guest_stale && o->gpu_wrote) continue; /* the GPU's bytes really are the newer side */
         MTLRenderPassAttachmentDescriptor *a = i == -2 ? (MTLRenderPassAttachmentDescriptor *)d.depthAttachment
                                               : i == -1 ? (MTLRenderPassAttachmentDescriptor *)d.stencilAttachment : d.colorAttachments[i];
         if (a.loadAction != MTLLoadActionLoad) continue;
         static int told_unfilled;
         if (told_unfilled++ < 20)
-            [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu row %llu): its private copy was never filled", ref,
+            [self complain:[NSString stringWithFormat:@"pass loads ref %u (%lux%lu format %lu row %llu): its private copy was never filled; loading zeros", ref,
                                                      (unsigned long)[(id<MTLTexture>)o->object width], (unsigned long)[(id<MTLTexture>)o->object height],
                                                      (unsigned long)[(id<MTLTexture>)o->object pixelFormat],
                                                      (unsigned long long)(o->tex_layout ? *(const uint64_t *)(o->tex_layout + 0x10) : 0)]];
+        a.loadAction = MTLLoadActionClear;
+        if (i == -2) d.depthAttachment.clearDepth = 0.0;
+        else if (i == -1) d.stencilAttachment.clearStencil = 0;
+        else d.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
     }
     if (tracing) {
         id<MTLTexture> c0 = d.colorAttachments[0].texture;
