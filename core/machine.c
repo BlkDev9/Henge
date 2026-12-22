@@ -1024,9 +1024,11 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
 
    The line says what the cache has done since the boot as well, so a log without the interval
    stats (HV_STATS=0, the default) still answers whether it pays: what the spill was handed
-   directly by the recording gate (spill_written), what came back from it (spill_hits: of them,
-   promoted = how many went back into the arena), and how many plans making room dropped
-   (evicted). A spill_written far past spill_hits is the gate writing plans nothing asks for. */
+   directly by the recording gate (spill_written, and of those how much the boot's cold budget
+   allowed: spill_cold), what came back from it (spill_hits: of them, promoted = how many went
+   back into the arena), and how many plans making room dropped (evicted). A spill_written far
+   past spill_hits is the gate writing plans nothing asks for; spill_cold at 64 MB with a boot
+   that went on is the budget having been spent, and everything past it dropped unrecorded. */
 int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
     if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
@@ -1034,10 +1036,11 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
         return -1;
     }
     HvTransCache *tc = &m->trans_cache;
-    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu, "
-                    "replayed %llu, promoted %llu, evicted %zu\n",
+    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
+                    "(cold %.1f MB), replayed %llu, promoted %llu, evicted %zu\n",
             tc->count, (double)tc->arena_len / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
-            (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted);
+            (double)tc->spill_cold / (1024.0 * 1024.0), (unsigned long long)tc->spill_hits,
+            (unsigned long long)tc->promoted, tc->evicted);
     return 0;
 }
 

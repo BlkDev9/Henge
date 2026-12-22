@@ -175,6 +175,10 @@ typedef struct HvTransCache {
     struct HvTransSpill *spill;
     uint64_t spill_written;    /* plans appended to it (diagnostics) */
     uint64_t spill_hits;       /* plans replayed from it (diagnostics) */
+    /* Bytes of cold plans (a block the recording gate did not keep) the ring has taken this boot.
+       Reading it in the gate is racy by a plan or two, which is what it is for: an exact count here
+       would be another lock on the translation path. */
+    uint64_t spill_cold;
     /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
        go in one at a time, or two of them land in the same bytes of the arena. */
     pthread_mutex_t lock;
@@ -294,9 +298,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused);
    drops it rather than a rewrite of the whole file. Every dropped plan is written, replayed or
    not: the arena turns over in seconds and the code cache keeps a block for minutes, so a plan
    is dropped long before its block comes back, and gating the write on an arena replay left a
-   whole boot's log at 0 written. What bounds the writes is the recording gate (record_plan),
-   which keeps the drops to hundreds a second where recording everything dropped 100K a second
-   and turned the ring over in seconds. `mb` below 8 turns it off; the file is refused (and
+   whole boot's log at 0 written. `mb` below 8 turns it off; the file is refused (and
    reformatted) when the emitter's fingerprint differs, like the cache itself. Returns 0 when it is
    on, -1 when it cannot be opened (the cache then works as it did). */
 int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
@@ -304,9 +306,15 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
 /* Keep one plan in the spill directly, for a block the arena's recording gate did not keep (core/translate.c's
    record_plan: room in a warm arena goes to blocks that came back): the block is still one the code cache will
    take back, and the spill is where its plan can be replayed from until it is asked for twice. Builds the plan
-   blob in a per-thread scratch buffer and appends it to the ring under c->lock. Returns 0 when it went in, -1
-   when there is no spill, no room for it, or the plan does not fit the format. */
+   blob in a per-thread scratch buffer and appends it to the ring under c->lock. One boot appends only
+   HV_SPILL_COLD_MB of these (64 MB): a caller past that gets -1 and records nothing, see
+   hv_trans_cache_spill_full. Returns 0 when it went in, -1 when there is no spill, its cold budget is spent,
+   or the plan does not fit the format. */
 int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
+
+/* 1 when a cold plan would not be taken: no spill at all, or this boot has appended its HV_SPILL_COLD_MB of
+   them. The recording gate asks before it builds a plan, so a block past the budget costs nothing. */
+int hv_trans_cache_spill_full(const HvTransCache *c);
 
 /* Find a spilled plan. 0: `*out` views the mapping and is valid until the next spill; -1: it is
    not there, or it was made from other guest bytes. `code` and `avail` are checked against the

@@ -533,9 +533,19 @@ int main(void) {
             CHECK(hv_trans_cache_spill_plan(&g, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &out) == 0);
             CHECK(out.nhot == q.nhot && memcmp(out.hot, q.hot, (size_t)q.nhot * 4) == 0);
             CHECK(hv_trans_cache_spill_replay(&g, e[0].va, e[0].pa, 1, 0, sp_code, 5, &out, NULL, NULL) == 0);
+            /* the cold budget: what the gate appends is counted here, and a boot that has spent
+               HV_SPILL_COLD_MB appends no more of them (the gate asks spill_full before it builds one) */
+            CHECK(g.spill_cold > 0 && hv_trans_cache_spill_full(&g) == 0);
+            g.spill_cold = 1ull << 40;
+            CHECK(hv_trans_cache_spill_full(&g) == 1);
+            CHECK(hv_trans_cache_spill_put(&g, &e[0], &q) == -1 && g.spill_written == 1);
+            CHECK(hv_trans_cache_spill_replay(&g, e[0].va, e[0].pa, 1, 0, sp_code, 5, &out, NULL, NULL) == 0); /* what went in before stays */
+            g.spill_cold = 0;
+            CHECK(hv_trans_cache_spill_full(&g) == 0);
             /* no spill (or one that cannot take the plan): a miss, nothing recorded anywhere */
             HvTransCache n;
             CHECK(hv_trans_cache_init(&n, 2, 4096) == 0);
+            CHECK(hv_trans_cache_spill_full(&n) == 1);   /* no spill is no room for a cold plan */
             CHECK(hv_trans_cache_spill_put(&n, &e[0], &q) == -1 && n.count == 0 && n.spill_written == 0);
             hv_trans_cache_free(&n);
             hv_trans_cache_free(&g);

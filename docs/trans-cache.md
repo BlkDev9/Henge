@@ -125,12 +125,15 @@ the replay path reads first.
 
 ## Reading it
 
-A load maps the file (`MAP_PRIVATE`) instead of reading it. The plans are then a view of the file's
-own pages: a start costs no arena-sized read and no arena-sized heap, and a plan is faulted in when
-it is first replayed. Making room writes into that mapping, so a page it compacts is copied once and
-the rest stay the file's. A file smaller than the arena `HV_TRANS_CACHE_MB` asks for is read into that
-arena instead, because a small file must not cap what the boot can record -- and a loaded cache gets
-entry headroom (an eighth more, plus 256) so that recording does not start by evicting.
+A load maps the file (`MAP_PRIVATE`) instead of reading it, when the file is at least as long as the
+arena `HV_TRANS_CACHE_MB` asks for. The plans are then a view of the file's own pages: a start costs
+no arena-sized read and no arena-sized heap, and a plan is faulted in when it is first replayed.
+Making room writes into that mapping, so a page it compacts is copied once and the rest stay the
+file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 256 MB
+arena a boot asks for -- is read into that arena instead, because a small file must not cap what the
+boot can record; its plans are in the heap, where recording appends to them and a turn-over only
+moves them. A loaded cache gets entry headroom (an eighth more, plus 256) so that recording does not
+start by evicting.
 
 ## Writing it out
 
@@ -186,6 +189,17 @@ when cold plans fill it (the 2026-12-09 log recorded 8.8M plans into the spill a
 over in about twenty seconds), which is why the gate still decides what the arena keeps; the spill is the
 ring the rest waits in.
 
+That path is what the arena's gate does not bound, so a budget does: one boot appends at most
+`HV_SPILL_COLD_MB` (64 MB) of these plans, and past it a skipped block is recorded nowhere. The budget is
+not a nicety. The gate does not slow recording down, it moves it, so without one every block the guest
+translates was appended to the ring: a macOS boot is about 4M blocks, 2.4 GB of writes, the 2 GB ring
+wrapped inside the boot, and the guest's own disk waiting behind the host's writes on the same flash. The
+boot of build 0929f69 was slower with a cache file in front of it than a boot without one, and froze for
+seconds when the ring wrapped and the release synced it. What skipping past the budget costs is the replay
+of a block the code cache lets go before it is translated a second time; that second translation marks it
+hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
+turning over is the rate the ring is sized for.
+
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
 defending, so stopping it at half full left half a 256 MB arena unused on exactly the boot whose file
@@ -221,12 +235,13 @@ ring is where its plan can wait for it. Without that, the plans of the blocks th
 out of the warm arena were never written anywhere, and the log read `spill: 0 written, 0
 replayed` while the code cache took blocks back. Gating the write on an arena replay made it
 unreachable as well: the arena turns over in seconds and the code cache keeps a block for
-minutes, so a plan is dropped long before anything asks for its bytes again. What bounds the
-writes is the recording gate above (nothing cold is recorded into the arena past a half-full
-arena): that boot dropped 178K plans in 250 s, about 700 a second, where recording everything
-dropped 100K a second (8.8M in the 2026-12-09 log, 5 replayed) and turned a 256 MB ring over
-in seconds. The gate's skipped plans now go to the spill at the translation rate, and the ring
-still holds what it always did.
+minutes, so a plan is dropped long before anything asks for its bytes again. What bounds those
+writes is the cold budget (`HV_SPILL_COLD_MB`, 64 MB a boot) and nothing else: the gate sends a
+plan here rather than to the arena, so the write rate was the translation rate, which is not a
+bound -- that is the 4M blocks and 2.4 GB a boot the budget was added for. What the gate does
+bound is the arena: the 2026-12-10 log dropped 178K plans in 250 s, about 700 a second, where
+recording everything dropped 100K a second (8.8M in the 2026-12-09 log, 5 replayed) and turned a
+256 MB ring over in seconds.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
@@ -250,18 +265,19 @@ hengevm: trans cache: keeping what it drops in /var/mobile/.../Documents/tmp.cac
 ...
   trans cache: 24011 plans (256.0 MB of 256.0, 0 evicted), 340 from the file/s, of them 40 from the spill/s (40 promoted/s), 61%, 219 translated/s; spill: 18140 written, 12190 replayed
 ...
-hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache; since this boot: spill wrote 18140, replayed 12190, promoted 40, evicted 0
+hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/tmp.cache; since this boot: spill wrote 18140 (cold 12.0 MB), replayed 12190, promoted 40, evicted 0
 ```
 
-The spill's two numbers are what says whether it pays: plans appended since the boot, and replays
-that came from the file rather than the arena. They are on the save line too (`spill wrote`,
-`replayed`, `promoted`, `evicted`, since this boot), so a log whose `HV_STATS` is off still has
-them at every save. `written` should stay close to the number of plans
-the arena dropped (the `evicted` count) plus the plans its recording gate skipped (which go
-straight to the spill), because every one of them is written; the recording
-gate is what keeps that number at hundreds a second rather than the translation rate. A `written`
-stuck at 0 is the bug this section used to have (only replayed plans were written, and the arena
-drops a plan long before its block comes back). A zero `from the spill` share in a short boot is
+The spill's numbers are what says whether it pays: plans appended since the boot, how much of that
+was the recording gate's cold plans (and so how much of the budget the boot spent: 64 MB is the
+cap, and there it stopped appending them), replays that came from the file rather than the arena.
+They are on the save line too (`spill wrote`, `cold`, `replayed`, `promoted`, `evicted`, since this
+boot), so a log whose `HV_STATS` is off still has them at every save. `written` should stay close to
+the number of plans the arena dropped (the `evicted` count) plus the cold plans the gate appended,
+which the budget holds to a bounded number; a `written` far past both is the gate writing plans
+nothing asks for, which is what the budget was added for. A `written` stuck at 0 is the bug this
+section used to have (only replayed plans were written, and the arena drops a plan long before its
+block comes back). A zero `from the spill` share in a short boot is
 normal -- the ring has not given a block back yet. `promoted/s` is how many of those replays went
 back into the arena: it should track the spill hits closely, and it falling behind them means the
 arena is churning faster than the promotions can settle into it.
@@ -279,8 +295,9 @@ written grouped by page, recording into a mapped cache, a file smaller than the 
 (all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
-release giving back the range written since the last release (with `HV_SPILL_RELEASE_MB=0`), and the
-arena's turn-over gate are covered by `tests/test_trans_cache.c`. Placement
+release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
+turn-over gate, and the cold budget (`spill_full`, and a put past it refused) are covered by
+`tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,
 not run a guest. A boot with the cache on, then a second boot, and the two log lines above with the

@@ -6,27 +6,43 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### Guest Tools says which build it is, so an out-of-date one is offered its update
-- Guest Tools from before the Touch Bar read as current, and the app never offered the
-  update: the helper's interface version stayed 1 across the build that taught it to report
-  its log lines, so nothing on the device could tell the two apart — and a helper that
-  answers the Touch Bar ask was taken as proof of being current, which every helper with the
-  bar does, including one that then draws nothing. The helper is version 2 now, and only the
-  version decides, so Details › Sharing says "Needs update" and offers **Update Guest Tools**
-  (`tools/henge-agent.m`, `ios/Henge/Sharing.swift`, `ios/Henge/TouchBar.swift`,
-  `host/share.h`, `ios/Henge/Native/henge-vm.h`).
-- Every line the helper logs goes to Henge as well (`PUT /.henge/log`), which prints it as
-  `hengevm: helper: ...` in henge.log: what the helper says about a Touch Bar stream it could
-  not make, or an input method it could not select, is in the log that gets shared instead of
-  only in `helper.log` on the Mac, out of the device's reach (`tools/henge-agent.m`,
-  `host/share.c`).
-- The host logs the steps it sees — `hengevm: touch bar: the device asked for the strip` and
-  `hengevm: touch bar: the Mac's helper asked for the strip` — so a session's log says whether
-  the ask reached the Mac at all (`host/share.c`).
-- Verified on the build Mac: `make build/henge-agent` compiles clean, `make build/test_share`
-  passes (61 checks, 0 failures, a helper that logs reading as version 2), and the iOS Swift
-  typecheck passes. Not yet run in a guest: run Set Up Guest Tools once from Details › Sharing,
-  and the next henge.log says which step stopped.
+### The spill stops writing every block the guest translates, and stops waiting for the flash
+- What made the cache cost more than it gave on build `0929f69` was the recording gate's own path:
+  a loaded file arrives at 198.1 MB of the 256 MB arena, so the half-full rule applies from the
+  first block, and a first-time block's plan went to the ring *instead of* the arena, at the
+  translation rate. A macOS boot is about 4M blocks and a plan is some 600 bytes: 2.4 GB of writes,
+  with the 2 GB ring (`HV_TRANS_CACHE_SPILL_MB=2048`) wrapped inside one boot. The guest's own disk
+  waits behind those writes on the same flash, which is why a boot with a cache file in front of it
+  ran slower than a boot without one, and the wrap was the freeze of seconds. One boot now appends
+  at most `HV_SPILL_COLD_MB` (64 MB) of those plans and past that records the block nowhere, which
+  costs the replay of a block the code cache lets go before it is translated a second time — that
+  second translation marks it hot, and the arena takes it then. The gate asks
+  `hv_trans_cache_spill_full` before it builds a plan, so a skipped block is not built and thrown
+  away (`core/translate.c`, `core/trans_cache.c`, `core/trans_cache.h`). What making room drops is
+  not counted against the budget: the arena turning over is the rate the ring is sized for.
+- The release no longer waits for the flash. It was `MS_SYNC` over everything written since the last
+  release, and once the ring has wrapped that range is the ring itself (2 GB): seconds of writing
+  held on the translation path, with every CPU placing blocks waiting behind it. Pages are handed to
+  the kernel with `MS_ASYNC` as they are written and given back (`MADV_DONTNEED`) from the low end of
+  what is owed, at most `HV_SPILL_RELEASE_MB` (64 MB) a call — so what a call gives back was written
+  at least that far back and has reached the file by then. A page still dirty when it is given back
+  is kept by the kernel, not lost, and a record torn by a kill is refused by its own sum
+  (`core/trans_cache.c`).
+- A turn-over that takes a guest-visible time says so: making room holds the cache's lock that every
+  CPU placing a block waits on, so one over 100 ms now logs `trans cache: making room took N ms
+  (dropped N plans, moved N MB, N entries)` instead of being read off a stopped clock
+  (`core/trans_cache.c`).
+- The save line names the cold part as well: `spill wrote 18140 (cold 12.0 MB), replayed 12190,
+  promoted 40, evicted 0`, so a log with `HV_STATS=0` says how much of the budget the boot spent
+  (`core/machine.c`, `docs/trans-cache.md`).
+- Verified on the build Mac: `make -B build/trans_cache.o build/ios/core/trans_cache.o
+  build/translate.o build/ios/core/translate.o build/machine.o build/ios/core/machine.o
+  build/dispatch.o build/ios/core/dispatch.o build/test_trans_cache build/test_jit` compiles clean,
+  `build/test_trans_cache` reports 0 failures (the cold budget is covered by setting `spill_cold`
+  past its cap: `spill_full` is 1, the put is refused, and what went in before it is still
+  replayed), and `build/test_jit` reports 0 failures. Not booted in a guest: the next log's
+  `trans cache: wrote ... (cold ...)` line says what the spill was handed, and whether a boot is
+  steady where it used to freeze.
 
 ### The start's press gives along the finger, and the flight never leaves two previews behind
 - The hero slot's emptiness read the root's zoom flag, passed down as a property: on a
@@ -40,27 +56,6 @@ Every change keeps its original author in the git history.
   scaling along the finger. The bounce's curve is carried on the change itself now,
   the same ease-out the lift's rise and a close's bounce take
   (`ios/Henge/HomeView.swift`).
-
-### The spill gives back everything written since its last release, and the save line says what it did
-- The release in `spill_sync` wrote out and gave back (MS_SYNC, MADV_DONTNEED) only the batch that
-  crossed `HV_SPILL_RELEASE_MB` (about 180 KB of the 64 MB), so the pages written before it stayed
-  in the mapping — the log of build 0929f69 reads `phys=5003.7 MiB resident=2484.5 MiB
-  available-before-jetsam=3188.3 MiB` at 1202507 ms — where what its own comment says is given
-  back is whatever has been written since the last release. The range written since then
-  (rel_lo to rel_hi, `HvTransSpill`) is the one msynced and given back now
-  (`core/trans_cache.c`).
-- The save line (every `HV_TRANS_CACHE_SAVE_SEC`, at a backgrounding and at the machine's end)
-  now ends with what the cache has done since the boot — `spill wrote`, `replayed`, `promoted`,
-  `evicted` — so a log with `HV_STATS=0` (the default) still says whether the spill pays: it is
-  what the cache costs once the arena is warm and at 198.1 MB of 256.0 MB, where the recording
-  gate sends every first-time block's plan to the 2 GB spill instead of the arena, and every miss
-  walks the spill's directory twice (`core/machine.c`, `docs/trans-cache.md`).
-- Verified on the build Mac: `make -B build/trans_cache.o build/ios/core/trans_cache.o
-  build/machine.o build/ios/core/machine.o build/test_trans_cache` compiles clean,
-  `build/test_trans_cache` reports 0 failures (its spill tests now run with
-  `HV_SPILL_RELEASE_MB=0`, so the release and the read-back from the file are covered). Not
-  booted in a guest: the next log's `trans cache: wrote ...` line says whether the spill is
-  paying.
 
 ### The video decoder's waiting frames grow with the guest's, and a decoder that fails a frame is remade
 - The `0.3.5 (101)` log of 2026-12-22 (`HV_VTDEC_TRACE=1`, 63030 lines) had one 4K HEVC session

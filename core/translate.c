@@ -2527,18 +2527,25 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     /* A block not translated before in this window is recorded in the arena only while it is under half full,
        where a cold boot still leaves a file of what it translated; past that, the room goes to blocks that came
        back (hv_trans_cache_hot). One it has not seen twice yet goes to the spill instead
-       (hv_trans_cache_spill_put) when there is one: it is still a block the code cache will take back, and the
-       ring is where its plan can wait for it without turning the arena over (a block sits in the code cache for
-       minutes, the arena turns over in seconds when cold plans fill it -- 100K a second in the 2026-12-09 log).
-       What bounds those writes is the recording gate, not the spill loop. A spill file otherwise does not change
-       that: recording every plan into it as well turned the ring over in seconds. The gate is the cache being warm
-       (a file gave it plans, or making room has run), not the arena being half full: a boot with no file to start
-       from has nothing worth defending, and stopping it at half full left half of a 256 MB arena unused on exactly
-       the boot whose file every boot after it reads. So the first boot fills, and from a file or the first
-       turn-over the half-full rule is what keeps the arena to what came back, and the spill to the rest. */
+       (hv_trans_cache_spill_put) while the spill's cold budget lasts -- it is still a block the code cache will
+       take back, and the ring is where its plan can wait for it without turning the arena over -- and is not
+       recorded at all once that budget is spent.
+       The budget is what keeps a boot's writes to the flash bounded. The gate does not slow recording down, it
+       moves it: without a budget every block the guest translates is appended to the ring, and a macOS boot is
+       about 4M blocks -- 2.4 GB of writes, the 2 GB ring wrapped inside the boot, and the guest's own disk
+       waiting behind the host's writes on the same flash. That is the boot of build 0929f69, unusable for it,
+       and why a boot with a cache file in front of it ran slower than one without. A cold plan past the budget
+       costs nothing to skip: a block the code cache lets go is translated again, and that second translation
+       marks it hot, which is what the arena keeps.
+       What this is not: a bound on the arena's own drops. Those are written too (make_room_locked), and the
+       arena turning over is the rate the ring is sized for. A cache is warm when a file gave it plans or making
+       room has run, not when the arena is half full: a boot with no file to start from has nothing worth
+       defending, and stopping it at half full left half of a 256 MB arena unused on exactly the boot whose file
+       every boot after it reads. So the first boot fills, and from a file or the first turn-over the half-full
+       rule is what keeps the arena to what came back, and the ring to what came back too. */
     int spill_only = 0;
     if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) {
-        if (!c->spill) return;
+        if (hv_trans_cache_spill_full(c)) return;
         spill_only = 1;
     }
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);

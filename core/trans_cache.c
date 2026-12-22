@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* The guest page whose plans a dump keeps together (core/machine.h HV_TLB_PAGE_BITS, 16 KB). It
@@ -232,6 +233,7 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
    nothing but plans that had never come back for the first pass to drop. */
 static int make_room_locked(HvTransCache *c, size_t need) {
     if (!c->entries || !c->count) return -1;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     /* Free the new plan's bytes, and a quarter of the arena in one go: otherwise every single plan
        from here on would pay for a compaction. */
     size_t room = (size_t)c->arena_capacity - c->arena_len;
@@ -296,6 +298,14 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     c->index = NULL;
     c->index_size = 0;
     hv_trans_cache_index(c);
+    /* One turn-over is a quarter of the arena written to the ring and the rest moved inside it, all
+       with the cache's lock held, which every CPU placing a block waits on: a turn-over that takes a
+       guest-visible time says so, with what it cost, rather than being read off a stopped clock. */
+    uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    if (took > 100ull * 1000ull * 1000ull)
+        fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, moved %.1f MB, "
+                        "%zu entries)\n",
+                (unsigned long long)(took / 1000000ull), ndropped, (double)w / (1024.0 * 1024.0), c->count);
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
        no longer cold -- recording is gated on it being under half full from now on (record_plan).
        The `used` marks were spent in the compaction above: the next turn-over's first pass drops
@@ -551,19 +561,34 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
    Dirty pages of the mapping are what the app's memory limit counts (phys_footprint), and the app
    sizes the spill in gigabytes: without giving them back the process's footprint climbs for the
    whole session until iOS kills it, pausing and saving among the casualties. So once what has been
-   written since the last release is past the threshold, the range all of it spans (rel_lo to rel_hi:
-   every batch since the last release, not only the one that crossed the threshold) is written out
-   (MS_SYNC -- the readback must never see a torn record) and the pages are given back with
-   MADV_DONTNEED; the next hit of one faults it in from the file again. Giving back only the batch
-   that crossed the threshold released 180 KB of every 64 MB, and the rest stayed in the mapping:
-   the log of build 0929f69 reads phys 5003.7 MiB, resident 2484.5 MiB, 3188.3 MiB before jetsam
-   (1202507 ms). The records are written far more often than they are read, and only the record
-   region is given back: the directory is hit on every add and find.
-   HV_SPILL_RELEASE_MB=0 releases on every batch, which is how the tests read the path back. */
+   written since the last release is past the threshold, pages are given back (MADV_DONTNEED) -- from
+   the low end of what is still owed, and at most a threshold's worth per call. What a call gives
+   back was written at least a threshold of records ago, so its writeback, queued here with MS_ASYNC,
+   has had that long to reach the file: nothing on this path waits for the flash. Waiting was the
+   stall: MS_SYNC of the range at the threshold waited for 64 MB, and once the ring wrapped the range
+   it covered was the ring itself (2 GB), which froze the guest for seconds while the device wrote --
+   the boot of build 0929f69, unusable for it. A page still dirty when it is given back is kept by
+   the kernel, not lost, and a record torn by a kill is refused by its own sum when it is read back.
+   Only the record region is given back: the directory is hit on every add and find.
+   HV_SPILL_RELEASE_MB=0 releases everything owed on every batch, which is how the tests read the
+   path back. */
 static uint64_t spill_release_bytes(void) {
     static int mb = -2;
     if (mb == -2) mb = getenv("HV_SPILL_RELEASE_MB") ? atoi(getenv("HV_SPILL_RELEASE_MB")) : 64;
     return (uint64_t)mb << 20;
+}
+
+/* Give back one release's worth of what is owed, from its low end. A ring that wrapped in between
+   leaves a range from its start to the highest written: this walks it a threshold at a time rather
+   than handing the whole of it to madvise at once. */
+static void spill_release(HvTransCache *c) {
+    struct HvTransSpill *s = c->spill;
+    uint64_t span = s->rel_hi - s->rel_lo, cap = spill_release_bytes();
+    size_t give = (cap && span > cap) ? (size_t)cap : (size_t)span;
+    madvise(s->base + s->rel_lo, give, MADV_DONTNEED);
+    s->rel_lo += give;
+    if (s->rel_hi <= s->rel_lo) { s->rel_lo = s->rel_hi = 0; s->dirty = 0; }
+    else s->dirty = s->dirty > give ? s->dirty - give : 0;
 }
 
 static void spill_sync(HvTransCache *c) {
@@ -576,9 +601,8 @@ static void spill_sync(HvTransCache *c) {
         msync((void *)from, len, MS_ASYNC);
         uintptr_t base = (uintptr_t)s->base;
         if (from >= base + (uintptr_t)s->data_off) {
-            /* The range to give back is everything written since the last release: a ring that
-               wrapped in between gives a range from its start to the highest written, and flushing
-               and giving back a clean page again is harmless. */
+            /* What is owed is everything written since the last release: a ring that wrapped in
+               between gives a range from its start to the highest written. */
             uint64_t lo = (uint64_t)(from - base), hi = lo + len;
             if (!s->rel_hi) s->rel_lo = lo, s->rel_hi = hi;
             else {
@@ -586,18 +610,29 @@ static void spill_sync(HvTransCache *c) {
                 if (hi > s->rel_hi) s->rel_hi = hi;
             }
             s->dirty += len;
-            if (s->dirty >= spill_release_bytes()) {
-                uintptr_t rfrom = base + (uintptr_t)s->rel_lo;
-                size_t rlen = (size_t)(s->rel_hi - s->rel_lo);
-                msync((void *)rfrom, rlen, MS_SYNC);
-                madvise((void *)rfrom, rlen, MADV_DONTNEED);
-                s->dirty = 0;
-                s->rel_lo = s->rel_hi = 0;
-            }
+            if (s->rel_hi > s->rel_lo && s->dirty >= spill_release_bytes()) spill_release(c);
         }
         s->sync_lo = s->sync_hi = 0;
     }
     s->unsynced = 0;
+}
+
+/* Cold plans -- a block the arena's recording gate did not keep -- are the ones a boot can afford
+   only so many of. The gate does not slow recording down, it moves it here, so without a budget
+   every block the guest translates is appended to the ring: a macOS boot is about 4M blocks, 2.4 GB
+   of writes, the 2 GB ring wrapped inside the boot, and the guest's own disk waiting behind the
+   host's writes on the same flash. That is the boot of build 0929f69 being slower with a cache file
+   in front of it than without one, and it is what the budget bounds: HV_SPILL_COLD_MB (64) is what
+   one boot may append this way, and 0 keeps the ring to what making room drops. What the arena drops
+   is not counted here: the arena turning over is the rate the ring is sized for. */
+static uint64_t spill_cold_bytes(void) {
+    static int mb = -2;
+    if (mb == -2) mb = getenv("HV_SPILL_COLD_MB") ? atoi(getenv("HV_SPILL_COLD_MB")) : 64;
+    return (uint64_t)(mb > 0 ? mb : 0) << 20;
+}
+
+int hv_trans_cache_spill_full(const HvTransCache *c) {
+    return !c || !c->spill || c->spill_cold >= spill_cold_bytes();
 }
 
 /* A plan the arena's recording gate did not keep, straight into the spill. The arena is a window of what came
@@ -608,6 +643,7 @@ static void spill_sync(HvTransCache *c) {
    records like the ones making room drops (spill_sync) -- same-boot replays read the mapping, not the flash. */
 int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p) {
     if (!c || !e || !p || !plan_counts_ok(p)) return -1;
+    if (hv_trans_cache_spill_full(c)) return -1;   /* the boot's cold budget is spent: the plan is not built */
     size_t need = plan_bytes(p->nhot, p->pool_at, p->npool, p->nrel, p->nsite);
     if (need > HV_TRANS_CACHE_MAX_PLAN) return -1;
     static __thread unsigned char *blob;
@@ -620,8 +656,14 @@ int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const 
     memset(blob, 0, need);
     plan_write(blob, p);
     pthread_mutex_lock(&c->lock);
-    int rc = c->spill ? spill_add(c, e, blob, need) : -1;
-    if (rc == 0 && c->spill && c->spill->unsynced >= 256) spill_sync(c);
+    int rc = -1;
+    if (!hv_trans_cache_spill_full(c)) {
+        rc = spill_add(c, e, blob, need);
+        if (rc == 0) {
+            c->spill_cold += need;
+            if (c->spill->unsynced >= 256) spill_sync(c);
+        }
+    }
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
