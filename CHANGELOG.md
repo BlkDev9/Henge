@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A multi-plane surface's plane goes into its host IOSurface by the GPU, not by the CPU
+- The formats the wallpaper and video use are the two-plane Metal ones (542 `RGB8_444_2P` on the
+  444f tiles, 540 `RGB8_420_2P` on the 420f ones, 503 `YCBCR8_444_2P` on the 4K surface): Metal
+  makes them over an IOSurface only, so a surface of one keeps a host copy of the guest's pixels
+  and cannot sit on its pages (`devices/pvg_metal.m`'s `makeMappedTexture`). The copy stays, but it
+  was a `memcpy` of every changed plane on the worker thread that also encodes the draws — up to
+  16.6 MB for the 4K surface, twenty times a second while the GPU reads it.
+- Each changed plane now goes over in the exec's own command buffer, as a blit from a linear R8 or
+  RG8 view of the guest's pages into the host surface's same plane (`blit_plane`), so the frame's
+  pixels never pass through the CPU. A plane either side cannot make a view of — rows off this
+  host's `minimumLinearTextureAlignmentForPixelFormat`, a plane wider than the guest's rows — is
+  still copied on the CPU, so a shape this host will not take behaves as before. `HV_PVG_GPU_SYNC=0`
+  turns it off.
+
 ### The spill stops writing every block the guest translates, and a turn-over stops writing at all
 - The boot of build `7f4c466faa98` said which of the two writes was the freeze. The cold budget held
   exactly (`spill wrote 1538211 (cold 64.0 MB)`), so the rest were the arena's drops: 1.4M plans,

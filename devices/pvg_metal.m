@@ -1502,8 +1502,75 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
     return row * s->plane_h[i];
 }
 
-/* Guest pixels into its IOSurface, when they changed. */
-static void sync_iosurface(HvObject *s) {
+/* HV_PVG_GPU_SYNC (on): a changed plane of a multi-plane surface is copied into its host IOSurface by the GPU,
+   from a linear texture over the guest's own bytes, instead of by the CPU. The formats that need this at all --
+   542 RGB8_444_2P on the wallpaper's 444f tiles, 540 RGB8_420_2P on the 420f ones, 503 YCBCR8_444_2P on the 4K
+   surface -- are the ones Metal will not let sit on a guest buffer (they exist only over an IOSurface), so the
+   copy stays; what changes is who does it. The plane's rows go from the guest's pages to the host surface's same
+   plane, an R8 or RG8 view on each side, which is a blit the GPU overlaps with the frames after it rather than a
+   memcpy of every frame on the worker thread that also encodes the draws (the 4K surface is 16.6 MB a frame, and
+   the copy runs up to twenty times a second). Where either side cannot be a view -- rows off this host's
+   alignment, a plane wider than the guest's rows -- the CPU copies that plane as before. */
+static int gpu_sync_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load(&on);
+    if (v < 0) {
+        const char *e = getenv("HV_PVG_GPU_SYNC");
+        v = !e || !*e || strcmp(e, "0") != 0;
+        atomic_store(&on, v);
+    }
+    return v;
+}
+
+/* One plane of `s` into its host IOSurface, by the GPU: 1 when the blit was encoded (the pixels are in the host
+   plane by the time this command buffer's draws read them), 0 when the caller must copy it on the CPU. The two
+   views are the plane's own format -- 1 byte a pixel for luma (plane 0), 2 for the CbCr/GB plane -- taken from the
+   host surface's plane geometry, which make_iosurface built from the guest's descriptor. */
+static int blit_plane(id<MTLDevice> device, HvObject *s, uint32_t i, id<MTLCommandBuffer> cb,
+                      id<MTLBlitCommandEncoder> *blit) {
+    id<MTLBuffer> pages = (id<MTLBuffer>)s->object;
+    if (!gpu_sync_on() || !device || !s->iosurface || !pages || !cb || !blit || i >= 2) return 0;
+    size_t w = IOSurfaceGetWidthOfPlane(s->iosurface, i);
+    size_t h = IOSurfaceGetHeightOfPlane(s->iosurface, i);
+    size_t bpe = IOSurfaceGetBytesPerElementOfPlane(s->iosurface, i);
+    MTLPixelFormat fmt = bpe == 1   ? MTLPixelFormatR8Unorm
+                         : bpe == 2 ? MTLPixelFormatRG8Unorm
+                         : bpe == 4 ? MTLPixelFormatRGBA8Unorm
+                                    : MTLPixelFormatInvalid;
+    if (fmt == MTLPixelFormatInvalid || !w || !h) return 0;
+    uint64_t off = s->first + s->plane_from[i], row = s->plane_row[i];
+    if (row < w * bpe || s->plane_h[i] < h || off > pages.length) return 0;
+    if (row * h > pages.length - off) return 0;
+    MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    src.storageMode = MTLStorageModeShared;
+    src.usage = MTLTextureUsageShaderRead;
+    if (!linear_texture_fits(device, src, off, row, pages.length)) return 0;
+    id<MTLTexture> from = [pages newTextureWithDescriptor:src offset:off bytesPerRow:row];
+    if (!from) return 0;
+    MTLTextureDescriptor *dst = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    dst.storageMode = MTLStorageModeShared;
+    dst.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> to = [device newTextureWithDescriptor:dst iosurface:s->iosurface plane:i];
+    if (!to) return 0;
+    if (!*blit) *blit = [cb blitCommandEncoder];
+    [*blit copyFromTexture:from
+               sourceSlice:0
+               sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(w, h, 1)
+                 toTexture:to
+          destinationSlice:0
+          destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+    static int told;
+    if (told++ < 4)
+        fprintf(stderr, "hengevm: pvg-metal: plane %u of a %zux%zu host surface by the GPU (%zu bytes a row)\n", i, w, h, (size_t)row);
+    return 1;
+}
+
+/* Guest pixels into its IOSurface, when they changed. `cb` and `blit` are the exec's, where a plane can go over by
+   the GPU (blit_plane); newIOSurface has none of its own and gives nil, so the first copy is the CPU's. */
+static void sync_iosurface(id<MTLDevice> device, HvObject *s, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> *blit) {
     if (!s->iosurface) return;
     const uint8_t *from = s->mapped + s->first;
     BOOL by_plane = s->plane_count && IOSurfaceGetPlaneCount(s->iosurface) >= s->plane_count;
@@ -1514,6 +1581,13 @@ static void sync_iosurface(HvObject *s) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
             hashes[i] = hash_range(from + s->plane_from[i], plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
+        }
+        if (!changed) return;
+        /* The planes the GPU can take go over now, in the exec's own command buffer, so the CPU never touches a
+           frame's pixels; what it cannot take (an alignment, a shape) the CPU copies below as it always did. */
+        for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
+            if (!(changed & 1u << i)) continue;
+            if (blit_plane(device, s, i, cb, blit)) have[i] = hashes[i], changed &= ~(1u << i);
         }
         if (!changed) return;
     } else {
@@ -1609,7 +1683,7 @@ static void sync_iosurface(HvObject *s) {
         for (int i = 0; i < 96; i++) [m appendFormat:@" %08x", ((const uint32_t *)desc)[i]];
         [self complain:m];
     }
-    sync_iosurface(surface);
+    sync_iosurface(device, surface, nil, NULL);
 }
 
 /* A surface (IOSurface in the guest): a texture over its guest pages, so the
@@ -3213,7 +3287,7 @@ typedef struct {
         if (o->mapped && page_check_due(o, &o->pages_checked)) refresh_pages(self, task, o);
         if (o->surface && o->surface->iosurface && page_check_due(o->surface, &o->surface->iosurface_checked)) {
             if (capture && !first_fallback) first_fallback = hv_scroll_trace_now();
-            sync_iosurface(o->surface);
+            sync_iosurface(device, o->surface, cb, &blit);
         }
         if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
