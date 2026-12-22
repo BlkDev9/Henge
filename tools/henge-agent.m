@@ -531,6 +531,7 @@ static CGDisplayStreamRef tbStream;
 static void *tbSimulator; /* the second generation's simulator, or NULL on the first */
 static int tbInitialStatus;
 static double tbLastFrame;
+static unsigned tbStarts; /* counts touchBarStart()s, so an old wait cannot touch a new stream */
 
 /* Looks for both generations' symbols in both private frameworks (the second generation's are
    DFRFoundation's, the first generation's stream SkyLight's), once. Either generation is
@@ -606,6 +607,8 @@ static void sendTouchBarFrame(IOSurfaceRef surface) {
 static void touchBarStart(void) {
     if (tbStream || !loadTouchBar()) return;
     tbLastFrame = 0;
+    tbStarts++;
+    unsigned starts = tbStarts;
     dispatch_queue_t queue = dispatch_queue_create("henge.touchbar", DISPATCH_QUEUE_SERIAL);
     CGDisplayStreamFrameAvailableHandler handler = ^(CGDisplayStreamFrameStatus status, uint64_t time,
                                                      IOSurfaceRef surface, CGDisplayStreamUpdateRef update) {
@@ -638,13 +641,31 @@ static void touchBarStart(void) {
               tbSimulator ? @"second generation" : @"first generation");
     if (tbStream && started != kCGErrorSuccess) hengeLog(@"Touch Bar: the stream did not start (%d)", (int)started);
     if (tbStream) {
-        // A stream can run while the Mac draws nothing into it (a window server that keeps
-        // the DFR display empty): one line after a few seconds says so, so helper.log tells
-        // a Mac that has not drawn its bar from a helper whose stream never started. The
-        // DFR's own status says whether the display was ever turned on.
+        // A stream can run while the Mac draws nothing into it. On macOS 26 and later the
+        // second generation's stream is known to stay empty even while its DFR display is on,
+        // so after three silent seconds the helper tears it down and asks the first
+        // generation for the strip instead; a log line still says so, so the device sees why.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (tbLastFrame == 0)
-                hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet (DFR status %d)", tbStatus ? tbStatus() : -1);
+            if (tbStarts != starts || tbLastFrame != 0 || !tbStream) return;
+            if (tbSimulator) {
+                CGDisplayStreamStop(tbStream);
+                CFRelease(tbStream);
+                tbStream = NULL;
+                if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
+                tbSimulator = NULL;
+                hengeLog(@"Touch Bar: the second generation drew nothing in 3 s; asking the first generation");
+                if (tbStreamCreate && tbSetStatus) {
+                    tbInitialStatus = tbStatus ? tbStatus() : 0;
+                    if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
+                    tbStream = tbStreamCreate(0, queue, handler);
+                    CGError started = tbStream ? CGDisplayStreamStart(tbStream) : kCGErrorSuccess;
+                    hengeLog(@"Touch Bar: %@ (first generation)", tbStream ? @"streaming" : @"no stream");
+                    if (tbStream && started != kCGErrorSuccess) hengeLog(@"Touch Bar: the stream did not start (%d)", (int)started);
+                }
+                if (!tbStream) hengeLog(@"Touch Bar: no first generation to fall back to; the strip stays empty");
+                return;
+            }
+            hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet (DFR status %d)", tbStatus ? tbStatus() : -1);
         });
     }
 }
