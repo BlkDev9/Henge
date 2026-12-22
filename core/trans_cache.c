@@ -222,6 +222,22 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
     return rc;
 }
 
+/* Whether the plans making room drops are appended to the ring, HV_SPILL_DROPS. Off unless asked,
+   because the boot of build 7f4c466faa98 says what that costs and what it buys. It wrote 1538211
+   plans to the ring, of which only the gate's cold ones were 64 MB (about 100k): 1.4M were the
+   arena's drops, ~900 MB of flash during one boot, and they are written where making room runs,
+   with the cache's lock held -- the `making room took` lines of that boot are 2600, 3827, 2312,
+   1914, 1596 and 1479 ms, and the ones that took 108 ms are the same turn-over with less behind it.
+   What it bought: 963730 replays, each of a plan used once, against some 30M blocks the boot
+   translated -- about 3% of the work for the stall and the flash. The ring still keeps what the
+   recording gate appends (bounded by HV_TRANS_COLD_MB), and what an earlier boot left in it is
+   still reachable: nothing is written over until the ring wraps. HV_SPILL_DROPS=1 (or on) restores
+   the old behaviour for a boot that would rather have the replays. */
+static int spill_drops(void) {
+    const char *v = getenv("HV_SPILL_DROPS");   /* a turn-over is rare: read it, do not cache it */
+    return v && (v[0] == '1' || v[0] == 'o' || v[0] == 'O' || v[0] == 'y' || v[0] == 'Y');
+}
+
 /* Make room for one more plan of `need` bytes, with the lock held. A cache that loaded a full file
    used to stop recording on its first miss and keep that first boot's plans for ever. Instead the
    oldest plans go: first the ones nothing has asked for since the last turn-over, and only if that
@@ -258,22 +274,22 @@ static int make_room_locked(HvTransCache *c, size_t need) {
         if (freed >= target && ndropped >= need_entries) break;
     }
     if (!ndropped) { free(drop); return -1; }
-    /* What is going is appended to the spill file before the arena is compacted over it: a block the
-       ring takes back must still be placeable from its plan, and this is the only moment the plan's
-       bytes are known to be where the entry says they are. Every dropped plan is written, replayed
-       or not. Gating the write on `used` (replayed from the arena this boot) made it unreachable: a
-       whole field log (2026-12-10, 250 s) wrote 0 plans and replayed 0 from the file, because the
-       arena turns over in seconds while the code cache keeps a block for minutes, so a plan is
-       dropped long before anything asks for its bytes again -- and nothing is ever marked used.
-       What bounds the writes now is the recording gate in record_plan (nothing cold is recorded
-       past a half-full arena), not this loop: that log dropped 178K plans in 250 s, about 700 a
-       second, where the ungated boot of 2026-12-09 dropped 100K a second and turned the ring over
-       in seconds. One copy each into the mapping, one writeback for the batch (spill_sync), not
-       one system call a plan. */
-    if (c->spill) {
+    /* What is going can be appended to the spill file before the arena is compacted over it: a block
+       the ring takes back must still be placeable from its plan, and this is the only moment the
+       plan's bytes are known to be where the entry says they are. That write is off unless
+       HV_SPILL_DROPS asks for it (see spill_drops above): it is the turn-over's stall and 1.4M plans
+       of flash a boot for replays worth about 3% of the translation. Gating it on `used` (replayed
+       from the arena this boot) instead is what a whole field log (2026-12-10, 250 s) showed cannot
+       work -- it wrote 0 plans and replayed 0, because the arena turns over in seconds while the
+       code cache keeps a block for minutes, so a plan is dropped long before anything asks for its
+       bytes again, and nothing is ever marked used. When it does run it is one copy each into the
+       mapping and one writeback for the batch (spill_sync), not one system call a plan. */
+    size_t nspilled = 0;
+    if (c->spill && spill_drops()) {
         for (size_t i = 0; i < c->count; i++)
-            if (drop[i] && c->entries[i].plan_len)
-                spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len);
+            if (drop[i] && c->entries[i].plan_len &&
+                spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len) == 0)
+                nspilled++;
         spill_sync(c);
     }
     size_t w = 0, k = 0;
@@ -298,14 +314,16 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     c->index = NULL;
     c->index_size = 0;
     hv_trans_cache_index(c);
-    /* One turn-over is a quarter of the arena written to the ring and the rest moved inside it, all
-       with the cache's lock held, which every CPU placing a block waits on: a turn-over that takes a
-       guest-visible time says so, with what it cost, rather than being read off a stopped clock. */
+    /* One turn-over is a quarter of the arena written back to the ring (unless HV_SPILL_DROPS asked
+       for it) and the rest moved inside the arena, all with the cache's lock held, which every CPU
+       placing a block waits on: a turn-over that takes a guest-visible time says so, with what it
+       cost, rather than being read off a stopped clock. The boot of build 7f4c466faa98 read
+       `2600 ms (dropped 90966 plans, moved 192.0 MB, 318630 entries)` and `3827 ms` of the same. */
     uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     if (took > 100ull * 1000ull * 1000ull)
-        fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, moved %.1f MB, "
-                        "%zu entries)\n",
-                (unsigned long long)(took / 1000000ull), ndropped, (double)w / (1024.0 * 1024.0), c->count);
+        fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, %zu to the ring, "
+                        "moved %.1f MB, %zu entries)\n",
+                (unsigned long long)(took / 1000000ull), ndropped, nspilled, (double)w / (1024.0 * 1024.0), c->count);
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
        no longer cold -- recording is gated on it being under half full from now on (record_plan).
        The `used` marks were spent in the compaction above: the next turn-over's first pass drops

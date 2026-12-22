@@ -497,9 +497,10 @@ int main(void) {
             { .va = 0x2000, .pa = 0x30000, .flags = 1, .ninsns = 5, .hash = 0x52 },
             { .va = 0x3000, .pa = 0x40000, .flags = 1, .ninsns = 5, .hash = 0x53 },
         };
-        /* a plan nothing came back for is written too: the arena drops it seconds after it was
-           recorded and the code cache gives its block back minutes later, so gating the write on
-           an arena replay wrote nothing at all in a whole boot's log */
+        /* what making room drops is written to the ring only when HV_SPILL_DROPS asks for it (the
+           boot of build 7f4c466faa98 wrote 1.4M of them, ~900 MB of flash, for 963k replays and a
+           turn-over of 2.6 to 3.8 s), and is written when it does: the arena drops a plan seconds
+           after it was recorded and the code cache gives its block back minutes later */
         {
             static char unused[280], unused_file[288];
             snprintf(unused, sizeof unused, "%shenge-trans-cache-test-unused", fixture_root());
@@ -509,12 +510,18 @@ int main(void) {
             CHECK(hv_trans_cache_init(&u, 2, 4096) == 0);
             u.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
             CHECK(hv_trans_cache_spill(&u, unused, 8) == 0);
+            unsetenv("HV_SPILL_DROPS");   /* off unless asked: the default this test starts from */
             for (int i = 0; i < 3; i++) CHECK(hv_trans_cache_add_plan(&u, &e[i], &q) == 0);
-            CHECK(u.count == 2 && u.evicted == 1 && u.spill_written == 1);
+            CHECK(u.count == 2 && u.evicted == 1 && u.spill_written == 0);   /* dropped, not written */
+            setenv("HV_SPILL_DROPS", "1", 1);
+            CHECK(hv_trans_cache_add_plan(&u, &e[0], &q) == 0);               /* another turn-over, this one written */
+            CHECK(u.evicted == 2 && u.spill_written == 1);
+            /* the plan that went this time is e[1]: the first entry nothing has replayed */
             HvTransCachePlan kept;
-            CHECK(hv_trans_cache_spill_plan(&u, e[0].va, e[0].pa, 1, e[0].hash, NULL, 0, &kept) == 0);
+            CHECK(hv_trans_cache_spill_plan(&u, e[1].va, e[1].pa, 1, e[1].hash, NULL, 0, &kept) == 0);
             hv_trans_cache_free(&u);
             remove(unused_file);
+            /* the rest of the spill tests are about the write path, so the knob stays on */
         }
         /* a plan the arena's recording gate did not keep goes straight to the spill: the block is still one
            the code cache takes back, and a replay finds it there though the arena never held it */

@@ -6,20 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The spill stops writing every block the guest translates, and stops waiting for the flash
-- What made the cache cost more than it gave on build `0929f69` was the recording gate's own path:
-  a loaded file arrives at 198.1 MB of the 256 MB arena, so the half-full rule applies from the
-  first block, and a first-time block's plan went to the ring *instead of* the arena, at the
-  translation rate. A macOS boot is about 4M blocks and a plan is some 600 bytes: 2.4 GB of writes,
-  with the 2 GB ring (`HV_TRANS_CACHE_SPILL_MB=2048`) wrapped inside one boot. The guest's own disk
-  waits behind those writes on the same flash, which is why a boot with a cache file in front of it
-  ran slower than a boot without one, and the wrap was the freeze of seconds. One boot now appends
-  at most `HV_SPILL_COLD_MB` (64 MB) of those plans and past that records the block nowhere, which
-  costs the replay of a block the code cache lets go before it is translated a second time — that
-  second translation marks it hot, and the arena takes it then. The gate asks
-  `hv_trans_cache_spill_full` before it builds a plan, so a skipped block is not built and thrown
-  away (`core/translate.c`, `core/trans_cache.c`, `core/trans_cache.h`). What making room drops is
-  not counted against the budget: the arena turning over is the rate the ring is sized for.
+### The spill stops writing every block the guest translates, and a turn-over stops writing at all
+- The boot of build `7f4c466faa98` said which of the two writes was the freeze. The cold budget held
+  exactly (`spill wrote 1538211 (cold 64.0 MB)`), so the rest were the arena's drops: 1.4M plans,
+  ~900 MB of flash in one boot, written inside making room with the cache's lock held, which is what
+  every CPU placing a block waits on. Its new line reads `making room took 2600 ms (dropped 90966
+  plans, moved 192.0 MB, 318630 entries)`, `3827 ms`, `2312`, `1914`, `1596`, `1479` — and `108 ms`
+  for the same turn-over with less written behind it. What those writes bought was `replayed
+  963730`, each of a plan used once, against some 30M blocks the boot translated: about 3% of the
+  work, for the stall and the flash. So a drop is not written any more unless `HV_SPILL_DROPS=1`
+  asks for it (`core/trans_cache.c`); the gate's cold plans still go in, and what an earlier boot
+  left in the ring is still replayed. What making room drops is not counted against the cold
+  budget: the arena turning over is the rate the ring is sized for.
+- The turn-over's own line now says how much of it was the ring: `making room took 2600 ms (dropped
+  90966 plans, 0 to the ring, moved 192.0 MB, 318630 entries)` (`core/trans_cache.c`).
 - The release no longer waits for the flash. It was `MS_SYNC` over everything written since the last
   release, and once the ring has wrapped that range is the ring itself (2 GB): seconds of writing
   held on the translation path, with every CPU placing blocks waiting behind it. Pages are handed to
@@ -28,21 +28,17 @@ Every change keeps its original author in the git history.
   at least that far back and has reached the file by then. A page still dirty when it is given back
   is kept by the kernel, not lost, and a record torn by a kill is refused by its own sum
   (`core/trans_cache.c`).
-- A turn-over that takes a guest-visible time says so: making room holds the cache's lock that every
-  CPU placing a block waits on, so one over 100 ms now logs `trans cache: making room took N ms
-  (dropped N plans, moved N MB, N entries)` instead of being read off a stopped clock
-  (`core/trans_cache.c`).
 - The save line names the cold part as well: `spill wrote 18140 (cold 12.0 MB), replayed 12190,
   promoted 40, evicted 0`, so a log with `HV_STATS=0` says how much of the budget the boot spent
   (`core/machine.c`, `docs/trans-cache.md`).
 - Verified on the build Mac: `make -B build/trans_cache.o build/ios/core/trans_cache.o
   build/translate.o build/ios/core/translate.o build/machine.o build/ios/core/machine.o
   build/dispatch.o build/ios/core/dispatch.o build/test_trans_cache build/test_jit` compiles clean,
-  `build/test_trans_cache` reports 0 failures (the cold budget is covered by setting `spill_cold`
-  past its cap: `spill_full` is 1, the put is refused, and what went in before it is still
-  replayed), and `build/test_jit` reports 0 failures. Not booted in a guest: the next log's
-  `trans cache: wrote ... (cold ...)` line says what the spill was handed, and whether a boot is
-  steady where it used to freeze.
+  `build/test_trans_cache` reports 0 failures (a drop with `HV_SPILL_DROPS` unset leaves
+  `spill_written` at 0 and the plan unreadable, and the same drop with it set writes the plan and reads
+  it back; the cold budget is covered by setting `spill_cold` past its cap), and `build/test_jit`
+  reports 0 failures. Not booted in a guest: the next log's `making room took` lines are the
+  measurement, and `spill wrote` should fall to about the cold plans alone.
 
 ### The start's press gives along the finger, and the flight never leaves two previews behind
 - The hero slot's emptiness read the root's zoom flag, passed down as a property: on a

@@ -229,19 +229,15 @@ physical page is checked only by the exact lookup; the content lookup keeps the 
 and lets the page move, but only a plan with no RAM pointer is accepted from it. Each plan is
 written once, when the arena drops it or skips it, and nothing is read at start-up.
 
-Every dropped plan is written, replayed or not. So is a plan the arena's recording gate skips
-(`hv_trans_cache_spill_put`): the block is still one the code cache will take back, and the
-ring is where its plan can wait for it. Without that, the plans of the blocks the gate keeps
-out of the warm arena were never written anywhere, and the log read `spill: 0 written, 0
-replayed` while the code cache took blocks back. Gating the write on an arena replay made it
-unreachable as well: the arena turns over in seconds and the code cache keeps a block for
-minutes, so a plan is dropped long before anything asks for its bytes again. What bounds those
-writes is the cold budget (`HV_SPILL_COLD_MB`, 64 MB a boot) and nothing else: the gate sends a
-plan here rather than to the arena, so the write rate was the translation rate, which is not a
-bound -- that is the 4M blocks and 2.4 GB a boot the budget was added for. What the gate does
-bound is the arena: the 2026-12-10 log dropped 178K plans in 250 s, about 700 a second, where
-recording everything dropped 100K a second (8.8M in the 2026-12-09 log, 5 replayed) and turned a
-256 MB ring over in seconds.
+Every plan that making room drops *can* be written, and it is written only when `HV_SPILL_DROPS=1`
+asks for it. That is what the boot of build `7f4c466faa98` says the write is worth: 1538211 plans
+appended, of which the gate's cold ones were 64 MB (about 100k) and the rest were the arena's drops —
+~900 MB of flash in one boot, written where making room runs, with the cache's lock held. The
+`making room took` lines of that boot are 2600, 3827, 2312, 1914, 1596 and 1479 ms; the ones that took
+108 ms are the same turn-over with less written behind it. What those writes bought was 963730
+replays, each of a plan used once, against some 30M blocks the boot translated: about 3% of the
+translation, for the stall and the flash. Left on, the ring still holds what an earlier boot put in it
+(nothing is written over until the ring wraps), and the recording gate's own plans still go in.
 
 The ring wraps when it is full and overwrites its oldest records. A slot that still names an
 overwritten record cannot hand back another block's plan: the lookup compares the slot's stamp with
@@ -269,18 +265,21 @@ hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/t
 ```
 
 The spill's numbers are what says whether it pays: plans appended since the boot, how much of that
-was the recording gate's cold plans (and so how much of the budget the boot spent: 64 MB is the
-cap, and there it stopped appending them), replays that came from the file rather than the arena.
-They are on the save line too (`spill wrote`, `cold`, `replayed`, `promoted`, `evicted`, since this
-boot), so a log whose `HV_STATS` is off still has them at every save. `written` should stay close to
-the number of plans the arena dropped (the `evicted` count) plus the cold plans the gate appended,
-which the budget holds to a bounded number; a `written` far past both is the gate writing plans
-nothing asks for, which is what the budget was added for. A `written` stuck at 0 is the bug this
-section used to have (only replayed plans were written, and the arena drops a plan long before its
-block comes back). A zero `from the spill` share in a short boot is
-normal -- the ring has not given a block back yet. `promoted/s` is how many of those replays went
-back into the arena: it should track the spill hits closely, and it falling behind them means the
-arena is churning faster than the promotions can settle into it.
+was written (`HV_SPILL_DROPS`, off unless asked), how much of it was the recording gate's cold plans
+(and so how much of the budget the boot spent: 64 MB is the cap, and there it stopped appending them),
+and replays that came from the file rather than the arena. They are on the save line too (`spill
+wrote`, `cold`, `replayed`, `promoted`, `evicted`, since this boot), so a log whose `HV_STATS` is off
+still has them at every save. With the drop writes off, `written` should be about the cold plans the
+gate appended and nothing else; with `HV_SPILL_DROPS=1` it should be close to the plans the arena
+dropped (the `evicted` count) plus those. A `written` stuck at 0 was the bug this section used to
+have (only replayed plans were written, and the arena drops a plan long before its block comes back).
+A zero `from the spill` share in a short boot is normal -- the ring has not given a block back yet.
+`promoted/s` is how many of those replays went back into the arena: it should track the spill hits
+closely, and it falling behind them means the arena is churning faster than the promotions can settle
+into it. The line that says what a turn-over costs is `hengevm: trans cache: making room took N ms
+(dropped N plans, N to the ring, moved N MB, N entries)`, printed for any turn-over over 100 ms: with
+the drop writes off it is the move and the index, and the boot of build `7f4c466faa98` read 2600 and
+3827 ms with them on.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose
