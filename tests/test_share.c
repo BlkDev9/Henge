@@ -147,7 +147,8 @@ int main(void) {
     check("bad focus refused", http("PUT", "/.henge/focus", NULL, "2", 1, NULL, 0, NULL, NULL) == 400);
 
     /* One line of the Mac's helper's log: taken, and put in henge.log beside the app's lines. */
-    check("helper log line accepted", http("PUT", "/.henge/log", "X-Henge-Agent: 1\r\n", "Touch Bar: streaming (second generation)", 40, NULL, 0, NULL, NULL) == 204);
+    check("helper log line accepted", http("PUT", "/.henge/log", "X-Henge-Agent: 2\r\n", "Touch Bar: streaming (second generation)", 40, NULL, 0, NULL, NULL) == 204);
+    check("the helper that logs reads as version 2", hv_share_agent_version() == 2);
     check("empty log line accepted", http("POST", "/.henge/log", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
     check("log is written, not read", http("GET", "/.henge/log", NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
 

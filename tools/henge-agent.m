@@ -29,11 +29,13 @@
 
 #define HOST "10.0.2.4"
 
-// The helper's interface version, sent as X-Henge-Agent: 1 on every request. It is the first
-// to report one, and it streams the Mac's Touch Bar when the device asks for it; a helper
-// from before sends no such header, which is how Henge tells an older Guest Tools from the
-// current one (host/share.c).
-#define HENGE_AGENT_VERSION 1
+// The helper's interface version, sent as X-Henge-Agent on every request, so Henge can tell an
+// older Guest Tools from the current one (host/share.c, Sharing.touchBarHelperVersion). 1 was
+// the first to report one, and streams the Mac's Touch Bar when the device asks for it; 2 also
+// sends every line it logs to Henge (hengeReport), which is where a Touch Bar that does not
+// appear says why. Both are needed: a helper that asks for the strip and draws none says
+// nothing anywhere the device can read unless it can report.
+#define HENGE_AGENT_VERSION 2
 
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
 // which only keeps the session; the same lines are appended to helper.log in

@@ -45,10 +45,12 @@ enum Sharing {
         return helperRunningCached
     }
 
-    /// The helper's interface version at which it streams the Mac's Touch Bar: a helper
-    /// from before that header reports none (0), so Guest Tools is installed but out of
-    /// date, and running the set up command again updates it (host/share.c).
-    static let touchBarHelperVersion: Int32 = 1
+    /// The helper's interface version Henge needs: 1 streams the Mac's Touch Bar, 2 also sends the
+    /// lines it logs to Henge, which is the only way a Touch Bar that never appears explains
+    /// itself (the device cannot read helper.log on the Mac). A helper from before the header
+    /// reports none (0), so Guest Tools is installed but out of date, and running the set up
+    /// command again updates it (host/share.c).
+    static let touchBarHelperVersion: Int32 = 2
     /// The Guest Tools helper's interface version, as its X-Henge-Agent header reports it:
     /// 0 until one reports it (an older helper, or none running).
     static var helperVersion: Int32 { henge_share_agent_version() }

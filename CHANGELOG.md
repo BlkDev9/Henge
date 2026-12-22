@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Guest Tools says which build it is, so an out-of-date one is offered its update
+- Guest Tools from before the Touch Bar read as current, and the app never offered the
+  update: the helper's interface version stayed 1 across the build that taught it to report
+  its log lines, so nothing on the device could tell the two apart — and a helper that
+  answers the Touch Bar ask was taken as proof of being current, which every helper with the
+  bar does, including one that then draws nothing. The helper is version 2 now, and only the
+  version decides, so Details › Sharing says "Needs update" and offers **Update Guest Tools**
+  (`tools/henge-agent.m`, `ios/Henge/Sharing.swift`, `ios/Henge/TouchBar.swift`,
+  `host/share.h`, `ios/Henge/Native/henge-vm.h`).
+- Every line the helper logs goes to Henge as well (`PUT /.henge/log`), which prints it as
+  `hengevm: helper: ...` in henge.log: what the helper says about a Touch Bar stream it could
+  not make, or an input method it could not select, is in the log that gets shared instead of
+  only in `helper.log` on the Mac, out of the device's reach (`tools/henge-agent.m`,
+  `host/share.c`).
+- The host logs the steps it sees — `hengevm: touch bar: the device asked for the strip` and
+  `hengevm: touch bar: the Mac's helper asked for the strip` — so a session's log says whether
+  the ask reached the Mac at all (`host/share.c`).
+- Verified on the build Mac: `make build/henge-agent` compiles clean, `make build/test_share`
+  passes (61 checks, 0 failures, a helper that logs reading as version 2), and the iOS Swift
+  typecheck passes. Not yet run in a guest: run Set Up Guest Tools once from Details › Sharing,
+  and the next henge.log says which step stopped.
+
 ### The start's press gives along the finger, and the flight never leaves two previews behind
 - The hero slot's emptiness read the root's zoom flag, passed down as a property: on a
   lift the hero re-rendered from its own observation of `BootFlight` in the same pass

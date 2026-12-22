@@ -108,22 +108,23 @@ import UIKit
         ready = true
     }
 
-    /// Which Guest Tools the Mac has, from what the share server has heard of it and the
-    /// version its requests carry: a helper that has answered the Touch Bar ask is current
-    /// (even before its first versioned request is read back), one heard from within the
-    /// last 40 s whose version is below `Sharing.touchBarHelperVersion` is an older
-    /// build, and one not heard from is not running. A change is logged once, so the
-    /// session's log says why no bar came.
+    /// Which Guest Tools the Mac has, from the version its requests carry: a helper heard from
+    /// within the last 40 s whose version is below `Sharing.touchBarHelperVersion` is an older
+    /// build, one heard from at the needed version is current, and one not heard from is not
+    /// running. Asking for the strip is not evidence of currency: every helper that has the
+    /// Touch Bar asks for it, including one from before the log reporting, which asks and then
+    /// draws nothing -- so only the version tells the two apart. A change is logged once, so
+    /// the session's log says why no bar came.
     private func checkHelper() {
         let seen = henge_share_agent_seen()
         let running = seen >= 0 && seen < 40
         let state: MacHelper
-        if ready || (running && henge_share_agent_version() >= Sharing.touchBarHelperVersion) {
-            state = .current
-        } else if running {
-            state = .outdated
-        } else {
+        if !running {
             state = .missing
+        } else if henge_share_agent_version() >= Sharing.touchBarHelperVersion {
+            state = .current
+        } else {
+            state = .outdated
         }
         guard state != helper else { return }
         helper = state
