@@ -270,13 +270,19 @@ struct SessionView: View {
                 }
                 .allowsHitTesting(!veilDanger)
                 typingLoupe(layout)
-                // The Mac's Touch Bar, a popup over the keyboard while it is up (Settings ›
-                // Keyboard, on by default): the popup watches the relay itself, so a new strip
-                // redraws only it. It stands over the loupe, and the loupe gives way to its
-                // place (`loupeRoom`): the strip is what says the screen's word while it is
-                // up, the loupe what shows the screen's picture.
-                if typing && touchBarOn {
-                    TouchBarShelf(full: full, keyboard: insets.bottom)
+                // The Mac's Touch Bar, over the keyboard while it is up, and beside the
+                // session's controls otherwise (Settings › Keyboard, on by default): the
+                // popup watches the relay itself, so a new strip redraws only it. It
+                // stands over the loupe, and the loupe gives way to its place
+                // (`loupeRoom`): the strip is what says the screen's word while it is up,
+                // the loupe what shows the screen's picture. With the controls on it
+                // clears them: below the upright row, which sits under the screen, and
+                // above the floating pill, which sits at a landscape window's bottom.
+                if touchBarOn && (typing || !controlsHidden) {
+                    let shelfBottom = !typing
+                        ? (landscape ? 0 : max(full.height - layout.screen.maxY - 72, 0))
+                        : 0
+                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
                         // and the popup stands at the keyboard's edge — it stays on top of
@@ -394,12 +400,18 @@ struct SessionView: View {
                     .onChange(of: showDetails) { _, on in
                         guard on else { return }
                         refreshDetails()
-                        // The saved picture is read off the main thread; it lands only
-                        // while the page is still up, so a quick close never sets it.
-                        let file = MacPreview.file(for: mac).path
+                        // The backdrop is the Mac as it is now, not the preview the Home
+                        // hero still carries: that file is saved a minute at a time, and
+                        // early in a session it still held the picture the start's zoom
+                        // flew in — the preview that should have disappeared at the
+                        // zoom's end. `saveNow` reads the guest framebuffer as it is;
+                        // off the main thread, as the shutdown's own capture is.
                         Task { @MainActor in
+                            await Task.detached(priority: .userInitiated) {
+                                MacPreview.saveNow(for: mac)
+                            }.value
                             let image = await Task.detached(priority: .userInitiated) {
-                                UIImage(contentsOfFile: file)
+                                UIImage(contentsOfFile: MacPreview.file(for: mac).path)
                             }.value
                             if showDetails { detailsBackdrop = image }
                         }
@@ -1771,6 +1783,10 @@ struct SessionView: View {
                 .padding(.top, Desk.pageTop) // the same title height as every barless page
                 .padding(.bottom, 24)
                 .deskColumn()
+                // The cards read a little of the blurred Mac behind them: the page's
+                // backdrop is its own look, and opaque grey cards over it left the blur
+                // to the margins alone.
+                .environment(\.deskCardFill, Desk.card.opacity(0.85))
             }
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
