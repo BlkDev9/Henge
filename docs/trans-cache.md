@@ -98,6 +98,12 @@ The per-block hash cannot see that case: the same bytes translated by a differen
 `hv_translate_emitter_stamp` (`__TIMESTAMP__` of `core/translate.c`) is part of the fingerprint too,
 so an emitter change refuses the file even when nobody bumped the format string -- which is how a
 file written before replay stopped placing its own plan went on being replayed after that fix.
+The fingerprint also takes `HV_GUEST_CACHE_ID`, which the app sets to the Mac's own id at every
+boot (EngineTuning.setTransCache): the same bytes in another guest's kernel -- two macOS kernels
+are linked at the same fixed addresses -- pass the per-block hash, the content lookup names no
+physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
+boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
+text. With the tag, the file is refused whole.
 The format is at version 8: the hoisted loop exit's asked path now leaves through the exits' own
 slow code (one conditional and two branches, 3 words) instead of two exits written out to the
 dispatcher (11 words and 2 literals), so a version 7 file is made again with the smaller shape.

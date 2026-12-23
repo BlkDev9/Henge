@@ -491,8 +491,21 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
        is taken, and a plan made with slow memory translated differently. A knob changed while a Mac runs
        (hv_knob_set) takes the fingerprint again and empties the cache's arena. */
     uint64_t fp = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
-    return hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
-           (fp * UINT64_C(0x100000001b3));
+    fp = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
+         (fp * UINT64_C(0x100000001b3));
+    /* The guest this boot runs: the app tags every boot with the Mac's own id
+       (HV_GUEST_CACHE_ID, ios/Henge/EngineTuning.swift setTransCache). Two guests must not
+       answer each other's plans even when one file holds them both: the per-block hash covers
+       only the guest's bytes, and two macOS kernels are linked at the same fixed addresses, so
+       another guest's plan can pass the byte test for a block it was never made for -- the
+       content lookup names no physical page, and the slide it would read under (this boot's
+       anchor less the other kernel's) means nothing between two different kernels. A Sonoma
+       boot sharing a Mac17,13 boot's file panicked with a fetch abort at the other kernel's
+       text this way. Unset on the Mac tool and the tests, whose fingerprint is as it was. */
+    const char *guest = getenv("HV_GUEST_CACHE_ID");
+    if (guest && *guest)
+        return hv_trans_cache_hash(guest, strlen(guest)) ^ (fp * UINT64_C(0x100000001b3));
+    return fp;
 }
 
 static int init_rest(HvMachine *m) {
@@ -687,7 +700,7 @@ static int init_rest(HvMachine *m) {
                     [HV_TRANS_CACHE_LOAD_OPEN] = "cannot be read (an I/O error)",
                     [HV_TRANS_CACHE_LOAD_FORMAT] = "does not read as a cache (another format, or a write that never finished)",
                     [HV_TRANS_CACHE_LOAD_HEADER] = "is short of its header (a write that stopped partway)",
-                    [HV_TRANS_CACHE_LOAD_FINGERPRINT] = "is from another build or another set of engine settings",
+                    [HV_TRANS_CACHE_LOAD_FINGERPRINT] = "is from another build, another set of engine settings or another guest",
                     [HV_TRANS_CACHE_LOAD_COUNT] = "names more plans or a longer arena than this build writes",
                     [HV_TRANS_CACHE_LOAD_LENGTH] = "is short or torn (its header, entries and plans do not add up)",
                     [HV_TRANS_CACHE_LOAD_ENTRY] = "has an entry that names a plan outside its arena",

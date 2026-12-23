@@ -6,6 +6,37 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The cache belongs to one guest, and stays that way
+
+- Two Macs ran one translation-cache file. `EngineTuning.apply` sets the app's environment for
+  every Mac start, but the environment outlives a boot in this one long-lived process, and it
+  never unset `HV_TRANS_CACHE`: the first Mac started kept it, and every Mac started after it --
+  `setTransCache` sees the variable set and stops -- booted on the first one's file. A Mac17,13
+  (macOS 27) and a Mac14,2 (Sonoma) then both ran `Documents/caches/60ED7E8A-….cache`
+  (`ios/Henge/EngineTuning.swift`).
+- The guest's plans are guarded per block by the bytes' hash, so sharing looked safe -- it is
+  not. Two macOS kernels are linked at the same fixed virtual addresses, and the content lookup
+  matches only the bytes, not the physical page: a byte-identical block in the Sonoma kernel was
+  answered with a plan the macOS 27 kernel was translated from, and placed with the slide the
+  two kernels' anchors happen to differ by -- a value that means nothing between two different
+  kernels. The guest fetched abort at the other kernel's text on password entry
+  (`pc 0xfffffe0022da985c`, just under the macOS 27 boot's anchor `fffffe0022db30b4`).
+- The rebase itself (the anchor protocol) checked out under this: a plan recorded under no
+  anchor is keyed by its raw VA and answered only by a boot whose addresses are the same, so
+  within one guest no boot can replay another slide's words. The whole failure was the shared
+  file.
+- So the file is refused whole when it is not this guest's: the app now tags every boot with
+  the Mac's own id (`HV_GUEST_CACHE_ID`, EngineTuning.setTransCache), and the cache's
+  whole-file fingerprint takes the tag (`core/machine.c` trans_cache_fingerprint). A file
+  another guest wrote -- at this Mac's path by the bug above, or a shared path by choice --
+  reads back as "is from another build, another set of engine settings or another guest", and
+  this boot translates everything once instead of answering any of its plans. `apply` also
+  unsets the cache path and the tag when no typed line claims them, so the last Mac started no
+  longer owns the next one's boot.
+- The one-time adoption of the old shared `tmp.cache` keeps working, and stays as it was: the
+  Mac whose boot runs first takes the file, and every other Mac's boots refuse it (warmer for
+  one guest, never wrong for another).
+
 ### A plan from another boot is answered at this boot's addresses: the file works across the guest's slide
 
 - The cache's replay side had one flaw that no amount of correct recording could fix, and the

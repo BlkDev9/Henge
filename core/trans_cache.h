@@ -28,7 +28,10 @@
    from another macOS build or another machine is skipped block by block, and a block whose code
    changed never runs a stale translation. The file as a whole is refused when the emitter's
    fingerprint differs, which is what the per-block hash cannot see: the same bytes translated by a
-   different emitter. */
+   different emitter. The app also tags every boot with the Mac's own id (HV_GUEST_CACHE_ID, part of the
+   fingerprint in core/machine.c): two macOS kernels are linked at the same fixed addresses, the
+   content lookup names no physical page, and the slide between two kernels' anchors means nothing,
+   so another guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
 #define HV_TRANS_CACHE_VERSION 11u
