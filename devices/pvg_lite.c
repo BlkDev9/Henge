@@ -312,16 +312,13 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
         static const int scales[][2] = {{1, 1}, {2, 3}, {1, 2}, {6, 5}, {3, 2}};
-        int legacy = legacy_display(p);
-        size_t modes = legacy ? 1 : sizeof scales / sizeof scales[0];
+        size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
         for (size_t k = 0; k < modes; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
-            /* The old driver gets the selected size alone (the {1, 1} entry). */
-            int num = legacy ? 1 : scales[k][0], den = legacy ? 1 : scales[k][1];
             uint32_t w = display_w, h = display_h;
-            if (num != den) {
-                w = (uint32_t)(((uint64_t)display_w * num + den / 2) / den) & ~1u;
-                h = (uint32_t)(((uint64_t)display_h * num + den / 2) / den) & ~1u;
+            if (scales[k][0] != 1 || scales[k][1] != 1) {
+                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
             }
             *(uint16_t *)(m + 0) = (uint16_t)w;
             *(uint16_t *)(m + 2) = (uint16_t)h;

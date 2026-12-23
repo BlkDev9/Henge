@@ -146,13 +146,17 @@ typedef struct HvTransCache {
     int mapped;
     uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
     size_t index_size; /* a power of two, 0 when not built */
-    /* The content-addressed view: the plans of one guest page, keyed by (page, flags), so a page
-       is one probe and its blocks are one short run however many of them the cache holds. It used
-       to be keyed by the full VA, which made two blocks of one page two unrelated table walks even
-       though the guest runs them back to back. The plan itself stays address-specific: it is only
-       placed at the VA it was translated for. */
+    /* The content-addressed view: one table slot per guest page and flags, holding the head of that
+       page's chain of plans (entry number + 1), and content_next: the rest of the chain for each
+       entry (0 at the end). A page is one probe however many blocks the cache holds for it, and the
+       chain is built in O(entries). A turn-over rebuilds the index under the cache's lock; the old
+       layout put every one of a page's plans in the open-addressed run itself, so that rebuild cost
+       entries x blocks per page probes. A lookup still walks at most HV_TC_PAGE_PROBES entries, from
+       the newest. The plan itself stays address-specific: it is only placed at the VA it was
+       translated for. */
     uint32_t *content;
     size_t content_size;
+    uint32_t *content_next;   /* per entry: next plan of the same page, entry number + 1 or 0 */
     /* The arena already holds plans worth keeping: a file gave them, or it has turned over this
        boot (making room has run). A cache that is not warm has nothing to defend, so record_plan
        records every block rather than only what came back once the arena is half full. */

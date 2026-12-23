@@ -6,6 +6,57 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar is a padded popup, and its touches land where they are made
+- The Touch Bar strip was drawn edge to edge over the keyboard with its height worked out from
+  `full.width - 16`, while its picture was fitted into the full window width and a touch's x was
+  divided by that wider frame: on a window wide enough for the 26-point minimum not to clamp the
+  height (landscape), every touch reached the Mac left of where it landed, by more the further
+  right it was — up to 8 points at the right edge, about 15 pixels along the 2170-pixel strip. It
+  is a floating popup now: a black rounded rectangle (12-point corners) with 6 points of padding
+  round the picture, 16 points in from the window's sides and 8 points above the keyboard. A
+  touch's x is read over the picture's own frame, which spans the popup's inner width, so 0..1
+  across it is 0..1 across the Mac's strip (`ios/Henge/TouchBar.swift`).
+- The popup wears the display's faint rim (`Color.white.opacity(0.16)`, 0.5 pt) only in landscape,
+  where it floats over the Mac's picture; upright the window behind it is already black, so the
+  black fill meets it without a line (`ios/Henge/TouchBar.swift`). The waiting strip is the same
+  popup and closes downward whole, rim included. The typing loupe leaves the popup and its gap
+  their room (`loupeRoom` in `ios/Henge/SessionView.swift`).
+- Not viewed on a device here: this sandbox has no Swift compiler, so the layout and touch mapping
+  were checked by reading the code only.
+
+### A turn-over names its cost, keeps every plan after a load, and rebuilds its index in O(entries)
+- The `0.3.5 (101)` log of 2026-12-22 (`henge2.log`, iPad Pro M4, 10 turn-overs) shows the
+  `making room took` lines still at 1512 to 4599 ms with `HV_SPILL_DROPS` off and every one of them
+  `0 to the ring`: the ring writes were not the whole stall. So the line now carries the phases it
+  spent the time in: `... moved 192.0 MB, 295219 entries; pick N ms, ring N ms, move N ms, index N ms`
+  (`core/trans_cache.c`).
+- The index rebuild was the part that grew with the guest's code: the content table put every plan of
+  a guest page into the open-addressed probe run itself, one cluster per page, so building it cost
+  entries x blocks on one page probes -- and a turn-over builds it again with the cache's lock held,
+  which every CPU placing a block waits on. It is now one slot per (page, flags) heading a chain of
+  that page's plans (`content_next`), newest first, still bounded at `HV_TC_PAGE_PROBES` entries a
+  lookup, and O(entries) to build (`core/trans_cache.c`, `core/trans_cache.h`). Both tables are sized
+  for the whole entry table, so the mid-boot rebuilds at every power of two are gone too. On this
+  sandbox (x86-64, gcc -O3, 296k plans in a 256 MB arena): the index took 55-125 ms at 512 blocks   a page and 318-364 ms at 4096 with the old layout, and 7-20 ms at either with the new one; the move
+  is about 25-50 ms before and after. Adjacent survivors now move as one run instead of one `memmove`
+  each (up to ~295k calls a turn-over saved; `move` stayed about 25-50 ms here).
+- A turn-over on a cache loaded from a file could damage the plans it kept: the dump groups the
+  blobs by guest page and VA while the entry table keeps translation order, and compaction in entry
+  order moved a blob over the source of one not moved yet (the `0.3.5 (101)` log's single
+  `trans cache: plan at va 102652c9c: ... decoded again` after the first turn-over of a loaded
+  cache is that path). The turn-over now checks the order and moves an out-of-order cache from its
+  lowest source up, then writes the entries in their own order again. `tests/test_trans_cache.c`
+  covers it: after a load, plans with distinct contents and lengths across interleaved pages go
+  through repeated turn-overs, and every survivor must parse with its own words and be found by
+  `hv_trans_cache_find_key`; that check fails twice on the previous `core/trans_cache.c` and passes
+  now.
+- Verified here: `core/trans_cache.c` compiles clean with `gcc -std=c11 -Wall -Wextra -O2`,
+  `tests/test_trans_cache.c` reports `trans_cache: 0 failures` (with a small `clock_gettime_nsec_np`
+  shim, as this sandbox has no clang or arm64 SDK), and `build/test_trans_cache` is not the build
+  Mac's binary. Not booted in a guest: the next log's `making room took` lines are the measurement,
+  and their `pick`, `ring`, `move` and `index` milliseconds will say whether the device's seconds
+  are the move (page faults or memory pressure), the index, or something outside this function.
+
 ### auxdump: what a Mac's auxiliary storage holds, the NVRAM banks Clear Errors refuses included
 - A user's Mac booted once through Setup (it died after language and region were chosen) and
   every boot since panics inside iBoot Stage 2 with `stack corrupted` — the same stacktrace on

@@ -111,11 +111,13 @@ lookup (`hv_trans_cache_hash_memo_arm`), and it is computed eight bytes a round 
 a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordinary block, four times
 over, before the decoder had started.
 
-The content index is per **guest page**, not per virtual address: one probe names a page's run, and
-the blocks of that page are walked in it. The guest runs a page's code in address order, so the
-block after this one is almost always in the same run, and a page the cache has nothing for says so
-in one compare. The run is bounded (`HV_TC_PAGE_PROBES`), so a page that somehow holds thousands of
-plans costs a bounded walk and then translates as usual.
+The content index is per **guest page**, not per virtual address: one probe names the page's slot in
+the table, and that slot heads a chain of the page's plans (`content_next`), walked newest first. A
+page the cache has nothing for says so in one compare. The walk is bounded (`HV_TC_PAGE_PROBES`), so
+a page that somehow holds thousands of plans costs a bounded walk and then translates as usual. The
+chain is O(entries) to build. The table used to put every plan of a page into the open-addressed
+probe run itself, which made each rebuild cost entries x blocks on one page probes -- the work a
+turn-over does with the cache's lock held.
 
 A plan the spill hands back is put into the arena on the way (`hv_trans_cache_promote`), marked as
 one that came back. The arena is a window of a few hundred thousand plans and the spill is a ring of
@@ -168,6 +170,13 @@ compacts the arena and builds the lookup index again, and only if that was not e
 the oldest of the ones it did replay. It frees a quarter of the arena at a time, so this is not paid
 for on every plan. The mark is spent by the compaction that honours it: a plan kept by one
 turn-over is kept by the next only if it is replayed again in between.
+
+A cache loaded from a file has its blobs grouped by guest page and VA, while its entry table stays
+in translation order. Compacting in entry order would move a blob over the source of one not moved
+yet; so the turn-over checks that the blobs are in entry order and, when they are not, moves them
+from the lowest source up into the front, then writes the entries down in their own order again.
+Adjacent survivors that are in order move as one run. The index is sized for the whole entry table
+(`HV_TRANS_CACHE_MB`'s plan count), so it is not rebuilt again at every doubling during a boot.
 
 A field log (2026-12-15, macOS 27 setup) is why: 819K plans evicted in 11 minutes with 390K of them
 (48%) replayed from the spill afterwards. The mark was set by a replay and never cleared, so after
@@ -277,9 +286,12 @@ A zero `from the spill` share in a short boot is normal -- the ring has not give
 `promoted/s` is how many of those replays went back into the arena: it should track the spill hits
 closely, and it falling behind them means the arena is churning faster than the promotions can settle
 into it. The line that says what a turn-over costs is `hengevm: trans cache: making room took N ms
-(dropped N plans, N to the ring, moved N MB, N entries)`, printed for any turn-over over 100 ms: with
-the drop writes off it is the move and the index, and the boot of build `7f4c466faa98` read 2600 and
-3827 ms with them on.
+(dropped N plans, N to the ring, moved N MB, N entries; pick N ms, ring N ms, move N ms, index N ms)`,
+printed for any turn-over over 100 ms. `pick` is the drop choice, `ring` the spill writes, `move` the
+arena compaction and `index` the two lookup tables. The boot of build `7f4c466faa98` read 2600 and
+3827 ms with the drop writes on; the log of 2026-12-22 (`henge2.log`, the iOS build with
+`HV_SPILL_DROPS` off, every line `0 to the ring`) still read 1512 to 4599 ms, so the writes were not
+the whole stall, and the phase fields say which part is on the next run.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose
@@ -289,7 +301,8 @@ for itself on that guest.
 ## What is not tested here
 
 The format, the hash, the index, a file from another emitter, a damaged file, making room when the
-arena is full, the file being replaced whole, a mapped load whose plans still read back, plans
+arena is full, a turn-over after a load keeping every plan and the index naming its entry again, the
+file being replaced whole, a mapped load whose plans still read back, plans
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
 (all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
