@@ -588,6 +588,9 @@ static void vtdec_notify(HvVirtio *v, int q) {
         handle_request(d, &e, q, log);
         done = 1;
     }
+    /* a Dbuf past its wait fails its frame now: no timer thread, the kicks are the clock, and
+       the sends it makes flush with the one below */
+    hv_vtdec_wire_timeout(d);
     if (out_flush(d, log)) raised = 1;
     if (done || raised) hv_virtio_interrupt(v);
 }

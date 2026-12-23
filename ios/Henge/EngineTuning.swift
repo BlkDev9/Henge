@@ -87,10 +87,10 @@ enum EngineTuning {
                  detail: "A TLB miss asks a per-CPU cache of the page-table walks it already did, instead of walking the guest's tables again.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WALK_LOG", title: "Let a remote flush skip other pages' walks",
-                 detail: "A remote TLB flush whose walk was under way only for another page is let through instead of waiting for that CPU. Off, every such flush waits for the walking CPU, which costs a CPU's time during a login's switch storm.",
+                 detail: "A remote TLB flush whose walk was under way only for another page is let through instead of waiting for that CPU.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WC_CHECK", title: "Check page-table walks against the tables",
-                 detail: "Every walk the cache answers is also walked for real: a hit whose cached answer the tables no longer give is logged with its va, the cached pa and the walk's pa, and TTBR0/TTBR1. Slow: for a run that has to name a stale walk.",
+                 detail: "Every walk the cache answers is also walked for real, and a hit whose cached answer the tables no longer give is logged with its addresses. Slow; for finding a stale walk.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_SYNC_WAIT", title: "Wait for TLBI acknowledgements",
                  detail: "The flushing CPU waits for the others to acknowledge its TLBI instead of carrying on while they catch up.",
@@ -105,7 +105,7 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's branch-cache targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "xnu sends a local TLBI VMALLE1 within about 20 us of a process switch, about 800 times a second; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. One in 128 is checked against the page tables first, and the flush is done when any entry it kept is out of date. On: a macOS 27 boot panics in the guest when every one of those flushes is executed, and reaches the desktop with the checked skip.",
+                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date.",
                  on: "2", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
@@ -175,7 +175,7 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: false),
         ], choices: [
             Choice(name: "HV_QOS", title: "The Mac's CPU threads' class",
-                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets it park one on an efficiency core when there are more Mac CPUs than the device has. The engine's iOS default is user interactive; Documents/henge-env.txt still wins.",
+                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets iOS park one on an efficiency core when there are more Mac CPUs than the device has.",
                    defaultValue: "ui",
                    options: [
                        Choice.Option(label: "User interactive", value: "ui"),
@@ -191,10 +191,10 @@ enum EngineTuning {
                  detail: "With Present the video decoder device: logs the first 1000 lines of the driver's every read and write of the decoder device's registers, every queue notification, each message with its parameters and the status it was answered, and whether a reply reached the driver. Off, the device stays quiet.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_VTDEC_TRACE", title: "Trace the video decoder device",
-                 detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. It is what a run to finish the hardware decoder is read from, and it makes a long log.",
+                 detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. Makes a long log.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_VTDEC_TILES", title: "Decode tiles (still wallpapers' HEIC grids)",
-                 detail: "With Present the video decoder device: a tile session (`dsts`) is accepted with Apple's measured tile requirements (`TDrs`) and its tiles (`dtil`) decode with the host's hardware decoder; off, `dsts` is refused (unimplemented) and the guest's VideoToolbox decodes the image in software. Research: the pictures stay on the host for now.",
+                 detail: "With Present the video decoder device: a tile session (`dsts`) is accepted with Apple's tile requirements (`TDrs`) and its tiles (`dtil`) decode with the host's hardware decoder; off, `dsts` is refused (unimplemented) and the guest's VideoToolbox decodes the image in software. The decoded tiles stay on the host for now.",
                  on: "1", off: "0", defaultOn: true),
         ]),
     ]

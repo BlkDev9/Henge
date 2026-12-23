@@ -509,15 +509,39 @@ private struct DeskPage: ViewModifier {
     }
 }
 
+/// The fill a card takes (`deskCardFill`): Desk.card everywhere, and a page whose backdrop
+/// should read through its cards — the session's Details, over its blurred Mac — sets a
+/// little transparency on its own content.
+private struct DeskCardFillKey: EnvironmentKey {
+    static let defaultValue = Desk.card
+}
+
+private struct DeskCardFill: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.deskCardFill) private var fill
+    func body(content: Content) -> some View {
+        content.background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    }
+}
+
+extension EnvironmentValues {
+    var deskCardFill: Color {
+        get { self[DeskCardFillKey.self] }
+        set { self[DeskCardFillKey.self] = newValue }
+    }
+}
+
 extension View {
     /// Keeps a page's content a readable width on a big screen.
     func deskColumn() -> some View {
         frame(maxWidth: 680).frame(maxWidth: .infinity)
     }
 
-    /// A card on the page.
+    /// A card on the page. The fill is the environment's (`deskCardFill`): Desk.card
+    /// everywhere, and a little transparent where a page's backdrop reads through its
+    /// cards (the session's Details, over its blurred Mac).
     func deskCard(radius: CGFloat = 22) -> some View {
-        background(Desk.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        modifier(DeskCardFill(radius: radius))
     }
 
     /// A card on the page whose top corners stand a radius apart from its bottom ones: the

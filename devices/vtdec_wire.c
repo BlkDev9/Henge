@@ -3,8 +3,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vtdec_decode.h"
+
+uint64_t hv_vtdec_now_ms(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+}
 
 static uint32_t be32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
@@ -43,8 +48,16 @@ int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
     return -1;
 }
 
-/* Lets go of the session's waiting frames: the one whose buffer is out, and those behind it. */
-static void session_drop_frames(HvVtdecSession *s) {
+/* Lets go of the session's waiting frames: the one whose buffer is out, and those behind it.
+   The frame in flight's held-back answer still goes: its decode call is to return, as it did
+   when the answer went at once (the frame it names is dropped either way; the guest learns
+   that from no callback, as before). */
+static void session_drop_frames(HvVtdec *d, HvVtdecSession *s) {
+    if (s->reply_len && d && !d->probe)
+        hv_vtdec_send(d, s->reply_buf, s->reply_len);
+    s->reply_len = 0;
+    s->lent = 0;
+    s->dbuf_at = 0;
     free(s->sbf);
     s->sbf = NULL;
     s->sbf_len = 0;
@@ -77,7 +90,7 @@ static void session_clear(HvVtdec *d, int i) {
     free(d->sessions[i].tiles_fd);
     d->sessions[i].tiles_fd = NULL;
     d->sessions[i].tiles_fd_len = 0;
-    session_drop_frames(&d->sessions[i]);
+    session_drop_frames(d, &d->sessions[i]);
     memset(&d->sessions[i], 0, sizeof d->sessions[i]);
 }
 
@@ -1248,6 +1261,25 @@ static uint32_t built(HvVtdecReply *r, int32_t *status) {
     return n;
 }
 
+/* The bare `rels` box: `id`'s surface is the host's no longer. The guest's kext holds each
+   surface it lends until the host lets go of it (the reference host releases one once the
+   frame's or tile's emit is out, its answer read), so a surface never released is one the
+   guest's buffer pool never sees again. */
+static void send_rels(HvVtdec *d, uint64_t id) {
+    if (!d || d->probe || !id) return;
+    uint8_t box[24];
+    uint32_t n = hv_vtdec_build_rels(box, sizeof box, &id, 1);
+    if (n) hv_vtdec_send(d, box, n);
+}
+
+/* `Dfub`: the buffer `uuid` was let go of unemitted. */
+static void send_dfub(HvVtdec *d, const uint8_t *session_uuid, const uint8_t *uuid) {
+    if (!d || d->probe || !uuid) return;
+    uint8_t dfub[256];
+    uint32_t n = hv_vtdec_build_dfub(dfub, sizeof dfub, session_uuid, uuid, 1);
+    if (n) hv_vtdec_send(d, dfub, n);
+}
+
 static int answer_list(HvVtdec *d, const HvVtdecMsg *m, uint32_t key, int32_t *status, uint8_t *out,
                        uint32_t cap, uint32_t *out_len) {
     uint32_t ver;
@@ -1514,7 +1546,7 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
         } else {
             free(d->sessions[si].fd);
-            session_drop_frames(&d->sessions[si]);
+            session_drop_frames(d, &d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].fd = malloc(fd_len);
             if (d->sessions[si].fd) {
@@ -1621,6 +1653,27 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     uint32_t n = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, m->uuid, req, frm);
     if (n) hv_vtdec_send(d, dbuf, n);
     s->pending = 1;
+    s->lent = 0;
+    s->dbuf_at = hv_vtdec_now_ms();
+    if (!(inf & 1)) {
+        /* A synchronous frame: its answer waits for the frame's emit, as the reference host
+           orders it -- the guest's VideoToolbox is to see the decoded frame's callback before
+           its decode call returns, which an answer sent at once takes from it (a tile's path
+           shows the order that works: its emit goes before its reply). Built now, sent after
+           the frame's `Demt` or its failure. The slot still says no error: the message was
+           taken, and the answer comes on queue 1. */
+        HvVtdecReply rr;
+        hv_vtdec_reply_begin(&rr, m, s->reply_buf, sizeof s->reply_buf);
+        hv_vtdec_reply_s32(&rr, VT_K_ERR, HV_VTDEC_NO_ERROR);
+        hv_vtdec_reply_u32(&rr, VT_K_INF, inf);
+        s->reply_len = hv_vtdec_reply_end(&rr);
+        if (s->reply_len) {
+            *status = HV_VTDEC_NO_ERROR;
+            *out_len = 0;
+            return 1;
+        }
+        s->reply_len = 0; /* the answer did not fit: answered at once instead */
+    }
     hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
     hv_vtdec_reply_u32(&r, VT_K_INF, s->info_flags);
     *out_len = built(&r, status);
@@ -1812,6 +1865,9 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     uint32_t tn = hv_vtdec_build_tdem(tdem, sizeof tdem, m->uuid, req, tile, terr, 0,
                                       has_uuid ? buf_uuid : NULL, picture);
     if (tn) hv_vtdec_send(d, tdem, tn);
+    /* the tile's surface is the host's no longer once its emit is out (the reference host
+       releases one after the emit, its answer read) */
+    send_rels(d, m->surface);
     free(sbf);
     hv_vtdec_reply_s32(&r, VT_K_ERR, HV_VTDEC_NO_ERROR);
     hv_vtdec_reply_u32(&r, VT_K_INF, 0);
@@ -2070,7 +2126,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
             free(d->sessions[si].tiles_fd);
             d->sessions[si].tiles_fd = NULL, d->sessions[si].tiles_fd_len = 0;
             d->sessions[si].tiles = 0;
-            session_drop_frames(&d->sessions[si]);
+            session_drop_frames(d, &d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].started = 0;
         }
@@ -2119,9 +2175,10 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
         err = t == VT_T_DTFI ? HV_VTDEC_NO_ERROR : HV_VTDEC_UNIMPLEMENTED;
         return answer_err(&m, err, status, out, cap, out_len);
     default:
-        /* a message for a session this host does not know: session-not-found, no reply */
-        *status = HV_VTDEC_SESSION_NOT_FOUND;
-        return 0;
+        /* a message this host does not know: answered unimplemented, as the reference host
+           answers an unknown decoder message -- silence leaves the guest's wait for the reply
+           timing out */
+        return answer_err(&m, HV_VTDEC_UNIMPLEMENTED, status, out, cap, out_len);
     }
 }
 
@@ -2142,9 +2199,20 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         uint8_t buf_uuid[16];
         int got_uuid = hv_vtdec_msg_uuid(m, VT_K_UUI, buf_uuid);
         int has_buf = got_err == 1 && err == 0 && got_uuid == 1;
+        if (!d->sessions[si].pending) {
+            /* The frame this buffer was asked for is answered already: its `Dbuf` went
+               unanswered past HV_VTDEC_DBUF_WAIT_MS and its frame failed. The buffer is named
+               unused (`Dfub`) and the surface it lent is let go of (`rels`), as the reference
+               host frees a late buffer (its free_late_buffer) -- the guest's VideoToolbox has
+               it back, and nothing decodes into memory the frame no longer wants. */
+            if (has_buf) send_dfub(d, m->uuid, buf_uuid);
+            send_rels(d, m->surface);
+            return 1;
+        }
         if (has_buf) {
             memcpy(d->sessions[si].buf_uuid, buf_uuid, 16);
             d->sessions[si].has_buf = 1;
+            d->sessions[si].lent = m->surface;
         }
         int64_t frame = d->sessions[si].frame_id;
         uint32_t info = d->sessions[si].info_flags;
@@ -2154,7 +2222,8 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
            segments past the 4-byte slot, laid out as Dpba's attributes lay a buffer out (the
            guest's VideoToolbox makes the buffer from them). A picture the decoder returned is
            the frame's: it is emitted into the guest's buffer (Demt with no error and the
-           buffer's UUID; the buffer is the frame's now, so nothing is given back). A frame the
+           buffer's UUID), and the surface it lent is let go of with `rels` once the emit is
+            out, as the reference host does. A frame the
            decoder fails, or no buffer the guest lent, fails (Demt with kVTVideoDecoderBadDataErr,
            which the guest shows as nothing rather than as a stale frame) and its buffer is named
            unused (Dfub). */
@@ -2239,17 +2308,26 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                                          buf_uuid, picture);
         if (n) hv_vtdec_send(d, demt, n);
         if (has_buf && !picture) {
-            uint8_t dfub[256];
-            uint32_t dn = hv_vtdec_build_dfub(dfub, sizeof dfub, d->sessions[si].uuid, buf_uuid, 1);
-            if (dn) hv_vtdec_send(d, dfub, dn);
-            /* the surfaces the reply lent: named unused, as the buffer that was made of them
-               was. A `rels` needs the identifier the guest's kext gives a surface, which is not
-               on the wire (the log's segments are where it is); the guest gets its lenses back
-               with the Dfub, and a buffer a session asks for is only ever one. */
+            /* the frame's buffer was lent and no picture landed in it: named unused, so the
+               guest's VideoToolbox has it back rather than waiting on a frame that shows
+               nothing */
+            send_dfub(d, d->sessions[si].uuid, buf_uuid);
         }
+        /* The surface the frame lent is the host's no longer once the emit -- and, on a
+           failure, the Dfub -- is out: the reference host releases it after the emit, its
+           answer read, and the guest's kext holds the surface until then. The frame's
+           held-back answer goes after them, so the guest's VideoToolbox reads the emit (and
+           sees the frame) before its decode call returns. */
+        send_rels(d, m->surface);
+        if (d->sessions[si].reply_len) {
+            hv_vtdec_send(d, d->sessions[si].reply_buf, d->sessions[si].reply_len);
+            d->sessions[si].reply_len = 0;
+        }
+        d->sessions[si].lent = 0;
+        d->sessions[si].dbuf_at = 0;
         d->sessions[si].pending = 0;
         d->sessions[si].has_buf = 0;
-        /* A frame the guest sent while this one waited for its buffer (its decode returned at
+                     /* A frame the guest sent while this one waited for its buffer (its decode returned at
            once): its buffer is asked for now, and it waits for the answer as this one did. */
         if (d->sessions[si].nlater > 0) {
             HvVtdecSession *s = &d->sessions[si];
@@ -2277,4 +2355,38 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         return 1;
     }
     return 0;
+}
+
+/* A `Dbuf` the guest has not answered within HV_VTDEC_DBUF_WAIT_MS: its frame fails (`Demt`
+   with kVTParameterErr, no buffer, as the reference host answers one whose buffer never came),
+   the frame's held-back answer goes after it, and the sample buffer is freed. An answer that
+   arrives then is a buffer no frame takes: named unused (`Dfub`), its surface let go of
+   (handle_host_reply's not-pending branch). There is no timer thread: the device calls this at
+   each queue notification (devices/vtdec.c), the kicks being the clock. */
+void hv_vtdec_wire_timeout(HvVtdec *d) {
+    if (!d || d->probe) return;
+    uint64_t now = hv_vtdec_now_ms();
+    for (int si = 0; si < HV_VTDEC_MAX_SESSIONS; si++) {
+        HvVtdecSession *s = &d->sessions[si];
+        if (!s->used || !s->pending || !s->dbuf_at ||
+            now - s->dbuf_at < HV_VTDEC_DBUF_WAIT_MS)
+            continue;
+        uint64_t req = ++d->next_req_id;
+        if (!d->next_req_id) d->next_req_id = 1;
+        uint8_t demt[512];
+        uint32_t n = hv_vtdec_build_demt(demt, sizeof demt, s->uuid, req, s->frame_id,
+                                         HV_VTDEC_PARAMETER, s->info_flags, NULL, 0);
+        if (n) hv_vtdec_send(d, demt, n);
+        if (s->reply_len) {
+            hv_vtdec_send(d, s->reply_buf, s->reply_len);
+            s->reply_len = 0;
+        }
+        free(s->sbf);
+        s->sbf = NULL;
+        s->sbf_len = 0;
+        s->pending = 0;
+        s->dbuf_at = 0;
+        hv_vtdec_log(d, "a frame fails: the guest lent no buffer within %u ms",
+                     (unsigned)HV_VTDEC_DBUF_WAIT_MS);
+    }
 }

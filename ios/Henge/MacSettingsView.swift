@@ -139,7 +139,7 @@ struct MacSettingsView: View {
                 Text("\(cpus) CPUs").font(.system(size: 26, weight: .bold))
                 Stepper("Processors", value: $cpus, in: 1...6)
                     .font(.system(size: 16))
-                Text("Extra CPUs help only work that keeps several cores busy. 3 is the quickest on an iPad.")
+                Text("Extra CPUs help only work that keeps several cores busy.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)

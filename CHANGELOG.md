@@ -6,6 +6,66 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The interface's descriptions say what a feature does and how it applies, nothing else
+- The descriptions across Settings, Engine settings and the Mac's own settings dropped
+  what a description does not need: the defaults a choice starts on ("Off by default",
+  the code cache's picked size, the engine's own default for the CPU threads' class),
+  the research a change came out of (the boot that panics without the process-switch
+  skip, the timings and rates around it, the walk-check's register names, the
+  "3 is quickest" advice under the CPU stepper), and the personal voice ("when you
+  leave Henge", "allowing you", "your device's", "for you") — each now says only what
+  the feature does, what it costs, and when a change applies
+  (`ios/Henge/SettingsView.swift`, `ios/Henge/EngineTuning.swift`,
+  `ios/Henge/MacSettingsView.swift`).
+
+### The Details page's backdrop is the booted Mac, and its cards read a little of it
+- The backdrop was the saved preview picture, and early in a session that still held what
+  the Home hero carries — the picture the start's zoom flew in and that should have
+  disappeared at the zoom's end: the preview file is saved a minute at a time. Opening the
+  page captures the guest framebuffer as it is now (`MacPreview.saveNow`, off the main
+  thread as the shutdown's own capture is) and reads that, so the blur is the booted Mac's
+  content (`ios/Henge/SessionView.swift`).
+- The page's cards take a little transparency over it (`Desk.card` at 85%, through the new
+  `deskCardFill` environment in `ios/Henge/Theme.swift`): opaque grey cards left the blur
+  to the margins alone. Every other page's cards keep the opaque fill — only this page
+  sets the environment.
+
+### The frame path releases the surfaces it borrows, answers a synchronous frame after its emit, and bounds its Dbuf wait
+- The log of 2026-12-23 (iPad Pro M4, Sequoia 15.6.1 guest) has the wallpaper's 4K HEVC video
+  session decoding 198 frames over 158 s, every one `the picture is written into the guest's
+  surface` with the stale notification behind it -- and the compositor never sampling one of
+  them: pvg-metal made no 3840x2160 surface in that session (all 15 in the log are the device-
+  off session that follows). The guest lent a brand-new IOSurface for every frame (mapping ids
+  356 to past 623), `phys` crept to 5.0 GiB, and from 340 s the display collapsed to `GPU
+  frames/10s 1` while the decode kept its pace: the user forced the Mac off twice that day.
+- What the reference host (reims-vgpu's `paravirt` decoder) does that this device did not:
+  it lets the lent surface go with `rels` once the frame's `Demt` is out -- the guest's kext
+  holds each surface it lends until the host lets go of it, so a surface never released is one
+  the guest's buffer pool never sees again. This device never sent `rels`: its own comment said
+  the identifier was not on the wire, but the `subs` atom of the guest's answer names it, and
+  the `rels` builder existed unused. It is sent now, after the emit (and after the `Dfub` on a
+  failure), for frames and for tiles alike.
+- It answers a synchronous frame (no `kVTDecodeFrame_EnableAsynchronousDecompression` in its
+  `,dfl`) only once the frame is emitted, so the guest's VideoToolbox sees the decoded frame
+  before its decode call returns; this device answered at once, which a tile's path shows is
+  the wrong order (a tile's emit goes before its reply, and tiles display). The answer is
+  built at the `dfrm` and sent after the frame's `Demt` or its failure; an asynchronous frame
+  is answered at once as before. The status slot is unchanged.
+- It bounds the `Dbuf` wait at 1100 ms (its `BUFFER_REPLY_WAIT`): a frame whose buffer never
+  comes fails (`Demt` with `kVTParameterErr`, no buffer) instead of waiting, checked at each
+  queue notification (there is no timer thread), and an answer that arrives then is a buffer no
+  frame takes -- named unused (`Dfub`), its surface let go of. An unknown message is answered
+  `kVTUnimplementedErr` rather than with silence, which left the guest's wait for a reply
+  timing out.
+- `HV_VTDEC_DBUF_WAIT_MS` (1100) is the wait; the session carries the held-back answer (128
+  bytes), the lent surface's id and the `Dbuf`'s timestamp. `tests/test_vtdec.c`'s
+  `check_release_timeout` covers the release, the timeout, the late answer and the unknown
+  message, and `check_frame`'s synchronous frames now expect the held-back answer after the
+  emit. Verified on the build Mac: `build/test_vtdec` and `build/test_devices` report 0
+  failures, `make ios-sim-lib` compiles the device for the app. Not booted in a guest: the
+  next Sequoia log is the measurement -- `rels` after every `Demt`, the wallpaper's video
+  either composited or the log saying where the loop still breaks.
+
 ### The Details page carries the JIT status screen's look itself, and loses its Apple Account card
 - The page's backdrop was the live session blurred by 40 — the blur the root gives its
   page under `JITStatusOverlay` — and read as pitch black: a Metal layer drops out of the
