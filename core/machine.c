@@ -637,18 +637,24 @@ static int init_rest(HvMachine *m) {
        each block's words, so it only runs when a dump path is set; nothing is read when no load path
        is. The arena bounds what one boot keeps (and therefore what the file can be). */
     /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
-       The default is the cap, 256 MB -- about half a million plans of an ordinary mix, against the
-       ~4M blocks a macOS boot translates, so a warm boot finds more of what it ran. It used to be
-       24 MB, about 24k plans: the first second or two of a boot, which a boot then evicted anyway.
-       A larger arena is only worth its memory if a boot fills it, and a save copies the arena to
-       write it, so the peak while the copy is live is twice the arena. */
+       256 MB was about half a million plans of an ordinary mix, against the ~4M blocks a macOS boot
+       translates, so a warm boot finds more of what it ran. It used to be 24 MB, about 24k plans: the
+       first second or two of a boot, which a boot then evicted anyway. A larger arena is only worth its
+       memory if a boot fills it, and a save copies the arena to write it, so the peak while the copy is
+       live is twice the arena.
+       Rebasing plans on place made a plan from one boot serve another at whatever slide the guest chose
+       (the file carries the writing boot's virtual base), which turns the arena from a per-boot ceiling
+       into the only bound on how much a warm boot can replay: the boot that fills a 1.8 GB code cache
+       makes about 1.4 GB of plans, so 256 MB kept about a sixth of them and the rest were decoded again.
+       A code cache of 1.5 GB or more therefore gets 512 MB by default (the memory is real -- the arena
+       is the size the file can be, and a save holds a copy of it live, so this rides the size the app
+       picked for the code cache by its memory limit); 256 MB below that. HV_TRANS_CACHE_MB names it
+       exactly, 1 GB at most -- past that the phys footprint is what the guest needs. */
     {
-        /* 256 MB at most for the same reason. The entry table is sized from the arena -- about one
-           plan in 512 bytes, 64K to 2M entries -- or an arena past some 32 MB would keep its plans
-           and have nowhere to name them. */
         size_t mb = 256;
         const char *v = getenv("HV_TRANS_CACHE_MB");
-        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
+        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 1024 ? 1024 : (size_t)atoi(v);
+        else if (bytes >= (size_t)1536 << 20) mb = 512;
         size_t plans = (mb << 20) / 512;
         if (plans < (1u << 16)) plans = 1u << 16;
         if (plans > (1u << 21)) plans = 1u << 21;

@@ -1,6 +1,7 @@
 #include "trans_cache.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -933,17 +934,29 @@ static void spill_sync(HvTransCache *c) {
    every block the guest translates is appended to the ring: a macOS boot is about 4M blocks, 2.4 GB
    of writes, the 2 GB ring wrapped inside the boot, and the guest's own disk waiting behind the
    host's writes on the same flash. That is the boot of build 0929f69 being slower with a cache file
-   in front of it than without one, and it is what the budget bounds: HV_SPILL_COLD_MB (64) is what
-   one boot may append this way, and 0 keeps the ring to what making room drops. What the arena drops
-   is not counted here: the arena turning over is the rate the ring is sized for. */
-static uint64_t spill_cold_bytes(void) {
-    static int mb = -2;
-    if (mb == -2) mb = getenv("HV_SPILL_COLD_MB") ? atoi(getenv("HV_SPILL_COLD_MB")) : 64;
-    return (uint64_t)(mb > 0 ? mb : 0) << 20;
+   in front of it than without one, and it is what the budget bounds; 0 keeps the ring to what making
+   room drops. What the arena drops is not counted here: the arena turning over is the rate the ring
+   is sized for.
+   The default rode the ring size: 64 MB kept the boot's own cold plans from crowding the ring, but
+   the ring is now the app's 2 GB (HV_TRANS_CACHE_SPILL_MB), a boot's cold plans are a small part of
+   what it holds, and a cold plan written this boot is what the next boot finds first -- plans are
+   rebased to any boot's slide now, so they replay wherever the guest chose to put the same bytes. So
+   the default is an eighth of the ring, 256 MB of a 2 GB one, 64 MB at least, 512 at most. The writes
+   that buys are bounded by the ring anyway: a boot that spent 2.4 GB of cold appends would wrap even
+   this. HV_SPILL_COLD_MB names it exactly. */
+static uint64_t spill_cold_bytes(const HvTransCache *c) {
+    static int env_mb = INT_MIN;
+    if (env_mb == INT_MIN) env_mb = getenv("HV_SPILL_COLD_MB") ? atoi(getenv("HV_SPILL_COLD_MB")) : 0;
+    if (env_mb) return (uint64_t)(env_mb > 0 ? env_mb : 0) << 20;
+    uint64_t ring_mb = c && c->spill ? (uint64_t)c->spill->len >> 20 : 0;
+    uint64_t mb = ring_mb >> 3; /* an eighth of the ring */
+    if (mb < 64) mb = 64;
+    if (mb > 512) mb = 512;
+    return mb << 20;
 }
 
 int hv_trans_cache_spill_full(const HvTransCache *c) {
-    return !c || !c->spill || c->spill_cold >= spill_cold_bytes();
+    return !c || !c->spill || c->spill_cold >= spill_cold_bytes(c);
 }
 
 /* A plan the arena's recording gate did not keep, straight into the spill. The arena is a window of what came

@@ -237,7 +237,7 @@ over in about twenty seconds), which is why the gate still decides what the aren
 ring the rest waits in.
 
 That path is what the arena's gate does not bound, so a budget does: one boot appends at most
-`HV_SPILL_COLD_MB` (64 MB) of these plans, and past it a skipped block is recorded nowhere. The budget is
+`HV_SPILL_COLD_MB` of these plans, and past it a skipped block is recorded nowhere. The budget is
 not a nicety. The gate does not slow recording down, it moves it, so without one every block the guest
 translates was appended to the ring: a macOS boot is about 4M blocks, 2.4 GB of writes, the 2 GB ring
 wrapped inside the boot, and the guest's own disk waiting behind the host's writes on the same flash. The
@@ -246,6 +246,12 @@ seconds when the ring wrapped and the release synced it. What skipping past the 
 of a block the code cache lets go before it is translated a second time; that second translation marks it
 hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
 turning over is the rate the ring is sized for.
+
+The default was 64 MB; it rides the ring now: an eighth of it, 256 MB of the app's 2 GB one, 64 MB at
+least and 512 at most (`HV_SPILL_COLD_MB` names it exactly). A cold plan written this boot is what the
+next boot finds first — plans are rebased to any boot's slide, so they replay wherever the guest chose
+to put the same bytes — and a boot's cold appends are a small part of what a 2 GB ring holds. The writes
+are bounded by the ring either way: 2.4 GB of them would wrap even this.
 
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
