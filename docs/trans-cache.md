@@ -73,24 +73,31 @@ its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 The exact guest bytes. An entry keeps the FNV-1a of the instructions it was translated from, and
 `lookup()` compares it against the page it is about to translate, at the same VA and flags.
 So a cache from another macOS build or another machine is skipped block by block,
-and a page whose code changed never runs a stale translation. A block from another boot of the
-same macOS is answered at this boot's addresses: the guest slides its kernel image a new offset
-every boot (five boots in the logs of 2026-12-23 read five different virtual bases over one
-physical one), so an entry carries the text anchor of the boot that recorded it -- the verified
-vmm-present handler, found once every boot (`host/legacy_vmm.c`, `HV_TRANS_CACHE_SET` through
-`hv_trans_cache_set_anchor`) -- and the lookup keys are published in the invariant, the VA less
-that anchor, which is the same value every boot computes for the same block. Placement moves the
-guest addresses a plan's words name -- the chainable exits' targets, and the literal-pool values
-inside the slid image (within `HV_TRANS_SLIDE_WINDOW`, 4 GiB of the anchor) -- by the difference.
-Addresses the image does not move -- the kernel's own zone allocations, the boot's mappings, user
-space, small constants -- are outside the window and are placed as written, and a block recorded
-before this boot's anchor was known (or outside the image: user code, iBoot) stays in its own
-boot's space and is answered only there. The physical page may differ only when the plan
-holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags) and hashes
-the page with the entry's own length. A plan with such a pointer -- a fast memory access's
-literal, an offset into the region or its code map -- names the page it was made in, so it is
-replayed only for that physical page. The lookup does not follow a block to another virtual
-address beyond the slide, because the plan's words name guest addresses.
+and a page whose code changed never runs a stale translation.
+
+A plan from another boot is not replayed. An entry still carries the text anchor of the boot that
+recorded it -- the verified vmm-present handler, found once every boot (`host/legacy_vmm.c`,
+`HV_TRANS_CACHE_SET` through `hv_trans_cache_set_anchor`) -- and the lookup keys are published in
+the invariant, the VA less that anchor, which is the same value every boot computes for the same
+block. But answering a plan across the slide is suspended (`use_plan`, `core/translate.c`): the
+guest's executable fileset and the rest of its kernelcache slide independently of each other. The
+logs of 2026-12-23 read the anchor's offset from the kernel's own base wander ~17 MB over four
+macOS 27 boots (all four are the same handler, each ending `0b4`), and a Sonoma paniclog names
+`Kernel slide 0x21c38000` beside `Kernel text exec slide 0x229a8000`. A plan's branch targets are
+exec addresses, which the anchor's delta moves rightly; its literal-pool values are mostly data
+addresses in the kernelcache, which slid by another amount, and replaying them wrote stale
+pointers -- every warm boot hung or panicked seconds in, and deleting the cache bought exactly one
+good run. Telling the two kinds of address apart needs to know what each literal names, which the
+plan does not carry (the two regions sit numerically next to each other, their jitter
+overlapping), so nothing that the slide moves is replayed across boots. A plan recorded under no
+anchor (nothing was known yet, or the block is outside the image: user code, iBoot) is keyed by
+its raw VA and physical page and is answered only there. The physical page may differ only when
+the plan holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags)
+and hashes the page with the entry's own length. A plan with such a pointer -- a fast memory
+access's literal, an offset into the region or its code map -- names the page it was made in, so
+it is replayed only for that physical page. Within one boot none of this bites: the boot's own
+plans, and the spill keeping what making room drops, replay as they were recorded, under the
+boot's own two slides.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.

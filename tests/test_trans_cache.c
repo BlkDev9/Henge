@@ -432,8 +432,9 @@ int main(void) {
         CHECK(hv_trans_cache_find_content(&ab2, anchor_a + 0x123000, 1, ab_code, 5, &ninsns) == -1);
         hv_trans_cache_free(&ab2);
 
-        /* the ring across the slide too: a record appended under one anchor is read in another
-           boot's space, by the same invariant, and its plan parses back whole */
+        /* the ring holds records of several boots, but a record from another boot's anchor is not
+           answered any more (cross-slide replay is off: use_plan, core/translate.c -- the exec
+           fileset and the kernelcache slide independently). The same boot's own anchor answers. */
         char apath[280], afile[288];
         snprintf(apath, sizeof apath, "%shenge-trans-cache-test-anchor", fixture_root());
         snprintf(afile, sizeof afile, "%s.spill", apath);
@@ -461,10 +462,15 @@ int main(void) {
         hv_trans_cache_set_anchor(&s2, anchor_b);
         HvTransCachePlan out;
         CHECK(hv_trans_cache_spill_plan(&s2, anchor_b + 0x123000, 0x70123000, 1,
+                                        hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) < 0);
+        CHECK(hv_trans_cache_spill_replay(&s2, anchor_b + 0x123000, 0x70123000, 1, 0,
+                                          ab_code, 5, &out, NULL, &se) < 0);
+        hv_trans_cache_set_anchor(&s2, anchor_a);   /* this boot's own: the same record answers */
+        CHECK(hv_trans_cache_spill_plan(&s2, anchor_a + 0x123000, 0x70123000, 1,
                                         hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) == 0);
         CHECK(out.nsite == q.nsite && out.site[0].target == anchor_a + 0x456000);
         HvTransCacheEntry rec;
-        CHECK(hv_trans_cache_spill_replay(&s2, anchor_b + 0x123000, 0x70123000, 1, 0,
+        CHECK(hv_trans_cache_spill_replay(&s2, anchor_a + 0x123000, 0x70123000, 1, 0,
                                           ab_code, 5, &out, NULL, &rec) == 0);
         CHECK(rec.anchor == anchor_a);   /* the plan's own anchor, for promoting it */
         hv_trans_cache_free(&s2);

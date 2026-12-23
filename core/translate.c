@@ -2798,6 +2798,21 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
 static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa,
                     uint64_t slide, uint64_t anchor_file) {
     Emit *e = &E;
+    HvTransCache *c = &m->trans_cache;
+    /* Cross-boot replay is suspended. The guest's executable fileset and the rest of its
+       kernelcache slide independently: the 2026-12-23 logs read the anchor's offset from the
+       kernel's own base wander ~17 MB over four macOS 27 boots (all four are the same handler,
+       every one ending 0b4), and a Sonoma paniclog names Kernel slide 0x21c38000 beside Kernel
+       text exec slide 0x229a8000. A plan's branch targets are exec addresses, which the anchor's
+       delta moves rightly -- but its literal-pool values are mostly data addresses in the
+       kernelcache, which slid by another amount, and replaying them wrote stale pointers: every
+       warm boot hung or panicked a few seconds in, and deleting the cache bought exactly one good
+       run. Telling the two kinds of address apart needs to know what each literal names, which the
+       plan does not carry (the two regions sit numerically next to each other, their jitter
+       overlapping), so a plan recorded under another boot's anchor is decoded again instead of
+       replayed. Same-boot replay is untouched: this boot's plans, and the spill keeping what
+       making room drops, both run under this boot's own two slides. */
+    if (anchor_file && anchor_file != c->anchor) return 1;
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
     const int moved = b->pa != from_pa;
     const uint64_t delta = b->pa - from_pa; /* both pages are aligned: in-page offsets stay as they were */

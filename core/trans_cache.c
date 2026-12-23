@@ -663,6 +663,9 @@ int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const H
    flags, length and hash are the ones the plan was made from). The caller holds c->lock. */
 int hv_trans_cache_promote_locked(HvTransCache *c, const HvTransCacheEntry *x, const HvTransCachePlan *p) {
     if (!c || !x || !p || !c->arena || !plan_counts_ok(p)) return -1;
+    /* A record from another boot's anchor is not promoted: cross-slide replay is off (use_plan,
+       core/translate.c), so the arena would spend room it can never answer with. */
+    if (x->anchor && x->anchor != c->anchor) return -1;
     /* Already here under this key (another CPU promoted it while this one was reading the record,
        or a fresh translation recorded it): nothing to do, and a second copy would be a second hit. */
     /* The record's VA is in the boot that appended it; the arena answers in this boot's space. */
@@ -737,11 +740,11 @@ static uint64_t entry_iv(const HvTransCacheEntry *e) {
 void hv_trans_cache_set_anchor(HvTransCache *c, uint64_t anchor) {
     if (!c || !anchor || c->anchor == anchor) return;
     c->anchor = anchor;
-    /* One line, once a boot, when there is something it changes: the arena's own plans recorded
-       this boot before the anchor was known stay in this boot's space either way, and the loaded
-       ones are what the difference now reaches. */
+    /* One line, once a boot, when there is something it changes. Cross-slide replay is off (use_plan,
+       core/translate.c): the arena's own plans are replayed as they were recorded, and the loaded ones
+       from earlier boots' anchors are not answered at all. */
     if (c->count)
-        fprintf(stderr, "hengevm: trans cache: this boot's text anchor is %llx; %zu plans replay with their guest addresses moved by the slide\n",
+        fprintf(stderr, "hengevm: trans cache: this boot's text anchor is %llx; %zu plans in the arena, answered only under this boot's own\n",
                 (unsigned long long)anchor, c->count);
 }
 
@@ -1023,6 +1026,11 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
             if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
             uint64_t rec_anchor = get_u64(r + 40);
             if (space ? rec_anchor == 0 : rec_anchor != 0) continue;   /* the other space's key */
+            /* Cross-slide replay is off (core/translate.c use_plan): the exec fileset and the rest
+               of the kernelcache slide independently, so one anchor cannot rebase what a plan's
+               words name. A record from another boot's anchor is not answered even where the
+               invariant matches. */
+            if (rec_anchor && rec_anchor != c->anchor) continue;
             if (rec_anchor ? !(c->anchor && get_u64(r + 16) - rec_anchor == qva) : get_u64(r + 16) != va) continue;
             if (get_u32(r + 8) != flags) continue;
             if (!any_pa && get_u64(r + 24) != pa) continue;

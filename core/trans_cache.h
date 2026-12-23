@@ -20,11 +20,17 @@
    A plan is used only for the exact guest bytes it was made from: an entry carries the FNV-1a of
    those bytes, and lookup() compares it against the page it is about to translate, at the same
    VA and flags. The physical page may differ: the plan holds no physical address, so a page the
-   guest mapped again keeps its plan (hv_trans_cache_find_content). A plan from another boot of the
-   same macOS is placed at this boot's addresses: the guest slides its kernel image a new offset
-   every boot, so an entry carries the text anchor of the boot that recorded it (the verified
-   vmm-present handler) and placement moves the guest addresses its words name -- the chainable
-   exits' targets and the literal-pool values inside the slid image -- by the difference. A cache
+   guest mapped again keeps its plan (hv_trans_cache_find_content). A plan from another boot is
+   answered only under the boot that recorded it: the guest slides its kernel image a new offset
+   every boot, and the executable fileset and the rest of the kernelcache slide independently of
+   each other (the anchor's offset from the kernel base wanders ~17 MB over four boots; a Sonoma
+   paniclog names Kernel slide 0x21c38000 beside Kernel text exec slide 0x229a8000), so one
+   anchor cannot rebase what a plan's words name -- the branch targets are exec addresses, the
+   literal-pool values are mostly data addresses in the kernelcache, and telling the two apart
+   needs to know what each literal names, which the plan does not carry. An entry still carries
+   the text anchor of the boot that recorded it (the verified vmm-present handler) and the
+   lookup keys are published in the invariant, the VA less that anchor; use_plan answers a plan
+   only under its own boot's anchor and decodes anything else again (core/translate.c). A cache
    from another macOS build or another machine is skipped block by block, and a block whose code
    changed never runs a stale translation. The file as a whole is refused when the emitter's
    fingerprint differs, which is what the per-block hash cannot see: the same bytes translated by a

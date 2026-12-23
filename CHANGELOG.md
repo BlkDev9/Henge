@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Cross-slide replay is suspended: the exec fileset and the kernelcache slide independently
+
+- Warm boots hung or panicked seconds in, every time, and deleting the cache bought exactly one
+  good run. The shared file (the entry above) was one cause; the logs of 2026-12-23 showed warm
+  boots of a single guest failing too, with real replay counts, and their early traps sit at a
+  fixed offset from each boot's own anchor -- a deterministic guest panic, not a stale jump to a
+  random address. The rebase's premise was the flaw.
+- The anchor is the verified vmm-present handler, which lives in the kernel's executable fileset.
+  That fileset and the rest of the kernelcache do not slide as one piece: over the four macOS 27
+  boots of that log the anchor's offset from the kernel's own base wanders ~17 MB (all four are
+  the same handler, each ending `0b4`), and the Sonoma paniclog of the same day names
+  `Kernel slide 0x21c38000` beside `Kernel text exec slide 0x229a8000`. A plan's branch targets
+  are exec addresses, which the anchor's delta moves rightly -- but its literal-pool values are
+  mostly data addresses in the kernelcache, which slid by another amount, and replaying them
+  wrote stale pointers.
+- Telling the two kinds of address apart needs to know what each literal names, which the plan
+  does not carry, and the value cannot say it: the two regions sit numerically next to each
+  other and their jitter overlaps. So a plan recorded under another boot's anchor is decoded
+  again instead of replayed (`use_plan`, `core/translate.c`), a spill record from another boot's
+  anchor is not answered and not promoted (`core/trans_cache.c`), and the anchor line now says
+  the arena's plans are answered only under this boot's own. The invariant keys and the anchor
+  field stay: a future design that knows what each literal names can turn the replay back on
+  without a format change. Warm boots lose the replays -- they translate again, as before the
+  rebase landed -- and are correct. Same-boot replay is untouched: this boot's plans, and the
+  spill keeping what making room drops, replay as they were recorded, under the boot's own two
+  slides.
+- `tests/test_trans_cache.c` now checks the new rule: a record appended under one boot's anchor
+  is not answered in another's ring, and the same boot's own anchor answers it.
+
 ### The cache belongs to one guest, and stays that way
 
 - Two Macs ran one translation-cache file. `EngineTuning.apply` sets the app's environment for
