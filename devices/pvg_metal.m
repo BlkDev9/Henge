@@ -4391,6 +4391,22 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
     });
 }
 
+/* The host wrote a surface's guest pages itself -- the video decoder's picture, row by row, into the pages of a
+   surface it lent (devices/vtdec.c's lent_write) -- so this surface's host copy of those planes is stale from now on.
+   sync_iosurface would otherwise pick it up at the next draw that lists the surface, at most once every
+   HV_PVG_PAGE_CHECK_MS (16 ms in the log of build 0.3.5 (101)), and a still wallpaper's tile is decoded into its
+   surface and drawn once: a draw inside that interval read planes that were still zero, and a zero YCbCr plane shows
+   as green. The copy runs here, on the worker, in the order the guest learns the picture is there, so it is over
+   before the draw that follows it. Its per-plane hashes mean only the planes the decoder wrote go over. */
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping) {
+    if (!m) return;
+    HvReplay *r = (__bridge HvReplay *)m;
+    dispatch_async(r->worker, ^{
+        HvObject *s = r->surfaces[@(mapping)];
+        if (s && s->iosurface) sync_iosurface(r->device, s, nil, NULL);
+    });
+}
+
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     HvReplay *r = (__bridge HvReplay *)m;
     dispatch_group_enter(r->completions); /* so a quiesce waits for it too */

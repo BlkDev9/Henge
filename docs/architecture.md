@@ -260,9 +260,15 @@ has). The picture is `x420` (10-bit two-plane 4:2:0 video-range, the 10 bits in 
 each 16-bit word); an `x420` surface is copied row for row, and any other format is converted —
 the wallpaper's tiles are `444f` (8-bit two-plane 4:4:4 full range), their chroma duplicated from
 the 4:2:0 picture, and `420v`/`420f`/`422v`/`422f`/`444v`/`x422`/`x444`/`xf20`/`xf22`/`xf44` are
-written too. The trace logs every segment and what the slot held *before* the status was written,
-and the reply's message bytes for any parameter whose value is not a scalar. And what the guest
-asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens it all.
+written too. A surface the host keeps a copy of the guest's planes for — the two-plane formats Metal
+makes over an IOSurface only, which is every still wallpaper's tile — is told the copy is stale as
+soon as the picture is in (`devices/pvg_metal.m`'s `hv_pvg_metal_surface_written`): it is made then,
+on the worker, rather than at the next draw, because that check is throttled (`HV_PVG_PAGE_CHECK_MS`)
+and a tile decoded into its surface and drawn once inside the interval was sampled while its planes
+were still zero, which as YCbCr is green. The trace logs every segment and what the slot held
+*before* the status was written, and the reply's message bytes for any parameter whose value is not
+a scalar. And what the guest asks, with every parameter's value and payload: `HV_VTDEC_TRACE` opens
+it all.
 
 `HV_VTDEC` (Engine settings › Video, on) adds the device (`devices/vtdec.c`): a virtio device at
 `106b:1a03` with 256 bytes of device config (zeros unless `HV_VTDEC_CONFIG="offset=value,..."`), 2

@@ -36,6 +36,7 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *p, uint64_t index) {
     completions[pending++].index = index;
 }
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) { unmaps++; }
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping) {}
 void hv_pvg_metal_quiesce(HvPvgMetal *m) {
     for (int i = 0; i < pending; i++) if (completions[i].lite) finish((unsigned)i);
 }
@@ -97,9 +98,9 @@ int main(void) {
     { float f; memcpy(&f, &v, 4); check("external display's colour matrix is the identity", f == 1.0f); }
     hv_pvg_lite_set_builtin_display(1);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
-    check("the first mode is the largest (3/2, even)", v == (uint32_t)(1620 << 16 | 2880));
+    check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
-    check("the second mode sits a stride down (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    check("the second mode is the smaller one (2/3, even)", v == (uint32_t)(720 << 16 | 1280));
     hv_pvg_lite_set_model_display(3024, 1964, 302, 196, 370, 64);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     /* The cut-out has no place on the page: the 27-era driver reads no such field, and
@@ -118,11 +119,15 @@ int main(void) {
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("the ladder is the selected size's alone", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
-    check("the first mode is the largest (3/2, even)", v == (uint32_t)(1620 << 16 | 2880));
+    check("the selected size is the ladder's first mode", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
-    check("the second mode sits a stride down (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    check("the second mode is the smaller one (2/3, even)", v == (uint32_t)(720 << 16 | 1280));
     hv_phys_read(&machine, DPAGE_PA + 0x230, &v, 4);
-    check("the selected size is the ladder's third mode", v == (uint32_t)(1080 << 16 | 1920));
+    check("the third mode sits a stride down (1/2, even)", v == (uint32_t)(540 << 16 | 960));
+    hv_phys_read(&machine, DPAGE_PA + 0x240, &v, 4);
+    check("the larger mode comes after the smaller ones (6/5, even)", v == (uint32_t)(1296 << 16 | 2304));
+    hv_phys_read(&machine, DPAGE_PA + 0x250, &v, 4);
+    check("the largest mode is offered last, apart from the selected size", v == (uint32_t)(1620 << 16 | 2880));
     /* The panel's identity: the page's tagged attribute list carries BuiltIn (tag 16)
        and DisplayID (tag 55), each one word, at its own offset; the mode ladder is a
        different table -- the resolution and the selected mode stay. BuiltIn is the sign
@@ -145,7 +150,9 @@ int main(void) {
     hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
     check("the panel identity leaves the mode ladder alone", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
-    check("the panel identity leaves the largest mode alone", v == (uint32_t)(1620 << 16 | 2880));
+    check("the panel identity leaves the selected mode alone", v == (uint32_t)(1080 << 16 | 1920));
+    hv_phys_read(&machine, DPAGE_PA + 0x250, &v, 4);
+    check("the panel identity leaves the larger max alone too", v == (uint32_t)(1620 << 16 | 2880));
     /* The driver's start zeroes the count: its poll puts the list back. */
     *(uint32_t *)(dpage + 0x7c) = 0;
     hv_pvg_lite_poll(lite);

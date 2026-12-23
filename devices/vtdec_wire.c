@@ -993,6 +993,7 @@ int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
     }
     int written = write_lent_surface(d, &s, surface, pic, region, log);
     if (d->lent.close) d->lent.close(d->lent.ctx, &s);
+    if (written && d->lent.wrote) d->lent.wrote(d->lent.ctx, surface);
     return written;
 }
 int hv_vtdec_lent_format(HvVtdec *d, uint64_t surface, uint32_t *fourcc) {

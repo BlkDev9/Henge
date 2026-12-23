@@ -70,6 +70,10 @@ static void lent_close(void *ctx, HvVtdecSurface *s) {
     s->opaque = NULL;
 }
 
+static void lent_wrote(void *ctx, uint64_t id) {
+    hv_pvg_lite_surface_written((HvPvgLite *)ctx, (uint32_t)id);
+}
+
 void hv_vtdec_set_pvg(HvVtdec *d, void *pvg) {
     if (!d) return;
     memset(&d->lent, 0, sizeof d->lent);
@@ -78,6 +82,7 @@ void hv_vtdec_set_pvg(HvVtdec *d, void *pvg) {
     d->lent.open = lent_open;
     d->lent.write = lent_write;
     d->lent.close = lent_close;
+    d->lent.wrote = lent_wrote;
 }
 
 /* A fragmented message's ceiling: past it the fragments are dropped, not accumulated. */

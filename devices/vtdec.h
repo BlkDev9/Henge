@@ -131,6 +131,12 @@ typedef struct HvVtdecLent {
     /* Writes `len` bytes at `offset` from the mapped surface's first byte: 1 written. */
     int (*write)(void *ctx, const HvVtdecSurface *s, uint64_t offset, const void *src, uint64_t len);
     void (*close)(void *ctx, HvVtdecSurface *s);
+    /* The picture is entirely written into `id`'s pages. A surface whose pixels the host keeps a copy of
+       (a two-plane one, which Metal makes over an IOSurface only: devices/pvg_metal.m's sync_iosurface) is
+       stale from now on, and the copy is otherwise left to a change check at draw time that is throttled
+       (HV_PVG_PAGE_CHECK_MS), which a tile decoded and drawn once inside that interval escapes: the guest
+       then samples planes that are still zero, and a zero YCbCr plane is green. Optional. */
+    void (*wrote)(void *ctx, uint64_t id);
 } HvVtdecLent;
 
 typedef struct HvVtdec {

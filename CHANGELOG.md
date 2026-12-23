@@ -30,21 +30,25 @@ Every change keeps its original author in the git history.
   its checksum is refused by the scanner and shown anyway — the entries that still read, and
   `the bytes and the checksum disagree`.
 
-### The display's largest mode is its own size, so a denser scaling no longer draws past it
+### The display's larger modes are kept apart from the selected size, so scaling fits
 - Picking any scaling denser than the default in macOS 27's Displays settings drew the
   desktop past the device screen: only its top-left part showed and the rest ran off the
   edges. The mode list had the selected size first and More Space's 6/5 and 3/2 modes
   (2304x1296 and 2880x1620 for a 1920x1080 screen) after it, and the guest takes the
   first mode as its screen's own: a mode larger than it is unexpected, and the guest
-  scaled the bigger frame off the smaller preset. The ladder is descending now — 3/2,
-  6/5, the selected size, 2/3 and 1/2 — so the first mode is the largest offered and
-  nothing is larger than it (`devices/pvg_lite.c`). The selected size stays in the list
-  (third for a 1920x1080 screen), the old driver still reads it alone, and the panel's
-  physical size (mm) is still the selected size's, so the density macOS works out and
-  its HiDPI options stay the ones the app chose. `tests/test_pvg_mapper.c` checks the
-  five modes: the largest first, 6/5 second, the selected size third. Not run against a
-  guest: the next boot's Displays settings should list the three scaled options again,
-  each fitting the device.
+  scaled the bigger frame off the smaller preset. Reordering the ladder to descend from
+  3/2 made the first mode the largest, but that put the guest's boot mode (and its
+  pointer's grid) on 3/2: the pointer broke and the larger-text modes did not scale.
+- The selected size is first again — the guest boots in it, its pointer grid and
+  default scaling match the app — and the larger modes are kept apart from it: the
+  ladder runs the selected size, then the smaller modes (2/3, 1/2), then the larger
+  modes (6/5) with the largest (3/2) offered last as its own max
+  (`devices/pvg_lite.c`). The old driver still reads the selected size alone, and the
+  panel's physical size (mm) is still the selected size's, so the density macOS works
+  out and its HiDPI options stay the ones the app chose. `tests/test_pvg_mapper.c`
+  checks the five modes: the selected size first, 2/3 and 1/2 next, 6/5 and the
+  largest 3/2 last. The next boot's Displays settings should list the three scaled
+  options again, each fitting the device.
 
 ### Native touch: a lag no longer ends the session, and a re-agreement does not replug the touchscreen
 - The ready session lived on three seconds of the companion's reports: Henge's own busy
@@ -94,6 +98,29 @@ Every change keeps its original author in the git history.
   unavailable; lifecycle test cannot run", the build Mac refuses the guest RAM footprint, as before this
   change). Not booted in a guest: the next macOS 15 log is the measurement — those `pass loads ref` lines should
   now read `; loading zeros`, and the menu-bar/notch garbage should be gone.
+
+### A decoded picture tells the host copy of its surface that it is stale, so a still wallpaper's tile is not green
+- The log of the user's own iPad (`0.3.5 (101) 78bc7ef`, Sequoia guest) has the video decoder sound — `vtdec: end`
+  reads 220 frames decoded, 0 failed to decode — and every still wallpaper's tile going in: `decoded a 1024x1024
+  tile ('420f')` with 8931 of 10382 sampled luma samples lit, `the picture is written into the guest's surface`.
+  What those tiles land in is a two-plane surface, which Metal makes over an IOSurface only, so the host keeps a
+  copy of the guest's planes (`surface N: format 540 on plane 0 cannot sit on its pages; host copy`). That copy was
+  left to `sync_iosurface` at the next draw that lists the surface, and the draw is throttled
+  (`HV_PVG_PAGE_CHECK_MS`, 16 in this log): a tile decoded into its surface and drawn once inside that interval was
+  sampled with its planes still zero, and a zero YCbCr plane is green (Y, Cb, Cr all 0 is (0, 135, 0)).
+- The decoder writes the picture into the surface's guest pages itself (`devices/vtdec.c`'s `lent_write`), so it is
+  the one that knows the copy is stale. `HvVtdecLent` gains `wrote`, called once the picture is entirely in
+  (`devices/vtdec_wire.c`'s `hv_vtdec_write_lent`, after `close`), and `devices/vtdec.c` answers it with
+  `hv_pvg_lite_surface_written`: `hv_pvg_metal_surface_written` makes the copy on the worker then and there, in the
+  order the guest learns the picture is there, so it is over before the draw that follows. The per-plane hashes
+  stay the gate, so only the planes the decoder wrote go over and a plane the GPU drew into is left alone.
+- Where there is nothing to tell, nothing happens: no Metal side, or a surface the host has not made a copy for yet
+  (that one is built from its pages as it always was, so it already holds the picture).
+- Verified on the build Mac: `build/vtdec.o`, `build/vtdec_wire.o`, `build/pvg_lite.o` and `build/pvg_metal.o` compile
+  clean (the three `-Wshadow-ivar` warnings on `base` pre-existing), `build/ios-sim/devices/` likewise,
+  `build/test_vtdec` passes (`all pass`, its new check reading `f.told == 1 && f.wrote_id == 12`) and
+  `build/test_devices` reports 550 checks, 0 failures. Not booted in a guest: the next Sequoia log is the
+  measurement — the still wallpapers should show their colours, and `HV_PVG_PAGE_CHECK_MS` no longer decides it.
 
 ### A multi-plane surface's plane goes into its host IOSurface by the GPU, not by the CPU
 - The formats the wallpaper and video use are the two-plane Metal ones (542 `RGB8_444_2P` on the

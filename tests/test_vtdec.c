@@ -346,6 +346,8 @@ typedef struct FakeLent {
     HvVtdecSurface info;
     uint8_t mem[256];
     int opens, closes, writes;
+    uint64_t wrote_id; /* the last surface the write hook was told of, and how often it was called */
+    int told;
 } FakeLent;
 
 static int fake_lent_open(void *ctx, uint64_t id, HvVtdecSurface *out) {
@@ -372,6 +374,14 @@ static void fake_lent_close(void *ctx, HvVtdecSurface *s) {
     FakeLent *f = ctx;
     f->closes++;
     s->pages = NULL;
+}
+
+/* The host wrote the whole picture into the surface's pages: the device says so (devices/vtdec.h's wrote), which is
+   what tells a surface's host copy of them that it is stale (devices/pvg_metal.m's hv_pvg_metal_surface_written). */
+static void fake_lent_wrote(void *ctx, uint64_t id) {
+    FakeLent *f = ctx;
+    f->told++;
+    f->wrote_id = id;
 }
 
 static void check_lent(void) {
@@ -461,9 +471,10 @@ static void check_lent(void) {
         HvVtdec *d = calloc(1, sizeof *d);
         CHECK(d != NULL);
         if (d) {
-            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close};
+            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close, fake_lent_wrote};
             CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
             CHECK(f.opens == 1 && f.closes == 1);
+            CHECK(f.told == 1 && f.wrote_id == 12); /* the host copy hears of it, once the picture is in */
             int wrong = 0;
             for (uint32_t y = 0; y < 4; y++)
                 for (uint32_t x = 0; x < 8; x++)
