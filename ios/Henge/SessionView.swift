@@ -279,14 +279,20 @@ struct SessionView: View {
                 // clears them: below the upright row, which sits under the screen, and
                 // above the floating pill, which sits at a landscape window's bottom.
                 if touchBarOn && (typing || !controlsHidden) {
+                    // Overlays mode sits the strip snug at the window's bottom edge
+                    // (the Mac's picture runs behind it to the edge there), or just
+                    // under the upright row, which itself sits under the screen.
                     let shelfBottom = !typing
-                        ? (landscape ? 0 : max(full.height - layout.screen.maxY - 72, 0))
+                        ? (landscape ? -insets.bottom : max(full.height - layout.screen.maxY - 72, 0))
                         : 0
                     TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
                         // and the popup stands at the keyboard's edge — it stays on top of
-                        // it all.
+                        // it all. Its own rise, from the edge it stands at, so the popup
+                        // and the strip in it travel as one instead of the black arriving
+                        // on the session's spring and the picture on another curve.
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         .zIndex(1)
                 }
                 // The stopped card brings its own spring: the session's shared one used to

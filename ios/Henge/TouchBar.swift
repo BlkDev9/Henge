@@ -115,7 +115,10 @@ import UIKit
         }
         guard let image else { return }
         last = data
-        let strip = Strip(image: image, width: Int(w), height: Int(h))
+        // Decoded before it is published: a strip that decodes on the draw shows the
+        // popup's black a beat before its picture, which read as the padding arriving
+        // with a different timing than the bar.
+        let strip = Strip(image: image.preparingForDisplay() ?? image, width: Int(w), height: Int(h))
         lastStrip = strip
         if self.strip == nil { // the log's one line that says the device did receive a strip
             HengeLog.log("touchbar", "first strip \(w)x\(h), \(n) bytes")
