@@ -135,8 +135,12 @@ struct SessionView: View {
     /// `Sharing.touchBarHelperVersion` the installed helper predates the Touch Bar, and
     /// running the set up command again updates it.
     @State private var helperVersion: Int32 = 0
-    @State private var softwareIdentityRequested = false
-    @State private var softwareIdentityActive = false
+    /// The Details page's backdrop: the Mac as its last saved picture saw it, blurred
+    /// behind the page's wash — the JIT status screen's look, of this session's own
+    /// screen. The live layer cannot take that blur: a Metal layer drops out of the
+    /// blur's rasterization, and the blurred session read as the session's black. Read
+    /// once when the page opens.
+    @State private var detailsBackdrop: UIImage?
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
     /// the guest died before it ever drew, or never got under way at all — gone, together
     /// with the screen coming up, when the GPU draws its first frames. The opening itself
@@ -373,12 +377,10 @@ struct SessionView: View {
                 AbsolutePointer.screen = nil
                 TouchBarRelay.shared.setWanted(false)
             }
-            // The session behind the Details page takes the JIT attach screen's look too:
-            // the picture blurs by 40 while the page is up — the blur the root gives its
-            // page under `JITStatusOverlay` — on the screen's own ease, so the blur is
-            // never left moving the wrong way, and sharp again once the page closes.
-            .blur(radius: showDetails ? 40 : 0)
-            .animation(reduceMotion ? nil : DeskMotion.enter, value: showDetails)
+            // The session behind the Details page keeps its sharpness: the JIT look is
+            // the page's own backdrop now (`details`) — the live layer cannot take the
+            // page's blur (a Metal layer drops out of the rasterization, and the blurred
+            // session read as pitch black), so nothing here blurs for the page.
             // The Details page arrives the way the app's pages do: PageArrive draws it
             // from 0.9 at its top-left with its frame made larger by the same scale,
             // faded in on the page's own spring — not the sheet's slide up from the
@@ -389,7 +391,19 @@ struct SessionView: View {
             GeometryReader { page in
                 details
                     .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
-                    .onChange(of: showDetails) { _, on in if on { refreshDetails() } }
+                    .onChange(of: showDetails) { _, on in
+                        guard on else { return }
+                        refreshDetails()
+                        // The saved picture is read off the main thread; it lands only
+                        // while the page is still up, so a quick close never sets it.
+                        let file = MacPreview.file(for: mac).path
+                        Task { @MainActor in
+                            let image = await Task.detached(priority: .userInitiated) {
+                                UIImage(contentsOfFile: file)
+                            }.value
+                            if showDetails { detailsBackdrop = image }
+                        }
+                    }
             }
             .opacity(showDetails ? 1 : 0)
             .allowsHitTesting(showDetails)
@@ -1551,11 +1565,6 @@ struct SessionView: View {
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
-        if mac.softwareIdentity != nil {
-            let status = henge_vm_software_identity_status()
-            softwareIdentityRequested = status >= 1
-            softwareIdentityActive = status == 2
-        }
         log = HengeLog.recentLines(30)
     }
 
@@ -1579,7 +1588,32 @@ struct SessionView: View {
 
     private var details: some View {
         NavigationStack {
-            ScrollView {
+            ZStack {
+                // The page's backdrop, the JIT status screen's own over this session: the
+                // Mac's last saved picture, blurred by the 40 the root gives its page
+                // under `JITStatusOverlay`, under the wash — read through the wash the
+                // way the blurred page is there. The live layer could not take the blur
+                // (a Metal layer drops out of the rasterization, and the blurred session
+                // read as pitch black), so the page carries the look itself.
+                if let detailsBackdrop {
+                    GeometryReader { geo in
+                        Image(uiImage: detailsBackdrop)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                            .blur(radius: 40)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+                // The wash: the same depths `StatusOverlay` draws, over the blurred
+                // backdrop, a deeper one in light mode so the light page never greys
+                // behind the page's own dark text.
+                Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                ScrollView {
                 VStack(spacing: 0) {
                     DeskSubtitle("Details", key: "details",
                                  travel: Desk.titleCollapse,
@@ -1662,14 +1696,6 @@ struct SessionView: View {
                     .deskCard()
 
                     DeskHeading("Helper", symbol: "terminal")
-                    if mac.softwareIdentity != nil {
-                        VStack(spacing: 0) {
-                            SettingsValueRow(title: "Apple Account compatibility",
-                                             value: softwareIdentityActive ? "Active" : softwareIdentityRequested ? "Waiting for the guest's handler" : "Off")
-                            SettingsNote("This Mac reports its own macserial identity for Apple's account, activation and cloud services. Sign in from macOS System Settings. iMessage and FaceTime are not supported yet, and closing Henge means a cold boot.")
-                        }
-                        .deskCard()
-                    }
                     VStack(spacing: 0) {
                         SettingsValueRow(title: "Guest Tools", value: helperRunning ? (helperVersion < Sharing.touchBarHelperVersion ? "Needs update" : "On") : "Not set up")
                         if !helperRunning {
@@ -1771,13 +1797,8 @@ struct SessionView: View {
                     Button("Done") { closeDetails() }
                 }
             }
+            }
         }
-        // The page's surface, behind the navigation stack itself: the page has no bar, so
-        // the blurred session shows through the top as it does under the rows — the JIT
-        // attach screen's look, its wash over the blur (`StatusOverlay`), and it reaches
-        // past the safe area, over the status bar's strip, the way the app's pages cover
-        // the device.
-        .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 
     /// Opens the Details page the way the app's pages arrive (`PageArrive`): drawn from 0.9

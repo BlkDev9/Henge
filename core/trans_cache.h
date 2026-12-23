@@ -135,12 +135,31 @@ typedef struct HvTransCache {
     size_t count;      /* entries in use */
     unsigned char *arena;      /* plan blobs, appended; read in place */
     size_t arena_capacity;
-    size_t arena_len;
+    size_t arena_len;          /* the high-water mark: what the tail starts after, which only grows */
+    /* The bytes the plans still hold, which is what "half full" means once the arena has holes in
+       it: the gate (core/translate.c's record_plan) and the log's megabytes read this, and
+       arena_len is only where the tail begins. */
+    size_t arena_live;
+    /* Where the bytes of the plans that went are: one bit per HV_TC_UNIT of arena, set when no plan
+       holds those bytes, so that a run's neighbours joining it needs nothing done beyond the bits
+       they already have. A plan is placed in the first run of its size and the bits are cleared.
+       Making room used to compact the surviving plans down the arena instead -- in place, under the
+       cache's lock, every plan above the hole moving -- and that move was the largest stall in the
+       engine: 192.0 MB, `move 8743 ms` of a `making room took 8746 ms` in the log of 2026-12-23,
+       with blocks/s 0 for the whole perf window and nine guest CPUs waiting on this lock. Dropping a
+       plan now sets its bits and nothing moves; only a replay and a dump ever read a plan's bytes.
+       (A sorted array of runs was the first shape of this: it cost a sort and a merge of one run for
+       every dropped plan, and a turn-over of a cache loaded from a page-grouped file drops a hundred
+       thousand plans scattered through it.) */
+    uint64_t *free_map;
+    size_t map_units;          /* the units the map covers (0 until the arena is known) */
+    size_t free_units;         /* of those, the ones no plan holds */
+    size_t map_cursor;         /* the unit the search for a run starts at: the arena recycles from it */
     /* A load maps the file's plans instead of reading 24 MB of them into the heap: the arena is
-       then a view inside map_base and is unmapped, not freed. Recording appends and compaction
-       move blobs inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that
+       then a view inside map_base and is unmapped, not freed. Recording appends into the tail or a
+       free run inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that
        does not is still the file's own, so a boot that replays a few thousand plans faults in only
-       those pages. A mapping is never grown -- making room compacts inside it. */
+       those pages. A mapping is never grown -- it is exactly the file's plans. */
     void *map_base;
     size_t map_len;
     int mapped;
@@ -204,8 +223,10 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 /* Append one entry with its translation, copied into the arena. When the entries or the arena are
    full the oldest plans that this boot has not replayed are dropped to make room (and, only if
    that is not enough, the oldest ones outright), so a cache that filled on an earlier boot keeps
-   taking what this one translates instead of freezing at the first boot's first 24 MB. Returns 0
-   on success, -1 when even an emptied arena cannot hold the plan (nothing is added then). */
+   taking what this one translates instead of freezing at the first boot's first 24 MB. Nothing is
+   moved to do it: a dropped plan sets the bits of its bytes in the arena's free map, and the next
+   plan that fits takes them (see free_map). Returns 0 on success, -1 when even an emptied arena
+   cannot hold the plan (nothing is added then). */
 int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
 
 /* A plan the spill handed back, put into the arena as well and marked as one that came back, so the

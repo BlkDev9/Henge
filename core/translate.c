@@ -2542,9 +2542,11 @@ static void record_plan(HvMachine *m, HvBlock *b) {
        room has run, not when the arena is half full: a boot with no file to start from has nothing worth
        defending, and stopping it at half full left half of a 256 MB arena unused on exactly the boot whose file
        every boot after it reads. So the first boot fills, and from a file or the first turn-over the half-full
-       rule is what keeps the arena to what came back, and the ring to what came back too. */
+       rule is what keeps the arena to what came back, and the ring to what came back too. The gate reads the
+       live bytes (`arena_live`), not the arena's high-water mark: with a free list the arena keeps its holes,
+       so what the plans still occupy is the only thing "half full" can mean. */
     int spill_only = 0;
-    if (c->warm && c->arena_len * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) {
+    if (c->warm && c->arena_live * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) {
         if (hv_trans_cache_spill_full(c)) return;
         spill_only = 1;
     }

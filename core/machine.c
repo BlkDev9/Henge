@@ -1038,7 +1038,7 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     HvTransCache *tc = &m->trans_cache;
     fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
                     "(cold %.1f MB), replayed %llu, promoted %llu, evicted %zu\n",
-            tc->count, (double)tc->arena_len / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
+            tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
             (double)tc->spill_cold / (1024.0 * 1024.0), (unsigned long long)tc->spill_hits,
             (unsigned long long)tc->promoted, tc->evicted);
     return 0;

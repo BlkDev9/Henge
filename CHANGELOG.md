@@ -6,6 +6,59 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Details page carries the JIT status screen's look itself, and loses its Apple Account card
+- The page's backdrop was the live session blurred by 40 — the blur the root gives its
+  page under `JITStatusOverlay` — and read as pitch black: a Metal layer drops out of the
+  blur's rasterization, so the blurred subtree was the session's black base and nothing
+  else. The page carries its own backdrop now (`ios/Henge/SessionView.swift`): the Mac's
+  last saved picture, read when the page opens, blurred by the same 40, under the same
+  wash — read through it the way the blurred page is behind the status overlay — and the
+  session behind keeps its sharpness (nothing blurs for the page any more).
+- The Apple Account compatibility card is gone from the Helper section: the identity's
+  state is a build detail the page's own sections say better.
+
+### A turn-over no longer moves the arena, which was the engine's longest stall
+- The log of 2026-12-23 (iPad Pro M4) has eight turn-overs of `1175` to `8746 ms`, every one of them
+  `move` (`making room took 8746 ms (dropped 96835 plans, 0 to the ring, moved 192.0 MB, 291496
+  entries; pick 0 ms, ring 0 ms, move 8743 ms, index 2 ms)`), 29.6 s of a 617 s session spent with
+  the guest stopped. The perf window that held one of them reads `blocks/s 0`, `GPU frames/10s 0`,
+  `display swaps/10s 0` and `process CPU ms` up by 1120 in 10.16 s: nine vCPUs parked on the cache's
+  lock while the thread that held it faulted through pages the memory compressor had taken (that
+  log's `phys` 5220 MiB against `resident` 3816 MiB), not a copy at 22 MB/s. The same 192 MB took
+  under 100 ms earlier in that session, when the process was small: the bytes never changed.
+- Making room now frees the bytes of the plans it drops and moves nothing. The arena carries a free
+  map, one bit per eight bytes (`free_map`, `HV_TC_UNIT` in `core/trans_cache.c`, `core/trans_cache.h`),
+  set for the bytes a dropped plan leaves and cleared when a plan takes them, so a hole's neighbours
+  joining it is what a set bit already says -- no sorted run list, no merge, no `qsort` per turn-over.
+  The in-place compaction, the run detection that fed it and its out-of-order `qsort` path are gone;
+  what is left of that code is `compact_locked`, the packing pass that runs only when the free bytes
+  are there but no run of them is the size of the plan that wants one, and it says so in the log
+  (`packed a scattered arena in N ms`) because it is the one thing left that moves a plan.
+- It frees half the arena per turn-over instead of a quarter (`make_room_locked`). The quarter was
+  the price of the compaction -- three quarters then had to be moved down -- and a drop is a run of
+  bits now, so the fraction only decides how often a turn-over happens: half of the retention window
+  for half the turn-overs. It is one number if a log says the window matters more.
+- `arena_live` is what the plans hold, and it is what "half full" means now: the recording gate
+  (`core/translate.c`, `record_plan`) and the megabytes in the stats and save lines read it, because
+  with holes in the arena the high-water mark `arena_len` says nothing about how much is worth
+  defending. A dump copies the plans it holds rather than the whole arena (`hv_trans_cache_dump`),
+  so a save no longer copies the holes; the copied blob's own offset is what a plan's `plan_off`
+  carries until the file's order is laid over it.
+- Verified on the build Mac (arm64, Apple clang 21): `tests/test_trans_cache.c` reports
+  `trans_cache: 0 failures` with no `packed a scattered arena` line anywhere in it, the other test
+  binaries that link the engine (`test_mmu`, `test_exc`, `test_shutdown`, `test_jit`, `test_mem`)
+  pass, and `make ios-sim-lib` compiles `core/trans_cache.c` and `core/translate.c` for the app.
+  Three bugs were found that way and fixed before this landed: the search for a run did not wrap
+  round the end of the map, it restarted a run at every word of the second pass instead of only at
+  the wrap, and the unit had to be eight bytes rather than sixteen -- a dump packs blobs at `align8`
+  offsets, so a sixteen-byte unit would have freed the last bytes of the plan before a loaded one.
+  Not booted in a guest here: what says this worked is the next log, where `making room took` should
+  be under 100 ms or absent and `freed` should be about half the arena.
+- Also fixed with it: two tests in `tests/test_trans_cache.c` filled the arena with a loop that
+  expected the fill to stop, which it no longer does now that the arena always takes another plan.
+  They stop at the plan that leaves less than one plan's room, which is the state they were written
+  against.
+
 ### The Touch Bar is a padded popup, and its touches land where they are made
 - The Touch Bar strip was drawn edge to edge over the keyboard with its height worked out from
   `full.width - 16`, while its picture was fitted into the full window width and a touch's x was

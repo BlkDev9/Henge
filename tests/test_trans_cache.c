@@ -246,7 +246,10 @@ int main(void) {
     hv_trans_cache_free(&c);
 
     /* a full arena makes room instead of freezing for ever: the plans nothing replayed go first,
-       the plan something did replay stays, and every surviving plan still parses where it moved */
+       the plan something did replay stays, and every surviving plan still parses where it lay. The
+       fill stops at the plan that leaves less than one plan's room in the tail -- a cache that never
+       fills now (a turn-over is a run of set bits, not a compaction) would otherwise keep turning
+       over as it is filled, and the count this test reads is the one before the turn-over it makes. */
     CHECK(hv_trans_cache_init(&c, 64, 1024) == 0);
     size_t unit = 0;
     HvTransCacheEntry k = { .flags = 1, .ninsns = 5 };
@@ -254,6 +257,7 @@ int main(void) {
         k.va = 0x10000 + (uint64_t)i * 4, k.pa = 0x20000 + (uint64_t)i * 4, k.hash = (uint64_t)i + 1;
         if (hv_trans_cache_add_plan(&c, &k, &p) != 0) break;
         if (!unit) unit = c.entries[0].plan_len;
+        if (c.arena_capacity - c.arena_len < unit) break;   /* the next one has to make room */
     }
     CHECK(unit > 0 && c.count > 1);
     CHECK(c.arena_capacity - c.arena_len < unit); /* full to the last plan that fit */
@@ -282,6 +286,7 @@ int main(void) {
     for (int i = 0; i < 64; i++) {
         k.va = 0x30000 + (uint64_t)i * 4, k.pa = 0x40000 + (uint64_t)i * 4, k.hash = (uint64_t)i + 1;
         if (hv_trans_cache_add_plan(&c, &k, &p) != 0) break;
+        if (c.arena_capacity - c.arena_len < c.entries[0].plan_len) break;   /* full, as above */
     }
     CHECK(c.count > 1);
     uint64_t came_va = c.entries[0].va, came_pa = c.entries[0].pa;
@@ -300,6 +305,37 @@ int main(void) {
     CHECK(c.evicted > ev0);
     CHECK(hv_trans_cache_find_key(&c, came_va, came_pa, 1) < 0); /* not asked for again: it goes first */
     hv_trans_cache_free(&c);
+
+    /* A turn-over moves no plan: what it keeps stays at the offset it was written at, and what it
+       drops is the arena the next plans are placed in. The compaction it used to do is the stall this
+       replaced -- three quarters of a 256 MB arena moved under the cache's lock, 1.2 to 8.7 s of a
+       stopped guest (`making room took 8746 ms (... move 8743 ms)`, log of 2026-12-23). */
+    {
+        HvTransCache mv;
+        CHECK(hv_trans_cache_init(&mv, 64, 1024) == 0);
+        HvTransCachePlan mp = sample_plan();
+        HvTransCacheEntry me = { .flags = 1, .ninsns = 5 };
+        size_t filled = 0;
+        for (int i = 0; i < 64; i++) {
+            me.va = 0x10000 + (uint64_t)i * 4, me.pa = 0x20000 + (uint64_t)i * 4, me.hash = (uint64_t)i + 1;
+            if (hv_trans_cache_add_plan(&mv, &me, &mp) != 0) break;
+            filled++;
+            if (mv.arena_capacity - mv.arena_len < mv.entries[0].plan_len) break;   /* full */
+        }
+        CHECK(filled > 2 && mv.arena_capacity - mv.arena_len < mv.entries[0].plan_len);
+        uint32_t off[64];
+        for (size_t i = 0; i < filled; i++) off[i] = mv.entries[i].plan_off;
+        mv.entries[1].used = 1;   /* what a replay marks */
+        HvTransCacheEntry mex = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
+        CHECK(hv_trans_cache_add_plan(&mv, &mex, &mp) == 0);
+        CHECK(mv.evicted > 0);
+        int kept = hv_trans_cache_find_key(&mv, 0x10004, 0x20004, 1);   /* entries[1]'s key */
+        CHECK(kept >= 0 && mv.entries[kept].plan_off == off[1]);        /* not moved: where it was */
+        CHECK(mv.entries[mv.count - 1].plan_off < off[filled - 1]);     /* the new one took a hole */
+        for (size_t i = 0; i < mv.count; i++)
+            if (mv.entries[i].plan_len) CHECK(hv_trans_cache_plan(&mv, i, &back) == 0);
+        hv_trans_cache_free(&mv);
+    }
 
     /* a dump over the file that is there replaces it whole, and leaves no temporary beside it */
     CHECK(hv_trans_cache_init(&c, 4, 1 << 12) == 0);
