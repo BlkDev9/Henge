@@ -39,6 +39,13 @@ void hv_eret(HvCpu *cpu);
 /* SVC, HVC (PSCI), SMC, BRK, HLT at pc. Returns 1: the block always leaves. */
 int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc);
 
+/* XNU's Debugger() trap word, seen on the translated path: the translator made an undef op of
+   0xe7ffdeff (or the ARM32 spelling) and the word travels in the op, so the interpreter's own
+   exception path never sees it. Returns 1 when the word is the trap and the block must leave --
+   it was raised to the guest's vector, or the machine stopped on the give-up -- 0 when the word
+   is an ordinary undefined instruction and the caller raises it. */
+int hv_guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc);
+
 /* Prints x0-x3 and the strings they point to (bring-up aid). */
 void hv_debug_args(HvCpu *cpu);
 

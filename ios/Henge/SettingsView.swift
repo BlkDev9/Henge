@@ -330,6 +330,7 @@ struct SettingsView: View {
                 Text("1 GB").tag(1024)
                 Text("1.5 GB").tag(1536)
                 Text("1.8 GB").tag(1843)
+                Text("2.5 GB").tag(2560)
             }
             .pickerStyle(.menu)
             .font(.system(size: 16))

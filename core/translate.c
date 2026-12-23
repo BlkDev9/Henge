@@ -2592,7 +2592,8 @@ static void record_plan(HvMachine *m, HvBlock *b) {
                            .hot = e->hot, .cold = e->cold, .pool = values, .kinds = kinds,
                            .rel = e->rel, .site = e->site };
     HvTransCacheEntry entry = { .va = b->va, .pa = b->pa, .flags = b->flags, .ninsns = b->ninsns,
-                                .hash = hv_trans_cache_hash(guest, (size_t)b->ninsns * 4) };
+                                .hash = hv_trans_cache_hash(guest, (size_t)b->ninsns * 4),
+                                .anchor = hv_trans_cache_entry_anchor(m->text_anchor, b->va) };
     if (spill_only) hv_trans_cache_spill_put(c, &entry, &p);
     else hv_trans_cache_add_plan(c, &entry, &p);
 }
@@ -2794,17 +2795,28 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    page than the plan's cannot be moved that way -- it is not this plan at the new page -- and refuses
    the hit. The region's base and its code map name no page: every page shares them, so they stay as
    they are (the code finds the page from the base it already holds). */
-static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa) {
+static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa,
+                    uint64_t slide, uint64_t anchor_file) {
     Emit *e = &E;
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
     const int moved = b->pa != from_pa;
     const uint64_t delta = b->pa - from_pa; /* both pages are aligned: in-page offsets stay as they were */
     /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
        into this process's mappings again; a region this machine does not have means the plan is
-       not for it. */
+       not for it. A plain value that sits inside the slid image of the boot that recorded it moves
+       with this boot's slide: the image is one linked piece, so every symbol address in it shifts
+       by the same amount between boots, and the plan's words are only ever allowed to name those
+       (a runtime address exists in memory, and the code loads it). */
     for (uint32_t k = 0; k < p->npool; k++) {
         uint8_t kind = p->kinds[k];
-        if (kind == HV_TC_POOL_PLAIN) { e->pool[k] = p->pool[k]; continue; }
+        if (kind == HV_TC_POOL_PLAIN) {
+            uint64_t v = p->pool[k];
+            if (slide) {
+                uint64_t d = v > anchor_file ? v - anchor_file : anchor_file - v;
+                if (d < HV_TRANS_SLIDE_WINDOW) v += slide;
+            }
+            e->pool[k] = v; continue;
+        }
         uint32_t region = (kind & 0x80u) ? (uint32_t)(kind & HV_TC_POOL_RAM_MASK) : (uint32_t)(kind - 1u);
         if (region >= (uint32_t)m->nram) return 1;
         const HvRam *r = &m->ram[region];
@@ -2845,6 +2857,10 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
     e->nsite = p->nsite;
     e->flat = p->flat;
     if (p->nsite) memcpy(e->site, p->site, (size_t)p->nsite * sizeof *e->site);
+    if (slide)
+        /* The exits chain to the blocks the branch targets name: those blocks slid with this one,
+           so their addresses move by the same slide. */
+        for (uint32_t k = 0; k < p->nsite; k++) e->site[k].target += slide;
     /* What the file's records say must fit the words it holds: a site is a word of one part and the word it names is
        the exit's B (`put_branch_exit` writes `B_OP | 1`, and a plan is recorded before anything is patched, so the
        site never holds anything else); its stub is a word too and its conditional branch is one chaining retargets
@@ -2880,13 +2896,18 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
 
 static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
+    /* The slide a plan's guest addresses are read under: the difference between this boot's text
+       anchor and the one the plan was recorded under. Zero means the plan is in this boot's space
+       already (recorded here, or recorded under no anchor, or outside the image). */
+    #define PLAN_SLIDE(anchor_file) ((c)->anchor && (anchor_file) ? (c)->anchor - (anchor_file) : 0)
     int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
     if (idx >= 0) {
         const HvTransCacheEntry *entry = &c->entries[idx];
         if (entry->plan_len && entry->ninsns && entry->ninsns <= avail && entry->ninsns <= HV_MAX_BLOCK_INSNS &&
             hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
             HvTransCachePlan p;
-            if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 && use_plan(m, b, &p, entry->ninsns, b->pa) == 0) {
+            if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 &&
+                use_plan(m, b, &p, entry->ninsns, b->pa, PLAN_SLIDE(entry->anchor), entry->anchor) == 0) {
                 /* Something asked for these bytes again: what makes room keeps this plan. */
                 c->entries[idx].used = 1;
                 return 0;
@@ -2901,7 +2922,8 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
-                use_plan(m, b, &p, ninsns, c->entries[cidx].pa) == 0) {
+                use_plan(m, b, &p, ninsns, c->entries[cidx].pa, PLAN_SLIDE(c->entries[cidx].anchor),
+                         c->entries[cidx].anchor) == 0) {
                 c->entries[cidx].used = 1;
                 return 0;
             }
@@ -2918,7 +2940,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         HvTransCacheEntry rec;
         uint32_t ninsns = 0;
         if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec) == 0 &&
-            use_plan(m, b, &p, ninsns, b->pa) == 0) {
+            use_plan(m, b, &p, ninsns, b->pa, PLAN_SLIDE(rec.anchor), rec.anchor) == 0) {
             /* The record's own entry is the key the arena has to answer under, and its hash is of the
                same bytes: a promotion that cannot go in (already there, no room) costs nothing. */
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
@@ -2932,7 +2954,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         /* The locked form here would take c->lock again under hv_translate_replay's own hold:
            the first block of a boot with a spill file never came back from it. */
         if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec) == 0 &&
-            use_plan(m, b, &p, ninsns, spa) == 0) {
+            use_plan(m, b, &p, ninsns, spa, PLAN_SLIDE(rec.anchor), rec.anchor) == 0) {
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;

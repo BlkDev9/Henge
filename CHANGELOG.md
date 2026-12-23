@@ -6,6 +6,45 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A plan from another boot is answered at this boot's addresses: the file works across the guest's slide
+
+- The cache's replay side had one flaw that no amount of correct recording could fix, and the
+  last three boots' logs named it: the guest slides its kernel image a new offset every boot (five
+  boots read virtual bases `fffffe0010a04000` through `fffffe002aa04000` over the one physical
+  base `70a04000`), while every entry is keyed on the bare VA and its plan's words name the
+  recording boot's addresses. A loaded file could only ever be answered by a boot whose image sat
+  where its own had -- 355,593 loaded plans became 811 and 61,404 ring replays. The arena, the
+  spill, the ring and the recording were checked against it first and are not the flaw: the gate,
+  the half-full rule, the turn-overs and the cold budget all behave as written (the boot that read
+  `spill wrote 0` is the gate's half-full rule turning recording back into the arena after its
+  turn-overs dropped the arena under half).
+- An entry now carries the text anchor of the boot that recorded it (the verified vmm-present
+  handler, which `host/legacy_vmm.c` finds once every boot and the machine keeps as
+  `text_anchor`); the lookup index and the spill's directory publish keys in the invariant -- the
+  VA less that anchor, the same value every boot computes for the same block -- and a lookup
+  probes both spaces, this boot's own and the invariant's. Placement (`use_plan`) moves a plan's
+  guest addresses by the difference between the two boots' anchors: the chainable exits' targets
+  (a branch destination is in the slid image by construction), and the literal-pool values inside
+  the slid image -- within `HV_TRANS_SLIDE_WINDOW`, 4 GiB of the recorded anchor. The image is one
+  linked piece and slides as one, so every symbol address in it moves the same way, and a
+  translated block's words can only name those as immediates: a runtime address (a zone
+  allocation, the boot's mappings, observed a hundred gigabytes away) and a small constant are
+  outside the window and are placed as written. The bytes' hash still decides, as it did: a plan
+  whose page is not what it was made from is refused block by block.
+- The spill record carries its own anchor too (`HV_TRANS_SPILL_VERSION` 4, the sum moving with
+  it), so a ring that keeps records of several boots answers each in the space of the boot that
+  appended it. The file's entry record carries the anchor (`HV_TRANS_CACHE_VERSION` 11, record
+  byte 40), and a version 10 file is refused and made again -- its entries cannot be rebased.
+  `hv_trans_cache_set_anchor` logs the boot's anchor once, when the arena holds plans.
+- Verified on the build Mac (arm64, Apple clang 21): `tests/test_trans_cache.c` gains the
+  cross-slide case -- a plan recorded under anchor A dumps, loads into a cache whose anchor is B,
+  is answered by `find_key` and `find_content` at B's addresses and refused at A's; the ring
+  reopens across the slide and its record's own anchor comes back for promoting; the
+  slide-window helper is checked in and out of the image -- and reports `trans_cache: 0
+  failures`; `test_jit`, `test_mmu`, `test_exc`, `test_shutdown` and `test_mem` pass. Not booted
+  in a guest here: the next cache-on log should read the `this boot's text anchor is` line, and
+  the loaded file's replay counts should stop reading in the hundreds.
+
 ### The interface's descriptions say what a feature does and how it applies, nothing else
 - The descriptions across Settings, Engine settings and the Mac's own settings dropped
   what a description does not need: the defaults a choice starts on ("Off by default",
@@ -17,6 +56,12 @@ Every change keeps its original author in the git history.
   the feature does, what it costs, and when a change applies
   (`ios/Henge/SettingsView.swift`, `ios/Henge/EngineTuning.swift`,
   `ios/Henge/MacSettingsView.swift`).
+- Engine settings' own page loses the note under its Reset card — the apply-on-start
+  and env-file rules were its only work — and its knobs' details are of the same shape
+  now: the loop-exit hoist's exit-test aside, the eviction's "the drain frees them",
+  the video decoder's device ID and its retry lore, its log's itemisation, the tile
+  session's protocol names, and the "and measuring" in the Host section's title
+  (`ios/Henge/EngineTuning.swift`, `ios/Henge/EngineSettingsView.swift`).
 
 ### The Details page's backdrop is the booted Mac, and its cards read a little of it
 - The backdrop was the saved preview picture, and early in a session that still held what
@@ -76,6 +121,48 @@ Every change keeps its original author in the git history.
   session behind keeps its sharpness (nothing blurs for the page any more).
 - The Apple Account compatibility card is gone from the Helper section: the identity's
   state is a build detail the page's own sections say better.
+
+### The Debugger trap is named and searched for panic text on the translated path too
+
+- The trap word XNU's `Debugger()` executes (`0xe7ffdeff`) was only recognized on the interpreter's
+  exception path (`core/exception.c`'s `hv_exception_insn`). The translated path reaches the same
+  word as an undef op — the translator made `HV_OP_UNDEF` of it and the word travelled in the op —
+  so the boot's `undefined: pc ... insn e7ffdeff` dumps printed from `hv_raise_undef` alone: no
+  `guest ran XNU's debugger trap` line, no panic-text scan of the first GiB, no walk-cache or AES
+  dump, and the give-up counter that stops a panic which cannot finish after 64 repeats never
+  counted. The boot of 2026-12-23 (build `386931024bdb`) shows the shape: one trap at `pc
+  fffffe0015e5ade0` about 3 s after the touch companion was killed by signal 15 and restarted, the
+  full `undefined:` dump, and none of the trap's own reporting. Dispatch now hands every undef
+  op's word to `hv_guest_debugger_trap` (the file-static `guest_debugger_trap`, exported through
+  `core/exception.h`), so the interpreter's path and the translated path both name the trap, both
+  scan for the panic text, and both count toward the give-up (`core/dispatch.c`,
+  `core/exception.c`).
+- A test runs `.word 0xe7ffdeff` through the JIT (`tests/exc_programs.S`, `tests/test_exc.c`) and
+  checks the guest's vector answers it as it answers any undefined instruction: ESR EC 0 unknown,
+  ELR at the trap word, one exception taken, and the program carries on.
+
+### The packing pass is a knob: a plan no run fits is not recorded instead of three seconds under the lock
+
+- The one stall the free-map arena left behind is the packing pass. The boot of 2026-12-22 (build
+  `0929f69c968d`, cache on, spill 2048) reads `trans cache: packed a scattered arena in 3067 ms
+  (192352 entries, 111.1 MB held)` once, with 25 and 27 ms twice after: the pass moves the whole
+  live arena under the cache's lock, and on a device it moves it by faulting, the way the old
+  turn-over's `move 8743 ms` did. What asked for it was the first take's 128 KB search window
+  happening to sit between runs: 111 MB of the 256 was free in plan-sized holes, and the window
+  missed one. The retry that follows a turn-over now looks over the whole free map before anything
+  is asked to move, so a run the window skipped is placed for a few hundred microseconds instead of
+  a pass over 111 MB (`core/trans_cache.c`, `map_take`'s second window).
+- What is still left for the pass is the plan no run anywhere can hold, and that plan is not
+  recorded now: `HV_TRANS_CACHE_PACK` (off unless asked, `1` or `on` restores the pass) gates
+  `compact_locked`, and without it the failing plan costs only the re-translation its block pays
+  the next time it runs. The pass kept its log line and its shape (lowest source up, entries in
+  place) for the boot that turns it on.
+- Verified on the build Mac: `tests/test_trans_cache.c` gains the case — every other plan marked as
+  come-back so the turn-over leaves single-plan holes, a 4 KB plan that no run anywhere fits, add
+  refuses it with the knob unset and packs it into place with the knob set, its words read back —
+  and reports 0 failures. Not booted in a guest here: the next cache-on log should read no
+  `packed a scattered arena` line at all, and the turn-over lines should be the only cache cost
+  left.
 
 ### A turn-over no longer moves the arena, which was the engine's longest stall
 - The log of 2026-12-23 (iPad Pro M4) has eight turn-overs of `1175` to `8746 ms`, every one of them

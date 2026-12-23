@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
 #include <TargetConditionals.h>
@@ -27,6 +28,8 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
+/* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
+static int sync_boost_on;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -47,6 +50,7 @@ static void knobs_init(void) {
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
+    sync_boost_on = getenv("HV_SYNC_BOOST") ? atoi(getenv("HV_SYNC_BOOST")) : 1;
     /* On: a write to a page with translated code only drops its blocks when it lands on instructions one was made
        from (hv_code_written); the value is how many other writes a page takes before it is dropped anyway. */
     if (!getenv("HV_SMC_FINE")) hv_knob[HV_K_SMCFINE] = 2048;
@@ -787,6 +791,78 @@ void hv_cpu_ack_wake(HvCpu *cpu) {
     if (cpu->pc_state) ack_wake(cpu->pc_state);
 }
 
+/* A nudge (HV_SYNC_BOOST): a sync that has waited past 1 ms for a CPU whose thread is off a core raises that
+   thread's importance for the rest of the wait, so the scheduler, not the guest, stops being what the flush waits
+   on -- the phone's sync probes put the waited-for CPU off a core far more often than on one. THREAD_QOS_POLICY is
+   macOS-only, so this is THREAD_PRECEDENCE_POLICY: importance rides on the thread's own band rather than moving it
+   to another one. One credit per waiter: the first waiter of several on one target saves the importance to put
+   back, the last to leave restores it -- and only when the thread still sits at the importance the nudge left it
+   at (hv_qos moves these threads itself, and a restore must not fight that). A waiter that joined an existing
+   nudge re-applies it while it waits (the target may have been demoted since) but never saves an importance again:
+   only the waiter that raised it knows what was there. */
+#define SYNC_BOOST_DELTA 16
+
+static void sync_boost_apply(HvCpu *target, int first) {
+    HvPerCpu *t = target->pc_state;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return;
+    if (first) {
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&t->sync_boost_active, &expected, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return; /* another waiter has the nudge out */
+        thread_precedence_policy_data_t now;
+        mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t dflt;
+        if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) != KERN_SUCCESS) {
+            __atomic_store_n(&t->sync_boost_active, 0, __ATOMIC_SEQ_CST);
+            return;
+        }
+        t->sync_boost_save = (int)now.importance;
+        if (t->sync_boost_save <= 0) /* nothing had raised it before: it sat at its band's base */
+            __atomic_add_fetch(&target->m->stats.sync_boost_low, 1, __ATOMIC_RELAXED);
+    }
+    thread_precedence_policy_data_t now;
+    mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t dflt;
+    if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) != KERN_SUCCESS) return;
+    if ((int)now.importance == t->sync_boost_save + SYNC_BOOST_DELTA) return; /* still up */
+    if ((int)now.importance != t->sync_boost_save) return; /* something else moved it since: leave it */
+    thread_precedence_policy_data_t up = { t->sync_boost_save + SYNC_BOOST_DELTA };
+    if (thread_policy_set(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&up, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS)
+        __atomic_add_fetch(&target->m->stats.sync_boosts, 1, __ATOMIC_RELAXED);
+}
+
+/* 1 when this waiter holds (or has joined) a nudge: it owes hv_cpu_sync's tail a leave. */
+static int sync_boost_join(HvCpu *target) {
+    HvPerCpu *t = target->pc_state;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return 0;
+    thread_basic_info_data_t ti;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) != KERN_SUCCESS) return 0;
+    if (ti.run_state == TH_STATE_RUNNING) return 0; /* it has a core; nothing to move */
+    __atomic_add_fetch(&t->sync_boost_waiters, 1, __ATOMIC_SEQ_CST);
+    sync_boost_apply(target, 1);
+    return 1;
+}
+
+static void sync_boost_leave(HvCpu *target) {
+    HvPerCpu *t = target->pc_state;
+    if (__atomic_sub_fetch(&t->sync_boost_waiters, 1, __ATOMIC_SEQ_CST)) return; /* another waiter still holds it */
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&t->sync_boost_active, &expected, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return;
+    thread_precedence_policy_data_t now;
+    mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t dflt;
+    if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) == KERN_SUCCESS
+        && (int)now.importance == t->sync_boost_save + SYNC_BOOST_DELTA) {
+        thread_precedence_policy_data_t back = { t->sync_boost_save };
+        thread_policy_set(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&back, THREAD_PRECEDENCE_POLICY_COUNT);
+    }
+}
+
 void hv_cpu_process_requests(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
@@ -827,6 +903,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         ack_wake(s);
     }
     int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    int boosting = 0;
+    uint64_t boost_at = mach_absolute_time() + 24000; /* 1 ms: past this, a nudge may go out */
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
@@ -847,6 +925,11 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
             mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
         }
+        if (sync_boost_on && t->thread && !(spins & 63) && mach_absolute_time() >= boost_at) {
+            boost_at = mach_absolute_time() + 120000; /* every 5 ms, while it is still off a core */
+            if (!boosting) boosting = sync_boost_join(target);
+            else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+        }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {
@@ -859,6 +942,7 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             sched_yield();
         }
     }
+    if (boosting) sync_boost_leave(target);
     if (s) {
         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
         hv_cpu_process_requests(self); /* anything that came in while we were not live */

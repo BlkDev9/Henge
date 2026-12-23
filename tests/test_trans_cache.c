@@ -41,7 +41,7 @@ static size_t blob_bytes(const HvTransCachePlan *p) {
     n = (n + 7) & ~(size_t)7;
     return n + (size_t)p->nsite * 32;
 }
-static size_t record_bytes(size_t blob) { return (48 + blob + 7) & ~(size_t)7; }
+static size_t record_bytes(size_t blob) { return (56 + blob + 7) & ~(size_t)7; }
 
 /* A plan shaped like a small block: two exits, one branch between the parts, one pool pointer. */
 static const uint32_t hot_words[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
@@ -335,6 +335,140 @@ int main(void) {
         for (size_t i = 0; i < mv.count; i++)
             if (mv.entries[i].plan_len) CHECK(hv_trans_cache_plan(&mv, i, &back) == 0);
         hv_trans_cache_free(&mv);
+    }
+
+    /* No run anywhere is the size of the plan that is waiting: the packing pass used to answer that
+       on the record path, and it is a knob now. The boot of 2026-12-22 (build 0929f69c968d) paid
+       `packed a scattered arena in 3067 ms` for one -- the whole live arena moved under the cache's
+       lock, by faulting, while every guest CPU waited on it -- for a plan that is worth a
+       re-translation the next time its block runs. The retry that looks over the whole free map runs
+       before the pass is even asked for, so what reaches the question is a plan no run anywhere can
+       hold. */
+    {
+        HvTransCache sc;
+        CHECK(hv_trans_cache_init(&sc, 512, 1 << 16) == 0);   /* 64 KB of arena, the table never the limit */
+        HvTransCachePlan sp = sample_plan();
+        size_t filled = 0;
+        for (int i = 0; i < 512; i++) {
+            HvTransCacheEntry f = { .va = 0x70000 + (uint64_t)i * 4, .pa = 0x80000 + (uint64_t)i * 4,
+                                    .flags = 1, .ninsns = 5, .hash = 400 + (uint64_t)i };
+            if (hv_trans_cache_add_plan(&sc, &f, &sp) != 0) break;
+            filled++;
+            if (sc.arena_capacity - sc.arena_len < sc.entries[0].plan_len) break;   /* the tail is spent */
+        }
+        CHECK(filled > 8);
+        /* every other plan came back this boot, so the turn-over keeps them and drops the rest: the
+           holes are one plan wide, and after it no run anywhere is more than one plan */
+        for (size_t i = 0; i < filled; i += 2) sc.entries[i].used = 1;
+        static const uint32_t big_hot[1024] = { 0xd503201f };   /* nops, and the test reads them back */
+        HvTransCachePlan big = sample_plan();
+        big.nhot = 1024, big.hot = big_hot, big.ncold = 0, big.cold = NULL;
+        big.pool_at = 0, big.npool = 0, big.pool = NULL, big.kinds = NULL;
+        big.nrel = 0, big.rel = NULL, big.nsite = 0, big.site = NULL;
+        HvTransCacheEntry bige = { .va = 0x90000, .pa = 0xa0000, .flags = 1, .ninsns = 8, .hash = 777 };
+        unsetenv("HV_TRANS_CACHE_PACK");   /* the default this test starts from */
+        CHECK(hv_trans_cache_add_plan(&sc, &bige, &big) == -1);  /* no run fits: not recorded, no pass */
+        CHECK(hv_trans_cache_find_key(&sc, 0x90000, 0xa0000, 1) == -1);
+        setenv("HV_TRANS_CACHE_PACK", "1", 1);
+        CHECK(hv_trans_cache_add_plan(&sc, &bige, &big) == 0);   /* the pass packs, and the plan is placed */
+        HvTransCachePlan bigback;
+        int bat = hv_trans_cache_find_key(&sc, 0x90000, 0xa0000, 1);
+        CHECK(bat >= 0 && hv_trans_cache_plan(&sc, (size_t)bat, &bigback) == 0);
+        CHECK(bigback.nhot == 1024 && memcmp(bigback.hot, big_hot, sizeof big_hot) == 0);
+        unsetenv("HV_TRANS_CACHE_PACK");
+        hv_trans_cache_free(&sc);
+    }
+
+    /* A plan recorded under one boot's text anchor is answered in another whose image sits
+       elsewhere: the guest slides its kernel image every boot (the logs of 2026-12-23 read five
+       different virtual bases over one physical one), so a plan keyed on the bare VA is dead
+       weight the moment the next boot starts. The lookup keys are published in the invariant --
+       the VA less the anchor the plan was recorded under -- which is the same value every boot
+       computes for the same block, and placement moves the plan's guest addresses by the slide;
+       the bytes' hash still decides. */
+    {
+        uint64_t anchor_a = 0xfffffe0020000000ull, anchor_b = 0xfffffe0034000000ull;
+        static const uint32_t ab_code[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
+        uint64_t ab_print = hv_trans_cache_fingerprint(NULL, 0, "anchor", 6);   /* the writer's and the reader's fingerprint: the same */
+        /* inside and outside the slid image: the image moves as one piece, and anything far from
+           it (user space) does not move with it at all */
+        CHECK(hv_trans_cache_entry_anchor(anchor_a, anchor_a + 0x123000) == anchor_a);
+        CHECK(hv_trans_cache_entry_anchor(anchor_a, 0x1000) == 0);
+        CHECK(hv_trans_cache_entry_anchor(0, anchor_a + 0x123000) == 0);
+        HvTransCache ab;
+        CHECK(hv_trans_cache_init(&ab, 8, 1 << 16) == 0);
+        hv_trans_cache_set_anchor(&ab, anchor_a);
+        CHECK(ab.anchor == anchor_a);
+        HvTransCachePlan ap = sample_plan();
+        HvTransCacheSite ap_sites[2];
+        memcpy(ap_sites, ap.site, sizeof ap_sites);
+        uint64_t ap_pool[2];
+        memcpy(ap_pool, ap.pool, sizeof ap_pool);
+        ap_sites[0].target = anchor_a + 0x456000;   /* a branch target inside the image */
+        ap_sites[1].target = anchor_a + 0x789000;
+        ap_pool[0] = anchor_a + 0xabc000;           /* a pooled symbol address, which moves with it */
+        /* ap_pool[1] is a code-map offset by its kind, and the kind decides, not the value's range */
+        ap.site = ap_sites, ap.pool = ap_pool;
+        HvTransCacheEntry ae = { .va = anchor_a + 0x123000, .pa = 0x70123000, .flags = 1, .ninsns = 5,
+                                 .hash = hv_trans_cache_hash(ab_code, sizeof ab_code),
+                                 .anchor = hv_trans_cache_entry_anchor(anchor_a, anchor_a + 0x123000) };
+        CHECK(ae.anchor == anchor_a);
+        CHECK(hv_trans_cache_add_plan(&ab, &ae, &ap) == 0);
+        CHECK(hv_trans_cache_find_key(&ab, anchor_a + 0x123000, 0x70123000, 1) == 0);  /* this boot's space */
+        ab.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "anchor", 6);
+        CHECK(hv_trans_cache_dump(&ab, tmp_path()) == 0);
+        hv_trans_cache_free(&ab);
+        HvTransCache ab2;
+        memset(&ab2, 0, sizeof ab2);
+        CHECK(hv_trans_cache_init(&ab2, 0, 0) == 0);
+        ab2.fingerprint = ab_print;
+        CHECK(hv_trans_cache_load(&ab2, tmp_path()) == 0);
+        CHECK(ab2.entries[0].anchor == anchor_a);   /* the anchor crossed the file with the plan */
+        CHECK(hv_trans_cache_find_key(&ab2, anchor_a + 0x123000, 0x70123000, 1) < 0);  /* the old space: not answered */
+        hv_trans_cache_set_anchor(&ab2, anchor_b);
+        CHECK(hv_trans_cache_find_key(&ab2, anchor_b + 0x123000, 0x70123000, 1) == 0); /* the invariant: answered */
+        uint32_t ninsns = 0;
+        CHECK(hv_trans_cache_find_content(&ab2, anchor_b + 0x123000, 1, ab_code, 5, &ninsns) == 0 && ninsns == 5);
+        CHECK(hv_trans_cache_find_content(&ab2, anchor_a + 0x123000, 1, ab_code, 5, &ninsns) == -1);
+        hv_trans_cache_free(&ab2);
+
+        /* the ring across the slide too: a record appended under one anchor is read in another
+           boot's space, by the same invariant, and its plan parses back whole */
+        char apath[280], afile[288];
+        snprintf(apath, sizeof apath, "%shenge-trans-cache-test-anchor", fixture_root());
+        snprintf(afile, sizeof afile, "%s.spill", apath);
+        remove(afile);
+        setenv("HV_SPILL_RELEASE_MB", "0", 1);
+        HvTransCache s1;
+        CHECK(hv_trans_cache_init(&s1, 2, 4096) == 0);
+        s1.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "anchor", 6);
+        CHECK(hv_trans_cache_spill(&s1, apath, 8) == 0);
+        hv_trans_cache_set_anchor(&s1, anchor_a);
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheSite q_sites[2];
+        memcpy(q_sites, q.site, sizeof q_sites);
+        q_sites[0].target = anchor_a + 0x456000;
+        q_sites[1].target = anchor_a + 0x789000;
+        q.site = q_sites;
+        HvTransCacheEntry se = { .va = anchor_a + 0x123000, .pa = 0x70123000, .flags = 1, .ninsns = 5,
+                                 .hash = hv_trans_cache_hash(ab_code, sizeof ab_code), .anchor = anchor_a };
+        CHECK(hv_trans_cache_spill_put(&s1, &se, &q) == 0);
+        hv_trans_cache_free(&s1);   /* closes the ring: the record is on the disk */
+        HvTransCache s2;
+        CHECK(hv_trans_cache_init(&s2, 2, 4096) == 0);
+        s2.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "anchor", 6);
+        CHECK(hv_trans_cache_spill(&s2, apath, 8) == 0);   /* the same ring, reopened */
+        hv_trans_cache_set_anchor(&s2, anchor_b);
+        HvTransCachePlan out;
+        CHECK(hv_trans_cache_spill_plan(&s2, anchor_b + 0x123000, 0x70123000, 1,
+                                        hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) == 0);
+        CHECK(out.nsite == q.nsite && out.site[0].target == anchor_a + 0x456000);
+        HvTransCacheEntry rec;
+        CHECK(hv_trans_cache_spill_replay(&s2, anchor_b + 0x123000, 0x70123000, 1, 0,
+                                          ab_code, 5, &out, NULL, &rec) == 0);
+        CHECK(rec.anchor == anchor_a);   /* the plan's own anchor, for promoting it */
+        hv_trans_cache_free(&s2);
+        remove(afile);
     }
 
     /* a dump over the file that is there replaces it whole, and leaves no temporary beside it */

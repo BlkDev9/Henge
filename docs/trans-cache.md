@@ -72,14 +72,25 @@ its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 
 The exact guest bytes. An entry keeps the FNV-1a of the instructions it was translated from, and
 `lookup()` compares it against the page it is about to translate, at the same VA and flags.
-So a cache from another boot, another macOS build or another machine is skipped block by block,
-and a page whose code changed never runs a stale translation. A block is only replayed where it
-was translated for: the same virtual address. The physical page may differ only when the plan
+So a cache from another macOS build or another machine is skipped block by block,
+and a page whose code changed never runs a stale translation. A block from another boot of the
+same macOS is answered at this boot's addresses: the guest slides its kernel image a new offset
+every boot (five boots in the logs of 2026-12-23 read five different virtual bases over one
+physical one), so an entry carries the text anchor of the boot that recorded it -- the verified
+vmm-present handler, found once every boot (`host/legacy_vmm.c`, `HV_TRANS_CACHE_SET` through
+`hv_trans_cache_set_anchor`) -- and the lookup keys are published in the invariant, the VA less
+that anchor, which is the same value every boot computes for the same block. Placement moves the
+guest addresses a plan's words name -- the chainable exits' targets, and the literal-pool values
+inside the slid image (within `HV_TRANS_SLIDE_WINDOW`, 4 GiB of the anchor) -- by the difference.
+Addresses the image does not move -- the kernel's own zone allocations, the boot's mappings, user
+space, small constants -- are outside the window and are placed as written, and a block recorded
+before this boot's anchor was known (or outside the image: user code, iBoot) stays in its own
+boot's space and is answered only there. The physical page may differ only when the plan
 holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags) and hashes
 the page with the entry's own length. A plan with such a pointer -- a fast memory access's
 literal, an offset into the region or its code map -- names the page it was made in, so it is
 replayed only for that physical page. The lookup does not follow a block to another virtual
-address, because the plan's words name guest addresses.
+address beyond the slide, because the plan's words name guest addresses.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
@@ -193,10 +204,15 @@ compressed (`phys` 5.2 GiB against `resident` 3.8 GiB in that log), the compacti
 its coldest end, and the same 192 MB took under 100 ms earlier in the same session -- the bytes did
 not change, the memory state did.
 
-`compact_locked` still exists and is still the only thing that moves a plan, but it runs only when
-the free bytes are there and no run of them is the size of the plan that wants one (many small holes,
-one large plan), and it says so in the log when it does. The drops a full arena makes are one run, so
-a boot does not reach it; a cache whose drops are scattered (a page-grouped file, say) can.
+`compact_locked` still exists and is still the only thing that moves a plan, but it is a knob now
+(`HV_TRANS_CACHE_PACK`, off by default). The retry that runs before it looks over the whole free map:
+the first take searches 128 KB around the cursor, and on a scattered arena that window can sit
+between runs while a run of the plan's size exists a few KB away — the log of 2026-12-22 (build
+`0929f69c968d`) paid `packed a scattered arena in 3067 ms (192352 entries, 111.1 MB held)` for
+exactly that, one faulting move of the whole live arena under the cache's lock, with 25 and 27 ms
+twice after it. A plan the whole map cannot hold a run for is simply not recorded now, which the
+block pays for as a re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores
+the pass for a boot that would rather have the plan.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
@@ -313,7 +329,9 @@ N ms, free N ms, index N ms)`, printed for any turn-over over 100 ms. `pick` is 
 the spill writes, `free` the entry table rewritten and the bytes handed back to the free map, and
 `index` the two lookup tables. A turn-over that reads in seconds says the arena is being read or
 written, which it should not be: the only line that moves a plan is `packed a scattered arena in N ms
-(N entries, N MB held)`, printed when the free map could not serve the plan that was waiting. The
+(N entries, N MB held)`, printed when `HV_TRANS_CACHE_PACK` asked for the pass and the whole map
+still held no run of the plan's size -- with the knob unset that plan is not recorded and no line
+moves a plan at all. The
 boot of build `7f4c466faa98` read 2600 and 3827 ms with the drop writes on; the log of 2026-12-22
 (`henge2.log`, the iOS build with `HV_SPILL_DROPS` off, every line `0 to the ring`) still read 1512 to
 4599 ms; the log of 2026-12-23 read 1175 to 8746 ms with every one of them in `move`, which is the
@@ -336,7 +354,8 @@ copy), the `used` bit crossing a boot and being what making room keeps first, th
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
 turn-over gate, the cold budget (`spill_full`, and a put past it refused), and a turn-over leaving
 every surviving plan at the offset it was written at while the plan after it takes the bytes of one
-that went are covered by
+that went, and the packing pass behind `HV_TRANS_CACHE_PACK` with the plan it does not record are
+covered by
 `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,

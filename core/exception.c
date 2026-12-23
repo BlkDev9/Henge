@@ -320,7 +320,10 @@ void hv_debug_args(HvCpu *cpu) {
 /* XNU's Debugger() (osfmk/kern/debug.c) executes .long 0xe7ffdeff; 0xe7ffdefe is the ARM32-ancestor
    spelling. On Apple silicon both raise an unknown-reason exception, which XNU's own vector turns
    into kdp_trap -> handle_debugger_trap. So this is a guest panic or an explicit Debugger() call,
-   never a gap in the decoder. A panic that cannot finish re-executes the trap at the same pc for
+   never a gap in the decoder. The interpreter's exception path has the word in hand; the translated
+    path reaches the same word as an undef op and dispatch hands it over, so the counting, the
+    panic-text scan and the give-up apply to whichever way the guest got here. A panic that cannot
+    finish re-executes the trap at the same pc for
    ever -- the Mac then never powers off, which is what a shutdown that hits it looks like. Count
    them and stop the machine after HV_GUEST_TRAP_GIVE_UP, so the UI shows a guest panic instead of
    a Mac that hangs. During a shutdown the host asked for (the power button, hence power_off_asked)
@@ -335,7 +338,7 @@ void hv_debug_args(HvCpu *cpu) {
 static uint64_t trap_pc;
 static unsigned trap_hits;
 
-static int guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+int hv_guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     if (insn != HV_GUEST_TRAP && insn != HV_GUEST_TRAP_ARM32) return 0;
     unsigned n = 1;
     if (__atomic_load_n(&trap_pc, __ATOMIC_RELAXED) == pc) n = __atomic_fetch_add(&trap_hits, 1, __ATOMIC_RELAXED) + 1;
@@ -383,7 +386,7 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_BRK << 26 | 1u << 25 | imm16, 0, 0, pc);
         return 1;
     }
-    if (guest_debugger_trap(cpu, insn, pc)) return 1;
+    if (hv_guest_debugger_trap(cpu, insn, pc)) return 1;
     /* SMC with no EL3, HVC from EL0, HLT without halting debug, DCPS: undefined. */
     hv_raise_undef(cpu, pc);
     return 1;

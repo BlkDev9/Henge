@@ -471,9 +471,9 @@ static HengeDualMapping henge_self_dual_mapping(size_t bytes)
    land in between, which costs nothing until it is touched. It is handed back just before
    the debugger allocates, and the debugger's first-fit allocation takes the hole. */
 #define HENGE_JIT_LOW_LIMIT 0x7000000000ull
-/* The largest JITBootstrap.jitBytes (1843 MB, the 1.8 GB code cache); keep the two in step.
+/* The largest JITBootstrap.jitBytes (2560 MB, the 2.5 GB code cache); keep the two in step.
    A smaller region takes part of the hole. */
-#define HENGE_JIT_HOLD_BYTES ((size_t)1843 << 20)
+#define HENGE_JIT_HOLD_BYTES ((size_t)2560 << 20)
 __attribute__((used, aligned(16384))) static uint8_t g_jit_reserve[HENGE_JIT_HOLD_BYTES + (16u << 10)];
 static bool g_jit_reserve_released;
 

@@ -1376,6 +1376,9 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         return wfe(cpu);
     case HV_OP_UNDEF:
     default:
+        /* The trap word the interpreter would have caught travels in the op here: an
+           e7ffdeff the translator made an undef of must still count toward the give-up. */
+        if (hv_guest_debugger_trap(cpu, info->insn, info->pc)) return 1;
         hv_raise_undef(cpu, info->pc);
         return 1;
     }
@@ -1697,6 +1700,8 @@ static void print_stats(HvCpu *cpu) {
                     RATE(sync_probe[0]), RATE(sync_probe[1]), RATE(sync_probe[2]), RATE(sync_probe[3]));
             fprintf(stderr, "  at 1 ms the CPU waited for was/s: running %.1f, translating %.1f, in a helper %.1f, waiting for acks %.1f, at the flush barrier %.1f, off a core %.1f\n",
                     RATE(sync_phase[0]), RATE(sync_phase[1]), RATE(sync_phase[2]), RATE(sync_phase[3]), RATE(sync_phase[4]), RATE(sync_phase[5]));
+            fprintf(stderr, "  sync nudges (HV_SYNC_BOOST): %.0f/s, of them on a thread with no importance of its own %.0f/s\n",
+                    RATE(sync_boosts), RATE(sync_boost_low));
             (void)l;
         }
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",

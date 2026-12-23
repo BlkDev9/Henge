@@ -6,6 +6,7 @@
 
 DECLARE_PROGRAM(p_svc);
 DECLARE_PROGRAM(p_brk_undef);
+DECLARE_PROGRAM(p_trap);
 DECLARE_PROGRAM(p_dabt);
 DECLARE_PROGRAM(p_el0);
 DECLARE_PROGRAM(p_sysregs);
@@ -79,6 +80,13 @@ int main(void) {
         check("brk", "ELR", c.x[2], c.x[3]);
         check("udf", "ESR", c.x[4], 0x02000000);
         check("udf", "ELR", c.x[5], c.x[6]);
+    }
+
+    static const TestProgram tr = TEST_PROGRAM(p_trap);
+    if (!run(&tr, &c, 0)) {
+        check("trap", "ESR", c.x[1], 0x02000000);
+        check("trap", "ELR", c.x[2], c.x[3]);
+        check("trap", "count", c.x[24], 1);
     }
 
     static const TestProgram da = TEST_PROGRAM(p_dabt);
