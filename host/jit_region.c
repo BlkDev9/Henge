@@ -202,6 +202,22 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
     hv_jit_reset(region);
 }
 
+/* The segment count a region gets when the knob does not say: segments of about 64 MiB, the size the
+   1.5 GiB phone path has always run and its 2026-12-05 logs measured (~400 ms of work a turn-over,
+   the writer room again as soon as one segment is taken back). The work a turn-over does -- the scan's
+   site reads, the unchains, the slice stops, and every one of them a stop for all the CPUs -- scales
+   with the segment, so a big segment is a long stop: macOS 27's desktop fills the whole region in
+   minutes, and the 8 segments a 1843 MB region used to get (the 24-segment case fired only at exactly
+   1536 MB) made every turn-over about 1.8 s of hurried stops -- 15 of them, 26.8 s, in the 2026-12-24
+   log, with the guest's display swaps down at 1-14 a 10 s. At least 8, so a small cache keeps a few. */
+uint32_t hv_jit_default_segs(const HvJitRegion *region) {
+    uint64_t mb = (uint64_t)region_cap(region) * sizeof(uint32_t) >> 20;
+    uint32_t nseg = (uint32_t)(mb / 64);
+    if (nseg < 8) nseg = 8;
+    if (nseg > HV_JIT_MAX_SEGS) nseg = HV_JIT_MAX_SEGS;
+    return nseg;
+}
+
 uint32_t hv_jit_evict_next(HvJitRegion *region) {
     size_t seg = region->seg_words, nseg = region->nseg, total = seg * nseg;
     /* Just past what reservations may use: the slot the writer fills next (0 once the ring has gone all the way

@@ -626,12 +626,11 @@ static int init_rest(HvMachine *m) {
     m->evict_slice_us = v ? (uint32_t)atoi(v) : 2000;
     v = getenv("HV_EVICT_GAP_US");
     m->evict_gap_us = v ? (uint32_t)atoi(v) : 4000;
-    if (!m->jit.owned && bytes == (1536ull << 20) && !getenv("HV_JIT_SEGMENTS"))
-        hv_knob[HV_K_JITSEGS] = 24;
-    /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (normally 8; 1: no ring, a full region drops
-       everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
-       it all meant translating the whole working set again each time. */
-    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
+    /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (1: no ring, a full region drops
+       everything). The default is the ring helper's -- segments of about 64 MiB, the size the 1.5 GB
+       phone path has always run: the work a turn-over does scales with the segment, and macOS 27's
+       desktop fills the whole region in minutes. */
+    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit));
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */

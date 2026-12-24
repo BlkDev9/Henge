@@ -6,6 +6,32 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The code cache's segments are about 64 MiB, whatever the region holds
+- The lag run of the 2026-12-24 log (build bbb0704, Mac17,13, macOS 27) shows the shape plainly: at
+  stats 114 s the code cache filled its whole 1843 MB for the first time in any log, and from then on
+  the session was the ring's turn-over churn — 15 turn-overs in the remaining ~460 s, each dropping
+  ~600K blocks (~270 MB) and unchaining ~165K exits at ~8 µs a slot, **26.8 s of the session stopped**
+  (one turn-over's work reached 3.9 s), 8.9M blocks dropped and re-translated, and the guest's display
+  swaps collapsed from 230-300 a 10 s (every earlier desktop run) to **0-14** through the churn. The
+  writer out of room is what makes a turn-over hurried — the gaps between its slice stops are dropped —
+  so a full region turns the ring's usual stop-run-stop cadence into near-continuous stops.
+- Why the segments were so big: `hv_jit_ring`'s default was a fixed 8, and the 24-segment case — the
+  one the 2026-12-05 logs measured at ~400 ms of work a turn-over, against ~750 ms at 8 of 1.5 GiB —
+  fired only at exactly 1536 MB. The 1843 MB region fell back to 8 segments of 230 MB, and every
+  turn-over's scan, unchain and slice stops scaled with it.
+- The default is the region's size now (`hv_jit_default_segs`): segments of about 64 MiB — the size
+  the 1.5 GB phone path has always run — at least 8, capped at the ring's 64 slots. A 1843 MB region
+  gets 28 segments of ~66 MB, so a turn-over's work is about a third of what it was, the writer has
+  room again after each one, and the hurried stretches are that much shorter. `HV_JIT_SEGMENTS` still
+  has the last word, and 1 is still no ring. A region capped by `HV_JIT_CAP` sizes to the cap.
+- What this does not fix: the total turn-over work over a session is the same — smaller segments
+  spread it thinner, they do not make the cache hold more. If the churn itself is the cost (8.9M
+  blocks re-translated), the next lever is what the eviction pays for, and the unchain's ~8 µs a slot
+  is most of it. `cpu thread ran` should also climb off the 9-47% it sat at through the churn.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures (its ring tests set their own counts, as before); `build/test_mmu`
+  305 checks, 0 failures. Not booted in a guest.
+
 ### A surface page the guest has freed is no longer written: its alias is replaced with a zero page
 - The Sonoma run of the 2026-12-24 log (build b0d1ca8, Mac14,2, the pool on and working — `pooled`
   and `parked` both nonzero, 169 parks in one window) panicked the guest kernel twice, the second
