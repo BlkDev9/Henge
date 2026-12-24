@@ -71,6 +71,40 @@ Every change keeps its original author in the git history.
 - Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
   `make ios-sim-lib` compiles `devices/pvg_metal.m` clean. Not booted in a guest.
 
+### A surface's descriptor is read again at the page check, and its pages re-map when it names different ones
+- The taken-surface fix above settled the alias a pool take leaves; this is the one it reserved. A
+  surface's pages are the mapper descriptor's list, read once at build, and the page check the plain
+  buffers get (`refresh_pages`, the guest's page table against the object's own list) compares the
+  same stale words for a surface — the guest's table is the mapper's list, so it never fires. A
+  surface whose backing the guest re-materialises at different physical pages (an IOSurface gone
+  volatile under memory pressure — the 469cb68 run sat at 2.4-2.9 GB of jetsam headroom) therefore
+  kept its alias for good: the host sampled the old pages (that log's static menu bar), and the
+  guest's GPU drew through its own new mapping while ours stayed on the old pages, writing pages the
+  guest had reassigned — the pmap panic family of that log, and the reason the surface pool was run
+  with `HV_PVG_SURFACE_POOL=0` after it.
+- Every exec now reads the descriptor again (`refresh_surface_list`, `devices/pvg_metal.m`), at the
+  page check's own interval (`HV_PVG_PAGE_CHECK_MS`, a new `surface_list_checked` stamp on the
+  surface object): the descriptor and the list it names are read from guest RAM the way the build
+  read them, both drivers' layouts, and a list that differs re-maps the buffer's pages to it — the
+  runs of consecutive pages one remap each, a page that does not take (absent, unresolved, a failed
+  remap) cleared, as a take's is — and the new list takes the old one's place as what a pool take
+  matches on. The first eight changes are said in the log (`the descriptor's pages changed; N
+  re-mapped`), and a shape that is not the surface's any more is said and left (that is
+  `currentSurface`'s rebuild, not this check's).
+- What the remap changes under: the buffer the surfaces and their views sit on is the same host
+  memory, so a texture or a view over it follows the new pages with nothing remade — which is the
+  healing: the stale alias is gone. A frame still in flight over the buffer reads the pages as they
+  change (a tear at worst); the take path re-maps the same way, only after its buffer's fence. The
+  host IOSurface copy (`sync_iosurface`) reads the guest's bytes through the same alias, so its next
+  sample differs from the hash it kept and it copies once — a self-copy at worst when the IOSurface
+  sits on the buffer itself, and its hashes need no clearing.
+- The next run is the measurement, with `HV_PVG_SURFACE_POOL=1` again: the `the descriptor's pages
+  changed` lines against the remap-failure lines, and whether the pmap panic family stays away with
+  the pool on.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones). Not booted in a guest.
+
 ### The Touch Bar's popup keeps its keyboard gap, and matches its sides only in the session view's overlay
 - Over the keyboard the Touch Bar's popup keeps the 8-point gap it has had; in the session
   view's overlay — beside the session's controls, keyboard closed — its bottom margin is now

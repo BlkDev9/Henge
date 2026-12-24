@@ -87,6 +87,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL guest_backed;
     uint32_t retries; /* a mapped texture made before its surface was described: tried again on later uses */
     uint8_t described[0x30]; /* a surface: the older driver's compact description it was made from */
+    uint64_t mapping; /* a surface: the mapper's descriptor id it was built from */
     uint64_t on_mapping; /* a mapped texture: the surface id it is over */
     /* A surface: */
     HvObject *surface;
@@ -131,6 +132,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double pages_checked;
     /* When a multi-plane surface's guest bytes were last compared with its host IOSurface (HV_PVG_PAGE_CHECK_MS). */
     double iosurface_checked;
+    /* When a surface's descriptor's page list was last compared with the pages under its buffer (HV_PVG_PAGE_CHECK_MS). */
+    double surface_list_checked;
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -1760,6 +1763,69 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     return out;
 }
 
+/* A surface's descriptor, read again. The buffer was mapped from the descriptor's page list once,
+   at build, and the page check the plain buffers get compares the guest's page table for a VA with
+   the object's own list — which for a surface are the same stale words, so it never fires. If the
+   guest re-materialises the surface at different physical pages (an IOSurface gone volatile under
+   memory pressure: the 469cb68 run sat at 2.4-2.9 GB of jetsam headroom), the alias under the
+   buffer keeps the old pages' bytes — the host samples them (that log's static menu bar, which
+   never healed), and the guest's GPU draws through its own new mapping while ours stays on the old
+   pages, writing pages the guest has since given to someone else — kernel metadata among them,
+   which is what that log's pmap panics were made of. The list is read again here, at the page
+   check's interval; a different one re-maps the buffer's pages to it and takes its place as the
+   list a pool take matches on. */
+static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surface) {
+    if (!surface->mapped || !surface->surface_page_list) return;
+    const uint8_t *desc = hv_pvg_lite_surface(r->lite, (uint32_t)mapping);
+    if (!desc) return;
+    uint32_t list, first, fourcc;
+    uint64_t alloc, row, sw, sh;
+    memcpy(&list, desc, 4), memcpy(&fourcc, desc + 4, 4); /* the list and the format are at the same place in both */
+    if (hv_pvg_lite_old_driver(r->lite)) {
+        uint32_t a32, r32, w32, h32;
+        memcpy(&a32, desc + 0x10, 4), memcpy(&w32, desc + 0x14, 4), memcpy(&h32, desc + 0x18, 4), memcpy(&r32, desc + 0x1c, 4);
+        alloc = a32, row = r32, first = 0, sw = w32 >> 8, sh = h32 >> 8;
+    } else {
+        memcpy(&alloc, desc + 0x18, 8), memcpy(&sw, desc + 0x20, 8), memcpy(&sh, desc + 0x28, 8);
+        memcpy(&row, desc + 0x30, 8), memcpy(&first, desc + 0x60, 4);
+    }
+    /* A different shape under the same id is another surface (the old driver's reuse of ids is
+       currentSurface's to rebuild; this check's shape words can only mean the mapper rewrote the
+       descriptor whole), and rebuilding one is the build path's work, not this check's. */
+    if (((alloc + first + 0x3fff) & ~0x3fffull) != surface->length || first != surface->first || row != surface->row ||
+        fourcc != surface->fourcc || sw != surface->surface_w || sh != surface->surface_h) {
+        static int told_shape;
+        if (told_shape++ < 8)
+            fprintf(stderr, "hengevm: pvg-metal: surface %llu now describes a different shape; its buffer is left as it was\n", mapping);
+        return;
+    }
+    uint64_t n = surface->length >> 14;
+    uint32_t *now = surface_pages(r->lite, list, n);
+    if (!now) return;
+    if (surface->surface_page_count == n && memcmp(now, surface->surface_page_list, n * sizeof *now) == 0) {
+        free(now);
+        return;
+    }
+    /* The pages the buffer still shows are the old list's; the guest's are the new ones. Re-map what
+       changed (a run of consecutive pages is one remap), clearing a page that does not take — absent,
+       unresolved or a failed remap: its place holding the old page's bytes is a stale alias either
+       way. This runs while older command buffers may still be over the buffer: their views of it
+       change under them, which a frame in flight can read as a tear, but a stale alias that writes
+       pages the guest has reassigned is what corrupted the guest — and the take path re-maps the same
+       way, once its buffer's fence is done. */
+    uint64_t remaps = 0;
+    map_surface_pages(r->lite, (vm_address_t)(uintptr_t)surface->mapped, now, n, &remaps, YES);
+    free(surface->surface_page_list);
+    surface->surface_page_list = now, surface->surface_page_count = (uint32_t)n;
+    static int told_change;
+    if (told_change++ < 8)
+        fprintf(stderr, "hengevm: pvg-metal: surface %llu: the descriptor's pages changed; %llu re-mapped\n",
+                mapping, (unsigned long long)remaps);
+    os_unfair_lock_lock(&r->surface_lock);
+    r->surface_remaps += remaps;
+    os_unfair_lock_unlock(&r->surface_lock);
+}
+
 /* Keep a surface the guest let go (hv_pvg_metal_unmap), for the next surface of the same shape.
    Bounded, and oldest out first. */
 #define SURFACE_POOL_MAX 6
@@ -1871,6 +1937,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         return nil;
     }
     surface = [HvObject new];
+    surface->mapping = mapping;
     if (compact) memcpy(surface->described, desc, sizeof surface->described);
     surface->length = (alloc + first + 0x3fff) & ~0x3fffull;
     surface->row = row;
@@ -3376,6 +3443,14 @@ typedef struct {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped && page_check_due(o, &o->pages_checked)) refresh_pages(self, task, o);
+        /* A surface's pages are the mapper descriptor's list, read once at build, and the page check
+           above compares the guest's page table with the object's own list — for a surface those
+           agree whatever the guest has done, so a backing re-materialised at other physical pages
+           (an IOSurface gone volatile under memory pressure) kept its stale alias: the static menu
+           bar and the pmap panics of the 469cb68 log. The list is re-read here, at the same
+           interval, and re-mapped when it differs (refresh_surface_list). */
+        if (o->surface && page_check_due(o->surface, &o->surface->surface_list_checked))
+            refresh_surface_list(self, o->surface->mapping, o->surface);
         if (o->surface && o->surface->iosurface && page_check_due(o->surface, &o->surface->iosurface_checked)) {
             if (capture && !first_fallback) first_fallback = hv_scroll_trace_now();
             sync_iosurface(device, o->surface, cb, &blit);
