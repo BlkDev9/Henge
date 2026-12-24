@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The plan arena is the size of the code cache, not a quarter of it
+- The arena held 512 MB of plans against a 1.8 GB code cache (a quarter of it, and the cap-on-env at
+  1 GB), and every log had it pinned at 512.0 MB of 512.0: the boot that fills the code cache makes
+  about 1.4 GB of plans, so two thirds were decoded again that the cache could have held. With the
+  cap off the code cache the arena was the one remaining bound on what a warm boot replays.
+- A code cache of 1.5 GB or more now asks for an arena its own size (256 MB below that, where the
+  memory is not there to match the two), and `HV_TRANS_CACHE_MB` names it exactly up to 4 GB -- the
+  most a 32-bit plan offset can point into. The load's sanity bound ("a count or an arena larger than
+  this build could ever write") and the loaded cache's entry headroom rise with it, so a boot does not
+  refuse the bigger file its own last save wrote.
+- The memory this is not: the arena's pages are touched as plans land in them, and a load that finds
+  a file at least this big maps it rather than reading it. What is real is a save's copy of the live
+  plans, made while the Mac runs (docs/trans-cache.md now says where that lands when the boot is near
+  the app's limit). The fingerprint does not cover the arena size, so the existing cache file still
+  loads; the first boot after this reads it into the heap and keeps recording, and the boots after
+  that map the file.
+- Verified on the build Mac: `build/test_trans_cache` (the load's bounds, the mapped and the read-in
+  path) 0 failures; `build/test_jit` 12 programs x 2 seeds, 0 failures; `build/test_devices` 550
+  checks, 0 failures; `build/test_exc` 103 checks, 0 failures. Not booted in a guest.
+
 ### A panic's dump reaches the varargs that spilled to the stack
 - The 2026-12-24 log's macOS 27 panic is `zone_require failed: address not in a zone (addr: %p)
   @%s:%d` — a kernel zone assert, the freed-memory family the "Invalid/destroyed mutex" panic of the

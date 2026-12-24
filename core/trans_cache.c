@@ -1529,8 +1529,9 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     if (ok) count = get_u64(word);
     if (ok && (fread(word, 1, 8, f) != 8)) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_HEADER; }
     if (ok) arena_len = get_u64(word);
-    /* A count or a plan arena larger than this build could ever write is not one of ours. */
-    if (ok && (count > (1u << 21) || count * 48ull + arena_len > (512ull << 20))) {
+    /* A count or a plan arena larger than this build could ever write is not one of ours (the arena's
+        ceiling is machine.c's, 4 GB, the most a 32-bit plan offset can point into). */
+    if (ok && (count > (1u << 23) || count * 48ull + arena_len > (4096ull << 20))) {
         ok = 0;
         if (refused) *refused = HV_TRANS_CACHE_LOAD_COUNT;
     }
@@ -1555,7 +1556,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         n.fingerprint = fingerprint;
         n.recording = c->recording;
         size_t cap = (size_t)count + (size_t)count / 8 + 256;   /* room to keep learning this boot */
-        if (cap > (1u << 21)) cap = 1u << 21;
+        if (cap > (1u << 23)) cap = 1u << 23;
         if (cap < (size_t)count) cap = (size_t)count;
         n.entries = calloc(cap, sizeof *n.entries);
         if (!n.entries) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }

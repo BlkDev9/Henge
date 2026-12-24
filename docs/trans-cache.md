@@ -179,15 +179,19 @@ written:
 
 The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
 does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done. That copy is why the arena is capped at 256 MB: while it is live the cache costs twice its
-arena. The blobs are written grouped by guest page and VA rather than in translation order, so the
+done. The copy is of the live plans rather than the whole arena, but while it is live the cache costs
+twice the plans it holds: with the arena the size of the code cache that is over a gigabyte, on top of
+a boot that is already near the app's memory limit. A boot that dies at a save -- the background save
+is the likeliest moment, since that is when iOS is looking -- comes back with `HV_TRANS_CACHE_MB`
+lower. The blobs are written grouped by guest page and VA rather than in translation order, so the
 plans one page owns are one file page apart when the next load maps them; the entry table keeps its
 own order and each entry's offset follows its blob.
 
 ## Bounds, and what happens when they are reached
 
-The cache holds 256 MB of plans per boot by default (`HV_TRANS_CACHE_MB` changes the arena, up to
-that same 256 MB) and between 65536 and 2M entries, sized from the arena at about one plan in 512
+The cache holds 256 MB of plans per boot by default under a 1.5 GB code cache, and the code cache's
+own size above it (`HV_TRANS_CACHE_MB` names the arena exactly, up to 4 GB -- the most a 32-bit plan
+offset can address) and between 65536 and 8M entries, sized from the arena at about one plan in 512
 bytes. The entries used to stop at 65536 whatever the arena was, which capped a boot at about 30 MB
 of plans however much room it had been given. The spill below is where a bigger cache really lives:
 it is the size of the code cache, and it is written as plans are dropped rather than copied whole at

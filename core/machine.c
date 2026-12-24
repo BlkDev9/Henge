@@ -652,25 +652,28 @@ static int init_rest(HvMachine *m) {
     /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
        256 MB was about half a million plans of an ordinary mix, against the ~4M blocks a macOS boot
        translates, so a warm boot finds more of what it ran. It used to be 24 MB, about 24k plans: the
-       first second or two of a boot, which a boot then evicted anyway. A larger arena is only worth its
-       memory if a boot fills it, and a save copies the arena to write it, so the peak while the copy is
-       live is twice the arena.
-       Rebasing plans on place made a plan from one boot serve another at whatever slide the guest chose
-       (the file carries the writing boot's virtual base), which turns the arena from a per-boot ceiling
-       into the only bound on how much a warm boot can replay: the boot that fills a 1.8 GB code cache
-       makes about 1.4 GB of plans, so 256 MB kept about a sixth of them and the rest were decoded again.
-       A code cache of 1.5 GB or more therefore gets 512 MB by default (the memory is real -- the arena
-       is the size the file can be, and a save holds a copy of it live, so this rides the size the app
-       picked for the code cache by its memory limit); 256 MB below that. HV_TRANS_CACHE_MB names it
-       exactly, 1 GB at most -- past that the phys footprint is what the guest needs. */
+       first second or two of a boot, which a boot then evicted anyway. Rebasing plans on place made a
+       plan from one boot serve another at whatever slide the guest chose (the file carries the writing
+       boot's virtual base), which turns the arena from a per-boot ceiling into the only bound on how
+       much a warm boot can replay: the boot that fills a 1.8 GB code cache makes about 1.4 GB of plans,
+       so 512 MB kept about a third of them and the rest were decoded again (the arena pinned at
+       512.0 MB of 512.0 in every log).
+       The arena is therefore the code cache's own size (256 MB under a 1.5 GB code cache, where the
+       memory is not there to match the two): a boot keeps what it translated, and a warm boot whose
+       file is at least this big maps it instead of reading it, so the arena costs nothing until the
+       guest fills it. What is real is the save's copy -- a dump copies the live plans while the Mac
+       runs, so while a save is live the cache costs twice the plans it holds. A boot that is already
+       near the app's limit dies at that moment, not in the translation; HV_TRANS_CACHE_MB lower is the
+       way back. HV_TRANS_CACHE_MB names the arena exactly, up to 4 GB -- past that a 32-bit plan
+       offset cannot point into it. */
     {
         size_t mb = 256;
         const char *v = getenv("HV_TRANS_CACHE_MB");
-        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 1024 ? 1024 : (size_t)atoi(v);
-        else if (bytes >= (size_t)1536 << 20) mb = 512;
+        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 4096 ? 4096 : (size_t)atoi(v);
+        else if (bytes >= (size_t)1536 << 20) mb = bytes >> 20;
         size_t plans = (mb << 20) / 512;
         if (plans < (1u << 16)) plans = 1u << 16;
-        if (plans > (1u << 21)) plans = 1u << 21;
+        if (plans > (1u << 23)) plans = 1u << 23;
         if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
     }
     {
