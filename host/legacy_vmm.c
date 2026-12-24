@@ -7,6 +7,7 @@
 
 #include "machine.h"
 #include "mmu.h"
+#include "trans_cache.h"
 
 /* Account compatibility, from liukaixiang817/Henge's codex/icloud-macos15-26-27 (7fbc865). XNU's
    `vmm-present` sysctl handler computes "is this a virtual machine" once per call, in the guarded
@@ -207,9 +208,15 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
     int strict = read_kernel(cpu, va, code, sizeof code) && hv_legacy_vmm_match(code, sizeof code) &&
                  names_vmm_present(cpu, code, 28, va);
     if (!strict && !relaxed_handler(cpu, va)) return 0;
-    if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc)
+    if (__atomic_exchange_n(&m->compat_pc, pc, __ATOMIC_ACQ_REL) != pc) {
         fprintf(stderr, "hengevm: account compatibility: the verified VMM answer is in use (handler at %llx, %s shape)\n",
                 (unsigned long long)pc, strict ? "the exact" : "a reshaped");
+        /* The handler is the boot's text anchor: where the guest's kernel image sits this boot.
+           The translation cache records plans under it, and plans from an earlier boot replay with
+           their guest addresses moved by the difference between the two images' positions. */
+        __atomic_store_n(&m->text_anchor, pc, __ATOMIC_RELEASE);
+        hv_trans_cache_set_anchor(&m->trans_cache, pc);
+    }
     return 1;
 }
 

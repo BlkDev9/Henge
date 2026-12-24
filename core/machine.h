@@ -110,6 +110,8 @@ typedef struct HvStats {
     uint64_t sync_probe[4];            /* a wait 100 us long looks at the other CPU: thread off a core, on one, mid walk, mid cache fill */
     uint64_t sync_phase[6];            /* a wait 1 ms long: the other CPU running (guest code or dispatcher), translating, in a helper,
                                           waiting for acks itself, at the flush barrier; or its thread off a core */
+    uint64_t sync_boosts, sync_boost_low; /* sync waits past 1 ms that nudged the waited-for CPU's thread up in importance
+                                          (HV_SYNC_BOOST), of them on a thread with no importance of its own */
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
@@ -255,6 +257,8 @@ typedef struct HvPerCpu {
        may be using TLB entries right now. */
     int active, tlb_live;
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
+    uint32_t sync_boost_waiters; /* CPUs holding this one's thread raised in tier (hv_cpu_sync's nudge, HV_SYNC_BOOST) */
+    int sync_boost_active, sync_boost_save; /* a nudge is out: the importance the waiter that raised it read, to put back */
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint32_t walk_depth;         /* brackets open on this CPU (hv_mmu_walk brackets its own walk, so a caller's bracket nests) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
@@ -278,6 +282,10 @@ typedef struct HvPerCpu {
     /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;
+    /* The name the last of those samples read for the thread this CPU was running ("?" when its read
+       chain failed, "(idle wait)" when the CPU waited in place). Written by the CPU's own thread, read
+       by print_stats: a CPU pinned somewhere for a whole interval names what it is pinned in. */
+    char proc_name[24];
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
     uint32_t use_mark;           /* the dispatcher's entries counted (sampled: hv_jit_use, for the ring's eviction) */
 } HvPerCpu;
@@ -376,6 +384,7 @@ typedef struct HvMachine {
 
     HvJitRegion jit;
     HvTransCache trans_cache;  /* persistent translation cache (phase 3: every block's plan, placed again on the next boot) */
+    char *trans_cache_path;    /* where this boot saves it: read once, at init, so a settings change's unsetenv cannot pull the path out from under the stop's save (an empty "could not write" and a boot's plans lost) */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
@@ -404,6 +413,9 @@ typedef struct HvMachine {
     int (*compat_match)(HvCpu *cpu, uint64_t pc);
     void (*compat_apply)(HvCpu *cpu);
     uint64_t compat_pc;          /* the verified handler site, 0 until seen */
+    uint64_t text_anchor;        /* where this boot's kernel image sits: the verified handler's VA, 0 until seen. The
+                                    translation cache records plans under it and replays other boots' plans rebased
+                                    by the difference (core/trans_cache.h). */
     uint32_t compat_proc_comm;   /* proc's command_t offset, found in the guest, 0 until a routed caller */
 
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */

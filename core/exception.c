@@ -122,14 +122,21 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                     fprintf(stderr, " x%d=%llx", i, (unsigned long long)cpu->x[i]);
                 }
                 fprintf(stderr, " sp=%llx\n", (unsigned long long)cpu->sp);
+                /* 64 words, not 24: a panic's varargs that spilled to the stack sit deeper than
+                   the first 192 bytes -- "zone_require failed: address not in a zone (addr: %p)
+                   @%s:%d" dumped its addr in x3 but its file and line never showed, and both the
+                   addr's own frame and the ones under it carry them. */
+                uint64_t stack_words[64];
+                unsigned nstack = 0;
                 fprintf(stderr, "  stack at sp:");
-                for (int i = 0; i < 24; i++) {
+                for (int i = 0; i < 64; i++) {
                     uint64_t va = cpu->sp + (uint64_t)i * 8, spa;
                     uint64_t v;
                     if (hv_mmu_access(cpu, va, HV_ACC_READ, 1, &spa) || hv_phys_read(cpu->m, spa, &v, 8)) {
                         fprintf(stderr, " --");
                         break;
                     }
+                    stack_words[nstack++] = v;
                     fprintf(stderr, " %llx", (unsigned long long)v);
                 }
                 fprintf(stderr, "\n");
@@ -140,8 +147,10 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                    at the first byte that is not text. */
                 {
                     /* x3 sits at sp + 0x198 in both fresh dumps of this panic: a stack slot
-                       by the panic's argument area, where a formatted name would live. */
-                    static const int text_regs[] = {1, 2, 3, 19};
+                       by the panic's argument area, where a formatted name would live. x4-x7
+                       are a panic's next varargs -- zone_require's "@%s:%d" puts its file
+                       there when the call passes it in registers. */
+                    static const int text_regs[] = {1, 2, 3, 19, 4, 5, 6, 7};
                     for (unsigned t = 0; t < sizeof text_regs / sizeof *text_regs; t++) {
                         uint64_t va = cpu->x[text_regs[t]];
                         if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;
@@ -178,6 +187,35 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                             for (unsigned k = 0; k < rn; k++) fprintf(stderr, " %02x", raw[k]);
                             fprintf(stderr, "\n");
                         }
+                    }
+                }
+                /* The stack's own pointers that read as text: a panic's varargs that spilled past
+                   the registers -- the "@%s:%d" of zone_require's call dumped its addr in a
+                   register but never its file and line -- are on this stack as kernel pointers to
+                   strings. Each kernel-shaped word is read for one; the first six that hold four
+                   printable bytes or more are printed with where they sat, so the file name and
+                   the call site's line land in the log the same way the format string does. */
+                {
+                    unsigned said = 0;
+                    for (unsigned w = 0; w < nstack && said < 6; w++) {
+                        uint64_t va = stack_words[w];
+                        if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;
+                        char text[49];
+                        unsigned n = 0;
+                        while (n < 48) {
+                            uint64_t pa;
+                            uint8_t c;
+                            if (hv_mmu_access(cpu, va + n, HV_ACC_READ, 1, &pa) || hv_phys_read(cpu->m, pa, &c, 1)) break;
+                            if (c == 0) break;
+                            if (c < 32 || c >= 127) { n = 0; break; }
+                            text[n++] = (char)c;
+                        }
+                        text[n] = 0;
+                        if (n < 4) continue;
+                        /* The format string itself is one of these (it is x2's, printed above);
+                           saying it again on the stack says where the call's frame put it. */
+                        fprintf(stderr, "  text at sp+%u %llx: \"%s\"\n", w * 8, (unsigned long long)va, text);
+                        said++;
                     }
                 }
                 fprintf(stderr, "  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
@@ -320,7 +358,10 @@ void hv_debug_args(HvCpu *cpu) {
 /* XNU's Debugger() (osfmk/kern/debug.c) executes .long 0xe7ffdeff; 0xe7ffdefe is the ARM32-ancestor
    spelling. On Apple silicon both raise an unknown-reason exception, which XNU's own vector turns
    into kdp_trap -> handle_debugger_trap. So this is a guest panic or an explicit Debugger() call,
-   never a gap in the decoder. A panic that cannot finish re-executes the trap at the same pc for
+   never a gap in the decoder. The interpreter's exception path has the word in hand; the translated
+    path reaches the same word as an undef op and dispatch hands it over, so the counting, the
+    panic-text scan and the give-up apply to whichever way the guest got here. A panic that cannot
+    finish re-executes the trap at the same pc for
    ever -- the Mac then never powers off, which is what a shutdown that hits it looks like. Count
    them and stop the machine after HV_GUEST_TRAP_GIVE_UP, so the UI shows a guest panic instead of
    a Mac that hangs. During a shutdown the host asked for (the power button, hence power_off_asked)
@@ -335,7 +376,7 @@ void hv_debug_args(HvCpu *cpu) {
 static uint64_t trap_pc;
 static unsigned trap_hits;
 
-static int guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+int hv_guest_debugger_trap(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     if (insn != HV_GUEST_TRAP && insn != HV_GUEST_TRAP_ARM32) return 0;
     unsigned n = 1;
     if (__atomic_load_n(&trap_pc, __ATOMIC_RELAXED) == pc) n = __atomic_fetch_add(&trap_hits, 1, __ATOMIC_RELAXED) + 1;
@@ -383,7 +424,7 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_BRK << 26 | 1u << 25 | imm16, 0, 0, pc);
         return 1;
     }
-    if (guest_debugger_trap(cpu, insn, pc)) return 1;
+    if (hv_guest_debugger_trap(cpu, insn, pc)) return 1;
     /* SMC with no EL3, HVC from EL0, HLT without halting debug, DCPS: undefined. */
     hv_raise_undef(cpu, pc);
     return 1;

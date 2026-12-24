@@ -92,6 +92,26 @@ typedef struct HvVtdecSession {
     } *later;
     int nlater, later_cap;
     size_t later_bytes;
+    /* How long a `Dbuf` waits for the guest's answer (the reference host's BUFFER_REPLY_WAIT,
+       reims-vgpu's paravirt decoder): past it the frame fails (`Demt` with kVTParameterErr, no
+       buffer) rather than wait for an answer that may never come, and an answer that arrives
+       then is a buffer no frame takes: named unused (`Dfub`), its surface let go of. */
+#define HV_VTDEC_DBUF_WAIT_MS 1100u
+    /* A synchronous frame's answer, held back: a frame sent without
+       kVTDecodeFrame_EnableAsynchronousDecompression is answered only once it is emitted (the
+       reference host's order), so the guest's VideoToolbox sees the decoded frame before its
+       decode call returns. Built at the `dfrm`, sent after the frame's `Demt` (or its failure);
+       an asynchronous frame is answered at once, its callback coming with the emit. */
+    uint8_t reply_buf[128];
+    uint32_t reply_len; /* 0: no answer held back */
+    /* The surface the frame in flight lent (its `subs` atom's IOSurface ID): let go of with
+       `rels` once the frame's `Demt` is out, as the reference host releases every surface it
+       borrowed after emitting the frame. The guest's kext holds each surface it lends until
+       the host lets go of it, so one never released is one the guest's buffer pool never sees
+       again. */
+    uint64_t lent;
+    /* Monotonic ms when the `Dbuf` went out, for HV_VTDEC_DBUF_WAIT_MS. */
+    uint64_t dbuf_at;
     /* The tile session a `dsts` opened (the still wallpaper's HEIC grid goes through this
        path): the format description it took, and its size, to decode `dtil`'s samples. */
     int tiles;
@@ -131,6 +151,12 @@ typedef struct HvVtdecLent {
     /* Writes `len` bytes at `offset` from the mapped surface's first byte: 1 written. */
     int (*write)(void *ctx, const HvVtdecSurface *s, uint64_t offset, const void *src, uint64_t len);
     void (*close)(void *ctx, HvVtdecSurface *s);
+    /* The picture is entirely written into `id`'s pages. A surface whose pixels the host keeps a copy of
+       (a two-plane one, which Metal makes over an IOSurface only: devices/pvg_metal.m's sync_iosurface) is
+       stale from now on, and the copy is otherwise left to a change check at draw time that is throttled
+       (HV_PVG_PAGE_CHECK_MS), which a tile decoded and drawn once inside that interval escapes: the guest
+       then samples planes that are still zero, and a zero YCbCr plane is green. Optional. */
+    void (*wrote)(void *ctx, uint64_t id);
 } HvVtdecLent;
 
 typedef struct HvVtdec {
@@ -198,5 +224,11 @@ int hv_vtdec_lent_format(HvVtdec *d, uint64_t surface, uint32_t *fourcc);
 int hv_vtdec_send(HvVtdec *d, const uint8_t *msg, uint32_t len);
 /* a line from the message layer (the decode), logged as the device's are, under the same cap */
 void hv_vtdec_log(HvVtdec *d, const char *fmt, ...);
+/* Monotonic milliseconds, for the `Dbuf` wait. */
+uint64_t hv_vtdec_now_ms(void);
+/* Fails every session's frame whose `Dbuf` has waited past HV_VTDEC_DBUF_WAIT_MS (`Demt` with
+   kVTParameterErr, no buffer, the frame's held-back answer after it). There is no timer thread:
+   the device calls this at each queue notification (devices/vtdec.c), the kicks being the clock. */
+void hv_vtdec_wire_timeout(HvVtdec *d);
 
 #endif

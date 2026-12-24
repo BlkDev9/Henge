@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
 #include <TargetConditionals.h>
@@ -27,6 +28,8 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
+/* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
+static int sync_boost_on;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -47,6 +50,7 @@ static void knobs_init(void) {
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
+    sync_boost_on = getenv("HV_SYNC_BOOST") ? atoi(getenv("HV_SYNC_BOOST")) : 1;
     /* On: a write to a page with translated code only drops its blocks when it lands on instructions one was made
        from (hv_code_written); the value is how many other writes a page takes before it is dropped anyway. */
     if (!getenv("HV_SMC_FINE")) hv_knob[HV_K_SMCFINE] = 2048;
@@ -347,6 +351,7 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
     /* The last proc_t read while it ran: a live process for the process-list walk to
        start from (proc_scan.c). Kept fresh, so a process that exits before the next walk
        is never the only start. */
+    strlcpy(p->proc_name, name, sizeof p->proc_name); /* print_stats names the CPU with it */
     if (proc && (proc >> 40) == 0xfffffe)
         __atomic_store_n(&cpu->m->proc_sample_ptr, proc, __ATOMIC_RELAXED);
     if (!idle) { /* only the kicker writes these */
@@ -487,8 +492,21 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
        is taken, and a plan made with slow memory translated differently. A knob changed while a Mac runs
        (hv_knob_set) takes the fingerprint again and empties the cache's arena. */
     uint64_t fp = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
-    return hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
-           (fp * UINT64_C(0x100000001b3));
+    fp = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
+         (fp * UINT64_C(0x100000001b3));
+    /* The guest this boot runs: the app tags every boot with the Mac's own id
+       (HV_GUEST_CACHE_ID, ios/Henge/EngineTuning.swift setTransCache). Two guests must not
+       answer each other's plans even when one file holds them both: the per-block hash covers
+       only the guest's bytes, and two macOS kernels are linked at the same fixed addresses, so
+       another guest's plan can pass the byte test for a block it was never made for -- the
+       content lookup names no physical page, and the slide it would read under (this boot's
+       anchor less the other kernel's) means nothing between two different kernels. A Sonoma
+       boot sharing a Mac17,13 boot's file panicked with a fetch abort at the other kernel's
+       text this way. Unset on the Mac tool and the tests, whose fingerprint is as it was. */
+    const char *guest = getenv("HV_GUEST_CACHE_ID");
+    if (guest && *guest)
+        return hv_trans_cache_hash(guest, strlen(guest)) ^ (fp * UINT64_C(0x100000001b3));
+    return fp;
 }
 
 static int init_rest(HvMachine *m) {
@@ -608,12 +626,11 @@ static int init_rest(HvMachine *m) {
     m->evict_slice_us = v ? (uint32_t)atoi(v) : 2000;
     v = getenv("HV_EVICT_GAP_US");
     m->evict_gap_us = v ? (uint32_t)atoi(v) : 4000;
-    if (!m->jit.owned && bytes == (1536ull << 20) && !getenv("HV_JIT_SEGMENTS"))
-        hv_knob[HV_K_JITSEGS] = 24;
-    /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (normally 8; 1: no ring, a full region drops
-       everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
-       it all meant translating the whole working set again each time. */
-    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
+    /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (1: no ring, a full region drops
+       everything). The default is the ring helper's -- segments of about 64 MiB, the size the 1.5 GB
+       phone path has always run: the work a turn-over does scales with the segment, and macOS 27's
+       desktop fills the whole region in minutes. */
+    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit));
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
@@ -633,21 +650,30 @@ static int init_rest(HvMachine *m) {
        each block's words, so it only runs when a dump path is set; nothing is read when no load path
        is. The arena bounds what one boot keeps (and therefore what the file can be). */
     /* HV_TRANS_CACHE_MB: how much translation one boot keeps (and so how large the file can be).
-       The default is the cap, 256 MB -- about half a million plans of an ordinary mix, against the
-       ~4M blocks a macOS boot translates, so a warm boot finds more of what it ran. It used to be
-       24 MB, about 24k plans: the first second or two of a boot, which a boot then evicted anyway.
-       A larger arena is only worth its memory if a boot fills it, and a save copies the arena to
-       write it, so the peak while the copy is live is twice the arena. */
+       256 MB was about half a million plans of an ordinary mix, against the ~4M blocks a macOS boot
+       translates, so a warm boot finds more of what it ran. It used to be 24 MB, about 24k plans: the
+       first second or two of a boot, which a boot then evicted anyway. Rebasing plans on place made a
+       plan from one boot serve another at whatever slide the guest chose (the file carries the writing
+       boot's virtual base), which turns the arena from a per-boot ceiling into the only bound on how
+       much a warm boot can replay: the boot that fills a 1.8 GB code cache makes about 1.4 GB of plans,
+       so 512 MB kept about a third of them and the rest were decoded again (the arena pinned at
+       512.0 MB of 512.0 in every log).
+       The arena is therefore the code cache's own size (256 MB under a 1.5 GB code cache, where the
+       memory is not there to match the two): a boot keeps what it translated, and a warm boot whose
+       file is at least this big maps it instead of reading it, so the arena costs nothing until the
+       guest fills it. What is real is the save's copy -- a dump copies the live plans while the Mac
+       runs, so while a save is live the cache costs twice the plans it holds. A boot that is already
+       near the app's limit dies at that moment, not in the translation; HV_TRANS_CACHE_MB lower is the
+       way back. HV_TRANS_CACHE_MB names the arena exactly, up to 4 GB -- past that a 32-bit plan
+       offset cannot point into it. */
     {
-        /* 256 MB at most for the same reason. The entry table is sized from the arena -- about one
-           plan in 512 bytes, 64K to 2M entries -- or an arena past some 32 MB would keep its plans
-           and have nowhere to name them. */
         size_t mb = 256;
         const char *v = getenv("HV_TRANS_CACHE_MB");
-        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 256 ? 256 : (size_t)atoi(v);
+        if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 4096 ? 4096 : (size_t)atoi(v);
+        else if (bytes >= (size_t)1536 << 20) mb = bytes >> 20;
         size_t plans = (mb << 20) / 512;
         if (plans < (1u << 16)) plans = 1u << 16;
-        if (plans > (1u << 21)) plans = 1u << 21;
+        if (plans > (1u << 23)) plans = 1u << 23;
         if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
     }
     {
@@ -656,6 +682,15 @@ static int init_rest(HvMachine *m) {
            replayed -- the per-block hash only covers the guest's bytes, not what made the code. */
         m->trans_cache.fingerprint = trans_cache_fingerprint(m);
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
+        /* The save path is read once, here, and kept: at the stop the save runs while the app's
+           settings may be unsetting HV_TRANS_CACHE (a switch change reapplies them), and a getenv
+           pointer handed over that race printed an empty "could not write" and lost the boot's
+           plans. Where this boot loaded from is where it saves. */
+        if (m->trans_cache.recording) {
+            const char *dp = hv_trans_cache_dump_env();
+            m->trans_cache_path = strdup(dp);
+            if (!m->trans_cache_path) m->trans_cache.recording = 0;
+        }
         const char *lp = hv_trans_cache_load_env();
         if (lp) {
             /* A fresh install has no file at all, and the first boot's file is the only one there
@@ -677,7 +712,7 @@ static int init_rest(HvMachine *m) {
                     [HV_TRANS_CACHE_LOAD_OPEN] = "cannot be read (an I/O error)",
                     [HV_TRANS_CACHE_LOAD_FORMAT] = "does not read as a cache (another format, or a write that never finished)",
                     [HV_TRANS_CACHE_LOAD_HEADER] = "is short of its header (a write that stopped partway)",
-                    [HV_TRANS_CACHE_LOAD_FINGERPRINT] = "is from another build or another set of engine settings",
+                    [HV_TRANS_CACHE_LOAD_FINGERPRINT] = "is from another build, another set of engine settings or another guest",
                     [HV_TRANS_CACHE_LOAD_COUNT] = "names more plans or a longer arena than this build writes",
                     [HV_TRANS_CACHE_LOAD_LENGTH] = "is short or torn (its header, entries and plans do not add up)",
                     [HV_TRANS_CACHE_LOAD_ENTRY] = "has an entry that names a plan outside its arena",
@@ -787,6 +822,78 @@ void hv_cpu_ack_wake(HvCpu *cpu) {
     if (cpu->pc_state) ack_wake(cpu->pc_state);
 }
 
+/* A nudge (HV_SYNC_BOOST): a sync that has waited past 1 ms for a CPU whose thread is off a core raises that
+   thread's importance for the rest of the wait, so the scheduler, not the guest, stops being what the flush waits
+   on -- the phone's sync probes put the waited-for CPU off a core far more often than on one. THREAD_QOS_POLICY is
+   macOS-only, so this is THREAD_PRECEDENCE_POLICY: importance rides on the thread's own band rather than moving it
+   to another one. One credit per waiter: the first waiter of several on one target saves the importance to put
+   back, the last to leave restores it -- and only when the thread still sits at the importance the nudge left it
+   at (hv_qos moves these threads itself, and a restore must not fight that). A waiter that joined an existing
+   nudge re-applies it while it waits (the target may have been demoted since) but never saves an importance again:
+   only the waiter that raised it knows what was there. */
+#define SYNC_BOOST_DELTA 16
+
+static void sync_boost_apply(HvCpu *target, int first) {
+    HvPerCpu *t = target->pc_state;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return;
+    if (first) {
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&t->sync_boost_active, &expected, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return; /* another waiter has the nudge out */
+        thread_precedence_policy_data_t now;
+        mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t dflt;
+        if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) != KERN_SUCCESS) {
+            __atomic_store_n(&t->sync_boost_active, 0, __ATOMIC_SEQ_CST);
+            return;
+        }
+        t->sync_boost_save = (int)now.importance;
+        if (t->sync_boost_save <= 0) /* nothing had raised it before: it sat at its band's base */
+            __atomic_add_fetch(&target->m->stats.sync_boost_low, 1, __ATOMIC_RELAXED);
+    }
+    thread_precedence_policy_data_t now;
+    mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t dflt;
+    if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) != KERN_SUCCESS) return;
+    if ((int)now.importance == t->sync_boost_save + SYNC_BOOST_DELTA) return; /* still up */
+    if ((int)now.importance != t->sync_boost_save) return; /* something else moved it since: leave it */
+    thread_precedence_policy_data_t up = { t->sync_boost_save + SYNC_BOOST_DELTA };
+    if (thread_policy_set(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&up, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS)
+        __atomic_add_fetch(&target->m->stats.sync_boosts, 1, __ATOMIC_RELAXED);
+}
+
+/* 1 when this waiter holds (or has joined) a nudge: it owes hv_cpu_sync's tail a leave. */
+static int sync_boost_join(HvCpu *target) {
+    HvPerCpu *t = target->pc_state;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return 0;
+    thread_basic_info_data_t ti;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) != KERN_SUCCESS) return 0;
+    if (ti.run_state == TH_STATE_RUNNING) return 0; /* it has a core; nothing to move */
+    __atomic_add_fetch(&t->sync_boost_waiters, 1, __ATOMIC_SEQ_CST);
+    sync_boost_apply(target, 1);
+    return 1;
+}
+
+static void sync_boost_leave(HvCpu *target) {
+    HvPerCpu *t = target->pc_state;
+    if (__atomic_sub_fetch(&t->sync_boost_waiters, 1, __ATOMIC_SEQ_CST)) return; /* another waiter still holds it */
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&t->sync_boost_active, &expected, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    thread_t th = (thread_t)t->thread;
+    if (!th) return;
+    thread_precedence_policy_data_t now;
+    mach_msg_type_number_t n = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t dflt;
+    if (thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&now, &n, &dflt) == KERN_SUCCESS
+        && (int)now.importance == t->sync_boost_save + SYNC_BOOST_DELTA) {
+        thread_precedence_policy_data_t back = { t->sync_boost_save };
+        thread_policy_set(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&back, THREAD_PRECEDENCE_POLICY_COUNT);
+    }
+}
+
 void hv_cpu_process_requests(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
@@ -827,6 +934,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         ack_wake(s);
     }
     int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    int boosting = 0;
+    uint64_t boost_at = mach_absolute_time() + 24000; /* 1 ms: past this, a nudge may go out */
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
@@ -847,6 +956,11 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
             mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
         }
+        if (sync_boost_on && t->thread && !(spins & 63) && mach_absolute_time() >= boost_at) {
+            boost_at = mach_absolute_time() + 120000; /* every 5 ms, while it is still off a core */
+            if (!boosting) boosting = sync_boost_join(target);
+            else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+        }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {
@@ -859,6 +973,7 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             sched_yield();
         }
     }
+    if (boosting) sync_boost_leave(target);
     if (s) {
         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
         hv_cpu_process_requests(self); /* anything that came in while we were not live */
@@ -1038,7 +1153,7 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     HvTransCache *tc = &m->trans_cache;
     fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
                     "(cold %.1f MB), replayed %llu, promoted %llu, evicted %zu\n",
-            tc->count, (double)tc->arena_len / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
+            tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
             (double)tc->spill_cold / (1024.0 * 1024.0), (unsigned long long)tc->spill_hits,
             (unsigned long long)tc->promoted, tc->evicted);
     return 0;
@@ -1103,10 +1218,13 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
-    /* Persistent translation cache: what this boot kept goes before tearing down. A cache that was
-       not recording (no dump path when it started) writes nothing: an empty file would only make
-       the next boot read one. */
-    hv_machine_trans_cache_save(m, hv_trans_cache_dump_env());
+    /* Persistent translation cache: what this boot kept goes before tearing down, to the path
+       this boot was given (kept from init: the environment may have moved under it). A cache that
+       was not recording (no dump path when it started) writes nothing: an empty file would only
+       make the next boot read one. */
+    hv_machine_trans_cache_save(m, m->trans_cache_path);
+    free(m->trans_cache_path);
+    m->trans_cache_path = NULL;
     hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);
 }

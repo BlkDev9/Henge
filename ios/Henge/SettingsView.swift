@@ -258,7 +258,7 @@ struct SettingsView: View {
             Toggle("Swap physical right and middle buttons", isOn: $swapMouseButtons)
                 .font(.system(size: 16))
                 .settingsRow()
-            SettingsNote("Only enable this if your physical mouse's right and middle buttons are reversed in the Mac. Touch controls stay unchanged. Restart the Mac session to apply.")
+            SettingsNote("Only enable this for a physical mouse whose right and middle buttons are reversed in the Mac. Touch controls stay unchanged. Restart the Mac session to apply.")
             SettingsNote("A Magic Keyboard or a Bluetooth mouse moves the Mac's pointer. Pointer speed changes apply the next time a Mac starts; scroll speed changes apply immediately.")
         }
         .deskCard()
@@ -289,7 +289,7 @@ struct SettingsView: View {
                     .font(.system(size: 16))
                     .settingsRow()
             }
-            SettingsNote("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
+            SettingsNote("Henge emulates a Magic Trackpad, so the device's touchscreen performs native macOS gestures.\n\n\(inputDescription)")
         }
         .deskCard()
     }
@@ -334,7 +334,7 @@ struct SettingsView: View {
             .pickerStyle(.menu)
             .font(.system(size: 16))
             .settingsRow()
-            SettingsNote("A bigger code cache empties less often and takes more memory (about 1.75 times its size in MB); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens.")
+            SettingsNote("A bigger code cache empties less often and takes more memory, about 1.75 times its size in MB. Applies the next time Henge opens.")
             SettingsNote(performanceNote)
             SettingsDivider()
             NavigationLink(value: Page.engine) {
@@ -351,7 +351,7 @@ struct SettingsView: View {
             Toggle("Resume where you left off", isOn: $instantResume)
                 .font(.system(size: 16))
                 .settingsRow()
-            SettingsNote("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+            SettingsNote("A running Mac is saved to storage while Henge is away, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
         }
         .deskCard()
     }
@@ -375,7 +375,7 @@ struct SettingsView: View {
             Toggle("Liquid Glass", isOn: $liquidGlass)
                 .font(.system(size: 16))
                 .settingsRow()
-            SettingsNote("Puts the system's Liquid Glass behind the session's floating pill and the tab bar, in place of the thin material. Off by default. Needs iOS 26 or later; an earlier system keeps the thin material.")
+            SettingsNote("Puts the system's Liquid Glass behind the session's floating pill and the tab bar, in place of the thin material. Needs iOS 26 or later; an earlier system keeps the thin material.")
         }
         .deskCard()
     }
@@ -429,7 +429,7 @@ private struct KeyboardSettingsView: View {
                     .pickerStyle(.menu)
                     .font(.system(size: 16))
                     .settingsRow()
-                    SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout, the on-screen keyboard, a physical keyboard, and anything Henge types for you alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
+                    SettingsNote("Henge sends every key as a USB HID keystroke, and macOS reads it through the input source selected in the guest. Automatic follows that source: the guest helper reports it to Henge, and Henge translates through the matching layout — the on-screen keyboard, a physical keyboard, and anything Henge types alike. Until the helper has reported, US stands in. Pick a layout here to translate through it instead, whatever the Mac is set to.")
                 }
                 .deskCard()
                 DeskHeading("Touch Bar", symbol: "slider.horizontal.3")
@@ -437,7 +437,7 @@ private struct KeyboardSettingsView: View {
                     Toggle("Show the Touch Bar above the keyboard", isOn: $touchBar)
                         .font(.system(size: 16))
                         .settingsRow()
-                    SettingsNote("On by default. While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge, its Control Strip and the focused app's controls, over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
+                    SettingsNote("While a Mac runs, Henge Helper turns on the Mac's own Touch Bar simulator and streams the Touch Bar to Henge, its Control Strip and the focused app's controls, over the on-screen keyboard, taking touches back into the Mac. macOS draws it, so every Mac model has one without the hardware. The Mac may ask to allow Henge Helper under Privacy & Security › Accessibility, and the Mac's helper has to be up to date.")
                 }
                 .deskCard()
                 DeskHeading("Shortcuts", symbol: "command")

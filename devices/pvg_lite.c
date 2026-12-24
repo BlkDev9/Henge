@@ -287,27 +287,31 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
     PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
-    /* The mode list: the user's selected size first (the first entry is macOS's
-       default, and it is the size the app asked for), then the HiDPI backings of
-       the scaled options around it. Entries are 16 bytes at +0x210 -- {u16
-       width, u16 height, u32 refresh as 16.16, u8 flags} -- the stride and the flags byte the
-       guest's createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4, the
-       dimensions as u16s at +0/+2, the rate at +4, flags at +8 with both bits clear for a plain
-       mode). macOS offers each mode's half-size points as a HiDPI option of a built-in display,
-       so the ladder gives Larger Text (2/3, 1/2) and More Space (6/5, 3/2) at twice their
-       points; with the native mode alone, macOS's own options drew one-to-one and only the
-       default was HiDPI. The old driver keeps the native mode alone: it read one mode there
-       before the ladder, as a u32 of width|height<<16 and the rate beside it -- the same bytes
-       the ladder's first entry is.
+    /* The mode list: the user's selected size first (the first entry is the mode
+       the guest boots in, so its pointer grid and its default scaling are the
+       ones the app chose), then the smaller modes (Larger Text), and after them
+       the larger modes (More Space), the largest offered last as its own max.
+       Entries are 16 bytes at +0x210 -- {u16 width, u16 height, u32 refresh as
+       16.16, u8 flags} -- the stride and the flags byte the guest's
+       createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4).
+       macOS takes the first entry's size as the display's native format and
+       presets it as the screen's maximum, scaling every other mode off it; the
+       larger max is therefore kept apart from that preset: the modes above the
+       selected size come after the smaller ones, so the selected size stays both
+       the boot mode and the native format, and the larger modes do not push the
+       ladder's head past what the guest presets.
        (The model's panel-native pixels were also offered here, first and then
        second, while chasing the taller menu bar / Dynamic Island: the menu bar
        did not change either way, and the island's identity is in /product
        instead -- see display_identity_prop in host/dt_fixup.c -- so offering
-       them only disturbed the user's selected resolution.) */
+       them only disturbed the user's selected resolution.)
+       No mode is above the panel's physical size's density: the panel's
+       physical size (above) is still the selected size's, so the density macOS
+       works out and the HiDPI options stay the ones the app chose. */
     {
         const char *hzenv = getenv("HV_HZ");
         uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
-        static const int scales[][2] = {{1, 1}, {6, 5}, {3, 2}, {2, 3}, {1, 2}};
+        static const int scales[][2] = {{1, 1}, {2, 3}, {1, 2}, {6, 5}, {3, 2}};
         size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
         for (size_t k = 0; k < modes; k++) {
             uint8_t *m = d + 0x210 + 16 * k;
@@ -556,6 +560,13 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]) {
 
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
     return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
+}
+
+/* The video decoder writes a picture into a lent surface's pages itself (devices/vtdec.c), where nothing of the
+   GPU's is involved: the host copy of a two-plane surface has to be told, or it waits for a draw to notice. */
+void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping) {
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    if (metal) hv_pvg_metal_surface_written(metal, mapping);
 }
 
 /* The guest's swaps (what the Mac asked to put on the screen) and this device's refreshes, for the 10 s

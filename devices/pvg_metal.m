@@ -87,6 +87,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL guest_backed;
     uint32_t retries; /* a mapped texture made before its surface was described: tried again on later uses */
     uint8_t described[0x30]; /* a surface: the older driver's compact description it was made from */
+    uint64_t mapping; /* a surface: the mapper's descriptor id it was built from */
     uint64_t on_mapping; /* a mapped texture: the surface id it is over */
     /* A surface: */
     HvObject *surface;
@@ -131,6 +132,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double pages_checked;
     /* When a multi-plane surface's guest bytes were last compared with its host IOSurface (HV_PVG_PAGE_CHECK_MS). */
     double iosurface_checked;
+    /* When a surface's descriptor's page list was last compared with the pages under its buffer (HV_PVG_PAGE_CHECK_MS). */
+    double surface_list_checked;
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -154,6 +157,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 @end
 
 @class HvContext;
+@class HvSurfacePoolEntry;
 
 @interface HvReplay : NSObject {
 @public
@@ -186,7 +190,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
        to Metal). Stage Manager makes a new surface for every window snapshot it draws, on this same worker, so
        the next log's surface setup time says whether that is what a slammed window switch is waiting for. */
     double surface_time;
-    uint64_t surface_setups, surface_remaps, surface_pool_hits, surface_defers;
+    uint64_t surface_setups, surface_remaps, surface_pool_hits, surface_pool_parks, surface_defers;
     /* HV_PVG_SURFACE_POOL: surfaces the guest let go, kept whole (their buffer and page list) so the next
        snapshot of the same window at the same size takes the mapping, not another vm_allocate and a thousand
        remaps. Bounded by count and bytes; a take waits for the buffer's own last command buffer. */
@@ -293,9 +297,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 - (void)kickPresenter:(BOOL)fresh;
 - (void)present:(uint64_t)mapping;
 - (void)screenChanged;
-- (void)parkSurface:(HvObject *)s;
-- (id<MTLBuffer>)takePooledSurfaceBuffer:(const uint32_t *)pages count:(uint32_t)n length:(uint64_t)length first:(uint32_t)first
-                                     row:(uint64_t)row w:(uint32_t)w h:(uint32_t)h fourcc:(uint32_t)fourcc;
+- (void)parkSurface:(HvObject *)s shared:(BOOL)shared;
+- (HvSurfacePoolEntry *)takePooledSurface:(const uint32_t *)pages count:(uint32_t)n length:(uint64_t)length first:(uint32_t)first
+                                     row:(uint64_t)row w:(uint32_t)w h:(uint32_t)h fourcc:(uint32_t)fourcc planar:(BOOL)planar;
 @end
 
 /* What Metal asks while it reads a serialized pipeline. */
@@ -494,11 +498,24 @@ static int present_async_on(void) {
     uint32_t npages;
     uint64_t length, row, first, alloc;
     uint32_t w, h, fourcc;
+    /* A planar surface's host IOSurface and the hashes that say what it holds, carried with the
+       buffer: a video decode target is a new IOSurface every frame at the guest's end, and the
+       27-65 MB of it are the take's to skip as the buffer is. The hashes describe the IOSurface's
+       own contents, not the mapping's pages, so they stay true across a take. */
+    IOSurfaceRef iosurface;
+    uint64_t plane_hash[4], content_hash;
+    /* Whether the surface it came from was a planar one: the match's own kind, so a plain
+       surface cannot take a planar entry's IOSurface (or the other way) when a shape and a
+       fourcc are shared between the two. */
+    BOOL planar;
 }
 @end
 
 @implementation HvSurfacePoolEntry
-- (void)dealloc { free(page_list); }
+- (void)dealloc {
+    if (iosurface) CFRelease(iosurface);
+    free(page_list);
+}
 @end
 
 /* How the half-float display surface is shown. WindowServer writes DISPLAY-ENCODED values there (extended sRGB: the guest's gray 128 is
@@ -575,8 +592,34 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
    concurrent queue instead of walked one at a time on the GPU worker that also encodes the guest's frames.
    Small surfaces keep the sequential walk: dispatching a few runs costs more than it saves. */
 /* One run of a surface's pages: a block vm_remap when the run is contiguous, page by page when it is not.
-   Returns how many remaps it made; a failure is left in *failed. */
-static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed) {
+   Returns how many remaps it made; a failure is left in *failed. A page that does not get its remap --
+   absent in the list, past what the host has of guest RAM, or a remap that failed -- is re-mapped over a
+   private zero page when clear_unmapped asks: a fresh buffer's page is its own zero page already, but a
+   taken one's page still carries the previous surface's mapping, whose pages the guest has since freed
+   and given to someone else -- sampling it shows their new owner's bytes (the static menu bar of the
+   469cb68 log, which never healed, because the page check compares the guest's page table with the
+   surface's own list, and those agree), and a write through the alias lands in whatever owns the guest's
+   page now. The zero page replaces the alias, so neither the CPU nor a later draw reaches the guest's
+   old page again. */
+/* A private zero page for those, made once and shared: vm_remap maps the same frame into every page
+   that asks, and a write to one of them (a GPU draw the buffer's texture still spans) stays in it. */
+static uint8_t *surface_zero_page(void) {
+    static uint8_t *page;
+    if (!page) {
+        vm_address_t at = 0;
+        if (vm_allocate(mach_task_self(), &at, 0x4000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
+        page = (uint8_t *)at; /* vm_allocate hands zero-filled memory */
+    }
+    return page;
+}
+
+static kern_return_t clear_surface_page(vm_address_t at) {
+    uint8_t *zero = surface_zero_page();
+    if (!zero) return KERN_FAILURE;
+    return remap_pages(at, zero, 0x4000);
+}
+
+static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed, BOOL clear_unmapped) {
     uint64_t made = 0;
     uint64_t i = start;
     if (end - i > 1) {
@@ -585,12 +628,25 @@ static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32
         if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) return 1;
     }
     for (; i < end; i++) {
-        if (!(pages[i] & 1)) continue; /* absent: the zero-filled page stays */
+        uint8_t *at = (uint8_t *)(base + (i << 14));
+        if (!(pages[i] & 1)) { /* absent: nothing of the guest's is behind it */
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
+            continue;
+        }
         uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
+        if (!src) {
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
+            continue;
+        }
         kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
         made++;
-        if (kr != KERN_SUCCESS) *failed = kr;
+        if (kr != KERN_SUCCESS) {
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
+            static int told_fail;
+            if (told_fail++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: a surface page's remap failed (%x): its place in the buffer now shows a zero page\n", kr);
+            *failed = kr;
+        }
     }
     return made;
 }
@@ -606,7 +662,7 @@ static dispatch_queue_t surface_map_queue(void) {
     return queue;
 }
 
-static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
+static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps, BOOL clear_unmapped) {
     kern_return_t result = KERN_SUCCESS;
     uint64_t made = 0;
     typedef struct { uint64_t start, end; } SurfaceRun;
@@ -628,7 +684,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
             uint64_t end = i + 1;
             if (pages[i] & 1)
                 while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
-            made += map_surface_run(lite, base, pages, i, end, &result);
+            made += map_surface_run(lite, base, pages, i, end, &result, clear_unmapped);
             i = end;
         }
         if (remaps) *remaps += made;
@@ -640,7 +696,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
         if (counts && errs) {
             dispatch_apply((size_t)nruns, surface_map_queue(), ^(size_t k) {
                 kern_return_t failed = KERN_SUCCESS;
-                counts[k] = map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &failed);
+                counts[k] = map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &failed, clear_unmapped);
                 errs[k] = failed;
             });
             for (uint64_t k = 0; k < nruns; k++) {
@@ -654,7 +710,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
         free(counts), free(errs);
     }
     /* Few runs, or no room for the per-run lists: the sequential walk costs less than dispatching them. */
-    for (uint64_t k = 0; k < nruns; k++) made += map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &result);
+    for (uint64_t k = 0; k < nruns; k++) made += map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &result, clear_unmapped);
     free(runs);
     if (remaps) *remaps += made;
     return result;
@@ -1727,15 +1783,83 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     return out;
 }
 
-/* Keep a surface the guest let go (hv_pvg_metal_unmap), for the next snapshot of the same window at the same
-   size. Only a plain one: a surface with a host IOSurface or planes has state of its own that a new description
-   would have to rebuild anyway, and the buffer is what took the time. Bounded, and oldest out first. */
+/* A surface's descriptor, read again. The buffer was mapped from the descriptor's page list once,
+   at build, and the page check the plain buffers get compares the guest's page table for a VA with
+   the object's own list — which for a surface are the same stale words, so it never fires. If the
+   guest re-materialises the surface at different physical pages (an IOSurface gone volatile under
+   memory pressure: the 469cb68 run sat at 2.4-2.9 GB of jetsam headroom), the alias under the
+   buffer keeps the old pages' bytes — the host samples them (that log's static menu bar, which
+   never healed), and the guest's GPU draws through its own new mapping while ours stays on the old
+   pages, writing pages the guest has since given to someone else — kernel metadata among them,
+   which is what that log's pmap panics were made of. The list is read again here, at the page
+   check's interval; a different one re-maps the buffer's pages to it and takes its place as the
+   list a pool take matches on. */
+static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surface) {
+    if (!surface->mapped || !surface->surface_page_list) return;
+    const uint8_t *desc = hv_pvg_lite_surface(r->lite, (uint32_t)mapping);
+    if (!desc) return;
+    uint32_t list, first, fourcc;
+    uint64_t alloc, row, sw, sh;
+    memcpy(&list, desc, 4), memcpy(&fourcc, desc + 4, 4); /* the list and the format are at the same place in both */
+    if (hv_pvg_lite_old_driver(r->lite)) {
+        uint32_t a32, r32, w32, h32;
+        memcpy(&a32, desc + 0x10, 4), memcpy(&w32, desc + 0x14, 4), memcpy(&h32, desc + 0x18, 4), memcpy(&r32, desc + 0x1c, 4);
+        alloc = a32, row = r32, first = 0, sw = w32 >> 8, sh = h32 >> 8;
+    } else {
+        memcpy(&alloc, desc + 0x18, 8), memcpy(&sw, desc + 0x20, 8), memcpy(&sh, desc + 0x28, 8);
+        memcpy(&row, desc + 0x30, 8), memcpy(&first, desc + 0x60, 4);
+    }
+    /* A different shape under the same id is another surface (the old driver's reuse of ids is
+       currentSurface's to rebuild; this check's shape words can only mean the mapper rewrote the
+       descriptor whole), and rebuilding one is the build path's work, not this check's. */
+    if (((alloc + first + 0x3fff) & ~0x3fffull) != surface->length || first != surface->first || row != surface->row ||
+        fourcc != surface->fourcc || sw != surface->surface_w || sh != surface->surface_h) {
+        static int told_shape;
+        if (told_shape++ < 8)
+            fprintf(stderr, "hengevm: pvg-metal: surface %llu now describes a different shape; its buffer is left as it was\n", mapping);
+        return;
+    }
+    uint64_t n = surface->length >> 14;
+    uint32_t *now = surface_pages(r->lite, list, n);
+    if (!now) return;
+    if (surface->surface_page_count == n && memcmp(now, surface->surface_page_list, n * sizeof *now) == 0) {
+        free(now);
+        return;
+    }
+    /* The pages the buffer still shows are the old list's; the guest's are the new ones. Re-map what
+       changed (a run of consecutive pages is one remap), clearing a page that does not take — absent,
+       unresolved or a failed remap: its place holding the old page's bytes is a stale alias either
+       way. This runs while older command buffers may still be over the buffer: their views of it
+       change under them, which a frame in flight can read as a tear, but a stale alias that writes
+       pages the guest has reassigned is what corrupted the guest — and the take path re-maps the same
+       way, once its buffer's fence is done. */
+    uint64_t remaps = 0;
+    map_surface_pages(r->lite, (vm_address_t)(uintptr_t)surface->mapped, now, n, &remaps, YES);
+    free(surface->surface_page_list);
+    surface->surface_page_list = now, surface->surface_page_count = (uint32_t)n;
+    static int told_change;
+    if (told_change++ < 8)
+        fprintf(stderr, "hengevm: pvg-metal: surface %llu: the descriptor's pages changed; %llu re-mapped\n",
+                mapping, (unsigned long long)remaps);
+    os_unfair_lock_lock(&r->surface_lock);
+    r->surface_remaps += remaps;
+    os_unfair_lock_unlock(&r->surface_lock);
+}
+
+/* Keep a surface the guest let go (hv_pvg_metal_unmap), for the next surface of the same shape.
+   Bounded, and oldest out first. */
 #define SURFACE_POOL_MAX 6
-#define SURFACE_POOL_BYTES (96ull << 20)
-- (void)parkSurface:(HvObject *)s {
-    /* Only a surface whose buffer is the mapping of its own guest pages: a surface that fell back to a host
-       IOSurface (planar) keeps state of its own that a new description would have to rebuild anyway. */
-    if (!surface_pool_on() || !s || !s->mapping_in_buffer || s->iosurface || s->planar_desc) return;
+#define SURFACE_POOL_BYTES (192ull << 20)
+- (void)parkSurface:(HvObject *)s shared:(BOOL)shared {
+    /* A surface whose buffer is the mapping of its own guest pages: a plain one, and a planar one
+       whose host IOSurface is this mapping's alone. The planar one's IOSurface and the hashes that
+       say what it holds go with the buffer (a video decode target is a planar one, a new surface
+       every frame at the guest's end, and the 27-65 MB of it are the take's to skip as the buffer
+       is); hv_pvg_metal_unmap has already taken the table entry away from it, so the take
+       re-registers the IOSurface under the new surface's key. A shared one's entry belongs to the
+       live mappings too, so nothing of it is kept. */
+    if (!surface_pool_on() || !s || !s->mapping_in_buffer) return;
+    if (s->iosurface && shared) return;
     id<MTLBuffer> buffer = (id<MTLBuffer>)s->object;
     if (!buffer) return;
     size_t n = (size_t)(s->length >> 14);
@@ -1745,6 +1869,13 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     e->row = s->row, e->first = s->first;
     e->alloc = s->alloc, e->w = s->surface_w, e->h = s->surface_h, e->fourcc = s->fourcc;
     e->npages = (uint32_t)n;
+    if (s->iosurface) {
+        e->iosurface = (IOSurfaceRef)CFRetain((CFTypeRef)s->iosurface);
+        e->content_hash = s->content_hash;
+        uint64_t *have = s->shared_hashes ? (uint64_t *)s->shared_hashes.mutableBytes : s->plane_hash;
+        memcpy(e->plane_hash, have, sizeof e->plane_hash);
+    }
+    e->planar = s->planar_desc != nil;
     if (n) { /* the guest's page numbers: a take has to see its own pages there */
         e->page_list = calloc(n, sizeof *e->page_list);
         if (!e->page_list) return;
@@ -1756,6 +1887,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     if (!surface_pool) surface_pool = [NSMutableArray new];
     [surface_pool addObject:e];
     surface_pool_bytes += e->length;
+    surface_pool_parks++; /* the 2000-exec line's parked, next to its pooled: whether unmaps even arrive */
     while (surface_pool.count > SURFACE_POOL_MAX || surface_pool_bytes > SURFACE_POOL_BYTES) {
         if (!surface_pool.count) break;
         surface_pool_bytes -= ((HvSurfacePoolEntry *)surface_pool[0])->length;
@@ -1764,25 +1896,25 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     os_unfair_lock_unlock(&surface_lock);
 }
 
-/* A mapping for a new surface that is the same buffer as one the guest let go: same page list, same shape.
-   Returns nil when there is none, and then the caller maps and allocates as before. A pooled buffer is not
+/* A mapping for a new surface that is the same shape as one the guest let go. Returns nil when
+   there is none, and then the caller maps and allocates as before. The whole entry goes with the
+   take (the buffer, and a planar one's IOSurface and hashes): the pages under the buffer are the
+   caller's to compare with its own list, and re-remap where they differ. A pooled buffer is not
    handed back while the GPU may still be reading it. */
-- (id<MTLBuffer>)takePooledSurfaceBuffer:(const uint32_t *)pages count:(uint32_t)n length:(uint64_t)length first:(uint32_t)first
-                                     row:(uint64_t)row w:(uint32_t)w h:(uint32_t)h fourcc:(uint32_t)fourcc {
+- (HvSurfacePoolEntry *)takePooledSurface:(const uint32_t *)pages count:(uint32_t)n length:(uint64_t)length first:(uint32_t)first
+                                     row:(uint64_t)row w:(uint32_t)w h:(uint32_t)h fourcc:(uint32_t)fourcc planar:(BOOL)planar {
     if (!surface_pool_on()) return nil;
-    id<MTLBuffer> taken = nil;
+    HvSurfacePoolEntry *taken = nil;
     os_unfair_lock_lock(&surface_lock);
     for (NSUInteger k = 0; k < surface_pool.count; k++) {
         HvSurfacePoolEntry *e = surface_pool[k];
         if (e->length != length || e->npages != n || e->first != first || e->row != row || e->w != w || e->h != h ||
-            e->fourcc != fourcc)
+            e->fourcc != fourcc || e->planar != planar)
             continue;
-        if (n && memcmp(e->page_list, pages, n * sizeof *pages) != 0) continue;
         /* Not handed back while the GPU may still be reading it (a buffer the guest let go of can still be in a
            command buffer committed over it at that moment). */
         if (e->fence && e->fence.status < MTLCommandBufferStatusCompleted) continue;
-        taken = e->buffer;
-        e->buffer = nil; /* leaves the pool with nothing to free but its own list */
+        taken = e;
         surface_pool_bytes -= e->length;
         [surface_pool removeObjectAtIndex:k];
         surface_pool_hits++;
@@ -1826,6 +1958,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         return nil;
     }
     surface = [HvObject new];
+    surface->mapping = mapping;
     if (compact) memcpy(surface->described, desc, sizeof surface->described);
     surface->length = (alloc + first + 0x3fff) & ~0x3fffull;
     surface->row = row;
@@ -1841,45 +1974,63 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     uint64_t n = surface->length >> 14;
     vm_address_t base = 0;
     uint32_t *pages = surface_pages(lite, list, n);
-    /* A surface the guest let go that is this same mapping: the buffer over it is already made, and the pages
-       under it are the same. This is the case Stage Manager repeats, a snapshot of a window at its size. Only a
-       plain surface is ever kept (parkSurface), so a planar one never comes from here. */
-    id<MTLBuffer> pooled = pages && planes < 2 ? [self takePooledSurfaceBuffer:pages count:(uint32_t)n length:surface->length
+    /* A surface the guest let go that is this same shape: the buffer over it is already made. This is the case
+       Stage Manager repeats, a snapshot of a window at its size, and what a video decode target repeats every
+       frame at the guest's end. */
+    uint32_t first_page = pages ? pages[0] & ~1u : 0; /* planar_want names it: read before anything touches the list */
+    uint64_t remaps_made = 0;
+    HvSurfacePoolEntry *pooled = pages ? [self takePooledSurface:pages count:(uint32_t)n length:surface->length
                                                                         first:first row:row w:surface->surface_w h:surface->surface_h
-                                                                       fourcc:surface->fourcc]
+                                                                       fourcc:surface->fourcc planar:planes >= 2]
                                                : nil;
     if (pooled) {
-        surface->mapped = (uint8_t *)pooled.contents;
-        surface->object = pooled;
+        surface->mapped = (uint8_t *)pooled->buffer.contents;
+        surface->object = pooled->buffer;
         surface->mapping_in_buffer = YES;
         surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
-        double dt = now_seconds() - t0;
-        os_unfair_lock_lock(&surface_lock);
-        surface_time += dt, surface_setups++;
-        os_unfair_lock_unlock(&surface_lock);
-        return surface;
+        pages = NULL; /* the surface keeps the list it was matched with */
+        BOOL same_pages = pooled->npages == n &&
+            memcmp(pooled->page_list, surface->surface_page_list, n * sizeof *surface->surface_page_list) == 0;
+        if (!same_pages)
+            /* the taken buffer's pages still show the surface it was parked from: where the new
+               list's page does not take (absent, unresolved, a failed remap) the old one's is
+               left, and the guest has long since given those pages to someone else */
+            map_surface_pages(lite, (vm_address_t)(uintptr_t)surface->mapped, surface->surface_page_list, n, &remaps_made, YES);
+        if (pooled->iosurface) {
+            surface->iosurface = pooled->iosurface; /* the entry's own retain goes with it */
+            pooled->iosurface = NULL;
+            surface->content_hash = pooled->content_hash;
+            memcpy(surface->plane_hash, pooled->plane_hash, sizeof surface->plane_hash);
+        }
+        if (planes < 2) {
+            double dt = now_seconds() - t0;
+            os_unfair_lock_lock(&surface_lock);
+            surface_time += dt, surface_setups++;
+            os_unfair_lock_unlock(&surface_lock);
+            return surface;
+        }
     }
-    if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!pooled && (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)) {
         free(pages);
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)base;
-    /* One vm_remap per run of consecutive guest pages instead of one per page: a 2420x1668 screen is 990 pages,
-       and Stage Manager asks for a surface for every window snapshot it draws, on this same worker, which is also
-       where the guest's frames are encoded. 990 syscalls per surface is time the guest's GPU waits for, and its
-       CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04: 45 swaps in the last 10 s of a Stage
-       Manager slam, 317% idle, ~10 surfaces made in the same interval). The entries are the descriptor's own
-       (physical >> 12, bit 0 present), which is why this is map_surface_pages and not map_guest_pages. */
-    uint32_t first_page = pages[0] & ~1u; /* planar_want names it, so read it before anything touches the list */
-    uint64_t remaps_made = 0;
-    map_surface_pages(lite, base, pages, n, &remaps_made);
-    /* Kept on the surface: a parked mapping is matched against a new description's page list (parkSurface). */
-    surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
-    pages = NULL;
-    surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
-                                           deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
-    surface->mapping_in_buffer = surface->object != nil;
+    if (!pooled) {
+        surface->mapped = (uint8_t *)base;
+        /* One vm_remap per run of consecutive guest pages instead of one per page: a 2420x1668 screen is 990 pages,
+           and Stage Manager asks for a surface for every window snapshot it draws, on this same worker, which is also
+           where the guest's frames are encoded. 990 syscalls per surface is time the guest's GPU waits for, and its
+           CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04: 45 swaps in the last 10 s of a Stage
+           Manager slam, 317% idle, ~10 surfaces made in the same interval). The entries are the descriptor's own
+           (physical >> 12, bit 0 present), which is why this is map_surface_pages and not map_guest_pages. */
+        map_surface_pages(lite, base, pages, n, &remaps_made, NO);
+        /* Kept on the surface: a parked mapping is matched against a new description's page list (parkSurface). */
+        surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
+        pages = NULL;
+        surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
+                                               deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
+        surface->mapping_in_buffer = surface->object != nil;
+    }
     if (planes >= 2) {
         surface->alloc = alloc;
         surface->planar_compact = compact;
@@ -1887,6 +2038,19 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", first_page, surface->fourcc,
                                 (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)alloc];
         plane_layout(surface, desc, compact);
+        if (surface->iosurface && !surface->planar_key) {
+            /* A pooled take's host IOSurface, adopted: registered under this surface's key with
+               its hashes, as newIOSurface registers one it made. The hashes say what the IOSurface
+               holds, not what this mapping's pages do, so the first sync copies the planes that
+               changed; a frame the guest writes that hashes the same is that same picture. */
+            NSString *pk = surface->planar_want;
+            planar[pk] = (__bridge id)surface->iosurface;
+            planar_uses[pk] = @1;
+            surface->shared_hashes = [NSMutableData dataWithLength:sizeof surface->plane_hash];
+            memcpy(surface->shared_hashes.mutableBytes, surface->plane_hash, sizeof surface->plane_hash);
+            planar_hashes[pk] = surface->shared_hashes;
+            surface->planar_key = pk;
+        }
         /* Each plane is drawn and read through a view of its own (R8, RG8, BGR10...), so a view can sit on the
            guest's pages at the plane's offset, as a one-plane surface's does, and what the GPU draws is in guest
            memory at once. A host IOSurface copy instead kept what the GPU drew to itself: nothing wrote it back,
@@ -3300,6 +3464,14 @@ typedef struct {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped && page_check_due(o, &o->pages_checked)) refresh_pages(self, task, o);
+        /* A surface's pages are the mapper descriptor's list, read once at build, and the page check
+           above compares the guest's page table with the object's own list — for a surface those
+           agree whatever the guest has done, so a backing re-materialised at other physical pages
+           (an IOSurface gone volatile under memory pressure) kept its stale alias: the static menu
+           bar and the pmap panics of the 469cb68 log. The list is re-read here, at the same
+           interval, and re-mapped when it differs (refresh_surface_list). */
+        if (o->surface && page_check_due(o->surface, &o->surface->surface_list_checked))
+            refresh_surface_list(self, o->surface->mapping, o->surface);
         if (o->surface && o->surface->iosurface && page_check_due(o->surface, &o->surface->iosurface_checked)) {
             if (capture && !first_fallback) first_fallback = hv_scroll_trace_now();
             sync_iosurface(device, o->surface, cb, &blit);
@@ -3459,16 +3631,17 @@ typedef struct {
         if (!t0) t0 = now_seconds();
         os_unfair_lock_lock(&surface_lock);
         double setup_time = surface_time;
-        uint64_t setups = surface_setups, setup_remaps = surface_remaps, pool_hits = surface_pool_hits, defers = surface_defers;
+        uint64_t setups = surface_setups, setup_remaps = surface_remaps, pool_hits = surface_pool_hits,
+                 pool_parks = surface_pool_parks, defers = surface_defers;
         surface_time = 0;
-        surface_setups = surface_remaps = surface_pool_hits = surface_defers = 0;
+        surface_setups = surface_remaps = surface_pool_hits = surface_pool_parks = surface_defers = 0;
         os_unfair_lock_unlock(&surface_lock);
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu, pooled %llu, deferred %llu)\n",
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu, pooled %llu, parked %llu, deferred %llu)\n",
                 (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
                 (unsigned long long)remaps, (unsigned long long)row_handbacks, (unsigned long long)row_uploads,
                 (unsigned long long)surfaces_mapped, now_seconds() - t0, encode_time, gpu_wait_time,
                 setup_time, (unsigned long long)setups, (unsigned long long)setup_remaps,
-                (unsigned long long)pool_hits, (unsigned long long)defers);
+                (unsigned long long)pool_hits, (unsigned long long)pool_parks, (unsigned long long)defers);
         encode_time = gpu_wait_time = 0;
     }
     return YES;
@@ -4372,22 +4545,41 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
            IOSurface (4K video frames are 27-65 MB of Henge's own memory), and the guest reuses its memory for others. */
         HvObject *s = r->surfaces[@(mapping)];
         NSString *pk = s ? s->planar_key : nil;
+        BOOL planar_shared = NO;
         if (pk) {
             s->planar_key = nil;
             if ((__bridge IOSurfaceRef)r->planar[pk] == s->iosurface) { /* still this one's entry (the table may have been emptied since) */
                 unsigned uses = r->planar_uses[pk].unsignedIntValue;
-                if (uses > 1) r->planar_uses[pk] = @(uses - 1);
-                else {
+                if (uses > 1) {
+                    r->planar_uses[pk] = @(uses - 1);
+                    planar_shared = YES; /* the entry belongs to live mappings too: not one to park */
+                } else {
                     [r->planar removeObjectForKey:pk];
                     [r->planar_uses removeObjectForKey:pk];
                     [r->planar_hashes removeObjectForKey:pk];
                 }
             }
         }
-        if (s) [r parkSurface:s]; /* HV_PVG_SURFACE_POOL: keep its buffer for the next snapshot of this size */
+        if (s) [r parkSurface:s shared:planar_shared]; /* HV_PVG_SURFACE_POOL: keep its buffer for the next surface of this shape */
         [r->surface_pending removeObjectForKey:@(mapping)]; /* a deferred build for it: its insert is skipped */
         [r->surfaces removeObjectForKey:@(mapping)];
         [r->mapped_textures removeObjectForKey:@(mapping)];
+    });
+}
+
+/* The host wrote a surface's guest pages itself -- the video decoder's picture, row by row, into the pages of a
+   surface it lent (devices/vtdec.c's lent_write) -- so this surface's host copy of those planes is stale from now on.
+   sync_iosurface would otherwise pick it up at the next draw that lists the surface, at most once every
+   HV_PVG_PAGE_CHECK_MS (16 ms in the log of build 0.3.5 (101)), and a still wallpaper's tile is decoded into its
+   surface and drawn once: a draw inside that interval read planes that were still zero, and a zero YCbCr plane shows
+   as green. The copy runs here, on the worker, in the order the guest learns the picture is there, so it is over
+   before the draw that follows it. Its per-plane hashes mean only the planes the decoder wrote go over. */
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping) {
+    if (!m) return;
+    HvReplay *r = (__bridge HvReplay *)m;
+    dispatch_async(r->worker, ^{
+        HvObject *s = r->surfaces[@(mapping)];
+        if (s && s->iosurface) sync_iosurface(r->device, s, nil, NULL);
     });
 }
 

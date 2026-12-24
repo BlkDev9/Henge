@@ -117,7 +117,7 @@ void hv_flush_blocks(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
-    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8); /* after the limit: segments of what is used */
+    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit)); /* after the limit: segments of what is used */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     m->gen_checks = poison_on();
     if (m->gen_checks) hv_jit_poison(&m->jit, m->jit.base, m->jit.capacity);
@@ -381,19 +381,29 @@ static inline void unchain_prefetch(HvMachine *m, const uint64_t *incoming, uint
    larger half of the work: on the phone 263K exits of a 64 MiB segment, about 800 ms with every CPU stopped, against
    about 50 ms for the segment's own slots (whose numbers are still in memory order).
 
-   The translation lock is taken per slot, and only for the stores and the branch rewrites: the misses that find
-   the slot's arrays and its site take most of the walk, and holding the lock across them was what made every
+   The translation lock is held per batch of slots, and only for the stores and the branch rewrites: the misses that
+   find the slot's arrays and its site take most of the walk, and holding the lock across them was what made every
    publisher wait for a whole 2 ms slice (translation lock waits were 27.9% of a CPU on the phone). The scan, the
    bucket and the prefetching run without it. An invalidation (hv_invalidate_code, under the same lock) or a chain
    (chain(), under it too) can unchain or re-chain a slot between the scan and this walk: the slot's tag is read
    first, without the lock, and checked again under it, and a slot that no longer names this segment is skipped --
    what the other one did to it is the newer chain.
 
+   The batch: one lock acquisition and release per EVICT_UNCHAIN_BATCH slots, against the old per-slot pair. The
+   churn of a full region keeps every CPU publishing, and the per-slot lock made the walk pay that contention at
+   every entry -- the 2026-12-24 log has 23.5 s of exits over ~5.9M entries, ~4-8 us a slot, where the same arrays'
+   scan is 0.6 (its prefetch) and the contiguous drain 0.12. Holding the lock for a batch moves the same total
+   wait onto the publishers in bigger pieces and takes the lock's round-trip off every slot. Nothing the walk does
+   under the lock waits on another lock (the xlist unlink and the RAM lookup are lock-free), so no publisher can be
+   holding something the walk needs, and the walk's own per-slot work is bounded by the slice below.
+
    A CPU can meet the segment while this runs -- by a chain whose site has not been reached yet -- but its code is
    intact and still a translation of the guest's own words, and the ring does not write into the segment until the
    eviction is done, so such a CPU runs the block it expected and leaves by its stub, where the exit is translated
    afresh. What must not happen is a CPU meeting code that was overwritten, and that is what the slot reclaim
    (evict_drain) waits for: it starts only in a visit where this walk is complete, with every CPU stopped. */
+#define EVICT_UNCHAIN_BATCH 32u
+static inline void tr_lock(HvMachine *m); /* defined below the translation paths it serves */
 static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     uint64_t t0 = mach_absolute_time();
     HvJitRegion *r = &m->jit;
@@ -403,76 +413,81 @@ static void evict_unchain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     size_t nwords = 0;
     uint32_t unchained = 0, slot_only = 0, done = 0;
     const uint8_t mine = (uint8_t)(m->evict_seg + 1u);
-    for (; i < n; i++) {
-        uint32_t idx = evict_order[i];
-        /* Prefetch the slot arrays a few entries ahead (site order keeps one segment's pages hot). */
-        if (i + EVICT_PF_SLOTS < n) prefetch_slot_arrays(m, evict_order[i + EVICT_PF_SLOTS]);
-        if (i + EVICT_PF_CODE < n) {
-            uint32_t aidx = evict_order[i + EVICT_PF_CODE];
-            if (m->slot_tseg[aidx] & HV_SLOT_PATCHED) {
-                uint32_t *site = hv_slot_dec(m, m->slot_site[aidx]);
-                uint32_t *cond = hv_slot_dec(m, m->slot_cond[aidx]);
-                if (site) __builtin_prefetch(site, 1, 0);
-                if (cond) __builtin_prefetch(cond, 1, 0);
+    for (; i < n; ) {
+        uint32_t batch = 0;
+        tr_lock(m);
+        while (i < n && batch < EVICT_UNCHAIN_BATCH) {
+            uint32_t idx = evict_order[i];
+            /* Prefetch the slot arrays a few entries ahead (site order keeps one segment's pages hot). */
+            if (i + EVICT_PF_SLOTS < n) prefetch_slot_arrays(m, evict_order[i + EVICT_PF_SLOTS]);
+            if (i + EVICT_PF_CODE < n) {
+                uint32_t aidx = evict_order[i + EVICT_PF_CODE];
+                if (m->slot_tseg[aidx] & HV_SLOT_PATCHED) {
+                    uint32_t *site = hv_slot_dec(m, m->slot_site[aidx]);
+                    uint32_t *cond = hv_slot_dec(m, m->slot_cond[aidx]);
+                    if (site) __builtin_prefetch(site, 1, 0);
+                    if (cond) __builtin_prefetch(cond, 1, 0);
+                }
             }
-        }
-        /* Cross-segment only (own entries were filtered in evict_begin). What the slot was chained to, read
-           without the lock: an invalidation or a chain that moved it meanwhile leaves it to that one. */
-        uint8_t tag = __atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE);
-        if ((tag & ~HV_SLOT_PATCHED) != mine) { done++; goto sliced; }
-        int patched = tag & HV_SLOT_PATCHED;
-        uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
-        uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
-        uint32_t xpa = m->slot_xpa[idx];
-        /* The slot's arrays are read above, unlocked; the lock covers only its state and the rewrites. */
-        pthread_mutex_lock(&m->tr_mu);
-        if (__atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE) != tag) {
-            pthread_mutex_unlock(&m->tr_mu);
-            done++;
-            goto sliced;
-        }
-        m->slot_tseg[idx] = 0;
-        m->slots[idx] = 0;
-        if (xpa) hv_slot_xlist_unlink(m, idx);
-        unchained++;
-        if (!patched) {
-            slot_only++;
-        } else {
-            size_t before = nwords;
-            if (site && stub) {
-                uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
-                if (nwords + 2 > nwords_cap) {
-                    size_t cap = nwords_cap ? nwords_cap * 2 : 65536;
-                    uint32_t **grown = realloc(words, cap * sizeof *grown);
-                    if (!grown) abort();
-                    words = grown, nwords_cap = cap;
-                }
-                /* A branch that could not reach its target still points to the stub, and one whose site no longer
-                   holds a B (hv_site_is_branch: the slot was handed out again and the ring refilled the old site) is
-                   not this exit's to rewrite. */
-                if (*site != insn && hv_site_is_branch(site)) {
-                    hv_jit_write(r, site, &insn, 4);
-                    words[nwords++] = site;
-                }
-                if (cond) {
-                    uint32_t old = *cond, insn = old;
-                    if (hv_branch_retarget(&insn, site - cond) && insn != old) {
-                        hv_jit_write(r, cond, &insn, 4);
-                        words[nwords++] = cond;
+            /* Cross-segment only (own entries were filtered in evict_begin). What the slot was chained to, read
+               without the lock: an invalidation or a chain that moved it meanwhile leaves it to that one. */
+            uint8_t tag = __atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE);
+            if ((tag & ~HV_SLOT_PATCHED) != mine) { done++, batch++, i++; continue; }
+            int patched = tag & HV_SLOT_PATCHED;
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
+            uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+            uint32_t xpa = m->slot_xpa[idx];
+            /* The slot's arrays are read above, unlocked; the lock covers only its state and the rewrites. */
+            if (__atomic_load_n(&m->slot_tseg[idx], __ATOMIC_ACQUIRE) != tag) { done++, batch++, i++; continue; }
+            m->slot_tseg[idx] = 0;
+            m->slots[idx] = 0;
+            if (xpa) hv_slot_xlist_unlink(m, idx);
+            unchained++;
+            if (!patched) {
+                slot_only++;
+            } else {
+                size_t before = nwords;
+                if (site && stub) {
+                    uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+                    if (nwords + 2 > nwords_cap) {
+                        size_t cap = nwords_cap ? nwords_cap * 2 : 65536;
+                        uint32_t **grown = realloc(words, cap * sizeof *grown);
+                        if (!grown) abort();
+                        words = grown, nwords_cap = cap;
+                    }
+                    /* A branch that could not reach its target still points to the stub, and one whose site no longer
+                       holds a B (hv_site_is_branch: the slot was handed out again and the ring refilled the old site) is
+                       not this exit's to rewrite. */
+                    if (*site != insn && hv_site_is_branch(site)) {
+                        hv_jit_write(r, site, &insn, 4);
+                        words[nwords++] = site;
+                    }
+                    if (cond) {
+                        uint32_t old = *cond, insn = old;
+                        if (hv_branch_retarget(&insn, site - cond) && insn != old) {
+                            hv_jit_write(r, cond, &insn, 4);
+                            words[nwords++] = cond;
+                        }
                     }
                 }
+                slot_only += nwords == before;
             }
-            slot_only += nwords == before;
+            done++, batch++, i++;
+            /* A slice ends between two slots, with the lock put back first. */
+            if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
+                (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline))
+                goto stop_locked;
         }
         pthread_mutex_unlock(&m->tr_mu);
-        done++;
-    sliced:
-        /* A slice ends between two slots. */
-        if ((m->evict_slice_slots && done >= m->evict_slice_slots) ||
-            (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline)) {
-            m->evict_inc_at = i + 1;
+        if (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline) {
+            m->evict_inc_at = i;
             goto stop;
         }
+        continue;
+    stop_locked:
+        pthread_mutex_unlock(&m->tr_mu);
+        m->evict_inc_at = i;
+        goto stop;
     }
     m->evict_inc_at = i;
 stop:
@@ -1376,6 +1391,9 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         return wfe(cpu);
     case HV_OP_UNDEF:
     default:
+        /* The trap word the interpreter would have caught travels in the op here: an
+           e7ffdeff the translator made an undef of must still count toward the give-up. */
+        if (hv_guest_debugger_trap(cpu, info->insn, info->pc)) return 1;
         hv_raise_undef(cpu, info->pc);
         return 1;
     }
@@ -1602,9 +1620,15 @@ static void print_stats(HvCpu *cpu) {
         if (m->ncpus > 1) {
             fprintf(stderr, "  cpus:");
             for (int i = 0; i < m->ncpus; i++)
-                if (m->cpus[i])
+                if (m->cpus[i]) {
+                    HvPerCpu *p = m->cpus[i]->pc_state;
                     fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
                             (unsigned long long)m->cpus[i]->pc);
+                    /* What the sampler last saw this CPU running: the name of a CPU that sits
+                       in one place for a whole interval, or ? when its read chain failed. */
+                    if (!m->cpus[i]->off && p && p->proc_name[0])
+                        fprintf(stderr, " (%s)", p->proc_name);
+                }
             fprintf(stderr, "\n");
         }
         {
@@ -1674,7 +1698,7 @@ static void print_stats(HvCpu *cpu) {
             double promoted = (double)(tc->promoted - promoted_last) / dt;
             promoted_last = tc->promoted;
             fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s (%.0f promoted/s), %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
-                    tc->count, (double)tc->arena_len / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
+                    tc->count, (double)tc->arena_live / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
                     from_cache, from_spill, promoted, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh,
                     (unsigned long long)tc->spill_written, (unsigned long long)tc->spill_hits);
         }
@@ -1697,6 +1721,8 @@ static void print_stats(HvCpu *cpu) {
                     RATE(sync_probe[0]), RATE(sync_probe[1]), RATE(sync_probe[2]), RATE(sync_probe[3]));
             fprintf(stderr, "  at 1 ms the CPU waited for was/s: running %.1f, translating %.1f, in a helper %.1f, waiting for acks %.1f, at the flush barrier %.1f, off a core %.1f\n",
                     RATE(sync_phase[0]), RATE(sync_phase[1]), RATE(sync_phase[2]), RATE(sync_phase[3]), RATE(sync_phase[4]), RATE(sync_phase[5]));
+            fprintf(stderr, "  sync nudges (HV_SYNC_BOOST): %.0f/s, of them on a thread with no importance of its own %.0f/s\n",
+                    RATE(sync_boosts), RATE(sync_boost_low));
             (void)l;
         }
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",

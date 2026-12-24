@@ -52,6 +52,10 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping);
    the video decoder's device reads for the surfaces a message lends (devices/vtdec.c). */
 void hv_pvg_lite_mapper_reg(HvPvgLite *p, uint64_t off, uint64_t v);
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
+/* The host wrote the guest's pages of surface `mapping` itself (the video decoder's picture): its host copy of
+   those planes is stale, and the copy is made now rather than at a draw that might come too late. */
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping);
+void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping);
 /* Once everything handed to Metal so far has run and the GPU has finished it: hv_pvg_lite_mapper_done(lite, index). */
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index);
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index);

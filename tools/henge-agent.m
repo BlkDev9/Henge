@@ -26,6 +26,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
+#include <sys/sysctl.h>
 
 #define HOST "10.0.2.4"
 
@@ -33,9 +36,10 @@
 // older Guest Tools from the current one (host/share.c, Sharing.touchBarHelperVersion). 1 was
 // the first to report one, and streams the Mac's Touch Bar when the device asks for it; 2 also
 // sends every line it logs to Henge (hengeReport), which is where a Touch Bar that does not
-// appear says why. Both are needed: a helper that asks for the strip and draws none says
-// nothing anywhere the device can read unless it can report.
-#define HENGE_AGENT_VERSION 2
+// appear says why; 3 starts the Touch Bar server itself, whose DFR wake is dead on macOS 27;
+// 4 leaves the DFR simulator alone on macOS 26 and later, where the emulated USB panel is the
+// display and the simulator calls can wedge the Touch Bar server for minutes.
+#define HENGE_AGENT_VERSION 4
 
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
 // which only keeps the session; the same lines are appended to helper.log in
@@ -408,15 +412,23 @@ static void reportKeyboardFocus(BOOL focused) {
    only at the next login, so the set up command cannot select it in the session it installed
    into; calling this once after login is what turns the auto keyboard on without a trip to the
    input menu. The source is looked for among every installed one, not only the enabled: a mode
-   the system has registered but not yet listed as enabled is still the one to select. */
-static BOOL selectHengeInput(void) {
+   the system has registered but not yet listed as enabled is still the one to select. Enabling
+   is the --enable path's job (and the one call macOS asks permission for): this only selects,
+   so a retry never re-prompts. The caller runs this on the main thread: the TIS calls answer
+   through the window server's input machinery and fail (-50) from any other. `who` names the
+   path in the log: the same -50 means different things from the login agent (a source TIS
+   holds but the session has not enabled) and from --enable (expected: the session the set up
+   command runs in cannot select a source it just enabled). */
+static BOOL selectHengeInput(NSString *who) {
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
     NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-    if (!sources.count) return NO;
+    if (!sources.count) {
+        hengeLog(@"input method (%@): no input source named Henge Input is registered", who);
+        return NO;
+    }
     TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
-    TISEnableInputSource(input);
     OSStatus status = TISSelectInputSource(input);
-    if (status != noErr) hengeLog(@"input method: could not select Henge Input (%d)", (int)status);
+    if (status != noErr) hengeLog(@"input method (%@): could not select Henge Input (%d)", who, (int)status);
     return status == noErr;
 }
 
@@ -433,18 +445,34 @@ static int runInputMethod(void) {
         hengeLog(@"input method: could not start the input method server");
         return 1;
     }
+    /* The retries sit on a utility thread, but every attempt's TIS work is marshalled onto the
+       main one (which NSApp run is serving): from any other thread the calls fail (-50), and a
+       failed attempt used to re-prompt the enable permission without ever selecting. The
+       attempts select only — the enable permission is asked once by --enable. The app's end is
+       logged and stops the retries: when NSApp run returns the IMK service is gone, and a
+       dispatch_sync onto a main queue nobody serves would hang the loop silently. */
+    static _Atomic int selectAttempts;
+    static _Atomic BOOL appFinished;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        for (int attempt = 0; attempt < 10; attempt++) {
-            if (selectHengeInput()) {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            if (atomic_load(&appFinished)) return;
+            atomic_store(&selectAttempts, attempt + 1);
+            __block BOOL selected = NO;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                selected = selectHengeInput(@"login");
+            });
+            if (selected) {
                 hengeLog(@"input method: Henge Input is the current input source");
                 return;
             }
-            sleep(1);
+            sleep(2);
         }
         hengeLog(@"input method: Henge Input could not be made the current input source; choose it in the input menu");
     });
     [NSApplication sharedApplication];
     [NSApp run];
+    atomic_store(&appFinished, 1);
+    hengeLog(@"input method: the input method's app finished after %d attempt(s)", atomic_load(&selectAttempts));
     return 0;
 }
 
@@ -480,12 +508,23 @@ static int enableInputMethod(void) {
         CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     }
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-    for (id source in sources) {
-        TISInputSourceRef input = (__bridge TISInputSourceRef)source;
-        TISEnableInputSource(input);
-    }
-    (void)selectHengeInput();
+    /* The TIS calls here need the main thread (they fail -50 from any other), and a one-shot
+       process has no run loop to serve it: a tiny NSApp run serves the main queue just long
+       enough for this block, which registers is over by then anyway. The permission macOS asks
+       for enabling is asked from here, once. */
+    __block BOOL ok = NO;
+    [NSApplication sharedApplication];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
+        for (id source in sources) {
+            TISInputSourceRef input = (__bridge TISInputSourceRef)source;
+            TISEnableInputSource(input);
+        }
+        ok = selectHengeInput(@"enable");
+        [NSApp stop:nil];
+    });
+    [NSApp run];
+    (void)ok;
     if (registered != noErr) fprintf(stderr, "Henge Input did not register (%d).\n", (int)registered);
     return registered == noErr ? 0 : 1;
 }
@@ -532,6 +571,11 @@ static void *tbSimulator; /* the second generation's simulator, or NULL on the f
 static int tbInitialStatus;
 static double tbLastFrame;
 static unsigned tbStarts; /* counts touchBarStart()s, so an old wait cannot touch a new stream */
+
+/* The Touch Bar server's spawn, declared here for touchBarStart and defined below touchBarStop. */
+static dispatch_source_t tbServerTimer;
+static int tbServerPoked, tbServerLookedUp, tbServerSeen = -1;
+static void startTouchBarServerPoke(void);
 
 /* Looks for both generations' symbols in both private frameworks (the second generation's are
    DFRFoundation's, the first generation's stream SkyLight's), once. Either generation is
@@ -600,11 +644,30 @@ static void sendTouchBarFrame(IOSurfaceRef surface) {
     request(@"POST", [NSString stringWithFormat:@"/.henge/touchbar/frame?w=%zu&h=%zu", w, h], jpeg, &status, NULL);
 }
 
+static int tbPanelOnly;
+
+/* macOS 26 and later: the DFR simulator APIs are deprecated and no longer draw, and calling
+   them can wedge the Touch Bar server for minutes (the 27.3 guest sat ~170 s between its poke
+   log and its first stream log, the Mac shutting down in between). There the emulated USB
+   panel is the display — the guest's own TouchBarServer draws into it over USB — so the helper
+   only starts that server and leaves the DFR stream alone. */
+static BOOL touchBarSimulatorGone(void) {
+    return [[NSProcessInfo processInfo] operatingSystemVersion].majorVersion >= 26;
+}
+
 /* The simulator's calls are made on the main thread, as the apps that show the DFR display
    make them, and its display stream belongs to the main run loop. `tbStream` and `tbSimulator`
    are the main thread's alone: touchBarLoop hands the start, the stop and the touches over
    with dispatch_async. */
 static void touchBarStart(void) {
+    if (touchBarSimulatorGone()) {
+        startTouchBarServerPoke();
+        if (!tbPanelOnly) {
+            tbPanelOnly = 1;
+            hengeLog(@"Touch Bar: macOS 26 or later: the panel is the display (no DFR simulator stream)");
+        }
+        return;
+    }
     if (tbStream || !loadTouchBar()) return;
     tbLastFrame = 0;
     tbStarts++;
@@ -671,6 +734,10 @@ static void touchBarStart(void) {
 }
 
 static void touchBarStop(void) {
+    if (tbServerTimer) {
+        dispatch_source_cancel(tbServerTimer);
+        tbServerTimer = NULL;
+    }
     if (!tbStream) return;
     CGDisplayStreamStop(tbStream);
     CFRelease(tbStream);
@@ -683,6 +750,92 @@ static void touchBarStop(void) {
     }
     hengeLog(@"Touch Bar: stopped");
 }
+
+/* The Touch Bar server's process, if it is running: the process list is readable without
+   entitlements, where launchd's system job state is not. -1 when it is not there. */
+static pid_t touchBarServerPid(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return -1;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return -1;
+    pid_t found = -1;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+        size_t count = size / sizeof *procs;
+        for (size_t i = 0; i < count; i++) {
+            if (!strcmp(procs[i].kp_proc.p_comm, "TouchBarServer")) {
+                found = procs[i].kp_proc.p_pid;
+                break;
+            }
+        }
+    }
+    free(procs);
+    return found;
+}
+
+/* Starting the Touch Bar subsystem on macOS 27: the DFR wake no longer reaches
+   TouchBarServer — on the 27.3 guest the server appeared in none of the run's process
+   samples despite the helper's DFRSetStatus(2) — and the emulated panel can only be claimed
+   once the server runs and loads DFRDisplay. The server is an on-demand launchd service, so
+   a send to its Mach service is what spawns it: while it is not running and the device asks
+   for the strip, a timer sends a bare MIG header to com.apple.touchbarserver.mig every three
+   seconds. A GUI session's lookup of a system service works where a sandboxed shell's is
+   refused; the send is only the spawn's trigger — MIG rejects the short message and the
+   server ignores it. The first look-up that succeeds is logged once, so the log says the poke
+   went out, and the process list says whether the server came up (a server that is already
+   running gets no more messages, so the poke cannot keep disturbing it). */
+static void pokeTouchBarServer(void) {
+    pid_t pid = touchBarServerPid();
+    if (pid > 0) {
+        if (tbServerSeen != 1) {
+            tbServerSeen = 1;
+            hengeLog(@"Touch Bar: the Touch Bar server is running (pid %d)", (int)pid);
+        }
+        return;
+    }
+    if (tbServerSeen == 1) {
+        tbServerSeen = 0;
+        hengeLog(@"Touch Bar: the Touch Bar server stopped");
+    } else if (tbServerSeen < 0) {
+        tbServerSeen = 0;
+    }
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t kr = bootstrap_look_up(bootstrap_port, (char *)"com.apple.touchbarserver.mig", &port);
+    if (kr != KERN_SUCCESS) {
+        if (tbServerLookedUp < 0) return;
+        tbServerLookedUp = -1;
+        hengeLog(@"Touch Bar: the Touch Bar server's service would not look up (%d); the set up command's kickstart is the way in", kr);
+        return;
+    }
+    tbServerLookedUp = 1;
+    if (!tbServerPoked) {
+        tbServerPoked = 1;
+        hengeLog(@"Touch Bar: the Touch Bar server's service is reachable; asking launchd to start it");
+    }
+    struct { mach_msg_header_t h; } msg;
+    msg.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.h.msgh_size = (mach_msg_size_t)sizeof(msg);
+    msg.h.msgh_remote_port = port;
+    msg.h.msgh_local_port = MACH_PORT_NULL;
+    msg.h.msgh_voucher_port = MACH_PORT_NULL;
+    msg.h.msgh_id = 0x820; /* DFRFoundation's client subsystem base */
+    kr = mach_msg_send(&msg.h);
+    if (kr != MACH_MSG_SUCCESS && tbServerPoked == 1) {
+        tbServerPoked = 2;
+        hengeLog(@"Touch Bar: the poke did not send (%d)", kr);
+    }
+}
+
+static void startTouchBarServerPoke(void) {
+    if (tbServerTimer) return;
+    pokeTouchBarServer();
+    tbServerTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(tbServerTimer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(tbServerTimer, ^{ pokeTouchBarServer(); });
+    dispatch_resume(tbServerTimer);
+}
+
 
 /* Main thread: one touch on the strip, as the DFR display's own mouse event. */
 static void postTouch(NSEventType type, CGPoint point) {

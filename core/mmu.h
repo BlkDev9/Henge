@@ -64,6 +64,9 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_tlb_switch_user(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0); /* a process switch */
 void hv_tlb_stash_drop(HvCpu *cpu, int asid); /* asid -1: all */
+/* The same, for npages pages from va: one pass over the stashes, whatever
+   npages is -- a range TLBI's pages, not the whole address space. */
+void hv_tlb_stash_drop_range(HvCpu *cpu, uint64_t va, uint64_t npages, int asid);
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
 void hv_ijc_reset(HvCpu *cpu, int kernel);
 /* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */

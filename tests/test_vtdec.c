@@ -346,6 +346,8 @@ typedef struct FakeLent {
     HvVtdecSurface info;
     uint8_t mem[256];
     int opens, closes, writes;
+    uint64_t wrote_id; /* the last surface the write hook was told of, and how often it was called */
+    int told;
 } FakeLent;
 
 static int fake_lent_open(void *ctx, uint64_t id, HvVtdecSurface *out) {
@@ -372,6 +374,14 @@ static void fake_lent_close(void *ctx, HvVtdecSurface *s) {
     FakeLent *f = ctx;
     f->closes++;
     s->pages = NULL;
+}
+
+/* The host wrote the whole picture into the surface's pages: the device says so (devices/vtdec.h's wrote), which is
+   what tells a surface's host copy of them that it is stale (devices/pvg_metal.m's hv_pvg_metal_surface_written). */
+static void fake_lent_wrote(void *ctx, uint64_t id) {
+    FakeLent *f = ctx;
+    f->told++;
+    f->wrote_id = id;
 }
 
 static void check_lent(void) {
@@ -461,9 +471,10 @@ static void check_lent(void) {
         HvVtdec *d = calloc(1, sizeof *d);
         CHECK(d != NULL);
         if (d) {
-            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close};
+            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close, fake_lent_wrote};
             CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
             CHECK(f.opens == 1 && f.closes == 1);
+            CHECK(f.told == 1 && f.wrote_id == 12); /* the host copy hears of it, once the picture is in */
             int wrong = 0;
             for (uint32_t y = 0; y < 4; y++)
                 for (uint32_t x = 0; x < 8; x++)
@@ -664,10 +675,10 @@ static void check_frame(void) {
     static const uint8_t stub[] = {0, 0, 0, 32, 's', 'b', 'u', 'f', 0, 0, 0, 0};
     put_param_bytes(req, &n, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
     CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
-    HvVtdecMsg rm;
-    CHECK(hv_vtdec_msg_parse(&rm, out, rlen));
-    int32_t err = -1;
-    CHECK(hv_vtdec_msg_s32(&rm, be32key(",err"), &err) == 1 && err == 0);
+    /* a synchronous frame's answer is held back for its emit (the reference host's order): the
+       element carries the slot's status alone, and the reply goes after the frame's Demt */
+    CHECK(rlen == 0 && st == 0);
+    CHECK(d.sessions[0].reply_len > 0 && d.sessions[0].pending == 1);
     /* the buffer request went out, and the session waits for its answer */
     CHECK(nsent == 1 && !memcmp(sent[0] + 8, "Dbuf", 4));
     CHECK(be32get(sent[0] + 12) == 2); /* HOST_EXPECTS_REPLY */
@@ -691,9 +702,14 @@ static void check_frame(void) {
     HvVtdecMsg g;
     CHECK(hv_vtdec_msg_parse(&g, reply, rn));
     CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
-    CHECK(nsent == 2);
+    CHECK(nsent == 3);
     CHECK(!memcmp(sent[0] + 8, "Demt", 4));
     CHECK(!memcmp(sent[1] + 8, "Dfub", 4));
+    /* the held-back answer, after the emit and the Dfub: the guest's VideoToolbox reads the
+       frame (and the buffer's fate) before its decode call returns */
+    CHECK(!memcmp(sent[2] + 8, "dfrm", 4));
+    CHECK(be32get(sent[2] + 12) == 4); /* REPLY_TO_GUEST */
+    CHECK(be64get(sent[2] + 32) == 300); /* the dfrm's own identifier */
     /* the frame failed rather than naming a picture: kVTVideoDecoderBadDataErr in its ,err and
        no buffer, so the guest shows nothing instead of a stale frame */
     int32_t frame_err = 0;
@@ -759,7 +775,8 @@ static void check_frame(void) {
     last_log[0] = 0;
     CHECK(hv_vtdec_msg_parse(&g, reply, rn));
     CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
-    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
+    CHECK(nsent == 3 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4) &&
+          !memcmp(sent[2] + 8, "dfrm", 4)); /* the second frame's held-back answer, after its emit */
     CHECK(strstr(last_log, "no decoder engine") != NULL);
     CHECK(d.sessions[0].sbf == NULL && d.sessions[0].sbf_len == 0);
 
@@ -805,15 +822,16 @@ static void check_frame(void) {
     nsent = 0;
     CHECK(hv_vtdec_msg_parse(&g, reply, rn));
     CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
-    CHECK(nsent == 3 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4) &&
-          !memcmp(sent[2] + 8, "Dbuf", 4));
+    CHECK(nsent == 4 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4) &&
+          !memcmp(sent[2] + 8, "dfrm", 4) && !memcmp(sent[3] + 8, "Dbuf", 4));
+    CHECK(be64get(sent[2] + 32) == 302); /* the accepted frame's held-back answer, after its emit */
     HvVtdecMsg bm;
     int64_t bframe = 0;
-    CHECK(hv_vtdec_msg_parse(&bm, sent[2], sent_len[2]));
+    CHECK(hv_vtdec_msg_parse(&bm, sent[3], sent_len[3]));
     CHECK(hv_vtdec_msg_s64(&bm, be32key(",frm"), &bframe) == 1 && bframe == 10);
     CHECK(d.sessions[0].pending == 1 && d.sessions[0].nlater == 0 && d.sessions[0].frame_id == 10);
     /* the second frame's answer: it fails too, and nothing waits behind it */
-    uint64_t second_req = be64get(sent[2] + 32);
+    uint64_t second_req = be64get(sent[3] + 32);
     rn = 0;
     put_header(reply, &rn, "Dbuf", 8, second_req);
     memset(reply + 16, 0x44, 16);
@@ -833,6 +851,126 @@ static void check_frame(void) {
     CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
     CHECK(d.sessions[0].sbf == NULL && d.sessions[0].pending == 0 && d.sessions[0].nlater == 0);
     d.sessions[0].fd = NULL, d.sessions[0].fd_len = 0;
+}
+
+/* The surface a frame's buffer lent is let go of with `rels` once the frame's emit is out; a
+   `Dbuf` past its wait fails its frame (kVTParameterErr), its held-back answer after it; an
+   answer that arrives then is a buffer no frame takes (Dfub, and its surface let go of); an
+   unknown message is answered unimplemented, not with silence. */
+static void check_release_timeout(void) {
+    HvVtdec d;
+    memset(&d, 0, sizeof d);
+    d.sessions[0].used = 1;
+    d.sessions[0].started = 1;
+    d.sessions[0].codec = HV_VTDEC_H264;
+    d.sessions[0].width = 640;
+    d.sessions[0].height = 360;
+    memset(d.sessions[0].uuid, 0x44, 16);
+    int32_t st;
+    uint32_t rlen, gver;
+    uint8_t out[2048];
+    uint8_t req[256], reply[256];
+    static const uint8_t stub[] = {0, 0, 0, 32, 's', 'b', 'u', 'f', 0, 0, 0, 0};
+    uint32_t n, rn;
+    HvVtdecMsg g;
+
+    /* a frame whose `Dbuf` the guest never answers: past the wait the frame fails, and the
+       held-back answer goes after the failure */
+    n = 0;
+    put_header(req, &n, "dfrm", 1, 400);
+    memset(req + 16, 0x44, 16);
+    put_param_u64(req, &n, be32key(",frm"), "=s64", 1);
+    put_param_bytes(req, &n, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(rlen == 0 && d.sessions[0].pending == 1);
+    CHECK(nsent == 1 && !memcmp(sent[0] + 8, "Dbuf", 4));
+    uint64_t dbuf_req = be64get(sent[0] + 32);
+    d.sessions[0].dbuf_at = hv_vtdec_now_ms() - HV_VTDEC_DBUF_WAIT_MS - 1;
+    nsent = 0;
+    hv_vtdec_wire_timeout(&d);
+    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "dfrm", 4));
+    {
+        HvVtdecMsg dm;
+        int32_t ferr = 0;
+        CHECK(hv_vtdec_msg_parse(&dm, sent[0], sent_len[0]));
+        CHECK(hv_vtdec_msg_s32(&dm, be32key(",err"), &ferr) == 1 && ferr == -12902);
+    }
+    CHECK(be64get(sent[1] + 32) == 400); /* the held-back answer, the dfrm's identifier */
+    CHECK(d.sessions[0].sbf == NULL && d.sessions[0].pending == 0);
+
+    /* the guest's answer arrives late, and it lends a surface: a buffer no frame takes is
+       named unused (Dfub), its surface let go of (rels), and nothing decodes */
+    rn = 0;
+    be32set(reply + rn, 48), memcpy(reply + rn + 4, "subs", 4);
+    be32set(reply + rn + 8, 0), be32set(reply + rn + 12, 562); /* the lent surface 562 */
+    rn += 48;
+    put_header(reply, &rn, "Dbuf", 8, dbuf_req);
+    memcpy(reply + 64, d.sessions[0].uuid, 16); /* the header sits past the subs atom */
+    put_param(reply, &rn, be32key(",err"), "=s32", 0);
+    {
+        uint8_t *a = reply + rn;
+        be32set(a, 32);
+        memcpy(a + 4, "para", 4);
+        be32set(a + 8, be32key(",uui"));
+        memcpy(a + 12, "=uui", 4);
+        memset(a + 16, 0x55, 16);
+        rn += 32;
+    }
+    nsent = 0;
+    CHECK(hv_vtdec_msg_parse(&g, reply, rn));
+    CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
+    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Dfub", 4));
+    CHECK(!memcmp(sent[1] + 4, "rels", 4)); /* the bare box, not a message */
+    CHECK(be64get(sent[1] + 8) == 562);
+
+    /* a frame whose buffer's answer lends a surface: the surface goes back once the emit and
+       the Dfub are out, before the frame's held-back answer */
+    n = 0;
+    put_header(req, &n, "dfrm", 1, 402);
+    memset(req + 16, 0x44, 16);
+    put_param_u64(req, &n, be32key(",frm"), "=s64", 2);
+    put_param_bytes(req, &n, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(rlen == 0);
+    uint64_t req2 = be64get(sent[0] + 32);
+    rn = 0;
+    be32set(reply + rn, 48), memcpy(reply + rn + 4, "subs", 4);
+    be32set(reply + rn + 8, 0), be32set(reply + rn + 12, 563);
+    rn += 48;
+    put_header(reply, &rn, "Dbuf", 8, req2);
+    memcpy(reply + 64, d.sessions[0].uuid, 16);
+    put_param(reply, &rn, be32key(",err"), "=s32", 0);
+    {
+        uint8_t *a = reply + rn;
+        be32set(a, 32);
+        memcpy(a + 4, "para", 4);
+        be32set(a + 8, be32key(",uui"));
+        memcpy(a + 12, "=uui", 4);
+        memset(a + 16, 0x66, 16);
+        rn += 32;
+    }
+    nsent = 0;
+    CHECK(hv_vtdec_msg_parse(&g, reply, rn));
+    CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
+    CHECK(nsent == 4);
+    CHECK(!memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
+    CHECK(!memcmp(sent[2] + 4, "rels", 4) && be64get(sent[2] + 8) == 563);
+    CHECK(!memcmp(sent[3] + 8, "dfrm", 4) && be64get(sent[3] + 32) == 402);
+    CHECK(d.sessions[0].lent == 0 && d.sessions[0].pending == 0);
+
+    /* a message the host does not know: answered unimplemented, not with silence */
+    n = 0;
+    put_header(req, &n, "dzzz", 1, 403);
+    memset(req + 16, 0x44, 16);
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    {
+        HvVtdecMsg um;
+        int32_t uerr = 0;
+        CHECK(hv_vtdec_msg_parse(&um, out, rlen));
+        CHECK(hv_vtdec_msg_s32(&um, be32key(",err"), &uerr) == 1 && uerr == -12782);
+    }
 }
 
 /* The Annex B access unit from a stored sample buffer and the format description's record:
@@ -1412,6 +1550,7 @@ int main(void) {
     check_lent();
     check_sessions();
     check_frame();
+    check_release_timeout();
     check_tiles();
     check_annexb();
     check_parse();

@@ -124,6 +124,20 @@ struct SessionView: View {
     /// the guest parks its hidden cursor at the screen's corner, and following that word
     /// dragged the picture off to 0, 0; the loupe stands still instead.
     @State private var loupeHome: CGPoint?
+    /// The loupe's slide: how far the shown piece is moved from its centre, as shares of
+    /// the Mac's screen (a drag inside the loupe moves the piece, the picture moving with
+    /// the finger like a map). A drag keeps the piece wherever it is scrolled to; a double
+    /// tap eases it back to its place (`loupeReturnFrom`), and the keyboard closing drops
+    /// the slide altogether. At the login screen it is held at zero, so the loupe only
+    /// ever looks at the password box there.
+    @State private var loupePan: CGSize = .zero
+    /// The double tap's return: the slide it starts from, and when it started, so the
+    /// capture loop can ease the piece home on a fixed curve — a cubic ease-out, quick
+    /// to start and settling gently on its place.
+    @State private var loupeReturnFrom: CGSize?
+    @State private var loupeReturnStart = Date()
+    /// How long the double tap's return takes, from the tap to the piece at rest.
+    private static let loupeReturnSeconds: Double = 0.4
     @State private var loupeFollowing: Task<Void, Never>?
     /// The loupe mounted: it is set and cleared animated, so its own small scale and
     /// fade play when the keyboard closes instead of the view popping out with the
@@ -135,8 +149,6 @@ struct SessionView: View {
     /// `Sharing.touchBarHelperVersion` the installed helper predates the Touch Bar, and
     /// running the set up command again updates it.
     @State private var helperVersion: Int32 = 0
-    @State private var softwareIdentityRequested = false
-    @State private var softwareIdentityActive = false
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
     /// the guest died before it ever drew, or never got under way at all — gone, together
     /// with the screen coming up, when the GPU draws its first frames. The opening itself
@@ -266,17 +278,29 @@ struct SessionView: View {
                 }
                 .allowsHitTesting(!veilDanger)
                 typingLoupe(layout)
-                // The Mac's Touch Bar, a popup over the keyboard while it is up (Settings ›
-                // Keyboard, on by default): the popup watches the relay itself, so a new strip
-                // redraws only it. It stands over the loupe, and the loupe gives way to its
-                // place (`loupeRoom`): the strip is what says the screen's word while it is
-                // up, the loupe what shows the screen's picture.
-                if typing && touchBarOn {
-                    TouchBarShelf(full: full, keyboard: insets.bottom)
+                // The Mac's Touch Bar, over the keyboard while it is up, and beside the
+                // session's controls otherwise (Settings › Keyboard, on by default): the
+                // popup watches the relay itself, so a new strip redraws only it. It
+                // stands over the loupe, and the loupe gives way to its place
+                // (`loupeRoom`): the strip is what says the screen's word while it is up,
+                // the loupe what shows the screen's picture. With the controls on it
+                // clears them: below the upright row, which sits under the screen, and
+                // above the floating pill, which sits at a landscape window's bottom.
+                if touchBarOn && (typing || !controlsHidden) {
+                    // Overlays mode sits the strip snug at the window's bottom edge
+                    // (the Mac's picture runs behind it to the edge there), or just
+                    // under the upright row, which itself sits under the screen.
+                    let shelfBottom = !typing
+                        ? (landscape ? -insets.bottom : max(full.height - layout.screen.maxY - 72, 0))
+                        : 0
+                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom, overlay: !typing)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
                         // and the popup stands at the keyboard's edge — it stays on top of
-                        // it all.
+                        // it all. Its own rise, from the edge it stands at, so the popup
+                        // and the strip in it travel as one instead of the black arriving
+                        // on the session's spring and the picture on another curve.
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         .zIndex(1)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
@@ -373,12 +397,10 @@ struct SessionView: View {
                 AbsolutePointer.screen = nil
                 TouchBarRelay.shared.setWanted(false)
             }
-            // The session behind the Details page takes the JIT attach screen's look too:
-            // the picture blurs by 40 while the page is up — the blur the root gives its
-            // page under `JITStatusOverlay` — on the screen's own ease, so the blur is
-            // never left moving the wrong way, and sharp again once the page closes.
-            .blur(radius: showDetails ? 40 : 0)
-            .animation(reduceMotion ? nil : DeskMotion.enter, value: showDetails)
+            // The session behind the Details page keeps its sharpness: the page's own
+            // backdrop is a live system material over it (`details`), not a blur of the
+            // session view (a Metal layer drops out of a SwiftUI rasterization), so
+            // nothing here blurs for the page.
             // The Details page arrives the way the app's pages do: PageArrive draws it
             // from 0.9 at its top-left with its frame made larger by the same scale,
             // faded in on the page's own spring — not the sheet's slide up from the
@@ -389,7 +411,10 @@ struct SessionView: View {
             GeometryReader { page in
                 details
                     .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
-                    .onChange(of: showDetails) { _, on in if on { refreshDetails() } }
+                    .onChange(of: showDetails) { _, on in
+                        guard on else { return }
+                        refreshDetails()
+                    }
             }
             .opacity(showDetails ? 1 : 0)
             .allowsHitTesting(showDetails)
@@ -427,9 +452,12 @@ struct SessionView: View {
             loupeFollowing?.cancel()
             if !active {
                 // The next keyboard opens where its pointer is, not where this one did,
-                // and decides again whether the loupe is wanted.
+                // and decides again whether the loupe is wanted. Its slide is dropped
+                // with the place.
                 loupeHome = nil
                 loupeWanted = false
+                loupePan = .zero
+                loupeReturnFrom = nil
             }
             loupeFollowing = active ? Task { await followTypingLoupe() } : nil
             // In and out animated, so the close plays the loupe's own transition while the
@@ -1411,8 +1439,26 @@ struct SessionView: View {
             .scaleEffect(shown ? 1 : 0.92)
             .opacity(shown ? 1 : 0)
             .position(x: layout.touch.midX, y: room.maxY - height / 2 - 10)
+            // A drag inside the loupe slides the piece it shows: the picture moves with
+            // the finger like a map, one full width of the loupe moving the piece one
+            // piece-width across the Mac's screen, and it stays where it was scrolled
+            // until a double tap or the keyboard closes. A double tap eases the piece
+            // back to its place (the loop's `loupeReturnFrom` ease, so the capture
+            // travels with it). At the login screen neither does anything — the loupe
+            // is pinned to the password box there.
+            .gesture(DragGesture(minimumDistance: 6).onChanged { value in
+                guard !atLoginScreen else { return }
+                loupeReturnFrom = nil
+                loupePan = CGSize(width: -value.translation.width / width * Self.loupeShare.width,
+                                  height: -value.translation.height / height * Self.loupeShare.height)
+            })
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                guard !atLoginScreen, loupePan != .zero else { return }
+                loupeReturnFrom = loupePan
+                loupeReturnStart = Date()
+            })
             .animation(reduceMotion ? nil : shown ? DeskMotion.panel : DeskMotion.loupeOut, value: shown)
-            .allowsHitTesting(false)
+            .allowsHitTesting(shown)
             .accessibilityHidden(!shown)
         }
     }
@@ -1420,8 +1466,10 @@ struct SessionView: View {
     /// The loupe's picture, kept fresh while the keyboard is up: the piece of the Mac's
     /// screen where the loupe opened, drawn straight from that piece of the screen at the
     /// size the loupe draws it, so what is being typed shows as it is typed and stays
-    /// sharp. The picture is taken again when the guest has drawn a new frame — a still
-    /// screen costs nothing — and the GPU draws it
+    /// sharp. A drag inside the loupe slides the piece it shows (`loupePan`); at the
+    /// login screen nothing is read but the screen's bottom centre — the password box —
+    /// until the user is in. The picture is taken again when the guest has drawn a new
+    /// frame — a still screen costs nothing — and the GPU draws it
     /// (`hv_pvg_metal_snapshot_region`), so a frame is never caught half drawn: that
     /// tearing was the flicker the loupe showed on the surfaces that move. The region
     /// is the same share of the screen the crop was, with the guest's pointer left out of
@@ -1431,6 +1479,7 @@ struct SessionView: View {
     private func followTypingLoupe() async {
         var frames = henge_vm_gpu_frames()
         var havePicture = false
+        var lastPan = CGSize(width: -1, height: -1)
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
@@ -1455,13 +1504,31 @@ struct SessionView: View {
                 // It stands still where it opened, not following the pointer: after the
                 // field is being typed in, the parked cursor sat at 0, 0 and following
                 // it dragged the picture away from the field. At the login screen it
-                // only looks at the bottom centre, where the password box is.
+                // only ever looks at the bottom centre, where the password box is, and
+                // any slide is dropped: from the moment the login screen shows until
+                // the user is in, the loupe records that one place and nothing else.
                 let centre: CGPoint
                 if login {
+                    if loupePan != .zero { loupePan = .zero }
+                    loupeReturnFrom = nil
                     centre = Self.loupeCentre(for: CGPoint(x: 0.5, y: 1.0))
                 } else {
                     if loupeHome == nil, havePointer { loupeHome = pointerPlace }
                     centre = loupeHome ?? pointerPlace
+                }
+                // The double tap's return: the piece glides home on a cubic ease-out
+                // over `loupeReturnSeconds` — quick to start, settling gently on its
+                // place — re-capturing as it travels. A new drag clears it, so
+                // scrolling keeps its place.
+                if let from = loupeReturnFrom {
+                    let p = min(Date.now.timeIntervalSince(loupeReturnStart) / Self.loupeReturnSeconds, 1)
+                    if p >= 1 {
+                        loupePan = .zero
+                        loupeReturnFrom = nil
+                    } else {
+                        let eased = 1 - pow(1 - p, 3)
+                        loupePan = CGSize(width: from.width * (1 - eased), height: from.height * (1 - eased))
+                    }
                 }
                 // No frame is cropped while the loupe is hidden: not wanted (the
                 // pointer was above the lower half), or the page is not the one that
@@ -1471,14 +1538,22 @@ struct SessionView: View {
                 // then nothing is put away yet.
                 if loupeShown && loupeWanted && (fullSize == .zero || fullSize.width > fullSize.height) {
                     let drawn = henge_vm_gpu_frames()
-                    if !havePicture || drawn != frames {
+                    let pan = loupePan
+                    // A changed slide re-captures too, so the piece keeps moving while
+                    // the guest's screen stands still.
+                    if !havePicture || drawn != frames || pan != lastPan {
                         frames = drawn
+                        lastPan = pan
                         // The loupe is drawn at the screen's own scale, so the region is
-                        // sampled at that many pixels and stays sharp.
+                        // sampled at that many pixels and stays sharp. The slide moves
+                        // the piece from its centre, held inside the screen like the
+                        // centre itself is.
                         let width = max(1, Int((Self.loupeWidth(full: fullSize, aspect: mac.aspect) * displayScale).rounded()))
                         let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
-                        let region = CGRect(x: centre.x - Self.loupeShare.width / 2,
-                                            y: centre.y - Self.loupeShare.height / 2,
+                        let look = Self.loupeCentre(for: CGPoint(x: centre.x + pan.width,
+                                                                 y: centre.y + pan.height))
+                        let region = CGRect(x: look.x - Self.loupeShare.width / 2,
+                                            y: look.y - Self.loupeShare.height / 2,
                                             width: Self.loupeShare.width, height: Self.loupeShare.height)
                         // Off the main thread: the crop waits for the GPU's frame, and the
                         // keyboard must not wait with it.
@@ -1486,9 +1561,17 @@ struct SessionView: View {
                             MacPreview.capture(region: region, width: width, height: height, withCursor: false)
                         }.value
                         if let image {
-                            // Animated, so the loupe's first picture rides its own transition
-                            // in — a later frame is a swap the Image makes with no motion.
-                            withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeImage = UIImage(cgImage: image) }
+                            let fresh = UIImage(cgImage: image)
+                            // The first picture is animated, so it rides the loupe's own
+                            // transition in. A later frame is swapped plain: under an
+                            // animation the Image crossfades the old picture into the
+                            // new one, and at 30 fps that blended consecutive guest
+                            // frames into a smear instead of showing the screen as it is.
+                            if havePicture {
+                                loupeImage = fresh
+                            } else {
+                                withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeImage = fresh }
+                            }
                             havePicture = true
                         }
                     }
@@ -1551,11 +1634,6 @@ struct SessionView: View {
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
-        if mac.softwareIdentity != nil {
-            let status = henge_vm_software_identity_status()
-            softwareIdentityRequested = status >= 1
-            softwareIdentityActive = status == 2
-        }
         log = HengeLog.recentLines(30)
     }
 
@@ -1579,7 +1657,20 @@ struct SessionView: View {
 
     private var details: some View {
         NavigationStack {
-            ScrollView {
+            ZStack {
+                // The page's backdrop: the live session behind it through the system's
+                // thin material, so it follows the Mac as it changes (the saved-picture
+                // snapshot this used to blur only changed when the page opened). A second
+                // thin material under the first widens the blur, and the darker wash over
+                // both sets the page's rows off the Mac.
+                ZStack {
+                    Rectangle().fill(.thinMaterial)
+                    Rectangle().fill(.thinMaterial)
+                    Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                ScrollView {
                 VStack(spacing: 0) {
                     DeskSubtitle("Details", key: "details",
                                  travel: Desk.titleCollapse,
@@ -1662,14 +1753,6 @@ struct SessionView: View {
                     .deskCard()
 
                     DeskHeading("Helper", symbol: "terminal")
-                    if mac.softwareIdentity != nil {
-                        VStack(spacing: 0) {
-                            SettingsValueRow(title: "Apple Account compatibility",
-                                             value: softwareIdentityActive ? "Active" : softwareIdentityRequested ? "Waiting for the guest's handler" : "Off")
-                            SettingsNote("This Mac reports its own macserial identity for Apple's account, activation and cloud services. Sign in from macOS System Settings. iMessage and FaceTime are not supported yet, and closing Henge means a cold boot.")
-                        }
-                        .deskCard()
-                    }
                     VStack(spacing: 0) {
                         SettingsValueRow(title: "Guest Tools", value: helperRunning ? (helperVersion < Sharing.touchBarHelperVersion ? "Needs update" : "On") : "Not set up")
                         if !helperRunning {
@@ -1691,7 +1774,14 @@ struct SessionView: View {
                             .settingsRow()
                             .contentShape(Rectangle())
                         } else {
-                            SettingsNote("Files in Files › Henge › Shared appear on the Mac. The clipboard syncs both ways.")
+                            SettingsNote("Files in Files › Henge › Shared appear on the Mac. The clipboard syncs both ways. To reinstall Guest Tools, open a Terminal window on the Mac and tap Reinstall Guest Tools here; it keeps the shared folder, the clipboard and native touch.")
+                            Button("Reinstall Guest Tools") {
+                                typeDetailsCommand(Sharing.setUpCommand)
+                            }
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Desk.accentLight)
+                            .settingsRow()
+                            .contentShape(Rectangle())
                         }
                         SettingsDivider()
                         Toggle("Send my copies to the Mac", isOn: $sendCopies)
@@ -1745,6 +1835,10 @@ struct SessionView: View {
                 .padding(.top, Desk.pageTop) // the same title height as every barless page
                 .padding(.bottom, 24)
                 .deskColumn()
+                // The cards read a little of the blurred Mac behind them: the page's
+                // backdrop is its own look, and opaque grey cards over it left the blur
+                // to the margins alone.
+                .environment(\.deskCardFill, Desk.card.opacity(0.85))
             }
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
@@ -1755,7 +1849,7 @@ struct SessionView: View {
             // travels to).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
-                             tint: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8),
+                             tint: Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86),
                              pinnedTop: Desk.detailsPinTop)
             }
             .deskClearBar()
@@ -1771,13 +1865,8 @@ struct SessionView: View {
                     Button("Done") { closeDetails() }
                 }
             }
+            }
         }
-        // The page's surface, behind the navigation stack itself: the page has no bar, so
-        // the blurred session shows through the top as it does under the rows — the JIT
-        // attach screen's look, its wash over the blur (`StatusOverlay`), and it reaches
-        // past the safe area, over the status bar's strip, the way the app's pages cover
-        // the device.
-        .background { Color.black.opacity(colorScheme == .dark ? 0.45 : 0.8).ignoresSafeArea() }
     }
 
     /// Opens the Details page the way the app's pages arrive (`PageArrive`): drawn from 0.9

@@ -1022,6 +1022,15 @@ static const char install_script[] =
     "    tail -n 8 \"$D/helper.log\" 2>/dev/null | sed 's/^/  /'\n"
     "  fi\n"
     "fi\n"
+    /* The Touch Bar on macOS 27: the guest's own TouchBarServer never starts by itself — the
+       DFR wake the helper sends is a no-op there, and the emulated panel can only be claimed
+       once the server runs. It is an on-demand launchd service; the helper pokes its Mach
+       service from the session, and this kickstart is the root-privileged way in for the set
+       up session (one password prompt, which the lighten command already asks for). If the
+       kickstart is refused, the helper's poke carries on and says so in the log. */
+    "echo 'Starting the Touch Bar server (asks for the Mac's password)...'\n"
+    "sudo launchctl kickstart system/com.apple.touchbarserver 2>/dev/null || "
+    "echo '  The Touch Bar server could not be started here; Guest Tools tries on its own while the strip is asked for.'\n"
     "echo 'Henge is set up. You can close this window.'\n";
 
 /* What "curl -s http://10.0.2.4/.henge/lighten | sh" runs in macOS: less background work and drawing, for a Mac

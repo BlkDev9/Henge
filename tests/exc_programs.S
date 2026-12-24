@@ -92,6 +92,17 @@ PROGRAM p_brk_undef
     adr x6, 2b
 END p_brk_undef
 
+// XNU's Debugger() trap word (osfmk/kern/debug.c): on Apple silicon it raises an
+// unknown-reason synchronous exception the guest's vector answers like any
+// undefined instruction, and the boot carries on.
+PROGRAM p_trap
+    SETUP
+1:  .word 0xe7ffdeff
+    mov x1, x20
+    mov x2, x22
+    adr x3, 1b
+END p_trap
+
 // External aborts: nothing is mapped at PA 0x10000. The faulting load's
 // post-index must not happen.
 PROGRAM p_dabt

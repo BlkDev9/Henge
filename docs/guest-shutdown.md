@@ -62,14 +62,16 @@ Return (HID 0x28), repeated at 2, 5 and 8 seconds: the dialog is slow to come up
 Mac, a Return sent before it is up would land on the app behind it, and once the dialog is
 confirmed the guest is tearing down and a stray Return has nothing to act on.
 
-`0xe7ffdeff` and `0xe7ffdefe` are XNU's `TRAP_DEBUGGER`, which `Debugger()` executes. The guest is
+`0xe7ffdefe` and `0xe7ffdeff` are XNU's `TRAP_DEBUGGER`, which `Debugger()` executes. The guest is
 panicking or asking for a debugger, not running an instruction the decoder does not know. Henge
 raises it to XNU's vector as Apple silicon does, prints the panic text it finds in the first GiB of
 RAM once per machine, and stops the machine with `HV_HALT_PANIC` after 64 repeats at one pc, so a
 panic that cannot finish does not leave the Mac running for ever. Once the host has asked for
 power-off (the virtual power button), a trap can only be a panic on the way out, so the give-up
 comes after four repeats instead: each repeat is a whole panic re-entry through a dying guest, and
-dozens of them read on screen as a shutdown that never ends.
+dozens of them read on screen as a shutdown that never ends. The recognition covers both ways the
+guest can reach the word: the interpreter's exception path reads it where the instruction is, and
+the translated path's undef op carries it in its own word, which dispatch hands to the trap handler.
 
 This applies to normal boots of installed guests. The installer has separate
 long-lived USB restore workers and retains its existing reopen-the-app

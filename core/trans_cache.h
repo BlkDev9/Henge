@@ -20,15 +20,28 @@
    A plan is used only for the exact guest bytes it was made from: an entry carries the FNV-1a of
    those bytes, and lookup() compares it against the page it is about to translate, at the same
    VA and flags. The physical page may differ: the plan holds no physical address, so a page the
-   guest mapped again keeps its plan (hv_trans_cache_find_content). A plan is still placed only at
-   the VA it was made for, because its words name guest addresses. A cache from another boot,
-   another macOS build or another machine is skipped block by block, and a block whose code changed
-   never runs a stale translation. The file as a whole is refused when the emitter's fingerprint
-   differs, which is what the per-block hash cannot see: the same bytes translated by a different
-   emitter. */
+   guest mapped again keeps its plan (hv_trans_cache_find_content). A plan from another boot is
+   placed at this boot's addresses: the guest slides its kernel image a new offset every boot, so
+   an entry carries the text anchor of the boot that recorded it (the verified vmm-present
+   handler), the lookup keys are published in the invariant, the VA less that anchor (the same
+   value every boot computes for the same block), and placement moves the plan by the slide the
+   block itself moved. What moves is decided by what each pool value is, marked by the emitter at
+   the instruction that made it: an address built from the block's own PC slides with the block
+   (that is what the same instruction computes at the new PC, whatever the guest did to the
+   image), a constant does not, a TLB exec key is fixed to the recording run's mapping and misses
+   into its slow path, and a host pointer is rebuilt from this boot's mappings. The bytes' hash
+   still decides: a plan is answered only where those same bytes are, so a plan that slid by some
+   other amount than its PC is simply not found. A cache from another macOS build or another
+   machine is skipped block by block, and a block whose code changed never runs a stale
+   translation. The file as a whole is refused when the emitter's fingerprint differs, which is
+   what the per-block hash cannot see: the same bytes translated by a different emitter. The app
+   also tags every boot with the Mac's own id (HV_GUEST_CACHE_ID, part of the fingerprint in
+   core/machine.c): two macOS kernels are linked at the same fixed addresses, the content lookup
+   names no physical page, and the slide between two kernels' anchors means nothing, so another
+   guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 10u
+#define HV_TRANS_CACHE_VERSION 12u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -52,16 +65,26 @@
    next boot would move to another mapping's address. Version 10 is the bump that follows a content
    hit leaving the region's base and its code map where they are (use_plan): a version 9 plan's
    IC IVAU that moved to another page had its base moved with it, which read the code map of the
-   page the plan was made in. hv_translate_emitter_stamp
+   page the plan was made in. Version 11 is the bump that follows the entry carrying the text
+   anchor of the boot that recorded it (the field at record byte 40) and placement moving a
+   plan's guest addresses by the slide: a version 10 file's entries carry no anchor, and replaying
+   one in a boot whose kernel image sits elsewhere would place branch targets and pool addresses
+   of the boot that wrote it. Version 12 is the bump that follows every pool value carrying what
+   kind of value it is (HV_TC_POOL_*: a constant, a guest address built from the block's PC, a
+   TLB exec key, a host pointer): a version 11 plan's PLAIN values were moved by their distance
+   from the anchor, which cannot say whether a value is an address at all. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-10"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-12"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
-   part (a process that died between them) is refused before its words are placed. */
+   part (a process that died between them) is refused before its words are placed. Version 4 is the bump that
+   follows the record carrying the text anchor of the boot that appended it (the field at record offset 40, the
+   sum moving to 48): a version 3 record carries no anchor, and the ring's oldest records are from boots whose
+   kernel image sat elsewhere. */
 #define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */
-#define HV_TRANS_SPILL_VERSION 3u
+#define HV_TRANS_SPILL_VERSION 4u
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */
@@ -71,19 +94,41 @@
 #define HV_TRANS_CACHE_MAX_SITES 1024u
 #define HV_TRANS_CACHE_MAX_PLAN  (1u << 20)
 
-/* A pool value that was a host pointer: the offset is from the RAM region it points into (a block
-   can touch another region than the one it was translated from), and placement turns it back into
-   a pointer on this run. Everything else is guest data and stays as written. Which value is one is
-   marked where the emitter puts it (put_lit_ptr, core/translate.c), not guessed from its number
-   when the plan is recorded: a guest address can fall inside a host mapping's range, and would
-   then be moved to another run's mapping on replay. 1..8 index m->ram[];
-   0x80 | index is that region's per-page code map. HV_MAX_RAM is 8 and core/machine.h cannot be
-   included here, so translate.c checks the index against m->nram when it reads one back. */
+/* What a pool value is, marked by the emitter where it puts the value (core/translate.c) rather
+   than guessed from its number: a guest address can fall inside a host mapping's range, and a
+   constant can sit next to a symbol.
+   HV_TC_POOL_PLAIN is a constant that never moves (a sysreg value, the commpage offset, the op
+   word of a helper info).
+   HV_TC_POOL_PC is a guest address the emitter built from the block's own PC -- a branch target,
+   an exit's PC, what an ADR/ADRP or a literal load builds, a helper's PC. It slides with the block:
+   placement adds the slide the block itself moved (the anchor difference), because it is what the
+   same instruction computes at the PC the block is placed at now.
+   HV_TC_POOL_EXEC_KEY is hv_exec_key of a target page and its host addend, a tag built for the
+   recording run's mapping and TLB slot. It is not an address that slides and is placed as written;
+   after a slide its comparison misses (both the tag and the baked slot index are the old ones) and
+   the exit takes its slow path, which is right at any slide.
+   The rest are host pointers: the offset is from the RAM region they point into (a block can touch
+   another region than the one it was translated from), and placement turns them back into a
+   pointer on this run. 1..8 index m->ram[]; 0x80 | index is that region's per-page code map.
+   HV_MAX_RAM is 8 and core/machine.h cannot be included here, so translate.c checks the index
+   against m->nram when it reads one back. */
 #define HV_TC_POOL_PLAIN        0u
+#define HV_TC_POOL_PC           0x10u
+#define HV_TC_POOL_EXEC_KEY     0x11u
 #define HV_TC_POOL_RAM_MASK     0x07u
 #define HV_TC_POOL_RAM_HOST(i)  ((uint8_t)(1u + (i)))
 #define HV_TC_POOL_CODEPAGES(i) ((uint8_t)(0x80u | (i)))
 #define HV_TC_POOL_IS_MAP(k)    (((k) & 0x80u) != 0)
+
+/* How far from the boot's text anchor a guest address may sit and still be one the guest's own
+   KASLR moves. The linked kernel image (text, data, kexts) is contiguous and slides as one piece,
+   so every address in it moves by the same slide between boots, and the only addresses a translated
+   block's words can name as immediates are that image's symbols: a runtime address (a zone
+   allocation, the device tree's mapping) exists only in memory, and the code loads it rather than
+   building it. The kernel's zones and the boot's own mappings have been observed well over a
+   hundred gigabytes from the image, user space further still, so a window of 4 GiB around the
+   anchor takes the whole image in and nothing else observed. */
+#define HV_TRANS_SLIDE_WINDOW   (1ull << 32)
 
 /* A branch between the block's two parts, linked again once placement knows where they went. */
 typedef struct HvTransCacheRel {
@@ -115,6 +160,14 @@ typedef struct HvTransCacheEntry {
        what makes room keeps and what it drops first, and it crosses a boot so a warm boot's first
        eviction does not throw away its first boot's first plans. */
     uint8_t  used;
+    /* The text anchor of the boot that recorded it -- where the guest's kernel image sat when the
+       plan was made (the verified vmm-present handler, found every boot), 0 when none was known yet
+       or the block sits outside the slid image (user code, iBoot: addresses that do not move with
+       the kernel's slide). The guest slides its image by a new offset every boot, and this is what
+       turns a plan's guest addresses into the current boot's: the lookup keys and the placement both
+       work in the invariant va - anchor, which is the same value every boot computes for the same
+       block. */
+    uint64_t anchor;
 } HvTransCacheEntry;
 
 /* One block's translation, as a view into the arena: nothing is copied to read it. */
@@ -135,12 +188,31 @@ typedef struct HvTransCache {
     size_t count;      /* entries in use */
     unsigned char *arena;      /* plan blobs, appended; read in place */
     size_t arena_capacity;
-    size_t arena_len;
+    size_t arena_len;          /* the high-water mark: what the tail starts after, which only grows */
+    /* The bytes the plans still hold, which is what "half full" means once the arena has holes in
+       it: the gate (core/translate.c's record_plan) and the log's megabytes read this, and
+       arena_len is only where the tail begins. */
+    size_t arena_live;
+    /* Where the bytes of the plans that went are: one bit per HV_TC_UNIT of arena, set when no plan
+       holds those bytes, so that a run's neighbours joining it needs nothing done beyond the bits
+       they already have. A plan is placed in the first run of its size and the bits are cleared.
+       Making room used to compact the surviving plans down the arena instead -- in place, under the
+       cache's lock, every plan above the hole moving -- and that move was the largest stall in the
+       engine: 192.0 MB, `move 8743 ms` of a `making room took 8746 ms` in the log of 2026-12-23,
+       with blocks/s 0 for the whole perf window and nine guest CPUs waiting on this lock. Dropping a
+       plan now sets its bits and nothing moves; only a replay and a dump ever read a plan's bytes.
+       (A sorted array of runs was the first shape of this: it cost a sort and a merge of one run for
+       every dropped plan, and a turn-over of a cache loaded from a page-grouped file drops a hundred
+       thousand plans scattered through it.) */
+    uint64_t *free_map;
+    size_t map_units;          /* the units the map covers (0 until the arena is known) */
+    size_t free_units;         /* of those, the ones no plan holds */
+    size_t map_cursor;         /* the unit the search for a run starts at: the arena recycles from it */
     /* A load maps the file's plans instead of reading 24 MB of them into the heap: the arena is
-       then a view inside map_base and is unmapped, not freed. Recording appends and compaction
-       move blobs inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that
+       then a view inside map_base and is unmapped, not freed. Recording appends into the tail or a
+       free run inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that
        does not is still the file's own, so a boot that replays a few thousand plans faults in only
-       those pages. A mapping is never grown -- making room compacts inside it. */
+       those pages. A mapping is never grown -- it is exactly the file's plans. */
     void *map_base;
     size_t map_len;
     int mapped;
@@ -183,6 +255,10 @@ typedef struct HvTransCache {
        Reading it in the gate is racy by a plan or two, which is what it is for: an exact count here
        would be another lock on the translation path. */
     uint64_t spill_cold;
+    /* This boot's text anchor, 0 until it is known (hv_trans_cache_set_anchor): the difference
+       between it and an entry's own anchor is what moves that plan's guest addresses to this
+       boot's space, and the lookup's invariant keys come from it. */
+    uint64_t anchor;
     /* CPUs place blocks in parallel, outside the translation lock: the plan and its entry have to
        go in one at a time, or two of them land in the same bytes of the arena. */
     pthread_mutex_t lock;
@@ -204,8 +280,10 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 /* Append one entry with its translation, copied into the arena. When the entries or the arena are
    full the oldest plans that this boot has not replayed are dropped to make room (and, only if
    that is not enough, the oldest ones outright), so a cache that filled on an earlier boot keeps
-   taking what this one translates instead of freezing at the first boot's first 24 MB. Returns 0
-   on success, -1 when even an emptied arena cannot hold the plan (nothing is added then). */
+   taking what this one translates instead of freezing at the first boot's first 24 MB. Nothing is
+   moved to do it: a dropped plan sets the bits of its bytes in the arena's free map, and the next
+   plan that fits takes them (see free_map). Returns 0 on success, -1 when even an emptied arena
+   cannot hold the plan (nothing is added then). */
 int hv_trans_cache_add_plan(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
 
 /* A plan the spill handed back, put into the arena as well and marked as one that came back, so the
@@ -361,5 +439,19 @@ const char *hv_trans_cache_dump_env(void);
 
 /* Env hook: a path to load from (HV_TRANS_CACHE_LOAD, else HV_TRANS_CACHE). */
 const char *hv_trans_cache_load_env(void);
+
+/* This boot's text anchor -- where the guest's kernel image sits (the verified vmm-present
+   handler, found once every boot by host/legacy_vmm.c). Plans recorded under an earlier one
+   replay with their guest addresses moved by the difference, and their keys are found by the
+   invariant both boots compute for the same block. Until one is known the cache answers only
+   what this boot recorded under no anchor and what no slide ever moved. Safe to call again
+   with the same value. */
+void hv_trans_cache_set_anchor(HvTransCache *c, uint64_t anchor);
+
+/* The anchor a block's plan is recorded under: the boot's text anchor when the block sits inside
+   the slid image (its addresses move with the slide, and the plan can be rebased on the next
+   boot), 0 when no anchor is known yet or the block is outside it. The recording path asks this
+   with the machine's anchor and the block's VA. */
+uint64_t hv_trans_cache_entry_anchor(uint64_t anchor, uint64_t va);
 
 #endif /* HENGEVM_TRANS_CACHE_H */

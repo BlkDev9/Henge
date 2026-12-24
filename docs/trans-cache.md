@@ -51,35 +51,58 @@ exactly once, as it does for a fresh translation. It used to place here as well,
 copies of every replayed block in the JIT region and wrote the first placement's patched words back
 into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
-Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
-region's host pointer and its per-page code map) are marked where the emitter puts them
-(`put_lit_ptr`), written as an offset and the region's index, and placement turns them back into
-this run's pointers: a guest address that happens to fall inside a host mapping's range is plain
-data and stays as written. The address of the slot an exit chains
-through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
-writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
-not the one the plan was recorded with. Placement gives the slot the rest of its state too: the
-cross-page addend is not in the file either (the emitted check's key names the one it was made
-with), so it is looked up again for the block's pages -- a slot handed out again holds nothing of
-whatever exit used it before, a flush or an eviction (its chain, its page list entry, its addend),
-and the target's page being the block's own is what says it chains within the page. A block whose
-pool holds an
-address the format cannot move -- code in the JIT region itself -- is not cached at all. A flat plan
-(`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its pool inside
-its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
+Nothing in the file is a host address. Each pool value carries what kind of value it is, marked
+where the emitter puts it (`put_lit`, `put_lit_ptr`, core/translate.c), never guessed from its
+number: a guest address can fall inside a host mapping's range and a constant can sit next to a
+symbol. A constant (`HV_TC_POOL_PLAIN`) is stored as written and never moves. A guest address the
+emitter built from the block's own PC (`HV_TC_POOL_PC` -- branch targets, exit PCs, what ADR/ADRP
+or a literal load builds, a helper's PC) is stored as written and moved by the block's slide on
+replay. A TLB exec key (`HV_TC_POOL_EXEC_KEY`, `hv_exec_key` of a target page and the recording
+run's host addend) is not an address that slides: after a slide its check misses (both the key and
+the baked TLB slot index are the old ones) and the exit takes its slow path, which is correct at
+any slide. The two values that are host pointers (the RAM region's host pointer and its per-page
+code map) are written as an offset and the region's index, and placement turns them back into this
+run's pointers. The address of the slot an exit chains through is not emitted at all: the emitter
+leaves those two words zero and `hv_translate_place` writes the slot it gave that exit, so a
+replayed block's stub names the slot replay took for it and not the one the plan was recorded
+with; placement writes the stub's target guest VA too, since a chain miss hands that to the
+dispatcher and a plan from another boot carries the recording boot's address there. Placement
+gives the slot the rest of its state too: the cross-page addend is not in the file either (the
+emitted check's key names the one it was made with), so it is looked up again for the block's
+pages -- a slot handed out again holds nothing of whatever exit used it before, a flush or an
+eviction (its chain, its page list entry, its addend), and the target's page being the block's own
+is what says it chains within the page. A block whose pool holds a host address the format cannot
+state (a pointer into no RAM region, or a stray value inside the JIT region) is not cached at all.
+A flat plan (`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its
+pool inside its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 
 ## What makes an entry usable
 
 The exact guest bytes. An entry keeps the FNV-1a of the instructions it was translated from, and
 `lookup()` compares it against the page it is about to translate, at the same VA and flags.
-So a cache from another boot, another macOS build or another machine is skipped block by block,
-and a page whose code changed never runs a stale translation. A block is only replayed where it
-was translated for: the same virtual address. The physical page may differ only when the plan
-holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags) and hashes
-the page with the entry's own length. A plan with such a pointer -- a fast memory access's
-literal, an offset into the region or its code map -- names the page it was made in, so it is
-replayed only for that physical page. The lookup does not follow a block to another virtual
-address, because the plan's words name guest addresses.
+So a cache from another macOS build or another machine is skipped block by block,
+and a page whose code changed never runs a stale translation.
+
+A plan from another boot is replayed at this boot's addresses. An entry carries the text anchor of
+the boot that recorded it -- the verified vmm-present handler, found once every boot
+(`host/legacy_vmm.c`, `HV_TRANS_CACHE_SET` through `hv_trans_cache_set_anchor`) -- and the lookup
+keys are published in the invariant, the VA less that anchor, which is the same value every boot
+computes for the same block. Placement (`use_plan`, `core/translate.c`) moves the plan by the slide
+the block itself moved: the anchor difference, which the invariant lookup makes exactly the
+distance between the address the block was recorded at and the address it is placed at. What moves
+is decided by each pool value's kind (`HV_TC_POOL_*`): a guest address built from the block's PC
+slides with the block, because it is what the same instruction computes at the new PC -- whatever
+the guest did to its image, since the bytes' hash says the same instruction is here; a constant
+does not; a TLB exec key misses into its slow path; host pointers are rebuilt from this run's
+mappings; and placement rewrites the exit slots' targets (the site records, and the stub data
+words `hv_chain_thunk` hands the dispatcher on a chain miss). The bytes' hash still decides: a plan
+is answered only where those same bytes sit at the invariant address, so a plan whose block slid
+by some other amount is simply not found. A plan recorded under no anchor (nothing was known yet,
+or the block is outside the image: user code, iBoot) is keyed by its raw VA and physical page and
+is answered only there. The physical page may differ only when the plan holds no host pointer into
+a RAM region: the cache also indexes entries by (VA, flags) and hashes the page with the entry's
+own length. A plan with such a pointer -- a fast memory access's literal, an offset into the region
+or its code map -- names the page it was made in, so it is replayed only for that physical page.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.
@@ -87,6 +110,12 @@ The per-block hash cannot see that case: the same bytes translated by a differen
 `hv_translate_emitter_stamp` (`__TIMESTAMP__` of `core/translate.c`) is part of the fingerprint too,
 so an emitter change refuses the file even when nobody bumped the format string -- which is how a
 file written before replay stopped placing its own plan went on being replayed after that fix.
+The fingerprint also takes `HV_GUEST_CACHE_ID`, which the app sets to the Mac's own id at every
+boot (EngineTuning.setTransCache): the same bytes in another guest's kernel -- two macOS kernels
+are linked at the same fixed addresses -- pass the per-block hash, the content lookup names no
+physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
+boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
+text. With the tag, the file is refused whole.
 The format is at version 8: the hoisted loop exit's asked path now leaves through the exits' own
 slow code (one conditional and two branches, 3 words) instead of two exits written out to the
 dispatcher (11 words and 2 literals), so a version 7 file is made again with the smaller shape.
@@ -150,15 +179,19 @@ written:
 
 The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
 does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done. That copy is why the arena is capped at 256 MB: while it is live the cache costs twice its
-arena. The blobs are written grouped by guest page and VA rather than in translation order, so the
+done. The copy is of the live plans rather than the whole arena, but while it is live the cache costs
+twice the plans it holds: with the arena the size of the code cache that is over a gigabyte, on top of
+a boot that is already near the app's memory limit. A boot that dies at a save -- the background save
+is the likeliest moment, since that is when iOS is looking -- comes back with `HV_TRANS_CACHE_MB`
+lower. The blobs are written grouped by guest page and VA rather than in translation order, so the
 plans one page owns are one file page apart when the next load maps them; the entry table keeps its
 own order and each entry's offset follows its blob.
 
 ## Bounds, and what happens when they are reached
 
-The cache holds 256 MB of plans per boot by default (`HV_TRANS_CACHE_MB` changes the arena, up to
-that same 256 MB) and between 65536 and 2M entries, sized from the arena at about one plan in 512
+The cache holds 256 MB of plans per boot by default under a 1.5 GB code cache, and the code cache's
+own size above it (`HV_TRANS_CACHE_MB` names the arena exactly, up to 4 GB -- the most a 32-bit plan
+offset can address) and between 65536 and 8M entries, sized from the arena at about one plan in 512
 bytes. The entries used to stop at 65536 whatever the arena was, which capped a boot at about 30 MB
 of plans however much room it had been given. The spill below is where a bigger cache really lives:
 it is the size of the code cache, and it is written as plans are dropped rather than copied whole at
@@ -166,30 +199,57 @@ a save.
 
 What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
 matters: a full cache drops the oldest plans **nothing replayed since the last turn-over**, then
-compacts the arena and builds the lookup index again, and only if that was not enough does it drop
-the oldest of the ones it did replay. It frees a quarter of the arena at a time, so this is not paid
-for on every plan. The mark is spent by the compaction that honours it: a plan kept by one
-turn-over is kept by the next only if it is replayed again in between.
+frees **half the arena**, and only if that was not enough does it drop the oldest of the ones it did
+replay. It used to free a quarter and then compact the survivors down the arena, which is where a
+turn-over's seconds went; the drop is a run of set bits now (see below), so what the fraction buys
+is only how often a turn-over happens, and half trades half the retention window for half the
+turn-overs (`core/trans_cache.c`, `make_room_locked`; it was a quarter for the whole life of the
+compacting design, and the fraction is one number if a log says the window matters more). The mark is
+spent by the turn-over that honoured it: a plan kept by one turn-over is kept by the next only if it
+is replayed again in between.
 
-A cache loaded from a file has its blobs grouped by guest page and VA, while its entry table stays
-in translation order. Compacting in entry order would move a blob over the source of one not moved
-yet; so the turn-over checks that the blobs are in entry order and, when they are not, moves them
-from the lowest source up into the front, then writes the entries down in their own order again.
-Adjacent survivors that are in order move as one run. The index is sized for the whole entry table
-(`HV_TRANS_CACHE_MB`'s plan count), so it is not rebuilt again at every doubling during a boot.
+### A turn-over moves no plan
+
+The arena's free space is a bitmap, one bit per eight bytes (`free_map`, `HV_TC_UNIT`), set when the
+plans that went left those bytes behind and cleared when a plan takes them. A dropped plan is a run
+of bits and nothing else: the surviving plans keep the offsets they were written at, and the loop
+that used to `memmove` them down is gone. What a turn-over costs now is the drop choice over the
+entry table, the entry table rewritten in place, and the two indexes built again -- milliseconds.
+
+It has to be this way on a device. Compacting the arena was the largest stall in the engine: the log
+of 2026-12-23 (iPad Pro M4, `henge.log`) has eight turn-overs of `1175` to `8746 ms`, every one of
+them `move` (`making room took 8746 ms (... moved 192.0 MB ... move 8743 ms)`), with `blocks/s 0`,
+`GPU frames/10s 0` and `display swaps/10s 0` through the perf window that contained one of them and
+1.12 s of process CPU in those 10.16 s: the thread was not copying, it was faulting, and nine guest
+CPUs were parked on the cache's lock behind it. The arena is old, cold memory that iOS has
+compressed (`phys` 5.2 GiB against `resident` 3.8 GiB in that log), the compaction's destination was
+its coldest end, and the same 192 MB took under 100 ms earlier in the same session -- the bytes did
+not change, the memory state did.
+
+`compact_locked` still exists and is still the only thing that moves a plan, but it is a knob now
+(`HV_TRANS_CACHE_PACK`, off by default). The retry that runs before it looks over the whole free map:
+the first take searches 128 KB around the cursor, and on a scattered arena that window can sit
+between runs while a run of the plan's size exists a few KB away — the log of 2026-12-22 (build
+`0929f69c968d`) paid `packed a scattered arena in 3067 ms (192352 entries, 111.1 MB held)` for
+exactly that, one faulting move of the whole live arena under the cache's lock, with 25 and 27 ms
+twice after it. A plan the whole map cannot hold a run for is simply not recorded now, which the
+block pays for as a re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores
+the pass for a boot that would rather have the plan.
+
+What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
+of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
+has not been translated before in the current window is recorded in the arena only while the arena is under half full:
+a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. "Half full"
+is the bytes the plans hold (`arena_live`), not the arena's high-water mark: with a free list the arena
+keeps its holes, so the high-water mark says nothing about how much of it is worth defending. The
+window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
+means "translated twice since the last turn-over", not "ever".
 
 A field log (2026-12-15, macOS 27 setup) is why: 819K plans evicted in 11 minutes with 390K of them
 (48%) replayed from the spill afterwards. The mark was set by a replay and never cleared, so after
 the first turn-over nearly every plan that had ever come back stayed marked, and the first pass had
 only what had never come back to drop from -- record order, the same order the code cache's ring
 evicts by.
-
-What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
-of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
-has not been translated before in the current window is recorded in the arena only while the arena is under half full:
-a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. The
-window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
-means "translated twice since the last turn-over", not "ever".
 
 With a spill file the block is not lost when the gate skips the arena: its plan goes straight to the spill
 (`hv_trans_cache_spill_put`), so a block the code cache takes back can still be replayed from the ring
@@ -199,7 +259,7 @@ over in about twenty seconds), which is why the gate still decides what the aren
 ring the rest waits in.
 
 That path is what the arena's gate does not bound, so a budget does: one boot appends at most
-`HV_SPILL_COLD_MB` (64 MB) of these plans, and past it a skipped block is recorded nowhere. The budget is
+`HV_SPILL_COLD_MB` of these plans, and past it a skipped block is recorded nowhere. The budget is
 not a nicety. The gate does not slow recording down, it moves it, so without one every block the guest
 translates was appended to the ring: a macOS boot is about 4M blocks, 2.4 GB of writes, the 2 GB ring
 wrapped inside the boot, and the guest's own disk waiting behind the host's writes on the same flash. The
@@ -208,6 +268,12 @@ seconds when the ring wrapped and the release synced it. What skipping past the 
 of a block the code cache lets go before it is translated a second time; that second translation marks it
 hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
 turning over is the rate the ring is sized for.
+
+The default was 64 MB; it rides the ring now: an eighth of it, 256 MB of the app's 2 GB one, 64 MB at
+least and 512 at most (`HV_SPILL_COLD_MB` names it exactly). A cold plan written this boot is what the
+next boot finds first — plans are rebased to any boot's slide, so they replay wherever the guest chose
+to put the same bytes — and a boot's cold appends are a small part of what a 2 GB ring holds. The writes
+are bounded by the ring either way: 2.4 GB of them would wrap even this.
 
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
@@ -286,12 +352,18 @@ A zero `from the spill` share in a short boot is normal -- the ring has not give
 `promoted/s` is how many of those replays went back into the arena: it should track the spill hits
 closely, and it falling behind them means the arena is churning faster than the promotions can settle
 into it. The line that says what a turn-over costs is `hengevm: trans cache: making room took N ms
-(dropped N plans, N to the ring, moved N MB, N entries; pick N ms, ring N ms, move N ms, index N ms)`,
-printed for any turn-over over 100 ms. `pick` is the drop choice, `ring` the spill writes, `move` the
-arena compaction and `index` the two lookup tables. The boot of build `7f4c466faa98` read 2600 and
-3827 ms with the drop writes on; the log of 2026-12-22 (`henge2.log`, the iOS build with
-`HV_SPILL_DROPS` off, every line `0 to the ring`) still read 1512 to 4599 ms, so the writes were not
-the whole stall, and the phase fields say which part is on the next run.
+(dropped N plans, N to the ring, freed N MB, holding N MB of N free units, N entries; pick N ms, ring
+N ms, free N ms, index N ms)`, printed for any turn-over over 100 ms. `pick` is the drop choice, `ring`
+the spill writes, `free` the entry table rewritten and the bytes handed back to the free map, and
+`index` the two lookup tables. A turn-over that reads in seconds says the arena is being read or
+written, which it should not be: the only line that moves a plan is `packed a scattered arena in N ms
+(N entries, N MB held)`, printed when `HV_TRANS_CACHE_PACK` asked for the pass and the whole map
+still held no run of the plan's size -- with the knob unset that plan is not recorded and no line
+moves a plan at all. The
+boot of build `7f4c466faa98` read 2600 and 3827 ms with the drop writes on; the log of 2026-12-22
+(`henge2.log`, the iOS build with `HV_SPILL_DROPS` off, every line `0 to the ring`) still read 1512 to
+4599 ms; the log of 2026-12-23 read 1175 to 8746 ms with every one of them in `move`, which is the
+phase that no longer exists.
 
 The middle line is the interval stats line (`HV_STATS`): what the cache holds, how many blocks came
 from it each second, and what share of that interval's translations that was. A second boot whose
@@ -308,7 +380,10 @@ written grouped by page, recording into a mapped cache, a file smaller than the 
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
-turn-over gate, and the cold budget (`spill_full`, and a put past it refused) are covered by
+turn-over gate, the cold budget (`spill_full`, and a put past it refused), and a turn-over leaving
+every surviving plan at the offset it was written at while the plan after it takes the bytes of one
+that went, and the packing pass behind `HV_TRANS_CACHE_PACK` with the plan it does not record are
+covered by
 `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,

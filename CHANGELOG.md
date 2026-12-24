@@ -6,6 +6,647 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The plan arena is the size of the code cache, not a quarter of it
+- The arena held 512 MB of plans against a 1.8 GB code cache (a quarter of it, and the cap-on-env at
+  1 GB), and every log had it pinned at 512.0 MB of 512.0: the boot that fills the code cache makes
+  about 1.4 GB of plans, so two thirds were decoded again that the cache could have held. With the
+  cap off the code cache the arena was the one remaining bound on what a warm boot replays.
+- A code cache of 1.5 GB or more now asks for an arena its own size (256 MB below that, where the
+  memory is not there to match the two), and `HV_TRANS_CACHE_MB` names it exactly up to 4 GB -- the
+  most a 32-bit plan offset can point into. The load's sanity bound ("a count or an arena larger than
+  this build could ever write") and the loaded cache's entry headroom rise with it, so a boot does not
+  refuse the bigger file its own last save wrote.
+- The memory this is not: the arena's pages are touched as plans land in them, and a load that finds
+  a file at least this big maps it rather than reading it. What is real is a save's copy of the live
+  plans, made while the Mac runs (docs/trans-cache.md now says where that lands when the boot is near
+  the app's limit). The fingerprint does not cover the arena size, so the existing cache file still
+  loads; the first boot after this reads it into the heap and keeps recording, and the boots after
+  that map the file.
+- Verified on the build Mac: `build/test_trans_cache` (the load's bounds, the mapped and the read-in
+  path) 0 failures; `build/test_jit` 12 programs x 2 seeds, 0 failures; `build/test_devices` 550
+  checks, 0 failures; `build/test_exc` 103 checks, 0 failures. Not booted in a guest.
+
+### A panic's dump reaches the varargs that spilled to the stack
+- The 2026-12-24 log's macOS 27 panic is `zone_require failed: address not in a zone (addr: %p)
+  @%s:%d` — a kernel zone assert, the freed-memory family the "Invalid/destroyed mutex" panic of the
+  Sonoma run is in — and its dump named the addr (a guest stack address, `fffffe4bd52995f8`) but never
+  the `@%s:%d` that says which call site. The dump stopped at 24 words of the stack and tried strings
+  at x1, x2, x3 and x19 only, and a panic's varargs sit deeper or in x4-x7.
+- The dump now takes 64 words of the stack (512 bytes, enough for the panic frame's own arguments and
+   a caller's), and both the x4-x7 registers and every kernel-shaped word on that stack are read for
+   text — the first six that hold four printable bytes or more are printed with where they sat
+   (`text at sp+N …`). The format string is one of those stack words, which says where the call's
+   frame put its arguments; the file name is the one the next panic is for.
+- What the same log says about the panic's surroundings, for the next one to be judged against: the
+  standing debugger trap (`pc fffffe001c9aede0`, the same backtrace shape as the oldest standing
+  issue at its slide) fired twice and was ridden out, the zone_require panic came minutes later, and
+  between them the guest was downloading hard (rx 2-6.6 MB a 10 s) and had just built two 4K
+  surfaces (`3840x2160`, 24-64 MB). `HV_STATS` was off for this boot, so the turn-overs the JIT cap
+  makes are invisible in it — the next run should keep it on.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures; `build/test_exc` 103 checks, 0 failures. Not booted in a guest.
+
+### The unchain holds the translation lock per batch of slots, not per slot
+- The unchain's per-slot cost was the lock. The same arrays the scan walks at 0.6 us a slot (its
+  prefetch, the 2026-12-24 log) and the contiguous drain at 0.12, the unchain walked at ~4-8 us —
+  and what the scan and the drain do not do is take and drop `tr_mu` at every entry. Under the churn
+  of a full region every CPU is publishing, and the stats put the publishers' own waits at 2-14% of a
+  CPU: the walk paid that contention at all ~5.9M of its entries (23.5 s of the session's 26.8 s of
+  stop), on top of the misses the prefetch already overlaps.
+- One acquisition per `EVICT_UNCHAIN_BATCH` (32) slots now, instead of one per slot. Holding the lock
+  for a batch moves the same total wait onto the publishers in bigger pieces (a hold is bounded by the
+  slice below it, ~tens of us) and takes the lock's round-trip and its contention exposure off every
+  slot. The per-slot tag read and re-check are unchanged — they are what says a slot is still this
+  eviction's to undo — and nothing the walk does under the lock waits on another lock (the xlist
+  unlink and its RAM lookup are lock-free), so no publisher can be holding something the walk needs.
+  A slice still ends between two slots, with the lock put back first.
+- What this does not change: the misses the prefetch already overlaps, and the count of entries. The
+  next log's `evictions: N ms (… exits N ms)` per turn-over against 1.5-3.9 s is the measurement.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures (its one-visit and many-visit eviction checks cover the walk's
+  tables); `build/test_mmu` 305 checks and `build/test_trans_cache` 0 failures. Not booted in a guest.
+
+### The code cache's segments are about 64 MiB, whatever the region holds
+- The lag run of the 2026-12-24 log (build bbb0704, Mac17,13, macOS 27) shows the shape plainly: at
+  stats 114 s the code cache filled its whole 1843 MB for the first time in any log, and from then on
+  the session was the ring's turn-over churn — 15 turn-overs in the remaining ~460 s, each dropping
+  ~600K blocks (~270 MB) and unchaining ~165K exits at ~8 µs a slot, **26.8 s of the session stopped**
+  (one turn-over's work reached 3.9 s), 8.9M blocks dropped and re-translated, and the guest's display
+  swaps collapsed from 230-300 a 10 s (every earlier desktop run) to **0-14** through the churn. The
+  writer out of room is what makes a turn-over hurried — the gaps between its slice stops are dropped —
+  so a full region turns the ring's usual stop-run-stop cadence into near-continuous stops.
+- Why the segments were so big: `hv_jit_ring`'s default was a fixed 8, and the 24-segment case — the
+  one the 2026-12-05 logs measured at ~400 ms of work a turn-over, against ~750 ms at 8 of 1.5 GiB —
+  fired only at exactly 1536 MB. The 1843 MB region fell back to 8 segments of 230 MB, and every
+  turn-over's scan, unchain and slice stops scaled with it.
+- The default is the region's size now (`hv_jit_default_segs`): segments of about 64 MiB — the size
+  the 1.5 GB phone path has always run — at least 8, capped at the ring's 64 slots. A 1843 MB region
+  gets 28 segments of ~66 MB, so a turn-over's work is about a third of what it was, the writer has
+  room again after each one, and the hurried stretches are that much shorter. `HV_JIT_SEGMENTS` still
+  has the last word, and 1 is still no ring. A region capped by `HV_JIT_CAP` sizes to the cap.
+- What this does not fix: the total turn-over work over a session is the same — smaller segments
+  spread it thinner, they do not make the cache hold more. If the churn itself is the cost (8.9M
+  blocks re-translated), the next lever is what the eviction pays for, and the unchain's ~8 µs a slot
+  is most of it. `cpu thread ran` should also climb off the 9-47% it sat at through the churn.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures (its ring tests set their own counts, as before); `build/test_mmu`
+  305 checks, 0 failures. Not booted in a guest.
+
+### A surface page the guest has freed is no longer written: its alias is replaced with a zero page
+- The Sonoma run of the 2026-12-24 log (build b0d1ca8, Mac14,2, the pool on and working — `pooled`
+  and `parked` both nonzero, 169 parks in one window) panicked the guest kernel twice, the second
+  pair of the same family as the pmap panics the pool caused before the taken-surface fix. Boot 1's
+  own trap text is `Invalid/destroyed mutex %p: <0x%06x …` — a kernel mutex assert, kernel metadata
+  corrupted (boot 2's `Kernel instruction fetch abort at pc 0xfffffe0022da985c` text is the guest's
+  persisted older panic, not that boot's own).
+- Re-reading `map_surface_run`'s clear found the flaw. A page of a taken surface's buffer that does
+  not take its remap — absent in the new list, past the host's guest RAM, or a failed `vm_remap` —
+  still aliases the guest's OLD page for it, one the guest freed when it let the surface go and may
+  have given to someone else since. The fix wrote zeros **through that alias** (`memset` of the
+  16 KB page): a write into whatever owns the guest's page now — and it left the alias in place, so
+  a later draw into this buffer, whose texture still spans that page, wrote it again. The fresh
+  path's skip is safe because its page is the buffer's own zero page; the taken path's was not.
+- The alias is replaced now instead of written: `clear_surface_page` re-maps the buffer page over a
+  private zero page (`vm_remap` shares one frame across every page that asks, made once). It shows
+  zeros — what the fix was after — and every write to it, the GPU's included, lands in this host's
+  own memory, never in the guest's. The failed-remap log line says its place in the buffer now
+  shows a zero page.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones). Not booted in a guest: the next pool-on run on Sonoma is the measurement —
+  whether the panic family stays away with takes and parks flowing.
+
+### The 2000-exec line counts what the surface pool parks, next to what it takes
+- The pool has never taken in any log since it was turned back on (build cf55859, macOS 27): every
+  window reads `pooled 0`, where the log it was built from had `pooled 11` of 14. Nothing in the take
+  path changed, so the question is one step earlier: do unmaps arrive and get parked at all, and the
+  log cannot say — only takes were counted.
+- `parkSurface` counts each entry it keeps now (`surface_pool_parks`), and the 2000-exec line prints
+  it between pooled and deferred (`pooled 3, parked 11`): parks with no takes is a shape or a fence
+  the take refuses; no parks at all is no unmaps — the macOS 27 driver may never tell the host a
+  surface was released, and then the pool is idle by the guest's choice, not broken.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones).
+
+### The stats' per-CPU line names the process each CPU was last seen running
+- The login hang of the 2026-12-24 stats run (iPad Pro M4, build cf55859, HV_STATS=1) sat at the
+  login screen for two minutes with the same three kernel PCs (`fffffe002b3ac080`, `…2b3ac400`,
+  `…2b581520`) and one user PC (`1815c0a94`) in `cpus: [0] on el1 pc …` interval after interval,
+  47-70K process switches a second, 32K GIC interrupts a second and 330K SVC/ERETs a second, while
+  the translated rate collapsed to ~30 blocks/s — one thread spin-polling through the kernel, the
+  login stack blocked behind it, and the process line mostly `?` because the sampler's read chain
+  failed for it. The PCs alone did not say which program the spinner was in.
+- Each CPU's last sample now keeps the name it read (`proc_name` in `HvPerCpu`, written by the
+  CPU's own sampling thread as `proc_sample` already computes it), and the stats' per-CPU line
+  prints it: `cpus: [0] on el1 pc fffffe002b3ac080 (SetStoreUpdateService)`. A `?` there says the
+  sampler could not attribute that CPU — its own signal, instead of only the aggregate's.
+- What this does not settle: why the spinner spins. The next hang's log names it; whether the
+  sampler's read chain can be made to follow it is the question that log answers.
+- Verified on the build Mac: `build/test_devices` 550 checks, 0 failures; `build/test_mmu` 305
+  checks, 0 failures; `build/test_jit` 12 programs x 2 seeds, 0 failures.
+
+### The stash loses only what a TLBI names, and holds each slot once
+
+- The refill storm's biggest source was one line. Every multi-page unmap of a
+  switched-out process went through `hv_tlb_flush_va_asid` once per page, and that
+  function dropped **the whole stash of the address space** (`hv_tlb_stash_drop`,
+  the gen bump) — so a two-page unmap cost a process its entire stashed TLB, and
+  the next time it ran it refilled everything: the log's "dropped by a TLBI, 125-155
+  entries each", 4-37K switches a second, user light fills 200-633K/s. The page-precise
+  drops already existed (`stash_drop_va`, and `stash_drop_range` for ranges, the one-pass
+  form the remote drop uses) — the local paths just never called them.
+- `hv_tlb_flush_va_asid` takes none of the stash now: its callers scope it. A range
+  TLBI's pages go in one pass (`hv_tlb_stash_drop_range`, new API — one pass over each
+  stash whatever the range's length), a single page goes through `hv_tlb_flush_va_page`
+  as before, and the big-range path calls the range form too. The kernel-range flusher
+  that loops the function for kernel pages has no stash to touch (the stashes hold the
+  user half), so nothing changes there.
+- The save held duplicates. `user_fills` is a fill history, not a set: a page refilled
+  fifty times between switches put fifty copies of one slot into the stash, and ran the
+  count past `HV_STASH_CAP`, which threw the whole stash away — and the log-past-cap
+  path (`nuser_fills > HV_USER_FILLS`, the scan) saved nothing at all. The save keeps a
+  per-slot index now (`stash_ix`, cleared by the pass that set it): a repeat names the
+  entry it already has and replaces it with the slot's current content — the last fill
+  is what is live — and a pass that runs past the cap saves the first
+  `HV_STASH_CAP` distinct slots instead of none, so a partial stash refills only what it
+  could not keep. The scan path saves what it finds too, and visits each slot once, so
+  it needs no dedup.
+- `tests/test_mmu.c` checks all of it: a refilled slot takes one stash entry (the last
+  fill's mapping), restores as that fill, a log-past-cap switch saves the three pages
+  the tables hold, a range drop takes its page and leaves the other two, a single
+  page's `flush_va_asid` takes none of the stash, and the dropped page does not come
+  back while the others do (305 checks).
+- What this does not change: an `ASIDE1` still drops a whole space's stash (it names no
+  page, and a real TLB drops the entries too), and the whole-TLB flush drops all of
+  them. The `dropped by a TLBI` line should now show what is left of those.
+
+### A taken surface's unmapped pages are cleared, which the static menu bar of the 469cb68 log was made of
+- The 2026-12-24 log (iPad Pro M4, build 469cb68, the pool and the frame-path fixes in it) has
+  the guest kernel panicking twice with page-table corruption — `pmap_enter(): over-unwire of
+  ptdp %p for pte %p` and `compressed PTE %p 0x%llx has extra bits 0x%llx: corrupted?` — after
+  the display swaps collapsed, and the user's screenshot of the same run has the menu bar turned
+  into static for the rest of it while every window kept drawing. The pool counters say the take
+  was busy in exactly that stretch (`pooled 11` of the run's 14, `surface setup 0.81 s in 112`).
+- The take's re-remap of a used buffer is what did it. `map_surface_pages` skips a page the new
+  list marks absent, one it cannot resolve in guest RAM, and one whose `vm_remap` failed — right
+  for a fresh buffer, whose page is zero-filled anyway, and wrong for a taken one, whose page
+  still carries the mapping of the surface it was parked from. That surface's pages the guest
+  freed long since and gave to someone else, so the buffer's page showed the new owner's bytes:
+  the host sampled them (the static menu bar — and it never healed, because the page check
+  compares the guest's page table with the surface's own list, and those agree), and the guest's
+  GPU drew through the same stale alias, writing pages the guest had reassigned — kernel
+  metadata among them, which is what the two panics were made of. Both are new with the pool.
+- A page that does not take its remap is cleared now when the buffer is a taken one (`memset`
+  of the 16 KB page, the fresh path's own behaviour), and a failed remap is said in the log
+  (`a surface page's remap failed (…): its place in the buffer is cleared`, the first eight).
+  The fresh path keeps its skips: its buffer is zero-filled regardless.
+- What this does not settle: whether every such alias came through a take. A surface whose
+  backing the guest re-materialises at different physical pages (an IOSurface gone volatile
+  under memory pressure — this run sat at 2.4-2.9 GB of jetsam headroom) aliases the same way
+  through the mapper's one-time page list, and the page check cannot see it if the descriptor is
+  never rewritten; the mapper is the guest's own driver, so that would be a host-side fix (the
+  descriptor re-read per check) if a log with `HV_PVG_SURFACE_POOL=0` still shows it. The next
+  run is the measurement: the remap-failure lines, and the noise with the pool off.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean. Not booted in a guest.
+
+### A surface's descriptor is read again at the page check, and its pages re-map when it names different ones
+- The taken-surface fix above settled the alias a pool take leaves; this is the one it reserved. A
+  surface's pages are the mapper descriptor's list, read once at build, and the page check the plain
+  buffers get (`refresh_pages`, the guest's page table against the object's own list) compares the
+  same stale words for a surface — the guest's table is the mapper's list, so it never fires. A
+  surface whose backing the guest re-materialises at different physical pages (an IOSurface gone
+  volatile under memory pressure — the 469cb68 run sat at 2.4-2.9 GB of jetsam headroom) therefore
+  kept its alias for good: the host sampled the old pages (that log's static menu bar), and the
+  guest's GPU drew through its own new mapping while ours stayed on the old pages, writing pages the
+  guest had reassigned — the pmap panic family of that log, and the reason the surface pool was run
+  with `HV_PVG_SURFACE_POOL=0` after it.
+- Every exec now reads the descriptor again (`refresh_surface_list`, `devices/pvg_metal.m`), at the
+  page check's own interval (`HV_PVG_PAGE_CHECK_MS`, a new `surface_list_checked` stamp on the
+  surface object): the descriptor and the list it names are read from guest RAM the way the build
+  read them, both drivers' layouts, and a list that differs re-maps the buffer's pages to it — the
+  runs of consecutive pages one remap each, a page that does not take (absent, unresolved, a failed
+  remap) cleared, as a take's is — and the new list takes the old one's place as what a pool take
+  matches on. The first eight changes are said in the log (`the descriptor's pages changed; N
+  re-mapped`), and a shape that is not the surface's any more is said and left (that is
+  `currentSurface`'s rebuild, not this check's).
+- What the remap changes under: the buffer the surfaces and their views sit on is the same host
+  memory, so a texture or a view over it follows the new pages with nothing remade — which is the
+  healing: the stale alias is gone. A frame still in flight over the buffer reads the pages as they
+  change (a tear at worst); the take path re-maps the same way, only after its buffer's fence. The
+  host IOSurface copy (`sync_iosurface`) reads the guest's bytes through the same alias, so its next
+  sample differs from the hash it kept and it copies once — a self-copy at worst when the IOSurface
+  sits on the buffer itself, and its hashes need no clearing.
+- The next run is the measurement, with `HV_PVG_SURFACE_POOL=1` again: the `the descriptor's pages
+  changed` lines against the remap-failure lines, and whether the pmap panic family stays away with
+  the pool on.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones). Not booted in a guest.
+
+### The Touch Bar's popup keeps its keyboard gap, and matches its sides only in the session view's overlay
+- Over the keyboard the Touch Bar's popup keeps the 8-point gap it has had; in the session
+  view's overlay — beside the session's controls, keyboard closed — its bottom margin is now
+  the same as its 16-point sides, so the popup sits centred in its own clear space there. The
+  typing loupe's clearance above the popup follows the keyboard gap as before
+  (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`).
+
+### The typing loupe's slid piece glides home on a double tap, eased out
+- A double tap inside the typing loupe eases the slid piece back to its place on a cubic
+  ease-out over 0.4 s — quick to start, settling gently on its place — re-capturing as it
+  travels so the picture glides home instead of jumping. A drag while it is returning
+  cancels it and keeps the piece where the finger scrolled it, as before
+  (`ios/Henge/SessionView.swift`).
+
+### The typing loupe is pinned to the password box at the login screen, and a drag slides the piece it shows
+- While the login screen is up — until the user is in — the loupe above the keyboard now
+  records only the screen's bottom centre, where the password box is: any slide is dropped
+  and a drag inside it does nothing, so it can no longer be left looking somewhere else
+  (`ios/Henge/SessionView.swift`).
+- A drag inside the loupe slides the piece it shows, the picture moving with the finger like
+  a map: one full width of the loupe moves the piece one piece-width across the Mac's screen,
+  held inside the screen's edges, and it stays where it was dragged until the keyboard closes.
+  The capture re-runs while the slide moves, so the piece keeps travelling even when the
+  guest's screen stands still (`ios/Henge/SessionView.swift`).
+
+### Cross-slide replay is back, and the warm-boot failures are fixed: the exit stub's target was stale
+
+- Warm boots failed seconds in after the anchor replay landed, and the hang was blamed on the
+  literal pool's data addresses sliding apart from the exec addresses. XNU's own source does not
+  bear that out: a kernel collection (the kernel and every prelinked kext, `MH_FILESET`) is slid
+  as one piece by `kernel_collection_adjust_mh_addrs`, and the panic log's `Kernel slide` and
+  `Kernel text exec slide` are both that same slide plus a fixed per-build offset (the printed
+  formulas differ only by the linked distance from `__TEXT` to `__TEXT_EXEC`). What actually broke
+  was a guest address sitting in the **words** of a replayed block rather than in its pool or its
+  site records: the chainable exit's stub keeps the target's VA in its data for `hv_chain_thunk`
+  (`ldr x0, [x7, #8]` before leaving for the dispatcher), `hv_translate_place` rewrote only the
+  slot address words, and `use_plan` slid `site.target` without touching those words. So on a
+  warm boot every unchained exit of a replayed block left the dispatcher at the *previous* boot's
+  address -- a deterministic guest panic or hang seconds in, and one clean run per cache delete
+  (`core/translate.c`).
+- Placement now writes the stub data's target words from `site.target` (which `use_plan` has
+  slid): it is what the emitter put there for a fresh block, and the slid address for a replayed
+  one. A `put_xjump` block that puts its target inline in the words (pool exhausted) is no longer
+  recorded rather than replayed with a stale address (`Emit.nocache`).
+- The literal pool now says what each value is, marked by the emitter where it puts it, and
+  placement moves exactly those values: `HV_TC_POOL_PC` (a guest address built from the block's
+  own PC -- branch targets, exit PCs, ADR/ADRP and literal-load results, a helper's PC) moves by
+  the slide, which is what the same instruction computes at the new PC; `HV_TC_POOL_PLAIN` is now
+  a constant that never moves (sysreg values, the commpage offset, helper op words);
+  `HV_TC_POOL_EXEC_KEY` is `hv_exec_key` of a target page and the recording run's host addend, not
+  an address that slides -- its check misses after a slide and the exit takes its slow path; host
+  pointers keep their kinds and are rebuilt from this boot's mappings. The old rule moved any
+  value within 4 GiB of the anchor, which cannot say whether a value is an address at all. The
+  emitter's `pptr` bitmap is now a per-entry `pkind` array (`core/translate.c`,
+  `core/trans_cache.h`).
+- Cross-boot replay is turned back on everywhere: `use_plan` no longer refuses a plan with a
+  literal, the spill answers and promotes records from another boot's anchor at the invariant
+  address, and the anchor line says the arena's plans are replayed at this boot's addresses. The
+  lookup is unchanged: space 1 (entries with an anchor) is probed by `va - anchor`, the bytes'
+  hash still decides, and a plan whose block slid by some other amount is simply not found
+  (`core/translate.c`, `core/trans_cache.c`, `core/trans_cache.h`). `HV_TRANS_CACHE_VERSION` 12 and
+  `henge-trans-12`.
+- Tests: `tests/test_trans_cache.c` checks the new kinds and that a ring record appended under one
+  anchor is answered under another and keeps its own anchor for placement (and is refused at the
+  recording boot's raw VA in the invariant space); `tests/test_jit.c` gains
+  `test_cross_slide_replay` -- the `condbr` program is copied to another page-aligned address with
+  the original's bytes cleared, the machine's anchor is moved by that slide after a flush, and the
+  copy must still give the native run's answer from replayed plans (`cache_replays` > 0). That test
+  fails on the old stub data: the dispatcher would be sent to the cleared original.
+
+### The typing loupe shows the screen as it is instead of blending frames
+- Every new frame in the loupe above the keyboard was applied under an animation, so the
+  `Image` crossfaded the previous picture into the new one — at the loupe's 30 fps tick that
+  smeared consecutive guest frames into a blend instead of showing what is on the screen.
+  Only the loupe's first picture still rides its own transition in; later frames swap plain
+  (`ios/Henge/SessionView.swift`).
+
+### The surface pool keeps a video surface whole, so a decode target's frame costs no allocation, no remap storm and no new IOSurface
+- The log of 2026-12-23 (iPad Pro M4, Sequoia guest) has the wallpaper's video composited with
+  the video decoder off, and its numbers say where the time went: `surface setup 0.52 s in 23
+  (remaps 14367, pooled 0, deferred 0)` — 625 `vm_remap` calls and a fresh 27 MB allocation,
+  host IOSurface and Metal textures for every frame, because the guest's VideoToolbox makes a
+  new decode surface each frame and the pool refused to keep one: `parkSurface` turned a planar
+  surface away (`s->iosurface || s->planar_desc`), and the take was gated `planes < 2`, so every
+  frame paid the whole setup again, on the worker that also encodes the guest's draws — with
+  `GPU frames/10s 5` in the same window.
+- The pool keeps a planar surface now: its buffer, its page list and — with them — its host
+  IOSurface and the per-plane hashes that say what that IOSurface holds (`HvSurfacePoolEntry`
+  carries the IOSurface and the hashes; `parkSurface` takes a planar one whose IOSurface is this
+  mapping's alone, which `hv_pvg_metal_unmap` has just taken the table entry away from; a shared
+  one is still let go whole). The take is by shape, and the caller compares the taken page list
+  with its own: the same list needs no remap at all, a different one is remapped to these pages,
+  and either way the allocation, the IOSurface and its textures are the take's to skip. An
+  adopted IOSurface is registered under the new surface's key with its hashes, as `newIOSurface`
+  registers one it made, so the first sync copies the planes that changed — a frame the guest
+  wrote that hashes the same as what the IOSurface holds is that same picture, and skipping it
+  is right. `HV_PVG_SURFACE_POOL` keeps its switch; its byte bound is 192 MB, and its six
+  entries hold six 4K x420 decode targets beside the plain ones.
+- What this does not fix is the device-off software decode itself (two of the guest's three
+  vCPUs) or the compositor's own 4K render surfaces; and when the guest hands each frame a
+  different page list, the remaps of a taken buffer remain — the take still skips the allocation,
+  the IOSurface and the textures. The next log is the measurement: `pooled` above 0 in a video
+  stretch, `surface setup` near its plain-surface cost, and the remap count per frame 0 where
+  the page list repeats.
+- Verified on the build Mac: `build/test_devices` compiles and reports 550 checks, 0 failures,
+  and `make ios-sim-lib` compiles `devices/pvg_metal.m` clean. Not booted in a guest.
+
+### The install steps' wheel turns again, through its fast, slow and back cycle
+- The wheel in each step's row never moved: its angle was computed from the timeline
+  frame's own date against now — always zero — so it stood at one angle forever. It is
+  measured from a clock that advances now, and the cycle's speeds were rebuilt to turn
+  exactly what its comment promised: a turn and a half fast, half a turn slow, two turns
+  to the four-second period, so the seam where one loop hands to the next is invisible —
+  the old speeds turned 617° to the period and jumped 103° backwards at every seam
+  (`ios/Henge/InstallView.swift`).
+
+### The Start button recolours with the swap's flight instead of snapping
+- Swapping Macs gave the Start button its new accent in one frame while the tab pill eased
+  through the change. `DeskButtonStyle` now runs changes to its `accent` and `accentLight` on
+  `DeskMotion.switchFly`, the same curve the tab pill uses, so the button's fill and label travel
+  with the flight (`ios/Henge/Theme.swift`).
+
+### The Details page's backdrop is a live material, and Guest Tools can be reinstalled from it
+- The Details page blurred a saved snapshot of the Mac taken when the page opened, so the blur
+  behind the page rarely changed. It is now the live session through the system's thin material,
+  layered twice for a wider blur and under a darker wash (`ios/Henge/SessionView.swift`).
+- The Helper card gains a Reinstall Guest Tools button while Guest Tools is running and current:
+  it runs the same set up command, keeping the shared folder, clipboard and native touch
+  (`ios/Henge/SessionView.swift`).
+
+### Engine tuning descriptions say only what the knob does, without the off-state explanations
+- Removed the clauses describing what happens when a switch is off (sleep-wait's spin-and-yield
+  aside, the video decoder's software fallback, its log's silence, and tiles' software fallback),
+  so each description states the feature and its effect alone (`ios/Henge/EngineTuning.swift`).
+
+### Cross-slide replay is suspended: the exec fileset and the kernelcache slide independently
+
+- Warm boots hung or panicked seconds in, every time, and deleting the cache bought exactly one
+  good run. The shared file (the entry above) was one cause; the logs of 2026-12-23 showed warm
+  boots of a single guest failing too, with real replay counts, and their early traps sit at a
+  fixed offset from each boot's own anchor -- a deterministic guest panic, not a stale jump to a
+  random address. The rebase's premise was the flaw.
+- The anchor is the verified vmm-present handler, which lives in the kernel's executable fileset.
+  That fileset and the rest of the kernelcache do not slide as one piece: over the four macOS 27
+  boots of that log the anchor's offset from the kernel's own base wanders ~17 MB (all four are
+  the same handler, each ending `0b4`), and the Sonoma paniclog of the same day names
+  `Kernel slide 0x21c38000` beside `Kernel text exec slide 0x229a8000`. A plan's branch targets
+  are exec addresses, which the anchor's delta moves rightly -- but its literal-pool values are
+  mostly data addresses in the kernelcache, which slid by another amount, and replaying them
+  wrote stale pointers.
+- Telling the two kinds of address apart needs to know what each literal names, which the plan
+  does not carry, and the value cannot say it: the two regions sit numerically next to each
+  other and their jitter overlaps. So a plan recorded under another boot's anchor is decoded
+  again instead of replayed (`use_plan`, `core/translate.c`), a spill record from another boot's
+  anchor is not answered and not promoted (`core/trans_cache.c`), and the anchor line now says
+  the arena's plans are answered only under this boot's own. The invariant keys and the anchor
+  field stay: a future design that knows what each literal names can turn the replay back on
+  without a format change. Warm boots lose the replays -- they translate again, as before the
+  rebase landed -- and are correct. Same-boot replay is untouched: this boot's plans, and the
+  spill keeping what making room drops, replay as they were recorded, under the boot's own two
+  slides.
+- `tests/test_trans_cache.c` now checks the new rule: a record appended under one boot's anchor
+  is not answered in another's ring, and the same boot's own anchor answers it.
+- One piece of the replay survives, the part that cannot be wrong: a plan whose pool holds only
+  host pointers -- the emitter marked where it put them -- still replays across boots. Its
+  pointers are rebuilt from this boot's own mappings (that path never moved them by the slide),
+  and its branch targets are exec addresses, which the anchor's delta moves rightly. A plan that
+  materializes a guest literal is decoded again, because the literal cannot say whether it names
+  exec or data. A warm boot keeps the replays of blocks that carry no materialized address; the
+  rest cost one translation, as before the rebase landed.
+
+### The cache belongs to one guest, and stays that way
+
+- Two Macs ran one translation-cache file. `EngineTuning.apply` sets the app's environment for
+  every Mac start, but the environment outlives a boot in this one long-lived process, and it
+  never unset `HV_TRANS_CACHE`: the first Mac started kept it, and every Mac started after it --
+  `setTransCache` sees the variable set and stops -- booted on the first one's file. A Mac17,13
+  (macOS 27) and a Mac14,2 (Sonoma) then both ran `Documents/caches/60ED7E8A-….cache`
+  (`ios/Henge/EngineTuning.swift`).
+- The guest's plans are guarded per block by the bytes' hash, so sharing looked safe -- it is
+  not. Two macOS kernels are linked at the same fixed virtual addresses, and the content lookup
+  matches only the bytes, not the physical page: a byte-identical block in the Sonoma kernel was
+  answered with a plan the macOS 27 kernel was translated from, and placed with the slide the
+  two kernels' anchors happen to differ by -- a value that means nothing between two different
+  kernels. The guest fetched abort at the other kernel's text on password entry
+  (`pc 0xfffffe0022da985c`, just under the macOS 27 boot's anchor `fffffe0022db30b4`).
+- The rebase itself (the anchor protocol) checked out under this: a plan recorded under no
+  anchor is keyed by its raw VA and answered only by a boot whose addresses are the same, so
+  within one guest no boot can replay another slide's words. The whole failure was the shared
+  file.
+- So the file is refused whole when it is not this guest's: the app now tags every boot with
+  the Mac's own id (`HV_GUEST_CACHE_ID`, EngineTuning.setTransCache), and the cache's
+  whole-file fingerprint takes the tag (`core/machine.c` trans_cache_fingerprint). A file
+  another guest wrote -- at this Mac's path by the bug above, or a shared path by choice --
+  reads back as "is from another build, another set of engine settings or another guest", and
+  this boot translates everything once instead of answering any of its plans. `apply` also
+  unsets the cache path and the tag when no typed line claims them, so the last Mac started no
+  longer owns the next one's boot.
+- The one-time adoption of the old shared `tmp.cache` keeps working, and stays as it was: the
+  Mac whose boot runs first takes the file, and every other Mac's boots refuse it (warmer for
+  one guest, never wrong for another).
+
+### A plan from another boot is answered at this boot's addresses: the file works across the guest's slide
+
+- The cache's replay side had one flaw that no amount of correct recording could fix, and the
+  last three boots' logs named it: the guest slides its kernel image a new offset every boot (five
+  boots read virtual bases `fffffe0010a04000` through `fffffe002aa04000` over the one physical
+  base `70a04000`), while every entry is keyed on the bare VA and its plan's words name the
+  recording boot's addresses. A loaded file could only ever be answered by a boot whose image sat
+  where its own had -- 355,593 loaded plans became 811 and 61,404 ring replays. The arena, the
+  spill, the ring and the recording were checked against it first and are not the flaw: the gate,
+  the half-full rule, the turn-overs and the cold budget all behave as written (the boot that read
+  `spill wrote 0` is the gate's half-full rule turning recording back into the arena after its
+  turn-overs dropped the arena under half).
+- An entry now carries the text anchor of the boot that recorded it (the verified vmm-present
+  handler, which `host/legacy_vmm.c` finds once every boot and the machine keeps as
+  `text_anchor`); the lookup index and the spill's directory publish keys in the invariant -- the
+  VA less that anchor, the same value every boot computes for the same block -- and a lookup
+  probes both spaces, this boot's own and the invariant's. Placement (`use_plan`) moves a plan's
+  guest addresses by the difference between the two boots' anchors: the chainable exits' targets
+  (a branch destination is in the slid image by construction), and the literal-pool values inside
+  the slid image -- within `HV_TRANS_SLIDE_WINDOW`, 4 GiB of the recorded anchor. The image is one
+  linked piece and slides as one, so every symbol address in it moves the same way, and a
+  translated block's words can only name those as immediates: a runtime address (a zone
+  allocation, the boot's mappings, observed a hundred gigabytes away) and a small constant are
+  outside the window and are placed as written. The bytes' hash still decides, as it did: a plan
+  whose page is not what it was made from is refused block by block.
+- The spill record carries its own anchor too (`HV_TRANS_SPILL_VERSION` 4, the sum moving with
+  it), so a ring that keeps records of several boots answers each in the space of the boot that
+  appended it. The file's entry record carries the anchor (`HV_TRANS_CACHE_VERSION` 11, record
+  byte 40), and a version 10 file is refused and made again -- its entries cannot be rebased.
+  `hv_trans_cache_set_anchor` logs the boot's anchor once, when the arena holds plans.
+- Verified on the build Mac (arm64, Apple clang 21): `tests/test_trans_cache.c` gains the
+  cross-slide case -- a plan recorded under anchor A dumps, loads into a cache whose anchor is B,
+  is answered by `find_key` and `find_content` at B's addresses and refused at A's; the ring
+  reopens across the slide and its record's own anchor comes back for promoting; the
+  slide-window helper is checked in and out of the image -- and reports `trans_cache: 0
+  failures`; `test_jit`, `test_mmu`, `test_exc`, `test_shutdown` and `test_mem` pass. Not booted
+  in a guest here: the next cache-on log should read the `this boot's text anchor is` line, and
+  the loaded file's replay counts should stop reading in the hundreds.
+
+### The interface's descriptions say what a feature does and how it applies, nothing else
+- The descriptions across Settings, Engine settings and the Mac's own settings dropped
+  what a description does not need: the defaults a choice starts on ("Off by default",
+  the code cache's picked size, the engine's own default for the CPU threads' class),
+  the research a change came out of (the boot that panics without the process-switch
+  skip, the timings and rates around it, the walk-check's register names, the
+  "3 is quickest" advice under the CPU stepper), and the personal voice ("when you
+  leave Henge", "allowing you", "your device's", "for you") — each now says only what
+  the feature does, what it costs, and when a change applies
+  (`ios/Henge/SettingsView.swift`, `ios/Henge/EngineTuning.swift`,
+  `ios/Henge/MacSettingsView.swift`).
+- Engine settings' own page loses the note under its Reset card — the apply-on-start
+  and env-file rules were its only work — and its knobs' details are of the same shape
+  now: the loop-exit hoist's exit-test aside, the eviction's "the drain frees them",
+  the video decoder's device ID and its retry lore, its log's itemisation, the tile
+  session's protocol names, and the "and measuring" in the Host section's title
+  (`ios/Henge/EngineTuning.swift`, `ios/Henge/EngineSettingsView.swift`).
+
+### The Details page's backdrop is the booted Mac, and its cards read a little of it
+- The backdrop was the saved preview picture, and early in a session that still held what
+  the Home hero carries — the picture the start's zoom flew in and that should have
+  disappeared at the zoom's end: the preview file is saved a minute at a time. Opening the
+  page captures the guest framebuffer as it is now (`MacPreview.saveNow`, off the main
+  thread as the shutdown's own capture is) and reads that, so the blur is the booted Mac's
+  content (`ios/Henge/SessionView.swift`).
+- The page's cards take a little transparency over it (`Desk.card` at 85%, through the new
+  `deskCardFill` environment in `ios/Henge/Theme.swift`): opaque grey cards left the blur
+  to the margins alone. Every other page's cards keep the opaque fill — only this page
+  sets the environment.
+
+### The frame path releases the surfaces it borrows, answers a synchronous frame after its emit, and bounds its Dbuf wait
+- The log of 2026-12-23 (iPad Pro M4, Sequoia 15.6.1 guest) has the wallpaper's 4K HEVC video
+  session decoding 198 frames over 158 s, every one `the picture is written into the guest's
+  surface` with the stale notification behind it -- and the compositor never sampling one of
+  them: pvg-metal made no 3840x2160 surface in that session (all 15 in the log are the device-
+  off session that follows). The guest lent a brand-new IOSurface for every frame (mapping ids
+  356 to past 623), `phys` crept to 5.0 GiB, and from 340 s the display collapsed to `GPU
+  frames/10s 1` while the decode kept its pace: the user forced the Mac off twice that day.
+- What the reference host (reims-vgpu's `paravirt` decoder) does that this device did not:
+  it lets the lent surface go with `rels` once the frame's `Demt` is out -- the guest's kext
+  holds each surface it lends until the host lets go of it, so a surface never released is one
+  the guest's buffer pool never sees again. This device never sent `rels`: its own comment said
+  the identifier was not on the wire, but the `subs` atom of the guest's answer names it, and
+  the `rels` builder existed unused. It is sent now, after the emit (and after the `Dfub` on a
+  failure), for frames and for tiles alike.
+- It answers a synchronous frame (no `kVTDecodeFrame_EnableAsynchronousDecompression` in its
+  `,dfl`) only once the frame is emitted, so the guest's VideoToolbox sees the decoded frame
+  before its decode call returns; this device answered at once, which a tile's path shows is
+  the wrong order (a tile's emit goes before its reply, and tiles display). The answer is
+  built at the `dfrm` and sent after the frame's `Demt` or its failure; an asynchronous frame
+  is answered at once as before. The status slot is unchanged.
+- It bounds the `Dbuf` wait at 1100 ms (its `BUFFER_REPLY_WAIT`): a frame whose buffer never
+  comes fails (`Demt` with `kVTParameterErr`, no buffer) instead of waiting, checked at each
+  queue notification (there is no timer thread), and an answer that arrives then is a buffer no
+  frame takes -- named unused (`Dfub`), its surface let go of. An unknown message is answered
+  `kVTUnimplementedErr` rather than with silence, which left the guest's wait for a reply
+  timing out.
+- `HV_VTDEC_DBUF_WAIT_MS` (1100) is the wait; the session carries the held-back answer (128
+  bytes), the lent surface's id and the `Dbuf`'s timestamp. `tests/test_vtdec.c`'s
+  `check_release_timeout` covers the release, the timeout, the late answer and the unknown
+  message, and `check_frame`'s synchronous frames now expect the held-back answer after the
+  emit. Verified on the build Mac: `build/test_vtdec` and `build/test_devices` report 0
+  failures, `make ios-sim-lib` compiles the device for the app. Not booted in a guest: the
+  next Sequoia log is the measurement -- `rels` after every `Demt`, the wallpaper's video
+  either composited or the log saying where the loop still breaks.
+
+### The Details page carries the JIT status screen's look itself, and loses its Apple Account card
+- The page's backdrop was the live session blurred by 40 — the blur the root gives its
+  page under `JITStatusOverlay` — and read as pitch black: a Metal layer drops out of the
+  blur's rasterization, so the blurred subtree was the session's black base and nothing
+  else. The page carries its own backdrop now (`ios/Henge/SessionView.swift`): the Mac's
+  last saved picture, read when the page opens, blurred by the same 40, under the same
+  wash — read through it the way the blurred page is behind the status overlay — and the
+  session behind keeps its sharpness (nothing blurs for the page any more).
+- The Apple Account compatibility card is gone from the Helper section: the identity's
+  state is a build detail the page's own sections say better.
+
+### The Debugger trap is named and searched for panic text on the translated path too
+
+- The trap word XNU's `Debugger()` executes (`0xe7ffdeff`) was only recognized on the interpreter's
+  exception path (`core/exception.c`'s `hv_exception_insn`). The translated path reaches the same
+  word as an undef op — the translator made `HV_OP_UNDEF` of it and the word travelled in the op —
+  so the boot's `undefined: pc ... insn e7ffdeff` dumps printed from `hv_raise_undef` alone: no
+  `guest ran XNU's debugger trap` line, no panic-text scan of the first GiB, no walk-cache or AES
+  dump, and the give-up counter that stops a panic which cannot finish after 64 repeats never
+  counted. The boot of 2026-12-23 (build `386931024bdb`) shows the shape: one trap at `pc
+  fffffe0015e5ade0` about 3 s after the touch companion was killed by signal 15 and restarted, the
+  full `undefined:` dump, and none of the trap's own reporting. Dispatch now hands every undef
+  op's word to `hv_guest_debugger_trap` (the file-static `guest_debugger_trap`, exported through
+  `core/exception.h`), so the interpreter's path and the translated path both name the trap, both
+  scan for the panic text, and both count toward the give-up (`core/dispatch.c`,
+  `core/exception.c`).
+- A test runs `.word 0xe7ffdeff` through the JIT (`tests/exc_programs.S`, `tests/test_exc.c`) and
+  checks the guest's vector answers it as it answers any undefined instruction: ESR EC 0 unknown,
+  ELR at the trap word, one exception taken, and the program carries on.
+
+### The packing pass is a knob: a plan no run fits is not recorded instead of three seconds under the lock
+
+- The one stall the free-map arena left behind is the packing pass. The boot of 2026-12-22 (build
+  `0929f69c968d`, cache on, spill 2048) reads `trans cache: packed a scattered arena in 3067 ms
+  (192352 entries, 111.1 MB held)` once, with 25 and 27 ms twice after: the pass moves the whole
+  live arena under the cache's lock, and on a device it moves it by faulting, the way the old
+  turn-over's `move 8743 ms` did. What asked for it was the first take's 128 KB search window
+  happening to sit between runs: 111 MB of the 256 was free in plan-sized holes, and the window
+  missed one. The retry that follows a turn-over now looks over the whole free map before anything
+  is asked to move, so a run the window skipped is placed for a few hundred microseconds instead of
+  a pass over 111 MB (`core/trans_cache.c`, `map_take`'s second window).
+- What is still left for the pass is the plan no run anywhere can hold, and that plan is not
+  recorded now: `HV_TRANS_CACHE_PACK` (off unless asked, `1` or `on` restores the pass) gates
+  `compact_locked`, and without it the failing plan costs only the re-translation its block pays
+  the next time it runs. The pass kept its log line and its shape (lowest source up, entries in
+  place) for the boot that turns it on.
+- Verified on the build Mac: `tests/test_trans_cache.c` gains the case — every other plan marked as
+  come-back so the turn-over leaves single-plan holes, a 4 KB plan that no run anywhere fits, add
+  refuses it with the knob unset and packs it into place with the knob set, its words read back —
+  and reports 0 failures. Not booted in a guest here: the next cache-on log should read no
+  `packed a scattered arena` line at all, and the turn-over lines should be the only cache cost
+  left.
+
+### A turn-over no longer moves the arena, which was the engine's longest stall
+- The log of 2026-12-23 (iPad Pro M4) has eight turn-overs of `1175` to `8746 ms`, every one of them
+  `move` (`making room took 8746 ms (dropped 96835 plans, 0 to the ring, moved 192.0 MB, 291496
+  entries; pick 0 ms, ring 0 ms, move 8743 ms, index 2 ms)`), 29.6 s of a 617 s session spent with
+  the guest stopped. The perf window that held one of them reads `blocks/s 0`, `GPU frames/10s 0`,
+  `display swaps/10s 0` and `process CPU ms` up by 1120 in 10.16 s: nine vCPUs parked on the cache's
+  lock while the thread that held it faulted through pages the memory compressor had taken (that
+  log's `phys` 5220 MiB against `resident` 3816 MiB), not a copy at 22 MB/s. The same 192 MB took
+  under 100 ms earlier in that session, when the process was small: the bytes never changed.
+- Making room now frees the bytes of the plans it drops and moves nothing. The arena carries a free
+  map, one bit per eight bytes (`free_map`, `HV_TC_UNIT` in `core/trans_cache.c`, `core/trans_cache.h`),
+  set for the bytes a dropped plan leaves and cleared when a plan takes them, so a hole's neighbours
+  joining it is what a set bit already says -- no sorted run list, no merge, no `qsort` per turn-over.
+  The in-place compaction, the run detection that fed it and its out-of-order `qsort` path are gone;
+  what is left of that code is `compact_locked`, the packing pass that runs only when the free bytes
+  are there but no run of them is the size of the plan that wants one, and it says so in the log
+  (`packed a scattered arena in N ms`) because it is the one thing left that moves a plan.
+- It frees half the arena per turn-over instead of a quarter (`make_room_locked`). The quarter was
+  the price of the compaction -- three quarters then had to be moved down -- and a drop is a run of
+  bits now, so the fraction only decides how often a turn-over happens: half of the retention window
+  for half the turn-overs. It is one number if a log says the window matters more.
+- `arena_live` is what the plans hold, and it is what "half full" means now: the recording gate
+  (`core/translate.c`, `record_plan`) and the megabytes in the stats and save lines read it, because
+  with holes in the arena the high-water mark `arena_len` says nothing about how much is worth
+  defending. A dump copies the plans it holds rather than the whole arena (`hv_trans_cache_dump`),
+  so a save no longer copies the holes; the copied blob's own offset is what a plan's `plan_off`
+  carries until the file's order is laid over it.
+- Verified on the build Mac (arm64, Apple clang 21): `tests/test_trans_cache.c` reports
+  `trans_cache: 0 failures` with no `packed a scattered arena` line anywhere in it, the other test
+  binaries that link the engine (`test_mmu`, `test_exc`, `test_shutdown`, `test_jit`, `test_mem`)
+  pass, and `make ios-sim-lib` compiles `core/trans_cache.c` and `core/translate.c` for the app.
+  Three bugs were found that way and fixed before this landed: the search for a run did not wrap
+  round the end of the map, it restarted a run at every word of the second pass instead of only at
+  the wrap, and the unit had to be eight bytes rather than sixteen -- a dump packs blobs at `align8`
+  offsets, so a sixteen-byte unit would have freed the last bytes of the plan before a loaded one.
+  Not booted in a guest here: what says this worked is the next log, where `making room took` should
+  be under 100 ms or absent and `freed` should be about half the arena.
+- Also fixed with it: two tests in `tests/test_trans_cache.c` filled the arena with a loop that
+  expected the fill to stop, which it no longer does now that the arena always takes another plan.
+  They stop at the plan that leaves less than one plan's room, which is the state they were written
+  against.
+
 ### The Touch Bar is a padded popup, and its touches land where they are made
 - The Touch Bar strip was drawn edge to edge over the keyboard with its height worked out from
   `full.width - 16`, while its picture was fitted into the full window width and a touch's x was
@@ -85,6 +726,26 @@ Every change keeps its original author in the git history.
   its checksum is refused by the scanner and shown anyway — the entries that still read, and
   `the bytes and the checksum disagree`.
 
+### The display's larger modes are kept apart from the selected size, so scaling fits
+- Picking any scaling denser than the default in macOS 27's Displays settings drew the
+  desktop past the device screen: only its top-left part showed and the rest ran off the
+  edges. The mode list had the selected size first and More Space's 6/5 and 3/2 modes
+  (2304x1296 and 2880x1620 for a 1920x1080 screen) after it, and the guest takes the
+  first mode as its screen's own: a mode larger than it is unexpected, and the guest
+  scaled the bigger frame off the smaller preset. Reordering the ladder to descend from
+  3/2 made the first mode the largest, but that put the guest's boot mode (and its
+  pointer's grid) on 3/2: the pointer broke and the larger-text modes did not scale.
+- The selected size is first again — the guest boots in it, its pointer grid and
+  default scaling match the app — and the larger modes are kept apart from it: the
+  ladder runs the selected size, then the smaller modes (2/3, 1/2), then the larger
+  modes (6/5) with the largest (3/2) offered last as its own max
+  (`devices/pvg_lite.c`). The old driver still reads the selected size alone, and the
+  panel's physical size (mm) is still the selected size's, so the density macOS works
+  out and its HiDPI options stay the ones the app chose. `tests/test_pvg_mapper.c`
+  checks the five modes: the selected size first, 2/3 and 1/2 next, 6/5 and the
+  largest 3/2 last. The next boot's Displays settings should list the three scaled
+  options again, each fitting the device.
+
 ### Native touch: a lag no longer ends the session, and a re-agreement does not replug the touchscreen
 - The ready session lived on three seconds of the companion's reports: Henge's own busy
   moments — a menu, a laggy frame — stalled the transport past it, the session was torn
@@ -133,6 +794,29 @@ Every change keeps its original author in the git history.
   unavailable; lifecycle test cannot run", the build Mac refuses the guest RAM footprint, as before this
   change). Not booted in a guest: the next macOS 15 log is the measurement — those `pass loads ref` lines should
   now read `; loading zeros`, and the menu-bar/notch garbage should be gone.
+
+### A decoded picture tells the host copy of its surface that it is stale, so a still wallpaper's tile is not green
+- The log of the user's own iPad (`0.3.5 (101) 78bc7ef`, Sequoia guest) has the video decoder sound — `vtdec: end`
+  reads 220 frames decoded, 0 failed to decode — and every still wallpaper's tile going in: `decoded a 1024x1024
+  tile ('420f')` with 8931 of 10382 sampled luma samples lit, `the picture is written into the guest's surface`.
+  What those tiles land in is a two-plane surface, which Metal makes over an IOSurface only, so the host keeps a
+  copy of the guest's planes (`surface N: format 540 on plane 0 cannot sit on its pages; host copy`). That copy was
+  left to `sync_iosurface` at the next draw that lists the surface, and the draw is throttled
+  (`HV_PVG_PAGE_CHECK_MS`, 16 in this log): a tile decoded into its surface and drawn once inside that interval was
+  sampled with its planes still zero, and a zero YCbCr plane is green (Y, Cb, Cr all 0 is (0, 135, 0)).
+- The decoder writes the picture into the surface's guest pages itself (`devices/vtdec.c`'s `lent_write`), so it is
+  the one that knows the copy is stale. `HvVtdecLent` gains `wrote`, called once the picture is entirely in
+  (`devices/vtdec_wire.c`'s `hv_vtdec_write_lent`, after `close`), and `devices/vtdec.c` answers it with
+  `hv_pvg_lite_surface_written`: `hv_pvg_metal_surface_written` makes the copy on the worker then and there, in the
+  order the guest learns the picture is there, so it is over before the draw that follows. The per-plane hashes
+  stay the gate, so only the planes the decoder wrote go over and a plane the GPU drew into is left alone.
+- Where there is nothing to tell, nothing happens: no Metal side, or a surface the host has not made a copy for yet
+  (that one is built from its pages as it always was, so it already holds the picture).
+- Verified on the build Mac: `build/vtdec.o`, `build/vtdec_wire.o`, `build/pvg_lite.o` and `build/pvg_metal.o` compile
+  clean (the three `-Wshadow-ivar` warnings on `base` pre-existing), `build/ios-sim/devices/` likewise,
+  `build/test_vtdec` passes (`all pass`, its new check reading `f.told == 1 && f.wrote_id == 12`) and
+  `build/test_devices` reports 550 checks, 0 failures. Not booted in a guest: the next Sequoia log is the
+  measurement — the still wallpapers should show their colours, and `HV_PVG_PAGE_CHECK_MS` no longer decides it.
 
 ### A multi-plane surface's plane goes into its host IOSurface by the GPU, not by the CPU
 - The formats the wallpaper and video use are the two-plane Metal ones (542 `RGB8_444_2P` on the

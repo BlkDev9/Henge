@@ -76,7 +76,7 @@ enum EngineTuning {
                  detail: "Builds constants in registers instead of loading them from the literal pool.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_HOIST_CHECK", title: "Hoist the loop's exit check",
-                 detail: "A loop's conditional branch back tests the exit request in the hot part instead of its exit check, so chaining takes the guest's branch straight to the target block: one taken branch an iteration instead of two. Its exit still tests the request itself, so a pending interrupt or flush leaves the block as it should.",
+                 detail: "A loop's conditional branch back tests the exit request in the hot part, so chaining takes the guest's branch straight to the target block: one taken branch an iteration instead of two.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
@@ -87,14 +87,14 @@ enum EngineTuning {
                  detail: "A TLB miss asks a per-CPU cache of the page-table walks it already did, instead of walking the guest's tables again.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WALK_LOG", title: "Let a remote flush skip other pages' walks",
-                 detail: "A remote TLB flush whose walk was under way only for another page is let through instead of waiting for that CPU. Off, every such flush waits for the walking CPU, which costs a CPU's time during a login's switch storm.",
+                 detail: "A remote TLB flush whose walk was under way only for another page is let through instead of waiting for that CPU.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_WC_CHECK", title: "Check page-table walks against the tables",
-                 detail: "Every walk the cache answers is also walked for real: a hit whose cached answer the tables no longer give is logged with its va, the cached pa and the walk's pa, and TTBR0/TTBR1. Slow: for a run that has to name a stale walk.",
+                 detail: "Every walk the cache answers is also walked for real, and a hit whose cached answer the tables no longer give is logged with its addresses. Slow; for finding a stale walk.",
                  on: "1", off: "0", defaultOn: false),
-            Knob(name: "HV_SYNC_WAIT", title: "Wait for TLBI acknowledgements",
-                 detail: "The flushing CPU waits for the others to acknowledge its TLBI instead of carrying on while they catch up.",
-                 on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_SYNC_WAIT", title: "Sleep while waiting for TLBI acknowledgements",
+                 detail: "A CPU waiting for another's TLBI acknowledgement sleeps after a short spin, so the host core it gives up is the waited-on CPU's to take.",
+                 on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_RANGE_DROP", title: "Drop remote entries as a range",
                  detail: "Drops remote TLB entries as one range of up to 256 pages instead of one call per page.",
                  on: "256", off: "0", defaultOn: true),
@@ -105,7 +105,7 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's branch-cache targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "xnu sends a local TLBI VMALLE1 within about 20 us of a process switch, about 800 times a second; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. One in 128 is checked against the page tables first, and the flush is done when any entry it kept is out of date. On: a macOS 27 boot panics in the guest when every one of those flushes is executed, and reaches the desktop with the checked skip.",
+                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date.",
                  on: "2", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
@@ -115,7 +115,7 @@ enum EngineTuning {
                  detail: "A block dropped by a write is reused while its guest bytes still match, instead of being translated again.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_EVICT_OWN", title: "Skip chains that die with their segment",
-                 detail: "Leaves the chains whose site is in the segment being dropped; the drain frees them.",
+                 detail: "Leaves the chains whose site is in the segment being dropped.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SMC_FINE", title: "Keep code on a page whose data changed",
                  detail: "Drops a page only when the write landed on instructions, or after 2048 such writes.",
@@ -166,7 +166,7 @@ enum EngineTuning {
                  detail: "Runs the CPU threads at the background class after a few seconds without input while the guest is lightly loaded: cooler, and slower to start the next work. HV_EFFICIENCY_HOLD_MS and _UP/_DOWN tune it.",
                  on: "background", off: "off", defaultOn: false),
         ]),
-        KnobSection(title: "Host and measuring", symbol: "network", knobs: [
+        KnobSection(title: "Host", symbol: "network", knobs: [
             Knob(name: "HV_DNS_PROXY", title: "Answer DNS through the host",
                  detail: "The guest's resolver asks the host's, which knows what the NAT answered.",
                  on: "1", off: "0", defaultOn: true),
@@ -175,7 +175,7 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: false),
         ], choices: [
             Choice(name: "HV_QOS", title: "The Mac's CPU threads' class",
-                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets it park one on an efficiency core when there are more Mac CPUs than the device has. The engine's iOS default is user interactive; Documents/henge-env.txt still wins.",
+                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets iOS park one on an efficiency core when there are more Mac CPUs than the device has.",
                    defaultValue: "ui",
                    options: [
                        Choice.Option(label: "User interactive", value: "ui"),
@@ -185,16 +185,16 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Video", symbol: "video", knobs: [
             Knob(name: "HV_VTDEC", title: "Present the video decoder device",
-                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to (106b:1a03) and answers its protocol: the driver's asks are answered the truth, so its driver stops retrying every ask in a loop, and its decoder sessions decode with the host's hardware decoder. Off, the Mac keeps decoding in software.",
+                 detail: "Presents the PCI device the guest's VideoToolboxParavirtualization driver binds to, and answers its protocol, so its decoder sessions decode with the host's hardware decoder.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_VTDEC_LOG", title: "Log the video decoder device",
-                 detail: "With Present the video decoder device: logs the first 1000 lines of the driver's every read and write of the decoder device's registers, every queue notification, each message with its parameters and the status it was answered, and whether a reply reached the driver. Off, the device stays quiet.",
+                 detail: "With Present the video decoder device: logs the driver's reads and writes of the decoder device's registers, its messages and their answers, capped at the first 1000 lines.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_VTDEC_TRACE", title: "Trace the video decoder device",
-                 detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. It is what a run to finish the hardware decoder is read from, and it makes a long log.",
+                 detail: "With Present the video decoder device: logs all of it uncapped, with every parameter's bytes and each queue's state at every kick. Makes a long log.",
                  on: "1", off: "0", defaultOn: false),
             Knob(name: "HV_VTDEC_TILES", title: "Decode tiles (still wallpapers' HEIC grids)",
-                 detail: "With Present the video decoder device: a tile session (`dsts`) is accepted with Apple's measured tile requirements (`TDrs`) and its tiles (`dtil`) decode with the host's hardware decoder; off, `dsts` is refused (unimplemented) and the guest's VideoToolbox decodes the image in software. Research: the pictures stay on the host for now.",
+                 detail: "With Present the video decoder device: a still image's tile session decodes with the host's hardware decoder. The decoded tiles stay on the host for now.",
                  on: "1", off: "0", defaultOn: true),
         ]),
     ]
@@ -260,7 +260,10 @@ enum EngineTuning {
         // Translated code kept between boots (docs/trans-cache.md) is set per Mac, by
         // setTransCache(for:) before each Mac starts (SessionView.run and the installer):
         // one shared file would make two guests' plans evict each other. apply() leaves
-        // HV_TRANS_CACHE alone, so the typed lines and henge-env.txt keep the last word here too.
+        // HV_TRANS_CACHE alone when the typed lines or henge-env.txt claim it, so they keep
+        // the last word here too -- and clears it when they do not, because this process's
+        // environment outlives a boot: without the unset, the last Mac started owns every
+        // Mac started after it (setTransCache would see the variable set and stop).
         let extra = lines(d.string(forKey: extraKey) ?? "", docs: docs)
         for (k, v) in extra { env[k] = v }
         for k in extraApplied where extra[k] == nil { unsetenv(k) } /* before the loop below sets what stays */
@@ -276,6 +279,11 @@ enum EngineTuning {
             // for this folder, whose absolute path changes when Henge is reinstalled.
             for (k, v) in lines(text, docs: docs) { env[k] = v }
         }
+        // The cache path and its guest tag (setTransCache) were set for the last Mac this process
+        // booted. A line above naming them still wins; when none does, they go, so the next Mac
+        // started is not the last one's guest.
+        if env["HV_TRANS_CACHE"] == nil { unsetenv("HV_TRANS_CACHE") }
+        if env["HV_GUEST_CACHE_ID"] == nil { unsetenv("HV_GUEST_CACHE_ID") }
         for (k, v) in env.sorted(by: { $0.key < $1.key }) {
             setenv(k, v, 1)
             HengeLog.log("tuning", "\(k)=\(v)")
@@ -300,16 +308,21 @@ enum EngineTuning {
     /// path). Two guests then keep their warm caches however often the other runs in between;
     /// before, the one shared `tmp.cache` made the last guest's plans evict the earlier one's.
     /// Called before each Mac starts (SessionView.run and the installer), after apply(), and only
-    /// when neither the typed lines nor henge-env.txt have claimed the variable.
+    /// sets the path when neither the typed lines nor henge-env.txt have claimed it. The guest tag
+    /// goes with the Mac whatever the path: the engine's whole-file fingerprint takes it, so a
+    /// cache file another guest wrote -- at this Mac's path by a bug, or a shared one by choice --
+    /// is refused whole instead of answered plan by plan.
     static func setTransCache(for id: UUID) {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        setenv("HV_GUEST_CACHE_ID", id.uuidString, 1)
         if getenv("HV_TRANS_CACHE") != nil { return } // the typed lines or the file already chose
         let dir = docs.appendingPathComponent("caches", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let path = dir.appendingPathComponent(id.uuidString + ".cache")
         // One-time adoption of the one shared cache the releases before per-machine ones wrote:
-        // the first Mac started takes it over. A plan is replayed only for the guest bytes it was
-        // made from, so another Mac's plans in here cost room, never correctness.
+        // the first Mac started takes it over. It is the Mac whose boot runs first, whose plans
+        // are all a later boot of another Mac would refuse with it (the fingerprint names the
+        // guest) -- wrong for warming the second Mac, right for correctness.
         let legacy = docs.appendingPathComponent("tmp.cache")
         if !FileManager.default.fileExists(atPath: path.path), FileManager.default.fileExists(atPath: legacy.path) {
             try? FileManager.default.moveItem(at: legacy, to: path)

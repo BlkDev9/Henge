@@ -725,7 +725,9 @@ static int cache_available;
 
 void hv_vm_trans_cache_save(void) {
     if (!machine_created) return;
-    const char *path = hv_trans_cache_dump_env();
+    /* The machine's own path, read at its init: the settings' unsetenv cannot pull
+       the environment out from under a save that is running. */
+    const char *path = m.trans_cache_path;
     if (!path) return;
     pthread_mutex_lock(&cache_save_mu);
     if (cache_available) hv_machine_trans_cache_save(&m, path);

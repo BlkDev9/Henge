@@ -24,9 +24,11 @@ void *hv_share_take_clipboard_items(size_t *n);
 char *hv_share_take_clipboard(void);
 /* Seconds since the helper in macOS was last heard from, or -1. */
 long hv_share_agent_seen(void);
-/* The helper's interface version, as its X-Henge-Agent header reports it: 2 streams the Mac's
-   Touch Bar and sends its log lines to Henge, 1 streams the bar only; 0 is a helper from before that
-   header (Guest Tools out of date). */
+/* The helper's interface version, as its X-Henge-Agent header reports it: 4 leaves the DFR
+   simulator alone on macOS 26 and later (the panel is the display, the simulator calls can
+   wedge the Touch Bar server), 3 starts the Touch Bar server, 2 streams the Mac's Touch Bar and
+   sends its log lines to Henge, 1 streams the bar only; 0 is a helper from before that header
+   (Guest Tools out of date). */
 int hv_share_agent_version(void);
 
 /* The device's status for the helper's menu: a JSON object, sent to it when it changes. */

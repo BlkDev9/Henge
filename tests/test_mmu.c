@@ -587,6 +587,109 @@ int main(void) {
         }
     }
 
+    /* The stash holds each slot once. A page refilled between switches names its
+       slot in the fill log again; the save replaces the entry it already has with
+       the fill that is live, instead of adding a copy. A log past its cap -- the
+       scan's case -- saves what the tables hold instead of nothing. A page-precise
+       stash drop (the range TLBI's pass) takes just its pages from a stashed
+       space, and hv_tlb_flush_va_asid takes none: its callers scope the stash. */
+    {
+        HvRam *ram = &m.ram[0];
+        uint64_t a = (13ull << 48) | PT_PA, b = (14ull << 48) | PT_PA;
+        hv_cpu_reset(&cpu, &m);
+        cpu.ttbr0_el1 = a;
+        const uint64_t v[3] = {0x120000000ull, 0x121000000ull, 0x122000000ull};
+        uint32_t code[3];
+        const uint64_t second = (uintptr_t)(ram->host + (5 << HV_TLB_PAGE_BITS)) - v[0];
+        for (int i = 0; i < 3; i++) {
+            code[i] = hv_tlb_code((v[i] >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            HvTlbEntry *e = &cpu.tlb[code[i]];
+            e->read_tag = e->write_tag = v[i] - HV_TLB_ADJ;
+            e->addend = (int64_t)((uintptr_t)(ram->host + ((i + 2) << HV_TLB_PAGE_BITS)) - v[i]);
+        }
+        cpu.user_fills[cpu.nuser_fills++] = code[0]; /* filled, then refilled: the log names it twice */
+        cpu.user_fills[cpu.nuser_fills++] = code[0];
+        cpu.tlb[code[0]].addend = (int64_t)second;
+        cpu.user_fills[cpu.nuser_fills++] = code[1];
+        cpu.user_fills[cpu.nuser_fills++] = code[2];
+        hv_tlb_switch_user(&cpu, a, b);
+        const HvTlbStash *st = NULL;
+        for (int i = 0; i < HV_STASHES; i++)
+            if (cpu.pc_state->stash[i].ttbr0 == a) st = &cpu.pc_state->stash[i];
+        checks++;
+        if (!st || st->n != 3)
+            printf("  FAIL a refilled slot took %s in the stash\n", !st ? "no stash" : "a second copy"), failures++;
+        else {
+            checks++;
+            if (st->ent[0].addend != (int64_t)second)
+                printf("  FAIL a refilled slot kept an older fill's mapping\n"), failures++;
+        }
+        cpu.ttbr0_el1 = a;
+        hv_tlb_switch_user(&cpu, b, a);
+        checks++;
+        if (cpu.tlb[code[0]].addend != (int64_t)second)
+            printf("  FAIL the restored slot is not the last fill\n"), failures++;
+        for (int i = 1; i < 3; i++) {
+            checks++;
+            if (cpu.tlb[code[i]].read_tag != v[i] - HV_TLB_ADJ)
+                printf("  FAIL page %d did not come back\n", i), failures++;
+        }
+        /* A log past its cap: the scan decides what is live, and saves it. */
+        hv_cpu_reset(&cpu, &m);
+        cpu.ttbr0_el1 = a;
+        for (int i = 0; i < 3; i++) {
+            HvTlbEntry *e = &cpu.tlb[code[i]];
+            e->read_tag = e->write_tag = v[i] - HV_TLB_ADJ;
+            e->addend = (int64_t)((uintptr_t)(ram->host + ((i + 2) << HV_TLB_PAGE_BITS)) - v[i]);
+        }
+        cpu.user_fills[0] = code[1];
+        cpu.nuser_fills = HV_USER_FILLS + 1; /* the overflow marker: the scan decides */
+        hv_tlb_switch_user(&cpu, a, b);
+        st = NULL;
+        for (int i = 0; i < HV_STASHES; i++)
+            if (cpu.pc_state->stash[i].ttbr0 == a) st = &cpu.pc_state->stash[i];
+        checks++;
+        if (!st || st->n != 3)
+            printf("  FAIL the scan's save %s\n", !st ? "found no stash" : "kept the wrong count"), failures++;
+        /* One page of the stashed space goes (the range's pass); a single page's
+           flush_va_asid takes none of it; the rest come back. */
+        hv_tlb_stash_drop_range(&cpu, v[1], 1, 13);
+        checks++;
+        if (!st || st->n != 3) printf("  FAIL the stash drop changed the count\n"), failures++;
+        else {
+            int gone = -1;
+            for (uint32_t j = 0; j < st->n; j++)
+                if (st->ent[j].read_tag == HV_TLB_INVALID && st->ent[j].write_tag == HV_TLB_INVALID &&
+                    st->ent[j].exec_tag == HV_TLB_INVALID)
+                    gone = (int)j;
+            checks++;
+            if (gone < 0 || st->slot[gone] != code[1])
+                printf("  FAIL the range's page did not go from the stash\n"), failures++;
+            checks++;
+            int kept = 0;
+            for (uint32_t j = 0; j < st->n; j++)
+                if ((int)j != gone && st->ent[j].read_tag != HV_TLB_INVALID) kept++;
+            if (kept != 2) printf("  FAIL the range's drop took %d other entries\n", 2 - kept), failures++;
+        }
+        hv_tlb_flush_va_asid(&cpu, v[2], 13);
+        checks++;
+        int still = 0;
+        for (uint32_t j = 0; j < st->n; j++)
+            if (st->ent[j].read_tag != HV_TLB_INVALID) still++;
+        if (still != 2) printf("  FAIL flush_va_asid took %d stash entries\n", 2 - still), failures++;
+        cpu.ttbr0_el1 = a;
+        hv_tlb_switch_user(&cpu, b, a);
+        checks++;
+        if (cpu.tlb[code[1]].read_tag != HV_TLB_INVALID)
+            printf("  FAIL the dropped page came back from the stash\n"), failures++;
+        for (int i = 0; i < 3; i++) {
+            if (i == 1) continue;
+            checks++;
+            if (cpu.tlb[code[i]].read_tag != v[i] - HV_TLB_ADJ)
+                printf("  FAIL page %d did not come back after the drop\n", i), failures++;
+        }
+    }
+
     /* The walk cache: a page walked twice answers from it, and answers what the walk did -- the
        same address, permissions worked out again for the EL and PAN of this caller, the same
        fault, and the same mapping size. A hit reads the leaf descriptor again and misses if it
