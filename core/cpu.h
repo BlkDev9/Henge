@@ -185,6 +185,13 @@ typedef struct HvCpu {
 #define HV_ASID_LOG 512
     uint16_t asid_log[HV_ASID_LOG];
     uint32_t nasid_log;
+    /* Where a TLB slot sits in the stash the switch is saving (1-based; 0: not in
+       this pass), so the stash holds each slot once: a slot refilled since the
+       last switch -- the fill log names it again -- replaces the entry the stash
+       already has, instead of adding a second copy. All zero between saves: the
+       save clears every code it set, right after its loop. Only the CPU's own
+       thread reads or writes it. */
+    uint16_t stash_ix[HV_TLB_SIZE * 4];
     /* Indirect-branch cache salts live in bits 63..48, which no user VA sets and
        every kernel VA has all ones in, so each salt value names a distinct set
        of tags. User salts are per ASID (asid_cid[ASID], 0 = none yet), so a

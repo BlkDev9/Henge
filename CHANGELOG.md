@@ -6,6 +6,85 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The stash loses only what a TLBI names, and holds each slot once
+
+- The refill storm's biggest source was one line. Every multi-page unmap of a
+  switched-out process went through `hv_tlb_flush_va_asid` once per page, and that
+  function dropped **the whole stash of the address space** (`hv_tlb_stash_drop`,
+  the gen bump) — so a two-page unmap cost a process its entire stashed TLB, and
+  the next time it ran it refilled everything: the log's "dropped by a TLBI, 125-155
+  entries each", 4-37K switches a second, user light fills 200-633K/s. The page-precise
+  drops already existed (`stash_drop_va`, and `stash_drop_range` for ranges, the one-pass
+  form the remote drop uses) — the local paths just never called them.
+- `hv_tlb_flush_va_asid` takes none of the stash now: its callers scope it. A range
+  TLBI's pages go in one pass (`hv_tlb_stash_drop_range`, new API — one pass over each
+  stash whatever the range's length), a single page goes through `hv_tlb_flush_va_page`
+  as before, and the big-range path calls the range form too. The kernel-range flusher
+  that loops the function for kernel pages has no stash to touch (the stashes hold the
+  user half), so nothing changes there.
+- The save held duplicates. `user_fills` is a fill history, not a set: a page refilled
+  fifty times between switches put fifty copies of one slot into the stash, and ran the
+  count past `HV_STASH_CAP`, which threw the whole stash away — and the log-past-cap
+  path (`nuser_fills > HV_USER_FILLS`, the scan) saved nothing at all. The save keeps a
+  per-slot index now (`stash_ix`, cleared by the pass that set it): a repeat names the
+  entry it already has and replaces it with the slot's current content — the last fill
+  is what is live — and a pass that runs past the cap saves the first
+  `HV_STASH_CAP` distinct slots instead of none, so a partial stash refills only what it
+  could not keep. The scan path saves what it finds too, and visits each slot once, so
+  it needs no dedup.
+- `tests/test_mmu.c` checks all of it: a refilled slot takes one stash entry (the last
+  fill's mapping), restores as that fill, a log-past-cap switch saves the three pages
+  the tables hold, a range drop takes its page and leaves the other two, a single
+  page's `flush_va_asid` takes none of the stash, and the dropped page does not come
+  back while the others do (305 checks).
+- What this does not change: an `ASIDE1` still drops a whole space's stash (it names no
+  page, and a real TLB drops the entries too), and the whole-TLB flush drops all of
+  them. The `dropped by a TLBI` line should now show what is left of those.
+
+### A taken surface's unmapped pages are cleared, which the static menu bar of the 469cb68 log was made of
+- The 2026-12-24 log (iPad Pro M4, build 469cb68, the pool and the frame-path fixes in it) has
+  the guest kernel panicking twice with page-table corruption — `pmap_enter(): over-unwire of
+  ptdp %p for pte %p` and `compressed PTE %p 0x%llx has extra bits 0x%llx: corrupted?` — after
+  the display swaps collapsed, and the user's screenshot of the same run has the menu bar turned
+  into static for the rest of it while every window kept drawing. The pool counters say the take
+  was busy in exactly that stretch (`pooled 11` of the run's 14, `surface setup 0.81 s in 112`).
+- The take's re-remap of a used buffer is what did it. `map_surface_pages` skips a page the new
+  list marks absent, one it cannot resolve in guest RAM, and one whose `vm_remap` failed — right
+  for a fresh buffer, whose page is zero-filled anyway, and wrong for a taken one, whose page
+  still carries the mapping of the surface it was parked from. That surface's pages the guest
+  freed long since and gave to someone else, so the buffer's page showed the new owner's bytes:
+  the host sampled them (the static menu bar — and it never healed, because the page check
+  compares the guest's page table with the surface's own list, and those agree), and the guest's
+  GPU drew through the same stale alias, writing pages the guest had reassigned — kernel
+  metadata among them, which is what the two panics were made of. Both are new with the pool.
+- A page that does not take its remap is cleared now when the buffer is a taken one (`memset`
+  of the 16 KB page, the fresh path's own behaviour), and a failed remap is said in the log
+  (`a surface page's remap failed (…): its place in the buffer is cleared`, the first eight).
+  The fresh path keeps its skips: its buffer is zero-filled regardless.
+- What this does not settle: whether every such alias came through a take. A surface whose
+  backing the guest re-materialises at different physical pages (an IOSurface gone volatile
+  under memory pressure — this run sat at 2.4-2.9 GB of jetsam headroom) aliases the same way
+  through the mapper's one-time page list, and the page check cannot see it if the descriptor is
+  never rewritten; the mapper is the guest's own driver, so that would be a host-side fix (the
+  descriptor re-read per check) if a log with `HV_PVG_SURFACE_POOL=0` still shows it. The next
+  run is the measurement: the remap-failure lines, and the noise with the pool off.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean. Not booted in a guest.
+
+### The Touch Bar's popup keeps its keyboard gap, and matches its sides only in the session view's overlay
+- Over the keyboard the Touch Bar's popup keeps the 8-point gap it has had; in the session
+  view's overlay — beside the session's controls, keyboard closed — its bottom margin is now
+  the same as its 16-point sides, so the popup sits centred in its own clear space there. The
+  typing loupe's clearance above the popup follows the keyboard gap as before
+  (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`).
+
+### The typing loupe's slid piece glides home on a double tap, eased out
+- A double tap inside the typing loupe eases the slid piece back to its place on a cubic
+  ease-out over 0.4 s — quick to start, settling gently on its place — re-capturing as it
+  travels so the picture glides home instead of jumping. A drag while it is returning
+  cancels it and keeps the piece where the finger scrolled it, as before
+  (`ios/Henge/SessionView.swift`).
+
 ### The typing loupe is pinned to the password box at the login screen, and a drag slides the piece it shows
 - While the login screen is up — until the user is in — the loupe above the keyboard now
   records only the screen's bottom centre, where the password box is: any slide is dropped

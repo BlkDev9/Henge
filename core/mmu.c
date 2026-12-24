@@ -904,7 +904,13 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     wc_drop_page(cpu, va);
-    if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid);
+    /* The stashes are the callers': this runs once per page of a range TLBI, and a
+       whole-stash drop here made every multi-page unmap of a switched-out process
+       cost it its entire stash -- the next time the process ran, it refilled its
+       whole TLB (the "dropped by a TLBI" stat, 125-155 entries each). A range's
+       pages go in one pass (hv_tlb_stash_drop_range, sysreg.c), a single page goes
+       through hv_tlb_flush_va_page, and the kernel-range flusher that loops this
+       for kernel pages has no stash to touch: the stashes hold the user half. */
     for (int el = 0; el < 3; el++) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
         memset(e, 0x80, sizeof *e);
@@ -977,6 +983,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
 
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va) {
     hv_tlb_flush_va_asid(cpu, va, -1);
+    if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, -1);
 }
 
 /* A writable entry just went into the TLB at code (slot << 2 | table) for RAM
@@ -1668,6 +1675,14 @@ void hv_tlb_stash_drop(HvCpu *cpu, int asid) {
     if (cpu->pc_state) stash_drop(cpu->pc_state, asid);
 }
 
+/* stash_drop_range as an API: a TLBI of npages pages from va drops just those
+   pages' entries from the stashes, in one pass over each stash whatever npages
+   is -- a whole-stash drop here is what made every multi-page unmap of a
+   switched-out process refill its whole TLB on the next run. */
+void hv_tlb_stash_drop_range(HvCpu *cpu, uint64_t va, uint64_t npages, int asid) {
+    if (cpu->pc_state) stash_drop_range(cpu->pc_state, va, npages, asid);
+}
+
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
     for (int i = 0; i < m->nram; i++)
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
@@ -1777,7 +1792,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
-    if (old && n <= HV_STASH_CAP) {
+    if (old) {
         for (int i = 0; i < HV_STASHES && !s; i++)
             if (p->stash[i].ttbr0 == old) s = &p->stash[i];
         for (int i = 0; i < HV_STASHES && !s; i++)
@@ -1792,6 +1807,17 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         s->used = ++p->stash_clock;
         if (m->stats_interval) hv_cpu_stats(cpu)->stash_saves++;
     }
+    /* The stash holds each live user slot once. The fill log is a history, not a
+       set: a page refilled since the last switch names its slot again, and the
+       old save copied one stash entry per log entry -- duplicates of a few hot
+       pages that wasted the stash's room and let the count run past HV_STASH_CAP,
+       which threw the whole stash away (a full refill when the space came back).
+       Now a repeat names the entry it already has and replaces it with the slot's
+       current content -- the last fill is what is live -- and a pass that runs
+       past the cap saves the first HV_STASH_CAP distinct slots instead of none:
+       a partial stash refills only what it could not keep. The map is all zero
+       between saves (the pass clears every code it set, below), and only this
+       CPU's own thread touches it. */
     uint32_t k = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
@@ -1799,15 +1825,35 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
             if (s) {
-                s->slot[k] = code;
-                s->ent[k++] = *e;
+                uint32_t at = cpu->stash_ix[code];
+                if (at) s->ent[at - 1] = *e;
+                else if (k < HV_STASH_CAP) {
+                    s->slot[k] = code;
+                    s->ent[k] = *e;
+                    cpu->stash_ix[code] = (uint16_t)++k;
+                }
+                /* else the stash is full: the entry goes, and its slot is
+                   refilled when the space comes back. */
             }
             memset(e, 0x80, sizeof *e);
         }
+        if (s)
+            for (uint32_t i = 0; i < n; i++) cpu->stash_ix[cpu->user_fills[i]] = 0;
     } else {
+        /* The log overflowed, so it cannot say which entries are live: scan the
+           tables. The scan visits each slot once, so the stash it fills needs no
+           dedup -- and stashing here is what keeps a burst of refills from
+           costing the whole stash, which the old form did. */
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
-            for (int t = 0; t < 3; t++)
-                if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+            for (int t = 0; t < 3; t++) {
+                HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
+                if (!user_entry(e)) continue;
+                if (s && k < HV_STASH_CAP) {
+                    s->slot[k] = hv_tlb_code(i, t);
+                    s->ent[k++] = *e;
+                }
+                memset(e, 0x80, sizeof(HvTlbEntry));
+            }
     }
     if (s) s->n = k;
 
