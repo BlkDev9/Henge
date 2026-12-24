@@ -285,6 +285,10 @@ struct TouchBarWaitingStrip: View {
 struct TouchBarShelf: View {
     let full: CGSize
     let keyboard: CGFloat
+    /// The shelf stands in the session view's overlay — beside the session's controls,
+    /// with the keyboard closed — rather than over the keyboard. There its bottom margin
+    /// is the same as its sides'; over the keyboard it keeps the smaller gap it has had.
+    var overlay = false
     @ObservedObject private var relay = TouchBarRelay.shared
 
     /// The space between the strip's picture and the popup's rounded edge, so the corners
@@ -292,7 +296,7 @@ struct TouchBarShelf: View {
     static let padding: CGFloat = 6
     /// The space between the popup and the window's sides.
     static let side: CGFloat = 16
-    /// How far the popup floats above the keyboard's top edge.
+    /// How far the popup floats above the keyboard's top edge while the keyboard is open.
     static let gap: CGFloat = 8
     /// The popup's corner radius.
     static let corner: CGFloat = 12
@@ -338,11 +342,14 @@ struct TouchBarShelf: View {
         }
     }
 
-    /// The popup's place just above the keyboard: centred across the window, a `gap` clear
-    /// of the keyboard's top edge, with `side` clear at each side of the window.
+    /// The popup's place: centred across the window, clear of the edge it stands at —
+    /// over the keyboard a `gap` clear of the keyboard's top edge, in the overlay a
+    /// `side` clear of the window's bottom so its margins match all round — with `side`
+    /// clear at each side of the window either way.
     private func placed<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> some View {
-        content
+        let bottomGap: CGFloat = overlay ? Self.side : Self.gap
+        return content
             .frame(width: width, height: height)
-            .position(x: full.width / 2, y: full.height - keyboard - Self.gap - height / 2)
+            .position(x: full.width / 2, y: full.height - keyboard - bottomGap - height / 2)
     }
 }

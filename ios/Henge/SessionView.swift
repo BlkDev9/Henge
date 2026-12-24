@@ -126,9 +126,18 @@ struct SessionView: View {
     @State private var loupeHome: CGPoint?
     /// The loupe's slide: how far the shown piece is moved from its centre, as shares of
     /// the Mac's screen (a drag inside the loupe moves the piece, the picture moving with
-    /// the finger like a map). It is kept until the keyboard closes; at the login screen
-    /// it is held at zero, so the loupe only ever looks at the password box there.
+    /// the finger like a map). A drag keeps the piece wherever it is scrolled to; a double
+    /// tap eases it back to its place (`loupeReturnFrom`), and the keyboard closing drops
+    /// the slide altogether. At the login screen it is held at zero, so the loupe only
+    /// ever looks at the password box there.
     @State private var loupePan: CGSize = .zero
+    /// The double tap's return: the slide it starts from, and when it started, so the
+    /// capture loop can ease the piece home on a fixed curve — a cubic ease-out, quick
+    /// to start and settling gently on its place.
+    @State private var loupeReturnFrom: CGSize?
+    @State private var loupeReturnStart = Date()
+    /// How long the double tap's return takes, from the tap to the piece at rest.
+    private static let loupeReturnSeconds: Double = 0.4
     @State private var loupeFollowing: Task<Void, Never>?
     /// The loupe mounted: it is set and cleared animated, so its own small scale and
     /// fade play when the keyboard closes instead of the view popping out with the
@@ -284,7 +293,7 @@ struct SessionView: View {
                     let shelfBottom = !typing
                         ? (landscape ? -insets.bottom : max(full.height - layout.screen.maxY - 72, 0))
                         : 0
-                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom)
+                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom, overlay: !typing)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
                         // and the popup stands at the keyboard's edge — it stays on top of
@@ -448,6 +457,7 @@ struct SessionView: View {
                 loupeHome = nil
                 loupeWanted = false
                 loupePan = .zero
+                loupeReturnFrom = nil
             }
             loupeFollowing = active ? Task { await followTypingLoupe() } : nil
             // In and out animated, so the close plays the loupe's own transition while the
@@ -1431,13 +1441,21 @@ struct SessionView: View {
             .position(x: layout.touch.midX, y: room.maxY - height / 2 - 10)
             // A drag inside the loupe slides the piece it shows: the picture moves with
             // the finger like a map, one full width of the loupe moving the piece one
-            // piece-width across the Mac's screen, and it stays where it was dragged
-            // until the keyboard closes. At the login screen the drag does nothing —
-            // the loupe is pinned to the password box there.
+            // piece-width across the Mac's screen, and it stays where it was scrolled
+            // until a double tap or the keyboard closes. A double tap eases the piece
+            // back to its place (the loop's `loupeReturnFrom` ease, so the capture
+            // travels with it). At the login screen neither does anything — the loupe
+            // is pinned to the password box there.
             .gesture(DragGesture(minimumDistance: 6).onChanged { value in
                 guard !atLoginScreen else { return }
+                loupeReturnFrom = nil
                 loupePan = CGSize(width: -value.translation.width / width * Self.loupeShare.width,
                                   height: -value.translation.height / height * Self.loupeShare.height)
+            })
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                guard !atLoginScreen, loupePan != .zero else { return }
+                loupeReturnFrom = loupePan
+                loupeReturnStart = Date()
             })
             .animation(reduceMotion ? nil : shown ? DeskMotion.panel : DeskMotion.loupeOut, value: shown)
             .allowsHitTesting(shown)
@@ -1492,10 +1510,25 @@ struct SessionView: View {
                 let centre: CGPoint
                 if login {
                     if loupePan != .zero { loupePan = .zero }
+                    loupeReturnFrom = nil
                     centre = Self.loupeCentre(for: CGPoint(x: 0.5, y: 1.0))
                 } else {
                     if loupeHome == nil, havePointer { loupeHome = pointerPlace }
                     centre = loupeHome ?? pointerPlace
+                }
+                // The double tap's return: the piece glides home on a cubic ease-out
+                // over `loupeReturnSeconds` — quick to start, settling gently on its
+                // place — re-capturing as it travels. A new drag clears it, so
+                // scrolling keeps its place.
+                if let from = loupeReturnFrom {
+                    let p = min(Date.now.timeIntervalSince(loupeReturnStart) / Self.loupeReturnSeconds, 1)
+                    if p >= 1 {
+                        loupePan = .zero
+                        loupeReturnFrom = nil
+                    } else {
+                        let eased = 1 - pow(1 - p, 3)
+                        loupePan = CGSize(width: from.width * (1 - eased), height: from.height * (1 - eased))
+                    }
                 }
                 // No frame is cropped while the loupe is hidden: not wanted (the
                 // pointer was above the lower half), or the page is not the one that

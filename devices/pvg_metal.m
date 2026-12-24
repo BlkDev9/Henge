@@ -589,8 +589,14 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
    concurrent queue instead of walked one at a time on the GPU worker that also encodes the guest's frames.
    Small surfaces keep the sequential walk: dispatching a few runs costs more than it saves. */
 /* One run of a surface's pages: a block vm_remap when the run is contiguous, page by page when it is not.
-   Returns how many remaps it made; a failure is left in *failed. */
-static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed) {
+   Returns how many remaps it made; a failure is left in *failed. A page that does not get its remap --
+   absent in the list, past what the host has of guest RAM, or a remap that failed -- is cleared when
+   clear_unmapped asks: a fresh buffer is zero-filled anyway, but a taken one's page still holds the
+   previous surface's mapping, whose pages the guest has since freed and given to someone else -- sampling
+   it shows their new owner's bytes (the static menu bar of the 469cb68 log, which never healed, because
+   the page check compares the guest's page table with the surface's own list, and those agree), and
+   drawing through it writes them, which is what the guest's pmap panics of that log were made of. */
+static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed, BOOL clear_unmapped) {
     uint64_t made = 0;
     uint64_t i = start;
     if (end - i > 1) {
@@ -599,12 +605,25 @@ static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32
         if (src && remap_pages(base + (i << 14), src, size) == KERN_SUCCESS) return 1;
     }
     for (; i < end; i++) {
-        if (!(pages[i] & 1)) continue; /* absent: the zero-filled page stays */
+        uint8_t *at = (uint8_t *)(base + (i << 14));
+        if (!(pages[i] & 1)) { /* absent: nothing of the guest's is behind it */
+            if (clear_unmapped) memset(at, 0, 0x4000);
+            continue;
+        }
         uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
+        if (!src) {
+            if (clear_unmapped) memset(at, 0, 0x4000);
+            continue;
+        }
         kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
         made++;
-        if (kr != KERN_SUCCESS) *failed = kr;
+        if (kr != KERN_SUCCESS) {
+            if (clear_unmapped) memset(at, 0, 0x4000);
+            static int told_fail;
+            if (told_fail++ < 8)
+                fprintf(stderr, "hengevm: pvg-metal: a surface page's remap failed (%x): its place in the buffer is cleared\n", kr);
+            *failed = kr;
+        }
     }
     return made;
 }
@@ -620,7 +639,7 @@ static dispatch_queue_t surface_map_queue(void) {
     return queue;
 }
 
-static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps) {
+static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint32_t *pages, uint64_t n, uint64_t *remaps, BOOL clear_unmapped) {
     kern_return_t result = KERN_SUCCESS;
     uint64_t made = 0;
     typedef struct { uint64_t start, end; } SurfaceRun;
@@ -642,7 +661,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
             uint64_t end = i + 1;
             if (pages[i] & 1)
                 while (end < n && (pages[end] & 1) && (pages[end] & ~1u) == (pages[end - 1] & ~1u) + 4) end++;
-            made += map_surface_run(lite, base, pages, i, end, &result);
+            made += map_surface_run(lite, base, pages, i, end, &result, clear_unmapped);
             i = end;
         }
         if (remaps) *remaps += made;
@@ -654,7 +673,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
         if (counts && errs) {
             dispatch_apply((size_t)nruns, surface_map_queue(), ^(size_t k) {
                 kern_return_t failed = KERN_SUCCESS;
-                counts[k] = map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &failed);
+                counts[k] = map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &failed, clear_unmapped);
                 errs[k] = failed;
             });
             for (uint64_t k = 0; k < nruns; k++) {
@@ -668,7 +687,7 @@ static kern_return_t map_surface_pages(HvPvgLite *lite, vm_address_t base, uint3
         free(counts), free(errs);
     }
     /* Few runs, or no room for the per-run lists: the sequential walk costs less than dispatching them. */
-    for (uint64_t k = 0; k < nruns; k++) made += map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &result);
+    for (uint64_t k = 0; k < nruns; k++) made += map_surface_run(lite, base, pages, runs[k].start, runs[k].end, &result, clear_unmapped);
     free(runs);
     if (remaps) *remaps += made;
     return result;
@@ -1885,7 +1904,10 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
         BOOL same_pages = pooled->npages == n &&
             memcmp(pooled->page_list, surface->surface_page_list, n * sizeof *surface->surface_page_list) == 0;
         if (!same_pages)
-            map_surface_pages(lite, (vm_address_t)(uintptr_t)surface->mapped, surface->surface_page_list, n, &remaps_made);
+            /* the taken buffer's pages still show the surface it was parked from: where the new
+               list's page does not take (absent, unresolved, a failed remap) the old one's is
+               left, and the guest has long since given those pages to someone else */
+            map_surface_pages(lite, (vm_address_t)(uintptr_t)surface->mapped, surface->surface_page_list, n, &remaps_made, YES);
         if (pooled->iosurface) {
             surface->iosurface = pooled->iosurface; /* the entry's own retain goes with it */
             pooled->iosurface = NULL;
@@ -1913,7 +1935,7 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
            CPUs sit idle while it does (henge.log, build a2d926f, 2026-12-04: 45 swaps in the last 10 s of a Stage
            Manager slam, 317% idle, ~10 surfaces made in the same interval). The entries are the descriptor's own
            (physical >> 12, bit 0 present), which is why this is map_surface_pages and not map_guest_pages. */
-        map_surface_pages(lite, base, pages, n, &remaps_made);
+        map_surface_pages(lite, base, pages, n, &remaps_made, NO);
         /* Kept on the surface: a parked mapping is matched against a new description's page list (parkSurface). */
         surface->surface_page_list = pages, surface->surface_page_count = (uint32_t)n;
         pages = NULL;
