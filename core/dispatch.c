@@ -1605,9 +1605,15 @@ static void print_stats(HvCpu *cpu) {
         if (m->ncpus > 1) {
             fprintf(stderr, "  cpus:");
             for (int i = 0; i < m->ncpus; i++)
-                if (m->cpus[i])
+                if (m->cpus[i]) {
+                    HvPerCpu *p = m->cpus[i]->pc_state;
                     fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
                             (unsigned long long)m->cpus[i]->pc);
+                    /* What the sampler last saw this CPU running: the name of a CPU that sits
+                       in one place for a whole interval, or ? when its read chain failed. */
+                    if (!m->cpus[i]->off && p && p->proc_name[0])
+                        fprintf(stderr, " (%s)", p->proc_name);
+                }
             fprintf(stderr, "\n");
         }
         {

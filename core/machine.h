@@ -282,6 +282,10 @@ typedef struct HvPerCpu {
     /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;
+    /* The name the last of those samples read for the thread this CPU was running ("?" when its read
+       chain failed, "(idle wait)" when the CPU waited in place). Written by the CPU's own thread, read
+       by print_stats: a CPU pinned somewhere for a whole interval names what it is pinned in. */
+    char proc_name[24];
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
     uint32_t use_mark;           /* the dispatcher's entries counted (sampled: hv_jit_use, for the ring's eviction) */
 } HvPerCpu;

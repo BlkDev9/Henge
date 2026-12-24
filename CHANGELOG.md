@@ -6,6 +6,23 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The stats' per-CPU line names the process each CPU was last seen running
+- The login hang of the 2026-12-24 stats run (iPad Pro M4, build cf55859, HV_STATS=1) sat at the
+  login screen for two minutes with the same three kernel PCs (`fffffe002b3ac080`, `…2b3ac400`,
+  `…2b581520`) and one user PC (`1815c0a94`) in `cpus: [0] on el1 pc …` interval after interval,
+  47-70K process switches a second, 32K GIC interrupts a second and 330K SVC/ERETs a second, while
+  the translated rate collapsed to ~30 blocks/s — one thread spin-polling through the kernel, the
+  login stack blocked behind it, and the process line mostly `?` because the sampler's read chain
+  failed for it. The PCs alone did not say which program the spinner was in.
+- Each CPU's last sample now keeps the name it read (`proc_name` in `HvPerCpu`, written by the
+  CPU's own sampling thread as `proc_sample` already computes it), and the stats' per-CPU line
+  prints it: `cpus: [0] on el1 pc fffffe002b3ac080 (SetStoreUpdateService)`. A `?` there says the
+  sampler could not attribute that CPU — its own signal, instead of only the aggregate's.
+- What this does not settle: why the spinner spins. The next hang's log names it; whether the
+  sampler's read chain can be made to follow it is the question that log answers.
+- Verified on the build Mac: `build/test_devices` 550 checks, 0 failures; `build/test_mmu` 305
+  checks, 0 failures; `build/test_jit` 12 programs x 2 seeds, 0 failures.
+
 ### The stash loses only what a TLBI names, and holds each slot once
 
 - The refill storm's biggest source was one line. Every multi-page unmap of a

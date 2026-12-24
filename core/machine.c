@@ -351,6 +351,7 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
     /* The last proc_t read while it ran: a live process for the process-list walk to
        start from (proc_scan.c). Kept fresh, so a process that exits before the next walk
        is never the only start. */
+    strlcpy(p->proc_name, name, sizeof p->proc_name); /* print_stats names the CPU with it */
     if (proc && (proc >> 40) == 0xfffffe)
         __atomic_store_n(&cpu->m->proc_sample_ptr, proc, __ATOMIC_RELAXED);
     if (!idle) { /* only the kicker writes these */
