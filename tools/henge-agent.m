@@ -408,13 +408,15 @@ static void reportKeyboardFocus(BOOL focused) {
    only at the next login, so the set up command cannot select it in the session it installed
    into; calling this once after login is what turns the auto keyboard on without a trip to the
    input menu. The source is looked for among every installed one, not only the enabled: a mode
-   the system has registered but not yet listed as enabled is still the one to select. */
+   the system has registered but not yet listed as enabled is still the one to select. Enabling
+   is the --enable path's job (and the one call macOS asks permission for): this only selects,
+   so a retry never re-prompts. The caller runs this on the main thread: the TIS calls answer
+   through the window server's input machinery and fail (-50) from any other. */
 static BOOL selectHengeInput(void) {
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
     NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
     if (!sources.count) return NO;
     TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
-    TISEnableInputSource(input);
     OSStatus status = TISSelectInputSource(input);
     if (status != noErr) hengeLog(@"input method: could not select Henge Input (%d)", (int)status);
     return status == noErr;
@@ -433,13 +435,21 @@ static int runInputMethod(void) {
         hengeLog(@"input method: could not start the input method server");
         return 1;
     }
+    /* The retries sit on a utility thread, but every attempt's TIS work is marshalled onto the
+       main one (which NSApp run is serving): from any other thread the calls fail (-50), and a
+       failed attempt used to re-prompt the enable permission without ever selecting. The
+       attempts select only — the enable permission is asked once by --enable. */
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        for (int attempt = 0; attempt < 10; attempt++) {
-            if (selectHengeInput()) {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            __block BOOL selected = NO;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                selected = selectHengeInput();
+            });
+            if (selected) {
                 hengeLog(@"input method: Henge Input is the current input source");
                 return;
             }
-            sleep(1);
+            sleep(2);
         }
         hengeLog(@"input method: Henge Input could not be made the current input source; choose it in the input menu");
     });
@@ -480,12 +490,23 @@ static int enableInputMethod(void) {
         CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     }
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-    for (id source in sources) {
-        TISInputSourceRef input = (__bridge TISInputSourceRef)source;
-        TISEnableInputSource(input);
-    }
-    (void)selectHengeInput();
+    /* The TIS calls here need the main thread (they fail -50 from any other), and a one-shot
+       process has no run loop to serve it: a tiny NSApp run serves the main queue just long
+       enough for this block, which registers is over by then anyway. The permission macOS asks
+       for enabling is asked from here, once. */
+    __block BOOL ok = NO;
+    [NSApplication sharedApplication];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
+        for (id source in sources) {
+            TISInputSourceRef input = (__bridge TISInputSourceRef)source;
+            TISEnableInputSource(input);
+        }
+        ok = selectHengeInput();
+        [NSApp stop:nil];
+    });
+    [NSApp run];
+    (void)ok;
     if (registered != noErr) fprintf(stderr, "Henge Input did not register (%d).\n", (int)registered);
     return registered == noErr ? 0 : 1;
 }
