@@ -665,6 +665,10 @@ Every change keeps its original author in the git history.
 - Not viewed on a device here: this sandbox has no Swift compiler, so the layout and touch mapping
   were checked by reading the code only.
 
+### HV_RAM_NO_LEDGER=1 now uses anonymous in-footprint RAM
+- `HV_RAM_NO_LEDGER=1` used to skip only the no-footprint allocation, so the app's always-present `HV_RAM_FILE` (`ram.tmp`) made guest RAM file-backed -- the shape that runs at a few thousand blocks/s and never draws a frame. It now skips the file-backed path too, so a no-ledger run lands on anonymous in-footprint RAM (`devices/vmapple.c`). `test_devices.c` and `test_vm_lifecycle.c` updated for ram_fd == -1.
+- `HV_RAM_NO_LEDGER` now defaults to 1: guest RAM is anonymous in-footprint unless `HV_RAM_NO_LEDGER=0` is set, so the reclaim-prone out-of-footprint region and the file-backed path are opt-in (`devices/vmapple.c`).
+
 ### A turn-over names its cost, keeps every plan after a load, and rebuilds its index in O(entries)
 - The `0.3.5 (101)` log of 2026-12-22 (`henge2.log`, iPad Pro M4, 10 turn-overs) shows the
   `making room took` lines still at 1512 to 4599 ms with `HV_SPILL_DROPS` off and every one of them
