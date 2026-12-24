@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The unchain holds the translation lock per batch of slots, not per slot
+- The unchain's per-slot cost was the lock. The same arrays the scan walks at 0.6 us a slot (its
+  prefetch, the 2026-12-24 log) and the contiguous drain at 0.12, the unchain walked at ~4-8 us —
+  and what the scan and the drain do not do is take and drop `tr_mu` at every entry. Under the churn
+  of a full region every CPU is publishing, and the stats put the publishers' own waits at 2-14% of a
+  CPU: the walk paid that contention at all ~5.9M of its entries (23.5 s of the session's 26.8 s of
+  stop), on top of the misses the prefetch already overlaps.
+- One acquisition per `EVICT_UNCHAIN_BATCH` (32) slots now, instead of one per slot. Holding the lock
+  for a batch moves the same total wait onto the publishers in bigger pieces (a hold is bounded by the
+  slice below it, ~tens of us) and takes the lock's round-trip and its contention exposure off every
+  slot. The per-slot tag read and re-check are unchanged — they are what says a slot is still this
+  eviction's to undo — and nothing the walk does under the lock waits on another lock (the xlist
+  unlink and its RAM lookup are lock-free), so no publisher can be holding something the walk needs.
+  A slice still ends between two slots, with the lock put back first.
+- What this does not change: the misses the prefetch already overlaps, and the count of entries. The
+  next log's `evictions: N ms (… exits N ms)` per turn-over against 1.5-3.9 s is the measurement.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures (its one-visit and many-visit eviction checks cover the walk's
+  tables); `build/test_mmu` 305 checks and `build/test_trans_cache` 0 failures. Not booted in a guest.
+
 ### The code cache's segments are about 64 MiB, whatever the region holds
 - The lag run of the 2026-12-24 log (build bbb0704, Mac17,13, macOS 27) shows the shape plainly: at
   stats 114 s the code cache filled its whole 1843 MB for the first time in any log, and from then on
