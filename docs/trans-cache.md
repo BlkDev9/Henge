@@ -51,22 +51,30 @@ exactly once, as it does for a fresh translation. It used to place here as well,
 copies of every replayed block in the JIT region and wrote the first placement's patched words back
 into the cache (see the note on `hv_translate_replay` in `core/translate.c`).
 
-Nothing in the file is a host address. The only two values in a pool that are pointers (the RAM
-region's host pointer and its per-page code map) are marked where the emitter puts them
-(`put_lit_ptr`), written as an offset and the region's index, and placement turns them back into
-this run's pointers: a guest address that happens to fall inside a host mapping's range is plain
-data and stays as written. The address of the slot an exit chains
-through is not emitted at all: the emitter leaves those two words zero and `hv_translate_place`
-writes the slot it gave that exit, so a replayed block's stub names the slot replay took for it and
-not the one the plan was recorded with. Placement gives the slot the rest of its state too: the
-cross-page addend is not in the file either (the emitted check's key names the one it was made
-with), so it is looked up again for the block's pages -- a slot handed out again holds nothing of
-whatever exit used it before, a flush or an eviction (its chain, its page list entry, its addend),
-and the target's page being the block's own is what says it chains within the page. A block whose
-pool holds an
-address the format cannot move -- code in the JIT region itself -- is not cached at all. A flat plan
-(`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its pool inside
-its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
+Nothing in the file is a host address. Each pool value carries what kind of value it is, marked
+where the emitter puts it (`put_lit`, `put_lit_ptr`, core/translate.c), never guessed from its
+number: a guest address can fall inside a host mapping's range and a constant can sit next to a
+symbol. A constant (`HV_TC_POOL_PLAIN`) is stored as written and never moves. A guest address the
+emitter built from the block's own PC (`HV_TC_POOL_PC` -- branch targets, exit PCs, what ADR/ADRP
+or a literal load builds, a helper's PC) is stored as written and moved by the block's slide on
+replay. A TLB exec key (`HV_TC_POOL_EXEC_KEY`, `hv_exec_key` of a target page and the recording
+run's host addend) is not an address that slides: after a slide its check misses (both the key and
+the baked TLB slot index are the old ones) and the exit takes its slow path, which is correct at
+any slide. The two values that are host pointers (the RAM region's host pointer and its per-page
+code map) are written as an offset and the region's index, and placement turns them back into this
+run's pointers. The address of the slot an exit chains through is not emitted at all: the emitter
+leaves those two words zero and `hv_translate_place` writes the slot it gave that exit, so a
+replayed block's stub names the slot replay took for it and not the one the plan was recorded
+with; placement writes the stub's target guest VA too, since a chain miss hands that to the
+dispatcher and a plan from another boot carries the recording boot's address there. Placement
+gives the slot the rest of its state too: the cross-page addend is not in the file either (the
+emitted check's key names the one it was made with), so it is looked up again for the block's
+pages -- a slot handed out again holds nothing of whatever exit used it before, a flush or an
+eviction (its chain, its page list entry, its addend), and the target's page being the block's own
+is what says it chains within the page. A block whose pool holds a host address the format cannot
+state (a pointer into no RAM region, or a stray value inside the JIT region) is not cached at all.
+A flat plan (`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its
+pool inside its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 
 ## What makes an entry usable
 
@@ -75,32 +83,26 @@ The exact guest bytes. An entry keeps the FNV-1a of the instructions it was tran
 So a cache from another macOS build or another machine is skipped block by block,
 and a page whose code changed never runs a stale translation.
 
-A plan from another boot is not replayed. An entry still carries the text anchor of the boot that
-recorded it -- the verified vmm-present handler, found once every boot (`host/legacy_vmm.c`,
-`HV_TRANS_CACHE_SET` through `hv_trans_cache_set_anchor`) -- and the lookup keys are published in
-the invariant, the VA less that anchor, which is the same value every boot computes for the same
-block. But answering a plan across the slide is suspended (`use_plan`, `core/translate.c`): the
-guest's executable fileset and the rest of its kernelcache slide independently of each other. The
-logs of 2026-12-23 read the anchor's offset from the kernel's own base wander ~17 MB over four
-macOS 27 boots (all four are the same handler, each ending `0b4`), and a Sonoma paniclog names
-`Kernel slide 0x21c38000` beside `Kernel text exec slide 0x229a8000`. A plan's branch targets are
-exec addresses, which the anchor's delta moves rightly; its literal-pool values are mostly data
-addresses in the kernelcache, which slid by another amount, and replaying them wrote stale
-pointers -- every warm boot hung or panicked seconds in, and deleting the cache bought exactly one
-good run. Telling the two kinds of address apart needs to know what each literal names, which the
-plan does not carry (the two regions sit numerically next to each other, their jitter
-overlapping). What crosses the slide now is exactly what cannot be wrong: a plan whose pool holds
-only host pointers -- the emitter marked where it put them, and the replay rebuilds them from
-this boot's own mappings -- replays across boots, its branch targets moved by the exec delta the
-anchor gives. A plan that materializes a guest literal is decoded again. A plan recorded under no
-anchor (nothing was known yet, or the block is outside the image: user code, iBoot) is keyed by
-its raw VA and physical page and is answered only there. The physical page may differ only when
-the plan holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags)
-and hashes the page with the entry's own length. A plan with such a pointer -- a fast memory
-access's literal, an offset into the region or its code map -- names the page it was made in, so
-it is replayed only for that physical page. Within one boot none of this bites: the boot's own
-plans, and the spill keeping what making room drops, replay as they were recorded, under the
-boot's own two slides.
+A plan from another boot is replayed at this boot's addresses. An entry carries the text anchor of
+the boot that recorded it -- the verified vmm-present handler, found once every boot
+(`host/legacy_vmm.c`, `HV_TRANS_CACHE_SET` through `hv_trans_cache_set_anchor`) -- and the lookup
+keys are published in the invariant, the VA less that anchor, which is the same value every boot
+computes for the same block. Placement (`use_plan`, `core/translate.c`) moves the plan by the slide
+the block itself moved: the anchor difference, which the invariant lookup makes exactly the
+distance between the address the block was recorded at and the address it is placed at. What moves
+is decided by each pool value's kind (`HV_TC_POOL_*`): a guest address built from the block's PC
+slides with the block, because it is what the same instruction computes at the new PC -- whatever
+the guest did to its image, since the bytes' hash says the same instruction is here; a constant
+does not; a TLB exec key misses into its slow path; host pointers are rebuilt from this run's
+mappings; and placement rewrites the exit slots' targets (the site records, and the stub data
+words `hv_chain_thunk` hands the dispatcher on a chain miss). The bytes' hash still decides: a plan
+is answered only where those same bytes sit at the invariant address, so a plan whose block slid
+by some other amount is simply not found. A plan recorded under no anchor (nothing was known yet,
+or the block is outside the image: user code, iBoot) is keyed by its raw VA and physical page and
+is answered only there. The physical page may differ only when the plan holds no host pointer into
+a RAM region: the cache also indexes entries by (VA, flags) and hashes the page with the entry's
+own length. A plan with such a pointer -- a fast memory access's literal, an offset into the region
+or its code map -- names the page it was made in, so it is replayed only for that physical page.
 
 The whole file is refused when the emitter's fingerprint differs -- the format's version, every
 knob, `HV_MAX_BLOCK_INSNS`, `sizeof(HvBlock)` and whether the machine chains and takes slow memory.

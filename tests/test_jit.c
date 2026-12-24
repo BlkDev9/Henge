@@ -370,9 +370,10 @@ static int test_replayed_chain(void) {
 
 /* A guest address that falls inside a RAM region's host range is still guest data. The programs are guest RAM
    at PA = host address, so a call's return address is inside the region's host range: a plan must keep it as
-   the plain value it is (put_lit_ptr marks the pool's host pointers, and only those are kept as offsets).
+   the guest address it is (put_lit_ptr marks the pool's host pointers, and only those are kept as offsets).
    Taken for a host pointer, it would be stored as an offset and moved by the difference between two runs'
-   mappings when the next boot replays the plan. */
+   mappings when the next boot replays the plan. It is a PC-built address (HV_TC_POOL_PC), the kind placement
+   slides. */
 static int test_plain_pool(void) {
     static HvMachine m;
     static uint8_t *stack;
@@ -402,11 +403,8 @@ static int test_plain_pool(void) {
         HvTransCachePlan p;
         if (hv_trans_cache_plan(&m.trans_cache, i, &p) != 0) continue;
         for (uint32_t k = 0; k < p.npool; k++) {
-            if (p.kinds[k] != HV_TC_POOL_PLAIN) {
-                if (p.pool[k] == ret - (uint64_t)(uintptr_t)jit_programs_begin) moved = 1;
-                continue;
-            }
-            if (p.pool[k] == ret) plain = 1;
+            if (p.pool[k] == ret - (uint64_t)(uintptr_t)jit_programs_begin) moved = 1;
+            if (p.pool[k] == ret && p.kinds[k] == HV_TC_POOL_PC) plain = 1;
         }
     }
     if (!hv_knob[HV_K_MOVIMM]) bad |= !plain || moved; /* with HV_MOVIMM the address is built in a register, no pool entry */
@@ -416,6 +414,66 @@ static int test_plain_pool(void) {
     hv_machine_free(&m);
     free(stack);
     printf("a guest address inside a host range stays plain: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* A plan recorded in one boot replays in the next at the addresses the guest slid it to: the
+   lookup is keyed by the invariant (VA less the anchor), and placement moves what the emitter
+   built from the block's PC -- branch targets, exit PCs, and the target a chain-miss stub hands
+   the dispatcher -- by the slide. The program is copied to another page-aligned address, the
+   original's bytes are cleared, and the copy must still give the native run's answer, from
+   replayed blocks. A stale target in a stub's data would take the dispatcher to the cleared
+   original instead. */
+static int test_cross_slide_replay(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    uint8_t *stack = aligned_alloc(16384, 65536), *buf = aligned_alloc(16384, 65536);
+    if (!stack || !buf) return 1;
+    if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
+                           (void *)jit_programs_begin, 1) != 0 ||
+        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)buf, 65536, buf, 1) != 0 ||
+        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0) != 0) return 1;
+    static const TestProgram cp = TEST_PROGRAM(condbr);
+    size_t len = (size_t)((const char *)cp.end - (const char *)cp.start);
+    /* The copy sits at the same offset in its page, so its slide is a whole number of pages as the
+       guest's is. */
+    uintptr_t off = ((uintptr_t)cp.start - (uintptr_t)buf) & 0x3fffull;
+    uint8_t *copy = buf + off;
+    uint64_t slide = (uint64_t)(uintptr_t)copy - (uint64_t)(uintptr_t)cp.start;
+    memcpy(copy, cp.start, len);
+    TestProgram moved = {"condbr-slide", cp.native, copy, copy + len};
+    uint64_t anchor_a = (uint64_t)(uintptr_t)cp.start & ~0x3fffull;
+    uint64_t anchor_b = anchor_a + slide;
+    static HvCpu init, native, jit, again;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    int bad = hv_trans_cache_init(&m.trans_cache, 64, 1u << 20) != 0 || anchor_a == 0 || anchor_b == 0;
+    if (!bad) m.trans_cache.recording = 1;
+    m.text_anchor = anchor_a;
+    if (!bad) hv_trans_cache_set_anchor(&m.trans_cache, anchor_a);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 5, sp);
+    run_native(&cp, &init, &native, NULL);
+    if (!bad) bad = run_jit(&m, &cp, &init, &jit, NULL);
+    bad |= m.trans_cache.count == 0;
+    /* the next boot: the original's bytes gone (its page is still mapped), every block flushed,
+       and the anchor moved by the slide */
+    memset((void *)cp.start, 0, len);
+    hv_flush_blocks(&m);
+    m.text_anchor = anchor_b;
+    hv_trans_cache_set_anchor(&m.trans_cache, anchor_b);
+    m.stats_interval = 3600;   /* no stats line inside the test; cache_replays is counted */
+    m.stats.cache_replays = 0;
+    memset(&again, 0, sizeof again);
+    if (!bad) bad = run_jit(&m, &moved, &init, &again, NULL);
+    if (!bad) bad = compare_cpus("condbr-slide", &native, &again);
+    bad |= m.stats.cache_replays == 0;   /* the copy ran from plans of the boot before */
+    if (bad) printf("  cross slide: plans %zu, replays %llu, slide %llx\n", m.trans_cache.count,
+                    (unsigned long long)m.stats.cache_replays, (unsigned long long)slide);
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    free(buf);
+    printf("a plan replays at the addresses the next boot moved its block to: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -596,7 +654,7 @@ int main(void) {
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
                  test_evict_uses() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
-                 test_plain_pool();
+                 test_plain_pool() + test_cross_slide_replay();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

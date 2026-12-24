@@ -47,7 +47,7 @@ static size_t record_bytes(size_t blob) { return (56 + blob + 7) & ~(size_t)7; }
 static const uint32_t hot_words[5] = { 0xd503201f, 0x14000002, 0x35000015, 0x91000007, 0x14000001 };
 static const uint32_t cold_words[4] = { 0xd61f01cf, 0x14000010, 0xd503201f, 0xd503201f };
 static const uint64_t pool_values[2] = { 0x4000, 0x1180 };  /* a guest PC, and an offset into the page's code map */
-static const uint8_t pool_kinds[2] = { HV_TC_POOL_PLAIN, HV_TC_POOL_CODEPAGES(0) };
+static const uint8_t pool_kinds[2] = { HV_TC_POOL_PC, HV_TC_POOL_CODEPAGES(0) };
 static const HvTransCacheRel rels[1] = { { .at = 3, .target = 2, .from_cold = 0 } };
 static HvTransCacheSite sites[2] = {
     { .at = 1, .flags = 1, .stub = 4, .cond_at = 2, .target = 0x10080, .cold = 0, .stub_cold = 1, .has_cond = 1, .patched = 0 },
@@ -101,8 +101,10 @@ int main(void) {
     CHECK(memcmp(back.hot, hot_words, sizeof hot_words) == 0);
     CHECK(memcmp(back.cold, cold_words, sizeof cold_words) == 0);
     CHECK(back.pool[0] == 0x4000 && back.pool[1] == 0x1180);
-    CHECK(back.kinds[0] == HV_TC_POOL_PLAIN && back.kinds[1] == HV_TC_POOL_CODEPAGES(0));
+    CHECK(back.kinds[0] == HV_TC_POOL_PC && back.kinds[1] == HV_TC_POOL_CODEPAGES(0));
     CHECK(HV_TC_POOL_IS_MAP(back.kinds[1]) && !HV_TC_POOL_IS_MAP(back.kinds[0]));
+    CHECK(HV_TC_POOL_PC != HV_TC_POOL_PLAIN && HV_TC_POOL_EXEC_KEY != HV_TC_POOL_PLAIN &&
+          HV_TC_POOL_EXEC_KEY != HV_TC_POOL_PC);   /* the kinds are their own, apart from the host pointers */
     CHECK((back.kinds[1] & HV_TC_POOL_RAM_MASK) == 0 && HV_TC_POOL_RAM_HOST(2) - 1u == 2u);
     CHECK(back.rel[0].at == 3 && back.rel[0].target == 2 && back.rel[0].from_cold == 0);
     CHECK(back.site[1].target == 0x20000 && back.site[1].cold == 1 && back.site[1].patched == 1);
@@ -432,9 +434,9 @@ int main(void) {
         CHECK(hv_trans_cache_find_content(&ab2, anchor_a + 0x123000, 1, ab_code, 5, &ninsns) == -1);
         hv_trans_cache_free(&ab2);
 
-        /* the ring holds records of several boots, but a record from another boot's anchor is not
-           answered any more (cross-slide replay is off: use_plan, core/translate.c -- the exec
-           fileset and the kernelcache slide independently). The same boot's own anchor answers. */
+        /* the ring holds records of several boots: a record appended under one boot's anchor is
+           answered in another's at the invariant address, and keeps its own anchor for placement to
+           slide its addresses from (use_plan, core/translate.c). */
         char apath[280], afile[288];
         snprintf(apath, sizeof apath, "%shenge-trans-cache-test-anchor", fixture_root());
         snprintf(afile, sizeof afile, "%s.spill", apath);
@@ -462,17 +464,15 @@ int main(void) {
         hv_trans_cache_set_anchor(&s2, anchor_b);
         HvTransCachePlan out;
         CHECK(hv_trans_cache_spill_plan(&s2, anchor_b + 0x123000, 0x70123000, 1,
-                                        hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) < 0);
-        CHECK(hv_trans_cache_spill_replay(&s2, anchor_b + 0x123000, 0x70123000, 1, 0,
-                                          ab_code, 5, &out, NULL, &se) < 0);
-        hv_trans_cache_set_anchor(&s2, anchor_a);   /* this boot's own: the same record answers */
-        CHECK(hv_trans_cache_spill_plan(&s2, anchor_a + 0x123000, 0x70123000, 1,
                                         hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) == 0);
-        CHECK(out.nsite == q.nsite && out.site[0].target == anchor_a + 0x456000);
+        CHECK(out.nsite == q.nsite && out.site[0].target == anchor_a + 0x456000);   /* the recording boot's addresses */
         HvTransCacheEntry rec;
-        CHECK(hv_trans_cache_spill_replay(&s2, anchor_a + 0x123000, 0x70123000, 1, 0,
+        CHECK(hv_trans_cache_spill_replay(&s2, anchor_b + 0x123000, 0x70123000, 1, 0,
                                           ab_code, 5, &out, NULL, &rec) == 0);
-        CHECK(rec.anchor == anchor_a);   /* the plan's own anchor, for promoting it */
+        CHECK(rec.anchor == anchor_a);   /* the plan's own anchor, for promoting it and for the slide */
+        /* the raw address of the recording boot is another key: not answered in the invariant space */
+        CHECK(hv_trans_cache_spill_plan(&s2, anchor_a + 0x123000, 0x70123000, 1,
+                                        hv_trans_cache_hash(ab_code, sizeof ab_code), NULL, 0, &out) < 0);
         hv_trans_cache_free(&s2);
         remove(afile);
     }
