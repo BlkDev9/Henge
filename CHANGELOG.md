@@ -6,6 +6,127 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The typing loupe is pinned to the password box at the login screen, and a drag slides the piece it shows
+- While the login screen is up — until the user is in — the loupe above the keyboard now
+  records only the screen's bottom centre, where the password box is: any slide is dropped
+  and a drag inside it does nothing, so it can no longer be left looking somewhere else
+  (`ios/Henge/SessionView.swift`).
+- A drag inside the loupe slides the piece it shows, the picture moving with the finger like
+  a map: one full width of the loupe moves the piece one piece-width across the Mac's screen,
+  held inside the screen's edges, and it stays where it was dragged until the keyboard closes.
+  The capture re-runs while the slide moves, so the piece keeps travelling even when the
+  guest's screen stands still (`ios/Henge/SessionView.swift`).
+
+### Cross-slide replay is back, and the warm-boot failures are fixed: the exit stub's target was stale
+
+- Warm boots failed seconds in after the anchor replay landed, and the hang was blamed on the
+  literal pool's data addresses sliding apart from the exec addresses. XNU's own source does not
+  bear that out: a kernel collection (the kernel and every prelinked kext, `MH_FILESET`) is slid
+  as one piece by `kernel_collection_adjust_mh_addrs`, and the panic log's `Kernel slide` and
+  `Kernel text exec slide` are both that same slide plus a fixed per-build offset (the printed
+  formulas differ only by the linked distance from `__TEXT` to `__TEXT_EXEC`). What actually broke
+  was a guest address sitting in the **words** of a replayed block rather than in its pool or its
+  site records: the chainable exit's stub keeps the target's VA in its data for `hv_chain_thunk`
+  (`ldr x0, [x7, #8]` before leaving for the dispatcher), `hv_translate_place` rewrote only the
+  slot address words, and `use_plan` slid `site.target` without touching those words. So on a
+  warm boot every unchained exit of a replayed block left the dispatcher at the *previous* boot's
+  address -- a deterministic guest panic or hang seconds in, and one clean run per cache delete
+  (`core/translate.c`).
+- Placement now writes the stub data's target words from `site.target` (which `use_plan` has
+  slid): it is what the emitter put there for a fresh block, and the slid address for a replayed
+  one. A `put_xjump` block that puts its target inline in the words (pool exhausted) is no longer
+  recorded rather than replayed with a stale address (`Emit.nocache`).
+- The literal pool now says what each value is, marked by the emitter where it puts it, and
+  placement moves exactly those values: `HV_TC_POOL_PC` (a guest address built from the block's
+  own PC -- branch targets, exit PCs, ADR/ADRP and literal-load results, a helper's PC) moves by
+  the slide, which is what the same instruction computes at the new PC; `HV_TC_POOL_PLAIN` is now
+  a constant that never moves (sysreg values, the commpage offset, helper op words);
+  `HV_TC_POOL_EXEC_KEY` is `hv_exec_key` of a target page and the recording run's host addend, not
+  an address that slides -- its check misses after a slide and the exit takes its slow path; host
+  pointers keep their kinds and are rebuilt from this boot's mappings. The old rule moved any
+  value within 4 GiB of the anchor, which cannot say whether a value is an address at all. The
+  emitter's `pptr` bitmap is now a per-entry `pkind` array (`core/translate.c`,
+  `core/trans_cache.h`).
+- Cross-boot replay is turned back on everywhere: `use_plan` no longer refuses a plan with a
+  literal, the spill answers and promotes records from another boot's anchor at the invariant
+  address, and the anchor line says the arena's plans are replayed at this boot's addresses. The
+  lookup is unchanged: space 1 (entries with an anchor) is probed by `va - anchor`, the bytes'
+  hash still decides, and a plan whose block slid by some other amount is simply not found
+  (`core/translate.c`, `core/trans_cache.c`, `core/trans_cache.h`). `HV_TRANS_CACHE_VERSION` 12 and
+  `henge-trans-12`.
+- Tests: `tests/test_trans_cache.c` checks the new kinds and that a ring record appended under one
+  anchor is answered under another and keeps its own anchor for placement (and is refused at the
+  recording boot's raw VA in the invariant space); `tests/test_jit.c` gains
+  `test_cross_slide_replay` -- the `condbr` program is copied to another page-aligned address with
+  the original's bytes cleared, the machine's anchor is moved by that slide after a flush, and the
+  copy must still give the native run's answer from replayed plans (`cache_replays` > 0). That test
+  fails on the old stub data: the dispatcher would be sent to the cleared original.
+
+### The typing loupe shows the screen as it is instead of blending frames
+- Every new frame in the loupe above the keyboard was applied under an animation, so the
+  `Image` crossfaded the previous picture into the new one — at the loupe's 30 fps tick that
+  smeared consecutive guest frames into a blend instead of showing what is on the screen.
+  Only the loupe's first picture still rides its own transition in; later frames swap plain
+  (`ios/Henge/SessionView.swift`).
+
+### The surface pool keeps a video surface whole, so a decode target's frame costs no allocation, no remap storm and no new IOSurface
+- The log of 2026-12-23 (iPad Pro M4, Sequoia guest) has the wallpaper's video composited with
+  the video decoder off, and its numbers say where the time went: `surface setup 0.52 s in 23
+  (remaps 14367, pooled 0, deferred 0)` — 625 `vm_remap` calls and a fresh 27 MB allocation,
+  host IOSurface and Metal textures for every frame, because the guest's VideoToolbox makes a
+  new decode surface each frame and the pool refused to keep one: `parkSurface` turned a planar
+  surface away (`s->iosurface || s->planar_desc`), and the take was gated `planes < 2`, so every
+  frame paid the whole setup again, on the worker that also encodes the guest's draws — with
+  `GPU frames/10s 5` in the same window.
+- The pool keeps a planar surface now: its buffer, its page list and — with them — its host
+  IOSurface and the per-plane hashes that say what that IOSurface holds (`HvSurfacePoolEntry`
+  carries the IOSurface and the hashes; `parkSurface` takes a planar one whose IOSurface is this
+  mapping's alone, which `hv_pvg_metal_unmap` has just taken the table entry away from; a shared
+  one is still let go whole). The take is by shape, and the caller compares the taken page list
+  with its own: the same list needs no remap at all, a different one is remapped to these pages,
+  and either way the allocation, the IOSurface and its textures are the take's to skip. An
+  adopted IOSurface is registered under the new surface's key with its hashes, as `newIOSurface`
+  registers one it made, so the first sync copies the planes that changed — a frame the guest
+  wrote that hashes the same as what the IOSurface holds is that same picture, and skipping it
+  is right. `HV_PVG_SURFACE_POOL` keeps its switch; its byte bound is 192 MB, and its six
+  entries hold six 4K x420 decode targets beside the plain ones.
+- What this does not fix is the device-off software decode itself (two of the guest's three
+  vCPUs) or the compositor's own 4K render surfaces; and when the guest hands each frame a
+  different page list, the remaps of a taken buffer remain — the take still skips the allocation,
+  the IOSurface and the textures. The next log is the measurement: `pooled` above 0 in a video
+  stretch, `surface setup` near its plain-surface cost, and the remap count per frame 0 where
+  the page list repeats.
+- Verified on the build Mac: `build/test_devices` compiles and reports 550 checks, 0 failures,
+  and `make ios-sim-lib` compiles `devices/pvg_metal.m` clean. Not booted in a guest.
+
+### The install steps' wheel turns again, through its fast, slow and back cycle
+- The wheel in each step's row never moved: its angle was computed from the timeline
+  frame's own date against now — always zero — so it stood at one angle forever. It is
+  measured from a clock that advances now, and the cycle's speeds were rebuilt to turn
+  exactly what its comment promised: a turn and a half fast, half a turn slow, two turns
+  to the four-second period, so the seam where one loop hands to the next is invisible —
+  the old speeds turned 617° to the period and jumped 103° backwards at every seam
+  (`ios/Henge/InstallView.swift`).
+
+### The Start button recolours with the swap's flight instead of snapping
+- Swapping Macs gave the Start button its new accent in one frame while the tab pill eased
+  through the change. `DeskButtonStyle` now runs changes to its `accent` and `accentLight` on
+  `DeskMotion.switchFly`, the same curve the tab pill uses, so the button's fill and label travel
+  with the flight (`ios/Henge/Theme.swift`).
+
+### The Details page's backdrop is a live material, and Guest Tools can be reinstalled from it
+- The Details page blurred a saved snapshot of the Mac taken when the page opened, so the blur
+  behind the page rarely changed. It is now the live session through the system's thin material,
+  layered twice for a wider blur and under a darker wash (`ios/Henge/SessionView.swift`).
+- The Helper card gains a Reinstall Guest Tools button while Guest Tools is running and current:
+  it runs the same set up command, keeping the shared folder, clipboard and native touch
+  (`ios/Henge/SessionView.swift`).
+
+### Engine tuning descriptions say only what the knob does, without the off-state explanations
+- Removed the clauses describing what happens when a switch is off (sleep-wait's spin-and-yield
+  aside, the video decoder's software fallback, its log's silence, and tiles' software fallback),
+  so each description states the feature and its effect alone (`ios/Henge/EngineTuning.swift`).
+
 ### Cross-slide replay is suspended: the exec fileset and the kernelcache slide independently
 
 - Warm boots hung or panicked seconds in, every time, and deleting the cache bought exactly one
