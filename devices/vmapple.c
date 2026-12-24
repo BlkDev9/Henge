@@ -375,12 +375,20 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
        a couple of minutes in, which is exactly what the two builds that preferred the file
        did. */
     const char *ram_file = getenv("HV_RAM_FILE");
+    /* HV_RAM_NO_LEDGER defaults to 1: guest RAM stays in the app's footprint as anonymous
+       memory, because the out-of-footprint region and the file-backed shape both let iOS
+       reclaim or thrash guest pages. Set HV_RAM_NO_LEDGER=0 to opt back into them. */
+    int ram_no_ledger = 1;
+    const char *nlv = getenv("HV_RAM_NO_LEDGER");
+    if (nlv && *nlv && atoi(nlv) == 0) ram_no_ledger = 0;
     b->ram = MAP_FAILED;
-    if (!getenv("HV_RAM_NO_LEDGER")) {
+    if (!ram_no_ledger) {
         uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
         if (free_of_footprint) b->ram = free_of_footprint;
     }
-    if (b->ram == MAP_FAILED && ram_file && *ram_file) {
+    /* HV_RAM_NO_LEDGER=1 also skips the file-backed path: that shape is unusably slow
+       (every guest write dirties a file page), so a no-ledger run uses anonymous in-footprint RAM. */
+    if (b->ram == MAP_FAILED && ram_file && *ram_file && !ram_no_ledger) {
         int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
             unlink(ram_file);
