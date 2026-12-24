@@ -155,21 +155,55 @@ kernelcache (`kernelcache.release.mac17p`):
 
 That is the difference from Sequoia: there the software wake still started
 the subsystem; on 27 the wake is a no-op and the system wants the hardware
-side first — the `dispdfr` device-tree node (and/or the bridge's DFR-present
-flag). Two ways to get the bar on 27, in the order to try them:
+side first. Two ways to get the bar on 27, in the order to try them:
 
 1. **Start the subsystem by hand on the guest** — one command decides
    whether anything more than presence is missing:
    `sudo launchctl kickstart -k system/com.apple.touchbarserver`, then watch
    for `GINF` in the log. If the panel gets claimed, the fix is small (the
-   helper or the set up command starts the server); if `TouchBarServer`
-   exits because it finds no DFR hardware, this path is closed.
-2. **Emulate the presence** — add the `dispdfr,t8103` node to the guest's
-   ADT (`host/dt_fixup.c` already grows Apple's tree) and see how far the
-   H13G-DFR kext gets; the panel's frames then flow through the guest's own
-   DCP display pipeline like on a real M1 Touch Bar Mac, which is a much
-   larger emulation than the USB panel but is the path macOS 27 actually
-   supports.
+   set up command or a root LaunchAgent starts the server) — and the bar is
+   then the guest's own, with no helper stream behind it.
+2. **Emulate the presence** — closed, on the evidence (2026-12-24, below).
+
+## Why the dispdfr path is closed in this guest
+
+The dispdfr device is how a real M1/M2 Touch Bar MacBook Pro works — the
+panel hangs off the SoC's own display pipe, not off a T2. Its full tree was
+pulled from the real ADTs (Apple's macOS 26.0 restore for MacBookPro17,1,
+`tools/kcfetch.py DeviceTree.j293ap` + `tools/dtdec`): `/arm-io/dispdfr`
+(compatible `dispdfr,t8103`, MMIO at 0x28200000), `/arm-io/mipi-dsim` (the
+Synopsys DSI host, 0x28600000) with the Touch Bar panel under it
+(`/arm-io/mipi-dsim/lcddfr`, compatible `lcd,summit`), `/arm-io/dart-dispdfr`
+(the DFR head's IOMMU), and `/backlight-dfr`. The kernelcache that carries
+the drivers is the Touch Bar Macs' own — `kernelcache.release.mac13g` (t8103)
+has `AppleSynopsysMIPIDSIController`, `AppleSummitLCD` (matching `lcd,summit`
+on `AppleARMMIPIDSIDevice`), `AppleCLCD2`, and `AppleMobileDispH13G-DFR`
+(whose only personality is the backlight `AppleMobileADBE0` on
+`dispdfr,t8103`; the display side rides the CLCD2/M2Scaler pipeline).
+
+None of that can run in the guest:
+
+* the guest boots Apple's VM kernelcache (`kernelcache.release.vma2`), and it
+  contains **none** of them — zero hits for AppleCLCD2,
+  AppleSynopsysMIPIDSI, AppleSummitLCD, AppleMobileDispH13G-DFR, `dispdfr`
+  (it does carry `AppleM2ScalerCSCDriver` and the ACM DFR-presence probe,
+  `_detectDFRPresence`, whose strings sit beside `/arm-io/disp0` — but the
+  VM tree has no `disp0` at all, and Touch Bar and non-Touch Bar M1 Macs
+  have identical `/arm-io/disp0` properties, so presence does not come from
+  there either);
+* the on-disk kext bundles are stubs — `Info.plist` and signatures only, no
+  binary; the binaries exist only inside the per-model kernelcaches, and a
+  kernel cannot load a kext out of another kernel's cache;
+* the guest's system volume is Apple's sealed one, so nothing can be
+  injected; and the VM's ADT (`DeviceTree.vma2macosap`) has no SoC display
+  nodes at all — the VM display is Apple's own paravirtualized graphics
+  device (`pvg`), which is why the guest's screen works without any of this.
+
+So the guest can never drive a DFR display head: the emulation would have to
+be a whole different guest shape (a real SoC emulation booting a t8103
+kernelcache), not an addition to the vmapple guest. The USB panel stays the
+vehicle; on 27 the only missing piece is that nothing starts
+`TouchBarServer` — the kickstart test above decides how small the fix is.
 
 ## Open questions for the first run on a device
 
