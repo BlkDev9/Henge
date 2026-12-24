@@ -380,6 +380,7 @@ typedef struct HvMachine {
 
     HvJitRegion jit;
     HvTransCache trans_cache;  /* persistent translation cache (phase 3: every block's plan, placed again on the next boot) */
+    char *trans_cache_path;    /* where this boot saves it: read once, at init, so a settings change's unsetenv cannot pull the path out from under the stop's save (an empty "could not write" and a boot's plans lost) */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;

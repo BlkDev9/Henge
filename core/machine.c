@@ -679,6 +679,15 @@ static int init_rest(HvMachine *m) {
            replayed -- the per-block hash only covers the guest's bytes, not what made the code. */
         m->trans_cache.fingerprint = trans_cache_fingerprint(m);
         m->trans_cache.recording = hv_trans_cache_dump_env() != NULL;
+        /* The save path is read once, here, and kept: at the stop the save runs while the app's
+           settings may be unsetting HV_TRANS_CACHE (a switch change reapplies them), and a getenv
+           pointer handed over that race printed an empty "could not write" and lost the boot's
+           plans. Where this boot loaded from is where it saves. */
+        if (m->trans_cache.recording) {
+            const char *dp = hv_trans_cache_dump_env();
+            m->trans_cache_path = strdup(dp);
+            if (!m->trans_cache_path) m->trans_cache.recording = 0;
+        }
         const char *lp = hv_trans_cache_load_env();
         if (lp) {
             /* A fresh install has no file at all, and the first boot's file is the only one there
@@ -1206,10 +1215,13 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
-    /* Persistent translation cache: what this boot kept goes before tearing down. A cache that was
-       not recording (no dump path when it started) writes nothing: an empty file would only make
-       the next boot read one. */
-    hv_machine_trans_cache_save(m, hv_trans_cache_dump_env());
+    /* Persistent translation cache: what this boot kept goes before tearing down, to the path
+       this boot was given (kept from init: the environment may have moved under it). A cache that
+       was not recording (no dump path when it started) writes nothing: an empty file would only
+       make the next boot read one. */
+    hv_machine_trans_cache_save(m, m->trans_cache_path);
+    free(m->trans_cache_path);
+    m->trans_cache_path = NULL;
     hv_trans_cache_free(&m->trans_cache);
     memset(m, 0, sizeof *m);
 }
