@@ -593,12 +593,32 @@ static kern_return_t map_guest_pages(HvPvgLite *lite, vm_address_t base, uint32_
    Small surfaces keep the sequential walk: dispatching a few runs costs more than it saves. */
 /* One run of a surface's pages: a block vm_remap when the run is contiguous, page by page when it is not.
    Returns how many remaps it made; a failure is left in *failed. A page that does not get its remap --
-   absent in the list, past what the host has of guest RAM, or a remap that failed -- is cleared when
-   clear_unmapped asks: a fresh buffer is zero-filled anyway, but a taken one's page still holds the
-   previous surface's mapping, whose pages the guest has since freed and given to someone else -- sampling
-   it shows their new owner's bytes (the static menu bar of the 469cb68 log, which never healed, because
-   the page check compares the guest's page table with the surface's own list, and those agree), and
-   drawing through it writes them, which is what the guest's pmap panics of that log were made of. */
+   absent in the list, past what the host has of guest RAM, or a remap that failed -- is re-mapped over a
+   private zero page when clear_unmapped asks: a fresh buffer's page is its own zero page already, but a
+   taken one's page still carries the previous surface's mapping, whose pages the guest has since freed
+   and given to someone else -- sampling it shows their new owner's bytes (the static menu bar of the
+   469cb68 log, which never healed, because the page check compares the guest's page table with the
+   surface's own list, and those agree), and a write through the alias lands in whatever owns the guest's
+   page now. The zero page replaces the alias, so neither the CPU nor a later draw reaches the guest's
+   old page again. */
+/* A private zero page for those, made once and shared: vm_remap maps the same frame into every page
+   that asks, and a write to one of them (a GPU draw the buffer's texture still spans) stays in it. */
+static uint8_t *surface_zero_page(void) {
+    static uint8_t *page;
+    if (!page) {
+        vm_address_t at = 0;
+        if (vm_allocate(mach_task_self(), &at, 0x4000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
+        page = (uint8_t *)at; /* vm_allocate hands zero-filled memory */
+    }
+    return page;
+}
+
+static kern_return_t clear_surface_page(vm_address_t at) {
+    uint8_t *zero = surface_zero_page();
+    if (!zero) return KERN_FAILURE;
+    return remap_pages(at, zero, 0x4000);
+}
+
 static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32_t *pages, uint64_t start, uint64_t end, kern_return_t *failed, BOOL clear_unmapped) {
     uint64_t made = 0;
     uint64_t i = start;
@@ -610,21 +630,21 @@ static uint64_t map_surface_run(HvPvgLite *lite, vm_address_t base, const uint32
     for (; i < end; i++) {
         uint8_t *at = (uint8_t *)(base + (i << 14));
         if (!(pages[i] & 1)) { /* absent: nothing of the guest's is behind it */
-            if (clear_unmapped) memset(at, 0, 0x4000);
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
             continue;
         }
         uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
         if (!src) {
-            if (clear_unmapped) memset(at, 0, 0x4000);
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
             continue;
         }
         kern_return_t kr = remap_pages(base + (i << 14), src, 0x4000);
         made++;
         if (kr != KERN_SUCCESS) {
-            if (clear_unmapped) memset(at, 0, 0x4000);
+            if (clear_unmapped) clear_surface_page((vm_address_t)at);
             static int told_fail;
             if (told_fail++ < 8)
-                fprintf(stderr, "hengevm: pvg-metal: a surface page's remap failed (%x): its place in the buffer is cleared\n", kr);
+                fprintf(stderr, "hengevm: pvg-metal: a surface page's remap failed (%x): its place in the buffer now shows a zero page\n", kr);
             *failed = kr;
         }
     }

@@ -6,6 +6,30 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A surface page the guest has freed is no longer written: its alias is replaced with a zero page
+- The Sonoma run of the 2026-12-24 log (build b0d1ca8, Mac14,2, the pool on and working — `pooled`
+  and `parked` both nonzero, 169 parks in one window) panicked the guest kernel twice, the second
+  pair of the same family as the pmap panics the pool caused before the taken-surface fix. Boot 1's
+  own trap text is `Invalid/destroyed mutex %p: <0x%06x …` — a kernel mutex assert, kernel metadata
+  corrupted (boot 2's `Kernel instruction fetch abort at pc 0xfffffe0022da985c` text is the guest's
+  persisted older panic, not that boot's own).
+- Re-reading `map_surface_run`'s clear found the flaw. A page of a taken surface's buffer that does
+  not take its remap — absent in the new list, past the host's guest RAM, or a failed `vm_remap` —
+  still aliases the guest's OLD page for it, one the guest freed when it let the surface go and may
+  have given to someone else since. The fix wrote zeros **through that alias** (`memset` of the
+  16 KB page): a write into whatever owns the guest's page now — and it left the alias in place, so
+  a later draw into this buffer, whose texture still spans that page, wrote it again. The fresh
+  path's skip is safe because its page is the buffer's own zero page; the taken path's was not.
+- The alias is replaced now instead of written: `clear_surface_page` re-maps the buffer page over a
+  private zero page (`vm_remap` shares one frame across every page that asks, made once). It shows
+  zeros — what the fix was after — and every write to it, the GPU's included, lands in this host's
+  own memory, never in the guest's. The failed-remap log line says its place in the buffer now
+  shows a zero page.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones). Not booted in a guest: the next pool-on run on Sonoma is the measurement —
+  whether the panic family stays away with takes and parks flowing.
+
 ### The 2000-exec line counts what the surface pool parks, next to what it takes
 - The pool has never taken in any log since it was turned back on (build cf55859, macOS 27): every
   window reads `pooled 0`, where the log it was built from had `pooled 11` of 14. Nothing in the take
