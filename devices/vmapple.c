@@ -411,10 +411,27 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     if (b->ram == MAP_FAILED) {
         b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         /* The ordinary shape: guest RAM as anonymous pages of this process, counted in its
-           footprint (the app's raised limit is what makes it fit) and reclaim-safe in the
-           sense that matters -- the system does not take back what the app is charged for. */
-        if (b->ram != MAP_FAILED && m->log)
-            fprintf(stderr, "hengevm: guest RAM (%llu MB) is anonymous, in the footprint\n", (unsigned long long)(ram_size >> 20));
+           footprint (the app's raised limit is what makes it fit). The system does not take
+           back what the app is charged for -- but under heavy pressure anonymous pages can
+           still be purged, and a purged page refaults ZEROED, which zeroes the device tree
+           and panics iBoot on macOS 27. Ask the kernel not to page them out (MADV_PROTECT,
+           value 1024: the iPhoneOS SDK omits it, the kernel knows it) and log which way
+           that went; a refusal leaves them reclaimable. */
+        if (b->ram != MAP_FAILED) {
+            int protected = (madvise(b->ram, ram_size, 1024) == 0);
+            if (protected && m->log)
+                fprintf(stderr, "hengevm: guest RAM (%llu MB) is anonymous, in the footprint, protected from paging out\n",
+                        (unsigned long long)(ram_size >> 20));
+            else if (m->log)
+                fprintf(stderr, "hengevm: guest RAM (%llu MB) is anonymous, in the footprint (MADV_PROTECT refused: %s)\n",
+                        (unsigned long long)(ram_size >> 20), strerror(errno));
+            if (!getenv("HV_RAM_NO_PREFAULT")) {
+                struct PrefaultArgs *a = malloc(sizeof *a);
+                a->ram = b->ram, a->size = ram_size;
+                if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
+                else free(a);
+            }
+        }
     }
     if (b->ram == MAP_FAILED) return -1;
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
