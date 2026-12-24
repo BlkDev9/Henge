@@ -119,6 +119,58 @@ Tests: `make test-usb-touchbar` (enumeration, GINF, a framebuffer request
 drawn into the strip and forwarded, the ack, split requests, clear, HID
 touches, detach) and `make test-usb-touchscreen` (the shared plumbing).
 
+## Why the panel is never claimed on macOS 27 (the 27.3 guest log, 2026-12-24)
+
+The 27.3 guest (Mac17,13, build bbb0704) enumerated the panel — descriptors,
+`SET_CONFIGURATION`, the HID report descriptor — and then never claimed it:
+not one bulk transfer, no `GINF`, no `DFR service matched`. The helper's
+wake is why: it called `DFRSetStatus(2)` when it fell back to the
+first-generation stream, and `TouchBarServer` never appeared in any of the
+run's ~1760 guest process samples (the wake is what started it on Sequoia).
+Both DFR streams (second and first generation) were created and drew nothing.
+On the 27.2 build Mac the same probe (`tools/tbwake.m`: `DFRSetStatus(2)`,
+then `DFRGetStatus()` for ten seconds) reads 0 throughout, and no
+`TouchBarServer`/`ControlStrip` ever runs.
+
+So on macOS 27 nothing starts the Touch Bar subsystem without hardware, and
+the panel can only be claimed once `TouchBarServer` runs and loads
+DFRDisplay. What macOS 27 still ships, from the 27.2 build Mac and the 27.3
+kernelcache (`kernelcache.release.mac17p`):
+
+* the whole userspace stack — `TouchBarServer` (launchd, on-demand through
+  `com.apple.touchbarserver{,.mig,.plugin,.render}`), `DFRDisplay` (its match
+  dictionary fits the panel exactly), `DFRFoundation` (its MIG client still
+  targets `com.apple.touchbarserver.mig`, subsystem 0x820);
+* the iBridge *touch* side in the kernel: DriverKit personalities
+  `AppleDFR V1` (VID 0x05ac, PID 0x8600) and `AppleDFR V2` (PID 0x8302) on
+  `IOHIDInterface` — the emulated panel's HID digitizer would still be
+  consumed;
+* and the *display* side as pure hardware: the DFR panel is an
+  `AppleARMIODevice` device-tree device — `dispdfr,t8103` (M1, the
+  AppleMobileDispH13G-DFR kext) and `dispdfr,t8112` (M2, H14G-DFR) — plus
+  `ACMBridgeKernelService::_detectDFRPresence`, which asks the bridge chip
+  whether a DFR display is present and exports
+  `kACMEnvironmentVariableDFRPresent`. No Touch Bar Mac ships with macOS 27
+  hardware support any other way.
+
+That is the difference from Sequoia: there the software wake still started
+the subsystem; on 27 the wake is a no-op and the system wants the hardware
+side first — the `dispdfr` device-tree node (and/or the bridge's DFR-present
+flag). Two ways to get the bar on 27, in the order to try them:
+
+1. **Start the subsystem by hand on the guest** — one command decides
+   whether anything more than presence is missing:
+   `sudo launchctl kickstart -k system/com.apple.touchbarserver`, then watch
+   for `GINF` in the log. If the panel gets claimed, the fix is small (the
+   helper or the set up command starts the server); if `TouchBarServer`
+   exits because it finds no DFR hardware, this path is closed.
+2. **Emulate the presence** — add the `dispdfr,t8103` node to the guest's
+   ADT (`host/dt_fixup.c` already grows Apple's tree) and see how far the
+   H13G-DFR kext gets; the panel's frames then flow through the guest's own
+   DCP display pipeline like on a real M1 Touch Bar Mac, which is a much
+   larger emulation than the USB panel but is the path macOS 27 actually
+   supports.
+
 ## Open questions for the first run on a device
 
 * ~~The exact `bInterfaceSubClass`/`bInterfaceProtocol` values in DFRDisplay's
