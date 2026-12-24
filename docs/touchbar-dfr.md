@@ -111,9 +111,11 @@ The frames reach the app through the same store the helper's JPEGs do
 polls, waiting strip and touch routing all work unchanged; TouchBar.swift
 decodes the panel's rows as a 24-bit CGImage directly.
 
-The helper keeps its DFR stream as the fallback for older macOS, and its
-`DFRSetStatus(2)` (three seconds after the ask, on the first-generation
-fallback) is what wakes `TouchBarServer` on macOS 26/27.
+The helper keeps its DFR stream as the fallback for older macOS; below macOS 26
+its `DFRSetStatus(2)` (three seconds after the ask, on the first-generation
+fallback) is what wakes `TouchBarServer`. On macOS 26 and later (helper
+interface version 4) it leaves the DFR simulator alone and only keeps the
+Touch Bar server running — see the 27.3 run below.
 
 Tests: `make test-usb-touchbar` (enumeration, GINF, a framebuffer request
 drawn into the strip and forwarded, the ack, split requests, clear, HID
@@ -164,6 +166,27 @@ side first. Two ways to get the bar on 27, in the order to try them:
    set up command or a root LaunchAgent starts the server) — and the bar is
    then the guest's own, with no helper stream behind it.
 2. **Emulate the presence** — closed, on the evidence (2026-12-24, below).
+
+## The 27.3 run with the poke (build 9d90127, 2026-12-24)
+
+The helper woke the service at ~137 s ("the Touch Bar server's service is
+reachable; asking launchd to start it") and the panel was enumerated at boot
+(descriptors, `SET_CONFIGURATION`, HID report descriptor) — but not one
+`GINF` followed, and the helper's next Touch Bar line only arrived at ~308 s,
+just after the device had asked macOS to shut down at ~305 s. Everything
+between the poke log and "streaming (second generation)" is the deprecated
+DFR simulator path: its first call appears to wait on `TouchBarServer` (the
+server may be wedged serving a simulator request whose rendering path is gone
+on 26/27) and only returned as the Mac shut down. Both simulator streams
+still drew nothing.
+
+So the helper (interface version 4) leaves the DFR simulator alone on macOS
+26 and later: it pokes the Touch Bar server while the strip is asked for,
+checks the process list so a running server gets no more messages, and logs
+"the Touch Bar server is running (pid N)" (or "stopped"). The emulated USB
+panel is the display there; the guest's own `TouchBarServer` claims it and
+`GINF`/frames follow. On macOS 15 and earlier the DFR stream fallback is
+unchanged.
 
 ## Why the dispdfr path is closed in this guest
 

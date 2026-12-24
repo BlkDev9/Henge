@@ -28,6 +28,7 @@
 #include <sys/file.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
+#include <sys/sysctl.h>
 
 #define HOST "10.0.2.4"
 
@@ -35,8 +36,10 @@
 // older Guest Tools from the current one (host/share.c, Sharing.touchBarHelperVersion). 1 was
 // the first to report one, and streams the Mac's Touch Bar when the device asks for it; 2 also
 // sends every line it logs to Henge (hengeReport), which is where a Touch Bar that does not
-// appear says why; 3 starts the Touch Bar server itself, whose DFR wake is dead on macOS 27.
-#define HENGE_AGENT_VERSION 3
+// appear says why; 3 starts the Touch Bar server itself, whose DFR wake is dead on macOS 27;
+// 4 leaves the DFR simulator alone on macOS 26 and later, where the emulated USB panel is the
+// display and the simulator calls can wedge the Touch Bar server for minutes.
+#define HENGE_AGENT_VERSION 4
 
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
 // which only keeps the session; the same lines are appended to helper.log in
@@ -571,7 +574,7 @@ static unsigned tbStarts; /* counts touchBarStart()s, so an old wait cannot touc
 
 /* The Touch Bar server's spawn, declared here for touchBarStart and defined below touchBarStop. */
 static dispatch_source_t tbServerTimer;
-static int tbServerPoked, tbServerLookedUp;
+static int tbServerPoked, tbServerLookedUp, tbServerSeen = -1;
 static void startTouchBarServerPoke(void);
 
 /* Looks for both generations' symbols in both private frameworks (the second generation's are
@@ -641,14 +644,30 @@ static void sendTouchBarFrame(IOSurfaceRef surface) {
     request(@"POST", [NSString stringWithFormat:@"/.henge/touchbar/frame?w=%zu&h=%zu", w, h], jpeg, &status, NULL);
 }
 
+static int tbPanelOnly;
+
+/* macOS 26 and later: the DFR simulator APIs are deprecated and no longer draw, and calling
+   them can wedge the Touch Bar server for minutes (the 27.3 guest sat ~170 s between its poke
+   log and its first stream log, the Mac shutting down in between). There the emulated USB
+   panel is the display — the guest's own TouchBarServer draws into it over USB — so the helper
+   only starts that server and leaves the DFR stream alone. */
+static BOOL touchBarSimulatorGone(void) {
+    return [[NSProcessInfo processInfo] operatingSystemVersion].majorVersion >= 26;
+}
+
 /* The simulator's calls are made on the main thread, as the apps that show the DFR display
    make them, and its display stream belongs to the main run loop. `tbStream` and `tbSimulator`
    are the main thread's alone: touchBarLoop hands the start, the stop and the touches over
    with dispatch_async. */
 static void touchBarStart(void) {
-    /* Even when this Mac's DFR frameworks give no stream, the emulated panel only needs the
-       Touch Bar server up: the guest's own TouchBarServer draws into it over USB. */
-    startTouchBarServerPoke();
+    if (touchBarSimulatorGone()) {
+        startTouchBarServerPoke();
+        if (!tbPanelOnly) {
+            tbPanelOnly = 1;
+            hengeLog(@"Touch Bar: macOS 26 or later: the panel is the display (no DFR simulator stream)");
+        }
+        return;
+    }
     if (tbStream || !loadTouchBar()) return;
     tbLastFrame = 0;
     tbStarts++;
@@ -732,16 +751,54 @@ static void touchBarStop(void) {
     hengeLog(@"Touch Bar: stopped");
 }
 
+/* The Touch Bar server's process, if it is running: the process list is readable without
+   entitlements, where launchd's system job state is not. -1 when it is not there. */
+static pid_t touchBarServerPid(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return -1;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return -1;
+    pid_t found = -1;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+        size_t count = size / sizeof *procs;
+        for (size_t i = 0; i < count; i++) {
+            if (!strcmp(procs[i].kp_proc.p_comm, "TouchBarServer")) {
+                found = procs[i].kp_proc.p_pid;
+                break;
+            }
+        }
+    }
+    free(procs);
+    return found;
+}
+
 /* Starting the Touch Bar subsystem on macOS 27: the DFR wake no longer reaches
    TouchBarServer — on the 27.3 guest the server appeared in none of the run's process
    samples despite the helper's DFRSetStatus(2) — and the emulated panel can only be claimed
    once the server runs and loads DFRDisplay. The server is an on-demand launchd service, so
-   a send to its Mach service is what spawns it: while the device asks for the strip, a timer
-   sends a bare MIG header to com.apple.touchbarserver.mig every three seconds. A GUI
-   session's lookup of a system service works where a sandboxed shell's is refused; the send
-   is only the spawn's trigger — MIG rejects the short message and the server ignores it.
-   The first look-up that succeeds is logged once, so the log says the poke went out. */
+   a send to its Mach service is what spawns it: while it is not running and the device asks
+   for the strip, a timer sends a bare MIG header to com.apple.touchbarserver.mig every three
+   seconds. A GUI session's lookup of a system service works where a sandboxed shell's is
+   refused; the send is only the spawn's trigger — MIG rejects the short message and the
+   server ignores it. The first look-up that succeeds is logged once, so the log says the poke
+   went out, and the process list says whether the server came up (a server that is already
+   running gets no more messages, so the poke cannot keep disturbing it). */
 static void pokeTouchBarServer(void) {
+    pid_t pid = touchBarServerPid();
+    if (pid > 0) {
+        if (tbServerSeen != 1) {
+            tbServerSeen = 1;
+            hengeLog(@"Touch Bar: the Touch Bar server is running (pid %d)", (int)pid);
+        }
+        return;
+    }
+    if (tbServerSeen == 1) {
+        tbServerSeen = 0;
+        hengeLog(@"Touch Bar: the Touch Bar server stopped");
+    } else if (tbServerSeen < 0) {
+        tbServerSeen = 0;
+    }
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t kr = bootstrap_look_up(bootstrap_port, (char *)"com.apple.touchbarserver.mig", &port);
     if (kr != KERN_SUCCESS) {
@@ -774,7 +831,7 @@ static void startTouchBarServerPoke(void) {
     pokeTouchBarServer();
     tbServerTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(tbServerTimer, DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_timer(tbServerTimer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC);
     dispatch_source_set_event_handler(tbServerTimer, ^{ pokeTouchBarServer(); });
     dispatch_resume(tbServerTimer);
 }
