@@ -89,7 +89,10 @@ addresses in the kernelcache, which slid by another amount, and replaying them w
 pointers -- every warm boot hung or panicked seconds in, and deleting the cache bought exactly one
 good run. Telling the two kinds of address apart needs to know what each literal names, which the
 plan does not carry (the two regions sit numerically next to each other, their jitter
-overlapping), so nothing that the slide moves is replayed across boots. A plan recorded under no
+overlapping). What crosses the slide now is exactly what cannot be wrong: a plan whose pool holds
+only host pointers -- the emitter marked where it put them, and the replay rebuilds them from
+this boot's own mappings -- replays across boots, its branch targets moved by the exec delta the
+anchor gives. A plan that materializes a guest literal is decoded again. A plan recorded under no
 anchor (nothing was known yet, or the block is outside the image: user code, iBoot) is keyed by
 its raw VA and physical page and is answered only there. The physical page may differ only when
 the plan holds no host pointer into a RAM region: the cache also indexes entries by (VA, flags)

@@ -30,7 +30,9 @@
    needs to know what each literal names, which the plan does not carry. An entry still carries
    the text anchor of the boot that recorded it (the verified vmm-present handler) and the
    lookup keys are published in the invariant, the VA less that anchor; use_plan answers a plan
-   only under its own boot's anchor and decodes anything else again (core/translate.c). A cache
+   under its own boot's anchor, and across boots only one whose pool holds no guest literal
+   (host pointers are rebuilt from this boot's mappings; a literal cannot say whether it names
+   exec or data), decoding anything else again (core/translate.c). A cache
    from another macOS build or another machine is skipped block by block, and a block whose code
    changed never runs a stale translation. The file as a whole is refused when the emitter's
    fingerprint differs, which is what the per-block hash cannot see: the same bytes translated by a

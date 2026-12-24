@@ -34,6 +34,13 @@ Every change keeps its original author in the git history.
   slides.
 - `tests/test_trans_cache.c` now checks the new rule: a record appended under one boot's anchor
   is not answered in another's ring, and the same boot's own anchor answers it.
+- One piece of the replay survives, the part that cannot be wrong: a plan whose pool holds only
+  host pointers -- the emitter marked where it put them -- still replays across boots. Its
+  pointers are rebuilt from this boot's own mappings (that path never moved them by the slide),
+  and its branch targets are exec addresses, which the anchor's delta moves rightly. A plan that
+  materializes a guest literal is decoded again, because the literal cannot say whether it names
+  exec or data. A warm boot keeps the replays of blocks that carry no materialized address; the
+  rest cost one translation, as before the rebase landed.
 
 ### The cache belongs to one guest, and stays that way
 
