@@ -21,28 +21,27 @@
    those bytes, and lookup() compares it against the page it is about to translate, at the same
    VA and flags. The physical page may differ: the plan holds no physical address, so a page the
    guest mapped again keeps its plan (hv_trans_cache_find_content). A plan from another boot is
-   answered only under the boot that recorded it: the guest slides its kernel image a new offset
-   every boot, and the executable fileset and the rest of the kernelcache slide independently of
-   each other (the anchor's offset from the kernel base wanders ~17 MB over four boots; a Sonoma
-   paniclog names Kernel slide 0x21c38000 beside Kernel text exec slide 0x229a8000), so one
-   anchor cannot rebase what a plan's words name -- the branch targets are exec addresses, the
-   literal-pool values are mostly data addresses in the kernelcache, and telling the two apart
-   needs to know what each literal names, which the plan does not carry. An entry still carries
-   the text anchor of the boot that recorded it (the verified vmm-present handler) and the
-   lookup keys are published in the invariant, the VA less that anchor; use_plan answers a plan
-   under its own boot's anchor, and across boots only one whose pool holds no guest literal
-   (host pointers are rebuilt from this boot's mappings; a literal cannot say whether it names
-   exec or data), decoding anything else again (core/translate.c). A cache
-   from another macOS build or another machine is skipped block by block, and a block whose code
-   changed never runs a stale translation. The file as a whole is refused when the emitter's
-   fingerprint differs, which is what the per-block hash cannot see: the same bytes translated by a
-   different emitter. The app also tags every boot with the Mac's own id (HV_GUEST_CACHE_ID, part of the
-   fingerprint in core/machine.c): two macOS kernels are linked at the same fixed addresses, the
-   content lookup names no physical page, and the slide between two kernels' anchors means nothing,
-   so another guest's plan can pass the byte test for a block it was never made for. */
+   placed at this boot's addresses: the guest slides its kernel image a new offset every boot, so
+   an entry carries the text anchor of the boot that recorded it (the verified vmm-present
+   handler), the lookup keys are published in the invariant, the VA less that anchor (the same
+   value every boot computes for the same block), and placement moves the plan by the slide the
+   block itself moved. What moves is decided by what each pool value is, marked by the emitter at
+   the instruction that made it: an address built from the block's own PC slides with the block
+   (that is what the same instruction computes at the new PC, whatever the guest did to the
+   image), a constant does not, a TLB exec key is fixed to the recording run's mapping and misses
+   into its slow path, and a host pointer is rebuilt from this boot's mappings. The bytes' hash
+   still decides: a plan is answered only where those same bytes are, so a plan that slid by some
+   other amount than its PC is simply not found. A cache from another macOS build or another
+   machine is skipped block by block, and a block whose code changed never runs a stale
+   translation. The file as a whole is refused when the emitter's fingerprint differs, which is
+   what the per-block hash cannot see: the same bytes translated by a different emitter. The app
+   also tags every boot with the Mac's own id (HV_GUEST_CACHE_ID, part of the fingerprint in
+   core/machine.c): two macOS kernels are linked at the same fixed addresses, the content lookup
+   names no physical page, and the slide between two kernels' anchors means nothing, so another
+   guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 11u
+#define HV_TRANS_CACHE_VERSION 12u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -70,10 +69,13 @@
    anchor of the boot that recorded it (the field at record byte 40) and placement moving a
    plan's guest addresses by the slide: a version 10 file's entries carry no anchor, and replaying
    one in a boot whose kernel image sits elsewhere would place branch targets and pool addresses
-   of the boot that wrote it. hv_translate_emitter_stamp
+   of the boot that wrote it. Version 12 is the bump that follows every pool value carrying what
+   kind of value it is (HV_TC_POOL_*: a constant, a guest address built from the block's PC, a
+   TLB exec key, a host pointer): a version 11 plan's PLAIN values were moved by their distance
+   from the anchor, which cannot say whether a value is an address at all. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-11"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-12"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -92,15 +94,27 @@
 #define HV_TRANS_CACHE_MAX_SITES 1024u
 #define HV_TRANS_CACHE_MAX_PLAN  (1u << 20)
 
-/* A pool value that was a host pointer: the offset is from the RAM region it points into (a block
-   can touch another region than the one it was translated from), and placement turns it back into
-   a pointer on this run. Everything else is guest data and stays as written. Which value is one is
-   marked where the emitter puts it (put_lit_ptr, core/translate.c), not guessed from its number
-   when the plan is recorded: a guest address can fall inside a host mapping's range, and would
-   then be moved to another run's mapping on replay. 1..8 index m->ram[];
-   0x80 | index is that region's per-page code map. HV_MAX_RAM is 8 and core/machine.h cannot be
-   included here, so translate.c checks the index against m->nram when it reads one back. */
+/* What a pool value is, marked by the emitter where it puts the value (core/translate.c) rather
+   than guessed from its number: a guest address can fall inside a host mapping's range, and a
+   constant can sit next to a symbol.
+   HV_TC_POOL_PLAIN is a constant that never moves (a sysreg value, the commpage offset, the op
+   word of a helper info).
+   HV_TC_POOL_PC is a guest address the emitter built from the block's own PC -- a branch target,
+   an exit's PC, what an ADR/ADRP or a literal load builds, a helper's PC. It slides with the block:
+   placement adds the slide the block itself moved (the anchor difference), because it is what the
+   same instruction computes at the PC the block is placed at now.
+   HV_TC_POOL_EXEC_KEY is hv_exec_key of a target page and its host addend, a tag built for the
+   recording run's mapping and TLB slot. It is not an address that slides and is placed as written;
+   after a slide its comparison misses (both the tag and the baked slot index are the old ones) and
+   the exit takes its slow path, which is right at any slide.
+   The rest are host pointers: the offset is from the RAM region they point into (a block can touch
+   another region than the one it was translated from), and placement turns them back into a
+   pointer on this run. 1..8 index m->ram[]; 0x80 | index is that region's per-page code map.
+   HV_MAX_RAM is 8 and core/machine.h cannot be included here, so translate.c checks the index
+   against m->nram when it reads one back. */
 #define HV_TC_POOL_PLAIN        0u
+#define HV_TC_POOL_PC           0x10u
+#define HV_TC_POOL_EXEC_KEY     0x11u
 #define HV_TC_POOL_RAM_MASK     0x07u
 #define HV_TC_POOL_RAM_HOST(i)  ((uint8_t)(1u + (i)))
 #define HV_TC_POOL_CODEPAGES(i) ((uint8_t)(0x80u | (i)))

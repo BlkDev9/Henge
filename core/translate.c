@@ -87,11 +87,18 @@ typedef struct {
     uint32_t nrel;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
-    /* Which pool values are host pointers (a RAM region's base or its per-page code map): the cache keeps those
-       as offsets from their region, and only those. A value is marked here, where it is put, rather than guessed
-       from its number when the plan is recorded: a guest address can fall inside a host mapping's range, and a
-       plan replayed on the next boot would then move it by the difference between two runs' mappings. */
-    uint32_t pptr[MAX_LITS / 32];
+    /* What each pool value is, marked where the emitter puts it, so the cache can move exactly the
+       values that follow the block's own slide and leave the rest alone. A value's number says
+       nothing about that: a guest address can fall inside a host mapping's range, and a constant can
+       sit next to a symbol. POD_PC: a guest address computed from the block's PC (ADR/ADRP, a
+       literal load's address, an exit's or call's target, a helper's PC) -- it moves by the slide the
+       block itself moved, because it is what the same instruction computes at the new PC. POD_FIXED:
+       a constant that never moves (a sysreg value, the commpage's offset, the op word of a helper
+       info). POD_KEY: hv_exec_key of a target page and its host addend, a TLB tag built for the
+       recording boot; after a slide the check it feeds misses and the exit takes its slow path.
+       POD_HOST: a pointer into this process's RAM mapping (put_lit_ptr), kept as an offset from its
+       region and rebuilt on replay. */
+    uint8_t pkind[MAX_LITS];
     uint32_t npool;
     LitFix fix[MAX_LITS];
     uint32_t nfix;
@@ -126,6 +133,7 @@ typedef struct {
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int replaying;                      /* filling this from a cached plan: placement must not record it again */
+    int nocache;                        /* a guest address sits in the words with nothing the cache can slide (see put_xjump) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
     int overflow;
 } Emit;
@@ -243,22 +251,33 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08; on the lab desktop's benchmark, 2026-11-30, 20-70% slower, one
    JavaScriptCore run 11x). */
-static void put_lit(Emit *e, int reg, uint64_t value) {
+enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST };
+
+static void put_lit_kind(Emit *e, int reg, uint64_t value, uint8_t kind) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
     uint32_t i = e->npool;
     e->pool[i] = value;
-    e->pptr[i >> 5] &= ~(1u << (i & 31)); /* a plain value: never moved to another run's mapping */
+    e->pkind[i] = kind;
     e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x58000000u | reg);
 }
 
-/* The same for a host pointer: the RAM region's base or its per-page code map (core/trans_cache.h keeps
-   those as offsets). Nothing in the emitted code needs to know: the value is the same in this run's words. */
-static void put_lit_ptr(Emit *e, int reg, uint64_t value) {
-    uint32_t n = e->npool;
-    put_lit(e, reg, value);
-    if (e->npool != n) e->pptr[n >> 5] |= 1u << (n & 31);
-}
+/* A guest address computed from this block's PC (a branch target, an exit's PC, the address a
+   PC-relative instruction builds): the value the same instruction yields at whatever PC the block
+   is placed at. The cache moves it by the block's slide on replay. */
+static void put_lit(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_PC); }
+
+/* A constant: a sysreg value, the commpage offset, an op word. It does not move. */
+static void put_lit_fixed(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_FIXED); }
+
+/* The exec TLB key of a target page and its host addend: built for the recording boot's mapping and
+   TLB slot, and not an address that slides. It stays as written on replay; the check it feeds then
+   misses and takes its slow exit path, which is correct at any slide. */
+static void put_lit_key(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_KEY); }
+
+/* A host pointer: the RAM region's base or its per-page code map (core/trans_cache.h keeps those
+   as offsets). Nothing in the emitted code needs to know: the value is the same in this run's words. */
+static void put_lit_ptr(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_HOST); }
 
 /* adr xR, <16-byte HvHelperInfo in the pool> */
 
@@ -360,9 +379,9 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
            (flags at [x7], the target at [x7, #8]), so the hot part keeps just the three instructions. */
         uint32_t info = e->npool;
         e->pool[info] = data;
+        e->pkind[info] = POD_FIXED;
         e->pool[info + 1] = target;
-        e->pptr[info >> 5] &= ~(1u << (info & 31));
-        e->pptr[(info + 1) >> 5] &= ~(1u << ((info + 1) & 31));
+        e->pkind[info + 1] = POD_PC;
         e->npool += 2;
         e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
         put(e, 0x10000007u);             /* adr x7, data */
@@ -378,6 +397,9 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
     put(e, 0);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
+    /* The target sits in the words, with no pool entry or site the cache could slide: such a block
+       is not recorded rather than replayed from another boot with this boot's targets around it. */
+    e->nocache = 1;
 }
 
 /* Leave the block with pc = target. */
@@ -507,7 +529,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         uint32_t off = HV_CPU_TLB + hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table) * (uint32_t)sizeof(HvTlbEntry) + 16;
         put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);  /* add x7, x28, #off & ~0xfff */
         put(e, LDR_X(7, 7, off & 0xfff));
-        put_lit(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
+        put_lit_key(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
         put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
         to_miss = e->n;
         put(e, CBNZ_X(7));                                      /* not mapped so now: the branch cache */
@@ -583,9 +605,9 @@ static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rfla
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     uint32_t info = e->npool;
     e->pool[info] = pc;
+    e->pkind[info] = POD_PC;           /* the instruction's guest PC: slides with the block */
     e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
-    e->pptr[info >> 5] &= ~(1u << (info & 31)); /* a guest PC and the instruction: plain values */
-    e->pptr[(info + 1) >> 5] &= ~(1u << ((info + 1) & 31));
+    e->pkind[info + 1] = POD_FIXED;    /* the instruction and its op: a constant */
     e->npool += 2;
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
@@ -737,24 +759,28 @@ static void translate_copy(Emit *e, uint32_t insn) {
     unspill(e, regs, n);
 }
 
-/* Write a translation-time constant to guest register rd (31 is XZR here). */
-static void put_const_to(Emit *e, int rd, uint64_t value) {
+/* Write a translation-time value to guest register rd (31 is XZR here). `kind` is what the value
+   is (POD_*): a constant that does not move, or a guest address built from the block's PC. */
+static void put_const_kind(Emit *e, int rd, uint64_t value, uint8_t kind) {
     if (rd == 31) return;
     if (!is_stolen(rd)) {
-        put_lit(e, rd, value);
+        put_lit_kind(e, rd, value, kind);
         return;
     }
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
-    put_lit(e, s, value);
+    put_lit_kind(e, s, value, kind);
     put(e, STR_X(s, 28, slot_of(rd)));
     unspill(e, &s, 1);
 }
 
+/* A constant the guest is given (a sysreg value, 0 or 1): it does not move. */
+static void put_const_to(Emit *e, int rd, uint64_t value) { put_const_kind(e, rd, value, POD_FIXED); }
+
 static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
     int64_t imm = sext(((insn >> 5) & 0x7ffff) << 2 | ((insn >> 29) & 3), 21);
     uint64_t value = (insn >> 31) ? (pc & ~0xfffull) + ((uint64_t)imm << 12) : pc + imm;
-    put_const_to(e, insn & 0x1f, value);
+    put_const_kind(e, insn & 0x1f, value, POD_PC);
 }
 
 /* Bits 54..48 take bit 55's value. Guest pointers are never signed, so for a
@@ -926,7 +952,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4);
-            else put_const_to(e, 30, pc + 4);
+            else put_const_kind(e, 30, pc + 4, POD_PC);
         }
         put_branch_exit(e, target, 1);
         return 1;
@@ -1670,7 +1696,7 @@ static int put_counter(Emit *e, int r) {
     if (type == 0) return 0;
     if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
     put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
-    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+    put_lit_fixed(e, 6, COMMPAGE_TIMEBASE_OFFSET);
     put(e, LDR_X(6, 6, 0));
     put(e, ADD_LSL(r, r, 6, 0));
     return 1;
@@ -2386,6 +2412,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->in_cold = 0;
     e->flat = hv_knob[HV_K_TEST2];
     e->overflow = 0;
+    e->nocache = 0;
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
@@ -2551,7 +2578,7 @@ static void record_plan(HvMachine *m, HvBlock *b) {
         spill_only = 1;
     }
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
-    if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL) return;
+    if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL || e->nocache) return;
     /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
        verified handler site, decided per boot from the guest's code and policy) chose it, and a
        replay does not ask again. */
@@ -2561,13 +2588,16 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     uint64_t values[HV_TRANS_CACHE_MAX_POOL];
     for (uint32_t k = 0; k < e->npool; k++) {
         uintptr_t at = (uintptr_t)e->pool[k];
-        uint8_t kind = HV_TC_POOL_PLAIN;
+        uint8_t kind;
         values[k] = e->pool[k];
-        if (e->pptr[k >> 5] & (1u << (k & 31))) {
+        switch (e->pkind[k]) {
+        case POD_HOST: {
             /* A host pointer, marked where the emitter put it (put_lit_ptr): a guest address that falls in a
-               host mapping's number range stays plain, and is not moved to another run's mapping on replay.
-               One inside no RAM region is a host address the format cannot state: not cached rather than wrong. */
+               host mapping's number range stays a guest address, and is not moved to another run's mapping on
+               replay. One inside no RAM region is a host address the format cannot state: not cached rather
+               than wrong. */
             int found = 0;
+            kind = HV_TC_POOL_PLAIN;
             for (int i = 0; i < m->nram && !found; i++) {
                 uintptr_t host = (uintptr_t)m->ram[i].host, maps = (uintptr_t)m->ram[i].code_pages;
                 if (host && at >= host && at < host + m->ram[i].size) {
@@ -2581,9 +2611,24 @@ static void record_plan(HvMachine *m, HvBlock *b) {
                 }
             }
             if (!found) return;
-        } else if (m->jit.base && at >= (uintptr_t)m->jit.base &&
-                   at < (uintptr_t)m->jit.base + (size_t)m->jit.capacity * 4) {
-            return; /* a plain value inside the code cache is a host address the format cannot state */
+            break;
+        }
+        case POD_PC:
+            /* An address computed from the block's own PC: it slides with the block (use_plan). */
+            kind = HV_TC_POOL_PC;
+            break;
+        case POD_KEY:
+            /* A TLB exec tag of a guest page and the recording run's host mapping: not an address that
+               slides. On replay the check it feeds misses and the exit takes its slow path. */
+            kind = HV_TC_POOL_EXEC_KEY;
+            break;
+        default:
+            /* A constant: never moved. */
+            kind = HV_TC_POOL_PLAIN;
+            if (m->jit.base && at >= (uintptr_t)m->jit.base &&
+                at < (uintptr_t)m->jit.base + (size_t)m->jit.capacity * 4)
+                return; /* a host address the format cannot state (and one not marked as one) */
+            break;
         }
         kinds[k] = kind;
     }
@@ -2689,12 +2734,19 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     /* The slot each stub chains through, which the emitter left zero: a host address cannot be in
        what the cache keeps, and a replayed block is placed with a slot replay took for it, not the
-       one its plan was recorded with. Written into the copy that is about to go to the JIT. */
+       one its plan was recorded with. Written into the copy that is about to go to the JIT.
+       The stub's own data also keeps the target's guest VA, which hv_chain_thunk hands the
+       dispatcher at [x7, #8] when the slot is not chained: that is a guest address, and a plan from
+       another boot carries the recording boot's. site.target is this boot's (use_plan moved it by
+       the slide), so it is written back here -- it is what the emitter wrote for a fresh block, and
+       for a replayed one it is the slid address the thunk must leave with. */
     for (uint32_t k = 0; k < e->nsite; k++) {
         uint32_t *w = stub_data(e, e->site[k].stub, e->site[k].stub_cold);
         uint64_t at = (uint64_t)(uintptr_t)&m->slots[e->site[k].slot];
         w[0] = (uint32_t)at;
         w[1] = (uint32_t)(at >> 32);
+        w[2] = (uint32_t)e->site[k].target;
+        w[3] = (uint32_t)(e->site[k].target >> 32);
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
@@ -2796,45 +2848,33 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
    the hit. The region's base and its code map name no page: every page shares them, so they stay as
    they are (the code finds the page from the base it already holds). */
 static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa,
-                    uint64_t slide, uint64_t anchor_file) {
+                    uint64_t slide) {
     Emit *e = &E;
-    HvTransCache *c = &m->trans_cache;
-    /* Cross-boot replay is limited to plans that name no guest address in a literal. The guest's
-       executable fileset and the rest of its kernelcache slide independently: the 2026-12-23 logs
-       read the anchor's offset from the kernel's own base wander ~17 MB over four macOS 27 boots
-       (all four are the same handler, each ending 0b4), and a Sonoma paniclog names Kernel slide
-       0x21c38000 beside Kernel text exec slide 0x229a8000. A plan's branch targets are exec
-       addresses, which the anchor's delta moves rightly; its literal values are guest constants
-       that may name exec or data, the two slid by different amounts, and the value cannot say
-       which (the regions sit numerically next to each other, their jitter overlapping). Replaying
-       them wrote stale pointers: every warm boot hung or panicked seconds in, and deleting the
-       cache bought exactly one good run. So a plan that carries a guest literal is decoded again
-       when it comes from another boot's anchor; a plan whose pool holds only host pointers -- the
-       emitter marked where it put them -- still replays, its pointers rebuilt from this boot's
-       own mappings, its branch targets moved by the slide. Same-boot replay is untouched: this
-       boot's plans, and the spill keeping what making room drops, run under this boot's own two
-       slides. */
-    if (anchor_file && anchor_file != c->anchor)
-        for (uint32_t k = 0; k < p->npool; k++)
-            if (p->kinds[k] == HV_TC_POOL_PLAIN) return 1;
+    /* `slide` is how far this block's PC moved: this boot's anchor less the one the plan was recorded
+       under (0 for the boot's own plans, for plans recorded under no anchor, and for a plan answered at
+       the VA it was recorded at). The bytes' hash decided that these bytes sit here now, so every guest
+       address the emitter built from a PC -- a branch target, an exit's PC, what an ADR/ADRP or a
+       literal load builds -- is the value the same instruction computes at this PC, which is the old
+       value plus the slide. Nothing else moves: a constant stays a constant, and a TLB exec key
+       (HV_TC_POOL_EXEC_KEY) was built for the recording run's mapping and TLB slot, so its check
+       simply misses and the exit takes its slow path. Host pointers are rebuilt from this run's
+       mappings, and the exit slots' targets (in the site records, and the words the stub data keeps
+       for the chain thunk) are rewritten by placement. */
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
     const int moved = b->pa != from_pa;
     const uint64_t delta = b->pa - from_pa; /* both pages are aligned: in-page offsets stay as they were */
-    /* The pool as the file keeps it. Two kinds of value were host pointers, and become pointers
-       into this process's mappings again; a region this machine does not have means the plan is
-       not for it. A plain value that sits inside the slid image of the boot that recorded it moves
-       with this boot's slide: the image is one linked piece, so every symbol address in it shifts
-       by the same amount between boots, and the plan's words are only ever allowed to name those
-       (a runtime address exists in memory, and the code loads it). */
+    /* The pool as the file keeps it: a constant as written, a PC-built guest address moved by the
+       slide, a host pointer rebuilt into this process's mappings (a region this machine does not
+       have means the plan is not for it). */
     for (uint32_t k = 0; k < p->npool; k++) {
         uint8_t kind = p->kinds[k];
-        if (kind == HV_TC_POOL_PLAIN) {
-            uint64_t v = p->pool[k];
-            if (slide) {
-                uint64_t d = v > anchor_file ? v - anchor_file : anchor_file - v;
-                if (d < HV_TRANS_SLIDE_WINDOW) v += slide;
-            }
-            e->pool[k] = v; continue;
+        if (kind == HV_TC_POOL_PLAIN || kind == HV_TC_POOL_EXEC_KEY) {
+            e->pool[k] = p->pool[k];
+            continue;
+        }
+        if (kind == HV_TC_POOL_PC) {
+            e->pool[k] = p->pool[k] + slide;
+            continue;
         }
         uint32_t region = (kind & 0x80u) ? (uint32_t)(kind & HV_TC_POOL_RAM_MASK) : (uint32_t)(kind - 1u);
         if (region >= (uint32_t)m->nram) return 1;
@@ -2926,7 +2966,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 &&
-                use_plan(m, b, &p, entry->ninsns, b->pa, PLAN_SLIDE(entry->anchor), entry->anchor) == 0) {
+                use_plan(m, b, &p, entry->ninsns, b->pa, PLAN_SLIDE(entry->anchor)) == 0) {
                 /* Something asked for these bytes again: what makes room keeps this plan. */
                 c->entries[idx].used = 1;
                 return 0;
@@ -2941,8 +2981,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
-                use_plan(m, b, &p, ninsns, c->entries[cidx].pa, PLAN_SLIDE(c->entries[cidx].anchor),
-                         c->entries[cidx].anchor) == 0) {
+                use_plan(m, b, &p, ninsns, c->entries[cidx].pa, PLAN_SLIDE(c->entries[cidx].anchor)) == 0) {
                 c->entries[cidx].used = 1;
                 return 0;
             }
@@ -2959,7 +2998,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         HvTransCacheEntry rec;
         uint32_t ninsns = 0;
         if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec) == 0 &&
-            use_plan(m, b, &p, ninsns, b->pa, PLAN_SLIDE(rec.anchor), rec.anchor) == 0) {
+            use_plan(m, b, &p, ninsns, b->pa, PLAN_SLIDE(rec.anchor)) == 0) {
             /* The record's own entry is the key the arena has to answer under, and its hash is of the
                same bytes: a promotion that cannot go in (already there, no room) costs nothing. */
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
@@ -2973,7 +3012,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         /* The locked form here would take c->lock again under hv_translate_replay's own hold:
            the first block of a boot with a spill file never came back from it. */
         if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec) == 0 &&
-            use_plan(m, b, &p, ninsns, spa, PLAN_SLIDE(rec.anchor), rec.anchor) == 0) {
+            use_plan(m, b, &p, ninsns, spa, PLAN_SLIDE(rec.anchor)) == 0) {
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;
