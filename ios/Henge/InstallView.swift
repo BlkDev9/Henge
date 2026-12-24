@@ -385,13 +385,14 @@ struct InstallView: View {
         }
     }
 
-    /// The waiting wheel's angle after `t` seconds of turning: the plain spin's own speed
-    /// (a turn in 1.4) for two seconds, slowed to about two fifths — moving, never stopped —
-    /// for the two after, then back to normal, over and over. Each four-second period turns
-    /// exactly twice, so the seam where one loop hands to the next is invisible.
+    /// The waiting wheel's angle after `t` seconds of turning: fast for two seconds, slowed
+    /// to a third of that — moving, never stopped — for the two after, then back to normal,
+    /// over and over. Each four-second period turns exactly twice (the fast phase a turn and
+    /// a half, the slow one half a turn), so the seam where one loop hands to the next is
+    /// invisible.
     private static func wheelAngle(_ t: TimeInterval) -> Double {
-        let fast = 360 / 1.4
-        let slow = 360 - fast
+        let fast = 270.0  // a turn and a half over the two seconds it runs
+        let slow = 90.0   // half a turn over the two seconds it runs
         let u = max(t, 0).truncatingRemainder(dividingBy: 4)
         let turned = u < 2 ? u * fast : 2 * fast + (u - 2) * slow
         return turned.truncatingRemainder(dividingBy: 360)
@@ -414,7 +415,12 @@ struct InstallView: View {
                         .font(.system(size: 15, weight: i < stage ? .bold : .regular))
                         .foregroundStyle(i < stage ? Desk.good : Desk.dim)
                         .rotationEffect(.degrees(i < stage || reduceMotion ? 0
-                                                 : Self.wheelAngle(wheel.date.timeIntervalSinceNow)))
+                                                 // The turn is measured from a clock that
+                                                 // advances, not from the frame's own date:
+                                                 // `timeIntervalSinceNow` against the frame
+                                                 // itself is always zero, and the wheel
+                                                 // stood at one angle forever.
+                                                 : Self.wheelAngle(wheel.date.timeIntervalSinceReferenceDate)))
                         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                         .animation(reduceMotion ? nil : DeskMotion.press, value: stage)
                 }

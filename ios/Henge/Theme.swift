@@ -608,6 +608,11 @@ struct DeskButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
+            // A Mac swap hands the button its new accent as one colour: like the tab
+            // pill, the button runs the change on the flight's own curve instead of
+            // snapping to it.
+            .animation(DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion), value: accent)
+            .animation(DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion), value: accentLight)
             .onChange(of: configuration.isPressed) { _, down in press?(down) }
     }
 }
