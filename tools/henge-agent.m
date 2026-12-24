@@ -411,14 +411,20 @@ static void reportKeyboardFocus(BOOL focused) {
    the system has registered but not yet listed as enabled is still the one to select. Enabling
    is the --enable path's job (and the one call macOS asks permission for): this only selects,
    so a retry never re-prompts. The caller runs this on the main thread: the TIS calls answer
-   through the window server's input machinery and fail (-50) from any other. */
-static BOOL selectHengeInput(void) {
+   through the window server's input machinery and fail (-50) from any other. `who` names the
+   path in the log: the same -50 means different things from the login agent (a source TIS
+   holds but the session has not enabled) and from --enable (expected: the session the set up
+   command runs in cannot select a source it just enabled). */
+static BOOL selectHengeInput(NSString *who) {
     NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
     NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-    if (!sources.count) return NO;
+    if (!sources.count) {
+        hengeLog(@"input method (%@): no input source named Henge Input is registered", who);
+        return NO;
+    }
     TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
     OSStatus status = TISSelectInputSource(input);
-    if (status != noErr) hengeLog(@"input method: could not select Henge Input (%d)", (int)status);
+    if (status != noErr) hengeLog(@"input method (%@): could not select Henge Input (%d)", who, (int)status);
     return status == noErr;
 }
 
@@ -438,12 +444,18 @@ static int runInputMethod(void) {
     /* The retries sit on a utility thread, but every attempt's TIS work is marshalled onto the
        main one (which NSApp run is serving): from any other thread the calls fail (-50), and a
        failed attempt used to re-prompt the enable permission without ever selecting. The
-       attempts select only — the enable permission is asked once by --enable. */
+       attempts select only — the enable permission is asked once by --enable. The app's end is
+       logged and stops the retries: when NSApp run returns the IMK service is gone, and a
+       dispatch_sync onto a main queue nobody serves would hang the loop silently. */
+    static _Atomic int selectAttempts;
+    static _Atomic BOOL appFinished;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         for (int attempt = 0; attempt < 5; attempt++) {
+            if (atomic_load(&appFinished)) return;
+            atomic_store(&selectAttempts, attempt + 1);
             __block BOOL selected = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
-                selected = selectHengeInput();
+                selected = selectHengeInput(@"login");
             });
             if (selected) {
                 hengeLog(@"input method: Henge Input is the current input source");
@@ -455,6 +467,8 @@ static int runInputMethod(void) {
     });
     [NSApplication sharedApplication];
     [NSApp run];
+    atomic_store(&appFinished, 1);
+    hengeLog(@"input method: the input method's app finished after %d attempt(s)", atomic_load(&selectAttempts));
     return 0;
 }
 
@@ -502,7 +516,7 @@ static int enableInputMethod(void) {
             TISInputSourceRef input = (__bridge TISInputSourceRef)source;
             TISEnableInputSource(input);
         }
-        ok = selectHengeInput();
+        ok = selectHengeInput(@"enable");
         [NSApp stop:nil];
     });
     [NSApp run];

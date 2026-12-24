@@ -43,7 +43,9 @@ From its extracted `__TEXT` (`tools/dsc/extract.c`, see below):
 
 * it matches an **IOUSBInterface** in userspace, keys `bInterfaceClass`,
   `bInterfaceSubClass`, `bInterfaceProtocol`, and re-checks
-  **idVendor == 0x05ac** in its match callback;
+  **idVendor == 0x05ac** in its match callback; the values are
+  **0x10 / 0 / 0** (read out of macOS 27.2's cache with `tools/dsc/dscseg.c`,
+  see the open questions below);
 * it opens the interface (`USBInterfaceOpen`), talks bulk in/out, and speaks a
   packet protocol with `kDFRDisplayCommandGetInfo` (`GINF`), readiness
   (`REDY`), clear (`CLDR`/`CLRD`) and framebuffer updates (`UDCL`);
@@ -119,11 +121,20 @@ touches, detach) and `make test-usb-touchscreen` (the shared plumbing).
 
 ## Open questions for the first run on a device
 
-* The exact `bInterfaceSubClass`/`bInterfaceProtocol` values in DFRDisplay's
-  match dictionary (class 0x10 is confirmed; the callback also re-checks only
-  idVendor in the disassembly read so far). The device presents 0/0; if
-  macOS's dictionary wants more, the log's `DFR service matched` line never
-  comes and the hook can read the dictionary next.
+* ~~The exact `bInterfaceSubClass`/`bInterfaceProtocol` values in DFRDisplay's
+  match dictionary~~ — read out of macOS 27.2's DFRDisplay with
+  `tools/dsc/dscseg.c` (dscextract only reaches `__TEXT`; the match
+  dictionary's CFString constants live in `__AUTH_CONST` and the builder at
+  `__TEXT`+0x17c0 passes stack slots to `CFNumberCreate`,
+  `kCFNumberIntType`): the dictionary is `IOUSBInterface` with
+  **bInterfaceClass 0x10, bInterfaceSubClass 0, bInterfaceProtocol 0** —
+  exactly what the panel presents, so the identity needs no change. The
+  same build's match callback still re-checks `idVendor == 0x05ac`.
+  Note the macOS 27.2 constants are dead code in DFRDisplay's own segments
+  until its notification registers — on Sequoia the panel was enumerated but
+  never claimed, which fits TouchBarServer simply not loading DFRDisplay
+  there (the DFR simulation still works, so the hardware path never starts);
+  the macOS 27 guest's log is the test.
 * Whether the frame rectangles arrive in the strip's own landscape space (the
   Linux driver rotates the DRM plane into it; Apple's sender may differ) — the
   first device log says so, and the app shows a rotated strip if not.
