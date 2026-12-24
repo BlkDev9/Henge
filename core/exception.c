@@ -122,14 +122,21 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                     fprintf(stderr, " x%d=%llx", i, (unsigned long long)cpu->x[i]);
                 }
                 fprintf(stderr, " sp=%llx\n", (unsigned long long)cpu->sp);
+                /* 64 words, not 24: a panic's varargs that spilled to the stack sit deeper than
+                   the first 192 bytes -- "zone_require failed: address not in a zone (addr: %p)
+                   @%s:%d" dumped its addr in x3 but its file and line never showed, and both the
+                   addr's own frame and the ones under it carry them. */
+                uint64_t stack_words[64];
+                unsigned nstack = 0;
                 fprintf(stderr, "  stack at sp:");
-                for (int i = 0; i < 24; i++) {
+                for (int i = 0; i < 64; i++) {
                     uint64_t va = cpu->sp + (uint64_t)i * 8, spa;
                     uint64_t v;
                     if (hv_mmu_access(cpu, va, HV_ACC_READ, 1, &spa) || hv_phys_read(cpu->m, spa, &v, 8)) {
                         fprintf(stderr, " --");
                         break;
                     }
+                    stack_words[nstack++] = v;
                     fprintf(stderr, " %llx", (unsigned long long)v);
                 }
                 fprintf(stderr, "\n");
@@ -140,8 +147,10 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                    at the first byte that is not text. */
                 {
                     /* x3 sits at sp + 0x198 in both fresh dumps of this panic: a stack slot
-                       by the panic's argument area, where a formatted name would live. */
-                    static const int text_regs[] = {1, 2, 3, 19};
+                       by the panic's argument area, where a formatted name would live. x4-x7
+                       are a panic's next varargs -- zone_require's "@%s:%d" puts its file
+                       there when the call passes it in registers. */
+                    static const int text_regs[] = {1, 2, 3, 19, 4, 5, 6, 7};
                     for (unsigned t = 0; t < sizeof text_regs / sizeof *text_regs; t++) {
                         uint64_t va = cpu->x[text_regs[t]];
                         if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;
@@ -178,6 +187,35 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
                             for (unsigned k = 0; k < rn; k++) fprintf(stderr, " %02x", raw[k]);
                             fprintf(stderr, "\n");
                         }
+                    }
+                }
+                /* The stack's own pointers that read as text: a panic's varargs that spilled past
+                   the registers -- the "@%s:%d" of zone_require's call dumped its addr in a
+                   register but never its file and line -- are on this stack as kernel pointers to
+                   strings. Each kernel-shaped word is read for one; the first six that hold four
+                   printable bytes or more are printed with where they sat, so the file name and
+                   the call site's line land in the log the same way the format string does. */
+                {
+                    unsigned said = 0;
+                    for (unsigned w = 0; w < nstack && said < 6; w++) {
+                        uint64_t va = stack_words[w];
+                        if (va < 0xfffffe0000000000ull || va >= 0xfffffff000000000ull) continue;
+                        char text[49];
+                        unsigned n = 0;
+                        while (n < 48) {
+                            uint64_t pa;
+                            uint8_t c;
+                            if (hv_mmu_access(cpu, va + n, HV_ACC_READ, 1, &pa) || hv_phys_read(cpu->m, pa, &c, 1)) break;
+                            if (c == 0) break;
+                            if (c < 32 || c >= 127) { n = 0; break; }
+                            text[n++] = (char)c;
+                        }
+                        text[n] = 0;
+                        if (n < 4) continue;
+                        /* The format string itself is one of these (it is x2's, printed above);
+                           saying it again on the stack says where the call's frame put it. */
+                        fprintf(stderr, "  text at sp+%u %llx: \"%s\"\n", w * 8, (unsigned long long)va, text);
+                        said++;
                     }
                 }
                 fprintf(stderr, "  vbar %llx\n", (unsigned long long)cpu->vbar_el1);

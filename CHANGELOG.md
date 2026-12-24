@@ -6,6 +6,26 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A panic's dump reaches the varargs that spilled to the stack
+- The 2026-12-24 log's macOS 27 panic is `zone_require failed: address not in a zone (addr: %p)
+  @%s:%d` — a kernel zone assert, the freed-memory family the "Invalid/destroyed mutex" panic of the
+  Sonoma run is in — and its dump named the addr (a guest stack address, `fffffe4bd52995f8`) but never
+  the `@%s:%d` that says which call site. The dump stopped at 24 words of the stack and tried strings
+  at x1, x2, x3 and x19 only, and a panic's varargs sit deeper or in x4-x7.
+- The dump now takes 64 words of the stack (512 bytes, enough for the panic frame's own arguments and
+   a caller's), and both the x4-x7 registers and every kernel-shaped word on that stack are read for
+   text — the first six that hold four printable bytes or more are printed with where they sat
+   (`text at sp+N …`). The format string is one of those stack words, which says where the call's
+   frame put its arguments; the file name is the one the next panic is for.
+- What the same log says about the panic's surroundings, for the next one to be judged against: the
+  standing debugger trap (`pc fffffe001c9aede0`, the same backtrace shape as the oldest standing
+  issue at its slide) fired twice and was ridden out, the zone_require panic came minutes later, and
+  between them the guest was downloading hard (rx 2-6.6 MB a 10 s) and had just built two 4K
+  surfaces (`3840x2160`, 24-64 MB). `HV_STATS` was off for this boot, so the turn-overs the JIT cap
+  makes are invisible in it — the next run should keep it on.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures; `build/test_jit`
+  12 programs x 2 seeds, 0 failures; `build/test_exc` 103 checks, 0 failures. Not booted in a guest.
+
 ### The unchain holds the translation lock per batch of slots, not per slot
 - The unchain's per-slot cost was the lock. The same arrays the scan walks at 0.6 us a slot (its
   prefetch, the 2026-12-24 log) and the contiguous drain at 0.12, the unchain walked at ~4-8 us —
