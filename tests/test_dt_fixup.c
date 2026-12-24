@@ -370,45 +370,22 @@ static void test_adt(void) {
    trees). The host sets slots the tree already carries in place, and
    inserts the missing ones only on the finished tree `boot_args` names
    (hv_dt_fixup_tree holds it, then a poll patches it as the final tree):
-   inserting into a copy iBoot is still building in iBootStage1 is what
-   30814ab scoped the insert away from. A model with no cut-out (the Neo)
-   gets nothing either way. Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
+   the keys are set only where the tree already carries the slot, in place;
+   nothing is inserted, on any copy, held or not, because a moved tail panics
+   macOS 27 in iBootStage1. A model with no cut-out (the Neo) gets nothing
+   either way. Mac17,13's cut-out is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
-    /* A tree with none of the slots: the holding pass inserts nothing; the final-tree
-       patch on the next poll does, with no knob and no wait for iBoot (the timing it
-       worked at before 41c18ae). */
+    /* A tree with none of the slots: nothing is inserted, holding pass or final tree. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26)); /* the holding pass inserts nothing */
-    hv_dt_fixup_poll(); /* the final tree: now the insert may run */
-    static const char *const keys[] = {"partially-occluded-display", "artwork-device-subtype",
-                                       "artwork-scale-factor", "front-cam-offset-from-center",
-                                       "has-round-cornered-mac-display", "oled-display",
-                                       "supports-burnin-mitigation"};
-    static const uint32_t sizes[] = {4, 4, 4, 20, 4, 4, 4};
-    static const uint32_t values[] = {1, 1986, 2, 0, 1, 1, 1}; /* the blob is checked below */
-    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
-        const uint8_t *in = memmem(adt, sizeof adt, keys[k], strlen(keys[k]));
-        CHECK(in != NULL);
-        if (in) {
-            CHECK(le32t(in + 32) == sizes[k]);  /* the property's size */
-            CHECK(le32t(in + 36) == values[k]); /* its value (0 for the blob) */
-        }
-    }
+    hv_dt_fixup_poll(); /* the final tree: still no insert (in place only) */
+    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
+    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
+    CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
     CHECK(!memmem(adt, sizeof adt, "island-notch-location", 21)); /* the iPhone's key is not inserted */
-    /* The occlusion key goes first: it is the one that turns the island on. */
-    const uint8_t *occl = memmem(adt, sizeof adt, "partially-occluded-display", 26);
-    const uint8_t *other = memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30);
-    CHECK(occl && other && occl < other);
     hv_dt_fixup_poll(); /* a second pass adds nothing */
-    { /* the front-camera blob, byte for byte as the 2026 trees carry it */
-        static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                         0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                         0x00, 0x00, 0x00, 0x00};
-        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
-        CHECK(in && !memcmp(in + 36, blob, 20));
-    }
     /* A model with no cut-out gains no display identity, held or not. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);

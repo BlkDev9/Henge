@@ -476,66 +476,9 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         }
         off += (taken + 3) & ~3u;
     }
-    /* A /product node of a notched model that carries none of the display
-       identity yet (the VM firmware's tree does not): append the missing ones
-       after its last property, moving its children along in the grow slack
-       the same way a grown value does. The node's prop_count rises to match,
-       and the walk's returned size grows with it, so the published length
-       follows (patch_final republishes it). The Mac's occlusion key goes
-       first: it is the one that turns the tall menu bar and the island on.
-       Only on the finished tree `boot_args` names (grow_final_only), never on
-       a copy iBoot still builds in iBootStage1: patch_final passes
-       final_only=1 and does not wait for iBoot's finalize, so this insert
-       runs at the first poll after `boot_args` names the tree, while iBoot
-       still runs -- before the kernel exists, and before the 20 ms wait
-       41c18ae added around it. That is the timing the tall bar worked at. */
-    if (apply && display_on && parent_is_product && want_island_pt && grow_root && grow_final_only) {
-        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
-                                            "artwork-scale-factor", "front-cam-offset-from-center",
-                                            "has-round-cornered-mac-display", "oled-display",
-                                            "supports-burnin-mitigation"};
-        uint64_t at = (uint64_t)(p - grow_root);
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
-            const char *nm = names[k];
-            uint8_t *q = p + 8;
-            int have = 0;
-            for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
-                uint32_t sz = le32(q + 32) & 0x7fffffff;
-                if (!memcmp(q, nm, strlen(nm) + 1)) have = 1;
-                q += 36 + ((sz + 3) & ~3u);
-            }
-            if (have) continue;
-            uint32_t vsz = !strcmp(nm, "front-cam-offset-from-center") ? 20 : 4;
-            uint64_t need = 36 + ((vsz + 3) & ~3u);
-            if (at + off > grow_span || grow_span + need > grow_room) continue;
-            memmove(p + off + need, p + off, grow_span - (at + off));
-            uint8_t *slot = p + off;
-            memset(slot, 0, 32);
-            memcpy(slot, nm, strlen(nm));
-            put_le32(slot + 32, vsz);
-            memset(slot + 36, 0, (vsz + 3) & ~3u);
-            if (!strcmp(nm, "artwork-device-subtype"))
-                put_le32(slot + 36, want_subtype); /* the panel's native height in pixels */
-            else if (!strcmp(nm, "artwork-scale-factor"))
-                put_le32(slot + 36, 2);
-            else if (!strcmp(nm, "front-cam-offset-from-center")) {
-                static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
-                                                 0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-                                                 0x00, 0x00, 0x00, 0x00};
-                memcpy(slot + 36, blob, 20);
-            } else
-                put_le32(slot + 36, 1); /* the flag keys are 1 */
-            put_le32(p, nprop + 1);
-            nprop++;
-            off += need;
-            grow_span += need;
-            (*changed)++;
-            if (!diag) {
-                diag = 1;
-                fprintf(stderr, "hengevm: device tree: /product gains %s\n", nm);
-            }
-        }
-    }
+    /* The /product display identity is no longer inserted: iBootStage1 walks
+       the tree and a moved tail panics macOS 27 (b52410ccdddf740:497). The keys
+       are set only where the tree already carries the slot (in place, above). */
     /* The root's rom, where the tree carries no slot for it. No tree Apple ships
        has one -- the firmware's DeviceTree.vma2macosap (checked against the macOS
        27.2 restore image) and a real Mac's (DeviceTree.j714sap) alike carry the
@@ -1177,7 +1120,7 @@ static uint64_t room_after(uint64_t off, uint64_t len) {
    structure, so the growth stops there. Only patch_final uses this: by then
    `boot_args` names the tree, so iBootStage1 is over. */
 static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 0, cap = 368;
+    uint64_t room = 0, cap = 64;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }
