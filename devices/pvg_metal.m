@@ -190,7 +190,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
        to Metal). Stage Manager makes a new surface for every window snapshot it draws, on this same worker, so
        the next log's surface setup time says whether that is what a slammed window switch is waiting for. */
     double surface_time;
-    uint64_t surface_setups, surface_remaps, surface_pool_hits, surface_defers;
+    uint64_t surface_setups, surface_remaps, surface_pool_hits, surface_pool_parks, surface_defers;
     /* HV_PVG_SURFACE_POOL: surfaces the guest let go, kept whole (their buffer and page list) so the next
        snapshot of the same window at the same size takes the mapping, not another vm_allocate and a thousand
        remaps. Bounded by count and bytes; a take waits for the buffer's own last command buffer. */
@@ -1867,6 +1867,7 @@ static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surfac
     if (!surface_pool) surface_pool = [NSMutableArray new];
     [surface_pool addObject:e];
     surface_pool_bytes += e->length;
+    surface_pool_parks++; /* the 2000-exec line's parked, next to its pooled: whether unmaps even arrive */
     while (surface_pool.count > SURFACE_POOL_MAX || surface_pool_bytes > SURFACE_POOL_BYTES) {
         if (!surface_pool.count) break;
         surface_pool_bytes -= ((HvSurfacePoolEntry *)surface_pool[0])->length;
@@ -3610,16 +3611,17 @@ typedef struct {
         if (!t0) t0 = now_seconds();
         os_unfair_lock_lock(&surface_lock);
         double setup_time = surface_time;
-        uint64_t setups = surface_setups, setup_remaps = surface_remaps, pool_hits = surface_pool_hits, defers = surface_defers;
+        uint64_t setups = surface_setups, setup_remaps = surface_remaps, pool_hits = surface_pool_hits,
+                 pool_parks = surface_pool_parks, defers = surface_defers;
         surface_time = 0;
-        surface_setups = surface_remaps = surface_pool_hits = surface_defers = 0;
+        surface_setups = surface_remaps = surface_pool_hits = surface_pool_parks = surface_defers = 0;
         os_unfair_lock_unlock(&surface_lock);
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu, pooled %llu, deferred %llu)\n",
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu row hand-backs, %llu row uploads, %llu surface mappings, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, surface setup %.2f s in %llu (remaps %llu, pooled %llu, parked %llu, deferred %llu)\n",
                 (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
                 (unsigned long long)remaps, (unsigned long long)row_handbacks, (unsigned long long)row_uploads,
                 (unsigned long long)surfaces_mapped, now_seconds() - t0, encode_time, gpu_wait_time,
                 setup_time, (unsigned long long)setups, (unsigned long long)setup_remaps,
-                (unsigned long long)pool_hits, (unsigned long long)defers);
+                (unsigned long long)pool_hits, (unsigned long long)pool_parks, (unsigned long long)defers);
         encode_time = gpu_wait_time = 0;
     }
     return YES;

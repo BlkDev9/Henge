@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The 2000-exec line counts what the surface pool parks, next to what it takes
+- The pool has never taken in any log since it was turned back on (build cf55859, macOS 27): every
+  window reads `pooled 0`, where the log it was built from had `pooled 11` of 14. Nothing in the take
+  path changed, so the question is one step earlier: do unmaps arrive and get parked at all, and the
+  log cannot say — only takes were counted.
+- `parkSurface` counts each entry it keeps now (`surface_pool_parks`), and the 2000-exec line prints
+  it between pooled and deferred (`pooled 3, parked 11`): parks with no takes is a shape or a fence
+  the take refuses; no parks at all is no unmaps — the macOS 27 driver may never tell the host a
+  surface was released, and then the pool is idle by the guest's choice, not broken.
+- Verified on the build Mac: `build/test_devices` reports 550 checks, 0 failures, and
+  `make ios-sim-lib` compiles `devices/pvg_metal.m` clean (its four warnings are the pre-existing
+  shadow-ivar ones).
+
 ### The stats' per-CPU line names the process each CPU was last seen running
 - The login hang of the 2026-12-24 stats run (iPad Pro M4, build cf55859, HV_STATS=1) sat at the
   login screen for two minutes with the same three kernel PCs (`fffffe002b3ac080`, `…2b3ac400`,
