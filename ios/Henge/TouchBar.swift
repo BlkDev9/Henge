@@ -149,7 +149,7 @@ import UIKit
         helper = state
         switch state {
         case .outdated:
-            HengeLog.log("touchbar", "Guest Tools is out of date: its helper has no Touch Bar; run Set Up Guest Tools again")
+            HengeLog.log("touchbar", "Guest Tools is out of date: run Set Up Guest Tools again")
         case .current:
             HengeLog.log("touchbar", "Guest Tools is current")
         case .missing, .unknown:
