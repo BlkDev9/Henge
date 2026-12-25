@@ -88,6 +88,9 @@ int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* A grouped access's whole-range TLB miss: fill the page for va and say 0 when the hot range
+   check (len up to 4096, table 0..2, write bit) now passes, else 1 for the dispatcher's plain block. */
+int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */

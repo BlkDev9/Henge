@@ -1964,6 +1964,11 @@ struct CardButtonStyle: ButtonStyle {
 struct SettingsValueRow: View {
     let title: String
     let value: String
+    /// Whether a new reading rolls off the old one (`numericText`). False while the page
+    /// carrying it is still arriving: the Details page's readings refresh the frame it
+    /// opens, and rolled under the page's own arrival spring the numbers danced before the
+    /// page settled.
+    var rolls = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1974,8 +1979,8 @@ struct SettingsValueRow: View {
                 .font(.system(size: 16))
                 .foregroundStyle(Desk.dim)
                 .multilineTextAlignment(.trailing)
-                .contentTransition(reduceMotion ? .identity : .numericText())
-                .animation(reduceMotion ? nil : DeskMotion.glide, value: value)
+                .contentTransition(reduceMotion || !rolls ? .identity : .numericText())
+                .animation(reduceMotion || !rolls ? nil : DeskMotion.glide, value: value)
         }
         .settingsRow()
     }

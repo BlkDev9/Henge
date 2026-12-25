@@ -86,6 +86,15 @@ struct SessionView: View {
     /// came back into the row for a moment on its way out.
     @State private var zoomMode: Bool?
     @State private var showDetails = false
+    /// The Details page's blurred backdrop: the booted Mac's own frame, captured from
+    /// the guest framebuffer while the page is open. Nil until the first capture, so
+    /// the page starts black and never shows the home preview.
+    @State private var detailsBackdrop: UIImage?
+    @State private var detailsBackdropTask: Task<Void, Never>?
+    /// The Details page has landed: its readings roll their number swap only from here, so
+    /// the ticking values never animate under the page's own arrival spring.
+    @State private var detailsSettled = false
+    @State private var detailsSettleTask: Task<Void, Never>?
     @State private var controlsHidden = true
     @State private var showRevealHint = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -417,8 +426,23 @@ struct SessionView: View {
                 details
                     .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
                     .onChange(of: showDetails) { _, on in
+                        detailsBackdropTask?.cancel()
+                        detailsBackdropTask = nil
+                        detailsBackdrop = nil
+                        detailsSettleTask?.cancel()
+                        detailsSettleTask = nil
+                        detailsSettled = false
                         guard on else { return }
                         refreshDetails()
+                        detailsBackdropTask = Task { await followDetailsBackdrop() }
+                        // The page's arrival spring (`DeskMotion.arrive`, 0.42 s) lands
+                        // first: the readings start their rolls only once it has, never
+                        // dancing under the page while it is still coming in.
+                        detailsSettleTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            guard !Task.isCancelled else { return }
+                            detailsSettled = true
+                        }
                     }
             }
             .opacity(showDetails ? 1 : 0)
@@ -1651,6 +1675,23 @@ struct SessionView: View {
         }
     }
 
+    /// The Details page's backdrop follows the Mac as it runs: the guest framebuffer is
+    /// captured off the main thread (never the saved home preview) and taken again while
+    /// the page stays open, so the blur behind it is the booted Mac's own screen.
+    private func followDetailsBackdrop() async {
+        while !Task.isCancelled {
+            let width = 192
+            let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
+            let image = await Task.detached(priority: .utility) {
+                MacPreview.capture(width: width, height: height)
+            }.value
+            if let image, !Task.isCancelled {
+                detailsBackdrop = UIImage(cgImage: image)
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
     private func refreshDetails() {
         cpusOn = henge_vm_cpus_on()
         framesOut = henge_vm_net_frames(1)
@@ -1681,12 +1722,22 @@ struct SessionView: View {
     private var details: some View {
         NavigationStack {
             ZStack {
-                // The page's backdrop: two materials over the live session, so it follows
-                // the Mac as it changes, and the wash over them sets the page's rows off
-                // it. No saved picture stands in — the home preview is not the Mac's
-                // look while it runs, and where the materials have nothing to sample the
-                // page starts out black.
+                // The page's backdrop: the booted Mac's own frame, blurred by the same
+                // 40 the status screens' backdrop uses, under two thin materials and the
+                // wash. A Metal layer drops out of SwiftUI's materials, so the live
+                // session behind cannot serve as the blur — the frame is captured from
+                // the guest framebuffer instead, never the saved home preview, and the
+                // page is pitch black until the first frame arrives.
                 ZStack {
+                    Color.black
+                    if let detailsBackdrop {
+                        Image(uiImage: detailsBackdrop)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .blur(radius: 40)
+                    }
                     Rectangle().fill(.thinMaterial)
                     Rectangle().fill(.thinMaterial)
                     Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
@@ -1703,15 +1754,15 @@ struct SessionView: View {
 
                     DeskHeading(phase, symbol: phaseSymbol)
                     VStack(spacing: 0) {
-                        SettingsValueRow(title: "CPUs on", value: cpusOnText)
+                        SettingsValueRow(title: "CPUs on", value: cpusOnText, rolls: detailsSettled)
                         SettingsDivider()
-                        SettingsValueRow(title: "Device temperature", value: Self.thermalLabel(thermalState))
+                        SettingsValueRow(title: "Device temperature", value: Self.thermalLabel(thermalState), rolls: detailsSettled)
                         SettingsDivider()
-                        SettingsValueRow(title: "Translated code", value: blocksText)
+                        SettingsValueRow(title: "Translated code", value: blocksText, rolls: detailsSettled)
                         SettingsDivider()
-                        SettingsValueRow(title: "Network", value: networkText)
+                        SettingsValueRow(title: "Network", value: networkText, rolls: detailsSettled)
                         SettingsDivider()
-                        SettingsValueRow(title: "Running time", value: upText)
+                        SettingsValueRow(title: "Running time", value: upText, rolls: detailsSettled)
                     }
                     .deskCard()
 

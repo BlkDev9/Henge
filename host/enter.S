@@ -15,7 +15,7 @@
 // hv_helper_entry is how a block calls C without leaving: the block stores
 // guest x30 and does `blr` to hv_helper_thunk with x6 pointing at its compact
 // helper record in the pool; the guest instruction word follows the blr, where
-// x30 points. Everything else is saved here, hv_helper(cpu, record, insn) runs
+// x30 points. Everything else is saved here, hv_helper(cpu, record, insn, x7) runs
 // on the host stack, and either every guest register is reloaded and the block
 // resumes (it then reloads x0 itself and skips the instruction word), or the
 // helper asked to leave and we go out through hv_exit.
@@ -33,11 +33,15 @@
 #define CPU_EXIT_REQ 0x3c0
 #define CPU_LAST_STUB 0x3c8
 #define CPU_REFILL_RET 0x438
+#define CPU_IJC_THUNK 0x430
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define CPU_SLOTS_BASE 0x598
 #define CPU_TARGETS_BASE 0x5a0
+#define CPU_JIT_BASE 0x5b0
+#define CPU_IJC_EXIT_THUNK 0x5b8
+#define CPU_IJC_RAW_THUNK 0x5c0
 #define IJC_BITS 18
 
     .text
@@ -48,6 +52,8 @@
     .globl _hv_helper_thunk
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
+    .globl _hv_ijc_exit_thunk
+    .globl _hv_ijc_raw_thunk
     .globl _hv_xjump_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
@@ -198,6 +204,7 @@ _hv_helper_entry:
     SAVE_FLAGS_FP
     ldr x1, [x1]
     ldr w2, [x30]
+    mov x3, x7                     // the call site's free x7: a group's base+lo for HV_OP_GROUP
     mov x0, x28
     bl _hv_helper
     cbnz w0, Lrestore_host
@@ -286,21 +293,23 @@ _hv_helper_thunk:
     mov x0, x6
     b _hv_helper_entry
 
-// hv_chain_thunk: a chainable exit's slow side. x7 points at the stub's inline
-// 32-bit slot number and x30 holds the guest's link register. Follows the slot when
-// chained beyond the stub's B (out of range), else leaves for the dispatcher,
-// naming the slot (last_stub) unless an exit was asked for. The target guest VA is
-// in the machine's per-slot side array.
+// hv_chain_thunk: a chainable exit's slow side. x7 is the stub's 32-bit slot number and the
+// stub has saved guest x30 at [x28, #240]. Follows the slot when chained beyond the stub's B
+// (out of range), else leaves for the dispatcher, naming the slot (last_stub) unless an exit
+// was asked for. The target guest VA is in the machine's per-slot side array.
     .p2align HV_CHAIN_ENTRY_SHIFT
 _hv_chain_thunk:
     .rept HV_CHAIN_ENTRIES
-    ldr w7, [x7]
     ldr x6, [x28, #CPU_SLOTS_BASE]
-    add x6, x6, x7, lsl #3
+    add x6, x6, x7, lsl #2
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, Lchain_exit
-    ldr x15, [x6]
-    cbz x15, Lchain_miss
+    ldr w15, [x6]
+    cbz w15, Lchain_miss
+    ldr x30, [x28, #CPU_JIT_BASE]
+    sub w15, w15, #1
+    add x15, x30, w15, uxtw #2
+    ldr x30, [x28, #240]
     br x15
     .p2align HV_CHAIN_ENTRY_SHIFT
     .endr
@@ -309,10 +318,32 @@ Lchain_miss:
 Lchain_exit:
     stp x0, x1, [x28]
     ldr x15, [x28, #CPU_TARGETS_BASE]
-    ldr x0, [x15, x7, lsl #3]
+    add x15, x15, x7, lsl #2
+    add x15, x15, x7, lsl #1      // slot_target is 6 bytes per slot
+    ldr w0, [x15]
+    ldrh w15, [x15, #4]
+    orr x0, x0, x15, lsl #32
+    sbfx x0, x0, #0, #48          // sign-extend the canonical 48-bit guest VA
     str x0, [x28, #CPU_PC]
+    ldr x30, [x28, #240]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+
+// The cold inline-cache exit and raw-return tails share their setup here: x7 is the
+// site's packed data pointer (ADR in the pool), x6 is free to branch to the thunk,
+// guest x30 is saved, x30 becomes the data pointer and x7 the indirect-branch thunk.
+_hv_ijc_exit_thunk:
+    str x30, [x28, #240]
+    mov w6, #1
+    mov x30, x7
+    ldr x7, [x28, #CPU_IJC_THUNK]
+    br x7
+_hv_ijc_raw_thunk:
+    str x30, [x28, #240]
+    mov w6, #0
+    mov x30, x7
+    ldr x7, [x28, #CPU_IJC_THUNK]
+    br x7
 
 // hv_ijc_thunk: the shared indirect-branch/return lookup. Every entry has x28 = HvCpu, x30 = the
 // site's packed {flags: top 16 bits, pc: low 48} pool word, x15 = the raw target VA (raw/exit modes),

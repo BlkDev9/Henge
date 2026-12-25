@@ -23,6 +23,8 @@ extern void hv_helper_entry(void);
 extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
+extern void hv_ijc_exit_thunk(void);
+extern void hv_ijc_raw_thunk(void);
 extern void hv_xjump_thunk(void);
 
 static int init_rest(HvMachine *m);
@@ -601,7 +603,7 @@ static int init_rest(HvMachine *m) {
     m->stop_pc2 = ~0ull;
     m->chain = 1;
     m->slots = calloc(m->max_slots, sizeof *m->slots);
-    m->slot_target = calloc(m->max_slots, sizeof *m->slot_target);
+    m->slot_target = calloc(m->max_slots, 6);
     m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
     m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
     m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
@@ -1596,6 +1598,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->m = m;
     cpu->slots_base = (uint64_t)(uintptr_t)m->slots;
     cpu->targets_base = (uint64_t)(uintptr_t)m->slot_target;
+    cpu->jit_base = (uint64_t)(uintptr_t)m->jit.base;
     cpu->index = index;
     cpu->cntvoff = m->cntvoff;
     cpu->pc_state = &m->percpu[index];
@@ -1626,6 +1629,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->helper_thunk = (uint64_t)hv_helper_thunk;
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
+    cpu->ijc_exit_thunk = (uint64_t)hv_ijc_exit_thunk;
+    cpu->ijc_raw_thunk = (uint64_t)hv_ijc_raw_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
     cpu->el = 1;
     cpu->spsel = 1;

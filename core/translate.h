@@ -12,6 +12,7 @@ typedef struct HvHelperInfo {
     uint64_t pc;
     uint32_t insn;
     uint32_t op;
+    uint64_t extra;    /* x7 at the call site: the group's base+lo for HV_OP_GROUP */
 } HvHelperInfo;
 
 enum {
@@ -27,6 +28,7 @@ enum {
     HV_OP_WFI,
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
     HV_OP_COMPAT,      /* the verified account-compatibility instruction (machine.compat_apply) */
+    HV_OP_GROUP,       /* a grouped access's whole-range TLB miss: fill, or leave plain once */
 };
 
 #define HV_MAX_BLOCK_INSNS 128
@@ -41,6 +43,7 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
    thread's buffer (no lock needed), then place it in the JIT region (under the
    translation lock). place returns -1 if the region is full. */
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
+int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_placed_seg(void);
 /* Place the block from a cached plan instead of decoding it again (core/trans_cache.h). 0: placed;

@@ -60,7 +60,7 @@ enum JITBootstrap {
     /// The one region HengeVM's translator gets for the whole session (it flushes and starts over when full,
     /// never asks for more). 1 GB takes about 1.5 s to prepare, and a first boot through Setup makes that much code; a full flush drops all of it.
     static let codeCacheKey = "henge.perf.codeCacheMB"
-    /// 512 MB, 1 GB, 1.5 GB or 1.8 GB (Settings > Performance > Code cache; without a choice there, by the memory limit:
+    /// 512 MB, 1 GB, 1.3 GB, 1.5 GB or 1.8 GB (Settings > Performance > Code cache; without a choice there, by the memory limit:
     /// 1 GB from 3.5 GB of limit; 512 MB under it, as on 6 GB devices without the increased memory limit, where 1 GB and
     /// its records left a 2 GB Mac too little room in Setup, #70). The default was 1.5 GB where the limit allowed it; it
     /// starts at 1 GB now, and the translation arena keeps its 1.5 GB (core/machine.c). A bigger cache fills and empties
@@ -73,6 +73,7 @@ enum JITBootstrap {
         case 2560: return 1843 << 20 /* the 2.5 GB cache was taken back: run its choice at the new largest */
         case 1843: return 1843 << 20
         case 1536: return 1536 << 20
+        case 1331: return 1331 << 20
         case 512: return 512 << 20
         default: return 1024 << 20
         }

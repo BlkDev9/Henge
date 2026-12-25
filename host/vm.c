@@ -596,7 +596,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 uint64_t chunk = pc & ~(uint64_t)0xfffffull, page = pc & ~(uint64_t)0x3fffull;
                 int same = 0, near = 0;
                 for (uint32_t k = 0; m.slots && k < lim; k++) {
-                    uint64_t v = m.slots[k];
+                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]);
                     if (!v) continue;
                     if (v == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
                     if (near < 8 && v >= chunk && v < chunk + 0x100000) {
@@ -621,7 +621,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 if (m.slots && landing && landing != pc && landing >= rx && landing < rx + size) {
                     int shown = 0;
                     for (uint32_t k = 0; k < lim && shown < 8; k++)
-                        if (m.slots[k] == landing) {
+                        if ((uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]) == landing) {
                             const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
                             fprintf(stderr, "  chain slot %u holds x15 (%llx): tseg %x, site rx%+lld, stub rx%+lld, xa %llx\n", k,
                                     (unsigned long long)landing, m.slot_tseg[k],
@@ -638,7 +638,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
                 int shown = 0;
                 for (uint32_t k = 0; m.slots && k < lim && shown < 8; k++) {
-                    uint64_t v = m.slots[k];
+                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]);
                     if (!v || v < pc - 0x40 || v > pc) continue;
                     const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
                     fprintf(stderr, "  chain slot %u names rx%+lld, %lld before pc: tseg %x, site rx%+lld, stub rx%+lld\n", k,

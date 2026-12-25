@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 13u
+#define HV_TRANS_CACHE_VERSION 15u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -75,10 +75,15 @@
    from the anchor, which cannot say whether a value is an address at all. Version 13 is the bump that
    follows the exit stubs carrying a slot number instead of inline data, and the pool records that
    pack a guest address into 48 bits with flags, op or refill parameters above it (HV_TC_POOL_PC48):
-   a version 12 plan's stubs and helper records have the old shape and would not run. hv_translate_emitter_stamp
+   a version 12 plan's stubs and helper records have the old shape and would not run. Version 14 is
+   the bump that follows inlined CLREX, elided NOP/BTI hints and fused ADR/ADRP+ADD pairs; version
+   15 follows groups refilling their TLB range through HV_OP_GROUP instead of carrying a cold copy
+   of their instructions, and the shared cold indirect-branch/return tails: a version 13 plan still
+   holds the older words (and the helper call where CLREX now writes two words), and a version 14
+   plan's groups still carry the fallback copy. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-13"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-15"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

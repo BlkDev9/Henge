@@ -1411,6 +1411,26 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
 }
 
+/* A grouped access's whole-range TLB miss: fill the page for va and say whether the group's
+   exact check now passes. params: bits 0..11 length-1, bits 12..13 TLB table, bit 14 store.
+   Called from hv_helper_entry, so no SIMD/libc. A range crossing a page, a fault, or a mapping
+   whose tags the hot check cannot use returns 1: the caller leaves for a plain block. */
+int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params) {
+    uint32_t len = (params & 0xfffu) + 1u;
+    uint32_t table = (params >> 12) & 3u;
+    int write = (int)((params >> 14) & 1u);
+    uint64_t off = va & PAGE_MASK;
+    if (table > 2 || off + len > PAGE_MASK + 1) return 1;
+    int el = table ? 1 : 0;
+    HvWalk w;
+    walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
+    if (w.fsc) return 1;
+    HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    uint64_t tag = write ? e->write_tag : e->read_tag;
+    if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
+    return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+}
+
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
    the half its flags say: kernel blocks, kernel VAs). */
 void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {

@@ -328,6 +328,7 @@ struct SettingsView: View {
             Picker("Code cache", selection: $codeCacheMB) {
                 Text("512 MB").tag(512)
                 Text("1 GB").tag(1024)
+                Text("1.3 GB").tag(1331)
                 Text("1.5 GB").tag(1536)
                 Text("1.8 GB").tag(1843)
             }

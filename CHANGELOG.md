@@ -6,22 +6,110 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### Exit stubs carry a slot number, and the target lives in a side array
+### Groups refill their TLB range; a permanent miss runs a plain block
+- A grouped access's whole-range TLB miss no longer branches to a duplicated cold copy of the
+  group's instructions whose memory accesses each called `hv_mem_emulate`. The cold path calls the
+  new `HV_OP_GROUP` helper with the group's first guest PC, base+lo and packed length/table/store
+  parameters (`core/translate.c`, `emit_ool`; `core/translate.h`; `core/dispatch.c`). The helper
+  (`hv_tlb_group_refill`, `core/mmu.c`) walks and fills the page for the range and returns success
+  only when the hot whole-range check now passes, so the block retries the check and runs its
+  normal fast path; a permanent miss (page-crossing range, fault, device, or tags the fast check
+  cannot use) leaves to the dispatcher at the group's first guest PC with a one-shot
+  `HvCpu.nogroup_once` flag. The dispatcher skips the front cache, replay and revive for that
+  entry, translates one plain block, marks its `HvBlock.maker` with `HV_MAKER_NOGROUP` and puts it
+  at the head of the hash and front cache, so an older grouped block at that PC cannot loop.
+  `emit_group_copies` and `Emit.fallback` are gone, as is the overlapping-group `end` scan.
+- Density (`build/density`, `HV_SUPERBLOCKS=1 HV_GROUPS=1`) now with all the translation changes
+  in this series: `/usr/lib/dyld` 8.43 → 7.54 words per guest instruction (cold 3.25 → 2.62, pool
+  1.09 → 0.87, groups 0.83 → 0.25), `/bin/ls` 8.30 → 7.90, `/bin/zsh` 8.75 → 8.22.
+- The cold indirect-branch exit and return-miss tails branch through shared `_hv_ijc_exit_thunk` and
+  `_hv_ijc_raw_thunk` entries (`host/enter.S`, reached through new `HvCpu` fields at 0x5b8/0x5c0),
+  dropping two host words from each site (`put_ijc_jump`'s exit path and `put_return`'s miss path).
+- The translation-cache format is now version 15 (`henge-trans-15`) for the group helper and shared
+  cold tails; `core/trans_cache.h`, `docs/trans-cache.md`.
+
+### Per-block and per-slot metadata compaction for the 1.3 GB cache
+- `HvBlock` is 64 bytes instead of 72: its `uint64_t pg` field is gone and `hv_block_pg` derives
+  the page index from `ram`/`pa` (`core/machine.h`, `core/dispatch.c`, `core/translate.c`).
+- `slot_target` stores each target's canonical 48-bit guest VA in 6 bytes instead of 8
+  (`core/machine.h`; `hv_chain_thunk` in `host/enter.S` loads the low word and high half and
+  sign-extends it).
+- `slots` stores 32-bit JIT word offsets (`hv_slot_enc`/`hv_slot_dec`) instead of 64-bit host
+  pointers, with `m->jit.base` mirrored into the fixed-layout `HvCpu.jit_base` at 0x5b0 for the
+  chain thunk (`core/cpu.h`, `core/machine.h`, `core/machine.c`, `core/dispatch.c`,
+  `core/translate.c`, `host/enter.S`, tests and `host/vm.c` diagnostics).
+- `slot_xpa` is a 32-bit page-list entry (RAM region index and page number) instead of a 64-bit
+  physical address (`hv_xpa_enc`, `core/machine.h`; `core/dispatch.c`, `core/translate.c`).
+- `HvCpu` uses the old padding for `nogroup_once` (0x5a8) and `jit_base` (0x5b0); `hv_chain_thunk`
+  entries are 64 bytes (`HV_CHAIN_ENTRY_SHIFT` 6) to fit the slot decode, and the chunk trampoline
+  shifts by that constant. The incoming-slot bitmaps are unchanged; sizing that reduction waits
+  for touched-RSS numbers from a real 1.3/1.5 GB run.
+- Verified on the build Mac: `test_jit`, `test_mem`, `test_mmu`, `test_trans_cache`,
+  `test_devices`, `test_exc`, `test_bench`, `test_jit_region`, `test_operands`, `test_classify`
+  pass, including `test_jit`/`test_mem` under `HV_K2=1`, `HV_NO_RAS=1`, `HV_SUPERBLOCKS=1`,
+  `HV_GROUPS=1` and `HV_MOVIMM=1`; `host/vm.c` compiles and `make ios-sim-lib IOS_STUBS=1 -j4`
+  builds. Not booted in a macOS guest yet.
+
+### Inline CLREX, dropped NOP/BTI hints and fused ADR/ADRP+ADD addresses
+- `CLREX` no longer calls the helper: it emits `movn x6, #0` and
+  `str x6, [x28, #excl_addr]`, the two host words `translate_excl` already used (`core/translate.c`,
+  `translate_one`). Host x6 is scratch and no flags change.
+- `NOP` and `BTI` hints emit no host word: they have no guest state effect, while the block still
+  advances past them and keeps their bytes in its hash and size (`translate_one`, COPY case). The
+  three measured binaries have few of them (`/usr/lib/dyld` 28 NOPs and 6 BTIs, `/bin/ls` and
+  `/bin/zsh` none), so the win there is small.
+- An `ADR`/`ADRP Xd` followed by `ADD Xd, Xd, #imm{, lsl #12}` (64-bit, S=0, same Rd, Rd != 31) is
+  emitted once as the final address with `put_const_kind`/`POD_PC` (`translate_emit`). No exception
+  or exit can observe the intermediate value; pairs that cross a block boundary or a stop PC stay
+  unfolded, and `--stats` counts both guest instructions. The build Mac's `/usr/lib/dyld` has 5263
+  such pairs, `/bin/ls` 210 and `/bin/zsh` 6934, accounting for nearly all of the density change.
+- Density of that change before the group rework: `build/density` with
+  `HV_SUPERBLOCKS=1 HV_GROUPS=1` gave `/usr/lib/dyld` 8.43 → 8.40, `/bin/ls` 8.30 → 8.26 and
+  `/bin/zsh` 8.75 → 8.72 words per guest instruction. Together with the group change above the
+  total now stands at 7.54 / 7.90 / 8.22.
+- Tests: `test_jit` (the pcrel program exercises both folded forms, a stolen Rd, NOP and BTI),
+  `test_mem`, `test_mmu`, `test_trans_cache`, `test_devices`, `test_exc`, `test_bench`,
+  `test_jit_region`, `test_operands` and `test_classify` pass on the build Mac, including
+  `test_jit`/`test_mem` under `HV_K2=1`, `HV_NO_RAS=1`, `HV_SUPERBLOCKS=1`, `HV_GROUPS=1` and
+  `HV_MOVIMM=1`; `make ios-sim-lib IOS_STUBS=1 -j4` builds. Not booted in a macOS guest yet.
+
+### The Details page's readings roll only once the page has landed
+- The rows' numbers took the number swap while the page was still arriving — the details
+  refresh the frame it opens and tick every second — so the figures danced under the
+  arrival spring before the page settled. `SettingsValueRow` now takes a `rolls` flag
+  (off: an identity content transition, no glide), and the Details page passes
+  `detailsSettled`, set 0.45 s after it opens — just past `DeskMotion.arrive`'s 0.42 s
+  spring — and cleared as it closes (`ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+
+### The Details page blurs the booted Mac again, starting black and never showing the home preview
+- The Details backdrop had gone back to two materials over the live session, which sample nothing
+  of the engine's Metal layer and so left the page black. It now blurs a captured frame of the
+  guest framebuffer (blur 40, the status screens' radius) under the two thin materials and the
+  wash, re-captured once a second while the page is open; the page starts pitch black until the
+  first capture, and the saved home preview is never used (`ios/Henge/SessionView.swift`).
+
+### A 1.3 GB code cache choice
+- The code cache picker gains 1.3 GB (`1331 MB`, between 1 GB and 1.5 GB) in
+  `ios/Henge/SettingsView.swift` and `JITBootstrap.swift`. The 1.5 GB option was still being
+  killed by iOS jetsam; with the density below, 1.3 GB now holds about as much translated code as
+  1.5 GB did before (`1.3 × 9.78 / 8.43 ≈ 1.51`), so it fits the same working set in 200 MB less
+  JIT memory.
+
+### Exit stubs are three words, through a shared trampoline at each 1 MB chunk
 - A chainable exit's cold stub was seven or eight words: `adr x7, data`, the chain thunk load, an
   optional predictor offset, `br x15`, and four inline data words holding the host address of the
-  slot and the target guest VA. The stub is now five words — the same three setup instructions and
-  one `br`, plus a single 32-bit slot number that placement writes there (as it wrote the slot
-  address before) — and `hv_chain_thunk` (`host/enter.S`) resolves the slot pointer and the target
-  guest VA from the machine's `m->slots` and a new per-slot `m->slot_target` array (`HvMachine`,
-  `core/machine.h`, `core/machine.c`; calloc'd with the other slot arrays, so pages cost only for
-  slots used). The stub no longer holds host or guest addresses, so a plan
-  from the translation cache needs only its slot number filled in. `slot_target` is written by
-  `put_branch_exit` and by `hv_translate_place` (which also writes the slot number and the slid
-  target of a replayed plan), and cleared with the slot when a translation is discarded or a slot
-  is handed out again. The thunk still tests `exit_req` before following a chained slot, sets
-  `last_stub` on a miss, and keeps the predictor offset in the stub; `test_chain_stubs` passes.
-- `put_branch_exit` (`core/translate.c`) no longer needs the alignment word or the four-word data
-  block, and its stub stays five words whether or not the predictor offset is emitted.
+  slot and the target guest VA. It is now three words — `str x30`, `bl` to a six-word trampoline
+  written once at the start of every 1 MB chunk, and a 32-bit slot number (`core/translate.c`,
+  `chunk_take`/`put_branch_exit`). Placement patches the `bl` to the chunk's trampoline and writes
+  the slot number plus the target guest VA into a new per-slot `m->slot_target` side array
+  (`HvMachine`, `core/machine.h`, `core/machine.c`; calloc'd like the other slot arrays, so pages
+  cost only for slots used). The trampoline loads the slot number into x7, picks one of the chain
+  thunk's 16 entries from its low four bits (so exits still spread across indirect branches) and
+  jumps to `hv_chain_thunk` (`host/enter.S`); the thunk restores guest x30 from the stub's save
+  before jumping to a chained block or leaving for the dispatcher. The stub carries no host or
+  guest addresses, so a replayed plan needs only its slot number and `bl` offset filled in;
+  `slot_target` is cleared with the slot when a translation is discarded or a slot is handed out
+  again.
 - `HvCpu` gains two fixed-layout pointers (`slots_base`, `targets_base` at 0x598 and 0x5a0, carved
   from `cnt_pad`) set by `hv_cpu_reset_index`, so the thunk needs one load for each array.
 
@@ -42,15 +130,19 @@ Every change keeps its original author in the git history.
   distance in bits 58..62; `hv_helper_thunk` tests bit 63 without touching NZCV, extracts the
   fields and resumes at the inline word minus that distance. `put_helper_refill` leaves the record
   plain when the distance or flags do not fit.
+- `put_lit_kind` deduplicates literal pool entries within a block (a 256-entry direct-mapped cache
+  stamped per block), so identical constants, guest addresses, exec keys and host pointers share
+  one entry and one `ldr` literal (and one plan entry in the translation cache).
 - The translation-cache format is now version 13 (`henge-trans-13`) for the new stub/record shapes;
   `record_plan` avoids caching plans with the compatibility helper by its new `POD_HELPER` kind.
-- Measured with `build/density` (`HV_SUPERBLOCKS=1 HV_GROUPS=1`): `/usr/lib/dyld` 9.78 → 8.81
-  words per guest instruction (pool 1.93 → 1.10, exit stubs 0.74 → 0.53), `/bin/ls` 9.82 → 8.79,
-  `/bin/zsh` 10.32 → 9.26; the same build is 28% below the pre-compaction 12.24 on dyld.
+- Measured with `build/density` (`HV_SUPERBLOCKS=1 HV_GROUPS=1`): `/usr/lib/dyld` 9.78 → 8.43
+  words per guest instruction (pool 1.93 → 1.09, exit stubs 0.74 → 0.36), `/bin/ls` 9.82 → 8.30,
+  `/bin/zsh` 10.32 → 8.75; the same build is 31% below the pre-compaction 12.24 on dyld.
   Verified on the build Mac: `test_jit`, `test_mem`, `test_mmu`, `test_trans_cache`,
   `test_devices`, `test_exc`, `test_bench`, `test_jit_region`, `test_operands`, `test_classify` all
   pass, including `test_jit`/`test_mem` under `HV_K2=1`, `HV_NO_RAS=1`, `HV_SUPERBLOCKS=1` and
-  `HV_GROUPS=1`. Not booted in a macOS guest yet.
+  `HV_GROUPS=1`; the simulator engine library builds (`make ios-sim-lib IOS_STUBS=1`). Not booted
+  in a macOS guest yet.
 
 ### The Details page's backdrop is two materials again, with no saved picture in it, and its edge is the wash
 - The saved preview is out of the backdrop for good: the home hero's picture is not the

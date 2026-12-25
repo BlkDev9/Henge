@@ -59,18 +59,24 @@ typedef struct HvBlock {
     struct HvBlock *next;
     uint32_t *code;
     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
-    uint64_t pg;
     uint32_t gen;        /* page_gen of its page when translated */
     uint32_t jit_gen;    /* full flushes when it was made */
     uint32_t hash_prev;  /* previous block index + 1 in this bucket, or 0 at the head */
     uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
     uint8_t ninsns;
-    uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests); HV_MAKER_NOGROUP when translated plain after a group miss */
     /* HV_REVIVE: the sum of the guest instructions it was made from, in two halves (0: none, as for a block
        published while its page was being written), so a block dropped by a page write can be put back rather than
        translated again when the bytes it was made from are unchanged. */
     uint32_t sum_lo, sum_hi;
 } HvBlock;
+_Static_assert(sizeof(HvBlock) == 64, "compact block record");
+
+/* The block's 16 KB page index within its RAM region, from ram/pa (once a uint64_t field here). */
+static inline uint64_t hv_block_pg(const HvBlock *b) {
+    return (b->pa - b->ram->pa) >> HV_TLB_PAGE_BITS;
+}
+#define HV_MAKER_NOGROUP 0x80u
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
@@ -78,6 +84,7 @@ typedef struct HvBlock {
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
 #define HV_BLOCK_DZE   16u       /* SCTLR_EL1.DZE: DC ZVA runs at EL0 (else it is undefined there) */
 #define HV_BLOCK_UCI   32u       /* SCTLR_EL1.UCI: cache maintenance runs at EL0 (else it is undefined there) */
+#define HV_BLOCK_DEAD  0x8000u   /* retired by a one-shot plain translation: stays in its hash chain, no key lookup matches it */
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -165,7 +172,7 @@ typedef struct HvStats {
     uint64_t cache_replays;   /* blocks placed from the persistent translation cache instead of being emitted */
     uint64_t cache_spill;     /* of them, from the spill file: what making room dropped and kept */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
-    uint64_t helper[13];      /* by HV_OP_* */
+    uint64_t helper[14];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
     uint64_t wc_replaced;        /* inserts with no empty way and no spent half: that set was full, so capacity (or the spaces sharing it), not a drop, is what the miss cost */
@@ -441,8 +448,8 @@ typedef struct HvMachine {
     uint64_t proc_walk_at;    /* mach_absolute_time of the last process-list walk (kept 250 ms apart) */
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
-    uint64_t *slots;         /* chainable exits' targets (0: not chained) */
-    uint64_t *slot_target;   /* per slot: the target guest VA an unchained exit's stub leaves with */
+    uint32_t *slots;         /* chainable exits' targets: JIT word offset + 1 (0: not chained) */
+    uint8_t *slot_target;    /* per slot: the target guest VA (48 canonical bits, 6 bytes) an unchained exit's stub leaves with */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
     uint32_t *slot_stub;     /* JIT word offset + 1 (0: NULL) of that B's stub while unchained */
     uint32_t *slot_cond;     /* JIT word offset + 1 (0: NULL) of conditional branch retargeted by chaining */
@@ -451,7 +458,8 @@ typedef struct HvMachine {
        block (0: a same-page exit), and once chained, the target's physical page
        (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
        through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
-    uint64_t *slot_xa, *slot_xpa;
+    uint64_t *slot_xa;
+    uint32_t *slot_xpa;      /* page list entry: 0 none, else 1 | ram index << 1 | page << 4 */
     uint32_t *slot_xnext, *slot_xprev, nxchained;
     /* Incoming slots for each target segment, indexed by slot number. slot_tseg also records
        whether chaining patched an instruction. seg_slots lists exits owned by each source segment. */
@@ -546,7 +554,8 @@ void hv_stats_total(const HvMachine *m, HvStats *out);
 uint64_t hv_stats_blocks(const HvMachine *m);
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
-    uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
+    /* A dead block stays in the bucket it was put in, so its retired flag bit is not part of the hash. */
+    uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (flags & ~(uint32_t)HV_BLOCK_DEAD);
     return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
 }
 
@@ -584,6 +593,7 @@ static inline uint32_t hv_jit_seg_of(const HvMachine *m, const uint32_t *p) {
    bits fall -- hv_invalidate_code and evict's unchain both write through what this hands them. The region is under
    4 GiB by construction (3 << 20 blocks of at most 96 words); a pointer outside it is a bug at the place that set the
    slot, so it is caught there (and in a debug build it stops) instead of at the write. */
+/* JIT word offsets (+1), for slot targets and site/stub/cond pointers alike. */
 static inline uint32_t hv_slot_enc(const HvMachine *m, const uint32_t *p) {
     if (!p) return 0u;
     if (p < m->jit.base || (uint64_t)(p - m->jit.base) >= (uint64_t)m->jit.capacity) {
@@ -600,6 +610,18 @@ static inline uint32_t *hv_slot_dec(const HvMachine *m, uint32_t enc) {
 
 enum { HV_SLOT_PATCHED = 0x80 };
 _Static_assert(HV_JIT_MAX_SEGS < HV_SLOT_PATCHED, "target segment must fit with the patch flag");
+
+static inline uint64_t hv_slot_target_get(const HvMachine *m, uint32_t idx) {
+    const uint8_t *p = m->slot_target + (size_t)idx * 6;
+    uint64_t v = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 |
+                 (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40;
+    return (uint64_t)((int64_t)(v << 16) >> 16);
+}
+
+static inline void hv_slot_target_set(HvMachine *m, uint32_t idx, uint64_t va) {
+    uint8_t *p = m->slot_target + (size_t)idx * 6;
+    for (int i = 0; i < 6; i++) p[i] = (uint8_t)(va >> (8 * i));
+}
 
 static inline uint64_t *hv_incoming_bits(HvMachine *m, uint32_t seg) {
     return m->incoming_bits + (size_t)seg * m->incoming_stride;
@@ -619,6 +641,12 @@ static inline void hv_slot_target_remove(HvMachine *m, uint32_t idx) {
     __atomic_store_n(&m->slot_tseg[idx], 0, __ATOMIC_RELEASE);
 }
 
+/* Page list entry: which RAM region and page a slot is chained into, 32 bits instead of the
+   page's physical address. Page numbers below 2^28 cover 4 TB per region. */
+static inline uint32_t hv_xpa_enc(const HvMachine *m, const HvRam *ram, uint64_t pg) {
+    return 1u | (uint32_t)(ram - m->ram) << 1 | (uint32_t)pg << 4;
+}
+
 static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, uint32_t idx) {
     uint32_t old_head = ram->xhead[pg];
     m->slot_xnext[idx] = old_head;
@@ -629,14 +657,15 @@ static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, u
 }
 
 static inline void hv_slot_xlist_unlink(HvMachine *m, uint32_t idx) {
-    uint64_t xpa = m->slot_xpa[idx];
+    uint32_t xpa = m->slot_xpa[idx];
     if (!xpa) return;
-    HvRam *ram = hv_ram_lookup(m, xpa & ~1ull);
-    if (ram) {
-        uint64_t pg = (xpa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint32_t ri = (xpa >> 1) & 7u;
+    uint64_t pg = xpa >> 4;
+    if (ri < (uint32_t)m->nram && pg < m->ram[ri].npages) {
+        HvRam *ram = &m->ram[ri];
         uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];
         if (prev) m->slot_xnext[prev - 1] = next;
-        else if (pg < ram->npages && ram->xhead[pg] == idx + 1u) ram->xhead[pg] = next;
+        else if (ram->xhead[pg] == idx + 1u) ram->xhead[pg] = next;
         if (next) m->slot_xprev[next - 1] = prev;
         m->nxchained--;
     }

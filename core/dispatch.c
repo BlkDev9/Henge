@@ -100,6 +100,7 @@ void hv_flush_blocks(HvMachine *m) {
             hv_ijc_reset(m->cpus[i], 1);
             hv_ret_clear(m->cpus[i]); /* they point at code that is going */
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            m->cpus[i]->nogroup_once = 0; /* the blocks it named are going too */
         }
     memset(m->hash, 0, sizeof m->hash);
     m->nblocks = 0;
@@ -583,7 +584,7 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         for (uint32_t idx = 0; idx < limit; idx++) {
             uint8_t tag = m->slot_tseg[idx];
             int tagged = (tag & ~HV_SLOT_PATCHED) == mine;
-            uint64_t val = m->slots[idx];
+            uint64_t val = (uint64_t)(uintptr_t)hv_slot_dec(m, m->slots[idx]);
             int valued = val >= seg_base && val < seg_end;
             if (!tagged && !valued) continue;
             uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
@@ -902,24 +903,44 @@ static HvBlock *front_hit(HvCpu *cpu, uint64_t va, uint32_t flags, uint64_t *pa)
     const HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
     if (__atomic_load_n(&t->exec_tag, __ATOMIC_RELAXED) != key) return NULL; /* another page there, or not executable */
     if (b->flags != flags) return NULL;
-    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen) return NULL; /* its code changed */
+    if (__atomic_load_n(&b->ram->page_gen[hv_block_pg(b)], __ATOMIC_ACQUIRE) != b->gen) return NULL; /* its code changed */
     *pa = b->pa;
     return b;
+}
+
+/* Mark every live block of this key dead (`keep` excepted): a one-shot plain translation supersedes
+   the grouped block(s) of the key. A dead block stays in its bucket's chain -- so eviction still
+   unlinks it normally -- but its flags no longer equal any lookup's, which skips it in find(),
+   front_hit() and find_stale(), and its segment drops it. Caller holds tr_mu. */
+static void retire_key(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen, const HvBlock *keep) {
+    for (HvBlock *p = m->hash[h]; p; p = p->next) {
+        uint16_t pf = p->flags;
+        if (pf != flags || p == keep) continue;
+        if (p->va == va && p->pa == pa && p->gen == gen)
+            __atomic_store_n(&p->flags, (uint16_t)(pf | HV_BLOCK_DEAD), __ATOMIC_RELEASE);
+    }
 }
 
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
+    int once = cpu->nogroup_once == va + 1; /* a group's permanent miss named this PC: translate it plain once */
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
-    HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) return c;
+    HvBlock *c = !once && jc[j].va == va ? jc[j].b : NULL;
+    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[hv_block_pg(c)] == c->gen) return c;
     uint32_t h = hash_of(va, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, va, pa, flags, gen);
-    if (b) {
+    if (b && (!once || (b->maker & HV_MAKER_NOGROUP))) {
+        if (once) {
+            cpu->nogroup_once = 0;
+            tr_lock(m);
+            retire_key(m, h, va, pa, flags, gen, b);
+            pthread_mutex_unlock(&m->tr_mu);
+        }
         front_put(cpu, jc, j, va, b);
         return b;
     }
@@ -952,7 +973,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
        translating it again. Its exits into the page were put on the page's list when they were chained (chain(),
        hv_translate_commit_slots), so dropping the page sent every exit into it back to its stub and a revived block is
        only reached where chain() has checked since. */
-    if (hv_knob[HV_K_REVIVE]) {
+    if (hv_knob[HV_K_REVIVE] && !once) {
         int changed = 0;
         HvBlock *s = find_stale(m, h, va, pa, flags, gen, code, avail, &changed);
         if (s) {
@@ -973,15 +994,23 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         if (changed) m->stats.revive_changed++;
     }
     /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram,
+                  .maker = (uint8_t)(cpu->index + 1) | (uint8_t)(once ? HV_MAKER_NOGROUP : 0),
+                  .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
     /* Persistent cache first: when this boot kept a plan for exactly these bytes at this VA and PA,
-       placement has it again without decoding one instruction. Anything else translates as before. */
-    int replayed = hv_translate_replay(m, &nb, code, avail);
-    failed = replayed < 0 || (replayed > 0 && hv_translate_emit(m, &nb, code, avail) != 0);
-    if (m->stats_interval && replayed == 0) m->stats.cache_replays++;
+       placement has it again without decoding one instruction. Anything else translates as before.
+       A one-shot plain block skips the cache (its plan may hold groups) and is marked so. */
+    int replayed = 1;
+    if (once) {
+        failed = hv_translate_emit_nogroup(m, &nb, code, avail) != 0;
+    } else {
+        replayed = hv_translate_replay(m, &nb, code, avail);
+        failed = replayed < 0 || (replayed > 0 && hv_translate_emit(m, &nb, code, avail) != 0);
+        if (m->stats_interval && replayed == 0) m->stats.cache_replays++;
+    }
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
        finds neither the bits nor a translation under way drops nothing). */
@@ -1009,12 +1038,17 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     /* ...then take the lock only to publish it. */
     tr_lock(m);
     b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until its segment is taken back) */
-    if (b) {
+    if (b && (!once || (b->maker & HV_MAKER_NOGROUP))) {
+        if (once) {
+            cpu->nogroup_once = 0;
+            retire_key(m, h, va, pa, flags, gen, b);
+        }
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
         front_put(cpu, jc, j, va, b);
         return b;
     }
+    if (once) retire_key(m, h, va, pa, flags, gen, NULL); /* the plain block replaces the grouped one(s) of this key */
     if (m->flush_pending) {
         hv_translate_discard_slots(m);
         goto flush;
@@ -1065,6 +1099,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+    if (once) {
+        cpu->nogroup_once = 0;
+        front_put(cpu, jc, j, va, b); /* the front cache may still name the grouped block this replaces */
+    }
     /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     pthread_mutex_unlock(&m->tr_mu);
     return b;
@@ -1323,14 +1361,16 @@ static int tlbi_may_hit(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in);
 
 /* Blocks call this through hv_helper_entry: `info_bits` is the block's packed helper record
-   (low 48 bits the instruction's guest PC, bits 48..51 its op, bit 63 a TLB refill) and `insn`
-   the guest instruction word that follows the call's blr. Returns 1 to leave the block. */
-uint32_t hv_helper(HvCpu *cpu, uint64_t info_bits, uint32_t insn) {
+   (low 48 bits the instruction's guest PC, bits 48..51 its op, bit 63 a TLB refill), `insn`
+   the word that follows the call's blr (the guest instruction, or HV_OP_GROUP's parameters),
+   and `extra` x7 from the call site. Returns 1 to leave the block. */
+uint32_t hv_helper(HvCpu *cpu, uint64_t info_bits, uint32_t insn, uint64_t extra) {
     HvPerCpu *pcs = cpu->pc_state;
     HvHelperInfo info = {
         .pc = (uint64_t)((int64_t)(info_bits << 16) >> 16),
         .insn = insn,
         .op = (uint32_t)((info_bits >> 48) & 0xfu),
+        .extra = extra,
     };
     if (pcs) __atomic_store_n(&pcs->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED);
     uint32_t r = helper(cpu, &info);
@@ -1348,7 +1388,7 @@ uint32_t hv_helper(HvCpu *cpu, uint64_t info_bits, uint32_t insn) {
 }
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info) {
-    if (info->op < 13 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
+    if (info->op < 14 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS)) count_reg(cpu, info);
     switch (info->op) {
     case HV_OP_MEM:
@@ -1372,6 +1412,12 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info) {
         cpu->x[8] = (cpu->nzcv & (1u << 30)) == 0; /* the original CSET w8, ne */
         if (cpu->m->compat_apply) cpu->m->compat_apply(cpu);
         return 0;
+    case HV_OP_GROUP:
+        if (hv_tlb_group_refill(cpu, info->extra, info->insn) == 0) return 0;
+        cpu->pc = info->pc;
+        cpu->nogroup_once = info->pc + 1;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        return 1;
     case HV_OP_ERET: {
         hv_eret(cpu);
         void *code = fast_resume(cpu);
@@ -1666,7 +1712,7 @@ static void print_stats(HvCpu *cpu) {
                 uint64_t len = 0;
                 for (HvBlock *b = m->hash[h]; b; b = b->next) {
                     len++;
-                    if (b->ram->page_gen[b->pg] != b->gen) stale++;
+                    if (b->ram->page_gen[hv_block_pg(b)] != b->gen) stale++;
                 }
                 if (len) used++;
                 sumsq += len * len;
@@ -1678,7 +1724,7 @@ static void print_stats(HvCpu *cpu) {
             int k = 0;
             for (HvBlock *b = m->hash[worst]; b && k < 6; b = b->next, k++)
                 fprintf(stderr, "    worst: va %llx pa %llx flags %x gen %u/%u\n", (unsigned long long)b->va,
-                        (unsigned long long)b->pa, b->flags, b->gen, b->ram->page_gen[b->pg]);
+                        (unsigned long long)b->pa, b->flags, b->gen, b->ram->page_gen[hv_block_pg(b)]);
         }
         {
             double tw = RATE(words_inline) + RATE(words_ool) + RATE(words_pool) + 1e-9;
@@ -1932,16 +1978,18 @@ static void print_stats(HvCpu *cpu) {
    same 16 KB page, so when that page's code is invalidated the stale blocks are
    only reachable from each other, and the exit_req check before every chained
    jump gets a block that just wrote its own page back to the dispatcher. */
-static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
+static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
     uint32_t idx = (uint32_t)(slot - m->slots);
     uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
     if (m->gen_checks && (b->jit_gen != m->jit_gen || (site && (uint64_t)(site - m->jit.base) >= hv_jit_extent(&m->jit))))
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
-    uint64_t xa = m->slot_xa[idx];
+    uint64_t xa = m->slot_xa[idx]; /* 0: own page; 1: cross-page, addend unknown (a replayed plan placed while the target was unmapped); else the addend */
     uint64_t page_pa = b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     /* From another page: only to the block in the physical page the exit's
-       check names, and not a stale one (see hv_invalidate_code). */
-    if (xa) {
+       check names, and not a stale one (see hv_invalidate_code). A replayed plan's exit that
+       recorded no addend (1) reaches its site only through its baked exec-tag check, which already
+       guarantees the mapping is the one the plan was recorded with. */
+    if (xa > 1) {
         uint64_t host = (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa));
         if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
     }
@@ -1951,7 +1999,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
        then lead straight into a body the page's write left stale, with no page check on the way: what this lists. */
     int list = xa || hv_knob[HV_K_REVIVE];
     tr_lock(m);
-    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] ||
+    if (__atomic_load_n(&b->ram->page_gen[hv_block_pg(b)], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] ||
         (list && m->slot_xpa[idx])) { /* already on a page's list: hv_slot_xlist_unlink finds it by slot_xpa */
         pthread_mutex_unlock(&m->tr_mu);
         return;
@@ -1959,10 +2007,10 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t tseg = hv_jit_seg_of(m, b->code);
     int patched = 0;
     if (list) {
-        m->slot_xpa[idx] = page_pa | 1;
-        hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code) */
+        m->slot_xpa[idx] = hv_xpa_enc(m, b->ram, hv_block_pg(b));
+        hv_slot_xlist_insert(m, b->ram, hv_block_pg(b), idx); /* on the target page's list (hv_invalidate_code) */
     }
-    __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, hv_slot_enc(m, b->code), __ATOMIC_RELEASE);
     /* And the stub's B, when the target is in its range: a direct branch, no load. Only where the exit's site still
        holds a B (hv_site_is_branch): a slot whose site no longer names one is not this exit's any more, and a write
        there would land in the middle of another block. It is left to its stub, as an exit that could not reach is. */
@@ -2140,7 +2188,7 @@ static int run_loop(HvCpu *cpu, int one) {
     uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
     uint64_t last_fault = ~0ull, prev_pc = 0;
     HvBlock *prev_b = NULL;
-    uint64_t *pending_chain = NULL;
+    uint32_t *pending_chain = NULL;
     uint64_t chain_pc = 0;    /* where that exit was going, and in which state */
     uint32_t chain_flags = 0;
     uint32_t last_reason = HV_EXIT_BRANCH;
@@ -2246,7 +2294,8 @@ static int run_loop(HvCpu *cpu, int one) {
            knows: a hit needs no code, only the block. A miss fetches, which is what raises the
            instruction abort when the page is not there to run. */
         uint32_t bflags = block_flags(cpu);
-        HvBlock *b = front_hit(cpu, cpu->pc, bflags, &pa);
+        int once = cpu->nogroup_once == cpu->pc + 1;
+        HvBlock *b = once ? NULL : front_hit(cpu, cpu->pc, bflags, &pa);
         const uint32_t *code = NULL;
         if (!b) {
             code = hv_mmu_fetch(cpu, cpu->pc, &pa, &avail);
@@ -2371,7 +2420,7 @@ static int run_loop(HvCpu *cpu, int one) {
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
-            pending_chain = (uint64_t *)cpu->last_stub;
+            pending_chain = (uint32_t *)(uintptr_t)cpu->last_stub;
             chain_pc = cpu->pc;
             chain_flags = block_flags(cpu); /* the exiting block's state (a block ends where its state changes) */
         }

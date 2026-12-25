@@ -227,6 +227,14 @@ PROGRAM pcrel
     adrp x2, pcrel_target@PAGE
     adrp x18, pcrel_target@PAGE
     adr x28, .
+    nop
+    bti c
+    adrp x5, pcrel_target@PAGE
+    add x5, x5, pcrel_target@PAGEOFF
+    adrp x6, pcrel_target@PAGE
+    add x6, x6, pcrel_target@PAGEOFF
+    adrp x7, pcrel_target@PAGE
+    add x7, x7, #1, lsl #12
     sub x3, x1, x0
     b pcrel_target
 pcrel_target:

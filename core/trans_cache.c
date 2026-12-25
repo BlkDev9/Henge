@@ -757,21 +757,26 @@ int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uin
         size_t mask = c->index_size - 1;
         /* Two spaces in one table: this boot's own plans (and anything with no anchor) by their
            VA, plans from an earlier boot by the invariant. A run ends at the first empty slot; the
-           other space's entries interleave with this one's and are stepped past. */
+           other space's entries interleave with this one's and are stepped past. Several entries
+           can hold one key (a plan recorded again for the same bytes, as a one-shot plain
+           translation does over a grouped plan): the newest -- the largest entry number, entries
+           being appended in time order -- is the one a replay must take. */
         for (int space = 0; space < 2; space++) {
             if (space && !c->anchor) return -1;
             uint64_t qva = space ? va - c->anchor : va;
+            int best = -1;
             for (size_t probe = 0; probe <= mask; probe++) {
                 uint32_t slot = c->index[(key_of(qva, pa, flags) + probe) & mask];
                 if (!slot) break;
                 const HvTransCacheEntry *e = &c->entries[slot - 1];
                 if ((space ? e->anchor != 0 : e->anchor == 0) && e->pa == pa && e->flags == flags &&
-                    entry_iv(e) == qva) return (int)(slot - 1);
+                    entry_iv(e) == qva && (int)(slot - 1) > best) best = (int)(slot - 1);
             }
+            if (best >= 0) return best;
         }
         return -1;
     }
-    for (size_t i = 0; i < c->count; i++) {
+    for (size_t i = c->count; i-- > 0;) {
         const HvTransCacheEntry *e = &c->entries[i];
         if (e->pa != pa || e->flags != flags) continue;
         if (e->anchor ? (c->anchor && entry_iv(e) == va - c->anchor) : e->va == va) return (int)i;
