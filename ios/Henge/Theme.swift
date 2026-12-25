@@ -1448,8 +1448,16 @@ struct DeskPageEdge: View {
     /// Whether the page's title has pinned, read by the page from its own title's report.
     let pinned: Bool
     /// The colour the edge dissolves the content into: the page's own on the pushed
-    /// pages, the wash on the session's Details.
+    /// pages. A page whose background is not a flat colour passes `material` instead and
+    /// leaves the tint alone.
     var tint: Color = Desk.page
+    /// The edge is the system's material fading with the same ramp, not a tint gradient:
+    /// for a page whose background is a material over what is behind it (the session's
+    /// Details, over the live Mac), where a tint gradient stacked a black band over the
+    /// page's own look. At its top the material blurs what is behind — the backdrop, the
+    /// wash included — so the edge reads as the page's background there, and it fades
+    /// into it below.
+    var material = false
     /// Where the pinned title sits in this overlay's own space, from its top: the overlay
     /// hangs on the page's scroll view, and a page whose scroll view starts under a bar
     /// pins just under that bar — its top — while a barless page pins on its own line,
@@ -1465,13 +1473,29 @@ struct DeskPageEdge: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            LinearGradient(stops: [
-                .init(color: tint.opacity(0.96), location: 0),
-                .init(color: tint.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-            .frame(maxWidth: .infinity)
-            .ignoresSafeArea(edges: .top)
+            if material {
+                Rectangle()
+                    .fill(.thinMaterial)
+                    .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
+                    .frame(maxWidth: .infinity)
+                    .mask(alignment: .top) {
+                        LinearGradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white.opacity(0), location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .ignoresSafeArea(edges: .top)
+            } else {
+                LinearGradient(stops: [
+                    .init(color: tint.opacity(0.96), location: 0),
+                    .init(color: tint.opacity(0), location: 1),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
+                .frame(maxWidth: .infinity)
+                .ignoresSafeArea(edges: .top)
+            }
             GeometryReader { geo in
                 let column = min(geo.size.width, 680)
                 let leading = (geo.size.width - column) / 2 + 24
@@ -1735,6 +1759,25 @@ enum MacPreview {
         return Color(red: Double(r) / Double(n * 255), green: Double(g) / Double(n * 255), blue: Double(b) / Double(n * 255))
     }
 
+    /// Whether a captured frame is near black through and through: the GPU's surface
+    /// mid-change snapshots as one, and the typing loupe keeps its last picture rather
+    /// than showing a black popup. Sampled on a coarse grid; a pixel brighter than near
+    /// black counts as lit, the same threshold the boot's lit share reads.
+    static func isBlack(_ image: CGImage) -> Bool {
+        let step = 8
+        let w = max(1, image.width / step), h = max(1, image.height / step)
+        var rgb = [UInt8](repeating: 0, count: w * h * 4)
+        guard let context = CGContext(data: &rgb, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        for i in stride(from: 0, to: rgb.count, by: 4) {
+            if max(rgb[i], max(rgb[i + 1], rgb[i + 2])) > 24 { return false }
+        }
+        return true
+    }
+
     /// How much of the Mac's screen is lit: the share of a small picture of it whose
     /// pixels are brighter than near black. The boot screen — the Apple logo and the
     /// progress bar over black — lights only its own few pixels; the login window fills
@@ -1938,10 +1981,14 @@ struct CardButtonStyle: ButtonStyle {
 // Shared by Settings and the pages pushed from it (Keyboard, Engine settings), so every
 // settings page lays its rows out the same way instead of in a Form's own style.
 
-/// A row that names a value, as a Form's LabeledContent does.
+/// A row that names a value, as a Form's LabeledContent does. The value carries the
+/// number swap the rest of the UI's figures take — the Details page's rows tick every
+/// second (running time, translated code, network), and the figures roll instead of
+/// cutting to the next reading.
 struct SettingsValueRow: View {
     let title: String
     let value: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1951,6 +1998,8 @@ struct SettingsValueRow: View {
                 .font(.system(size: 16))
                 .foregroundStyle(Desk.dim)
                 .multilineTextAlignment(.trailing)
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(reduceMotion ? nil : DeskMotion.glide, value: value)
         }
         .settingsRow()
     }

@@ -131,6 +131,11 @@ struct SessionView: View {
     /// the slide altogether. At the login screen it is held at zero, so the loupe only
     /// ever looks at the password box there.
     @State private var loupePan: CGSize = .zero
+    /// The pan a drag began with, held by the gesture state and dropped with the finger:
+    /// each drag slides the piece from where it already is — the double tap's return is
+    /// the way home, and a second drag continues from the first instead of resetting the
+    /// piece toward its place.
+    @GestureState private var loupeDragBase: CGSize? = nil
     /// The double tap's return: the slide it starts from, and when it started, so the
     /// capture loop can ease the piece home on a fixed curve — a cubic ease-out, quick
     /// to start and settling gently on its place.
@@ -1442,16 +1447,21 @@ struct SessionView: View {
             // A drag inside the loupe slides the piece it shows: the picture moves with
             // the finger like a map, one full width of the loupe moving the piece one
             // piece-width across the Mac's screen, and it stays where it was scrolled
-            // until a double tap or the keyboard closes. A double tap eases the piece
-            // back to its place (the loop's `loupeReturnFrom` ease, so the capture
-            // travels with it). At the login screen neither does anything — the loupe
-            // is pinned to the password box there.
-            .gesture(DragGesture(minimumDistance: 6).onChanged { value in
-                guard !atLoginScreen else { return }
-                loupeReturnFrom = nil
-                loupePan = CGSize(width: -value.translation.width / width * Self.loupeShare.width,
-                                  height: -value.translation.height / height * Self.loupeShare.height)
-            })
+            // until a double tap or the keyboard closes. The slide continues from where
+            // the piece already is — the pan the gesture began with, held by the gesture
+            // state — so a second drag never resets it toward its place. A double tap
+            // eases the piece back to its place (the loop's `loupeReturnFrom` ease, so
+            // the capture travels with it). At the login screen neither does anything —
+            // the loupe is pinned to the password box there.
+            .gesture(DragGesture(minimumDistance: 6)
+                .updating($loupeDragBase) { value, state, _ in
+                    guard !atLoginScreen else { return }
+                    if state == nil { state = loupePan }
+                    loupeReturnFrom = nil
+                    let base = state ?? loupePan
+                    loupePan = CGSize(width: base.width - value.translation.width / width * Self.loupeShare.width,
+                                      height: base.height - value.translation.height / height * Self.loupeShare.height)
+                })
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 guard !atLoginScreen, loupePan != .zero else { return }
                 loupeReturnFrom = loupePan
@@ -1480,6 +1490,10 @@ struct SessionView: View {
         var frames = henge_vm_gpu_frames()
         var havePicture = false
         var lastPan = CGSize(width: -1, height: -1)
+        /// Whether the last picture that made it to the loupe was lit: a black capture
+        /// after a lit one is the GPU's surface mid-change, not the screen, and the last
+        /// picture stands instead.
+        var lastLit = false
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
@@ -1562,17 +1576,26 @@ struct SessionView: View {
                         }.value
                         if let image {
                             let fresh = UIImage(cgImage: image)
-                            // The first picture is animated, so it rides the loupe's own
-                            // transition in. A later frame is swapped plain: under an
-                            // animation the Image crossfades the old picture into the
-                            // new one, and at 30 fps that blended consecutive guest
-                            // frames into a smear instead of showing the screen as it is.
-                            if havePicture {
-                                loupeImage = fresh
-                            } else {
-                                withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeImage = fresh }
+                            // A capture that reads black through and through after a lit
+                            // one is the GPU's surface mid-change, not the screen: the
+                            // last picture stands instead of the loupe going black. A
+                            // genuinely dark screen keeps its own black (the last
+                            // picture was black too, so the pair agrees).
+                            let black = MacPreview.isBlack(image)
+                            if !havePicture || !black || !lastLit {
+                                // The first picture is animated, so it rides the loupe's own
+                                // transition in. A later frame is swapped plain: under an
+                                // animation the Image crossfades the old picture into the
+                                // new one, and at 30 fps that blended consecutive guest
+                                // frames into a smear instead of showing the screen as it is.
+                                if havePicture {
+                                    loupeImage = fresh
+                                } else {
+                                    withAnimation(reduceMotion ? nil : DeskMotion.panel) { loupeImage = fresh }
+                                }
+                                havePicture = true
+                                lastLit = !black
                             }
-                            havePicture = true
                         }
                     }
                 } else {
@@ -1660,11 +1683,9 @@ struct SessionView: View {
             ZStack {
                 // The page's backdrop: the live session behind it through the system's
                 // thin material, so it follows the Mac as it changes (the saved-picture
-                // snapshot this used to blur only changed when the page opened). A second
-                // thin material under the first widens the blur, and the darker wash over
-                // both sets the page's rows off the Mac.
+                // snapshot this used to blur only changed when the page opened), and the
+                // darker wash over it sets the page's rows off the Mac.
                 ZStack {
-                    Rectangle().fill(.thinMaterial)
                     Rectangle().fill(.thinMaterial)
                     Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
                 }
@@ -1705,6 +1726,8 @@ struct SessionView: View {
                                 Text(brightnessText)
                                     .font(.system(size: 16))
                                     .foregroundStyle(Desk.dim)
+                                    .contentTransition(reduceMotion ? .identity : .numericText())
+                                    .animation(reduceMotion ? nil : DeskMotion.glide, value: brightnessText)
                             }
                             Slider(value: $screenBrightness, in: 0.4...1)
                         }
@@ -1744,6 +1767,8 @@ struct SessionView: View {
                                 Text(scrollSpeedText)
                                     .font(.system(size: 16))
                                     .foregroundStyle(Desk.dim)
+                                    .contentTransition(reduceMotion ? .identity : .numericText())
+                                    .animation(reduceMotion ? nil : DeskMotion.glide, value: scrollSpeedText)
                             }
                             Slider(value: $scrollSpeed, in: 0.1...1.5)
                         }
@@ -1842,14 +1867,14 @@ struct SessionView: View {
             }
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
-            // edge dissolves into the wash the page itself is, not the app's page colour.
-            // The Done is the system's, in the sheet's own bar — and the title pins up on
-            // the row that button floats on, which both copies are told (the edge's copy
-            // hangs on the scroll view's top, lower than the line the page's own copy
-            // travels to).
+            // edge is the page's own background fading (a material over the live Mac, so
+            // the same material on the edge), not a black band over it. The Done is the
+            // system's, in the sheet's own bar — and the title pins up on the row that
+            // button floats on, which both copies are told (the edge's copy hangs on the
+            // scroll view's top, lower than the line the page's own copy travels to).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
-                             tint: Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86),
+                             material: true,
                              pinnedTop: Desk.detailsPinTop)
             }
             .deskClearBar()

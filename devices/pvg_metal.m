@@ -504,6 +504,10 @@ static int present_async_on(void) {
        own contents, not the mapping's pages, so they stay true across a take. */
     IOSurfaceRef iosurface;
     uint64_t plane_hash[4], content_hash;
+    /* The parked surface's own plane layout: the pool's match is by shape (length, rows, fourcc,
+       width, height), and a host surface made for one descriptor's layout need not fit another's. */
+    uint32_t plane_count;
+    uint64_t plane_from[4], plane_row[4], plane_h[4];
     /* Whether the surface it came from was a planar one: the match's own kind, so a plain
        surface cannot take a planar entry's IOSurface (or the other way) when a shape and a
        fourcc are shared between the two. */
@@ -1876,6 +1880,10 @@ static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surfac
         memcpy(e->plane_hash, have, sizeof e->plane_hash);
     }
     e->planar = s->planar_desc != nil;
+    e->plane_count = s->plane_count;
+    memcpy(e->plane_from, s->plane_from, sizeof e->plane_from);
+    memcpy(e->plane_row, s->plane_row, sizeof e->plane_row);
+    memcpy(e->plane_h, s->plane_h, sizeof e->plane_h);
     if (n) { /* the guest's page numbers: a take has to see its own pages there */
         e->page_list = calloc(n, sizeof *e->page_list);
         if (!e->page_list) return;
@@ -1993,8 +2001,9 @@ static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surfac
             memcmp(pooled->page_list, surface->surface_page_list, n * sizeof *surface->surface_page_list) == 0;
         if (!same_pages)
             /* the taken buffer's pages still show the surface it was parked from: where the new
-               list's page does not take (absent, unresolved, a failed remap) the old one's is
-               left, and the guest has long since given those pages to someone else */
+               list's page does not take (absent, unresolved, a failed remap) its place is given
+               the zero page, as a refresh's is — the guest has long since given those pages to
+               someone else, and an alias to them is what this pool once corrupted the guest with */
             map_surface_pages(lite, (vm_address_t)(uintptr_t)surface->mapped, surface->surface_page_list, n, &remaps_made, YES);
         if (pooled->iosurface) {
             surface->iosurface = pooled->iosurface; /* the entry's own retain goes with it */
@@ -2044,12 +2053,45 @@ static void refresh_surface_list(HvReplay *r, uint64_t mapping, HvObject *surfac
                holds, not what this mapping's pages do, so the first sync copies the planes that
                changed; a frame the guest writes that hashes the same is that same picture. */
             NSString *pk = surface->planar_want;
-            planar[pk] = (__bridge id)surface->iosurface;
-            planar_uses[pk] = @1;
-            surface->shared_hashes = [NSMutableData dataWithLength:sizeof surface->plane_hash];
-            memcpy(surface->shared_hashes.mutableBytes, surface->plane_hash, sizeof surface->plane_hash);
-            planar_hashes[pk] = surface->shared_hashes;
-            surface->planar_key = pk;
+            id live = planar[pk];
+            /* The pool's match is by shape, and its host surface was made from the parked surface's
+               own descriptor: the planes can be laid out differently at the same shape, and while
+               this one sat parked the table may have gained another mapping's host surface for this
+               guest memory. Either way the pool's surface is not this guest memory's: registering it
+               would leave the mappings that share the table's reading one nothing writes any more --
+               the stale wallpaper tile, the touch bar strip that stops changing. The table's is
+               taken where there is one; otherwise a host surface of this surface's own descriptor is
+               made where a view first needs one, as a fresh build's is. */
+            BOOL layout = surface->plane_count == pooled->plane_count &&
+                !memcmp(surface->plane_from, pooled->plane_from, sizeof surface->plane_from) &&
+                !memcmp(surface->plane_row, pooled->plane_row, sizeof surface->plane_row) &&
+                !memcmp(surface->plane_h, pooled->plane_h, sizeof surface->plane_h);
+            if (!layout || (live && (__bridge IOSurfaceRef)live != surface->iosurface)) {
+                CFRelease(surface->iosurface);
+                surface->iosurface = NULL;
+                surface->content_hash = 0;
+                memset(surface->plane_hash, 0, sizeof surface->plane_hash);
+                static int told_pool_surface;
+                if (told_pool_surface++ < 8)
+                    fprintf(stderr, "hengevm: pvg-metal: surface %llu: the pooled host surface is not this guest memory's (%s); %s\n",
+                            mapping, layout ? "the table holds another mapping's" : "its planes are laid out differently",
+                            layout ? "the table's is taken" : "a host surface is made where a view first needs one");
+            }
+            if (surface->iosurface) {
+                if (live && (__bridge IOSurfaceRef)live == surface->iosurface) {
+                    /* The table's entry is this very surface (registered again while it was parked):
+                       only the uses count and the shared hashes belong to it. */
+                    surface->shared_hashes = planar_hashes[pk];
+                    planar_uses[pk] = @(planar_uses[pk].unsignedIntValue + 1);
+                } else {
+                    planar[pk] = (__bridge id)surface->iosurface;
+                    planar_uses[pk] = @1;
+                    surface->shared_hashes = [NSMutableData dataWithLength:sizeof surface->plane_hash];
+                    memcpy(surface->shared_hashes.mutableBytes, surface->plane_hash, sizeof surface->plane_hash);
+                    planar_hashes[pk] = surface->shared_hashes;
+                }
+                surface->planar_key = pk;
+            }
         }
         /* Each plane is drawn and read through a view of its own (R8, RG8, BGR10...), so a view can sit on the
            guest's pages at the plane's offset, as a one-plane surface's does, and what the GPU draws is in guest

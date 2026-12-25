@@ -27,6 +27,11 @@ struct HomeView: View {
     /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
     /// stands down while it is, so the pushed page's back button is never under it.
     @Binding var pushed: Bool
+    /// The window's own top safe inset, measured by the root outside the navigation
+    /// stacks: the pushed page's bar lives in this stack and its inset belongs to it, so
+    /// this page pins its top against the constant one instead — a pushed page's bar
+    /// appearing and leaving must never shift this page's content under the transition.
+    let safeTop: CGFloat
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
@@ -207,7 +212,12 @@ struct HomeView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, Desk.pageTop) // the same title height as Install and Settings
+                    // The page's own top, from the window's constant safe inset: the bar a
+                    // pushed page carries would otherwise add its inset to this page's
+                    // scroll as it appears and leaves, shifting the content — the Start
+                    // button with it — under the transition. Ignoring the container's top
+                    // and padding by the constant keeps every rest place where it was.
+                    .padding(.top, safeTop + Desk.pageTop)
                     .padding(.bottom, 24)
                     .deskColumn()
                     // No entrance of its own: the page's switch carries this content
@@ -221,6 +231,10 @@ struct HomeView: View {
                 }
                 .coordinateSpace(name: "page scroll")
                 .deskPage()
+                // The pushed page's bar inset must not reach this page's scroll: the top
+                // comes from the constant the root measured instead (see the content's
+                // padding), so opening or leaving a pushed page shifts nothing here.
+                .ignoresSafeArea(.container, edges: .top)
                 // A swap plays out over this page, in window space: the flying pictures
                 // sit above everything else on it, moving on their own rectangles.
                 .overlay(alignment: .topLeading) { switchOverlay }

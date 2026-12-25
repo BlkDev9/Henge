@@ -836,10 +836,16 @@ static void test_virtio_balloon(void) {
     check("inflate element used", used_idx(inq), 1);
     check("two whole pages given back", b->given_back, 2);
     check("the page missing a quarter kept", b->partial, 1);
-    if (b->ram_fd >= 0) check("given-back page reads zero", rd32(pages), 0);
-    check("given-back page's end reads zero", rd32(pages + 0x3ffc), 0);
+    /* A give-back's zeros are guaranteed to a read only for file-backed RAM (F_PUNCHHOLE, then
+       MS_INVALIDATE). Anonymous RAM is marked MADV_FREE_REUSABLE, whose pages keep their bytes
+       until the kernel reclaims them -- which is the point, giving them back is offering them --
+       so a read here says nothing about whether the give-back happened. */
+    if (b->ram_fd >= 0) {
+        check("given-back page reads zero", rd32(pages), 0);
+        check("given-back page's end reads zero", rd32(pages + 0x3ffc), 0);
+        check("third page reads zero", rd32(pages + 0x8000), 0);
+    }
     check("kept page keeps its bytes", rd8(pages + 0x4000), 0x5a);
-    check("third page reads zero", rd32(pages + 0x8000), 0);
     /* a driver that lists one page number per 16 KB page (quarter 0 only) */
     memset(ram(pages + 0xc000), 0x77, 2 * 0x4000);
     uint32_t whole[2] = {p0 + 12, p0 + 16};
@@ -848,7 +854,7 @@ static void test_virtio_balloon(void) {
     offer(inq, 1);
     wr16(bar + 0x3000, 0);
     check("one number per 16 KB page: both given back", b->given_back, 4);
-    check("...and read zero", rd8(pages + 0x10000) | rd8(pages + 0xc000), 0);
+    if (b->ram_fd >= 0) check("...and read zero", rd8(pages + 0x10000) | rd8(pages + 0xc000), 0);
     /* the driver says how much it holds */
     wr32(bar + 0x2000 + 4, 256);
     check("actual read back", hv_virtio_balloon_actual(b), 1 << 20);

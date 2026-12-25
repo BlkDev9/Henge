@@ -335,6 +335,7 @@ struct RootView: View {
             page(HomeView(start: startMac,
                           press: { mac, down in startPressed(mac, down: down) },
                           zoomingID: running?.id,
+                          safeTop: insets.top,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
                           pushed: pushedBinding(.macs)), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)

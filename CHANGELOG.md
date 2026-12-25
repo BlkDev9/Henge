@@ -6,6 +6,93 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Screen card's resolution size sits under its picker, and the Display identity note says what it writes
+- The Mac's resolution (2420 × 1668 and its like) is its own line under the resolution
+  picker, where the choice it describes is made; the costs of Retina and Performance and
+  the applies-when stay under the toggles (`ios/Henge/MacSettingsView.swift`).
+- The Display identity note says what it writes — the notched panel's /product flags —
+  and what it is for, the taller menu bar and Dynamic Island. The off-state clause, the
+  "unchanged either way" aside and the second applies-when are gone.
+
+### A pooled take's host surface is no longer this guest memory's by shape alone
+- With `HV_PVG_SURFACE_POOL=1` surfaces came up corrupted now and then — a wallpaper tile, a
+  button, above all the system Touch Bar's strip — and stayed wrong. The pool matches a take by
+  shape only (length, page count, first byte, row, width, height, fourcc, planar), by design: the
+  next snapshot of a window at its size takes the mapping whatever memory it stands for. But the
+  take then registered the parked surface's host IOSurface under the new surface's key, and its
+  plane hashes, unconditionally (`devices/pvg_metal.m`'s take path). Two things make that surface
+  not this guest memory's:
+  - While an entry sat parked, the table could gain another mapping's host surface for the same
+    guest memory (`newIOSurface` makes one when the views cannot sit on the pages): the mappings
+    that share the table's read it, and registering the pool's over it left them reading a
+    surface nothing writes any more — the stale tile, the strip that stops changing — and the
+    entry's uses count was clobbered with it.
+  - The parked surface's descriptor may lay its planes differently at the same shape; a copy
+    against the wrong layout puts a plane's rows in another plane's place.
+- A take now refuses the parked surface's host IOSurface when the parked plane layout differs
+  from the new descriptor's (the entry carries it: `HvSurfacePoolEntry.plane_count`,
+  `plane_from`, `plane_row`, `plane_h`, taken in `parkSurface`), and when the table already holds
+  a live surface under the new key it takes the table's instead — its hashes and uses count with
+  it, as `newIOSurface`'s share does — and lets the pool's go. Both say so in the log, a few
+  times: `the pooled host surface is not this guest memory's`. The take-path comment that said a
+  page the new list cannot take leaves the old one's said the opposite of the code, which gives
+  such a page the zero page; the comment now says what the code does.
+- Verified on the build Mac: `build/test_devices` reports 546 checks, 0 failures, and the iOS
+  objects of `devices/pvg_metal.m` compile with the four pre-existing shadow-ivar warnings and
+  no new ones. Not booted in a guest: the next log with a corruption in it says whether a take
+  refused a surface, and the surface lines name the fourcc and plane count of what corrupted.
+
+### The balloon test reads back what MADV_FREE_REUSABLE does not promise
+- `build/test_devices` had begun failing three checks of the balloon's give-back — a page's end
+  and a third page still reading the fill pattern — after runs of the same tree had passed them.
+  The give-back of anonymous RAM marks pages `MADV_FREE_REUSABLE` (`devices/virtio_balloon.c`),
+  whose pages keep their bytes until the kernel reclaims them: that is the point of the call,
+  and a read back says nothing about whether it happened. Only the file-backed path
+  (`F_PUNCHHOLE`, then `MS_INVALIDATE`) promises zeros to a read. The three zero-read checks are
+  conditional on `ram_fd >= 0` now, as the first one already was, so the test asserts what each
+  path promises (`tests/test_devices.c`).
+- Verified on the build Mac: `build/test_devices` reports 546 checks, 0 failures, stably across
+  three runs.
+
+### More of the UI's numbers take the roll the install percent has
+- The settings rows' values — the Details page's ticking readings above all (running
+  time, translated code, network, CPUs on) and Machine settings' memory lines — cut to
+  their next value; they now roll the way the install percent and the fact tiles do,
+  and so do the Details' slider readings (brightness, scroll speed) while they are
+  dragged. Reduce Motion swaps them as before (`SettingsValueRow` in
+  `ios/Henge/Theme.swift`, `ios/Henge/SessionView.swift`).
+
+### The loupe's second drag slides from where the piece is, and its black frames stand down
+- A drag inside the loupe set the slide from the gesture's absolute translation,
+  discarding the pan the piece already had — a second drag jumped the piece back toward
+  its place instead of continuing. Each drag now slides from the pan it began with,
+  held by the gesture state and dropped with the finger; the double tap's return stays
+  the way home (`ios/Henge/SessionView.swift`).
+- The loupe's capture occasionally succeeded on the GPU's surface mid-change and came
+  back black through and through — only failed captures were guarded. A black capture
+  after a lit one is held as the surface changing and the last picture stands; the
+  loupe never goes black (`ios/Henge/SessionView.swift`, `MacPreview.isBlack` in
+  `ios/Henge/Theme.swift`).
+
+### Opening or leaving a pushed page no longer shifts the home page under the transition
+- The navigation bar a pushed page carries lives in the same stack, and its safe-area
+  inset reached the home page's scroll: the bar appearing and leaving with Machine
+  settings shifted the home page's content — the Start button with it — on the bar's
+  timing, after everything else had settled. The home page now pins its top against the
+  window's constant safe inset, measured by the root outside the stacks, and ignores the
+  container's shifting one: every rest place is where it was, and a push moves nothing
+  here (`ios/Henge/HomeView.swift`, `ios/Henge/HengeApp.swift`).
+
+### The Details page's backdrop keeps one material, and its top edge is the page's own look
+- The backdrop's second thin material is gone (`ios/Henge/SessionView.swift`): two over
+  the live session washed everything grey.
+- The page's top edge is the page's own background fading now, not a black band
+  (`ios/Henge/Theme.swift`): a page whose background is a material over what is behind it
+  passes `DeskPageEdge`'s new `material` and the edge is the same material on the same
+  ramp — at its top it blurs what is behind, the wash included, so it reads as the page
+  there, and it fades into it below. The pushed pages keep their tint gradient: their
+  background is a flat colour, and the gradient was seamless there.
+
 ### The translation arena keeps 1.5 GB while the JIT code cache starts at 1 GB
 - The default code cache (`JITBootstrap.defaultCodeCacheMB`) is 1 GB now, where the memory limit
   allowed 1.5 GB before; 512 MB under 3.5 GB of limit stays. A code cache costs about 1.75 times

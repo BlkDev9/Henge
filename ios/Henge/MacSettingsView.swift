@@ -243,6 +243,8 @@ struct MacSettingsView: View {
                     Text("Performance").tag("performance")
                 }
                 .pickerStyle(.segmented)
+                Text(screenSizeText)
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 Toggle(isOn: displayIdentityOn) {
                     Text("Display identity").font(.system(size: 16))
                 }
@@ -399,10 +401,10 @@ struct MacSettingsView: View {
         Binding(get: { mac.displayIdentity ?? true }, set: { mac.displayIdentity = $0; save() })
     }
 
-    /// The line under the display identity switch. Hoisted for the same
-    /// type-checker reason as modelReport.
+    /// The line under the display identity switch: what it writes, and what it is for.
+    /// Hoisted for the same type-checker reason as modelReport.
     private var displayIdentityReport: String {
-        "Writes the notched panel's /product flags (partially-occluded-display and the rest) where this Mac's tree already carries them, for the taller menu bar and Dynamic Island. Off writes none of them. The resolution and selected mode are unchanged either way. Applies the next time this Mac starts."
+        "Writes the notched panel's /product flags where this Mac's tree already carries them, for the taller menu bar and Dynamic Island."
     }
 
     /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for
@@ -419,11 +421,17 @@ struct MacSettingsView: View {
         Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } })
     }
 
-    /// The paragraph under the Screen pickers: the size they make, what Retina and Performance cost,
+    /// The resolution's size, under the resolution picker. Hoisted for the same reason as
+    /// screenSummary.
+    private var screenSizeText: String {
+        "\(mac.screen.width) × \(mac.screen.height)"
+    }
+
+    /// The paragraph under the Screen card's toggles: what Retina and Performance cost,
     /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
-        return "\(mac.screen.width) × \(mac.screen.height). Retina is sharper and slower. Performance draws about 30% fewer pixels. Applies the next time this Mac starts."
+        return "Retina is sharper and slower. Performance draws about 30% fewer pixels. Applies the next time this Mac starts."
     }
 
     /// The identity picker's tag for the device Henge runs on, where the "Report this iPad" toggle
