@@ -4,6 +4,7 @@ import SwiftUI
 struct MacSettingsView: View {
     @ObservedObject private var machines = Machines.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
     @State private var confirmClear = false
@@ -113,6 +114,8 @@ struct MacSettingsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : DeskMotion.glide, value: memoryGBShown)
                     Spacer()
                     Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
@@ -137,6 +140,8 @@ struct MacSettingsView: View {
             DeskHeading("Processors", symbol: "cpu")
             VStack(alignment: .leading, spacing: 12) {
                 Text("\(cpus) CPUs").font(.system(size: 26, weight: .bold))
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : DeskMotion.glide, value: cpus)
                 Stepper("Processors", value: $cpus, in: 1...6)
                     .font(.system(size: 16))
                 Text("Extra CPUs help only work that keeps several cores busy.")

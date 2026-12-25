@@ -32,6 +32,15 @@ struct HomeView: View {
     /// this page pins its top against the constant one instead — a pushed page's bar
     /// appearing and leaving must never shift this page's content under the transition.
     let safeTop: CGFloat
+    /// The top inset the page lays its content with: the root's measurement, or — while
+    /// that is still unset, the first frames of a launch — the key window's own, read
+    /// here. A zero in its place is the status bar's height the top spacing loses, and
+    /// the content sat high through the JIT screen before settling into place.
+    private var topInset: CGFloat {
+        safeTop > 0 ? safeTop : (UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets.top ?? 0)
+    }
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
@@ -217,7 +226,7 @@ struct HomeView: View {
                     // scroll as it appears and leaves, shifting the content — the Start
                     // button with it — under the transition. Ignoring the container's top
                     // and padding by the constant keeps every rest place where it was.
-                    .padding(.top, safeTop + Desk.pageTop)
+                    .padding(.top, topInset + Desk.pageTop)
                     .padding(.bottom, 24)
                     .deskColumn()
                     // No entrance of its own: the page's switch carries this content

@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The home page's first frames sit where they belong, through the JIT screen and all
+- The home page's top spacing hung on a measured inset that started at zero and only
+  filled once the root's layout reader had run: the first frames of a launch — the JIT
+  attach screen's — laid the content, the Start button with it, the status inset too
+  high, and it settled into place during the screen. The page now reads the key
+  window's own inset while the measurement is still unset, so the first frame is laid
+  out where it belongs and nothing settles into anything
+  (`ios/Henge/HomeView.swift`).
+
+### The JIT walkthrough stops breathing the home page under it, and the settings figures roll
+- The root's page blur keyed on the coordinator's busy — which runs the setup
+  walkthrough's steps too — so the page under the sheet blurred and unblurred with
+  every step, the Start button breathing in and out of focus. The root's screen stands
+  down while the walkthrough is up now; the sheet's own overlay covers that
+  (`ios/Henge/HengeApp.swift`).
+- Machine settings' Memory and Processors figures roll to their next values on the
+  number swap the rest of the UI's figures take (`ios/Henge/MacSettingsView.swift`).
+
 ### A changed surface's pages get a new buffer, and pause skips a cached mapping whose pages moved
 - Sequoia on bca97ba panicked in `arm_clear_fast_fault` (`pmap.c`): the two passes counted 81 and
   82 updated mappings. The preceding EL0 PC `ffc78434ffc68434` looks like two adjacent BGRA pixels.

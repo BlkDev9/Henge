@@ -202,14 +202,14 @@ struct RootView: View {
             // The page colour fills the window outside the blur: with the background under
             // the filter, the blurred page stopped at the safe area and the strips above and
             // below it stayed black. The blur bleeds into them now.
-            .blur(radius: jit.busy ? 40 : 0)
+            .blur(radius: jitScreenUp ? 40 : 0)
             // An ease, not the shared spring: a spring overshoots a blur's radius at the
             // end of the fade, and the page's gradients band as it settles back.
-            .animation(reduceMotion ? nil : DeskMotion.enter, value: jit.busy)
+            .animation(reduceMotion ? nil : DeskMotion.enter, value: jitScreenUp)
             // Lighter only while the zoom flies: the page behind the preview reads more
             // against the black bezel, and the page's own shade is back after.
             .background((zoomOut ? Desk.zoomPage : Desk.page).ignoresSafeArea())
-            .allowsHitTesting(!jit.busy)
+            .allowsHitTesting(!jitScreenUp)
             // The JIT status at the root's level, beside the blurred page — never
             // *inside* it: an overlay inside a blurred subtree is rasterized with
             // that subtree, and rotating mid-load (the debugger hold can run for
@@ -218,7 +218,7 @@ struct RootView: View {
             // re-measures with the rotation like everything else. Its content scales
             // up and down as it comes and goes, and a status that changes swaps by
             // the titles' blur (see `JITStatusOverlay`).
-            JITStatusOverlay(busy: jit.busy,
+            JITStatusOverlay(busy: jitScreenUp,
                              title: jit.status ?? "Starting Henge's JIT helper",
                              // Before the coordinator has named a step, the first step's
                              // own lines stand in (see the setup flow's overlay).
@@ -714,6 +714,12 @@ struct RootView: View {
             }
         }
     }
+
+    /// The JIT screen the root itself shows: the coordinator's busy, stood down while the
+    /// setup walkthrough is up — the walkthrough's own overlay covers that, and the
+    /// coordinator's busy runs its steps too, so blurring the page with every step made
+    /// the content under the sheet breathe: the Start button dancing in and out of focus.
+    private var jitScreenUp: Bool { jit.busy && !jit.showSetup }
 
     /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
     /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
