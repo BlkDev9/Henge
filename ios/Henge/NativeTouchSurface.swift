@@ -140,6 +140,7 @@ struct NativeTouchSurface: UIViewRepresentable {
                 generation = hv_native_touch_epoch()
             }
             let ids = fingers.map(\.id)
+            if !ids.isEmpty { henge_vm_cursor_source(1) }
             /* A later finger's sent position is the first finger's while this is a tap. */
             let points = fingers.map { finger -> CGPoint in
                 let ghost = !unghosted, first = finger.id == fingers[0].id

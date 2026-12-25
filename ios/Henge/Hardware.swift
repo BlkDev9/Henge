@@ -427,6 +427,7 @@ final class HardwareMouse {
             recentSteps.removeAll()
             resetDrag()
         }
+        henge_vm_cursor_source(0)
         henge_vm_mouse_button(guestButton, pressed ? 1 : 0)
         if !pressed { StickyKeys.shared.releaseAll() }
     }

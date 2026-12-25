@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 16u
+#define HV_TRANS_CACHE_VERSION 19u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -82,10 +82,16 @@
    holds the older words (and the helper call where CLREX now writes two words), and a version 14
    plan's groups still carry the fallback copy. Version 16 follows EL0 DAIF accesses being inlined
    with a runtime SCTLR_EL1.UMA check and the spurious ICC_IAR1/ICC_EOIR1 fast paths: a version 15
-   plan still calls the helper for those. hv_translate_emitter_stamp
+   plan still calls the helper for those. Version 17 follows unchanged TTBR0_EL1/TTBR1_EL1 writes
+   staying inline (with the chainable slow exit for TTBR0) and the inline CNTV_TVAL_EL0 write fast
+   path: a version 16 plan still calls the helper for them. Version 18 follows the inline AT
+   S1E1/S1E0 translation fast path reading PAR_EL1 from the TLB and its attribute map: a version
+   17 plan still calls the helper for every AT. Version 19 follows ICC_IAR1_EL1/ICC_EOIR1_EL1
+   calling hv_gic_fast_entry for private group-1 interrupts instead of the C helper: a version 18
+   plan still calls the helper for every non-spurious acknowledge and EOI. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-16"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-19"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

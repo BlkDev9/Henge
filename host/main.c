@@ -708,7 +708,9 @@ static void *input_thread(void *unused) {
                 fprintf(stderr, "devstate cpu %d: pc %llx el%u off %d daif %llx pmr %llx igrpen1 %llx depth %d ppi pending:", c,
                         (unsigned long long)cp->pc, cp->el, cp->off, (unsigned long long)cp->daif, (unsigned long long)gc->pmr,
                         (unsigned long long)gc->igrpen1, gc->depth);
-                for (int i = 0; i < 32; i++) if (gc->latch[i] || gc->level[i]) fprintf(stderr, " %d%s", i, gc->enabled[i] ? "" : "(off)");
+                for (int i = 0; i < 32; i++)
+                    if (((gc->latch >> i) & 1) || ((gc->level >> i) & 1))
+                        fprintf(stderr, " %d%s", i, ((gc->enabled >> i) & 1) ? "" : "(off)");
                 fprintf(stderr, " cntv_ctl %llx\n", (unsigned long long)cp->cntv_ctl);
             }
 #pragma pop_macro("cpu")

@@ -97,6 +97,8 @@ int main(void) {
     hv_machine_init(&m, 1 << 20);
     pt = aligned_alloc(65536, PT_SIZE);
     hv_machine_add_ram(&m, PT_PA, PT_SIZE, pt, 0);
+    static uint8_t zva_ram[16384] __attribute__((aligned(16384)));
+    hv_machine_add_ram(&m, 0xA0000000ull, sizeof zva_ram, zva_ram, 0);
     hv_cpu_reset(&cpu, &m);
 
     expect("mmu off", &cpu, 0x12345678, HV_ACC_WRITE, 1, 0x12345678, 0);
@@ -446,6 +448,47 @@ int main(void) {
         if (m.slots[base + 1] || r->xhead[11] || m.nxchained != n0) printf("  FAIL the second page's exit stayed chained\n"), failures++;
     }
 
+    /* DC ZVA on a page that carries translated code: the first block drops the
+       page's code, which clears code_pages and leaves a valid write tag for the
+       rest of the zeroing (the inline DC ZVA checks that tag). */
+    {
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x1aull << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t va = 0x300000000ull;
+        map(r, 14, 48, va, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        HvRam *ram = hv_ram_lookup(&m, 0xA0000000ull);
+        uint8_t *page = ram->host + (0xA0000000ull - ram->pa);
+        memset(page, 0xa5, 16384);
+        uint64_t pa = 0;
+        checks++;
+        if (hv_mmu_access(&cpu, va, HV_ACC_WRITE, 1, &pa) || pa != 0xA0000000ull)
+            printf("  FAIL DC ZVA: page did not fill (%llx)\n", (unsigned long long)pa), failures++;
+        __atomic_store_n(&ram->code_pages[0], 1, __ATOMIC_SEQ_CST);
+        ram->code_mask[0] = ~0ull;
+        hv_tlb_protect_code_page(&cpu, ram, 0);
+        HvTlbEntry *e = hv_tlb_ent(&cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(&cpu, 1));
+        checks++;
+        if (e->write_tag != HV_TLB_INVALID) printf("  FAIL DC ZVA: code page kept its write tag\n"), failures++;
+        cpu.x[0] = va + 0x83;
+        checks++;
+        if (hv_sysreg_sys(&cpu, 0xd50b7420u, 0) != 0) printf("  FAIL DC ZVA: took a fault\n"), failures++;
+        checks += 4;
+        if (ram->code_pages[0]) printf("  FAIL DC ZVA: page stayed marked as code\n"), failures++;
+        if (ram->code_mask[0]) printf("  FAIL DC ZVA: page's code mask stayed set\n"), failures++;
+        if (e->write_tag != va - HV_TLB_ADJ)
+            printf("  FAIL DC ZVA: write tag was not refilled (%llx)\n", (unsigned long long)e->write_tag), failures++;
+        int block_ok = 1;
+        for (int i = 0; i < 16384; i++) {
+            uint8_t want = i >= 0x80 && i < 0xc0 ? 0 : 0xa5;
+            if (page[i] != want) { block_ok = 0; break; }
+        }
+        if (!block_ok) printf("  FAIL DC ZVA: wrong bytes zeroed\n"), failures++;
+    }
+
     /* Another CPU's big range TLBI (64 user pages of ASID 5: over the 32 done from here by default). With HV_RANGE_DROP it is done from here in one pass:
        the second CPU's TLB slots and stashed entries in the range go, the rest stay, nothing is queued for it.
        Without, it is queued for that CPU to do (as before) and only happens when it does. */
@@ -687,6 +730,49 @@ int main(void) {
             checks++;
             if (cpu.tlb[code[i]].read_tag != v[i] - HV_TLB_ADJ)
                 printf("  FAIL page %d did not come back after the drop\n", i), failures++;
+        }
+    }
+
+    /* A single-page TLBI tests the stash's page filter before scanning its entries:
+       a stashed page's entry goes whether the page came from a read/write or an
+       exec tag, and an absent page leaves the stash alone. */
+    {
+        uint64_t a = (15ull << 48) | PT_PA, b = (16ull << 48) | PT_PA;
+        hv_cpu_reset(&cpu, &m);
+        cpu.ttbr0_el1 = a;
+        const uint64_t v[2] = {0x130000000ull, 0x131000000ull};
+        uint32_t code[2];
+        for (int i = 0; i < 2; i++) {
+            code[i] = hv_tlb_code((v[i] >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            HvTlbEntry *e = &cpu.tlb[code[i]];
+            *e = (HvTlbEntry){.read_tag = HV_TLB_INVALID, .write_tag = HV_TLB_INVALID,
+                              .exec_tag = HV_TLB_INVALID, .addend = 0};
+            if (i == 0) e->read_tag = e->write_tag = v[i] - HV_TLB_ADJ;
+            else e->exec_tag = hv_exec_key(v[i], 0);
+            cpu.user_fills[cpu.nuser_fills++] = code[i];
+        }
+        hv_tlb_switch_user(&cpu, a, b);
+        HvTlbStash *st = NULL;
+        for (int i = 0; i < HV_STASHES; i++)
+            if (cpu.pc_state->stash[i].ttbr0 == a) st = &cpu.pc_state->stash[i];
+        checks++;
+        if (!st || st->n != 2)
+            printf("  FAIL stash filter: save %s\n", !st ? "found no stash" : "kept the wrong count"), failures++;
+        if (st) {
+            hv_tlb_flush_va(&cpu, 0x140000000ull);
+            checks++;
+            if (st->ent[0].read_tag == HV_TLB_INVALID || st->ent[1].exec_tag == HV_TLB_INVALID)
+                printf("  FAIL stash filter: an absent page dropped an entry\n"), failures++;
+            hv_tlb_flush_va(&cpu, v[0]);
+            checks += 2;
+            if (st->ent[0].read_tag != HV_TLB_INVALID)
+                printf("  FAIL stash filter: a stashed read/write page stayed\n"), failures++;
+            if (st->ent[1].exec_tag == HV_TLB_INVALID)
+                printf("  FAIL stash filter: a single-page drop took another page\n"), failures++;
+            hv_tlb_flush_va(&cpu, v[1]);
+            checks++;
+            if (st->ent[1].exec_tag != HV_TLB_INVALID)
+                printf("  FAIL stash filter: a stashed exec page stayed\n"), failures++;
         }
     }
 

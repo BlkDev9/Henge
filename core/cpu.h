@@ -155,7 +155,16 @@ typedef struct HvCpu {
     uint64_t jit_base;       /* 0x5b0: m->jit.base, for decoding a slot's word offset */
     uint64_t ijc_exit_thunk; /* 0x5b8: hv_ijc_exit_thunk (exit_req taken before the lookup) */
     uint64_t ijc_raw_thunk;  /* 0x5c0: hv_ijc_raw_thunk (cold return miss, raw-VA mode) */
-    uint64_t cnt_pad[(0x600 - 0x5c8) / 8]; /* 0x5c8..0x5ff: to tlb's 128-byte alignment */
+    /* Inline AT helpers: this CPU's per-TLB-slot MAIR attribute bytes, and the main RAM
+       region's host base, guest PA and size. */
+    uint64_t tlb_attr_base;  /* 0x5c8: &pc_state->tlb_attr[0] */
+    uint64_t main_host;      /* 0x5d0: m->main_ram->host */
+    uint64_t main_pa;        /* 0x5d8: m->main_ram->pa */
+    uint64_t main_size;      /* 0x5e0: m->main_ram->size */
+    /* Direct ICC fast routine: HvGic, this CPU's index, and hv_gic_fast_entry. */
+    uint64_t gic_ptr;        /* 0x5e8 */
+    uint64_t gic_cpu_idx;    /* 0x5f0 */
+    uint64_t gic_fast_fn;    /* 0x5f8 */
     /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -306,6 +315,13 @@ typedef struct HvCpu {
 #define HV_CPU_JIT_BASE     0x5b0
 #define HV_CPU_IJC_EXIT_THUNK 0x5b8
 #define HV_CPU_IJC_RAW_THUNK 0x5c0
+#define HV_CPU_TLB_ATTR_BASE 0x5c8
+#define HV_CPU_MAIN_HOST    0x5d0
+#define HV_CPU_MAIN_PA      0x5d8
+#define HV_CPU_MAIN_SIZE    0x5e0
+#define HV_CPU_GIC_PTR      0x5e8
+#define HV_CPU_GIC_CPU_IDX  0x5f0
+#define HV_CPU_GIC_FAST_FN  0x5f8
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
@@ -350,6 +366,13 @@ _Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, slots_base) == HV_CPU_SLOTS_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, targets_base) == HV_CPU_TARGETS_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_attr_base) == HV_CPU_TLB_ATTR_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, main_host) == HV_CPU_MAIN_HOST, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, main_pa) == HV_CPU_MAIN_PA, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, main_size) == HV_CPU_MAIN_SIZE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, gic_ptr) == HV_CPU_GIC_PTR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, gic_cpu_idx) == HV_CPU_GIC_CPU_IDX, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, gic_fast_fn) == HV_CPU_GIC_FAST_FN, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, jit_base) == HV_CPU_JIT_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_exit_thunk) == HV_CPU_IJC_EXIT_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_raw_thunk) == HV_CPU_IJC_RAW_THUNK, "HvCpu layout");

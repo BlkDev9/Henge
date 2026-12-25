@@ -1142,6 +1142,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     int table = hv_tlb_table(cpu, el);
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
+    if (cpu->pc_state) cpu->pc_state->tlb_attr[hv_tlb_code(slot, table)] = w->attr;
     if (!((page_va >> 55) & 1)) {
         if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = hv_tlb_code(slot, table);
         if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
@@ -1285,11 +1286,15 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
         HvTlbEntry *e = hv_tlb_ent(target, idx, t);
+        uint64_t r = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED);
+        uint64_t w = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED);
         uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
         if (x != HV_TLB_INVALID && ((hv_exec_key(x, e->addend) ^ va) & 0x00ffffffffffc000ull) == 0) fetched = 1;
-        __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        /* Only write the tags that are set: most single-page TLBIs name a page this CPU
+           has not filled, and a store would dirty its TLB line for nothing. */
+        if (r != HV_TLB_INVALID) __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        if (w != HV_TLB_INVALID) __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        if (x != HV_TLB_INVALID) __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
@@ -1325,15 +1330,17 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
         for (int t = 0; t < 3; t++) {
             HvTlbEntry *e = hv_tlb_ent(target, idx, t);
+            uint64_t r = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED);
+            uint64_t w = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED);
             uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
             /* the slot whatever its tag, as for one page; fetched if it holds code from the range */
             if (x != HV_TLB_INVALID) {
                 uint64_t off = ((hv_exec_key(x, e->addend) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull;
                 if (off < (npages << HV_TLB_PAGE_BITS)) fetched = 1;
             }
-            __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+            if (r != HV_TLB_INVALID) __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+            if (w != HV_TLB_INVALID) __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+            if (x != HV_TLB_INVALID) __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         }
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1646,12 +1653,31 @@ static void stash_drop(HvPerCpu *p, int asid) {
 /* Forget the stashed entries for va's page in address space asid (-1: all). Other CPUs do this to
    the target's stashes too, under the same walk_seq check as stash_drop; they only ever write tags
    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
+static inline void stash_pf_bits(uint64_t page, uint32_t *a, uint32_t *b) {
+    uint64_t h = (page >> HV_TLB_PAGE_BITS) * UINT64_C(0x9e3779b97f4a7c15);
+    h ^= h >> 29;
+    *a = (uint32_t)h & (HV_STASH_PF_WORDS * 64u - 1u);
+    *b = (uint32_t)(h >> 13) & (HV_STASH_PF_WORDS * 64u - 1u);
+}
+
+static uint64_t stash_entry_page(const HvTlbEntry *e) {
+    uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+    if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) return 0;
+    uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
+    return tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK;
+}
+
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
     uint64_t pg = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK; /* tagged addresses: by the low 56 bits */
+    uint32_t b0, b1;
+    stash_pf_bits(pg, &b0, &b1);
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *s = &p->stash[i];
         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+        if (!((__atomic_load_n(&p->stash_pf[i][b0 >> 6], __ATOMIC_RELAXED) >> (b0 & 63)) & 1) ||
+            !((__atomic_load_n(&p->stash_pf[i][b1 >> 6], __ATOMIC_RELAXED) >> (b1 & 63)) & 1))
+            continue;
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
         for (uint32_t k = 0; k < n; k++) {
@@ -1812,15 +1838,17 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
+    int s_i = -1;
     if (old) {
         for (int i = 0; i < HV_STASHES && !s; i++)
-            if (p->stash[i].ttbr0 == old) s = &p->stash[i];
+            if (p->stash[i].ttbr0 == old) s = &p->stash[i], s_i = i;
         for (int i = 0; i < HV_STASHES && !s; i++)
-            if (!p->stash[i].ttbr0) s = &p->stash[i];
+            if (!p->stash[i].ttbr0) s = &p->stash[i], s_i = i;
         if (!s) {
             s = &p->stash[0];
+            s_i = 0;
             for (int i = 1; i < HV_STASHES; i++)
-                if (p->stash[i].used < s->used) s = &p->stash[i];
+                if (p->stash[i].used < s->used) s = &p->stash[i], s_i = i;
         }
         __atomic_store_n(&s->ttbr0, old, __ATOMIC_SEQ_CST);
         s->saved_gen = __atomic_load_n(&s->gen, __ATOMIC_SEQ_CST);
@@ -1846,10 +1874,13 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
             if (s) {
                 uint32_t at = cpu->stash_ix[code];
-                if (at) s->ent[at - 1] = *e;
-                else if (k < HV_STASH_CAP) {
+                if (at) {
+                    s->ent[at - 1] = *e;
+                    p->stash_attr[s_i][at - 1] = p->tlb_attr[code];
+                } else if (k < HV_STASH_CAP) {
                     s->slot[k] = code;
                     s->ent[k] = *e;
+                    p->stash_attr[s_i][k] = p->tlb_attr[code];
                     cpu->stash_ix[code] = (uint16_t)++k;
                 }
                 /* else the stash is full: the entry goes, and its slot is
@@ -1870,12 +1901,25 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 if (!user_entry(e)) continue;
                 if (s && k < HV_STASH_CAP) {
                     s->slot[k] = hv_tlb_code(i, t);
+                    p->stash_attr[s_i][k] = p->tlb_attr[s->slot[k]];
                     s->ent[k++] = *e;
                 }
                 memset(e, 0x80, sizeof(HvTlbEntry));
             }
     }
-    if (s) s->n = k;
+    if (s) {
+        s->n = k;
+        uint64_t pf[HV_STASH_PF_WORDS] = {0};
+        for (uint32_t j = 0; j < k; j++) {
+            uint64_t key = stash_entry_page(&s->ent[j]);
+            if (!key) continue;
+            uint32_t b0, b1;
+            stash_pf_bits(key, &b0, &b1);
+            pf[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+            pf[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+        }
+        for (int w = 0; w < HV_STASH_PF_WORDS; w++) __atomic_store_n(&p->stash_pf[s_i][w], pf[w], __ATOMIC_RELAXED);
+    }
 
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *r = &p->stash[i];
@@ -1896,6 +1940,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 continue; /* its page had a TLBI while it was put aside (stash_drop_va) */
             HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
             *e = *from;
+            p->tlb_attr[r->slot[j]] = p->stash_attr[i][j];
             /* The log is what the flush trusts: it must never be written past its end, and a full one is marked by
                the count going one past HV_USER_FILLS, which makes the flush clear every table instead. A restore can
                bring HV_STASH_CAP entries in at once on top of the fills since the last switch, so it takes the same

@@ -1454,8 +1454,19 @@ static void move_now(void *ctx) {
     hv_virtio_input_send_events(board.mouse, report, 3);
 }
 
+void hv_vm_cursor_source(int touch) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_set_cursor_touch(pvg, touch);
+}
+
+void hv_vm_cursor_refresh(void) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_cursor_refresh(pvg);
+}
+
 void hv_vm_mouse_move(int dx, int dy) {
     hv_qos_pointer(&m);
+    hv_vm_cursor_source(0);
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
@@ -1576,6 +1587,7 @@ void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
     hv_qos_input(&m);
+    hv_vm_cursor_source(0);
     /* In touch screen mode a vertical wheel notch rides the touch screen's own absolute-mouse
        face, at the place the guest's pointer already is (its display page), so the Mac scrolls
        under the pointer and the pointer stays put (xhci.c). Sent to the virtio mouse instead,
@@ -1616,6 +1628,7 @@ int hv_vm_pointer_mode(void) { return pointer_mode; }
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     hv_qos_input(&m);
+    if (pointer_mode == HV_POINTER_TOUCHSCREEN) hv_vm_cursor_source(1);
     int max_x = HV_TP_SENSOR_X, max_y = HV_TP_SENSOR_Y;
     if (pointer_mode == HV_POINTER_TOUCHSCREEN) max_x = max_y = 32767;
     if (x < 0) x = 0;
@@ -1629,6 +1642,7 @@ void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); 
 
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
     hv_qos_input(&m);
+    if (pointer_mode != HV_POINTER_TOUCHSCREEN) hv_vm_cursor_source(0);
     hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);
 }
 

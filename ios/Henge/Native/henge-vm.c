@@ -776,6 +776,16 @@ void henge_vm_touch_button(int down) {
     hv_vm_touch_button(down);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_cursor_source(int touch) {
+    if (!lock_running()) return;
+    hv_vm_cursor_source(touch);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_cursor_refresh(void) {
+    if (!lock_running()) return;
+    hv_vm_cursor_refresh();
+    pthread_rwlock_unlock(&api_lock);
+}
 void henge_vm_pointer_at(double x, double y) {
     if (!lock_running()) return;
     hv_vm_pointer_at(x, y);

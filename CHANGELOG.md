@@ -6,6 +6,137 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Details › Pointer can hide the Mac's cursor while finger touches are in use
+- A new switch under Details › Pointer, "Hide cursor while touching" (`henge.cursor.hideTouch`,
+  off by default), hides the guest pointer while finger touches drive it. An external mouse
+  brings it back as soon as it moves, scrolls or clicks, and the next finger touch hides it
+  again; toggling the switch redraws the pointer at once.
+- The engine records the last pointer source in `HvReplay` (`devices/pvg_metal.m`, `cursor_touch`,
+  `hv_pvg_metal_set_cursor_touch`): `devices/pvg_lite.c` forwards it and `host/vm.c` marks finger
+  touches on the touch screen (`hv_vm_touch`) as touch input and external mouse moves, scrolls and
+  scroll pairs as mouse input (`hv_vm_cursor_source`, `hv_vm_cursor_refresh`). The same gate now
+  covers the direct cursor draw, the queued pointer redraw, the presenter's draw and both snapshot
+  paths (so the Details backdrop and the home preview match the screen).
+- The iOS side exposes `henge_vm_cursor_source`/`henge_vm_cursor_refresh` (`ios/Henge/Native/henge-vm.c`),
+  marks mouse button presses in `ios/Henge/Hardware.swift` and native finger touches in
+  `ios/Henge/NativeTouchSurface.swift`, and adds the setting itself (`ios/Henge/SessionView.swift`).
+
+### The Turn On JIT button lands on the hero on the first frame, never sliding into it
+- The button's palette curve was keyed on its `accent` and `accentLight` `Color`s themselves,
+  and `Desk.accentLight` hands out a fresh dynamic `Color` on every evaluation: the value read
+  as changed on every re-render of the page, so `.animation(_:value:)` fired the swap's curve
+  and carried the button's own layout with it. At launch that caught the first, narrow layout
+  pass — the button wrapped to two lines at the page's left edge — and the button grew and
+  slid into its place on the hero as the JIT screen came up. The style now keys the curve on
+  the palette resolved to its colours in the page's appearance (`DeskButtonPalette`), so the
+  same light compares equal and only a real change (a Mac swap's blend, a newly recorded
+  screen light) runs (`ios/Henge/Theme.swift`).
+
+### The loupe stays at the login password box until macOS is past the login screen
+- The loupe could slip back to the cursor rule (and vanish with the pointer above the screen's
+  lower half) while the Mac was still at its login screen: it keyed only on `atLoginScreen`, which
+  stays false until the login-screen latch or a lock event is seen, so during boot the latch had
+  not landed yet. Its login mode is now `!pastLoginScreen || atLoginScreen` (`loginLoupe`): until
+  the Mac is past the login screen — or while a re-lock has armed it — the loupe always shows and
+  only reads the bottom-centre password box; the drag guards follow the same state
+  (`ios/Henge/SessionView.swift`).
+
+### The Touch Bar's waiting message only appears once macOS is past its login screen
+- The waiting strip ("Waiting for Guest Tools…" / "Waiting for the Mac to draw its Touch Bar") showed
+  from the moment the session view stood up, over the boot and login screens. The session now tracks
+  `pastLoginScreen` — set when the engine's walks report the login screen gone, when the biometric
+  unlock types the password, on a resumed Mac once the engine's latch stays clear past its walk, or
+  at the desktop-time fallback for a Mac that logs in by itself — and the shelf only draws the
+  waiting strip from then on (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`).
+
+### Private GIC acknowledge and EOI run without the C helper
+- Non-spurious `ICC_IAR1_EL1` reads and `ICC_EOIR1_EL1` writes for the private group-1 interrupts
+  (SGIs and PPIs, INTIDs 0–31) now call a direct arm64 routine (`hv_gic_fast_entry`,
+  `host/enter.S`) from translated code instead of saving the block and entering the C helper
+  (`core/translate.c`). The routine takes the GIC's spin lock with a try-lock, acknowledges or
+  end-of-interrupts against the per-CPU bitmask state, recomputes the CPU's IRQ line from the
+  private masks and the cached best shared SPI, and sets `exit_req` after an EOI that raises an
+  unmasked line. Shared SPIs, group-0 work, FIQ lines, a busy lock and full priority stacks return
+  the sentinel `~0` and take the existing helper cold path (`OOL_MRS`/`OOL_MSR_JOIN`).
+- `HvGicCpu`'s private interrupt state is bitmask-per-field with fixed offsets in
+  `core/gic_layout.h`, checked by static asserts in `devices/gicv3.c`; `HvGic` stores its runtime
+  pointers after the lock before the snapshot region, and the per-CPU `HvGicCpu` cache of the best
+  pending shared SPI (`spi_best`/`spi_best0`) is refreshed under the GIC lock whenever shared state
+  changes. The GIC lock is now a small atomic spinlock shared with the assembly routine.
+- Tests: `test_devices` adds `p_icc_private`, a JIT guest that software-pends a private interrupt
+  in a loop and asserts `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` take 0 MRS/MSR helpers (`test_devices` 641
+  checks); `test_gic_fast_paths` covers priority ties, nested running priority, shared SPI
+  fallback/tie, PMR masking, group-0 fallback, EOImode=1 and the EOI-raises-line `exit_req` path
+  through a minimal guest IRQ vector; the existing `p_icc_spurious` checks stay at 0 helpers. The
+  translation-cache format is now version 19 (`henge-trans-19`, `core/trans_cache.h`,
+  `docs/trans-cache.md`).
+
+### Hits on the workload after the warm-profile pass
+- The workload test suite (`tests/test_workload.c`, `tests/workload_programs.S`) exercises the
+  hot paths from the warm guest profile and checks both helper counts and exact results: `DC ZVA`
+  over 16 code pages takes 16 SYS helpers (4096 before), unchanged `TTBR0_EL1`/`CNTV_TVAL_EL0`
+  writes take no helpers, TLB-loaded `AT S1E1R`/`AT S1E1W` pairs take 0 SYS helpers, and the
+  combined install mix reports 2 MSR and 8448 SYS helpers (16386/16512 before). These counts
+  measure the inline fast paths directly, so they prove the helper-eliminating changes; timing
+  numbers in the workload output vary per host.
+
+### AT translations build PAR_EL1 inline from a TLB hit
+- `AT S1E1R/S1E1W` and `AT S1E0R/S1E0W` at EL1 now take an inline fast path when the CPU's
+  TLB already holds the page for the access and EL asked about: `PAR_EL1` is built from the TLB
+  addend, the main RAM base/PA and the page's MAIR attribute, with no SYS helper call
+  (`core/translate.c`, `translate_at`). Misses, pages outside the main RAM region and entries
+  without the wanted access tag go through the helper via `OOL_SYS`.
+- TLB fills and stash save/restore keep a per-slot MAIR attribute byte map
+  (`core/mmu.c`, `core/machine.h`), and `HvCpu` carries its pointer plus the main RAM's host base,
+  guest PA and size in the unused `0x5c8..0x5e8` padding (`core/cpu.h`, `core/machine.c`).
+- Tests: `test_workload` adds `workload_at_hot` (32768 `AT S1E1R`/`AT S1E1W` pairs on a
+  TLB-loaded page: 0 SYS helpers, with `PAR_EL1` checked) and its combined install mix now checks
+  2 MSR / 8448 SYS helpers (16386 MSR / 16512 SYS before these fixes). The translation-cache format
+  is now version 18 (`henge-trans-18`, `core/trans_cache.h`, `docs/trans-cache.md`).
+
+### Warm-profile pass: same-value TTBR0 writes, inline timer writes and cheaper TLBI/GIC helpers
+- `TTBR0_EL1` writes now compare inline first and stay in the block when the value is unchanged, as
+  `TTBR1_EL1` writes already did (`core/translate.c`, `translate_msr_if_changed`). A changed
+  `TTBR0_EL1` still calls the helper, now through a new cold `OOL_MSR_BRANCH` path that keeps the
+  chainable exit the generic MSR path had, so process switches keep their chained resume.
+- `CNTV_TVAL_EL0` writes at EL1 take an inline fast path (`translate_timer_tval_write`): when the
+  timer is disabled or masked, or is enabled and neither the old nor the new deadline has been
+  reached and the new deadline is not earlier, the write updates `cntv_cval` without the helper;
+  the PPI line cannot change and `cpu->timer_due` stays a valid earlier bound for the dispatcher.
+  Expired re-arms, earlier deadlines and a missing commpage counter still go through the helper,
+  which updates the GIC line and `timer_due`.
+- TLBI cost reductions for the hot single-page `VALE1IS` path: each stash's page filter moved out
+  of `HvTlbStash` into a separate per-CPU array (`core/machine.h`, `core/mmu.c`), so the TLBI loop
+  reads compact stash headers without pulling in filter lines; remote single-page and range drops
+  now write only the TLB tags that are set instead of storing every tag unconditionally, avoiding
+  dirtying a target CPU's TLB line when the page was not there.
+- GIC helpers for the non-spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` paths now dispatch ICC registers
+  before the switch (and before `mach_absolute_time` in `read_reg`), and SGI delivery skips
+  recomputing a target's line when its line is already up (`core/sysreg.c`, `devices/gicv3.c`).
+- Tests: `test_exc`'s inline sysreg program now also writes `TTBR0_EL1` unchanged and still sees
+  only the two slow MSR traps; `test_devices` adds `p_timer_tval`, which checks the disabled and
+  deadline-extending TVAL writes take no helper while the expired re-arm does, and verifies the
+  resulting `CNTV_CVAL` values. Added `test_workload` (`tests/workload_programs.S`), which
+  simulates the real install-profile kernel work and reports time and helper counts; the AT pass
+  above extends it with TLB-hit AT checks and the final mix counts. The translation-cache format
+  became version 17 (`henge-trans-17`) for this pass, and version 18 with the AT pass.
+
+### DC ZVA clears a code page's translations once, and stashed pages are filtered
+- The warm-boot profile put `DC ZVA` among the busiest helper sites, mostly on pages marked as
+  carrying translated code: after the first block the page's write tag stayed invalid, so every
+  64-byte block of a page-wide zeroing took the slow path. The new `hv_vmem_zero64`
+  (`core/memop.c`, `core/memop.h`, `core/sysreg.c`) drops a code page's translations before the
+  first block, clearing its code flag and mask; the rewalk then refills a valid write tag, and the
+  remaining blocks run on the inline DC ZVA path. Normal writes still use `hv_vmem_xfer`, and stats
+  keep counting the access as a code-page write.
+- Single-page TLBIs now test a two-bit page Bloom filter in each `HvTlbStash`
+  (`core/machine.h`, `core/mmu.c`) before scanning up to 1024 saved entries. The filter is rebuilt
+  with the saved entries; a false positive only costs a scan, and a cleared entry leaves its bits
+  behind harmlessly. Range drops still make one pass over the stash.
+- Tests: `test_mmu` checks DC ZVA on a code page (zeroed block, cleared code flag and mask, refilled
+  write tag) and the stash filter (an absent page leaves the stash alone, stashed read/write and
+  exec entries are each dropped by their page's TLBI). These two changes left the emitter untouched.
+
 ### The Touch Bar decodes its frames off the main thread, and swaps them without motion
 - The lagging Touch Bar was not animating between frames — its picture always swapped plain —
   but every frame was taken on the main actor: the bytes copied, a helper JPEG decoded and the

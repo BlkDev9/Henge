@@ -230,9 +230,11 @@ PROGRAM p_sysreg_fast
     msr S3_6_C15_C0_0, x15     // impdef write ignored
     mrs x15, S3_6_C15_C0_0     // reads 0
 
-    // TTBR1_EL1 unchanged write stays inline; SCTLR_EL1 PAC bit (31) stays inline
+    // TTBR1_EL1 and TTBR0_EL1 unchanged writes stay inline; SCTLR_EL1 PAC bit (31) stays inline
     mrs x16, ttbr1_el1
     msr ttbr1_el1, x16
+    mrs x22, ttbr0_el1
+    msr ttbr0_el1, x22
     mrs x17, sctlr_el1
     mov x27, #(1 << 31)
     orr x27, x17, x27

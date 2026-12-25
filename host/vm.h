@@ -155,6 +155,11 @@ int hv_vm_power_button(void);
 #ifndef HV_POINTER_TOUCHSCREEN
 #define HV_POINTER_TOUCHSCREEN 1
 #endif
+/* The Mac's pointer's source: 1 a finger touched the touch screen, 0 an external mouse was
+   used. With Details › Pointer's "Hide cursor" on, the pointer hides on a touch and comes
+   back on mouse use (devices/pvg_metal.m). */
+void hv_vm_cursor_source(int touch);
+void hv_vm_cursor_refresh(void);
 /* What the Mac sees as its pointer on the USB bus: a Magic Trackpad 2 or a touch screen. */
 void hv_vm_set_pointer_mode(int mode);
 int hv_vm_pointer_mode(void);

@@ -60,6 +60,12 @@ void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping);
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index);
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index);
 void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
+/* Details › Pointer's "Hide cursor": the last pointer input was a finger touch (1) or an
+   external mouse (0); the pointer is hidden while touching when that setting is on. */
+void hv_pvg_metal_set_cursor_touch(HvPvgMetal *m, int touch);
+void hv_pvg_lite_set_cursor_touch(HvPvgLite *p, int touch);
+/* Redraw the pointer now (the setting changed without a new input). */
+void hv_pvg_lite_cursor_refresh(HvPvgLite *p);
 /* Frames go to this CAMetalLayer from now on, drawn by the GPU. Any thread. */
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m);

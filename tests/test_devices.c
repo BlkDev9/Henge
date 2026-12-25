@@ -13,7 +13,12 @@
 
 DECLARE_PROGRAM(p_timer_irq);
 DECLARE_PROGRAM(p_timer_poll);
+DECLARE_PROGRAM(p_timer_tval);
 DECLARE_PROGRAM(p_icc_spurious);
+DECLARE_PROGRAM(p_icc_private);
+DECLARE_PROGRAM(p_icc_iar1);
+DECLARE_PROGRAM(p_icc_eoir1);
+extern const char p_icc_vectors[];
 DECLARE_PROGRAM(p_timer_wfe);
 DECLARE_PROGRAM(p_isr_poll_wait);
 DECLARE_PROGRAM(p_wfe_stream);
@@ -1321,6 +1326,320 @@ static void capture_uart(void *opaque, uint8_t c) {
     if (uart_n < (int)sizeof uart_out - 1) uart_out[uart_n++] = (char)c;
 }
 
+/* Reset the GIC to a clean state for the fast-path scenarios (runtime fields stay). */
+static void gic_clean(void) {
+    HvGic *g = board.gic;
+    g->ctlr = 0;
+    memset(&g->cpu[0], 0, sizeof g->cpu[0]);
+    g->cpu[0].edge = 0xffffu;
+    g->cpu[0].running = 0x100;
+    g->cpu[0].waker = 6;
+    memset(g->group, 0, sizeof g->group);
+    memset(g->grpmod, 0, sizeof g->grpmod);
+    memset(g->enabled, 0, sizeof g->enabled);
+    memset(g->latch, 0, sizeof g->latch);
+    memset(g->level, 0, sizeof g->level);
+    memset(g->active, 0, sizeof g->active);
+    memset(g->priority, 0, sizeof g->priority);
+    memset(g->edge, 0, sizeof g->edge);
+    memset(g->route, 0, sizeof g->route);
+    memset(g->spi_on, 0, sizeof g->spi_on);
+    hv_gicv3_update(g);
+}
+
+static void gic_ready(void) {
+    HvGic *g = board.gic;
+    g->ctlr = 2; /* EnableGrp1 */
+    g->cpu[0].pmr = 0xff;
+    g->cpu[0].igrpen1 = 1;
+    g->cpu[0].group1 = 0xffffffffu;
+    g->cpu[0].waker = 0;
+}
+
+static void gic_priv(int id, uint8_t prio) {
+    HvGicCpu *k = &board.gic->cpu[0];
+    k->enabled |= 1u << id;
+    k->priority[id] = prio;
+    k->latch |= 1u << id;
+}
+
+static void gic_spi(int id, uint8_t prio, int group) {
+    HvGic *g = board.gic;
+    g->group[id] = (uint8_t)group;
+    g->enabled[id] = 1;
+    g->priority[id] = prio;
+    g->route[id] = 0; /* CPU 0 */
+    g->spi_on[id / 64] |= 1ull << (id % 64);
+    g->latch[id] = 1;
+}
+
+/* Run one of the single-instruction ICC programs through the JIT and report its helper counts. */
+static int run_gic_prog(const TestProgram *p, uint64_t seed, uint64_t x0, uint64_t *mrs, uint64_t *msr) {
+    static HvCpu init;
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, seed, VMAPPLE_MEM + 0x10000);
+    init.x[0] = x0;
+    m.stats_interval = 1000000;
+    HvStats before, after;
+    hv_stats_total(&m, &before);
+    int rc = run_jit(&m, p, &init, &cpu, NULL);
+    hv_stats_total(&m, &after);
+    m.stats_interval = 0;
+    *mrs = after.helper[HV_OP_MRS] - before.helper[HV_OP_MRS];
+    *msr = after.helper[HV_OP_MSR] - before.helper[HV_OP_MSR];
+    return rc;
+}
+
+/* Edge cases of hv_gic_fast_entry: priority ties and nesting, shared SPI fallback and ties,
+   PMR masking, group-0 fallback and EOImode. */
+static void fast_icc_vectors(HvCpu *cpu) {
+    cpu->vbar_el1 = (uint64_t)(uintptr_t)p_icc_vectors;
+    cpu->daif = 0; /* IRQ unmasked: the EOI's exit_req must be taken */
+}
+
+static void test_gic_fast_paths(void) {
+    static const TestProgram iar = TEST_PROGRAM(p_icc_iar1), eoi = TEST_PROGRAM(p_icc_eoir1);
+    HvGic *g = board.gic;
+    HvGicCpu *k = &g->cpu[0];
+    uint64_t mrs, msr;
+
+    /* A priority tie picks the lower INTID, the running priority masks an equal one, and
+       the EOI exposing it raises the line again. */
+    gic_clean();
+    gic_ready();
+    gic_priv(5, 0x80);
+    gic_priv(20, 0x80);
+    hv_gicv3_update(g);
+    check("fast ICC tie: line up", m.percpu[0].irq_line, 1);
+    if (run_gic_prog(&iar, 20, 0, &mrs, &msr) == 0) {
+        check("fast ICC tie: IAR lower INTID", cpu.x[2], 5);
+        check("fast ICC tie: 0 MRS", mrs, 0);
+        check("fast ICC tie: active 5", k->active & (1u << 5), 1u << 5);
+        check("fast ICC tie: latch 5 cleared", k->latch & (1u << 5), 0);
+        check("fast ICC tie: depth 1", k->depth, 1);
+        check("fast ICC tie: running 0x80", k->running, 0x80);
+        check("fast ICC tie: line masked by running", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi, 21, 5, &mrs, &msr) == 0) {
+        check("fast ICC tie EOI: 0 MSR", msr, 0);
+        check("fast ICC tie EOI: active cleared", k->active & (1u << 5), 0);
+        check("fast ICC tie EOI: depth 0", k->depth, 0);
+        check("fast ICC tie EOI: running idle", k->running, 0x100);
+        check("fast ICC tie EOI: line repends", m.percpu[0].irq_line, 1);
+        check("fast ICC tie EOI: mov x3", cpu.x[3], 5);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&iar, 22, 0, &mrs, &msr) == 0) {
+        check("fast ICC tie: second INTID", cpu.x[2], 20);
+        check("fast ICC tie: 0 MRS second", mrs, 0);
+        check("fast ICC tie: line down active", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    run_gic_prog(&eoi, 23, 20, &mrs, &msr);
+
+    /* Nesting: a higher-priority interrupt (lower number) preempts, and EOI restores the
+       running priority of the one beneath it. */
+    gic_clean();
+    gic_ready();
+    gic_priv(21, 0x40);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 24, 0, &mrs, &msr) == 0) {
+        check("fast ICC nest: first acked", cpu.x[2], 21);
+        check("fast ICC nest: running 0x40", k->running, 0x40);
+        check("fast ICC nest: 0 MRS", mrs, 0);
+    } else {
+        failures++;
+    }
+    gic_priv(22, 0x20);
+    gic_priv(20, 0x80);
+    hv_gicv3_update(g);
+    check("fast ICC nest: line up for higher", m.percpu[0].irq_line, 1);
+    if (run_gic_prog(&iar, 25, 0, &mrs, &msr) == 0) {
+        check("fast ICC nest: nested ack", cpu.x[2], 22);
+        check("fast ICC nest: depth 2", k->depth, 2);
+        check("fast ICC nest: running 0x20", k->running, 0x20);
+        check("fast ICC nest: 0 MRS nested", mrs, 0);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi, 26, 22, &mrs, &msr) == 0) {
+        check("fast ICC nest EOI: 0 MSR", msr, 0);
+        check("fast ICC nest EOI: depth 1", k->depth, 1);
+        check("fast ICC nest EOI: running restored 0x40", k->running, 0x40);
+        check("fast ICC nest EOI: active 21 kept", k->active & (1u << 21), 1u << 21);
+        check("fast ICC nest EOI: active 22 clear", k->active & (1u << 22), 0);
+        check("fast ICC nest EOI: 20 still masked", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi, 27, 21, &mrs, &msr) == 0) {
+        check("fast ICC nest EOI2: depth 0", k->depth, 0);
+        check("fast ICC nest EOI2: running idle", k->running, 0x100);
+        check("fast ICC nest EOI2: line exposes 20", m.percpu[0].irq_line, 1);
+    } else {
+        failures++;
+    }
+
+    /* A higher-priority shared SPI takes the helper; a tie stays with the private
+       interrupt and no shared SPI is touched by the fast path. */
+    gic_clean();
+    gic_ready();
+    gic_priv(27, 0x80);
+    gic_spi(33, 0x20, 1);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 28, 0, &mrs, &msr) == 0) {
+        check("fast ICC SPI: helper for SPI", mrs, 1);
+        check("fast ICC SPI: SPI acknowledged", cpu.x[2], 33);
+        check("fast ICC SPI: SPI active", g->active[33], 1);
+        check("fast ICC SPI: depth 1", k->depth, 1);
+        check("fast ICC SPI: running 0x20", k->running, 0x20);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi, 29, 33, &mrs, &msr) == 0) {
+        check("fast ICC SPI EOI: helper", msr, 1);
+        check("fast ICC SPI EOI: SPI deactivated", g->active[33], 0);
+        check("fast ICC SPI EOI: private line repends", m.percpu[0].irq_line, 1);
+        check("fast ICC SPI EOI: depth 0", k->depth, 0);
+    } else {
+        failures++;
+    }
+    gic_clean();
+    gic_ready();
+    gic_priv(27, 0x40);
+    gic_spi(33, 0x40, 1);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 30, 0, &mrs, &msr) == 0) {
+        check("fast ICC SPI tie: private wins", cpu.x[2], 27);
+        check("fast ICC SPI tie: 0 MRS", mrs, 0);
+        check("fast ICC SPI tie: shared untouched", g->active[33], 0);
+        check("fast ICC SPI tie: private active", k->active & (1u << 27), 1u << 27);
+    } else {
+        failures++;
+    }
+    gic_clean();
+    gic_ready();
+    gic_priv(27, 0x40);
+    gic_spi(33, 0x80, 1);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 31, 0, &mrs, &msr) == 0) {
+        check("fast ICC SPI lower: private wins", cpu.x[2], 27);
+        check("fast ICC SPI lower: 0 MRS", mrs, 0);
+    } else {
+        failures++;
+    }
+
+    /* PMR masks: a down line reads spurious inline; a stale raised line takes the stub's
+       mask check and returns spurious without changing the pending state. */
+    gic_clean();
+    gic_ready();
+    k->pmr = 0x80;
+    gic_priv(27, 0x80);
+    hv_gicv3_update(g);
+    check("fast ICC PMR: line down", m.percpu[0].irq_line, 0);
+    if (run_gic_prog(&iar, 32, 0, &mrs, &msr) == 0) {
+        check("fast ICC PMR: spurious", cpu.x[2], 1023);
+        check("fast ICC PMR: 0 MRS", mrs, 0);
+        check("fast ICC PMR: still pending", k->latch & (1u << 27), 1u << 27);
+        check("fast ICC PMR: nothing active", k->active, 0);
+    } else {
+        failures++;
+    }
+    m.percpu[0].irq_line = 1;
+    if (run_gic_prog(&iar, 33, 0, &mrs, &msr) == 0) {
+        check("fast ICC PMR stub: spurious", cpu.x[2], 1023);
+        check("fast ICC PMR stub: 0 MRS", mrs, 0);
+        check("fast ICC PMR stub: still pending", k->latch & (1u << 27), 1u << 27);
+        check("fast ICC PMR stub: nothing active", k->active, 0);
+        check("fast ICC PMR stub: line left as found", m.percpu[0].irq_line, 1);
+    } else {
+        failures++;
+    }
+
+    /* A pending group-0 private interrupt forces the helper, which still picks the
+       higher-priority group-1 interrupt. */
+    gic_clean();
+    gic_ready();
+    k->group1 = 1u << 27;
+    gic_priv(27, 0x80);
+    gic_priv(19, 0x90);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 34, 0, &mrs, &msr) == 0) {
+        check("fast ICC group0: helper", mrs, 1);
+        check("fast ICC group0: group1 acked", cpu.x[2], 27);
+        check("fast ICC group0: active 27", k->active & (1u << 27), 1u << 27);
+    } else {
+        failures++;
+    }
+
+    /* EOImode=1 drops priority but leaves the interrupt active; the line stays down. */
+    gic_clean();
+    gic_ready();
+    gic_priv(21, 0x40);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 35, 0, &mrs, &msr) == 0 && cpu.x[2] == 21) {
+        k->icc_ctlr = 2;
+        if (run_gic_prog(&eoi, 36, 21, &mrs, &msr) == 0) {
+            check("fast ICC EOImode: 0 MSR", msr, 0);
+            check("fast ICC EOImode: depth 0", k->depth, 0);
+            check("fast ICC EOImode: running idle", k->running, 0x100);
+            check("fast ICC EOImode: stays active", k->active & (1u << 21), 1u << 21);
+            check("fast ICC EOImode: line down", m.percpu[0].irq_line, 0);
+        } else {
+            failures++;
+        }
+    } else {
+        failures++;
+    }
+
+    /* EOI of a nested active interrupt exposes a pending one: with DAIF.I clear the fast
+       path sets exit_req, the dispatcher takes the IRQ, and the handler's acknowledge and
+       EOI are fast too. */
+    gic_clean();
+    gic_ready();
+    k->enabled = (1u << 21) | (1u << 20);
+    k->priority[21] = 0x40;
+    k->priority[20] = 0x80;
+    k->active = 1u << 21;
+    k->depth = 1;
+    k->stack[0] = (HvGicActive){21, 0x40, 1};
+    k->running = 0x40;
+    k->latch = 1u << 20;
+    hv_gicv3_update(g);
+    check("fast ICC IRQ: masked pending keeps line down", m.percpu[0].irq_line, 0);
+    {
+        static HvCpu init;
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 37, VMAPPLE_MEM + 0x10000);
+        init.x[0] = 21;
+        m.stats_interval = 1000000;
+        HvStats a, b;
+        hv_stats_total(&m, &a);
+        int rc = run_jit(&m, &eoi, &init, &cpu, fast_icc_vectors);
+        hv_stats_total(&m, &b);
+        m.stats_interval = 0;
+        if (rc == 0) {
+            check("fast ICC IRQ: 0 MRS helpers", b.helper[HV_OP_MRS] - a.helper[HV_OP_MRS], 0);
+            check("fast ICC IRQ: 0 MSR helpers", b.helper[HV_OP_MSR] - a.helper[HV_OP_MSR], 0);
+            check("fast ICC IRQ: handler saw pending 20", cpu.x[20], 20);
+            check("fast ICC IRQ: returned after EOI", cpu.x[3], 21);
+            check("fast ICC IRQ: stack empty", k->depth, 0);
+            check("fast ICC IRQ: running idle", k->running, 0x100);
+            check("fast ICC IRQ: active clear", k->active, 0);
+            check("fast ICC IRQ: line down", m.percpu[0].irq_line, 0);
+        } else {
+            failures++;
+        }
+    }
+
+    gic_clean(); /* clean for the timer tests that follow */
+    check("fast ICC cleanup: line down", m.percpu[0].irq_line, 0);
+}
+
 static void test_guest_programs(void) {
     static HvCpu init;
     hv_machine_add_ram(&m, (uint64_t)(uintptr_t)devices_programs_begin, devices_programs_finish - devices_programs_begin,
@@ -1330,7 +1649,7 @@ static void test_guest_programs(void) {
     /* Fresh GIC state for the guest to configure. */
     HvGic *g = board.gic;
     memset(g->enabled, 0, sizeof g->enabled);
-    memset(g->cpu[0].enabled, 0, sizeof g->cpu[0].enabled);
+    g->cpu[0].enabled = 0;
     g->ctlr = 0;
     g->cpu[0].igrpen1 = 0;
     g->cpu[0].waker = 6;
@@ -1349,6 +1668,29 @@ static void test_guest_programs(void) {
     } else {
         failures++;
     }
+    /* Private acknowledge and EOI take the direct GIC routine: only the two
+       setup MSRs (PMR and IGRPEN1) call the C helper. */
+    static const TestProgram priv = TEST_PROGRAM(p_icc_private);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 9, VMAPPLE_MEM + 0x10000);
+    hv_stats_total(&m, &st);
+    mrs0 = st.helper[HV_OP_MRS];
+    msr0 = st.helper[HV_OP_MSR];
+    if (run_jit(&m, &priv, &init, &cpu, NULL) == 0) {
+        hv_stats_total(&m, &st);
+        check("private ICC: 0 MRS helpers", st.helper[HV_OP_MRS] - mrs0, 0);
+        check("private ICC: 2 setup MSR helpers", st.helper[HV_OP_MSR] - msr0, 2);
+        check("private ICC: last INTID", cpu.x[11], 27);
+        check("private ICC: INTID sum", cpu.x[12], 27ull * 4096);
+        check("private ICC: stack empty", board.gic->cpu[0].depth, 0);
+        check("private ICC: running idle", board.gic->cpu[0].running, 0x100);
+        check("private ICC: active bit clear", board.gic->cpu[0].active & (1u << 27), 0);
+        check("private ICC: IRQ line down", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 3, VMAPPLE_MEM + 0x10000);
     m.stats_interval = 0;
     uint64_t t0 = hv_counter();
     if (run_jit(&m, &timer, &init, &cpu, NULL) == 0) {
@@ -1416,6 +1758,29 @@ static void test_guest_programs(void) {
     } else {
         failures++;
     }
+
+    /* CNTV_TVAL: the disabled and extending writes are inline; the expired re-arm
+       changes the PPI line and takes the helper. */
+    static const TestProgram tval = TEST_PROGRAM(p_timer_tval);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 8, VMAPPLE_MEM + 0x10000);
+    m.stats_interval = 1000000;
+    hv_stats_total(&m, &st);
+    uint64_t msr_t0 = st.helper[HV_OP_MSR];
+    if (run_jit(&m, &tval, &init, &cpu, NULL) == 0) {
+        hv_stats_total(&m, &st);
+        check("timer tval: 3 helper MSRs (2 CTL + expired TVAL)", st.helper[HV_OP_MSR] - msr_t0, 3);
+        check("timer tval: final cval read", cpu.x[5], cpu.cntv_cval);
+        check("timer tval: cval extension", cpu.x[4] > cpu.x[3] + 0x80000, 1);
+        check("timer tval: expired cval moved back", cpu.x[5] + 0x100000 < cpu.x[4], 1);
+        check("timer tval: timer off", cpu.cntv_ctl, 0);
+        uint64_t now = hv_counter();
+        uint64_t written = cpu.cntv_cval + cpu.cntvoff;
+        check("timer tval: cval written from the host counter", now >= written && now - written < 2400000, 1);
+    } else {
+        failures++;
+    }
+    m.stats_interval = 0;
 }
 
 /* Run after the uniprocessor tests, with a second CPU attached to the same GIC. */
@@ -1637,6 +2002,7 @@ int main(void) {
     check("gpio pin 6 reads high", rd32(VMAPPLE_GPIO + (1u << 6 << 2)), 1u << 6);
     check("gpio pin 6 ends after the read", rd32(VMAPPLE_GPIO + (1u << 6 << 2)), 0);
     test_guest_programs();
+    test_gic_fast_paths();
     test_gic_routing();
     test_gic_private_sources();
     test_gpu_task_pages();

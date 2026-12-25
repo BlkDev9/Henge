@@ -1,7 +1,6 @@
 #ifndef HENGEVM_GICV3_H
 #define HENGEVM_GICV3_H
 
-#include <pthread.h>
 #include <stdint.h>
 
 #include "machine.h"
@@ -16,20 +15,43 @@ typedef struct HvGicActive {
     uint8_t prio, group;
 } HvGicActive;
 
-/* One CPU's redistributor (its SGIs and PPIs) and CPU interface. */
+/* One CPU's redistributor (its SGIs and PPIs) and CPU interface. The private
+   interrupt state is bitmask-per-field; each bit is one INTID 0..31. */
 typedef struct HvGicCpu {
-    uint8_t group[32], grpmod[32], enabled[32], latch[32], level[32], active[32], priority[32], edge[32];
-    uint32_t waker;
-    uint64_t pmr, bpr0, bpr1, icc_ctlr, igrpen0, igrpen1, sre;
-    uint64_t ap0r, ap1r;         /* active priority bits, one per priority level >> 3 */
-    HvGicActive stack[32];       /* acknowledged, not yet priority-dropped */
-    int depth;
+    uint32_t enabled;            /* 0x00: enabled */
+    uint32_t active;             /* 0x04: active */
+    uint32_t latch;              /* 0x08: edge or software pending */
+    uint32_t level;              /* 0x0c: input line high */
+    uint32_t edge;               /* 0x10: edge-triggered (SGI always) */
+    uint32_t group1;             /* 0x14: group 1 (else group 0) */
+    uint32_t pmr;                /* 0x18: ICC_PMR_EL1 low 8 bits */
+    uint32_t icc_ctlr;           /* 0x1c: ICC_CTLR_EL1 (EOImode is bit 1) */
+    uint32_t running;            /* 0x20: running priority (0x100 idle) */
+    uint32_t depth;              /* 0x24: active priority stack depth */
+    uint8_t priority[32];        /* 0x28: per-INTID priority */
+    uint64_t spi_best;           /* 0x48: best pending group-1 SPI for this CPU */
+    uint64_t spi_best0;          /* 0x50: best pending group-0 SPI for this CPU */
+    HvGicActive stack[32];       /* 0x58: acknowledged, not yet priority-dropped */
+    uint8_t grpmod[32];          /* 0xd8: GICR_GRPMODR0, MMIO only */
+    uint32_t waker;              /* 0xf8: GICR_WAKER */
+    uint32_t pad0;
+    uint64_t bpr0, bpr1;         /* 0x100, 0x108 */
+    uint64_t igrpen0, igrpen1;   /* 0x110, 0x118 */
+    uint64_t sre, ap0r, ap1r;    /* 0x120, 0x128, 0x130 */
+    uint64_t pad_end;            /* to 0x140 */
 } HvGicCpu;
 
 typedef struct HvGic {
-    HvMachine *m;
-    pthread_mutex_t mu;            /* the GIC's own lock (see gicv3.c) */
-    uint32_t ctlr;                 /* GICD_CTLR */
+    /* Fields before ctlr are runtime only and not part of a snapshot. */
+    uint32_t mu;                 /* 0x00: the GIC lock (atomic; see gicv3.c) */
+    uint32_t pad0;
+    HvMachine *m;                /* 0x08 */
+    HvCpu **cpus;                /* 0x10: &m->cpus[0] */
+    HvPerCpu *percpu;            /* 0x18: &m->percpu[0] */
+    int *ncpus;                  /* 0x20: &m->ncpus */
+    uint32_t ctlr;               /* 0x28: GICD_CTLR (snapshot starts here) */
+    uint32_t pad1;
+    HvGicCpu cpu[HV_MAX_CPUS];   /* 0x30 */
     /* SPIs (INTIDs 32 and up; entries below 32 are unused: see HvGicCpu) */
     uint8_t group[HV_GIC_NUM_IRQS];
     uint8_t grpmod[HV_GIC_NUM_IRQS];
@@ -41,7 +63,6 @@ typedef struct HvGic {
     uint8_t edge[HV_GIC_NUM_IRQS];   /* ICFGR: 1 = edge-triggered */
     uint64_t route[HV_GIC_NUM_IRQS];
     uint64_t spi_on[(HV_GIC_NUM_IRQS + 63) / 64]; /* SPIs that may be enabled (a superset: hppi checks each) */
-    HvGicCpu cpu[HV_MAX_CPUS];
 } HvGic;
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa);
@@ -53,5 +74,8 @@ void hv_gicv3_set_ppi(HvGic *g, int cpu, int intid, int level);
 void hv_gicv3_pend(HvGic *g, int intid);
 /* Recompute every CPU's IRQ and FIQ inputs (waking any that just got one). */
 void hv_gicv3_update(HvGic *g);
+
+/* The direct ICC fast routine in host/enter.S (private IAR1/EOIR1 without the C helper). */
+void hv_gic_fast_entry(void);
 
 #endif

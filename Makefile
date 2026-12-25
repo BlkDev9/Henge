@@ -17,7 +17,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
              -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-          $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown \
+          $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_workload $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
           $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
           $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram $(B)/test_vtdec $(B)/test_proc_scan
@@ -101,7 +101,7 @@ $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/enter.o: host/enter.S core/chain_layout.h
+$(B)/enter.o: host/enter.S core/chain_layout.h core/gic_layout.h
 $(B)/%.o: host/%.S | $(B)
 	$(CC) -c $< -o $@
 $(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
@@ -248,7 +248,7 @@ $(IB)/%.o: %.c core/*.h host/*.h devices/*.h
 $(IB)/devices/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
-$(IB)/host/enter.o: host/enter.S core/chain_layout.h
+$(IB)/host/enter.o: host/enter.S core/chain_layout.h core/gic_layout.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) -c $< -o $@
 $(IB)/libhengevm.a: $(IOS_OBJ)

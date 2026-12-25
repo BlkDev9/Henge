@@ -575,6 +575,16 @@ void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping) {
 uint64_t hv_pvg_lite_swaps(HvPvgLite *p) { return p ? __atomic_load_n(&p->swaps, __ATOMIC_RELAXED) : 0; }
 uint64_t hv_pvg_lite_vblanks(HvPvgLite *p) { return p ? __atomic_load_n(&p->vblanks, __ATOMIC_RELAXED) : 0; }
 
+void hv_pvg_lite_set_cursor_touch(HvPvgLite *p, int touch) {
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    if (metal) hv_pvg_metal_set_cursor_touch(metal, touch);
+}
+
+void hv_pvg_lite_cursor_refresh(HvPvgLite *p) {
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    if (metal) hv_pvg_metal_cursor_moved(metal);
+}
+
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
     return p && p->metal ? hv_pvg_metal_snapshot(p->metal, bgra, width, height) : -1;
 }

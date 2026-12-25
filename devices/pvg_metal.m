@@ -259,6 +259,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double compile_ms, hit_ms;
     id<MTLTexture> cursor_tex;
     BOOL separate_cursor, cursor_update_queued, cursor_visible;
+    int cursor_touch; /* __atomic: the last pointer input was a finger touch (Details › Pointer, Hide cursor) */
     uint32_t cursor_where, cursor_mode_w, cursor_mode_h;
     id cursor_image; /* immutable CGImage, replaced when macOS changes the glyph */
     CALayer *cursor_clip, *cursor_sprite; /* main queue only */
@@ -828,6 +829,13 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     return o->object;
 }
 @end
+
+/* Details › Pointer's "Hide cursor": the pointer is hidden while finger touches are in
+   use, and an external mouse brings it back until the next touch. */
+static BOOL cursor_hidden(HvReplay *r) {
+    if (!__atomic_load_n(&r->cursor_touch, __ATOMIC_RELAXED)) return NO;
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"henge.cursor.hideTouch"];
+}
 
 @implementation HvReplay
 
@@ -3781,7 +3789,7 @@ static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, c
     for (int y = drawn_y; y < drawn_y + drawn_h; y++) memcpy(frame + (size_t)y * w * 4 + (size_t)drawn_x * 4, base + (size_t)y * w * 4 + (size_t)drawn_x * 4, (size_t)drawn_w * 4);
     drawn_w = drawn_h = 0;
     const uint8_t *page = hv_pvg_lite_display_page(lite);
-    if (!page || !cursor || !(cursor_shown || page[0xe04])) return;
+    if (!page || !cursor || cursor_hidden(self) || !(cursor_shown || page[0xe04])) return;
     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
     if (getenv("HV_PVG_CURSOR_LOG")) {
         static uint32_t last;
@@ -3947,7 +3955,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     if (!separate_cursor) return;
     const uint8_t *page = layer && screen_tex && !atomic_load(&stopping) ? hv_pvg_lite_display_page(lite) : NULL;
     uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
-    BOOL visible = where != UINT32_MAX && (cursor_shown || page[0xe04]);
+    BOOL visible = where != UINT32_MAX && (cursor_shown || page[0xe04]) && !cursor_hidden(self);
     uint32_t mw = 0, mh = 0;
     hv_pvg_lite_mode(&mw, &mh);
     if (!force && where == cursor_where && visible == cursor_visible && mw == cursor_mode_w && mh == cursor_mode_h) return;
@@ -4153,7 +4161,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         const uint8_t *page = hv_pvg_lite_display_page(lite);
         uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
-        if (!separate_cursor && ctex && where != 0xffffffff && (shown || page[0xe04])) {
+        if (!separate_cursor && ctex && where != 0xffffffff && (shown || page[0xe04]) && !cursor_hidden(self)) {
             /* The pointer is placed and sized in the display mode's pixels, like a hardware cursor plane; with a scaled
                resolution chosen in macOS the surface is another size, and both go by the ratio (else the pointer
                drifts away from where macOS has it, more the further from the top left corner). */
@@ -4542,6 +4550,16 @@ void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
     });
 }
 
+/* The pointer's source changed (a finger touched the screen, or an external mouse was
+   used): hide or show it without waiting for the guest to move it. */
+void hv_pvg_metal_set_cursor_touch(HvPvgMetal *m, int touch) {
+    if (!m) return;
+    HvReplay *r = (__bridge HvReplay *)m;
+    int now = touch ? 1 : 0;
+    if (__atomic_exchange_n(&r->cursor_touch, now, __ATOMIC_RELAXED) == now) return;
+    hv_pvg_metal_cursor_moved(m);
+}
+
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
     HvReplay *r = (__bridge HvReplay *)m;
     dispatch_async(r->worker, ^{
@@ -4635,7 +4653,7 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
     }
     const uint8_t *page = hv_pvg_lite_display_page(r->lite);
     uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
-    if (ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {
+    if (ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04])) && !cursor_hidden(r)) {
         uint8_t *cbuf = malloc((size_t)cw0 * ch0 * 4);
         if (cbuf) {
             [ctex getBytes:cbuf bytesPerRow:(NSUInteger)cw0 * 4 fromRegion:MTLRegionMake2D(0, 0, cw0, ch0) mipmapLevel:0];
@@ -4725,7 +4743,7 @@ int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint3
     /* The keyboard's loupe asks for the screen alone (with_cursor 0): its piece of text
        reads better without the pointer parked in it, and the app has nowhere to say
        "hide it" to the guest. */
-    if (with_cursor && ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04]))) {
+    if (with_cursor && ctex && cw0 && ch0 && where != 0xffffffff && (shown || (page && page[0xe04])) && !cursor_hidden(r)) {
         uint8_t *cbuf = malloc((size_t)cw0 * ch0 * 4);
         if (cbuf) {
             [ctex getBytes:cbuf bytesPerRow:(NSUInteger)cw0 * 4 fromRegion:MTLRegionMake2D(0, 0, cw0, ch0) mipmapLevel:0];

@@ -69,8 +69,14 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
 
 /* Returns 0 and sets *v, or -1 if the register does not exist. */
 static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
-    uint64_t now = counter();
     HvMachine *m = cpu->m;
+    /* GIC CPU interface first: ICC_IAR1_EL1 is among the hottest MRS helpers, and this
+       avoids both mach_absolute_time() and dispatching the switch for it. */
+    if (reg == R(3, 0, 4, 6, 0) || ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
+        *v = m->icc_read ? m->icc_read(m, cpu, reg) : 0; /* the GIC locks itself */
+        return 0;
+    }
+    uint64_t now = counter();
     switch (reg) {
     case R(3, 3, 4, 2, 0): *v = cpu->nzcv & 0xf0000000; return 0;
     case R(3, 3, 4, 2, 1): *v = cpu->daif; return 0;
@@ -145,11 +151,7 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff); return 0;
     case R(3, 3, 14, 3, 2): *v = cpu->cntv_cval; return 0;
     }
-    /* GIC CPU interface (ICC_*_EL1): CRn 12, CRm 8..12, and ICC_PMR_EL1. */
-    if (reg == R(3, 0, 4, 6, 0) || ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
-        *v = m->icc_read ? m->icc_read(m, cpu, reg) : 0; /* the GIC locks itself */
-        return 0;
-    }
+    /* GIC CPU interface (ICC_*_EL1): handled above. */
     /* The rest of the ID space reads as zero; so do debug and PMU registers. */
     if ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 0 && ((reg >> 3) & 15) >= 1) {
         *v = 0;
@@ -173,6 +175,12 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
 
 static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     HvMachine *m = cpu->m;
+    /* GIC CPU interface first, as in read_reg: EOI is among the hottest MSR helpers. */
+    if (reg == R(3, 0, 4, 6, 0) ||
+        ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
+        if (m->icc_write) m->icc_write(m, cpu, reg, v);
+        return 0;
+    }
     switch (reg) {
     case R(3, 3, 4, 2, 0): cpu->nzcv = v & 0xf0000000; return 0;
     case R(3, 3, 4, 2, 1): cpu->daif = v & HV_PSTATE_DAIF; return 0;
@@ -265,11 +273,6 @@ other:
     if ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 2 && ((reg >> 3) & 15) >= 1 &&
         ((reg >> 3) & 15) <= 3)
         return 0;
-    if (reg == R(3, 0, 4, 6, 0) ||
-        ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
-        if (m->icc_write) m->icc_write(m, cpu, reg, v);
-        return 0;
-    }
     /* Debug and PMU registers: ignored. */
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) return 0;
     /* Apple implementation-defined registers (op0 3, CRn 15): ignored, see read_reg. */
@@ -485,8 +488,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         return undefined(cpu, pc);
     if (crn == 7 && op1 == 3 && crm == 4 && op2 == 1) { /* DC ZVA */
         if (cpu->el == 0 && !((cpu->sctlr_el1 >> 14) & 1)) return undefined(cpu, pc);
-        static const uint8_t zero[64];
-        return hv_vmem_xfer(cpu, xt & ~63ull, (void *)zero, 64, 1, cpu->el, pc);
+        return hv_vmem_zero64(cpu, xt & ~63ull, cpu->el, pc);
     }
     if (crn == 7 && op1 == 3 && crm == 5 && op2 == 1) { /* IC IVAU: just the page holding the address */
         if (!hv_ic_ivau_drops()) return 0;

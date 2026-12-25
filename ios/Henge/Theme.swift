@@ -564,6 +564,38 @@ extension View {
     }
 }
 
+/// The palette a `DeskButtonStyle` draws, compared as the colours it resolves to in the page's
+/// appearance. `Desk.accentLight` hands out a fresh dynamic `Color` on every evaluation, so a
+/// palette that has not moved a hair still read as a new value to `.animation(_:value:)`:
+/// the curve ran on every re-render of the page, and at launch it caught the button's first
+/// layout — the narrow pass before the window had its size — and carried the Turn On JIT
+/// button out of the page's edge into its place, wrapped and growing. Resolved, the same
+/// palette compares equal and only a real change (a swap's blend, a newly recorded screen
+/// light) runs the curve.
+private struct DeskButtonPalette: Equatable {
+    var accent: Color
+    var accentLight: Color
+    var scheme: ColorScheme
+
+    static func == (lhs: DeskButtonPalette, rhs: DeskButtonPalette) -> Bool {
+        guard lhs.scheme == rhs.scheme else { return false }
+        let trait = UITraitCollection(userInterfaceStyle: lhs.scheme == .dark ? .dark : .light)
+        return same(lhs.accent, rhs.accent, in: trait) && same(lhs.accentLight, rhs.accentLight, in: trait)
+    }
+
+    /// Whether two colours are the same as resolved components: `isEqual` on two dynamic
+    /// colours can answer no for the same light, and the point of this is the same light.
+    private static func same(_ a: Color, _ b: Color, in trait: UITraitCollection) -> Bool {
+        let ua = UIColor(a).resolvedColor(with: trait), ub = UIColor(b).resolvedColor(with: trait)
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        ua.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        ub.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return abs(r1 - r2) < 0.0005 && abs(g1 - g2) < 0.0005
+            && abs(b1 - b2) < 0.0005 && abs(a1 - a2) < 0.0005
+    }
+}
+
 /// The one action a screen is for.
 struct DeskButtonStyle: ButtonStyle {
     var enabled = true
@@ -585,20 +617,25 @@ struct DeskButtonStyle: ButtonStyle {
     /// another reason (a hover, a scroll).
     @ObservedObject private var glow = DeskGlow.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The page's appearance, for comparing the palette as the colours it resolves to.
+    @Environment(\.colorScheme) private var colorScheme
     private var shape: AnyShape {
         corner.map { AnyShape(RoundedRectangle(cornerRadius: $0, style: .continuous)) } ?? AnyShape(Capsule())
     }
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let palette = DeskButtonPalette(accent: accent ?? Desk.accent,
+                                        accentLight: accentLight ?? Desk.accentLight,
+                                        scheme: colorScheme)
+        return configuration.label
             .font(.system(size: 19, weight: .bold))
             // The tab pill's palette: the material of the floating bar, a tint of the accent
             // behind it, and the light accent for the label instead of white.
-            .foregroundStyle(enabled ? (accentLight ?? Desk.accentLight) : Desk.dim)
+            .foregroundStyle(enabled ? palette.accentLight : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
             .background {
                 if enabled {
-                    shape.fill((accent ?? Desk.accent).opacity(0.24))
+                    shape.fill(palette.accent.opacity(0.24))
                         .background(.thinMaterial, in: shape)
                 } else {
                     shape.fill(Desk.raised)
@@ -610,9 +647,10 @@ struct DeskButtonStyle: ButtonStyle {
             .animation(reduceMotion ? nil : DeskMotion.press, value: glow.color)
             // A Mac swap hands the button its new accent as one colour: like the tab
             // pill, the button runs the change on the flight's own curve instead of
-            // snapping to it.
-            .animation(DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion), value: accent)
-            .animation(DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion), value: accentLight)
+            // snapping to it. Keyed on the palette, never on the two `Color`s themselves:
+            // a fresh dynamic colour from the same light must not fire the curve — and
+            // with it whatever layout the button changes in that update.
+            .animation(DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion), value: palette)
             .onChange(of: configuration.isPressed) { _, down in press?(down) }
     }
 }

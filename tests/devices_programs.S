@@ -105,6 +105,23 @@ END p_timer_irq
     msr icc_igrpen1_el1, x2
 .endm
 
+// CNTV_TVAL write at EL1: the disabled and future-extending writes take the inline
+// fast path; the expired re-arm changes the PPI state and takes the helper.
+PROGRAM p_timer_tval
+    mov x2, #0x100000
+    msr cntv_tval_el0, x2       // timer off: inline
+    mrs x3, cntv_cval_el0
+    mov x2, #1
+    msr cntv_ctl_el0, x2        // helper: enables, timer still in the future
+    mov x2, #0x200000
+    msr cntv_tval_el0, x2       // enabled, extends the deadline: inline
+    mrs x4, cntv_cval_el0
+    mov x2, #0
+    msr cntv_tval_el0, x2       // expired re-arm: helper (the line drops)
+    mrs x5, cntv_cval_el0
+    msr cntv_ctl_el0, xzr       // helper: timer off
+END p_timer_tval
+
 // xnu's idle wait when its next timer is too close to sleep for: interrupts
 // masked, polling ISR_EL1 in a loop of chained blocks that never reaches the
 // dispatcher. The timer must show up there by itself. Gives up after ~100 ms.
@@ -213,8 +230,65 @@ PROGRAM p_icc_spurious
     mrs x3, icc_iar1_el1
 END p_icc_spurious
 
+// One private acknowledge or EOI for the fast-path scenarios (state is set up by the host).
+PROGRAM p_icc_iar1
+    mrs x2, icc_iar1_el1
+    mov x3, x2
+END p_icc_iar1
+
+PROGRAM p_icc_eoir1
+    msr icc_eoir1_el1, x0
+    mov x3, x0
+END p_icc_eoir1
+
+// A private (PPI 27) interrupt acknowledged and EOI'd in a loop: both go
+// through hv_gic_fast_entry, so only the two setup MSRs take the helper.
+PROGRAM p_icc_private
+    movz x0, #0x1000, lsl #16       // GICD
+    mov w2, #2
+    str w2, [x0]                    // GICD_CTLR: EnableGrp1
+    movz x1, #0x1001, lsl #16       // GICR RD_base
+    str wzr, [x1, #0x14]            // GICR_WAKER: awake
+    add x1, x1, #0x10000            // SGI_base
+    mov w2, #-1
+    str w2, [x1, #0x180]            // ICENABLER0
+    str w2, [x1, #0x280]            // ICPENDR0
+    str w2, [x1, #0x380]            // ICACTIVER0
+    mov w2, #(1 << 27)
+    str w2, [x1, #0x80]             // IGROUPR0: PPI 27 group 1
+    str w2, [x1, #0x100]            // ISENABLER0
+    mov w2, #0x80
+    strb w2, [x1, #0x41b]           // IPRIORITYR27
+    mov x2, #0xff
+    msr icc_pmr_el1, x2             // helper: 1 MSR
+    mov x2, #1
+    msr icc_igrpen1_el1, x2         // helper: 2 MSR
+    mov w3, #(1 << 27)
+    mov x10, #4096
+    mov x11, #0
+    mov x12, #0
+1:  str w3, [x1, #0x200]            // GICR_ISPENDR0: pend PPI 27
+    mrs x11, icc_iar1_el1           // fast path: 27, 0 MRS helpers
+    add x12, x12, x11
+    msr icc_eoir1_el1, x11          // fast path: EOI, 0 MSR helpers
+    subs x10, x10, #1
+    b.ne 1b
+    mov x0, x11
+    mov x1, x12
+END p_icc_private
+
 uart_msg:
     .asciz "hello from the guest\n"
+
+// Minimal EL1h IRQ vector for the fast-path exit_req check: acknowledge and EOI
+// the pending interrupt, then return to the interrupted instruction.
+    .p2align 11
+    .globl _p_icc_vectors
+_p_icc_vectors:
+    .space 0x280
+    mrs x20, icc_iar1_el1
+    msr icc_eoir1_el1, x20
+    eret
 
     .p2align 14
 _devices_programs_finish:

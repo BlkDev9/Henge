@@ -207,6 +207,10 @@ void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
 
 void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+/* The Mac's pointer's source for Details › Pointer's "Hide cursor": 1 a finger touched the
+   screen, 0 an external mouse was used. Refreshes when the setting itself changes. */
+void henge_vm_cursor_source(int touch);
+void henge_vm_cursor_refresh(void);
 /* Put the Mac's pointer at x, y, each 0..1 across its screen: for an iPad pointer iPadOS won't lock. */
 void henge_vm_pointer_at(double x, double y);
 /* The Mac's relative mouse, for the log: events queued, delivered, dropped, still waiting, and event buffers the

@@ -7,6 +7,7 @@
 
 #include "chain_layout.h"
 #include "classify.h"
+#include "gic_layout.h"
 #include "memop.h"
 #include "mmu.h"
 #include "operands.h"
@@ -39,7 +40,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_MSR_BRANCH, OOL_MSR_JOIN, OOL_GROUP };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -1426,6 +1427,73 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (role && !consecutive && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) e->u_live = grp->slot + 1;
 }
 
+/* AT S1E1R/W and S1E0R/W: when the CPU's TLB already holds the page for the access
+   and EL asked about, PAR_EL1 can be built from its addend and MAIR attribute without
+   the helper's page-table walk. A miss, a smaller/other RAM region, or a page whose
+   entry has no tag for this access takes the SYS helper (OOL_SYS), which fills PAR_EL1
+   and returns to the block's continuation. */
+static void translate_at(Emit *e, uint32_t insn, uint64_t pc, uint32_t op2) {
+    int write = (int)(op2 & 1);
+    int table = op2 >= 2 ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
+    int rt = insn & 0x1f;
+    uint32_t used = 1u << rt;
+    uint8_t s[4];
+    for (int i = 0; i < 4; i++) s[i] = (uint8_t)pick(&used);
+    int A = s[0], T = s[1], U = s[2], V = s[3];
+    spill(e, s, 4);
+    if (rt == 31) put(e, 0xd2800000u | (uint32_t)A);                         /* movz xA, #0 */
+    else if (is_stolen(rt)) put(e, LDR_X(A, 28, slot_of(rt)));
+    else put(e, MOV_X(A, rt));
+    /* V = the slot's index into pc_state->tlb_attr (hv_tlb_code(slot, table), in the
+       TLB layout this translation is for). */
+    put(e, UBFM_X(V, A, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+    if (hv_tlb_tmajor) {
+        if (table) put(e, 0x91400000u | (uint32_t)(table * 8) << 10 | (uint32_t)V << 5 | V); /* add V, V, #table*32768 */
+    } else {
+        put(e, 0xd2800000u | ((uint32_t)table << 5) | (uint32_t)T);          /* movz xT, #table */
+        put(e, ADD_LSL(V, T, V, 2));                                         /* V = table + slot*4 */
+    }
+    uint32_t tlb = put_tlb_slot(e, T, A, table);
+    put(e, LDR_X(U, T, tlb + (write ? 8 : 0)));
+    put(e, SUB_X(U, A, U));
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    uint32_t miss_tag = e->n;
+    put(e, CBNZ_X(U));
+    put(e, LDR_X(U, T, tlb + 24));
+    put(e, ADD_LSL(A, A, U, 0));                                             /* host address */
+    put(e, LDR_X(U, 28, HV_CPU_MAIN_HOST));
+    put(e, SUB_X(A, A, U));                                                  /* offset in main RAM */
+    put(e, LDR_X(U, 28, HV_CPU_MAIN_SIZE));
+    put(e, SUB_X(U, U, A));
+    put(e, 0xd1000000u | 1u << 10 | (uint32_t)U << 5 | U);
+    put(e, UBFM_X(U, U, 63, 63));                                            /* 1 iff offset >= size */
+    uint32_t miss_range = e->n;
+    put(e, CBNZ_X(U));
+    put(e, LDR_X(U, 28, HV_CPU_MAIN_PA));
+    put(e, ADD_LSL(A, A, U, 0));                                             /* guest PA */
+    put(e, UBFM_X(A, A, 12, 47));                                            /* PAR: PA[47:12] */
+    put(e, UBFM_X(A, A, 52, 51));
+    put(e, LDR_X(U, 28, HV_CPU_TLB_ATTR_BASE));
+    put(e, 0x38606800u | (uint32_t)V << 16 | (uint32_t)U << 5 | U);          /* ldrb wU, [xU, xV] */
+    put(e, UBFM_X(U, U, 8, 7));                                              /* attr << 56 */
+    put(e, 0xaa000000u | (uint32_t)U << 16 | (uint32_t)A << 5 | A);          /* orr A, A, U */
+    put(e, 0xd2800000u | 0x980u << 5 | (uint32_t)T);                         /* movz T, #0x980 */
+    put(e, 0xaa000000u | (uint32_t)T << 16 | (uint32_t)A << 5 | A);          /* orr A, A, T */
+    put(e, STR_X(A, 28, HV_CPU_PAR_EL1));
+    unspill(e, s, 4);
+    uint32_t over = e->n;
+    put(e, B_OP);
+    uint32_t slow = e->n;
+    patch_branch(&e->w[miss_tag], (int64_t)slow - miss_tag);
+    patch_branch(&e->w[miss_range], (int64_t)slow - miss_range);
+    put(e, B_OP);
+    uint32_t oi = e->nool;
+    put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 4, .restore = {A, T, U, V}});
+    uint32_t join = e->n;
+    patch_branch(&e->w[over], (int64_t)join - over);
+    e->ool[oi].join = join;
+}
+
 /* DC ZVA: zero the 64-byte block holding Xt, on the host's own copy when the
    TLB maps it writable (xnu's bzero does this a million times a second).
    The host's DC ZVA block is 64 bytes too (checked at translation time);
@@ -1536,6 +1604,13 @@ static void put_store_field(Emit *e, int rt, uint32_t off) {
     unspill(e, &s, 1);
 }
 
+/* Store the value in host x6 into guest register rt (31 is XZR). */
+static void put_result_x6(Emit *e, int rt) {
+    if (rt == 31) return;
+    if (is_stolen(rt)) put(e, STR_X(6, 28, slot_of(rt)));
+    else put(e, MOV_X(rt, 6));
+}
+
 /* MRS/MSR of NZCV, FPCR, FPSR: the host registers are the guest's. */
 static void put_native_sysreg(Emit *e, uint32_t insn, int read) {
     int rt = insn & 0x1f;
@@ -1582,6 +1657,31 @@ static void put_pstate_bit(Emit *e, int rt, int bit, int read) {
         put(e, STR_X(t, 28, HV_CPU_PSTATE_EXTRA));
     }
     unspill(e, s, 3);
+}
+
+/* A plain 64-bit register kept in the HvCpu that is often written with the value it
+   already has (TTBR0/TTBR1_EL1 on context switches): compare and stay inline when it
+   matches, otherwise call the helper out of line. The TTBR0 slow path leaves with a
+   chainable exit, like the generic MSR path; TTBR1's exits through the dispatcher. */
+static void translate_msr_if_changed(Emit *e, uint32_t insn, uint64_t pc, uint32_t off, uint8_t ool_kind) {
+    int rt = insn & 0x1f;
+    uint32_t used = (rt < 31 && !is_stolen(rt)) ? (1u << rt) : 0;
+    uint8_t s[2] = {(uint8_t)pick(&used), 0};
+    int need2 = rt != 31 && is_stolen(rt);
+    if (need2) s[1] = (uint8_t)pick(&used);
+    spill(e, s, need2 ? 2 : 1);
+    put(e, LDR_X(s[0], 28, off));
+    if (rt != 31) {
+        int r = rt;
+        if (need2) {
+            put(e, LDR_X(s[1], 28, slot_of(rt)));
+            r = s[1];
+        }
+        put(e, 0xca000000u | (uint32_t)r << 16 | (uint32_t)s[0] << 5 | s[0]);
+    }
+    put(e, CBNZ_X(s[0]));
+    put_ool(e, (Ool){.kind = ool_kind, .pc = pc, .insn = insn, .nrestore = (uint8_t)(need2 ? 2 : 1), .restore = {s[0], s[1]}});
+    unspill(e, s, need2 ? 2 : 1);
 }
 
 /* The commonest PSTATE writes, at EL1, without the helper. DAIF: a masked
@@ -1666,24 +1766,13 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
     }
     if (!imm_form && reg == SR(3, 0, 2, 0, 1)) {
         /* TTBR1_EL1 is frequently rewritten unchanged on context switches: trap only if it changes. */
-        int rt = insn & 0x1f;
-        uint32_t used = (rt < 31 && !is_stolen(rt)) ? (1u << rt) : 0;
-        uint8_t s[2] = {(uint8_t)pick(&used), 0};
-        int need2 = rt != 31 && is_stolen(rt);
-        if (need2) s[1] = (uint8_t)pick(&used);
-        spill(e, s, need2 ? 2 : 1);
-        put(e, LDR_X(s[0], 28, HV_CPU_TTBR1_EL1));
-        if (rt != 31) {
-            int r = rt;
-            if (need2) {
-                put(e, LDR_X(s[1], 28, slot_of(rt)));
-                r = s[1];
-            }
-            put(e, 0xca000000u | (uint32_t)r << 16 | (uint32_t)s[0] << 5 | s[0]);
-        }
-        put(e, CBNZ_X(s[0]));
-        put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn, .nrestore = (uint8_t)(need2 ? 2 : 1), .restore = {s[0], s[1]}});
-        unspill(e, s, need2 ? 2 : 1);
+        translate_msr_if_changed(e, insn, pc, HV_CPU_TTBR1_EL1, OOL_MSR);
+        return 1;
+    }
+    if (!imm_form && reg == SR(3, 0, 2, 0, 0)) {
+        /* TTBR0_EL1 likewise: a same-value write is no process switch, so stay inline; a
+           changed one takes the helper and a chainable exit, as the generic MSR path did. */
+        translate_msr_if_changed(e, insn, pc, HV_CPU_TTBR0_EL1, OOL_MSR_BRANCH);
         return 1;
     }
     if (e->no_ijc) return 0;
@@ -1830,6 +1919,62 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     return 1;
 }
 
+/* CNTV_TVAL_EL0 write at EL1 on the common path that needs no helper: the timer
+   was not fired and the new deadline is not reached yet, so the PPI line stays
+   down, and if the timer is enabled the new deadline is not earlier than the old
+   one, so cpu->timer_due stays a valid earlier bound for the dispatcher's next
+   tick. A disabled/masked timer's write needs only the cval too. Anything else
+   (an asserted line to drop, an earlier re-arm, or no host counter offset) goes
+   through the helper, which updates the GIC line and timer_due. */
+static int translate_timer_tval_write(Emit *e, uint32_t insn, uint64_t pc) {
+    if (counter_type() == 0) return 0; /* no commpage counter: leave it to the helper */
+    int rt = insn & 0x1f;
+    if (rt == 31) put(e, 0xd2800007u);                              /* movz x7, #0 */
+    else if (is_stolen(rt)) put(e, LDR_X(7, 28, slot_of(rt)));      /* guest x6/x7/x15/x18/x28 live in the HvCpu */
+    else put(e, MOV_X(7, rt));
+    put(e, SBFM_X(7, 7, 0, 31));                                    /* sxtw x7, w7: the 32-bit write sign-extends */
+    put_counter(e, 15);                                             /* x15 = host counter; x6 is its literal pointer */
+    put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+    put(e, SUB_X(15, 15, 6));                                       /* vnow = host counter - cntvoff */
+    put(e, ADD_LSL(7, 15, 7, 0));                                   /* new cval = vnow + sxtw(Xt) */
+    put(e, LDR_X(6, 28, HV_CPU_CNTV_CTL));
+    put(e, 0xd1000000u | 1u << 10 | 6u << 5 | 6u);                  /* sub x6, x6, #1: 0 iff ctl (0..3) is enabled */
+    uint32_t disabled = e->n;
+    put(e, CBNZ_X(6));                                              /* disabled or masked: no line change */
+    uint32_t slow[4];
+    int nslow = 0;
+    /* Enabled: neither the old nor the new deadline may have been reached. */
+    put(e, LDR_X(6, 28, HV_CPU_CNTV_CVAL));
+    put(e, SUB_X(6, 6, 15));
+    put(e, 0xd1000000u | 1u << 10 | 6u << 5 | 6u);
+    put(e, UBFM_X(6, 6, 63, 63));                                   /* 1 iff vnow >= old cval */
+    slow[nslow++] = e->n;
+    put(e, CBNZ_X(6));
+    put(e, SUB_X(6, 7, 15));
+    put(e, 0xd1000000u | 1u << 10 | 6u << 5 | 6u);
+    put(e, UBFM_X(6, 6, 63, 63));                                   /* 1 iff vnow >= new cval */
+    slow[nslow++] = e->n;
+    put(e, CBNZ_X(6));
+    /* And the new deadline must not be earlier than the old: timer_due stays an earlier bound. */
+    put(e, LDR_X(6, 28, HV_CPU_CNTV_CVAL));
+    put(e, SUB_X(6, 6, 7));
+    put(e, 0xd1000000u | 1u << 10 | 6u << 5 | 6u);
+    put(e, UBFM_X(6, 6, 63, 63));                                   /* 1 iff new cval >= old cval */
+    slow[nslow++] = e->n;
+    put(e, CBZ_X(6));
+    uint32_t over = e->n;
+    put(e, B_OP);                                                   /* passed: over the slow call */
+    uint32_t slow_entry = e->n;
+    for (int i = 0; i < nslow; i++) patch_branch(&e->w[slow[i]], (int64_t)slow_entry - slow[i]);
+    put(e, B_OP);
+    put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn});
+    uint32_t done = e->n;
+    patch_branch(&e->w[over], (int64_t)done - over);
+    patch_branch(&e->w[disabled], (int64_t)done - disabled);
+    put(e, STR_X(7, 28, HV_CPU_CNTV_CVAL));
+    return 1;
+}
+
 /* Returns 0 if not handled, 1 if handled and the block carries on, 2 if handled and the
    block ended (the exit has been emitted). */
 static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
@@ -1846,11 +1991,14 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         if (!read) return 0;
         return translate_counter(e, insn, pc, reg == SR(3, 3, 14, 0, 1) || reg == SR(3, 3, 14, 0, 5));
     case SR(3, 3, 14, 3, 0): /* CNTV_TVAL_EL0 */
+        if (!el1) return 0; /* EL0 is gated by CNTKCTL and leaves them to the helper */
+        if (!read) return translate_timer_tval_write(e, insn, pc);
+        return translate_timer_read(e, reg, rt);
     case SR(3, 3, 14, 3, 1): /* CNTV_CTL_EL0 */
     case SR(3, 3, 14, 2, 0): /* CNTP_TVAL_EL0 */
     case SR(3, 3, 14, 2, 1): /* CNTP_CTL_EL0 */
     case SR(3, 3, 14, 2, 2): /* CNTP_CVAL_EL0 */
-        if (!read || !el1) return 0; /* writes and EL0 leave them to the helper */
+        if (!read || !el1) return 0; /* other writes and EL0 leave them to the helper */
         return translate_timer_read(e, reg, rt);
     case SR(3, 3, 4, 2, 0): /* NZCV */
         put_native_sysreg(e, insn, read);
@@ -2022,36 +2170,72 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             e->ool[slow].join = e->n;
         }
         return 1;
-    case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1: no line up reads spurious, as hv_sysreg_mrs does without the GIC lock */
+    case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1: no line up reads spurious, as hv_sysreg_mrs does without the GIC lock;
+                                 a private group-1 interrupt is acknowledged by hv_gic_fast_entry without the C helper. */
         if (!read || !el1) return 0;
         put(e, LDR_X(6, 28, HV_CPU_LINES_PTR));
         put(e, 0xb94000c6u); /* ldr w6, [x6] */
         {
-            uint32_t to_fast = e->n;
+            uint32_t to_spurious = e->n;
             put(e, 0x34000006u); /* cbz w6, spurious */
-            put_helper(e, pc, insn, HV_OP_MRS);
+            put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
+            uint32_t to_slow1 = e->n;
+            put(e, CBZ_X(15));   /* no GIC: the helper */
+            put(e, STR_X(30, 28, HV_CPU_X(30)));
+            put(e, 0xd2800000u | (uint32_t)HV_GIC_OP_IAR1 << 5 | 6u); /* movz x6, #HV_GIC_OP_IAR1 */
+            put(e, BLR_X(15));
+            put(e, LDR_X(30, 28, HV_CPU_X(30)));
+            put(e, 0x910004c7u); /* add x7, x6, #1: 0 iff hv_gic_fast_entry asked for the helper */
+            uint32_t to_slow2 = e->n;
+            put(e, CBZ_X(7));
+            put_result_x6(e, rt);
             uint32_t to_join = e->n;
             put(e, B_OP);
-            patch_branch(&e->w[to_fast], (int64_t)e->n - to_fast);
+            uint32_t slow = e->n;
+            patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
+            patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
+            put(e, B_OP);
+            put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
+            patch_branch(&e->w[to_spurious], (int64_t)e->n - to_spurious);
             put_const_to(e, rt, 1023);
-            patch_branch(&e->w[to_join], (int64_t)e->n - to_join);
+            uint32_t join = e->n;
+            patch_branch(&e->w[to_join], (int64_t)join - to_join);
+            e->ool[e->nool - 1].join = join;
         }
         return 1;
-    case SR(3, 0, 12, 12, 1): { /* ICC_EOIR1_EL1: a spurious EOI (1023) touches no GIC state */
+    case SR(3, 0, 12, 12, 1): { /* ICC_EOIR1_EL1: a spurious EOI (1023) touches no GIC state; a private one
+                                   drops its priority and recomputes the line in hv_gic_fast_entry. */
         if (read || !el1 || e->no_ijc) return 0;
         int r = insn & 0x1f;
         if (r == 31) put(e, 0xd2800006u); /* movz x6, #0 */
         else if (is_stolen(r)) put(e, LDR_X(6, 28, slot_of(r)));
         else put(e, MOV_X(6, r));
-        put(e, UBFM_X(6, 6, 0, 23));                                    /* ubfx x6, x6, #0, #24 */
-        put(e, 0xd1000000u | 1023u << 10 | 6u << 5 | 6u);                /* sub x6, x6, #1023 */
-        uint32_t to_slow = e->n;
-        put(e, CBNZ_X(6));                                               /* not spurious: helper */
+        put(e, UBFM_X(6, 6, 0, 23));                                    /* ubfx x6, x6, #0, #23 */
+        put(e, 0xd1000000u | 1023u << 10 | 6u << 5 | 7u);               /* sub x7, x6, #1023 */
         uint32_t to_join = e->n;
+        put(e, CBZ_X(7));                                               /* spurious: join */
+        put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
+        uint32_t to_slow1 = e->n;
+        put(e, CBZ_X(15));
+        put(e, STR_X(30, 28, HV_CPU_X(30)));
+        put(e, MOV_X(7, 6));
+        put(e, 0xd2800000u | (uint32_t)HV_GIC_OP_EOIR1 << 5 | 6u);      /* movz x6, #HV_GIC_OP_EOIR1 */
+        put(e, BLR_X(15));
+        put(e, LDR_X(30, 28, HV_CPU_X(30)));
+        put(e, 0x910004c7u); /* add x7, x6, #1 */
+        uint32_t to_slow2 = e->n;
+        put(e, CBZ_X(7));
+        uint32_t over = e->n;
         put(e, B_OP);
-        patch_branch(&e->w[to_slow], (int64_t)e->n - to_slow);
-        put_helper(e, pc, insn, HV_OP_MSR);
-        patch_branch(&e->w[to_join], (int64_t)e->n - to_join);
+        uint32_t slow = e->n;
+        patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
+        patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
+        put(e, B_OP);
+        put_ool(e, (Ool){.kind = OOL_MSR_JOIN, .pc = pc, .insn = insn});
+        uint32_t join = e->n;
+        patch_branch(&e->w[to_join], (int64_t)join - to_join);
+        patch_branch(&e->w[over], (int64_t)join - over);
+        e->ool[e->nool - 1].join = join;
         put_branch_exit(e, pc + 4, 0);
         return 2;
     }
@@ -2230,6 +2414,10 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             translate_ic_ivau(e, insn, pc);
             return 0;
         }
+        if (crn == 7 && op1 == 0 && crm == 8 && op2 <= 3 && (e->flags & HV_BLOCK_EL1)) {
+            translate_at(e, insn, pc, op2);
+            return 0;
+        }
         put_helper(e, pc, insn, HV_OP_SYS);
         /* DC and AT continue, and so does IC IVAU: invalidating code sets exit_req,
            so the block leaves at its next exit if it mattered. So do TLBIs: the
@@ -2361,11 +2549,18 @@ static void emit_ool(Emit *e) {
                 e->site[e->nsite - 1].has_cond = 1;
                 e->site[e->nsite - 1].cond_at = site_at;
             }
-        } else if (o->kind == OOL_MSR) {
+        } else if (o->kind == OOL_MSR || o->kind == OOL_MSR_BRANCH) {
             put_helper(e, o->pc, o->insn, HV_OP_MSR);
-            put_exit(e, o->pc + 4);
+            if (o->kind == OOL_MSR_BRANCH) {
+                e->cur_pc = o->pc;
+                put_branch_exit(e, o->pc + 4, 0);
+            } else {
+                put_exit(e, o->pc + 4);
+            }
         } else {
-            put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
+            uint32_t op = o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS
+                        : o->kind == OOL_MSR_JOIN ? HV_OP_MSR : HV_OP_MEM;
+            put_helper(e, o->pc, o->insn, op);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, 0);
         }

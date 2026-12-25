@@ -119,15 +119,20 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 16: in addition to version 13's shrunken exit stub (a slot number instead of
+The format is at version 19: in addition to version 13's shrunken exit stub (a slot number instead of
 inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
 with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
 NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
 now call the `HV_OP_GROUP` helper on a whole-range TLB miss instead of carrying a cold fallback copy
 of their instructions, and the cold indirect-branch-exit and return-miss tails branch through shared
-thunks in `HvCpu` (version 15), and EL0 DAIF accesses are inlined behind a runtime `SCTLR_EL1.UMA`
-check while spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses take inline fast paths (version 16);
-an older file holds the larger or helper-calling words and is made again.
+thunks in `HvCpu` (version 15), EL0 DAIF accesses are inlined behind a runtime `SCTLR_EL1.UMA`
+check while spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses take inline fast paths (version 16),
+unchanged `TTBR0_EL1`/`TTBR1_EL1` writes stay inline while `CNTV_TVAL_EL0` writes take an inline
+fast path when no timer line change or earlier deadline needs the helper (version 17), AT
+S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute instead of calling the
+helper (version 18), and private group-1 `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses call
+`hv_gic_fast_entry` directly instead of the C helper (version 19); an older file holds the larger or
+helper-calling words and is made again.
 
 ## When it is used
 

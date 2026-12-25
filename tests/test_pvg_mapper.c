@@ -227,7 +227,6 @@ int main(void) {
     free(saved);
     hv_pvg_lite_destroy(lite);
     check("destroy drains outstanding callbacks before freeing mapper", destroyed == 1 && !completions[pending - 1].lite);
-    pthread_mutex_destroy(&gic->mu);
     free(gic);
     hv_machine_free(&machine);
     free(ram);

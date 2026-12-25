@@ -54,4 +54,12 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc);
    permissions. Returns 0, or 1 after taking a data abort. */
 int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, int el, uint64_t pc);
 
+/* DC ZVA: zero the 64-byte block holding va. A page that carries translated
+   code is dropped first: a block is 64 bytes and the guest clears a whole page
+   with hundreds of these, each of which would otherwise take the slow path
+   while the page's write tag stays invalid. Dropping the code clears the flag,
+   and the rewalk refills a valid write tag for the rest of the zeroing.
+   Returns 0, or 1 after taking a data abort. */
+int hv_vmem_zero64(HvCpu *cpu, uint64_t va, int el, uint64_t pc);
+
 #endif

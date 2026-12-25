@@ -70,6 +70,9 @@ struct SessionView: View {
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
     @AppStorage("henge.cursor.scale") private var cursorScale = Device.isPad ? 1 : 3
     @AppStorage("henge.cursor.sharp") private var sharpCursor = true
+    /// Details › Pointer's cursor hiding: hidden while finger touches are used, shown again
+    /// by an external mouse (read by the engine, devices/pvg_metal.m).
+    @AppStorage("henge.cursor.hideTouch") private var hideTouchCursor = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.1
 
     @State private var typing = false
@@ -307,7 +310,8 @@ struct SessionView: View {
                     let shelfBottom = !typing
                         ? (landscape ? -insets.bottom : max(full.height - layout.screen.maxY - 72, 0))
                         : 0
-                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom, overlay: !typing)
+                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom, overlay: !typing,
+                                  pastLogin: pastLoginScreen)
                         // Above every row, the tool buttons included, while both cross the
                         // window: the row rises behind the display as the keyboard opens,
                         // and the popup stands at the keyboard's edge — it stays on top of
@@ -834,17 +838,28 @@ struct SessionView: View {
     /// lock event arms it again, and the engine's gone latch clears with it.
     @State private var atLoginScreen = false
     @State private var loginCleared = false
+    /// Whether macOS has got past its login screen: the Touch Bar's waiting message is
+    /// only shown from then on, so it does not sit over the boot or login screen. Set by
+    /// the engine's login-gone signal, by the biometric unlock, by a resumed Mac that
+    /// shows no login screen, or by the desktop-time fallback for a Mac that logs in by
+    /// itself.
+    @State private var pastLoginScreen = false
     /// This session picked the Mac up from a save: its picture is already on screen
     /// (no paint to wait for), and its login screen, if it was at one, is the same one.
     @State private var macResumed = false
+
+    private var loginLoupe: Bool { !pastLoginScreen || atLoginScreen }
 
     private func watchBiometricUnlock() async {
         lockEventsSeen = 0
         loginScreenAsked = false
         atLoginScreen = false
         loginCleared = false
+        pastLoginScreen = false
         var lockEvents: UInt32 = 0
+        var watchTicks = 0
         while !Task.isCancelled {
+            watchTicks += 1
             let events = henge_vm_lock_events()
             let login = henge_vm_login_screen_seen() == 1
             var relocked = false
@@ -867,6 +882,16 @@ struct SessionView: View {
             if atLoginScreen, !loginCleared, !relocked, henge_vm_login_screen_gone() == 1 {
                 loginCleared = true
                 atLoginScreen = false
+            }
+            if loginCleared, !relocked {
+                pastLoginScreen = true
+            }
+            // A resumed Mac is already past its boot: no login screen appears and the
+            // latch stays clear at the desktop. Once the engine's walks have had their
+            // moment to find SecurityAgent (if the save was taken at a login screen), the
+            // Mac is past it.
+            if macResumed, !pastLoginScreen, watchTicks >= 4, !login, !atLoginScreen {
+                pastLoginScreen = true
             }
             // Either sign is the one login screen: both are marked together, so the console
             // event and the latch never ask twice for the same screen. A later lock's own
@@ -950,6 +975,7 @@ struct SessionView: View {
                 try? await Task.sleep(for: .seconds(2))
                 loginCleared = true
                 atLoginScreen = false
+                pastLoginScreen = true
             }
         } catch {
             HengeLog.log("input", "biometric unlock: \(error.localizedDescription)")
@@ -1479,7 +1505,7 @@ struct SessionView: View {
             // the loupe is pinned to the password box there.
             .gesture(DragGesture(minimumDistance: 6)
                 .updating($loupeDragBase) { value, state, _ in
-                    guard !atLoginScreen else { return }
+                    guard !loginLoupe else { return }
                     if state == nil { state = loupePan }
                     loupeReturnFrom = nil
                     let base = state ?? loupePan
@@ -1487,7 +1513,7 @@ struct SessionView: View {
                                       height: base.height - value.translation.height / height * Self.loupeShare.height)
                 })
             .simultaneousGesture(TapGesture(count: 2).onEnded {
-                guard !atLoginScreen, loupePan != .zero else { return }
+                guard !loginLoupe, loupePan != .zero else { return }
                 loupeReturnFrom = loupePan
                 loupeReturnStart = Date()
             })
@@ -1525,7 +1551,7 @@ struct SessionView: View {
                 ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
                                                 y: CGFloat(y) / CGFloat(mac.screen.height)))
                 : loupeCentre
-            let login = atLoginScreen
+            let login = loginLoupe
             if loupeActive {
                 // The loupe opens when the pointer is in the lower half of the display —
                 // the half the keyboard usually covers — or at the login screen, wherever
@@ -1806,6 +1832,12 @@ struct SessionView: View {
                         Toggle("Sharp edges", isOn: $sharpCursor)
                             .font(.system(size: 16))
                             .settingsRow()
+                        SettingsDivider()
+                        Toggle("Hide cursor while touching", isOn: $hideTouchCursor)
+                            .font(.system(size: 16))
+                            .settingsRow()
+                            .onChange(of: hideTouchCursor) { _, _ in henge_vm_cursor_refresh() }
+                        SettingsNote("Hides the Mac's cursor while finger touches are used. It comes back whenever an external mouse is used, and hides again with the next finger touch.")
                         if Device.isPad {
                             SettingsDivider()
                             HardwareScrollPicker()
@@ -2006,6 +2038,7 @@ struct SessionView: View {
         showWallpaperTip = false
         resumeNote = nil
         pausing = false
+        pastLoginScreen = false
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -2219,10 +2252,15 @@ struct SessionView: View {
                 lastRefreshes = refreshes
                 JITBootstrap.releaseLingeringDebugger()
             }
-            if tick == 60 && !stillWallpaperTipShown { // about when the desktop is up after a login
-                stillWallpaperTipShown = true
-                showWallpaperTip = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
+            if tick == 60 {
+                // A Mac that logs in by itself never shows SecurityAgent's latch: by the
+                // time the desktop is up, it is past the login screen all the same.
+                if !atLoginScreen { pastLoginScreen = true }
+                if !stillWallpaperTipShown {
+                    stillWallpaperTipShown = true
+                    showWallpaperTip = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
+                }
             }
             if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
             if tick % 60 == 0 { MacPreview.save(for: mac) }

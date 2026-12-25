@@ -419,6 +419,9 @@ struct TouchBarShelf: View {
     /// with the keyboard closed — rather than over the keyboard. There its bottom margin
     /// is the same as its sides'; over the keyboard it keeps the smaller gap it has had.
     var overlay = false
+    /// Whether macOS has got past its login screen: the waiting message is only shown
+    /// from then on, never over the boot or login screen.
+    var pastLogin = false
     @ObservedObject private var relay = TouchBarRelay.shared
 
     /// The space between the strip's picture and the popup's rounded edge, so the corners
@@ -470,7 +473,7 @@ struct TouchBarShelf: View {
         let height = Self.height(full: full, strip: relay.strip ?? relay.lastStrip)
         if let strip = relay.strip {
             placed(TouchBarStrip(strip: strip, landscape: landscape), width: width, height: height)
-        } else if !relay.noticeShown {
+        } else if pastLogin, !relay.noticeShown {
             placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), landscape: landscape,
                                         glass: max(height - 2 * Self.padding, 1),
                                         onShown: { relay.noticeShownNow() }),

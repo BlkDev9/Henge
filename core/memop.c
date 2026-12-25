@@ -285,7 +285,7 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op) {
 
 /* ---- C-side access ---- */
 
-int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, int el, uint64_t pc) {
+static int vmem_xfer_ext(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, int el, uint64_t pc, int drop_code) {
     uint8_t *b = buf;
     uint64_t w = cpu->m->watch_va;
     if (write && w && w - va < len) {
@@ -315,11 +315,32 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             hv_raise_abort(cpu, 0, va, fsc, write, fsc >= 0x14 && fsc <= 0x17, pc);
             return 1;
         }
+        int drop_had_code = 0;
+        if (drop_code && write) {
+            /* A DC ZVA is bulk zeroing: drop a code page's translations now, before
+               the first 64-byte block, so its write tag is filled again by the walk
+               below and the rest of the zeroing runs on the inline fast path. */
+            HvRam *code_ram = hv_ram_lookup(cpu->m, pa);
+            if (code_ram) {
+                uint64_t code_pg = (pa - code_ram->pa) >> HV_TLB_PAGE_BITS;
+                if (__atomic_load_n(&code_ram->code_pages[code_pg], __ATOMIC_ACQUIRE)) {
+                    drop_had_code = 1;
+                    hv_invalidate_code(cpu->m, pa);
+                    uint64_t pa2;
+                    uint32_t fsc2 = hv_mmu_access(cpu, va, HV_ACC_WRITE, el, &pa2);
+                    if (fsc2) {
+                        hv_raise_abort(cpu, 0, va, fsc2, 1, fsc2 >= 0x14 && fsc2 <= 0x17, pc);
+                        return 1;
+                    }
+                    pa = pa2;
+                }
+            }
+        }
         int rc = 0;
         if (cpu->m->stats_interval) {
             HvRam *ram = hv_ram_lookup(cpu->m, pa);
             uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
-            int why = !ram ? 0 : write && ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS] ? 1
+            int why = !ram ? 0 : write && (drop_had_code || ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS]) ? 1
                     : inpage + len > (1ull << HV_TLB_PAGE_BITS) ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
             hv_cpu_stats(cpu)->slow_why[why]++;
             if (why == 3) { /* a miss the light refill could not fill: a small guest page? */
@@ -400,6 +421,15 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
         len -= chunk;
     }
     return 0;
+}
+
+int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, int el, uint64_t pc) {
+    return vmem_xfer_ext(cpu, va, buf, len, write, el, pc, 0);
+}
+
+int hv_vmem_zero64(HvCpu *cpu, uint64_t va, int el, uint64_t pc) {
+    static const uint8_t zero[64];
+    return vmem_xfer_ext(cpu, va & ~63ull, (void *)zero, 64, 1, el, pc, 1);
 }
 
 static uint64_t gpr(HvCpu *cpu, int r) {

@@ -195,6 +195,11 @@ _Static_assert(HV_MAX_CPUS <= UINT8_MAX, "block maker must hold every CPU index 
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 8
 #define HV_STASH_CAP 1024
+/* Two hash bits per saved page: a single-page TLBI tests the stash's filter
+   before scanning its entries, which are otherwise walked for every page the
+   guest invalidates (tens of thousands a second on macOS 27). False positives
+   only cost a scan; a cleared entry leaves its bits behind, harmlessly. */
+#define HV_STASH_PF_WORDS 128
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
@@ -274,6 +279,15 @@ typedef struct HvPerCpu {
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
+    /* Each stash's page filter, beside the compact stash headers: the single-page
+       TLBI loop reads the eight ttbr0 values without touching the filters, and only
+       the matching address space's filter words. */
+    uint64_t stash_pf[HV_STASHES][HV_STASH_PF_WORDS];
+    /* MAIR attribute byte of each TLB slot and of each stashed entry (for inline AT). */
+    uint8_t tlb_attr[HV_TLB_SIZE * 4];
+    uint8_t stash_attr[HV_STASHES][HV_STASH_CAP];
+    /* Direct ICC fast path bindings, copied into HvCpu at reset and set by hv_gicv3_create. */
+    uint64_t gic_ptr, gic_cpu_idx, gic_fast_fn;
     uint64_t stash_clock;
     /* --stats counters this CPU bumps from its own thread (hv_cpu_stats), apart from the other CPUs': one shared copy
        had every CPU take the same cache lines from the others, millions of times a second on an idle iPad desktop.

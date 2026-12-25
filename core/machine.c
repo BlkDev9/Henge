@@ -1246,7 +1246,16 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     while ((1ull << r->pages_log2) < pages) r->pages_log2++;
     /* A power of two, so translated code bounds-checks a page index with one shift (IC IVAU). */
     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
-    if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
+    if (!m->main_ram || size > m->main_ram->size) {
+        m->main_ram = r;
+        for (int i = 0; i < m->ncpus; i++) {
+            HvCpu *c = m->cpus[i];
+            if (!c) continue;
+            c->main_host = (uint64_t)(uintptr_t)r->host;
+            c->main_pa = r->pa;
+            c->main_size = r->size;
+        }
+    }
     r->page_gen = calloc(pages, sizeof *r->page_gen);
     r->npages = pages;
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
@@ -1618,6 +1627,17 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     p->walk_depth = 0; /* no walk is open across a reset (walk_seq itself is left, as the tests expect) */
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
+    cpu->tlb_attr_base = (uint64_t)(uintptr_t)p->tlb_attr;
+    cpu->gic_ptr = p->gic_ptr;
+    cpu->gic_cpu_idx = p->gic_cpu_idx;
+    cpu->gic_fast_fn = p->gic_fast_fn;
+    if (m->main_ram) {
+        cpu->main_host = (uint64_t)(uintptr_t)m->main_ram->host;
+        cpu->main_pa = m->main_ram->pa;
+        cpu->main_size = m->main_ram->size;
+    } else {
+        cpu->main_host = cpu->main_pa = cpu->main_size = 0;
+    }
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
     hv_ret_clear(cpu);
     cpu->next_cid = 1;
