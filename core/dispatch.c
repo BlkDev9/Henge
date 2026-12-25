@@ -1322,11 +1322,18 @@ static int tlbi_may_hit(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in);
 
-/* Blocks call this through hv_helper_entry. Returns 1 to leave the block. */
-uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
+/* Blocks call this through hv_helper_entry: `info_bits` is the block's packed helper record
+   (low 48 bits the instruction's guest PC, bits 48..51 its op, bit 63 a TLB refill) and `insn`
+   the guest instruction word that follows the call's blr. Returns 1 to leave the block. */
+uint32_t hv_helper(HvCpu *cpu, uint64_t info_bits, uint32_t insn) {
     HvPerCpu *pcs = cpu->pc_state;
+    HvHelperInfo info = {
+        .pc = (uint64_t)((int64_t)(info_bits << 16) >> 16),
+        .insn = insn,
+        .op = (uint32_t)((info_bits >> 48) & 0xfu),
+    };
     if (pcs) __atomic_store_n(&pcs->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED);
-    uint32_t r = helper(cpu, info_in);
+    uint32_t r = helper(cpu, &info);
     if (pcs) __atomic_store_n(&pcs->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
     /* An exception just taken (an abort, an undefined instruction, a trap): its
        vector's block, as after an SVC. */
@@ -1340,10 +1347,7 @@ uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     return r;
 }
 
-static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
-    HvHelperInfo info_copy = *info_in;
-    info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
-    const HvHelperInfo *info = &info_copy;
+static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info) {
     if (info->op < 13 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS)) count_reg(cpu, info);
     switch (info->op) {

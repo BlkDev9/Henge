@@ -56,23 +56,25 @@ where the emitter puts it (`put_lit`, `put_lit_ptr`, core/translate.c), never gu
 number: a guest address can fall inside a host mapping's range and a constant can sit next to a
 symbol. A constant (`HV_TC_POOL_PLAIN`) is stored as written and never moves. A guest address the
 emitter built from the block's own PC (`HV_TC_POOL_PC` -- branch targets, exit PCs, what ADR/ADRP
-or a literal load builds, a helper's PC) is stored as written and moved by the block's slide on
-replay. A TLB exec key (`HV_TC_POOL_EXEC_KEY`, `hv_exec_key` of a target page and the recording
-run's host addend) is not an address that slides: after a slide its check misses (both the key and
-the baked TLB slot index are the old ones) and the exit takes its slow path, which is correct at
-any slide. The two values that are host pointers (the RAM region's host pointer and its per-page
-code map) are written as an offset and the region's index, and placement turns them back into this
-run's pointers. The address of the slot an exit chains through is not emitted at all: the emitter
-leaves those two words zero and `hv_translate_place` writes the slot it gave that exit, so a
+or a literal load builds) is stored as written and moved by the block's slide on replay. A packed
+record (`HV_TC_POOL_PC48`) keeps a canonical guest address in its low 48 bits with flags, an op
+word or refill parameters above it: exit site data, xjump data, and a helper record are one entry
+each, and only the low 48 bits slide. A TLB exec key (`HV_TC_POOL_EXEC_KEY`, `hv_exec_key` of a
+target page and the recording run's host addend) is not an address that slides: after a slide its
+check misses (both the key and the baked TLB slot index are the old ones) and the exit takes its
+slow path, which is correct at any slide. The two values that are host pointers (the RAM region's
+host pointer and its per-page code map) are written as an offset and the region's index, and
+placement turns them back into this run's pointers. Each exit stub carries a 32-bit slot number,
+left zero by the emitter: `hv_translate_place` writes the slot number it gave that exit (and the
+slot's target guest VA in the machine's side array) into the copy about to go to the JIT, so a
 replayed block's stub names the slot replay took for it and not the one the plan was recorded
-with; placement writes the stub's target guest VA too, since a chain miss hands that to the
-dispatcher and a plan from another boot carries the recording boot's address there. Placement
-gives the slot the rest of its state too: the cross-page addend is not in the file either (the
-emitted check's key names the one it was made with), so it is looked up again for the block's
-pages -- a slot handed out again holds nothing of whatever exit used it before, a flush or an
-eviction (its chain, its page list entry, its addend), and the target's page being the block's own
-is what says it chains within the page. A block whose pool holds a host address the format cannot
-state (a pointer into no RAM region, or a stray value inside the JIT region) is not cached at all.
+with. Placement gives the slot the rest of its state too: the cross-page addend is not in the
+file either (the emitted check's key names the one it was made with), so it is looked up again
+for the block's pages -- a slot handed out again holds nothing of whatever exit used it before, a
+flush or an eviction (its chain, its page list entry, its addend), and the target's page being
+the block's own is what says it chains within the page. A block whose pool holds a host address
+the format cannot state (a pointer into no RAM region, or a stray value inside the JIT region) is
+not cached at all.
 A flat plan (`HV_K2`: the cold code and pool inside the hot part, in the order written) keeps its
 pool inside its hot words, so `pool_at` counts into `nhot` there rather than `ncold`.
 
@@ -94,8 +96,9 @@ is decided by each pool value's kind (`HV_TC_POOL_*`): a guest address built fro
 slides with the block, because it is what the same instruction computes at the new PC -- whatever
 the guest did to its image, since the bytes' hash says the same instruction is here; a constant
 does not; a TLB exec key misses into its slow path; host pointers are rebuilt from this run's
-mappings; and placement rewrites the exit slots' targets (the site records, and the stub data
-words `hv_chain_thunk` hands the dispatcher on a chain miss). The bytes' hash still decides: a plan
+mappings; and placement rewrites the exit stubs' slot numbers and side-array targets (the site
+records, and the stub's slot number the chain thunk uses on a chain miss). The bytes' hash still
+decides: a plan
 is answered only where those same bytes sit at the invariant address, so a plan whose block slid
 by some other amount is simply not found. A plan recorded under no anchor (nothing was known yet,
 or the block is outside the image: user code, iBoot) is keyed by its raw VA and physical page and
@@ -116,9 +119,10 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 8: the hoisted loop exit's asked path now leaves through the exits' own
-slow code (one conditional and two branches, 3 words) instead of two exits written out to the
-dispatcher (11 words and 2 literals), so a version 7 file is made again with the smaller shape.
+The format is at version 13: the exit stub carries a slot number instead of inline slot/target
+data, and pool records pack a canonical guest address into the low 48 bits with flags, op or
+refill parameters above it (`HV_TC_POOL_PC48`); a version 12 file has the older shapes and is made
+again.
 
 ## When it is used
 

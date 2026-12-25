@@ -442,6 +442,7 @@ typedef struct HvMachine {
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
+    uint64_t *slot_target;   /* per slot: the target guest VA an unchained exit's stub leaves with */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
     uint32_t *slot_stub;     /* JIT word offset + 1 (0: NULL) of that B's stub while unchained */
     uint32_t *slot_cond;     /* JIT word offset + 1 (0: NULL) of conditional branch retargeted by chaining */

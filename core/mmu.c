@@ -1395,10 +1395,10 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    crosses into the next page). Called by hv_helper_thunk with the guest's SIMD
    registers live, so nothing here may use them (see read_desc). flags: bit 0
    write, bits 2..1 the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with
-   PAN), bits 8..3 bytes - 1. */
+   PAN), bits 5..3 log2(bytes). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int write = flags & 1, table = (flags >> 1) & 3;
-    uint32_t bytes = ((flags >> 3) & 63) + 1;
+    uint32_t bytes = 1u << ((flags >> 3) & 7);
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
     if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */

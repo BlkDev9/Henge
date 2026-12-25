@@ -37,12 +37,13 @@ typedef struct HvJitRegion {
     uint32_t seg_epoch[HV_JIT_MAX_SEGS]; /* bumped as each segment is taken back: space reserved in it before is gone */
     /* Which physical segment each slot of the ring holds, in the order they are written: ring slot i is segment
        seg_map[i]. A segment that is being used when its slot comes round is swapped with a colder one, so it comes
-       round again later instead of being taken back (hv_jit_evict_next). Moving a live segment to another slot bumps
-       its epoch as well, so a CPU's cached chunk in it lets go before the ring can reuse its bytes. seg_used is the
-       evict_seq a segment was last seen used at (0: not since it was taken back), and fill_seg is the segment the
+       round again later instead of being taken back (hv_jit_evict_next). A moved live segment keeps its epoch: it
+       stays live at the same addresses, and its epoch is bumped when it eventually comes up for eviction. seg_used
+       is the use_clock stamp of when a segment was last run (or finished filling), and fill_seg is the segment the
        writer is filling now: what runs in a segment while it is still being filled is not what keeps it. */
     uint8_t seg_map[HV_JIT_MAX_SEGS];
     uint32_t seg_used[HV_JIT_MAX_SEGS];
+    uint32_t use_clock;
     uint32_t evict_seq;
     uint32_t fill_seg;
     uint64_t evict_moved; /* evictions that took back a colder segment than the oldest (diagnostics) */
@@ -79,9 +80,8 @@ static inline void hv_jit_use(HvJitRegion *region, const uint32_t *p) {
     if (!seg || !p || p < region->base) return;
     uint32_t k = (uint32_t)((size_t)(p - region->base) / seg);
     if (k >= region->nseg || k == __atomic_load_n(&region->fill_seg, __ATOMIC_RELAXED)) return; /* being filled, not kept */
-    uint32_t seq = __atomic_load_n(&region->evict_seq, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&region->seg_used[k], __ATOMIC_RELAXED) != seq)
-        __atomic_store_n(&region->seg_used[k], seq, __ATOMIC_RELAXED);
+    uint32_t stamp = __atomic_add_fetch(&region->use_clock, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&region->seg_used[k], stamp, __ATOMIC_RELAXED);
 }
 /* Back to empty (and the ring, if any, to its first segment). */
 void hv_jit_reset(HvJitRegion *region);

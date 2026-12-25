@@ -5,7 +5,9 @@
 
 #include "machine.h"
 
-/* What a block passes to hv_helper. Lives in the block's literal pool. */
+/* A helper call as hv_helper sees it: decoded from the block's compact 64-bit helper record
+   (low 48 bits: the instruction's guest PC; high 16 bits: op and refill parameters) and the
+   instruction word that follows the call's blr in the block's code. */
 typedef struct HvHelperInfo {
     uint64_t pc;
     uint32_t insn;

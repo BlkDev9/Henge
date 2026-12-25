@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 12u
+#define HV_TRANS_CACHE_VERSION 13u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -72,10 +72,13 @@
    of the boot that wrote it. Version 12 is the bump that follows every pool value carrying what
    kind of value it is (HV_TC_POOL_*: a constant, a guest address built from the block's PC, a
    TLB exec key, a host pointer): a version 11 plan's PLAIN values were moved by their distance
-   from the anchor, which cannot say whether a value is an address at all. hv_translate_emitter_stamp
+   from the anchor, which cannot say whether a value is an address at all. Version 13 is the bump that
+   follows the exit stubs carrying a slot number instead of inline data, and the pool records that
+   pack a guest address into 48 bits with flags, op or refill parameters above it (HV_TC_POOL_PC48):
+   a version 12 plan's stubs and helper records have the old shape and would not run. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-12"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-13"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -100,13 +103,16 @@
    HV_TC_POOL_PLAIN is a constant that never moves (a sysreg value, the commpage offset, the op
    word of a helper info).
    HV_TC_POOL_PC is a guest address the emitter built from the block's own PC -- a branch target,
-   an exit's PC, what an ADR/ADRP or a literal load builds, a helper's PC. It slides with the block:
+   an exit's PC, what an ADR/ADRP or a literal load builds. It slides with the block:
    placement adds the slide the block itself moved (the anchor difference), because it is what the
    same instruction computes at the PC the block is placed at now.
    HV_TC_POOL_EXEC_KEY is hv_exec_key of a target page and its host addend, a tag built for the
    recording run's mapping and TLB slot. It is not an address that slides and is placed as written;
    after a slide its comparison misses (both the tag and the baked slot index are the old ones) and
    the exit takes its slow path, which is right at any slide.
+   HV_TC_POOL_PC48 is a guest address in the low 48 canonical bits with flags, an op word or refill
+   parameters in the top 16 bits (an exit site's data, an xjump site's target, a helper record). Its
+   low 48 bits slide with the block and the top 16 stay as they are.
    The rest are host pointers: the offset is from the RAM region they point into (a block can touch
    another region than the one it was translated from), and placement turns them back into a
    pointer on this run. 1..8 index m->ram[]; 0x80 | index is that region's per-page code map.
@@ -115,6 +121,7 @@
 #define HV_TC_POOL_PLAIN        0u
 #define HV_TC_POOL_PC           0x10u
 #define HV_TC_POOL_EXEC_KEY     0x11u
+#define HV_TC_POOL_PC48         0x12u
 #define HV_TC_POOL_RAM_MASK     0x07u
 #define HV_TC_POOL_RAM_HOST(i)  ((uint8_t)(1u + (i)))
 #define HV_TC_POOL_CODEPAGES(i) ((uint8_t)(0x80u | (i)))

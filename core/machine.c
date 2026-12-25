@@ -601,6 +601,7 @@ static int init_rest(HvMachine *m) {
     m->stop_pc2 = ~0ull;
     m->chain = 1;
     m->slots = calloc(m->max_slots, sizeof *m->slots);
+    m->slot_target = calloc(m->max_slots, sizeof *m->slot_target);
     m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
     m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
     m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
@@ -627,11 +628,10 @@ static int init_rest(HvMachine *m) {
     v = getenv("HV_EVICT_GAP_US");
     m->evict_gap_us = v ? (uint32_t)atoi(v) : 4000;
     /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (1: no ring, a full region drops
-       everything). The default is the ring helper's -- segments of about 64 MiB, the size the 1.5 GB
-       phone path has always run: the work a turn-over does scales with the segment, and macOS 27's
-       desktop fills the whole region in minutes. */
+       everything). The default is the ring helper's -- segments of about 8 MiB, up to 64, so the LRU has fine
+       enough resolution to keep hot code in a small cache and each turn-over stays short. */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit));
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
+    if (!m->slots || !m->slot_target || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
@@ -1201,6 +1201,7 @@ void hv_machine_free(HvMachine *m) {
         }
     }
     free(m->slots);
+    free(m->slot_target);
     free(m->slot_site);
     free(m->slot_stub);
     free(m->slot_cond);
@@ -1593,6 +1594,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset((char *)cpu + a + sizeof cpu->m, 0, b - a - sizeof cpu->m);
     memset((char *)cpu + b + sizeof cpu->pc_state, 0, sizeof *cpu - b - sizeof cpu->pc_state);
     cpu->m = m;
+    cpu->slots_base = (uint64_t)(uintptr_t)m->slots;
+    cpu->targets_base = (uint64_t)(uintptr_t)m->slot_target;
     cpu->index = index;
     cpu->cntvoff = m->cntvoff;
     cpu->pc_state = &m->percpu[index];

@@ -52,7 +52,7 @@ typedef struct {
     uint8_t addr, t, u, bytes;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
-    uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
+    uint32_t rflags;    /* hv_tlb_refill's flags for it (packed into the helper record) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
     uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
@@ -91,8 +91,11 @@ typedef struct {
        values that follow the block's own slide and leave the rest alone. A value's number says
        nothing about that: a guest address can fall inside a host mapping's range, and a constant can
        sit next to a symbol. POD_PC: a guest address computed from the block's PC (ADR/ADRP, a
-       literal load's address, an exit's or call's target, a helper's PC) -- it moves by the slide the
-       block itself moved, because it is what the same instruction computes at the new PC. POD_FIXED:
+       literal load's address, an exit's or call's target) -- it moves by the slide the
+       block itself moved, because it is what the same instruction computes at the new PC. POD_PC48:
+       a compact record whose low 48 bits are a canonical guest address and whose top 16 bits hold
+       flags, an op word or refill parameters (an exit site's or xjump's data, a helper record): its
+       low 48 bits slide and the top 16 stay as written. POD_FIXED:
        a constant that never moves (a sysreg value, the commpage's offset, the op word of a helper
        info). POD_KEY: hv_exec_key of a target page and its host addend, a TLB tag built for the
        recording boot; after a slide the check it feeds misses and the exit takes its slow path.
@@ -132,6 +135,7 @@ typedef struct {
     uint8_t exit_at_cold;
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+    int fallback;                       /* a group's cold fallback copy: memory goes through the helper */
     int replaying;                      /* filling this from a cached plan: placement must not record it again */
     int nocache;                        /* a guest address sits in the words with nothing the cache can slide (see put_xjump) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
@@ -251,7 +255,7 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08; on the lab desktop's benchmark, 2026-11-30, 20-70% slower, one
    JavaScriptCore run 11x). */
-enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST };
+enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST, POD_PC48, POD_HELPER };
 
 static void put_lit_kind(Emit *e, int reg, uint64_t value, uint8_t kind) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
@@ -279,7 +283,7 @@ static void put_lit_key(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg,
    as offsets). Nothing in the emitted code needs to know: the value is the same in this run's words. */
 static void put_lit_ptr(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_HOST); }
 
-/* adr xR, <16-byte HvHelperInfo in the pool> */
+/* adr xR, <pool entry> */
 
 static void put_ool(Emit *e, Ool o) {
     o.at = e->n - 1; /* the branch just emitted */
@@ -299,6 +303,23 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
+/* A per-site one-word value in the literal pool for the shared indirect-branch thunk: low 48 bits
+   the guest PC (canonical guests fit in 48 bits), bits 48..53 the block's flags. The thunk shifts
+   the flags out and sign-extends the PC; the word is POD_PC48 so replay slides only the low 48. */
+static uint32_t put_site_data(Emit *e, uint32_t flags, uint64_t cur_pc) {
+    uint32_t info = e->npool;
+    e->pool[info] = (cur_pc & 0xffffffffffffull) | (uint64_t)(flags & 0x3f) << 48;
+    e->pkind[info] = POD_PC48;
+    e->npool++;
+    return info;
+}
+
+/* adr reg, <pool entry info> */
+static void put_adr_pool(Emit *e, int reg, uint32_t info) {
+    e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
+    put(e, 0x10000000u | (uint32_t)(reg & 31));
+}
+
 static void put_ijc_jump(Emit *e, int check) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
@@ -309,6 +330,7 @@ static void put_ijc_jump(Emit *e, int check) {
         return;
     }
     int p0 = e->in_cold;
+    uint32_t info = put_site_data(e, e->flags, e->cur_pc);
     uint32_t to_exit = 0;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
@@ -333,34 +355,21 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
     link_here(e, to_way1, p0);
-    put(e, LDR_X(7, 6, 16));                                /* way 1's */
-    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
-    uint32_t to_miss = e->n;
-    put(e, CBNZ_X(7));
-    put(e, LDR_X(6, 6, 24));
-    put(e, BR_X(6));
-    patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
-    put(e, LDR_X(7, 28, salt));
-    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
+    /* Cache miss: the shared thunk checks way 1, resolves or exits, and saves
+       guest x30 first. x6 is the set pointer, x15 the tag; x7 is free. */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
-    put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
-    put(e, BLR_X(15));                                      /* the block exists? then the thunk goes there */
-    put(e, e->flags);
-    put(e, STP_X(0, 1, 28, 0));
-    put(e, MOV_X(0, 7));
+    put_adr_pool(e, 30, info);
+    put(e, LDR_X(7, 28, HV_CPU_IJC_THUNK));
+    put(e, BR_X(7));
     if (check) {
-        uint32_t to_common = e->n;
-        put(e, B_OP);
-        link_here(e, to_exit, p0);                          /* exit_req: x15 is the VA */
-        put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
-        patch_branch(&e->w[to_common], (int64_t)e->n - to_common);
+        /* exit_req seen before the lookup: leave at the target VA in x15, in mode 1. */
+        link_here(e, to_exit, p0);
+        put(e, STR_X(30, 28, HV_CPU_X(30)));
+        put_adr_pool(e, 30, info);
+        put(e, 0xd2800026u);                                /* movz x6, #1 */
+        put(e, LDR_X(7, 28, HV_CPU_IJC_THUNK));
+        put(e, BR_X(7));
     }
-    put(e, STR_X(0, 28, HV_CPU_PC));
-    put_lit(e, 1, e->cur_pc);                               /* say where, for --stats */
-    put(e, STR_X(1, 28, HV_CPU_MISS_SITE));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
     if (!p0) cold_off(e);
 }
 
@@ -373,16 +382,14 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         put_ijc_jump(e, 1);
         return;
     }
-    uint32_t data = (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0);
-    if (e->npool + 2 <= MAX_LITS && e->nfix < MAX_LITS) {
-        /* The site's 16 bytes go in the literal pool, with the cold code: the thunk only reads them
-           (flags at [x7], the target at [x7, #8]), so the hot part keeps just the three instructions. */
+    uint64_t data = (target & 0xffffffffffffull) | (uint64_t)(e->flags & 0x3f) << 48 | (uint64_t)(check != 0) << 54;
+    if (e->npool + 1 <= MAX_LITS && e->nfix < MAX_LITS) {
+        /* The site's packed word goes in the literal pool, with the cold code: the thunk only reads
+           it, so the hot part keeps just the three instructions. */
         uint32_t info = e->npool;
         e->pool[info] = data;
-        e->pkind[info] = POD_FIXED;
-        e->pool[info + 1] = target;
-        e->pkind[info + 1] = POD_PC;
-        e->npool += 2;
+        e->pkind[info] = POD_PC48;
+        e->npool++;
         e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
         put(e, 0x10000007u);             /* adr x7, data */
         put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
@@ -393,10 +400,8 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
     put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
     put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
     put(e, BR_X(15));
-    put(e, data);
-    put(e, 0);
-    put(e, (uint32_t)target);
-    put(e, (uint32_t)(target >> 32));
+    put(e, (uint32_t)data);
+    put(e, (uint32_t)(data >> 32));
     /* The target sits in the words, with no pool entry or site the cache could slide: such a block
        is not recorded rather than replayed from another boot with this boot's targets around it. */
     e->nocache = 1;
@@ -508,6 +513,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     uint64_t *slot = &e->m->slots[slot_index];
     *slot = 0;
+    e->m->slot_target[slot_index] = target;
     e->m->slot_site[slot_index] = 0; /* until placed: what it held is a dropped block's */
     e->m->slot_stub[slot_index] = 0;
     e->m->slot_cond[slot_index] = 0;
@@ -557,23 +563,20 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site_direct = !check && !xa;
     }
     if (check) link_here(e, to_exit, p0);
-    /* Use the alignment word, when needed, to give different targets different host
-       branches. Each indirect branch then has fewer destinations to predict. */
-    int pad = !(e->n & 1);
-    put(e, 0x10000007u | (pad ? 4u : 3u) << 5); /* adr x7, data */
+    /* Adr x7 points at the slot number word that follows the br; placement writes the slot there
+       (a slot number means nothing in a cached plan: replay hands the exit a new one). The stub is
+       five words and carries no host address or guest address of its own: the thunk finds the slot
+       and its target VA in the machine's side arrays. The add picks one of the thunk's entries by
+       target, so different targets get different indirect host branches. */
+    put(e, 0x10000007u | 4u << 5); /* adr x7, data */
     put(e, LDR_X(15, 28, HV_CPU_CHAIN_THUNK));
-    if (pad) {
+    {
         uint32_t entry = (uint32_t)((target >> 2) ^ (target >> 6) ^ (target >> 10)) & (HV_CHAIN_ENTRIES - 1);
         uint32_t offset = entry << HV_CHAIN_ENTRY_SHIFT;
         put(e, 0x910001efu | offset << 10); /* add x15, x15, #offset */
     }
     put(e, BR_X(15));
-    /* The slot's address, left for placement (hv_translate_place): it is the one host address in the
-       emitted words that is not in the pool, and the words are what the cache keeps. */
-    put(e, 0);
-    put(e, 0);
-    put(e, (uint32_t)target);
-    put(e, (uint32_t)(target >> 32));
+    put(e, 0); /* slot number: written by placement */
     if (xa) {
         link_here(e, to_miss, p0);
         if (use_xjump()) put_xjump(e, target, 0); /* exit_req was checked above if it had to be */
@@ -586,34 +589,36 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
 }
 
 /* Call hv_helper(cpu, info) and continue unless it leaves. */
-/* Call hv_helper: guest x30 saved, a blr to hv_helper_thunk with x6 = its HvHelperInfo,
-   and x0 reloaded when it comes back. Host x6 and x15 are clobbered. */
+/* Call hv_helper: guest x30 saved, a blr to hv_helper_thunk with x6 = its packed helper record,
+   then the guest instruction word inline (x30 points at it on entry; x0 reloaded on return and
+   the block resumes after it). Host x6 and x15 are clobbered. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
 
 /* A memory slow path whose thunk may refill the TLB and resume at `retry`:
-   the op word carries the refill flags (bits 18..8) and how far back retry is
-   from where the helper would resume (bits 31..19, in words). */
+   the record's refill flag and fields carry hv_tlb_refill's flags (bits 52..57) and how far
+   back retry is from the instruction word after the blr (bits 58..62, in words). */
 static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry) {
     put_helper(e, pc, insn, HV_OP_MEM);
-    uint32_t resume = e->n; /* where BLR returns (thunk already reloads x0) */
+    uint32_t resume = e->n - 1; /* the inline instruction word, where x30 points after the blr */
     uint32_t back = resume - retry;
-    if (back < (1u << 13) && rflags < (1u << 11)) e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)(HV_OP_MEM | rflags << 8 | back << 19) << 32;
+    if (back && back < (1u << 5) && rflags < (1u << 6))
+        e->pool[e->npool - 1] |= UINT64_C(1) << 63 | (uint64_t)rflags << 52 | (uint64_t)back << 58;
 }
 
 /* The return address is where it goes back to, so the thunk's RET goes where the CPU expects
-   and leaves its stack of return addresses as it was. The HvHelperInfo is in the pool. */
+   and leaves its stack of return addresses as it was. The helper record is one compact pool word
+   (low 48 bits: pc, bits 48..51: op); the instruction word follows the blr inline. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     uint32_t info = e->npool;
-    e->pool[info] = pc;
-    e->pkind[info] = POD_PC;           /* the instruction's guest PC: slides with the block */
-    e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
-    e->pkind[info + 1] = POD_FIXED;    /* the instruction and its op: a constant */
-    e->npool += 2;
+    e->pool[info] = (pc & 0xffffffffffffull) | (uint64_t)(op & 0xf) << 48;
+    e->pkind[info] = POD_HELPER;
+    e->npool++;
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
     e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x10000006u); /* adr x6, info */
     put(e, BLR_X(15));
+    put(e, insn);        /* the instruction word, read through x30 and skipped on return */
 }
 
 /* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
@@ -877,7 +882,10 @@ static void put_call(Emit *e, uint64_t ret) {
     put(e, STR_X(6, 7, off & 0xfff));
 }
 
-/* The other half: a return. A miss goes through the indirect-branch cache. */
+/* The other half: a return. A miss goes through the shared indirect-branch thunk in its raw-VA mode:
+   x15 = the target VA, x6 = 0, x30 points at the site's packed {flags, pc} pool word, and guest x30 is
+   saved in HvCpu. This used to inline a second full indirect-branch cache lookup and its miss path in
+   every RET block. */
 static void put_return(Emit *e) {
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
     put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x7, x30, #2, #bits */
@@ -893,8 +901,13 @@ static void put_return(Emit *e) {
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
-    put(e, MOV_X(15, 30));
-    put_ijc_jump(e, 1);
+    uint32_t info = put_site_data(e, e->flags, e->cur_pc);
+    put(e, MOV_X(15, 30));                                                /* target VA */
+    put(e, STR_X(30, 28, HV_CPU_X(30)));                                  /* guest x30 for the thunk */
+    put_adr_pool(e, 30, info);
+    put(e, 0xd2800006u);                                                  /* movz x6, #0: raw-VA mode */
+    put(e, LDR_X(7, 28, HV_CPU_IJC_THUNK));
+    put(e, BR_X(7));
     if (!p0) cold_off(e);
 }
 
@@ -1098,6 +1111,11 @@ static int getenv_live_off(void) {
 }
 
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
+    if (e->fallback) {
+        HvMemOp fop;
+        put_helper(e, pc, insn, hv_mem_decode(insn, &fop) == 0 ? HV_OP_MEM : HV_OP_UNDEF);
+        return;
+    }
     uint32_t mem_live = e->mem_live;
     e->mem_live = 0; /* consumed: translate_excl's own accesses come after it has used x6 and x15 */
     HvMemOp op;
@@ -1256,12 +1274,13 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it, so those and vector forms
        go straight to the helper. RMW forms (atomics, CAS, the CAS behind an exclusive) keep a
        fixed base and access, so a refill retries them like a plain load or store. */
-    int can_refill = !vec_kind && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    int can_refill = !vec_kind && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem &&
+                     (op.bytes & (op.bytes - 1)) == 0;
+    /* hv_tlb_refill's flags: bit 0 write, bits 2..1 the table, bits 5..3 log2(bytes). */
+    uint32_t rflags = can_refill ? (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (uint32_t)__builtin_ctz(op.bytes) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      .addr = (uint8_t)addr,
-                     .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                     .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)(can_refill ? op.bytes : 0),
                      .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
@@ -2199,7 +2218,7 @@ static uint32_t link_site(Emit *e, uint32_t at) {
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
-        int refill = o->kind == OOL_SLOW && o->rflags;
+        int refill = o->kind == OOL_SLOW && o->bytes;
         uint32_t retry = o->retry;
         /* Which part of the out-of-line tail this entry is: --stats says what to attack next. */
         uint32_t before = e->n;
@@ -2360,9 +2379,15 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+/* After the block: each live group's plain copy. Returns -1 if they do not fit.
+   The copy is only entered when the group's whole-range TLB check missed (a page boundary, fault, or
+   cross-page access), so its memory instructions call the helper directly instead of carrying another
+   full inline TLB check and its out-of-line slow path: that made every grouped access cost a second
+   copy of its fast and slow translation, about 1.6 words per guest instruction on dyld. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
+    uint32_t gstart = e->n;
     e->nogroup = 1;
+    e->fallback = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
         Group *g = &e->grp[k];
         if (!g->live || g->first >= ntrans) continue;
@@ -2379,6 +2404,8 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         put(e, B_OP);
         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
     }
+    e->fallback = 0;
+    if (e->m->stats_interval) e->m->stats.words_ool_kind[4] += e->n - gstart;
     return 0;
 }
 
@@ -2420,6 +2447,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->cpu = b->maker && b->maker <= HV_MAX_CPUS ? m->cpus[b->maker - 1] : NULL;
     e->nogroup = nogroup;
+    e->fallback = 0;
     e->u_live = e->u_prev = 0;
     e->copy_live = 0;
     e->ask_fall = e->ask_taken = e->exit_at = 0;
@@ -2583,8 +2611,8 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
        verified handler site, decided per boot from the guest's code and policy) chose it, and a
        replay does not ask again. */
-    for (uint32_t k = 0; k + 1 < e->npool; k++)
-        if ((e->pool[k + 1] >> 32) == HV_OP_COMPAT) return;
+    for (uint32_t k = 0; k < e->npool; k++)
+        if (e->pkind[k] == POD_HELPER && ((e->pool[k] >> 48) & 0xfu) == HV_OP_COMPAT) return;
     uint8_t kinds[HV_TRANS_CACHE_MAX_POOL];
     uint64_t values[HV_TRANS_CACHE_MAX_POOL];
     for (uint32_t k = 0; k < e->npool; k++) {
@@ -2618,6 +2646,11 @@ static void record_plan(HvMachine *m, HvBlock *b) {
             /* An address computed from the block's own PC: it slides with the block (use_plan). */
             kind = HV_TC_POOL_PC;
             break;
+        case POD_PC48:
+        case POD_HELPER:
+            /* A packed record with a canonical guest address in its low 48 bits: only those move. */
+            kind = HV_TC_POOL_PC48;
+            break;
         case POD_KEY:
             /* A TLB exec tag of a guest page and the recording run's host mapping: not an address that
                slides. On replay the check it feeds misses and the exit takes its slow path. */
@@ -2644,11 +2677,11 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     else hv_trans_cache_add_plan(c, &entry, &p);
 }
 
-/* Where an exit stub keeps the two things hv_chain_thunk reads through x7: the address of the slot
-   it chains with, and the target's guest VA. put_branch_exit gives the adr an alignment word when
-   the stub started on an even word, so the data is the third or fourth word along. */
+/* Where a chainable exit's stub keeps the 32-bit slot number placement writes into it:
+   after the stub's adr, ldr, add and br. The stub's target VA is in m->slot_target, which
+   placement fills too. */
 static uint32_t *stub_data(Emit *e, uint32_t stub, int cold) {
-    return (cold ? e->cold : e->hot) + stub + 3u + ((stub & 1u) ? 0u : 1u);
+    return (cold ? e->cold : e->hot) + stub + 4u;
 }
 
 int hv_translate_place(HvMachine *m, HvBlock *b) {
@@ -2733,21 +2766,16 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             e->site[k].patched = 1;
         if (m->stats_interval) m->stats.chained_early++;
     }
-    /* The slot each stub chains through, which the emitter left zero: a host address cannot be in
-       what the cache keeps, and a replayed block is placed with a slot replay took for it, not the
-       one its plan was recorded with. Written into the copy that is about to go to the JIT.
-       The stub's own data also keeps the target's guest VA, which hv_chain_thunk hands the
-       dispatcher at [x7, #8] when the slot is not chained: that is a guest address, and a plan from
-       another boot carries the recording boot's. site.target is this boot's (use_plan moved it by
-       the slide), so it is written back here -- it is what the emitter wrote for a fresh block, and
-       for a replayed one it is the slid address the thunk must leave with. */
+    /* The slot number each stub carries, which the emitter left zero: a slot number means nothing
+       across boots, and a replayed block is placed with a slot replay took for it, not the one its
+       plan was recorded with. Written into the copy that is about to go to the JIT, with the slot's
+       target guest VA in the side array the chain thunk reads it from. site.target is this boot's
+       (use_plan moved it by the slide), so the thunk leaves with the right address for a replayed
+       block too. */
     for (uint32_t k = 0; k < e->nsite; k++) {
-        uint32_t *w = stub_data(e, e->site[k].stub, e->site[k].stub_cold);
-        uint64_t at = (uint64_t)(uintptr_t)&m->slots[e->site[k].slot];
-        w[0] = (uint32_t)at;
-        w[1] = (uint32_t)(at >> 32);
-        w[2] = (uint32_t)e->site[k].target;
-        w[3] = (uint32_t)(e->site[k].target >> 32);
+        uint32_t idx = e->site[k].slot;
+        *stub_data(e, e->site[k].stub, e->site[k].stub_cold) = idx;
+        m->slot_target[idx] = e->site[k].target;
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
@@ -2774,6 +2802,7 @@ void hv_translate_discard_slots(HvMachine *m) {
     for (uint32_t k = 0; k < e->nsite; k++) {
         uint32_t idx = e->site[k].slot;
         m->slots[idx] = 0;
+        m->slot_target[idx] = 0;
         m->slot_site[idx] = 0;
         m->slot_stub[idx] = 0;
         m->slot_cond[idx] = 0;
@@ -2877,6 +2906,11 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
             e->pool[k] = p->pool[k] + slide;
             continue;
         }
+        if (kind == HV_TC_POOL_PC48) {
+            uint64_t v = p->pool[k];
+            e->pool[k] = (v & ~0xffffffffffffull) | ((v + slide) & 0xffffffffffffull);
+            continue;
+        }
         uint32_t region = (kind & 0x80u) ? (uint32_t)(kind & HV_TC_POOL_RAM_MASK) : (uint32_t)(kind - 1u);
         if (region >= (uint32_t)m->nram) return 1;
         const HvRam *r = &m->ram[region];
@@ -2938,7 +2972,7 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
     for (uint32_t k = 0; k < e->nsite; k++) {
         const HvTransCacheSite *s = &e->site[k];
         uint32_t code_words = s->cold ? e->pool_at : e->nhot, stub_words = s->stub_cold ? e->pool_at : e->nhot;
-        int bad = s->at >= code_words || s->stub >= stub_words || (s->has_cond && s->cond_at >= e->nhot);
+        int bad = s->at >= code_words || s->stub + 5u > stub_words || (s->has_cond && s->cond_at >= e->nhot);
         uint32_t word = bad ? 0 : (s->cold ? e->cold : e->hot)[s->at], cond = bad ? 0 : s->has_cond ? e->hot[s->cond_at] : 0;
         uint32_t cand = cond;
         if (!bad) bad = !hv_site_is_branch(&word);
@@ -3060,6 +3094,7 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
            ring has since refilled, so a chain() that found this slot empty meanwhile would rewrite a word of
            whatever block sits there now. */
         m->slots[slot] = 0;
+        m->slot_target[slot] = 0;
         m->slot_site[slot] = 0;
         m->slot_stub[slot] = 0;
         m->slot_cond[slot] = 0;

@@ -147,7 +147,11 @@ typedef struct HvCpu {
     uint64_t cntv_ctl;       /* 0x580: generic timer registers read inline at EL1 (translate.c) */
     uint64_t cntp_ctl;       /* 0x588 */
     uint64_t cntp_cval;      /* 0x590 */
-    uint64_t cnt_pad[(0x600 - 0x598) / 8]; /* 0x598..0x5ff: to tlb's 128-byte alignment */
+    /* Where the machine keeps its exit slots and their target guest VAs: chain stubs carry a 32-bit
+       slot number and hv_chain_thunk resolves both through these (host/enter.S addresses them). */
+    uint64_t slots_base;     /* 0x598: m->slots */
+    uint64_t targets_base;   /* 0x5a0: m->slot_target */
+    uint64_t cnt_pad[(0x600 - 0x5a8) / 8]; /* 0x5a8..0x5ff: to tlb's 128-byte alignment */
     /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -293,6 +297,8 @@ typedef struct HvCpu {
 #define HV_CPU_MPIDR       0x570
 #define HV_CPU_CNTV_CVAL   0x578
 #define HV_CPU_CNTV_CTL    0x580
+#define HV_CPU_SLOTS_BASE   0x598
+#define HV_CPU_TARGETS_BASE 0x5a0
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
@@ -335,6 +341,8 @@ _Static_assert(offsetof(HvCpu, cntp_ctl) == HV_CPU_CNTP_CTL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntp_cval) == HV_CPU_CNTP_CVAL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slots_base) == HV_CPU_SLOTS_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, targets_base) == HV_CPU_TARGETS_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");

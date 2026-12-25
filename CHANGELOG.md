@@ -6,14 +6,61 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The Details page's backdrop is the Mac's own frame again, captured and kept current
-- The backdrop went back to the live session through a thin material, and read black: the
-  engine's layer is Metal, and Metal drops out of a material's sampling exactly as it
-  dropped out of `blur` — only the cards on top were sampled, and the edge's material was
-  the one place a blur was alive. The backdrop is the Mac's captured frame again
-  (`ios/Henge/SessionView.swift`): read off the main thread as the shutdown's capture is,
-  blurred by the 40 the status screens' backdrop has, and captured again every two
-  seconds while the page is up, so the blur follows the Mac.
+### Exit stubs carry a slot number, and the target lives in a side array
+- A chainable exit's cold stub was seven or eight words: `adr x7, data`, the chain thunk load, an
+  optional predictor offset, `br x15`, and four inline data words holding the host address of the
+  slot and the target guest VA. The stub is now five words — the same three setup instructions and
+  one `br`, plus a single 32-bit slot number that placement writes there (as it wrote the slot
+  address before) — and `hv_chain_thunk` (`host/enter.S`) resolves the slot pointer and the target
+  guest VA from the machine's `m->slots` and a new per-slot `m->slot_target` array (`HvMachine`,
+  `core/machine.h`, `core/machine.c`; calloc'd with the other slot arrays, so pages cost only for
+  slots used). The stub no longer holds host or guest addresses, so a plan
+  from the translation cache needs only its slot number filled in. `slot_target` is written by
+  `put_branch_exit` and by `hv_translate_place` (which also writes the slot number and the slid
+  target of a replayed plan), and cleared with the slot when a translation is discarded or a slot
+  is handed out again. The thunk still tests `exit_req` before following a chained slot, sets
+  `last_stub` on a miss, and keeps the predictor offset in the stub; `test_chain_stubs` passes.
+- `put_branch_exit` (`core/translate.c`) no longer needs the alignment word or the four-word data
+  block, and its stub stays five words whether or not the predictor offset is emitted.
+- `HvCpu` gains two fixed-layout pointers (`slots_base`, `targets_base` at 0x598 and 0x5a0, carved
+  from `cnt_pad`) set by `hv_cpu_reset_index`, so the thunk needs one load for each array.
+
+### Exit and helper pool records pack a 48-bit guest address into one pool entry
+- Exit site data (`put_site_data`: the indirect-branch and return miss sites) was two pool entries,
+  `{flags, pc}`, and an xjump site was two entries, `{flags|check, target}`. Both are now one
+  64-bit entry: the canonical guest address (HengeVM guests are 48-bit canonical) in the low 48
+  bits and flags/check in the top 16 (`POD_PC48`, `HV_TC_POOL_PC48`); `hv_ijc_thunk`,
+  `hv_xjump_thunk`, `hv_ijc_resolve` callers and the translator shift/sign-extend them. On a
+  trans-cache replay only the low 48 bits slide (`use_plan`), leaving the flags as written.
+  `put_xjump`'s inline fallback stores the same packed word.
+- `HvHelperInfo` is no longer 16 bytes in the pool. `put_helper` writes one compact 64-bit record
+  (low 48 bits: instruction guest PC; bits 48..51: the helper op) and places the guest
+  instruction word inline right after the `blr`; `hv_helper_entry` reads that word through x30,
+  passes it to `hv_helper(cpu, record, insn)` (new signature in `core/dispatch.c`), and returns
+  past it. A TLB-refill slow path sets bit 63 of the record with compressed flags in bits 52..57
+  (`hv_tlb_refill`'s flags are bit 0 write, bits 2..1 table, bits 5..3 log2(bytes)) and the retry
+  distance in bits 58..62; `hv_helper_thunk` tests bit 63 without touching NZCV, extracts the
+  fields and resumes at the inline word minus that distance. `put_helper_refill` leaves the record
+  plain when the distance or flags do not fit.
+- The translation-cache format is now version 13 (`henge-trans-13`) for the new stub/record shapes;
+  `record_plan` avoids caching plans with the compatibility helper by its new `POD_HELPER` kind.
+- Measured with `build/density` (`HV_SUPERBLOCKS=1 HV_GROUPS=1`): `/usr/lib/dyld` 9.78 → 8.81
+  words per guest instruction (pool 1.93 → 1.10, exit stubs 0.74 → 0.53), `/bin/ls` 9.82 → 8.79,
+  `/bin/zsh` 10.32 → 9.26; the same build is 28% below the pre-compaction 12.24 on dyld.
+  Verified on the build Mac: `test_jit`, `test_mem`, `test_mmu`, `test_trans_cache`,
+  `test_devices`, `test_exc`, `test_bench`, `test_jit_region`, `test_operands`, `test_classify` all
+  pass, including `test_jit`/`test_mem` under `HV_K2=1`, `HV_NO_RAS=1`, `HV_SUPERBLOCKS=1` and
+  `HV_GROUPS=1`. Not booted in a macOS guest yet.
+
+### The Details page's backdrop is two materials again, with no saved picture in it, and its edge is the wash
+- The saved preview is out of the backdrop for good: the home hero's picture is not the
+  running Mac's look, and where the materials have nothing to sample the page starts out
+  black. The backdrop is two materials over the live session under the wash
+  (`ios/Henge/SessionView.swift`) — the second material back, for the depth of blur the
+  page reads through.
+- The page's top edge is the wash gradient again, in the wash's own depths
+  (`ios/Henge/Theme.swift`): the material edge tried for it read as white over the dark
+  backdrop, where the tint gradient follows the page's tone.
 
 ### The home page's first frames sit where they belong, through the JIT screen and all
 - The home page's top spacing hung on a measured inset that started at zero and only
@@ -172,6 +219,46 @@ Every change keeps its original author in the git history.
   ring evictions with moved segments), `build/test_mem`, `build/test_mmu`, `build/test_trans_cache`,
   `build/test_devices` all pass. Not booted in a guest: the next 1 GB macOS 27 run's `moved` count and
   eviction/drop rates are the measurement.
+
+### Indirect-branch and return miss tails are one shared thunk
+- Every unresolved BR/BLR/RET block carried its own full indirect-branch cache lookup and dispatcher-exit
+  tail in the JIT region, and every RET miss inlined that lookup a second time inside its return-table miss
+  stub. These tails (about 1.7 words per guest instruction in the old density figures) now call the shared
+  `hv_ijc_thunk` in `host/enter.S`, which checks way 1, calls `hv_ijc_resolve` and either jumps to the target
+  block or exits to the dispatcher with the target VA and miss site. Each site keeps only a compact
+  data-and-jump stub (4 words for an indirect miss; 6 for the exit_req path and raw-VA returns), with
+  `{flags, pc}` in the existing literal pool (POD_PC slides on replay).
+- `put_return`'s miss path enters the same thunk in raw-VA mode instead of emitting `put_ijc_jump` inline;
+  the old thunk's "return after flags" contract is gone. The thunk uses no flag-setting instruction before
+  saving guest NZCV, so the guest flags carried across a branch stay intact.
+- Measured with `build/density` (`HV_SUPERBLOCKS=1 HV_GROUPS=1`): `/usr/lib/dyld` 10.34 → 9.78 words per
+  guest instruction (and 12.24 before the group-copy compaction, 20.1% below the original), `/bin/ls`
+  10.11 → 9.82, `/bin/zsh` 10.60 → 10.32. `test_jit` passes also under `HV_K2=1` and `HV_NO_RAS=1`.
+
+### Grouped accesses' fallback copies use the memory helper instead of duplicating every slow path
+- Each grouped access range emitted a plain fallback copy with another full inline TLB check and its own
+  out-of-line refill/fault path for every load and store in the range. The copy only runs when the group's
+  whole-range TLB check missed (page boundary, fault, cross-page access), so its memory instructions now
+  call `hv_mem_emulate` directly through `put_helper`. On `/usr/lib/dyld` with superblocks and groups on,
+  group copies shrink from 1.62 to 0.69 words per guest instruction and total emitted code from 12.24 to
+  10.34 words per instruction (15.5% smaller); `/bin/ls` goes from 10.99 to 10.11, `/bin/zsh` to 10.60.
+
+### The JIT ring uses 8 MiB segments (up to 64), so a 512 MB cache can keep its hot set
+- The ring's default was 64 MiB segments (8 segments for a 512 MB region, 16 for 1 GB, capped at 64). The LRU can
+  only evict a whole segment, so with a small cache hot kernel blocks and cold blocks shared the same 64 MiB
+  eviction buckets: a 512 MB run dropped 3M blocks in 160 s and spent most of its time re-translating.
+- `hv_jit_default_segs` now targets 8 MiB segments, floored at 8 and capped at the ring's 64 slots: 512 MB gets
+  64 segments, 1 GB gets 64 × 16 MiB, 1.8 GB gets 64 × ~28 MiB. Each turn-over is smaller and the LRU decides
+  at 8 MiB granularity instead of 64 MiB.
+- Moving a live hot segment to another slot no longer bumps its epoch. The segment stays live at the same
+  addresses, so CPUs' cached 1 MB chunks remain valid; its epoch is bumped when the ring actually reaches it
+  for eviction. This stops a moved segment from abandoning partially used chunks and losing capacity.
+- The ring's use marks are real recency stamps now (`HvJitRegion.use_clock`), not one-per-eviction generation
+  bits. With 64 segments a single eviction interval could touch every kept segment and make them all tie, so
+  the LRU fell back to FIFO; now the least recently used segment is chosen by actual order. A segment that
+  finishes filling is stamped recent as well, so newly translated code isn't evicted on its first turn.
+- Verified on the build Mac: `test_jit_region`, `test_jit` (12 programs × 2 seeds), `test_mem`, `test_mmu`,
+  `test_trans_cache`, `test_devices` all pass.
 
 ### The translation arena keeps 1.5 GB while the JIT code cache starts at 1 GB
 - The default code cache (`JITBootstrap.defaultCodeCacheMB`) is 1 GB now, where the memory limit

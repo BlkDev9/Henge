@@ -1448,16 +1448,8 @@ struct DeskPageEdge: View {
     /// Whether the page's title has pinned, read by the page from its own title's report.
     let pinned: Bool
     /// The colour the edge dissolves the content into: the page's own on the pushed
-    /// pages. A page whose background is not a flat colour passes `material` instead and
-    /// leaves the tint alone.
+    /// pages, the session's Details' wash.
     var tint: Color = Desk.page
-    /// The edge is the system's material fading with the same ramp, not a tint gradient:
-    /// for a page whose background is a material over what is behind it (the session's
-    /// Details, over the live Mac), where a tint gradient stacked a black band over the
-    /// page's own look. At its top the material blurs what is behind — the backdrop, the
-    /// wash included — so the edge reads as the page's background there, and it fades
-    /// into it below.
-    var material = false
     /// Where the pinned title sits in this overlay's own space, from its top: the overlay
     /// hangs on the page's scroll view, and a page whose scroll view starts under a bar
     /// pins just under that bar — its top — while a barless page pins on its own line,
@@ -1473,29 +1465,13 @@ struct DeskPageEdge: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if material {
-                Rectangle()
-                    .fill(.thinMaterial)
-                    .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-                    .frame(maxWidth: .infinity)
-                    .mask(alignment: .top) {
-                        LinearGradient(stops: [
-                            .init(color: .white, location: 0),
-                            .init(color: .white.opacity(0), location: 1),
-                        ], startPoint: .top, endPoint: .bottom)
-                        .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-                        .frame(maxWidth: .infinity)
-                    }
-                    .ignoresSafeArea(edges: .top)
-            } else {
-                LinearGradient(stops: [
-                    .init(color: tint.opacity(0.96), location: 0),
-                    .init(color: tint.opacity(0), location: 1),
-                ], startPoint: .top, endPoint: .bottom)
-                .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-                .frame(maxWidth: .infinity)
-                .ignoresSafeArea(edges: .top)
-            }
+            LinearGradient(stops: [
+                .init(color: tint.opacity(0.96), location: 0),
+                .init(color: tint.opacity(0), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+            .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
+            .frame(maxWidth: .infinity)
+            .ignoresSafeArea(edges: .top)
             GeometryReader { geo in
                 let column = min(geo.size.width, 680)
                 let leading = (geo.size.width - column) / 2 + 24

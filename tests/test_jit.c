@@ -479,9 +479,9 @@ static int test_cross_slide_replay(void) {
 
 /* The ring takes back the least recently used segment kept, not the oldest outright: what the guest has run
    since a segment was filled stays (the segment taken back trades slots with the oldest), and the writer
-   fills the cold one. All used alike (or never), the oldest is taken back as before. The live segment moved
-   keeps its use mark and has its epoch bumped too, so a CPU's cached chunk in it lets go before the ring can
-   hand its bytes to the writer. */
+   fills the cold one. All used alike (or never), the oldest is taken back as before. A live segment merely
+   moved to another slot keeps its epoch: it is still live, so cached chunks in it stay valid until it is
+   actually taken back later. */
 static int test_evict_uses(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 4u << 20)) return 1;
@@ -507,10 +507,10 @@ static int test_evict_uses(void) {
         /* The fourth (cold) was taken back in the third's place: the hot third stays, at the fourth's slot, and
            the writer is handed the fourth's memory for the third slot. */
         bad |= m.jit.seg_map[2] != 3 || m.jit.seg_map[3] != 2;
-        /* Both swapped segments' epochs moved, so a CPU's cached chunk in the moved live third lets go too. The
-           untouched second segment keeps its epoch. */
-        bad |= m.jit.seg_epoch[3] == m.jit.seg_epoch[1] || m.jit.seg_epoch[2] == m.jit.seg_epoch[1];
-        bad |= m.jit.seg_used[2] == 0 || m.jit.seg_used[3] != m.jit.evict_seq;
+        /* The moved live third segment keeps its epoch (cached chunks in it stay valid); the evicted fourth's
+           moves. The untouched second segment keeps its epoch. */
+        bad |= m.jit.seg_epoch[3] == m.jit.seg_epoch[1] || m.jit.seg_epoch[2] != m.jit.seg_epoch[1];
+        bad |= m.jit.seg_used[2] == 0 || m.jit.seg_used[3] <= m.jit.seg_used[2];
         m.jit.used = 2 * seg;
         m.jit.end = 3 * seg;
         uint32_t *p = hv_jit_reserve(&m.jit, 2);
@@ -521,7 +521,7 @@ static int test_evict_uses(void) {
         hv_jit_use(&m.jit, m.jit.base + 3 * seg + 8);
         bad |= m.jit.seg_used[3] != 0;
         hv_jit_use(&m.jit, m.jit.base + 0);
-        bad |= m.jit.seg_used[0] != m.jit.evict_seq;
+        bad |= m.jit.seg_used[0] != m.jit.use_clock;
         hv_jit_reset(&m.jit);
         for (uint32_t k = 0; k < 4; k++) bad |= m.jit.seg_map[k] != k;
         bad |= m.jit.used != 0 || m.jit.end != 4 * seg;
@@ -551,6 +551,7 @@ static int test_evict_skips_spares(void) {
         m.jit.seg_used[2] = 0;
         m.jit.seg_used[0] = 1;
         m.jit.evict_seq = 1;
+        m.jit.use_clock = 10;
         uint32_t taken = hv_jit_evict_next(&m.jit);
         if (taken != 3 || m.jit.seg_map[3] != 3 || m.jit.evict_moved != 0) {
             printf("  evict_spares: taken %u, map %u %u %u %u, moved %llu\n", taken, m.jit.seg_map[0],
@@ -558,7 +559,7 @@ static int test_evict_skips_spares(void) {
             bad = 1;
         }
         /* With kept slot 0 colder than the oldest, it is moved to slot 3; neither the spare nor the current
-           slot moves, and both swapped epochs bump while the spare and current ones do not. */
+           slot moves, the evicted slot 0's epoch bumps, the moved live slot 3's stays, and spare/current stay. */
         m.jit.seg_map[3] = 3;
         m.jit.seg_map[0] = 0;
         m.jit.seg_map[1] = 1;
@@ -570,7 +571,7 @@ static int test_evict_skips_spares(void) {
         taken = hv_jit_evict_next(&m.jit);
         bad |= taken != 0 || m.jit.seg_map[3] != 0 || m.jit.seg_map[0] != 3 || m.jit.evict_moved != 1;
         bad |= m.jit.seg_map[1] != 1 || m.jit.seg_map[2] != 2;
-        bad |= m.jit.seg_epoch[0] == ep[0] || m.jit.seg_epoch[3] == ep[3];
+        bad |= m.jit.seg_epoch[0] == ep[0] || m.jit.seg_epoch[3] != ep[3];
         bad |= m.jit.seg_epoch[1] != ep[1] || m.jit.seg_epoch[2] != ep[2];
         hv_jit_reset(&m.jit);
     }

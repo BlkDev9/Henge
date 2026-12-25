@@ -173,9 +173,18 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
         if (to + words > region->end) return NULL; /* full: the eviction in flight makes room (hv_jit_evict_done) */
     } while (!__atomic_compare_exchange_n(&region->used, &at, to + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     /* The ring slot this reservation is in holds the segment it is written to: the slot the writer is filling
-       now (what runs in it while it fills is not what keeps it), and the address the slot names. */
+       now (what runs in it while it fills is not what keeps it), and the address the slot names. A segment that
+       has just been filled is stamped recent, so newly translated code gets a full lap before LRU considers it
+       cold; until now it was still carrying the old order. */
     uint32_t phys = region->seg_map[(to / seg) % region->nseg];
-    __atomic_store_n(&region->fill_seg, phys, __ATOMIC_RELAXED);
+    uint32_t old = __atomic_load_n(&region->fill_seg, __ATOMIC_RELAXED);
+    if (old != phys) {
+        if (old < region->nseg) {
+            uint32_t stamp = __atomic_add_fetch(&region->use_clock, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&region->seg_used[old], stamp, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&region->fill_seg, phys, __ATOMIC_RELAXED);
+    }
     return region->base + (size_t)phys * seg + (to % seg);
 }
 
@@ -189,6 +198,7 @@ void hv_jit_reset(HvJitRegion *region) {
         region->seg_map[k] = (uint8_t)k;
         region->seg_used[k] = 0;
     }
+    region->use_clock = 0;
     region->evict_seq = 0;
     region->fill_seg = 0;
 }
@@ -202,17 +212,15 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
     hv_jit_reset(region);
 }
 
-/* The segment count a region gets when the knob does not say: segments of about 64 MiB, the size the
-   1.5 GiB phone path has always run and its 2026-12-05 logs measured (~400 ms of work a turn-over,
-   the writer room again as soon as one segment is taken back). The work a turn-over does -- the scan's
-   site reads, the unchains, the slice stops, and every one of them a stop for all the CPUs -- scales
-   with the segment, so a big segment is a long stop: macOS 27's desktop fills the whole region in
-   minutes, and the 8 segments a 1843 MB region used to get (the 24-segment case fired only at exactly
-   1536 MB) made every turn-over about 1.8 s of hurried stops -- 15 of them, 26.8 s, in the 2026-12-24
-   log, with the guest's display swaps down at 1-14 a 10 s. At least 8, so a small cache keeps a few. */
+/* The segment count a region gets when the knob does not say: segments of about 8 MiB, capped at the ring's
+   64 slots and floored at 8 for small test regions. The ring's LRU keeps what the guest ran and takes back the
+   coldest segment; with 64 MiB segments a 512 MiB cache had only 8 candidates, so hot and cold blocks shared
+   the same coarse eviction unit and thrashing could not be avoided. Smaller segments give the LRU fine enough
+   resolution to keep the hot set while evicting cold code; the per-eviction scan overhead is small and the
+   sliced unchain/stop work scales with the segment, so shorter stops are an added benefit. */
 uint32_t hv_jit_default_segs(const HvJitRegion *region) {
     uint64_t mb = (uint64_t)region_cap(region) * sizeof(uint32_t) >> 20;
-    uint32_t nseg = (uint32_t)(mb / 64);
+    uint32_t nseg = (uint32_t)(mb / 8);
     if (nseg < 8) nseg = 8;
     if (nseg > HV_JIT_MAX_SEGS) nseg = HV_JIT_MAX_SEGS;
     return nseg;
@@ -248,12 +256,11 @@ uint32_t hv_jit_evict_next(HvJitRegion *region) {
         region->seg_map[slot] = (uint8_t)k;
         region->seg_map[best_slot] = (uint8_t)p;
         region->evict_moved++;
-        /* The live segment p moved to another slot, so a CPU holding a cached chunk in it must let go before the
-           ring can come round to p and hand its bytes to the writer: bumping only k's epoch left that CPU writing
-           into p after separation; bump p's as well. Its seg_used stays: p was kept because it is hot. */
-        region->seg_epoch[p]++;
+        /* p stays live at the same addresses; a CPU's cached chunk in it is still valid because the ring cannot
+           reach p's new slot until p comes up for eviction there and its epoch is bumped then. */
     }
-    __atomic_store_n(&region->seg_used[k], region->evict_seq, __ATOMIC_RELAXED); /* starts over: nothing has run in it yet */
+    uint32_t stamp = __atomic_add_fetch(&region->use_clock, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&region->seg_used[k], stamp, __ATOMIC_RELAXED); /* starts over; stamped again when filled */
     region->seg_epoch[k]++; /* space reserved in it before this is gone */
     return k;
 }
