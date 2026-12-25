@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar decodes its frames off the main thread, and swaps them without motion
+- The lagging Touch Bar was not animating between frames — its picture always swapped plain —
+  but every frame was taken on the main actor: the bytes copied, a helper JPEG decoded and the
+  panel's pixels prepared for display synchronously before publishing, while a 100 ms poll ran
+  beside the frame sink. Frames are now decoded off the main actor (newest pending wins, one
+  decode at a time), the byte buffer is taken without a second copy, and the strip's image
+  carries a no-animation transaction so a frame landing during the session's chrome animations
+  never fades or moves (`ios/Henge/TouchBar.swift`).
+
 ### The Touch Bar's esc key is as tall as the strip beside it, with the glass's corner radius
 - The esc key was drawn at the glass picture's height without the popup's padding, so it
   sat shorter than the Touch Bar next to it. It is now as tall as the glass popup itself and

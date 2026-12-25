@@ -47,6 +47,11 @@ import UIKit
     /// The last frame taken, so the same strip arriving again is not decoded, published or
     /// redrawn: most polls find nothing new at all.
     private var last: Data?
+    /// A frame is being decoded off the main actor: a frame that arrives meanwhile is
+    /// kept as the newest pending one (latest wins), so the main thread never waits on a
+    /// JPEG or pixel decode for the bar.
+    private var decoding = false
+    private var pending: (data: Data, width: Int, height: Int, fmt: Int32)?
     /// Whether the waiting strip has had its say this boot (once only): it is set when its
     /// five seconds are over and it has closed, never as it appears — the popup is drawn
     /// again while the notice is up (the keyboard's own inset as it rises, the loupe's
@@ -84,6 +89,8 @@ import UIKit
             strip = nil
             ready = false
             last = nil
+            pending = nil
+            decoding = false
             helper = .unknown
         }
     }
@@ -121,16 +128,62 @@ import UIKit
         var w: Int32 = 0, h: Int32 = 0
         var fmt: Int32 = 0
         guard let p = henge_share_take_touchbar_frame(&n, &w, &h, &fmt) else { return }
-        let data = Data(bytes: p, count: n)
-        free(p)
+        // The bytes are borrowed from the store's copy and owned from here: no second
+        // copy is made on the main thread.
+        let data = Data(bytesNoCopy: p, count: n, deallocator: .free)
         guard data != last else { return }
-        // fmt 0 is the helper's JPEG; fmt 1 is the emulated panel's BGR888 rows, so
-        // TouchBarServer's own drawing of the strip shows without an encoder between.
+        last = data
+        if decoding {
+            pending = (data, Int(w), Int(h), fmt)
+            return
+        }
+        decode(data: data, width: Int(w), height: Int(h), fmt: fmt)
+    }
+
+    /// Decodes one frame off the main actor, then hands the picture back to publish.
+    private func decode(data: Data, width: Int, height: Int, fmt: Int32) {
+        decoding = true
+        Task { [weak self] in
+            let image = await Task.detached(priority: .userInitiated) {
+                Self.picture(from: data, width: width, height: height, fmt: fmt)
+            }.value
+            self?.finishDecode(image: image, width: width, height: height)
+        }
+    }
+
+    /// The decoded strip goes up on the main actor; a newer frame that arrived during
+    /// the decode is taken next, so the bar always ends on the latest picture.
+    private func finishDecode(image: UIImage?, width: Int, height: Int) {
+        decoding = false
+        guard wanted else {
+            pending = nil
+            return
+        }
+        if let image {
+            let strip = Strip(image: image, width: width, height: height)
+            lastStrip = strip
+            if self.strip == nil { // the log's one line that says the device did receive a strip
+                HengeLog.log("touchbar", "first strip \(width)x\(height), ready")
+            }
+            self.strip = strip
+            ready = true
+        }
+        if let next = pending {
+            pending = nil
+            decode(data: next.data, width: next.width, height: next.height, fmt: next.fmt)
+        }
+    }
+
+    /// The frame as a display-ready picture: fmt 0 is the helper's JPEG; fmt 1 is the
+    /// emulated panel's BGR888 rows, so TouchBarServer's own drawing of the strip shows
+    /// without an encoder between. Decoded before it is published, so a strip that
+    /// decodes on the draw never shows the popup's black a beat before its picture.
+    private nonisolated static func picture(from data: Data, width: Int, height: Int, fmt: Int32) -> UIImage? {
         let image: UIImage?
-        if fmt == 1, w > 0, h > 0, data.count == Int(w) * Int(h) * 3,
+        if fmt == 1, width > 0, height > 0, data.count == width * height * 3,
            let provider = CGDataProvider(data: data as CFData),
-           let cg = CGImage(width: Int(w), height: Int(h), bitsPerComponent: 8, bitsPerPixel: 24,
-                            bytesPerRow: Int(w) * 3, space: CGColorSpaceCreateDeviceRGB(),
+           let cg = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 24,
+                            bytesPerRow: width * 3, space: CGColorSpaceCreateDeviceRGB(),
                             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                             provider: provider, decode: nil, shouldInterpolate: false,
                             intent: .defaultIntent) {
@@ -138,18 +191,8 @@ import UIKit
         } else {
             image = UIImage(data: data)
         }
-        guard let image else { return }
-        last = data
-        // Decoded before it is published: a strip that decodes on the draw shows the
-        // popup's black a beat before its picture, which read as the padding arriving
-        // with a different timing than the bar.
-        let strip = Strip(image: image.preparingForDisplay() ?? image, width: Int(w), height: Int(h))
-        lastStrip = strip
-        if self.strip == nil { // the log's one line that says the device did receive a strip
-            HengeLog.log("touchbar", "first strip \(w)x\(h), \(n) bytes")
-        }
-        self.strip = strip
-        ready = true
+        guard let image else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 
     /// Which Guest Tools the Mac has, from the version its requests carry: a helper heard from
@@ -275,6 +318,9 @@ struct TouchBarStrip: View {
                 Image(uiImage: strip.image)
                     .resizable()
                     .interpolation(.high)
+                    // A new frame swaps the picture in place: no transition is ever applied
+                    // to it, even when it lands while the session's chrome is animating.
+                    .transaction { $0.animation = nil }
                     .frame(width: width, height: glass)
                     .contentShape(Rectangle())
                     .gesture(
