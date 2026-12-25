@@ -42,6 +42,8 @@ import UIKit
     /// Whether the guest has been asked for the Touch Bar (a Mac runs with the switch on).
     private var wanted = false
     private var poller: Task<Void, Never>?
+    /// The frame sink is registered once for the relay's life; it fires for every Mac.
+    private var sinkRegistered = false
     /// The last frame taken, so the same strip arriving again is not decoded, published or
     /// redrawn: most polls find nothing new at all.
     private var last: Data?
@@ -60,8 +62,11 @@ import UIKit
     func noticeShownNow() { noticeShown = true }
 
     /// Asks the guest for the Touch Bar, or stops asking. Called by the session as it appears
-    /// and goes, and as the switch changes.
+    /// and goes, and as the switch changes. Frames arrive pushed — the store tells this relay
+    /// when the guest drew a new one, and the poll is only the backstop that keeps the
+    /// helper's state fresh when a Mac never sends a frame.
     func setWanted(_ on: Bool) {
+        registerSinkOnce()
         guard on != wanted else { return }
         wanted = on
         henge_share_set_touchbar(on ? 1 : 0)
@@ -81,6 +86,26 @@ import UIKit
             last = nil
             helper = .unknown
         }
+    }
+
+    /// Registers the frame sink once: the engine's store calls it from its own queue when a
+    /// new strip is stored (the panel's, or the helper's JPEG), and the take happens here on
+    /// the main actor — the difference between the bar moving with the guest and a bar that
+    /// lags its poll behind everything.
+    private func registerSinkOnce() {
+        guard !sinkRegistered else { return }
+        sinkRegistered = true
+        let block: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ctx in
+            guard let ctx else { return }
+            let relay = Unmanaged<TouchBarRelay>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { relay.frameArrived() }
+        }
+        henge_share_touchbar_frame_sink(block, Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    /// A frame was stored: take it now, on the main actor.
+    fileprivate func frameArrived() {
+        take()
     }
 
     /// One touch on the strip: phase 0 down, 1 drag, 2 up; x and y across it 0..1.

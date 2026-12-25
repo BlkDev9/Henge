@@ -15,6 +15,7 @@
 
 #include <copyfile.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -85,6 +86,10 @@ static unsigned long tb_frame_seq, tb_frame_taken;
 static unsigned tb_frames_logged; /* reset when the device asks for the bar: a boot's own first lines */
 static void (*tb_touch_sink)(void *ctx, int phase, double x, double y);
 static void *tb_touch_sink_ctx;
+/* Told when a new frame is stored, so the app takes it at once instead of at its next poll. */
+static void (*tb_frame_sink)(void *ctx);
+static void *tb_frame_sink_ctx;
+static dispatch_queue_t tb_frame_sink_queue; /* serial: the sink never runs beside itself */
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -333,10 +338,19 @@ void hv_share_touchbar_panel_frame(int w, int h, const void *bgr, unsigned long 
     free(tb_frame);
     tb_frame = copy, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 1;
     tb_frame_seq++;
+    void (*sink)(void *) = tb_frame_sink;
+    void *ctx = tb_frame_sink_ctx;
     pthread_mutex_unlock(&clip_mu);
     if (tb_frames_logged < 2) {
         tb_frames_logged++;
         fprintf(stderr, "hengevm: touch bar: frame %d x %d, %lu bytes (from the panel)\n", w, h, n);
+    }
+    /* Off the caller's thread (the CPU thread's): the sink is the app's hop to its main
+       queue, and a frame must never wait behind the device's work. */
+    if (sink) {
+        if (!tb_frame_sink_queue)
+            tb_frame_sink_queue = dispatch_queue_create("henge.tbframe", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(tb_frame_sink_queue, ^{ sink(ctx); });
     }
 }
 
@@ -344,6 +358,13 @@ void hv_share_touchbar_touch_sink(void (*fn)(void *ctx, int phase, double x, dou
     pthread_mutex_lock(&clip_mu);
     tb_touch_sink = fn;
     tb_touch_sink_ctx = ctx;
+    pthread_mutex_unlock(&clip_mu);
+}
+
+void hv_share_touchbar_frame_sink(void (*fn)(void *ctx), void *ctx) {
+    pthread_mutex_lock(&clip_mu);
+    tb_frame_sink = fn;
+    tb_frame_sink_ctx = ctx;
     pthread_mutex_unlock(&clip_mu);
 }
 
@@ -1279,10 +1300,17 @@ static int touchbar_frame_put(Conn *c, Request *r) {
     tb_frame = body, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 0;
     tb_frame_seq++;
     heard_from(r);
+    void (*sink)(void *) = tb_frame_sink;
+    void *ctx = tb_frame_sink_ctx;
     pthread_mutex_unlock(&clip_mu);
     if (tb_frames_logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
         tb_frames_logged++;
         fprintf(stderr, "hengevm: touch bar: frame %d x %d, %zu bytes\n", w, h, n);
+    }
+    if (sink) {
+        if (!tb_frame_sink_queue)
+            tb_frame_sink_queue = dispatch_queue_create("henge.tbframe", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(tb_frame_sink_queue, ^{ sink(ctx); });
     }
     return respond_empty(c, r, 204, "No Content");
 }

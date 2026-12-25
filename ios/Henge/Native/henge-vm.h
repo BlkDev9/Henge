@@ -127,6 +127,9 @@ int henge_share_take_keyboard_focus(void);
 void henge_share_set_touchbar(int on);
 void henge_share_touchbar_touch(int phase, double x, double y);
 void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt);
+/* Told when a new Touch Bar frame is stored (host/share.h): the app takes it then, so the
+   bar moves with the guest instead of a poll behind it. fn runs on the store's own queue. */
+void henge_share_touchbar_frame_sink(void (*fn)(void *ctx), void *ctx);
 /* The Mac's helper has answered the touch bar ask since it was turned on. */
 int henge_share_touchbar_ready(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);

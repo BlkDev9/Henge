@@ -531,8 +531,14 @@ static void tb_udcl_reply(uint8_t *r, uint64_t timestamp) {
 }
 
 static void tb_queue_in(HvXhci *x, const void *pkt, unsigned len) {
-    if (x->tb_rtail - x->tb_rhead >= HV_TB_IN_PKTS) { /* full: the oldest reply is stale */
-        x->tb_rhead = x->tb_rtail = 0;
+    /* A full ring drops the newest, never the oldest: the guest's sender reads its acks one
+       at a time, and the one it waits for is the oldest queued. Dropping that one left the
+       sender blocked on a reply that would never come, until a touch's own request started
+       it again -- the strip frozen on a frame until the strip was tapped. */
+    if (x->tb_rtail - x->tb_rhead >= HV_TB_IN_PKTS) {
+        if (x->tb_delivered < 8)
+            fprintf(stderr, "hengevm: xhci: touch bar: reply ring full; the newest reply is dropped\n");
+        return;
     }
     unsigned at = x->tb_rtail++ % HV_TB_IN_PKTS;
     memcpy(x->tb_in[at], pkt, len);

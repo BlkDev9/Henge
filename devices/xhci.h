@@ -47,7 +47,7 @@
 #define HV_TB_H 60
 #define HV_TB_FB_BYTES (HV_TB_W * HV_TB_H * 3)          /* BGR888 rows */
 #define HV_TB_PKT_MAX (HV_TB_FB_BYTES + 65536)          /* one fb request fits */
-#define HV_TB_IN_PKTS 8                                 /* bulk-in replies waiting */
+#define HV_TB_IN_PKTS 32                                /* bulk-in replies waiting */
 #define HV_TB_IN_PKT_MAX 256                            /* GINF reply 65, UDCL 40 */
 #define HV_TB_TOUCHES 16                                /* HID touch reports waiting */
 /* What the guest sees on port 2's pointer device. */

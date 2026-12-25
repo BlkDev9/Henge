@@ -72,6 +72,11 @@ void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt);
 /* The emulated panel's finished strip: the guest's own TouchBarServer drew it into Henge's
    panel device (host/vm.c forwards). Latest wins; only while the device asks for the strip. */
 void hv_share_touchbar_panel_frame(int w, int h, const void *bgr, unsigned long n);
+/* Told when a new Touch Bar frame is stored (panel or helper's JPEG): the app takes the frame
+   then, instead of learning of it at its next poll -- the difference between the bar moving
+   with the guest and a bar that lags a poll behind everything. Fired from the store's own
+   queue, without the lock, so fn must not take it. */
+void hv_share_touchbar_frame_sink(void (*fn)(void *ctx), void *ctx);
 /* Where the device's strip touches should go besides the helper's poll: the host registers
    a sink to feed the panel's HID digitizer. Called under the store's lock, so fn must not
    take it again. */

@@ -662,6 +662,7 @@ int henge_share_agent_version(void) { return hv_share_agent_version(); }
 void henge_share_set_touchbar(int on) { hv_share_set_touchbar(on ? 1 : 0); }
 void henge_share_touchbar_touch(int phase, double x, double y) { hv_share_touchbar_touch(phase, x, y); }
 void *henge_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt) { return hv_share_take_touchbar_frame(n, w, h, fmt); }
+void henge_share_touchbar_frame_sink(void (*fn)(void *ctx), void *ctx) { hv_share_touchbar_frame_sink(fn, ctx); }
 int henge_share_touchbar_ready(void) { return hv_share_touchbar_ready(); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
