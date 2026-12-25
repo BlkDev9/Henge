@@ -33,3 +33,7 @@ uint32_t *hv_pvg_surface_pages(void *opaque, HvPvgSurfaceRead read, uint32_t lis
     }
     return out;
 }
+
+int hv_pvg_surface_same_pages(const uint32_t *a, const uint32_t *b, uint64_t count) {
+    return a && b && count && count <= 4096ull * 4096 && !memcmp(a, b, (size_t)count * sizeof *a);
+}

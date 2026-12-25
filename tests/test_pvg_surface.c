@@ -102,10 +102,25 @@ static void test_missing(void) {
     check("invalid requests never read guest memory", reads == memory.reads);
 }
 
+static void test_same_pages(void) {
+    const uint32_t a[] = {0x1005, 0x2005, 0, 0x3005};
+    uint32_t b[4];
+    memcpy(b, a, sizeof b);
+    check("identical surface pages match", hv_pvg_surface_same_pages(a, b, 4));
+    b[3] += 4;
+    check("different last page breaks a surface match", !hv_pvg_surface_same_pages(a, b, 4));
+    b[3] = a[3];
+    b[2] = 0x4001;
+    check("filled hole breaks a surface match", !hv_pvg_surface_same_pages(a, b, 4));
+    check("empty list is not reusable", !hv_pvg_surface_same_pages(NULL, NULL, 0));
+    check("missing list does not match", !hv_pvg_surface_same_pages(NULL, a, 4));
+}
+
 int main(void) {
     test_flat();
     test_directory();
     test_missing();
+    test_same_pages();
     printf("PVG surface pages: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
