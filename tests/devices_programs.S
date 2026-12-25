@@ -241,6 +241,16 @@ PROGRAM p_icc_eoir1
     mov x3, x0
 END p_icc_eoir1
 
+PROGRAM p_icc_iar0
+    mrs x2, icc_iar0_el1
+    mov x3, x2
+END p_icc_iar0
+
+PROGRAM p_icc_eoir0
+    msr icc_eoir0_el1, x0
+    mov x3, x0
+END p_icc_eoir0
+
 // SGI delivery to a CPU whose IRQ line is already up (from the pended PPI 27):
 // the SGI fast path only latches it, then both interrupts are acknowledged and
 // EOI'd through the fast paths. Only the two setup MSRs take the helper.
@@ -320,6 +330,43 @@ PROGRAM p_icc_private
     mov x0, x11
     mov x1, x12
 END p_icc_private
+
+// A private group-0 (PPI 27, FIQ line) interrupt acknowledged and EOI'd in a
+// loop: both go through hv_gic_fast_entry, so only the two setup MSRs take
+// the helper.
+PROGRAM p_icc_private0
+    movz x0, #0x1000, lsl #16       // GICD
+    mov w2, #1
+    str w2, [x0]                    // GICD_CTLR: EnableGrp0
+    movz x1, #0x1001, lsl #16       // GICR RD_base
+    str wzr, [x1, #0x14]            // GICR_WAKER: awake
+    add x1, x1, #0x10000            // SGI_base
+    mov w2, #-1
+    str w2, [x1, #0x180]            // ICENABLER0
+    str w2, [x1, #0x280]            // ICPENDR0
+    str w2, [x1, #0x380]            // ICACTIVER0
+    str wzr, [x1, #0x80]            // IGROUPR0: all group 0
+    mov w2, #(1 << 27)
+    str w2, [x1, #0x100]            // ISENABLER0
+    mov w2, #0x80
+    strb w2, [x1, #0x41b]           // IPRIORITYR27
+    mov x2, #0xff
+    msr icc_pmr_el1, x2             // helper: 1 MSR
+    mov x2, #1
+    msr icc_igrpen0_el1, x2         // helper: 2 MSR
+    mov w3, #(1 << 27)
+    mov x10, #4096
+    mov x11, #0
+    mov x12, #0
+1:  str w3, [x1, #0x200]            // GICR_ISPENDR0: pend PPI 27
+    mrs x11, icc_iar0_el1           // fast path: 27, 0 MRS helpers
+    add x12, x12, x11
+    msr icc_eoir0_el1, x11          // fast path: EOI, 0 MSR helpers
+    subs x10, x10, #1
+    b.ne 1b
+    mov x0, x11
+    mov x1, x12
+END p_icc_private0
 
 uart_msg:
     .asciz "hello from the guest\n"

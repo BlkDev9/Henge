@@ -754,7 +754,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint32_t nk = cpu->nkernel_fills;
     if (nk <= HV_KERNEL_FILLS) {
         /* Every kernel entry still valid was filled since the last whole-TLB flush, and that
-           fill is in the list: check those (at most HV_KERNEL_FILLS) instead of the 3 x 32768
+           fill is in the list: check those (at most HV_KERNEL_FILLS) instead of the 3 x 65536
            slots the range could occupy. macOS 27 sends these ranges hundreds of times a second. */
         for (uint32_t k = 0; k < nk; k++) flush_kernel_entry(&cpu->tlb[cpu->kernel_fills[k]], lo, span);
     } else {

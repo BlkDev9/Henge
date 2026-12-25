@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 19u
+#define HV_TRANS_CACHE_VERSION 20u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -89,10 +89,13 @@
    17 plan still calls the helper for every AT. Version 19 follows ICC_IAR1_EL1/ICC_EOIR1_EL1
    and ICC_SGI1R_EL1 calling hv_gic_fast_entry for private and shared group-1 interrupts and
    latch-only SGI delivery instead of the C helper: a version 18 plan still calls the helper for
-   every non-spurious acknowledge, EOI and SGI send. hv_translate_emitter_stamp
+   every non-spurious acknowledge, EOI and SGI send. Version 20 follows the
+   TLB widening to 16 bits (65536 entries per table, HV_CPU_RET_TAB moved past
+   it) and the ICC_IAR0_EL1/ICC_EOIR0_EL1 fast path: a version 19 plan's TLB
+   slot shifts and return-table offsets name the old layout. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-19"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-20"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

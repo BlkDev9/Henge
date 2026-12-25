@@ -183,7 +183,7 @@ typedef struct HvStats {
 #define HV_MAX_CPUS 8
 _Static_assert(HV_MAX_CPUS <= UINT8_MAX, "block maker must hold every CPU index plus one");
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, HV_WHINT_BITS bits each */
-#define HV_WHINT_BITS 21 /* a TLB code is 17 bits since HV_TLB_BITS went to 15 (131070 max, +1); three fields and MANY fit in 64 */
+#define HV_WHINT_BITS 21 /* a TLB code is 18 bits since HV_TLB_BITS went to 16 (262143 max, +1); three fields and MANY fit in 64 */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
    structs around, so it lives here, by CPU index): its indirect-branch cache and

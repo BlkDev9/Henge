@@ -525,11 +525,11 @@ _hv_xjump_thunk:
     ldr x1, [x28, #CPU_EXIT]
     br x1
 
-// hv_gic_fast_entry: ICC_IAR1_EL1/ICC_EOIR1_EL1 without the C helper, for
-// private and shared interrupts and both groups. Called from translated code
-// with x28 = HvCpu, x6 = op (HV_GIC_OP_*), x7 = the EOIR1 INTID, and guest
-// x30 saved in the HvCpu by the caller. Returns the result in x6 (IAR1: the
-// INTID or 1023; EOIR1: 0), or ~0 to ask for the C helper. Guest x6, x7 and
+// hv_gic_fast_entry: ICC_IAR0/1_EL1 and ICC_EOIR0/1_EL1 without the C helper,
+// for private and shared interrupts and both groups. Called from translated
+// code with x28 = HvCpu, x6 = op (HV_GIC_OP_*), x7 = the EOIR INTID, and
+// guest x30 saved in the HvCpu by the caller. Returns the result in x6 (IAR:
+// the INTID or 1023; EOIR: 0), or ~0 to ask for the C helper. Guest x6, x7 and
 // x15 are scratch (their values live in the HvCpu); x9..x12 are saved to
 // spill[0..3] and x13/x14 to their HvCpu slots, which hold no live value while
 // the guest registers are in host registers. The same holds for the x8, x16,
@@ -642,15 +642,28 @@ Lgic_locked:
     cbz w11, Lgic_iar
     sub w11, w6, #2
     cbz w11, Lgic_eoir1
-    b Lgic_sgi
+    sub w11, w6, #3
+    cbz w11, Lgic_sgi
+    sub w11, w6, #4
+    cbz w11, Lgic_iar0
+    sub w11, w6, #5
+    cbz w11, Lgic_eoir1
+    b Lgic_fallback_unlock
 
-    // ---- ICC_IAR1_EL1 ----
+    // ---- ICC_IAR1_EL1 / ICC_IAR0_EL1 ----
 Lgic_iar:
     bl Lgic_hppi
     add x9, x6, #1
     cbz x9, Lgic_iar_spurious     // no unmasked pending interrupt
     sub w9, w13, #1
     cbnz w9, Lgic_iar_spurious    // the best interrupt is group 0
+    b Lgic_iar_common
+Lgic_iar0:
+    bl Lgic_hppi
+    add x9, x6, #1
+    cbz x9, Lgic_iar_spurious     // no unmasked pending interrupt
+    cbnz w13, Lgic_iar_spurious   // the best interrupt is group 1
+Lgic_iar_common:
     str x6, [x28, #CPU_X20_OFF]
     lsr w9, w6, #5
     cbz w9, Lgic_iar_priv
@@ -680,7 +693,8 @@ Lgic_iar_after_state:
     add x11, x11, #GCF_STACK
     lsl w12, w7, #16
     orr w12, w12, w6
-    orr w12, w12, #0x1000000
+    lsl w13, w13, #24
+    orr w12, w12, w13
     str w12, [x11]
     add w9, w9, #1
     str w9, [x10, #GCF_DEPTH]
@@ -703,7 +717,7 @@ Lgic_iar_spurious:
     mov w6, #1023
     b Lgic_return_unlock
 
-    // ---- ICC_EOIR1_EL1 ----
+    // ---- ICC_EOIR1_EL1 / ICC_EOIR0_EL1 ----
 Lgic_eoir1:
     sub x11, x7, #GIC_NUM_IRQS
     tbnz x11, #63, Lgic_eoir_in_range

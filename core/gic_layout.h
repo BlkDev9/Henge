@@ -78,5 +78,7 @@
 #define HV_GIC_OP_IAR1      1
 #define HV_GIC_OP_EOIR1     2
 #define HV_GIC_OP_SGI       3
+#define HV_GIC_OP_IAR0      4
+#define HV_GIC_OP_EOIR0     5
 
 #endif

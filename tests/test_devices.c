@@ -16,8 +16,11 @@ DECLARE_PROGRAM(p_timer_poll);
 DECLARE_PROGRAM(p_timer_tval);
 DECLARE_PROGRAM(p_icc_spurious);
 DECLARE_PROGRAM(p_icc_private);
+DECLARE_PROGRAM(p_icc_private0);
 DECLARE_PROGRAM(p_icc_iar1);
 DECLARE_PROGRAM(p_icc_eoir1);
+DECLARE_PROGRAM(p_icc_iar0);
+DECLARE_PROGRAM(p_icc_eoir0);
 DECLARE_PROGRAM(p_icc_sgi);
 DECLARE_PROGRAM(p_icc_sgi_write);
 extern const char p_icc_vectors[];
@@ -1403,6 +1406,7 @@ static void fast_icc_vectors(HvCpu *cpu) {
 
 static void test_gic_fast_paths(void) {
     static const TestProgram iar = TEST_PROGRAM(p_icc_iar1), eoi = TEST_PROGRAM(p_icc_eoir1);
+    static const TestProgram iar0 = TEST_PROGRAM(p_icc_iar0), eoi0 = TEST_PROGRAM(p_icc_eoir0);
     HvGic *g = board.gic;
     HvGicCpu *k = &g->cpu[0];
     uint64_t mrs, msr;
@@ -1681,6 +1685,74 @@ static void test_gic_fast_paths(void) {
         failures++;
     }
 
+    /* ICC_IAR0_EL1/ICC_EOIR0_EL1 acknowledge and EOI a group-0 private interrupt
+       through the direct routine, with the group-0 FIQ line and stack entry. */
+    gic_clean();
+    gic_ready();
+    g->ctlr = 3;
+    k->igrpen0 = 1;
+    k->group1 = 0;
+    gic_priv(27, 0x80);
+    hv_gicv3_update(g);
+    check("fast ICC IAR0: FIQ line up", m.percpu[0].fiq_line, 1);
+    check("fast ICC IAR0: IRQ line down", m.percpu[0].irq_line, 0);
+    if (run_gic_prog(&iar0, 50, 0, &mrs, &msr) == 0) {
+        check("fast ICC IAR0: acked", cpu.x[2], 27);
+        check("fast ICC IAR0: 0 MRS", mrs, 0);
+        check("fast ICC IAR0: active 27", k->active & (1u << 27), 1u << 27);
+        check("fast ICC IAR0: stack group 0", k->stack[0].group, 0);
+        check("fast ICC IAR0: running 0x80", k->running, 0x80);
+        check("fast ICC IAR0: FIQ line down", m.percpu[0].fiq_line, 0);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi0, 51, 27, &mrs, &msr) == 0) {
+        check("fast ICC EOIR0: 0 MSR", msr, 0);
+        check("fast ICC EOIR0: active clear", k->active & (1u << 27), 0);
+        check("fast ICC EOIR0: depth 0", k->depth, 0);
+        check("fast ICC EOIR0: running idle", k->running, 0x100);
+    } else {
+        failures++;
+    }
+    gic_clean();
+    gic_ready();
+    if (run_gic_prog(&iar0, 52, 0, &mrs, &msr) == 0) {
+        check("fast ICC IAR0 spurious", cpu.x[2], 1023);
+        check("fast ICC IAR0 spurious: 0 MRS", mrs, 0);
+        check("fast ICC IAR0 spurious: nothing active", k->active, 0);
+    } else {
+        failures++;
+    }
+
+    /* A shared group-0 SPI acknowledged by IAR0 and EOI'd by EOIR0 refreshes
+       spi_best0 and drops the FIQ line. */
+    gic_clean();
+    gic_ready();
+    g->ctlr = 3;
+    k->igrpen0 = 1;
+    k->group1 = 0;
+    gic_spi(37, 0x50, 0);
+    hv_gicv3_update(g);
+    check("fast ICC IAR0 SPI: FIQ line up", m.percpu[0].fiq_line, 1);
+    check("fast ICC IAR0 SPI: spi_best0 key", k->spi_best0, (0x50ull << 16) | 37);
+    if (run_gic_prog(&iar0, 53, 0, &mrs, &msr) == 0) {
+        check("fast ICC IAR0 SPI: acked", cpu.x[2], 37);
+        check("fast ICC IAR0 SPI: 0 MRS", mrs, 0);
+        check("fast ICC IAR0 SPI: active", g->active[37], 1);
+        check("fast ICC IAR0 SPI: latch cleared", g->latch[37], 0);
+        check("fast ICC IAR0 SPI: spi_best0 cleared", k->spi_best0, 0);
+        check("fast ICC IAR0 SPI: FIQ line down", m.percpu[0].fiq_line, 0);
+    } else {
+        failures++;
+    }
+    if (run_gic_prog(&eoi0, 54, 37, &mrs, &msr) == 0) {
+        check("fast ICC EOIR0 SPI: 0 MSR", msr, 0);
+        check("fast ICC EOIR0 SPI: deactivated", g->active[37], 0);
+        check("fast ICC EOIR0 SPI: FIQ line stays down", m.percpu[0].fiq_line, 0);
+    } else {
+        failures++;
+    }
+
     /* A shared group-0 level SPI: EOI deactivates it through the fast path and
        its refresh puts it in spi_best0; hppi then raises the FIQ line. */
     gic_clean();
@@ -1896,6 +1968,26 @@ static void test_guest_programs(void) {
         check("private ICC: running idle", board.gic->cpu[0].running, 0x100);
         check("private ICC: active bit clear", board.gic->cpu[0].active & (1u << 27), 0);
         check("private ICC: IRQ line down", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    /* The same through the group-0 FIQ line with ICC_IAR0_EL1/ICC_EOIR0_EL1. */
+    static const TestProgram priv0 = TEST_PROGRAM(p_icc_private0);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 11, VMAPPLE_MEM + 0x10000);
+    hv_stats_total(&m, &st);
+    mrs0 = st.helper[HV_OP_MRS];
+    msr0 = st.helper[HV_OP_MSR];
+    if (run_jit(&m, &priv0, &init, &cpu, NULL) == 0) {
+        hv_stats_total(&m, &st);
+        check("private ICC0: 0 MRS helpers", st.helper[HV_OP_MRS] - mrs0, 0);
+        check("private ICC0: 2 setup MSR helpers", st.helper[HV_OP_MSR] - msr0, 2);
+        check("private ICC0: last INTID", cpu.x[11], 27);
+        check("private ICC0: INTID sum", cpu.x[12], 27ull * 4096);
+        check("private ICC0: stack empty", board.gic->cpu[0].depth, 0);
+        check("private ICC0: running idle", board.gic->cpu[0].running, 0x100);
+        check("private ICC0: active bit clear", board.gic->cpu[0].active & (1u << 27), 0);
+        check("private ICC0: FIQ line down", m.percpu[0].fiq_line, 0);
     } else {
         failures++;
     }

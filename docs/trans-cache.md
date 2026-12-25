@@ -119,7 +119,7 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 19: in addition to version 13's shrunken exit stub (a slot number instead of
+The format is at version 20: in addition to version 13's shrunken exit stub (a slot number instead of
 inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
 with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
 NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
@@ -130,9 +130,11 @@ check while spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses take inline fast pa
 unchanged `TTBR0_EL1`/`TTBR1_EL1` writes stay inline while `CNTV_TVAL_EL0` writes take an inline
 fast path when no timer line change or earlier deadline needs the helper (version 17), AT
 S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute instead of calling the
-helper (version 18), and `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
+helper (version 18), `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
 latch-only `ICC_SGI1R_EL1` delivery call `hv_gic_fast_entry` directly instead of the C helper
-(version 19); an older file holds the larger or helper-calling words and is made again.
+(version 19), and the TLB widened to 16 bits (65536 entries per table, with `HV_CPU_RET_TAB` moved
+past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20); an older
+file holds the larger or helper-calling words and is made again.
 
 ## When it is used
 

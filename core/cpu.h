@@ -34,12 +34,12 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_PAGE_BITS 14
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
-#define HV_TLB_BITS 15 /* 32768 entries per EL: 512 MB of 16 KB pages (xnu's working set overflowed 256 MB) */
+#define HV_TLB_BITS 16 /* 65536 entries per EL: 1 GB of 16 KB pages (the warm iPad profile still saw 61-193K/s EL1 conflict misses at 512 MB) */
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x401000 /* just past the widened TLB */
+#define HV_CPU_RET_TAB 0x801000 /* just past the widened TLB */
 
 /* The walk cache: what a page-table walk last found for a page, so a TLB or fetch miss whose slots
    no longer hold the page does not walk four levels again. Keyed by the address space (for a process,
@@ -52,7 +52,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
    cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
    table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
    never a wrong answer. */
-#define HV_WC_BITS 10 /* 1024 sets of 4 ways: 4096 entries, 256 KB per CPU */
+#define HV_WC_BITS 11 /* 2048 sets of 4 ways: 8192 entries, 512 KB per CPU */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
@@ -191,7 +191,7 @@ typedef struct HvCpu {
        last user flush, so a context switch clears those instead of scanning all
        three tables. More than HV_USER_FILLS means: scan. */
 #define HV_USER_FILLS 2048
-    uint32_t user_fills[HV_USER_FILLS]; /* hv_tlb_code: 17 bits since HV_TLB_BITS went to 15, so not uint16_t */
+    uint32_t user_fills[HV_USER_FILLS]; /* hv_tlb_code: 18 bits since HV_TLB_BITS went to 16, so not uint16_t */
     uint32_t nuser_fills;
     /* The same for kernel entries, so a whole-TLB flush (macOS 27 asks for hundreds a second) clears
        what was filled since the last one instead of all four tables (2 MB). More than HV_KERNEL_FILLS: all. */

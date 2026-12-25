@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Larger TLB and walk cache, and group-0 ICC fast paths
+
+- The software TLB is now 16 bits per table (65536 slots: 1 GB of 16 KB pages, up from 512 MB)
+  with `HV_CPU_RET_TAB` moved past it (`core/cpu.h`), and the walk cache has 2048 sets of four
+  ways per CPU (8192 entries, 512 KB, up from 1024 sets/256 KB) (`core/cpu.h`). The warm iPad
+  profile in `henge.log` reported 61-193K/s EL1 TLB conflict misses and 91-177K/s walk-cache
+  misses inserted into a full set at 512 MB/1024 sets; the extra capacity halves the slot and set
+  aliasing at a cost of about 4.4 MB per CPU.
+- `ICC_IAR0_EL1` and `ICC_EOIR0_EL1` now take the direct `hv_gic_fast_entry` path too
+  (`core/translate.c`, `host/enter.S`, `core/gic_layout.h`): IAR0 checks the group-0 FIQ line
+  before the routine, acknowledges only a group-0 best interrupt, records the group-0 stack
+  entry and updates both lines; EOIR0 shares the end-of-interrupt logic. Non-spurious group-0
+  acknowledges/EOIs no longer call the C helper.
+- Tests: `test_devices` adds `p_icc_private0`, a 4096-iteration private group-0 ack/EOI loop
+  through `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` with 0 MRS helpers, 2 setup MSR helpers, exact INTID
+  sum and clean FIQ/stack state, plus IAR0/EOIR0 private and shared-SPI scenarios, spurious
+  line-down reads and stack group checks (`test_devices` 732 checks). The translation-cache
+  format is now version 20 (`henge-trans-20`, `core/trans_cache.h`, `docs/trans-cache.md`).
+
 ### The Touch Bar sits above the display upright, rises with the controls, and the upright display keeps the device's corner proportion
 - In the upright window the Touch Bar's popup stood under the display, over the tool row and
   the trackpad, so the two overlapped. It now stands over the Mac's display's top edge — 10

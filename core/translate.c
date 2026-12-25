@@ -1975,6 +1975,79 @@ static int translate_timer_tval_write(Emit *e, uint32_t insn, uint64_t pc) {
     return 1;
 }
 
+/* ICC_IAR1_EL1/ICC_IAR0_EL1: no line up (IRQ for IAR1, FIQ for IAR0) reads
+   spurious, as hv_sysreg_mrs does without the GIC lock; a pending interrupt
+   is acknowledged by hv_gic_fast_entry without the C helper. */
+static int translate_icc_iar(Emit *e, uint32_t insn, uint64_t pc, int grp) {
+    int rt = insn & 0x1f;
+    put(e, LDR_X(6, 28, HV_CPU_LINES_PTR));
+    put(e, grp ? 0xb94000c6u : 0xb94004c6u); /* ldr w6, [x6, #0/#4] */
+    uint32_t to_spurious = e->n;
+    put(e, 0x34000006u); /* cbz w6, spurious */
+    put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
+    uint32_t to_slow1 = e->n;
+    put(e, CBZ_X(15));   /* no GIC: the helper */
+    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    put(e, 0xd2800000u | (uint32_t)(grp ? HV_GIC_OP_IAR1 : HV_GIC_OP_IAR0) << 5 | 6u); /* movz x6, #op */
+    put(e, BLR_X(15));
+    put(e, LDR_X(30, 28, HV_CPU_X(30)));
+    put(e, 0x910004c7u); /* add x7, x6, #1: 0 iff hv_gic_fast_entry asked for the helper */
+    uint32_t to_slow2 = e->n;
+    put(e, CBZ_X(7));
+    put_result_x6(e, rt);
+    uint32_t to_join = e->n;
+    put(e, B_OP);
+    uint32_t slow = e->n;
+    patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
+    patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
+    put(e, B_OP);
+    put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
+    patch_branch(&e->w[to_spurious], (int64_t)e->n - to_spurious);
+    put_const_to(e, rt, 1023);
+    uint32_t join = e->n;
+    patch_branch(&e->w[to_join], (int64_t)join - to_join);
+    e->ool[e->nool - 1].join = join;
+    return 1;
+}
+
+/* ICC_EOIR1_EL1/ICC_EOIR0_EL1: a spurious EOI (1023) touches no GIC state;
+   an in-range one drops its priority and recomputes the lines in
+   hv_gic_fast_entry. */
+static int translate_icc_eoir(Emit *e, uint32_t insn, uint64_t pc, int grp) {
+    int r = insn & 0x1f;
+    if (r == 31) put(e, 0xd2800006u); /* movz x6, #0 */
+    else if (is_stolen(r)) put(e, LDR_X(6, 28, slot_of(r)));
+    else put(e, MOV_X(6, r));
+    put(e, UBFM_X(6, 6, 0, 23));                                    /* ubfx x6, x6, #0, #23 */
+    put(e, 0xd1000000u | 1023u << 10 | 6u << 5 | 7u);               /* sub x7, x6, #1023 */
+    uint32_t to_join = e->n;
+    put(e, CBZ_X(7));                                               /* spurious: join */
+    put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
+    uint32_t to_slow1 = e->n;
+    put(e, CBZ_X(15));
+    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    put(e, MOV_X(7, 6));
+    put(e, 0xd2800000u | (uint32_t)(grp ? HV_GIC_OP_EOIR1 : HV_GIC_OP_EOIR0) << 5 | 6u); /* movz x6, #op */
+    put(e, BLR_X(15));
+    put(e, LDR_X(30, 28, HV_CPU_X(30)));
+    put(e, 0x910004c7u); /* add x7, x6, #1 */
+    uint32_t to_slow2 = e->n;
+    put(e, CBZ_X(7));
+    uint32_t over = e->n;
+    put(e, B_OP);
+    uint32_t slow = e->n;
+    patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
+    patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
+    put(e, B_OP);
+    put_ool(e, (Ool){.kind = OOL_MSR_JOIN, .pc = pc, .insn = insn});
+    uint32_t join = e->n;
+    patch_branch(&e->w[to_join], (int64_t)join - to_join);
+    patch_branch(&e->w[over], (int64_t)join - over);
+    e->ool[e->nool - 1].join = join;
+    put_branch_exit(e, pc + 4, 0);
+    return 2;
+}
+
 /* Returns 0 if not handled, 1 if handled and the block carries on, 2 if handled and the
    block ended (the exit has been emitted). */
 static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
@@ -2200,75 +2273,14 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         put_branch_exit(e, pc + 4, 0);
         return 2;
     }
-    case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1: no line up reads spurious, as hv_sysreg_mrs does without the GIC lock;
-                                 a private group-1 interrupt is acknowledged by hv_gic_fast_entry without the C helper. */
+    case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1 */
+    case SR(3, 0, 12, 8, 0):  /* ICC_IAR0_EL1 */
         if (!read || !el1) return 0;
-        put(e, LDR_X(6, 28, HV_CPU_LINES_PTR));
-        put(e, 0xb94000c6u); /* ldr w6, [x6] */
-        {
-            uint32_t to_spurious = e->n;
-            put(e, 0x34000006u); /* cbz w6, spurious */
-            put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
-            uint32_t to_slow1 = e->n;
-            put(e, CBZ_X(15));   /* no GIC: the helper */
-            put(e, STR_X(30, 28, HV_CPU_X(30)));
-            put(e, 0xd2800000u | (uint32_t)HV_GIC_OP_IAR1 << 5 | 6u); /* movz x6, #HV_GIC_OP_IAR1 */
-            put(e, BLR_X(15));
-            put(e, LDR_X(30, 28, HV_CPU_X(30)));
-            put(e, 0x910004c7u); /* add x7, x6, #1: 0 iff hv_gic_fast_entry asked for the helper */
-            uint32_t to_slow2 = e->n;
-            put(e, CBZ_X(7));
-            put_result_x6(e, rt);
-            uint32_t to_join = e->n;
-            put(e, B_OP);
-            uint32_t slow = e->n;
-            patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
-            patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
-            put(e, B_OP);
-            put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
-            patch_branch(&e->w[to_spurious], (int64_t)e->n - to_spurious);
-            put_const_to(e, rt, 1023);
-            uint32_t join = e->n;
-            patch_branch(&e->w[to_join], (int64_t)join - to_join);
-            e->ool[e->nool - 1].join = join;
-        }
-        return 1;
-    case SR(3, 0, 12, 12, 1): { /* ICC_EOIR1_EL1: a spurious EOI (1023) touches no GIC state; a private one
-                                   drops its priority and recomputes the line in hv_gic_fast_entry. */
+        return translate_icc_iar(e, insn, pc, reg == SR(3, 0, 12, 12, 0));
+    case SR(3, 0, 12, 12, 1): /* ICC_EOIR1_EL1 */
+    case SR(3, 0, 12, 8, 1):  /* ICC_EOIR0_EL1 */
         if (read || !el1 || e->no_ijc) return 0;
-        int r = insn & 0x1f;
-        if (r == 31) put(e, 0xd2800006u); /* movz x6, #0 */
-        else if (is_stolen(r)) put(e, LDR_X(6, 28, slot_of(r)));
-        else put(e, MOV_X(6, r));
-        put(e, UBFM_X(6, 6, 0, 23));                                    /* ubfx x6, x6, #0, #23 */
-        put(e, 0xd1000000u | 1023u << 10 | 6u << 5 | 7u);               /* sub x7, x6, #1023 */
-        uint32_t to_join = e->n;
-        put(e, CBZ_X(7));                                               /* spurious: join */
-        put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
-        uint32_t to_slow1 = e->n;
-        put(e, CBZ_X(15));
-        put(e, STR_X(30, 28, HV_CPU_X(30)));
-        put(e, MOV_X(7, 6));
-        put(e, 0xd2800000u | (uint32_t)HV_GIC_OP_EOIR1 << 5 | 6u);      /* movz x6, #HV_GIC_OP_EOIR1 */
-        put(e, BLR_X(15));
-        put(e, LDR_X(30, 28, HV_CPU_X(30)));
-        put(e, 0x910004c7u); /* add x7, x6, #1 */
-        uint32_t to_slow2 = e->n;
-        put(e, CBZ_X(7));
-        uint32_t over = e->n;
-        put(e, B_OP);
-        uint32_t slow = e->n;
-        patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
-        patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
-        put(e, B_OP);
-        put_ool(e, (Ool){.kind = OOL_MSR_JOIN, .pc = pc, .insn = insn});
-        uint32_t join = e->n;
-        patch_branch(&e->w[to_join], (int64_t)join - to_join);
-        patch_branch(&e->w[over], (int64_t)join - over);
-        e->ool[e->nool - 1].join = join;
-        put_branch_exit(e, pc + 4, 0);
-        return 2;
-    }
+        return translate_icc_eoir(e, insn, pc, reg == SR(3, 0, 12, 12, 1));
     case SR(3, 0, 4, 2, 0): /* SPSel */
         if (!read || !el1) return 0;
         put_const_to(e, rt, (uint64_t)spx);
