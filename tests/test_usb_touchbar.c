@@ -132,9 +132,13 @@ int main(void) {
     frame[8] = 4 * 2 * 3, frame[9] = 0, frame[10] = 0, frame[11] = 0;
     for (unsigned i = 0; i < 4 * 2 * 3; i++) frame[12 + i] = (uint8_t)(0x30 + i);
     uint8_t *footer = request + 48 + 12 + 4 * 2 * 3;
-    footer[12] = 0xfe, footer[13] = 0xff;   /* unk_0c = 0xfffe */
     uint64_t stamp = 0x1122334455667788ull;
-    memcpy(footer + 44, &stamp, 8);         /* the footer's timestamp */
+    uint32_t magics[4] = {0xfffe, 0x80001, 0x80002, 0xffff};
+    memcpy(footer + 12, &magics[0], 4);
+    memcpy(footer + 28, &magics[1], 4);
+    memcpy(footer + 52, &magics[2], 4);
+    memcpy(footer + 76, &magics[3], 4);
+    memcpy(footer + 32, &stamp, 8);         /* the footer's timestamp */
     send_out(x, request, total);
     assert(frames_out == 1 && last_w == 2170 && last_h == 60);
     /* The strip holds the frame's pixels: row y=20, x=10..13, BGR888. */
@@ -168,6 +172,48 @@ int main(void) {
     assert(x->tb_fb[(5 * 2170 + 109) * 3] != 0 || x->tb_fb[(5 * 2170 + 100) * 3] == 0); /* in range */
     take_in(x, 40, ack, NULL); /* drain the ack so the next send is clean */
     assert(ack[16] == 0x4c);
+
+    /* A request with two damage rects and alignment padding after the footer: both rects
+       land, the padding is not read as a frame, and the ack echoes the footer's id. */
+    static uint8_t padded[512];
+    uint8_t *pr1 = padded + 48;
+    unsigned pr1_bs = 4 * 2 * 3;
+    pr1[0] = 300 & 0xff, pr1[1] = 300 >> 8;
+    pr1[2] = 10, pr1[3] = 0;
+    pr1[4] = 4, pr1[5] = 0;
+    pr1[6] = 2, pr1[7] = 0;
+    pr1[8] = pr1_bs;
+    for (unsigned i = 0; i < pr1_bs; i++) pr1[12 + i] = (uint8_t)(0x60 + i);
+    uint8_t *pr2 = pr1 + 12 + pr1_bs;
+    unsigned pr2_bs = 3 * 1 * 3;
+    pr2[0] = 320 & 0xff, pr2[1] = 320 >> 8;
+    pr2[2] = 30, pr2[3] = 0;
+    pr2[4] = 3, pr2[5] = 0;
+    pr2[6] = 1, pr2[7] = 0;
+    pr2[8] = pr2_bs;
+    for (unsigned i = 0; i < pr2_bs; i++) pr2[12 + i] = (uint8_t)(0x70 + i);
+    unsigned frames_size = 12 + pr1_bs + 12 + pr2_bs;
+    uint8_t *pfooter = padded + 48 + frames_size;
+    uint64_t stamp2 = 0xCAFEBABE12345678ull;
+    memcpy(pfooter + 12, &magics[0], 4);
+    memcpy(pfooter + 28, &magics[1], 4);
+    memcpy(pfooter + 52, &magics[2], 4);
+    memcpy(pfooter + 76, &magics[3], 4);
+    memcpy(pfooter + 32, &stamp2, 8);
+    unsigned pad_total = (48 + frames_size + 80 + 15) & ~15u;
+    memset(pfooter + 80, 0xaa, pad_total - (48 + frames_size + 80)); /* alignment padding */
+    padded[2] = 0x12, padded[3] = 0x00;
+    unsigned pad_payload = pad_total - 16;
+    padded[12] = pad_payload & 0xff, padded[13] = (pad_payload >> 8) & 0xff;
+    padded[18] = 11;
+    frames_out = 0;
+    send_out(x, padded, pad_total);
+    assert(frames_out == 1);
+    assert(x->tb_fb[(10 * 2170 + 300) * 3] == 0x60);
+    assert(x->tb_fb[(11 * 2170 + 301) * 3] == 0x60 + (1 * 4 * 3 + 3));
+    assert(x->tb_fb[(30 * 2170 + 320) * 3] == 0x70);
+    take_in(x, 40, ack, NULL);
+    assert(memcmp(ack + 32, &stamp2, 8) == 0);
 
     /* Clear: the strip goes black and the host is told once. */
     frames_out = 0;

@@ -71,8 +71,8 @@ u32 unk_08, u32 size` (size = payload after this header). Response header
 | `GINF` response | device → host | width, height, bits_per_pixel, bytes_per_row, orientation, bitmap_info, pixel_format, width/height in inches (IEEE floats) |
 | `REDY` (0x52454459) | host → device | host is ready |
 | `CLRD` (0x434c5244) | host → device | clear the strip |
-| framebuffer request | host → device | header + frame rects (`u16 begin_x, begin_y, width, height, u32 buf_size`) + raw pixels + footer (timestamp and reserved) |
-| `UDCL` (0x5544434c) | device → host | update complete, echoes the timestamp |
+| framebuffer request | host → device | header + frame rects (`u16 begin_x, begin_y, width, height, u32 buf_size`) + raw pixels + 80-byte footer (markers at +12, +28, +52, +76; the 8-byte update id at +32; optional alignment padding after it) |
+| `UDCL` (0x5544434c) | device → host | update complete, echoing the footer's update id at offset 32 |
 | `SBTN` (0x4e544253) | host → device | brightness (T2), IEEE float |
 | `WDSP` (0x57445350) | host → device | white test display |
 | `STAT` (0x53544154) | device → host | stats |

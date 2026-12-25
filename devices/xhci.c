@@ -547,33 +547,69 @@ static void tb_queue_in(HvXhci *x, const void *pkt, unsigned len) {
         fprintf(stderr, "hengevm: xhci: touch bar: reply %u bytes queued (%u waiting)\n", len, x->tb_rtail - x->tb_rhead);
 }
 
+/* The footer a framebuffer request ends with (Linux's appletbdrm_fb_request_footer and the
+   Windows driver's update padding): 80 reserved bytes with the markers 0xfffe, 0x80001,
+   0x80002 and 0xffff at +12, +28, +52 and +76, and the update's 8-byte id/timestamp at +32.
+   Requests may carry alignment padding after it, so the footer is where the frames end,
+   never a fixed distance from the request's end. */
+static int tb_footer_at(const uint8_t *p) {
+    uint32_t a, b, c, d;
+    memcpy(&a, p + 12, 4);
+    memcpy(&b, p + 28, 4);
+    memcpy(&c, p + 52, 4);
+    memcpy(&d, p + 76, 4);
+    return a == 0xfffe && b == 0x80001 && c == 0x80002 && d == 0xffff;
+}
+
 /* One framebuffer request has arrived whole: blit its frames into the strip and
    hand the strip to the host. Returns 1 if a frame went out. */
 static int tb_draw_request(HvXhci *x) {
     const uint8_t *p = x->tb_pkt;
     unsigned total = 16 + (unsigned)(p[12] | p[13] << 8 | p[14] << 16 | p[15] << 24);
     if (total > x->tb_pkt_len || total < 48 + 80) return 0;
-    const uint8_t *footer = p + total - 80;
-    uint64_t timestamp;
-    memcpy(&timestamp, footer + 44, 8);
     unsigned off = 48; /* the header, the u16, the msg id and the 29 bytes */
-    unsigned end = total - 80;
     int drew = 0;
-    while (off + 12 <= end) {
+    unsigned frames = 0;
+    while (off + 12 <= total && !(off + 80 <= total && tb_footer_at(p + off))) {
         unsigned fx = p[off] | p[off + 1] << 8, fy = p[off + 2] | p[off + 3] << 8;
         unsigned fw = p[off + 4] | p[off + 5] << 8, fh = p[off + 6] | p[off + 7] << 8;
         unsigned bs = p[off + 8] | p[off + 9] << 8 | p[off + 10] << 16 | p[off + 11] << 24;
-        if (!fw || !fh || fw > HV_TB_W || fh > HV_TB_H || bs != fw * fh * 3 || off + 12 + bs > end) break;
+        if (!fw && !fh && !bs) { off += 12; continue; } /* an empty rect: the next one still comes */
+        /* fw * fh * 3 bytes of pixels, top-down; a row-padded buffer is read at its stride. */
+        if (!fw || !fh || fw > HV_TB_W || fh > HV_TB_H || bs < fw * fh * 3 ||
+            bs > total - off - 12 || bs % fh) break;
+        unsigned stride = bs / fh;
+        if (stride < fw * 3) break;
         const uint8_t *src = p + off + 12;
         for (unsigned j = 0; j < fh; j++) {
             unsigned y = fy + j;
             if (y >= HV_TB_H) break;
-            unsigned w = fw, x0 = fx;
+            unsigned x0 = fx, w = fw;
+            if (x0 >= HV_TB_W) break;
             if (x0 + w > HV_TB_W) w = HV_TB_W - x0;
-            memcpy(x->tb_fb + (y * HV_TB_W + x0) * 3, src + j * fw * 3, w * 3);
+            memcpy(x->tb_fb + (y * HV_TB_W + x0) * 3, src + j * stride, w * 3);
         }
         drew = 1;
+        frames++;
         off += 12 + bs;
+    }
+    /* The footer starts where the frames end; if a rect was unreadable (so the walk stopped
+       short), its reserved markers are still within the alignment padding at the very end. */
+    const uint8_t *footer = p + off;
+    if (off + 80 > total || !tb_footer_at(footer)) {
+        footer = NULL;
+        unsigned lo = total >= 96 ? total - 96 : 0;
+        for (unsigned at = lo; at + 80 <= total; at++)
+            if (tb_footer_at(p + at)) { footer = p + at; break; }
+        if (!footer) footer = off + 80 <= total ? p + off : p + total - 80;
+    }
+    /* The ack echoes the request's update id (the footer's timestamp), the value the guest
+       waits to see to retire the frame; an unmatched ack makes it retransmit or drop it. */
+    uint64_t timestamp;
+    memcpy(&timestamp, footer + 32, 8);
+    if (!x->tb_draw_logged++) {
+        fprintf(stderr, "hengevm: touch bar: framebuffer request %u bytes, %u rects, ack id %016llx\n",
+                total, frames, (unsigned long long)timestamp);
     }
     uint8_t ack[40];
     tb_udcl_reply(ack, timestamp);

@@ -148,6 +148,7 @@ typedef struct HvXhci {
     uint8_t tb_fb[HV_TB_FB_BYTES]; /* the composed strip, BGR888 rows */
     int tb_fb_w, tb_fb_h;
     int tb_ginf_logged;          /* the log's one line that the panel was asked for its shape */
+    int tb_draw_logged;          /* the log's one line of the first framebuffer request */
     uint64_t tb_delivered;       /* HID touch reports handed to the guest, capped log */
     uint8_t tb_touch_reports[HV_TB_TOUCHES][HV_TS_REPORT_LEN];
     uint32_t tb_touch_rhead, tb_touch_rtail;
