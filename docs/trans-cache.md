@@ -130,9 +130,9 @@ check while spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses take inline fast pa
 unchanged `TTBR0_EL1`/`TTBR1_EL1` writes stay inline while `CNTV_TVAL_EL0` writes take an inline
 fast path when no timer line change or earlier deadline needs the helper (version 17), AT
 S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute instead of calling the
-helper (version 18), and private group-1 `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses call
-`hv_gic_fast_entry` directly instead of the C helper (version 19); an older file holds the larger or
-helper-calling words and is made again.
+helper (version 18), and `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
+latch-only `ICC_SGI1R_EL1` delivery call `hv_gic_fast_entry` directly instead of the C helper
+(version 19); an older file holds the larger or helper-calling words and is made again.
 
 ## When it is used
 

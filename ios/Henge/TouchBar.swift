@@ -408,17 +408,17 @@ struct TouchBarWaitingStrip: View {
     }
 }
 
-/// The Touch Bar's popup over the keyboard: watches the relay itself, so a new frame
-/// redraws only this view, and floats just above the keyboard (its `keyboard` height at
-/// the bottom of the window), a margin in from the window's sides. With no strip yet, the
+/// The Touch Bar's popup: watches the relay itself, so a new frame redraws only this
+/// view, and floats a margin in from the window's sides at the bottom clearance its caller
+/// gives (`bottom`) — above the keyboard, at the window's bottom edge in the landscape
+/// overlay, or above the Mac's display in the upright window. With no strip yet, the
 /// waiting popup takes its place until it has had its say once a boot.
 struct TouchBarShelf: View {
     let full: CGSize
-    let keyboard: CGFloat
-    /// The shelf stands in the session view's overlay — beside the session's controls,
-    /// with the keyboard closed — rather than over the keyboard. There its bottom margin
-    /// is the same as its sides'; over the keyboard it keeps the smaller gap it has had.
-    var overlay = false
+    /// How far the popup's bottom edge stands from the window's bottom: the keyboard and
+    /// its gap while typing, the side margin in the landscape overlay, or the space above
+    /// the Mac's display upright.
+    let bottom: CGFloat
     /// Whether macOS has got past its login screen: the waiting message is only shown
     /// from then on, never over the boot or login screen.
     var pastLogin = false
@@ -492,14 +492,33 @@ struct TouchBarShelf: View {
         }
     }
 
-    /// The popup's place: centred across the window, clear of the edge it stands at —
-    /// over the keyboard a `gap` clear of the keyboard's top edge, in the overlay a
-    /// `side` clear of the window's bottom so its margins match all round — with `side`
-    /// clear at each side of the window either way.
+    /// The popup's place: centred across the window, its bottom edge `bottom` clear of the
+    /// window's bottom — the caller gives the clearance of whatever it stands over: the
+    /// keyboard, the window's bottom edge, or the Mac's display.
     private func placed<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> some View {
-        let bottomGap: CGFloat = overlay ? Self.side : Self.gap
-        return content
+        content
             .frame(width: width, height: height)
-            .position(x: full.width / 2, y: full.height - keyboard - bottomGap - height / 2)
+            .position(x: full.width / 2, y: full.height - bottom - height / 2)
+    }
+}
+
+/// The Touch Bar popup rising from below the window's bottom edge with the session's
+/// bring-up (`DeskMotion.toolsRise`). The shelf's view fills the window — its popup is
+/// placed inside with `.position` — so `.move(edge: .bottom)` shifted the whole container
+/// by the window's height and the popup near the bottom only arrived as that travel ended.
+/// The travel here is the popup's own distance from the bottom edge, so the bar itself
+/// slides up into place, and back down, with the controls.
+struct TouchBarRise: ViewModifier {
+    let active: Bool
+    let travel: CGFloat
+    func body(content: Content) -> some View {
+        content.offset(y: active ? travel : 0)
+    }
+}
+
+extension AnyTransition {
+    static func touchBarRise(travel: CGFloat) -> AnyTransition {
+        .modifier(active: TouchBarRise(active: true, travel: travel),
+                  identity: TouchBarRise(active: false, travel: travel))
     }
 }

@@ -241,6 +241,50 @@ PROGRAM p_icc_eoir1
     mov x3, x0
 END p_icc_eoir1
 
+// SGI delivery to a CPU whose IRQ line is already up (from the pended PPI 27):
+// the SGI fast path only latches it, then both interrupts are acknowledged and
+// EOI'd through the fast paths. Only the two setup MSRs take the helper.
+PROGRAM p_icc_sgi
+    movz x0, #0x1000, lsl #16
+    mov w2, #2
+    str w2, [x0]                    // GICD_CTLR: EnableGrp1
+    movz x1, #0x1001, lsl #16
+    str wzr, [x1, #0x14]            // GICR_WAKER: awake
+    add x1, x1, #0x10000
+    mov w2, #-1
+    str w2, [x1, #0x180]            // ICENABLER0
+    str w2, [x1, #0x280]            // ICPENDR0
+    str w2, [x1, #0x380]            // ICACTIVER0
+    mov w2, #(1 << 5)
+    movk w2, #(1 << 11), lsl #16    // bits 5 (SGI 5) and 27 (PPI 27)
+    str w2, [x1, #0x80]             // IGROUPR0: SGI 5 and PPI 27 group 1
+    str w2, [x1, #0x100]            // ISENABLER0
+    mov w2, #0x80
+    strb w2, [x1, #0x405]           // IPRIORITYR5
+    mov w2, #0x90
+    strb w2, [x1, #0x41b]           // IPRIORITYR27
+    mov x2, #0xff
+    msr icc_pmr_el1, x2             // helper: 1 MSR
+    mov x2, #1
+    msr icc_igrpen1_el1, x2         // helper: 2 MSR
+    mov w2, #(1 << 27)
+    str w2, [x1, #0x200]            // pend PPI 27: the IRQ line is now up
+    movz x3, #0x500, lsl #16        // SGI 5, target CPU 0
+    orr x3, x3, #1
+    msr icc_sgi1r_el1, x3           // fast: latch only, 0 MSR helpers
+    ldr w6, [x1, #0x200]            // both latches set
+    mrs x4, icc_iar1_el1            // SGI 5 (priority 0x80) first
+    msr icc_eoir1_el1, x4
+    mrs x5, icc_iar1_el1            // then PPI 27
+    msr icc_eoir1_el1, x5
+END p_icc_sgi
+
+// One ICC_SGI1R_EL1 write from x0, for the host-set SGI scenarios.
+PROGRAM p_icc_sgi_write
+    msr icc_sgi1r_el1, x0
+    mov x3, x0
+END p_icc_sgi_write
+
 // A private (PPI 27) interrupt acknowledged and EOI'd in a loop: both go
 // through hv_gic_fast_entry, so only the two setup MSRs take the helper.
 PROGRAM p_icc_private

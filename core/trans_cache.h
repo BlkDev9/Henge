@@ -87,8 +87,9 @@
    path: a version 16 plan still calls the helper for them. Version 18 follows the inline AT
    S1E1/S1E0 translation fast path reading PAR_EL1 from the TLB and its attribute map: a version
    17 plan still calls the helper for every AT. Version 19 follows ICC_IAR1_EL1/ICC_EOIR1_EL1
-   calling hv_gic_fast_entry for private group-1 interrupts instead of the C helper: a version 18
-   plan still calls the helper for every non-spurious acknowledge and EOI. hv_translate_emitter_stamp
+   and ICC_SGI1R_EL1 calling hv_gic_fast_entry for private and shared group-1 interrupts and
+   latch-only SGI delivery instead of the C helper: a version 18 plan still calls the helper for
+   every non-spurious acknowledge, EOI and SGI send. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
 #define HV_TRANS_CACHE_FORMAT  "henge-trans-19"

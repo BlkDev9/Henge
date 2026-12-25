@@ -2170,6 +2170,36 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             e->ool[slow].join = e->n;
         }
         return 1;
+    case SR(3, 0, 12, 11, 5): { /* ICC_SGI1R_EL1 write: hv_gic_fast_entry latches the SGI when every
+                                   target's line is already up; otherwise the helper does the delivery. */
+        if (read || !el1 || e->no_ijc) return 0;
+        int r = insn & 0x1f;
+        if (r == 31) put(e, 0xd2800000u | 7u); /* movz x7, #0 */
+        else if (is_stolen(r)) put(e, LDR_X(7, 28, slot_of(r)));
+        else put(e, MOV_X(7, r));
+        put(e, LDR_X(15, 28, HV_CPU_GIC_FAST_FN));
+        uint32_t to_slow1 = e->n;
+        put(e, CBZ_X(15));
+        put(e, STR_X(30, 28, HV_CPU_X(30)));
+        put(e, 0xd2800000u | (uint32_t)HV_GIC_OP_SGI << 5 | 6u); /* movz x6, #HV_GIC_OP_SGI */
+        put(e, BLR_X(15));
+        put(e, LDR_X(30, 28, HV_CPU_X(30)));
+        put(e, 0x910004c7u); /* add x7, x6, #1: 0 iff the helper is needed */
+        uint32_t to_slow2 = e->n;
+        put(e, CBZ_X(7));
+        uint32_t over = e->n;
+        put(e, B_OP);
+        uint32_t slow = e->n;
+        patch_branch(&e->w[to_slow1], (int64_t)slow - to_slow1);
+        patch_branch(&e->w[to_slow2], (int64_t)slow - to_slow2);
+        put(e, B_OP);
+        put_ool(e, (Ool){.kind = OOL_MSR_JOIN, .pc = pc, .insn = insn});
+        uint32_t join = e->n;
+        patch_branch(&e->w[over], (int64_t)join - over);
+        e->ool[e->nool - 1].join = join;
+        put_branch_exit(e, pc + 4, 0);
+        return 2;
+    }
     case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1: no line up reads spurious, as hv_sysreg_mrs does without the GIC lock;
                                  a private group-1 interrupt is acknowledged by hv_gic_fast_entry without the C helper. */
         if (!read || !el1) return 0;

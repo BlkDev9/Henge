@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar sits above the display upright, rises with the controls, and the upright display keeps the device's corner proportion
+- In the upright window the Touch Bar's popup stood under the display, over the tool row and
+  the trackpad, so the two overlapped. It now stands over the Mac's display's top edge — 10
+  points clear of it, the same distance the tool row keeps below it — while the keyboard is
+  closed (magnified, where the display fills the window, it stands above the floating pill
+  instead); over the keyboard it stays where it was (`ios/Henge/SessionView.swift`,
+  `ios/Henge/TouchBar.swift`).
+- The shelf's view fills the window (its popup is placed inside with `.position`), so the old
+  `.transition(.move(edge: .bottom))` moved that whole container by the window's height and
+  the popup near the bottom only arrived as the travel ended. A `TouchBarRise` transition
+  slides the popup itself up from below the window's bottom edge by its own distance from it,
+  on the controls' own bring-up curve (`DeskMotion.toolsRise`), so the Touch Bar takes part
+  in the slide instead of only the container below it
+  (`ios/Henge/TouchBar.swift`, `ios/Henge/SessionView.swift`).
+- Upright, the Mac's display floats inside the window, smaller than the device's screen, and
+  the device's full corner radius read over-rounded there against the landscape display's
+  corners. The upright display now scales that radius by its own height against the device's
+  short side — the same proportion the landscape display wears — so the corners match at the
+  smaller picture (`ios/Henge/SessionView.swift`).
+
+### The app goes full screen while a Mac runs, and the home bar no longer leaves it on the first swipe
+- The session view now hides the status bar on a phone as well as on an iPad (it used to be
+  hidden only when zoomed or on iPad), keeps the home indicator hidden
+  (`.persistentSystemOverlays(.hidden)`), and defers the bottom screen edge's system gestures
+  (`.defersSystemGestures(on: .bottom)`). Swiping up from the bottom of the Mac's screen — its
+  Dock, a window's lower edge — now only brings the home bar back instead of immediately
+  sending Henge to the Home Screen and pausing the Mac; the second swipe leaves
+  (`ios/Henge/SessionView.swift`).
+
 ### Details › Pointer can hide the Mac's cursor while finger touches are in use
 - A new switch under Details › Pointer, "Hide cursor while touching" (`henge.cursor.hideTouch`,
   off by default), hides the guest pointer while finger touches drive it. An external mouse
@@ -49,27 +78,35 @@ Every change keeps its original author in the git history.
   at the desktop-time fallback for a Mac that logs in by itself — and the shelf only draws the
   waiting strip from then on (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`).
 
-### Private GIC acknowledge and EOI run without the C helper
-- Non-spurious `ICC_IAR1_EL1` reads and `ICC_EOIR1_EL1` writes for the private group-1 interrupts
-  (SGIs and PPIs, INTIDs 0–31) now call a direct arm64 routine (`hv_gic_fast_entry`,
-  `host/enter.S`) from translated code instead of saving the block and entering the C helper
-  (`core/translate.c`). The routine takes the GIC's spin lock with a try-lock, acknowledges or
-  end-of-interrupts against the per-CPU bitmask state, recomputes the CPU's IRQ line from the
-  private masks and the cached best shared SPI, and sets `exit_req` after an EOI that raises an
-  unmasked line. Shared SPIs, group-0 work, FIQ lines, a busy lock and full priority stacks return
-  the sentinel `~0` and take the existing helper cold path (`OOL_MRS`/`OOL_MSR_JOIN`).
+### GIC CPU interface fast paths: private, shared and SGI delivery without the C helper
+- Non-spurious `ICC_IAR1_EL1` reads and `ICC_EOIR1_EL1` writes for private interrupts (SGIs and
+  PPIs, INTIDs 0–31) and shared SPIs (INTID 32 and up) now call a direct arm64 routine
+  (`hv_gic_fast_entry`, `host/enter.S`) from translated code instead of saving the block and
+  entering the C helper (`core/translate.c`). The routine takes the GIC's spin lock with a bounded
+  spin, acknowledges and end-of-interrupts against the fixed-offset GIC state, refreshes the
+  per-CPU cached best shared SPI by scanning the shared state in assembly when a shared interrupt
+  changes, recomputes both the IRQ and FIQ lines from private masks, cached shared SPIs and the
+  enabled groups, handles a full priority stack and sets `exit_req` when an EOI raises an unmasked
+  line or a multi-CPU line raises. A retargeted shared SPI deactivation, a missing HvCpu or a busy
+  lock still returns the sentinel `~0` and takes the existing helper cold path
+  (`OOL_MRS`/`OOL_MSR_JOIN`).
+- `ICC_SGI1R_EL1` writes (`core/translate.c`) also call the routine: when every target CPU's group
+  line is already asserted it latches the SGI without the helper and applies the same `irq_check`
+  as the MSR path; a down line or missing target CPU falls back to the C helper.
 - `HvGicCpu`'s private interrupt state is bitmask-per-field with fixed offsets in
   `core/gic_layout.h`, checked by static asserts in `devices/gicv3.c`; `HvGic` stores its runtime
-  pointers after the lock before the snapshot region, and the per-CPU `HvGicCpu` cache of the best
-  pending shared SPI (`spi_best`/`spi_best0`) is refreshed under the GIC lock whenever shared state
-  changes. The GIC lock is now a small atomic spinlock shared with the assembly routine.
-- Tests: `test_devices` adds `p_icc_private`, a JIT guest that software-pends a private interrupt
-  in a loop and asserts `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` take 0 MRS/MSR helpers (`test_devices` 641
-  checks); `test_gic_fast_paths` covers priority ties, nested running priority, shared SPI
-  fallback/tie, PMR masking, group-0 fallback, EOImode=1 and the EOI-raises-line `exit_req` path
-  through a minimal guest IRQ vector; the existing `p_icc_spurious` checks stay at 0 helpers. The
-  translation-cache format is now version 19 (`henge-trans-19`, `core/trans_cache.h`,
-  `docs/trans-cache.md`).
+  pointers after the lock before the snapshot region, and the shared SPI arrays have fixed offsets
+  for the assembly refresh. The per-CPU best shared SPI cache (`spi_best`/`spi_best0`) is packed
+  as `(priority << 16) | INTID` and refreshed under the GIC lock by both C and the direct routine.
+  The GIC lock is now a small atomic spinlock shared with the assembly routine.
+- Tests: `test_devices` adds `p_icc_private` (4096 private ack/EOI iterations: 0 MRS, 2 setup MSR
+  helpers), `p_icc_sgi` (SGI delivery to an asserted line, then both private acks: 0 MRS, 2 setup
+  MSRs), and `test_gic_fast_paths` covering priority ties, nested running priority, shared SPI
+  ack/EOI and cache refresh (priority queue, level repend, IRM route, Aff0 clamp), group-0/FIQ
+  line updates, PMR masking, EOImode=1, full priority stack, the EOI-raises-line `exit_req` path
+  through a minimal guest IRQ vector, the SGI fallback, group-0 SGI latch delivery and the
+  retargeted shared-SPI EOI fallback (`test_devices` 698 checks). The translation-cache format is
+  now version 19 (`henge-trans-19`, `core/trans_cache.h`, `docs/trans-cache.md`).
 
 ### Hits on the workload after the warm-profile pass
 - The workload test suite (`tests/test_workload.c`, `tests/workload_programs.S`) exercises the

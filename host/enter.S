@@ -525,121 +525,179 @@ _hv_xjump_thunk:
     ldr x1, [x28, #CPU_EXIT]
     br x1
 
-// hv_gic_fast_entry: private ICC_IAR1_EL1/ICC_EOIR1_EL1 without the C helper.
-// Called from translated code with x28 = HvCpu, x6 = op (HV_GIC_OP_*), x7 =
-// the EOIR1 INTID, and guest x30 saved in the HvCpu by the caller. Returns
-// the result in x6 (IAR1: the INTID or 1023; EOIR1: 0), or ~0 to ask for the
-// C helper. Guest x6, x7 and x15 are scratch (their values live in the HvCpu);
-// x9..x12 are saved to spill[0..3] and x13/x14 to their HvCpu slots, which
-// hold no live value while the guest registers are in host registers. The
-// same holds for x8 and x29's slots, used for x30 around the internal call.
-// Nothing here sets NZCV: the guest's flags are live in the host register.
+// hv_gic_fast_entry: ICC_IAR1_EL1/ICC_EOIR1_EL1 without the C helper, for
+// private and shared interrupts and both groups. Called from translated code
+// with x28 = HvCpu, x6 = op (HV_GIC_OP_*), x7 = the EOIR1 INTID, and guest
+// x30 saved in the HvCpu by the caller. Returns the result in x6 (IAR1: the
+// INTID or 1023; EOIR1: 0), or ~0 to ask for the C helper. Guest x6, x7 and
+// x15 are scratch (their values live in the HvCpu); x9..x12 are saved to
+// spill[0..3] and x13/x14 to their HvCpu slots, which hold no live value while
+// the guest registers are in host registers. The same holds for the x8, x16,
+// x17, x19 and x20 slots, used as scratch and for return addresses of the
+// internal routines. Nothing here sets NZCV: the guest's flags are live in
+// the host register.
+
+// Scan one spi_on word for enabled SPIs and update the packed best-SPI keys in
+// x12 (group 1) and x13 (group 0). x9 is this CPU's index, x14 the candidate
+// INTID, x15 the GIC and x10 this CPU's HvGicCpu. Clobbers x6, x7 and x11.
+.macro GIC_SPI_SCAN_WORD off, base, mask
+    ldr x11, [x15, #\off]
+.if \mask
+    and x11, x11, #\mask
+.endif
+.Lgsw_loop\@:
+    cbz x11, .Lgsw_done\@
+    rbit x6, x11
+    clz x6, x6
+    sub x7, x11, #1
+    and x11, x11, x7
+    add x14, x6, #\base
+    add x6, x15, x14
+    ldrb w7, [x6, #GIC_ENABLED_OFF]
+    cbz w7, .Lgsw_loop\@
+    ldrb w7, [x6, #GIC_ACTIVE_OFF]
+    cbnz w7, .Lgsw_loop\@
+    ldrb w7, [x6, #GIC_LATCH_OFF]
+    cbnz w7, .Lgsw_pending\@
+    ldrb w7, [x6, #GIC_LEVEL_OFF]
+    cbz w7, .Lgsw_loop\@
+    add x6, x6, #0x1000
+    ldrb w7, [x6, #(GIC_EDGE_OFF - 0x1000)]
+    cbnz w7, .Lgsw_loop\@
+.Lgsw_pending\@:
+    add x6, x15, x14, lsl #3
+    add x6, x6, #0x1000
+    ldr x6, [x6, #(GIC_ROUTE_OFF - 0x1000)]
+    tbnz x6, #31, .Lgsw_irm\@
+    ubfx w6, w6, #0, #8
+    ldr x7, [x15, #GIC_NCPUS_OFF]
+    ldr w7, [x7]
+    sub x7, x6, x7
+    tbnz x7, #63, .Lgsw_target\@
+    mov w6, #0
+.Lgsw_target\@:
+    sub x7, x6, x9
+    cbnz x7, .Lgsw_loop\@
+    b .Lgsw_eligible\@
+.Lgsw_irm\@:
+    cbnz x9, .Lgsw_loop\@
+.Lgsw_eligible\@:
+    add x7, x15, x14
+    ldrb w7, [x7, #GIC_GROUP_OFF]
+    add x6, x15, x14
+    add x6, x6, #0x1000
+    ldrb w6, [x6, #(GIC_PRIORITY_OFF - 0x1000)]
+    lsl w6, w6, #16
+    orr w6, w6, w14
+    cbnz w7, .Lgsw_g1\@
+    cbz x13, .Lgsw_set0\@
+    sub x7, x13, x6
+    tbnz x7, #63, .Lgsw_loop\@
+    cbz x7, .Lgsw_loop\@
+.Lgsw_set0\@:
+    mov x13, x6
+    b .Lgsw_loop\@
+.Lgsw_g1\@:
+    cbz x12, .Lgsw_set1\@
+    sub x7, x12, x6
+    tbnz x7, #63, .Lgsw_loop\@
+    cbz x7, .Lgsw_loop\@
+.Lgsw_set1\@:
+    mov x12, x6
+    b .Lgsw_loop\@
+.Lgsw_done\@:
+.endm
+
 _hv_gic_fast_entry:
     stp x9, x10, [x28, #CPU_SPILL0]
     stp x11, x12, [x28, #CPU_SPILL2]
     str x13, [x28, #CPU_X13_OFF]
     str x14, [x28, #CPU_X14_OFF]
+    str x30, [x28, #CPU_X8_OFF]
     ldr x15, [x28, #CPU_GIC_PTR]
     cbz x15, Lgic_fallback_nolock
-    // try-lock the GIC's spin lock (gicv3.c uses the same word)
-    ldaxr w9, [x15]
-    cbnz w9, Lgic_lock_busy
-    mov w10, #1
-    stlxr w11, w10, [x15]
-    cbnz w11, Lgic_lock_busy
+    // try-lock the GIC's spin lock (gicv3.c uses the same word); give up after
+    // a bounded spin and let the C helper lock and yield
+    mov w9, #128
+Lgic_try_lock:
+    ldaxr w10, [x15]
+    cbnz w10, Lgic_lock_busy
+    mov w11, #1
+    stlxr w12, w11, [x15]
+    cbnz w12, Lgic_lock_busy
+    b Lgic_locked
+Lgic_lock_busy:
+    clrex
+    sub w9, w9, #1
+    cbz w9, Lgic_fallback_nolock
+    yield
+    b Lgic_try_lock
+Lgic_locked:
     // x10 = &gic->cpu[this CPU]
     ldr x9, [x28, #CPU_GIC_CPU_IDX]
     add x10, x15, #GIC_CPU_OFF
     movz w11, #GIC_CPU_SIZE
     madd x10, x9, x11, x10
-    // depth >= 32, group-0 work, or a FIQ line: the C helper handles it
-    ldr w9, [x10, #GCF_DEPTH]
-    lsr w9, w9, #5
-    cbnz w9, Lgic_fallback_unlock
-    ldr w9, [x10, #GCF_LATCH]
-    ldr w11, [x10, #GCF_LEVEL]
-    ldr w12, [x10, #GCF_EDGE]
-    bic w11, w11, w12
-    orr w9, w9, w11                 // w9 = pending private (latch | level & ~edge)
-    ldr w12, [x10, #GCF_GROUP1]
-    bic w11, w9, w12
-    cbnz w11, Lgic_fallback_unlock  // any pending group-0 private interrupt
-    ldr x11, [x10, #GCF_SPI_BEST0]
-    cbnz x11, Lgic_fallback_unlock  // a pending group-0 shared interrupt
-    ldr x11, [x28, #CPU_LINES_PTR]
-    ldr x11, [x11]                  // irq_line low, fiq_line high
-    lsr x11, x11, #32
-    cbnz x11, Lgic_fallback_unlock  // the FIQ line is up
     sub w11, w6, #1
-    cbnz w11, Lgic_eoir1
+    cbz w11, Lgic_iar
+    sub w11, w6, #2
+    cbz w11, Lgic_eoir1
+    b Lgic_sgi
 
     // ---- ICC_IAR1_EL1 ----
 Lgic_iar:
-    ldr w11, [x15, #GIC_CTLR_OFF]
-    tbz w11, #1, Lgic_iar_spurious
-    ldr x11, [x10, #GCF_IGRPEN1]
-    tbz w11, #0, Lgic_iar_spurious
-    ldr w11, [x10, #GCF_ENABLED]
-    ldr w13, [x10, #GCF_ACTIVE]
-    bic w11, w11, w13
-    and w11, w11, w9
-    and w11, w11, w12
-    mov w14, #0x100                 // best priority, 0x100: none
-    mov w13, #0                     // best INTID
-    cbz w11, Lgic_iar_after_private
-Lgic_iar_scan:
-    rbit w9, w11
-    clz w9, w9                      // lowest set bit (lowest INTID on a tie)
-    add x6, x10, x9
-    ldrb w6, [x6, #GCF_PRIORITY]
-    sub x7, x14, x6
-    tbnz x7, #63, Lgic_iar_scan_next
-    cbz x7, Lgic_iar_scan_next
-    mov x14, x6
-    mov x13, x9
-Lgic_iar_scan_next:
-    sub w6, w11, #1
-    and w11, w11, w6
-    cbnz w11, Lgic_iar_scan
-Lgic_iar_after_private:
-    ldr x11, [x10, #GCF_SPI_BEST]
-    cbz x11, Lgic_iar_private_best
-    ubfx x12, x11, #16, #8
-    sub x11, x14, x12
-    cbz x11, Lgic_iar_private_best
-    tbz x11, #63, Lgic_fallback_unlock // a shared SPI outranks the private best
-Lgic_iar_private_best:
-    sub x11, x14, #0x100
-    cbz x11, Lgic_iar_spurious
-    ldr w11, [x10, #GCF_PMR]
-    sub x12, x14, x11
-    tbz x12, #63, Lgic_iar_spurious
-    ldr w11, [x10, #GCF_RUNNING]
-    sub x12, x14, x11
-    tbz x12, #63, Lgic_iar_spurious
-    // acknowledge: active, clear latch, push the stack, running = prio
+    bl Lgic_hppi
+    add x9, x6, #1
+    cbz x9, Lgic_iar_spurious     // no unmasked pending interrupt
+    sub w9, w13, #1
+    cbnz w9, Lgic_iar_spurious    // the best interrupt is group 0
+    str x6, [x28, #CPU_X20_OFF]
+    lsr w9, w6, #5
+    cbz w9, Lgic_iar_priv
+    // shared SPI: active = 1, latch = 0
+    add x9, x15, x6
+    add x11, x9, #GIC_ACTIVE_OFF
+    mov w12, #1
+    strb w12, [x11]
+    add x11, x9, #GIC_LATCH_OFF
+    strb wzr, [x11]
+    b Lgic_iar_after_state
+Lgic_iar_priv:
     mov w9, #1
-    lsl w9, w9, w13
+    lsl w9, w9, w6
     ldr w11, [x10, #GCF_ACTIVE]
     orr w11, w11, w9
     str w11, [x10, #GCF_ACTIVE]
     ldr w11, [x10, #GCF_LATCH]
     bic w11, w11, w9
     str w11, [x10, #GCF_LATCH]
-    ldr w11, [x10, #GCF_DEPTH]
-    add x9, x10, x11, lsl #2
-    add x9, x9, #GCF_STACK
-    lsl w12, w14, #16
-    orr w12, w12, w13
-    orr w12, w12, #0x1000000        // group 1
-    str w12, [x9]
-    add w11, w11, #1
-    str w11, [x10, #GCF_DEPTH]
-    str w14, [x10, #GCF_RUNNING]
-    str x30, [x28, #CPU_X8_OFF]
-    bl Lgic_update_line             // x14 = new irq_line
-    ldr x30, [x28, #CPU_X8_OFF]
-    mov w6, w13
+Lgic_iar_after_state:
+    // push the priority stack, unless it is full (then the top stays current)
+    ldr w9, [x10, #GCF_DEPTH]
+    lsr w11, w9, #5
+    cbnz w11, Lgic_iar_stack_full
+    add x11, x10, x9, lsl #2
+    add x11, x11, #GCF_STACK
+    lsl w12, w7, #16
+    orr w12, w12, w6
+    orr w12, w12, #0x1000000
+    str w12, [x11]
+    add w9, w9, #1
+    str w9, [x10, #GCF_DEPTH]
+    str w7, [x10, #GCF_RUNNING]
+    b Lgic_iar_running_done
+Lgic_iar_stack_full:
+    add x11, x10, #(GCF_STACK + 31 * 4)
+    ldrb w7, [x11, #2]
+    str w7, [x10, #GCF_RUNNING]
+Lgic_iar_running_done:
+    ldr x6, [x28, #CPU_X20_OFF]
+    lsr w9, w6, #5
+    cbz w9, Lgic_iar_need_line
+    bl Lgic_refresh_spi
+Lgic_iar_need_line:
+    bl Lgic_update_lines
+    ldr x6, [x28, #CPU_X20_OFF]
     b Lgic_return_unlock
 Lgic_iar_spurious:
     mov w6, #1023
@@ -647,8 +705,41 @@ Lgic_iar_spurious:
 
     // ---- ICC_EOIR1_EL1 ----
 Lgic_eoir1:
-    lsr w11, w7, #5
-    cbnz w11, Lgic_fallback_unlock  // shared or invalid INTID
+    sub x11, x7, #GIC_NUM_IRQS
+    tbnz x11, #63, Lgic_eoir_in_range
+    mov w6, #0                     // invalid INTID: C returns without touching state
+    b Lgic_return_unlock
+Lgic_eoir_in_range:
+    sub x11, x7, #32
+    tbnz x11, #63, Lgic_eoir_private
+    // shared SPI: if it deactivates, a retargeted SPI must go through the C
+    // helper (which refreshes and updates the other CPU's line and wakes it)
+    ldr w11, [x10, #GCF_ICC_CTLR]
+    tbnz w11, #1, Lgic_eoir_shared_ok
+    add x6, x15, x7, lsl #3
+    add x6, x6, #0x1000
+    ldr x6, [x6, #(GIC_ROUTE_OFF - 0x1000)]
+    tbnz x6, #31, Lgic_eoir_target0
+    ubfx w6, w6, #0, #8
+    ldr x11, [x15, #GIC_NCPUS_OFF]
+    ldr w11, [x11]
+    sub x11, x6, x11
+    tbnz x11, #63, Lgic_eoir_target
+    mov w6, #0
+Lgic_eoir_target:
+    ldr x9, [x28, #CPU_GIC_CPU_IDX]
+    sub x11, x6, x9
+    cbnz x11, Lgic_fallback_unlock
+    b Lgic_eoir_shared_ok
+Lgic_eoir_target0:
+    ldr x9, [x28, #CPU_GIC_CPU_IDX]
+    cbnz x9, Lgic_fallback_unlock
+Lgic_eoir_shared_ok:
+    mov w6, #1
+    b Lgic_eoir_pop
+Lgic_eoir_private:
+    mov w6, #0
+Lgic_eoir_pop:
     ldr w11, [x10, #GCF_DEPTH]
     cbz w11, Lgic_eoir_idle
     sub w11, w11, #1
@@ -666,87 +757,315 @@ Lgic_eoir_idle:
 Lgic_eoir_deact:
     ldr w11, [x10, #GCF_ICC_CTLR]
     tbnz w11, #1, Lgic_eoir_line  // EOImode=1: priority drop only
+    cbz w6, Lgic_eoir_deact_priv
+    // shared SPI deactivation: active[id] = 0, then refresh this CPU's bests
+    add x9, x15, x7
+    add x9, x9, #GIC_ACTIVE_OFF
+    strb wzr, [x9]
+    bl Lgic_refresh_spi
+    b Lgic_eoir_line
+Lgic_eoir_deact_priv:
     mov w9, #1
     lsl w9, w9, w7
     ldr w11, [x10, #GCF_ACTIVE]
     bic w11, w11, w9
     str w11, [x10, #GCF_ACTIVE]
 Lgic_eoir_line:
-    str x30, [x28, #CPU_X8_OFF]
-    bl Lgic_update_line             // x14 = new irq_line
-    ldr x30, [x28, #CPU_X8_OFF]
-    cbz w14, Lgic_eoir_done
+    bl Lgic_update_lines
+    // x6, x7 = new IRQ and FIQ lines; an unmasked one asks the block to leave
     ldr x11, [x28, #CPU_DAIF]
-    tbnz x11, #7, Lgic_eoir_done   // DAIF.I masked
-    mov w11, #1
-    str w11, [x28, #CPU_EXIT_REQ]
-Lgic_eoir_done:
+    cbz w6, Lgic_eoir_fiq_check
+    tbnz x11, #7, Lgic_eoir_fiq_check
+    mov w12, #1
+    str w12, [x28, #CPU_EXIT_REQ]
+Lgic_eoir_fiq_check:
+    cbz w7, Lgic_eoir_ok
+    tbnz x11, #6, Lgic_eoir_ok
+    mov w12, #1
+    str w12, [x28, #CPU_EXIT_REQ]
+Lgic_eoir_ok:
     mov w6, #0
     b Lgic_return_unlock
 
-// recompute this CPU's IRQ line after a private ack/EOI (group 0 is known
-// absent): x14 = line. Preserves x10, x13 and x15; clobbers x6, x7, x9,
-// x11, x12 and x14, and saves x30 in the guest x29 slot.
-Lgic_update_line:
-    str x30, [x28, #CPU_X29_OFF]
-    ldr w11, [x15, #GIC_CTLR_OFF]
-    tbz w11, #1, Lgul_off
-    ldr x11, [x10, #GCF_IGRPEN1]
-    tbz w11, #0, Lgul_off
-    ldr w11, [x10, #GCF_LATCH]
-    ldr w12, [x10, #GCF_LEVEL]
-    ldr w9, [x10, #GCF_EDGE]
-    bic w12, w12, w9
-    orr w11, w11, w12               // pending private
-    ldr w12, [x10, #GCF_ENABLED]
-    ldr w9, [x10, #GCF_ACTIVE]
-    bic w12, w12, w9
-    and w11, w11, w12
-    ldr w12, [x10, #GCF_GROUP1]
-    and w11, w11, w12
-    mov w14, #0x100
-    cbz w11, Lgul_spi
-Lgul_scan:
-    rbit w9, w11
-    clz w9, w9
-    add x6, x10, x9
-    ldrb w6, [x6, #GCF_PRIORITY]
-    sub x7, x14, x6
-    tbnz x7, #63, Lgul_next
-    cbz x7, Lgul_next
-    mov x14, x6
-Lgul_next:
+    // ---- ICC_SGI1R_EL1 (x7 = the value) ----
+    // Fast path when every hit CPU's group line is already asserted: just set
+    // the SGI latch bits (C skips update_cpu_line in the same case) and then
+    // the irq_check every MSR does. A down line or missing HvCpu falls back.
+Lgic_sgi:
+    mov x6, #0                     // hitmask of CPUs
+    ldr x10, [x15, #GIC_NCPUS_OFF]
+    ldr w10, [x10]
+    ldr x12, [x15, #GIC_CPUS_OFF]
+    mov x9, #0
+    cbz x10, .Lsgi_scan_done
+.Lsgi_loop:
+    ldr x11, [x12, x9, lsl #3]
+    cbz x11, .Lsgi_mp_t
+    ldr x11, [x11, #CPU_MPIDR_OFF]
+    and x11, x11, #0xffffff
+    b .Lsgi_have_mp
+.Lsgi_mp_t:
+    mov x11, x9
+.Lsgi_have_mp:
+    tbnz x7, #40, .Lsgi_irm
+    // non-IRM: Aff2:1:0 == mp[23:8], RS == mp[7:4], target list bit mp[3:0]
+    ubfx x14, x7, #16, #8
+    ubfx x13, x7, #32, #8
+    lsl x13, x13, #8
+    orr x14, x14, x13
+    ubfx x13, x7, #48, #8
+    lsl x13, x13, #16
+    orr x14, x14, x13
+    lsr x13, x11, #8
+    sub x13, x14, x13
+    cbnz x13, .Lsgi_next
+    ubfx x14, x7, #44, #4
+    ubfx x13, x11, #4, #4
+    sub x13, x14, x13
+    cbnz x13, .Lsgi_next
+    and x13, x11, #0xf
+    lsr x14, x7, x13
+    and x14, x14, #1
+    cbz x14, .Lsgi_next
+    b .Lsgi_hit
+.Lsgi_irm:
+    ldr x14, [x28, #CPU_GIC_CPU_IDX]
+    sub x14, x9, x14
+    cbz x14, .Lsgi_next
+.Lsgi_hit:
+    add x13, x15, #GIC_CPU_OFF
+    movz w14, #GIC_CPU_SIZE
+    madd x13, x9, x14, x13
+    ubfx x11, x7, #24, #4          // SGI INTID
+    ldr w13, [x13, #GCF_GROUP1]
+    lsr w13, w13, w11
+    and w13, w13, #1
+    ldr x14, [x12, x9, lsl #3]
+    cbz x14, Lgic_fallback_unlock
+    ldr x14, [x14, #CPU_LINES_PTR]
+    cbnz w13, .Lsgi_line_irq
+    ldr w13, [x14, #4]
+    cbz w13, Lgic_fallback_unlock
+    b .Lsgi_hit_ok
+.Lsgi_line_irq:
+    ldr w13, [x14]
+    cbz w13, Lgic_fallback_unlock
+.Lsgi_hit_ok:
+    mov w14, #1
+    lsl w14, w14, w9
+    orr x6, x6, x14
+.Lsgi_next:
+    add x9, x9, #1
+    sub x10, x10, #1
+    cbnz x10, .Lsgi_loop
+.Lsgi_scan_done:
+    cbz x6, .Lsgi_irq_check
+.Lsgi_latch:
+    rbit x9, x6
+    clz x9, x9
+    sub x11, x6, #1
+    and x6, x6, x11
+    add x13, x15, #GIC_CPU_OFF
+    movz w14, #GIC_CPU_SIZE
+    madd x13, x9, x14, x13
+    ubfx x11, x7, #24, #4
+    mov w14, #1
+    lsl w14, w14, w11
+    ldr w11, [x13, #GCF_LATCH]
+    orr w11, w11, w14
+    str w11, [x13, #GCF_LATCH]
+    cbnz x6, .Lsgi_latch
+.Lsgi_irq_check:
+    // the irq_check every MSR does: an unmasked current-CPU line asks to leave
+    ldr x11, [x28, #CPU_LINES_PTR]
+    ldr w12, [x11]
+    ldr w13, [x11, #4]
+    ldr x14, [x28, #CPU_DAIF]
+    cbz w12, .Lsgi_fiq_check
+    tbnz x14, #7, .Lsgi_fiq_check
+    mov w10, #1
+    str w10, [x28, #CPU_EXIT_REQ]
+.Lsgi_fiq_check:
+    cbz w13, .Lsgi_ok
+    tbnz x14, #6, .Lsgi_ok
+    mov w10, #1
+    str w10, [x28, #CPU_EXIT_REQ]
+.Lsgi_ok:
+    mov w6, #0
+    b Lgic_return_unlock
+
+// hppi(g, c, masked): x6 = best INTID or -1, x7 = priority (0x100 if none),
+// x13 = its group (0/1, -1 if none). Uses x15 (HvGic), x10 (this CPU's
+// HvGicCpu) and the CPU's cached best shared SPIs. Saves x30 in the x16 slot;
+// clobbers x6, x7, x9, x11, x12, x13 and x14.
+Lgic_hppi:
+    str x30, [x28, #CPU_X16_OFF]
+    // allowed private group mask: the enabled groups' bits
+    mov w9, #0
+    ldr w11, [x10, #GCF_GROUP1]
+    ldr w6, [x15, #GIC_CTLR_OFF]
+    tbz w6, #1, .Lh_g1_off
+    ldr x6, [x10, #GCF_IGRPEN1]
+    tbz w6, #0, .Lh_g1_off
+    mov w9, w11
+.Lh_g1_off:
+    ldr w6, [x15, #GIC_CTLR_OFF]
+    tbz w6, #0, .Lh_g0_off
+    ldr x6, [x10, #GCF_IGRPEN0]
+    tbz w6, #0, .Lh_g0_off
+    mvn w7, w11
+    orr w9, w9, w7
+.Lh_g0_off:
+    ldr w11, [x10, #GCF_ENABLED]
+    ldr w7, [x10, #GCF_ACTIVE]
+    bic w11, w11, w7
+    ldr w7, [x10, #GCF_LATCH]
+    ldr w6, [x10, #GCF_LEVEL]
+    ldr w14, [x10, #GCF_EDGE]
+    bic w6, w6, w14
+    orr w7, w7, w6
+    and w11, w11, w7
+    and w11, w11, w9
+    mov w12, #0x100
+    mov w13, #0
+    cbz w11, .Lh_after_private
+.Lh_scan:
+    rbit w6, w11
+    clz w6, w6
+    add x7, x10, x6
+    ldrb w7, [x7, #GCF_PRIORITY]
+    sub x14, x12, x7
+    tbnz x14, #63, .Lh_scan_next
+    cbz x14, .Lh_scan_next
+    mov x12, x7
+    mov x13, x6
+.Lh_scan_next:
     sub w6, w11, #1
     and w11, w11, w6
-    cbnz w11, Lgul_scan
-Lgul_spi:
-    ldr x11, [x10, #GCF_SPI_BEST]
-    cbz x11, Lgul_check
-    ubfx x12, x11, #16, #8
-    sub x11, x14, x12
-    tbnz x11, #63, Lgul_check
-    mov x14, x12
-Lgul_check:
-    sub x11, x14, #0x100
-    cbz x11, Lgul_off
+    cbnz w11, .Lh_scan
+.Lh_after_private:
+    // best shared SPI of each enabled group, from the per-CPU cache keys
+    mov w9, #-1
+    mov w11, #0
+    ldr w6, [x15, #GIC_CTLR_OFF]
+    tbz w6, #1, .Lh_spi0_check
+    ldr x6, [x10, #GCF_IGRPEN1]
+    tbz w6, #0, .Lh_spi0_check
+    ldr w6, [x10, #GCF_SPI_BEST]
+    cbz w6, .Lh_spi0_check
+    mov w9, w6
+    mov w11, #1
+.Lh_spi0_check:
+    ldr w6, [x15, #GIC_CTLR_OFF]
+    tbz w6, #0, .Lh_shared_done
+    ldr x6, [x10, #GCF_IGRPEN0]
+    tbz w6, #0, .Lh_shared_done
+    ldr w7, [x10, #GCF_SPI_BEST0]
+    cbz w7, .Lh_shared_done
+    sub x6, x9, x7
+    cbz x6, .Lh_shared_done
+    tbnz x6, #63, .Lh_shared_done
+    mov x9, x7
+    mov w11, #0
+.Lh_shared_done:
+    add w6, w9, #1
+    cbz w6, .Lh_no_shared       // no shared candidate
+    ubfx w6, w9, #16, #8         // shared priority
+    sub x7, x12, #0x100
+    cbz x7, .Lh_choose_shared    // no private candidate
+    sub x7, x12, x6
+    tbnz x7, #63, .Lh_choose_private
+    cbz x7, .Lh_choose_private   // a tie stays with the private interrupt
+.Lh_choose_shared:
+    and w6, w9, #0xffff
+    ubfx w7, w9, #16, #8
+    mov w13, w11
+    b .Lh_mask
+.Lh_choose_private:
+    mov x6, x13
+    mov x7, x12
+    ldr w11, [x10, #GCF_GROUP1]
+    lsr w11, w11, w6
+    and w13, w11, #1
+    b .Lh_mask
+.Lh_no_shared:
+    sub x7, x12, #0x100
+    cbz x7, .Lh_none
+    b .Lh_choose_private
+.Lh_mask:
     ldr w11, [x10, #GCF_PMR]
-    sub x12, x14, x11
-    tbz x12, #63, Lgul_off
+    sub x14, x7, x11
+    tbz x14, #63, .Lh_none
     ldr w11, [x10, #GCF_RUNNING]
-    sub x12, x14, x11
-    tbz x12, #63, Lgul_off
-    mov w14, #1
-    b Lgul_store
-Lgul_off:
-    mov w14, #0
-Lgul_store:
-    ldr x11, [x28, #CPU_LINES_PTR]
-    str w14, [x11]
-    ldr x30, [x28, #CPU_X29_OFF]
+    sub x14, x7, x11
+    tbz x14, #63, .Lh_none
+    b .Lh_ret
+.Lh_none:
+    movn x6, #0
+    mov x7, #0x100
+    movn x13, #0
+.Lh_ret:
+    ldr x30, [x28, #CPU_X16_OFF]
     ret
 
-Lgic_lock_busy:
-    clrex
+// Recompute both interrupt lines for this CPU from hppi, write them and ask
+// the CPU to leave if a line just rose on a multi-CPU machine (the C
+// update_cpu_line's wake of itself). Returns x6 = irq_line, x7 = fiq_line.
+// Preserves x10, x15 and x28; saves x30 in the x17 slot.
+Lgic_update_lines:
+    str x30, [x28, #CPU_X17_OFF]
+    bl Lgic_hppi
+    mov w12, #0
+    mov w14, #0
+    add x9, x6, #1
+    cbz x9, .Lul_apply
+    sub w9, w13, #1
+    cbnz w9, .Lul_fiq
+    mov w12, #1
+    b .Lul_apply
+.Lul_fiq:
+    mov w14, #1
+.Lul_apply:
+    ldr x11, [x28, #CPU_LINES_PTR]
+    ldr w9, [x11]
+    ldr w6, [x11, #4]
+    bic w7, w12, w9
+    bic w6, w14, w6
+    orr w7, w7, w6
+    str w12, [x11]
+    str w14, [x11, #4]
+    cbz w7, .Lul_done
+    ldr x9, [x15, #GIC_NCPUS_OFF]
+    ldr w9, [x9]
+    lsr w9, w9, #1
+    cbz w9, .Lul_done
+    mov w9, #1
+    str w9, [x28, #CPU_EXIT_REQ]
+.Lul_done:
+    mov w6, w12
+    mov w7, w14
+    ldr x30, [x28, #CPU_X17_OFF]
+    ret
+
+// Refresh this CPU's cached best shared SPI keys (k->spi_best, k->spi_best0)
+// from the shared SPI state, as gicv3.c's refresh_spi_best_cpu does. x15 and
+// x10 are preserved; saves x30 in the x19 slot; clobbers x6, x7, x9 and
+// x11..x14.
+Lgic_refresh_spi:
+    str x30, [x28, #CPU_X19_OFF]
+    mov x12, #0
+    mov x13, #0
+    ldr x9, [x28, #CPU_GIC_CPU_IDX]
+    GIC_SPI_SCAN_WORD GIC_SPI_ON_OFF, 0, 0xffffffff00000000
+    GIC_SPI_SCAN_WORD GIC_SPI_ON_OFF + 8, 64, 0
+    GIC_SPI_SCAN_WORD GIC_SPI_ON_OFF + 16, 128, 0
+    GIC_SPI_SCAN_WORD GIC_SPI_ON_OFF + 24, 192, 0
+    GIC_SPI_SCAN_WORD GIC_SPI_ON_OFF + 32, 256, 0x00000000ffffffff
+    str x12, [x10, #GCF_SPI_BEST]
+    str x13, [x10, #GCF_SPI_BEST0]
+    ldr x30, [x28, #CPU_X19_OFF]
+    ret
+
 Lgic_fallback_nolock:
     movn x6, #0
     b Lgic_restore
@@ -757,6 +1076,7 @@ Lgic_fallback_unlock:
 Lgic_return_unlock:
     stlr wzr, [x15]
 Lgic_restore:
+    ldr x30, [x28, #CPU_X8_OFF]
     ldp x9, x10, [x28, #CPU_SPILL0]
     ldp x11, x12, [x28, #CPU_SPILL2]
     ldr x13, [x28, #CPU_X13_OFF]

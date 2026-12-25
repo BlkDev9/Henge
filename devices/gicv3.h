@@ -29,8 +29,8 @@ typedef struct HvGicCpu {
     uint32_t running;            /* 0x20: running priority (0x100 idle) */
     uint32_t depth;              /* 0x24: active priority stack depth */
     uint8_t priority[32];        /* 0x28: per-INTID priority */
-    uint64_t spi_best;           /* 0x48: best pending group-1 SPI for this CPU */
-    uint64_t spi_best0;          /* 0x50: best pending group-0 SPI for this CPU */
+    uint64_t spi_best;           /* 0x48: (priority << 16) | INTID of the best pending group-1 SPI, 0 none */
+    uint64_t spi_best0;          /* 0x50: the same for group 0 */
     HvGicActive stack[32];       /* 0x58: acknowledged, not yet priority-dropped */
     uint8_t grpmod[32];          /* 0xd8: GICR_GRPMODR0, MMIO only */
     uint32_t waker;              /* 0xf8: GICR_WAKER */

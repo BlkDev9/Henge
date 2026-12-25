@@ -26,6 +26,17 @@ _Static_assert(offsetof(HvGic, percpu) == GIC_PERCU_OFF, "HvGic layout");
 _Static_assert(offsetof(HvGic, ncpus) == GIC_NCPUS_OFF, "HvGic layout");
 _Static_assert(offsetof(HvGic, ctlr) == GIC_CTLR_OFF, "HvGic layout");
 _Static_assert(offsetof(HvGic, cpu) == GIC_CPU_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, group) == GIC_GROUP_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, enabled) == GIC_ENABLED_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, latch) == GIC_LATCH_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, level) == GIC_LEVEL_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, active) == GIC_ACTIVE_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, priority) == GIC_PRIORITY_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, edge) == GIC_EDGE_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, route) == GIC_ROUTE_OFF, "HvGic layout");
+_Static_assert(offsetof(HvGic, spi_on) == GIC_SPI_ON_OFF, "HvGic layout");
+_Static_assert(sizeof(HvGic) == GIC_SPI_ON_OFF + GIC_SPI_ON_WORDS * 8, "HvGic size");
+_Static_assert(HV_GIC_NUM_IRQS == GIC_NUM_IRQS, "GIC INTID count");
 _Static_assert(sizeof(HvGicCpu) == GIC_CPU_SIZE, "HvGicCpu size");
 _Static_assert(offsetof(HvGicCpu, enabled) == GCF_ENABLED, "HvGicCpu layout");
 _Static_assert(offsetof(HvGicCpu, active) == GCF_ACTIVE, "HvGicCpu layout");
@@ -53,8 +64,14 @@ _Static_assert(offsetof(HvCpu, lines_ptr) == CPU_LINES_PTR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, exit_req) == CPU_EXIT_REQ, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, daif) == CPU_DAIF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, spill) == CPU_SPILL0, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x[8]) == CPU_X8_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, x[13]) == CPU_X13_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, x[14]) == CPU_X14_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x[16]) == CPU_X16_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x[17]) == CPU_X17_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x[19]) == CPU_X19_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x[20]) == CPU_X20_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, mpidr) == CPU_MPIDR_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, x[29]) == CPU_X29_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, x[30]) == CPU_X30_OFF, "HvCpu layout");
 
@@ -126,7 +143,8 @@ static int hppi(HvGic *g, int c, int masked) {
 }
 
 /* Best pending shared SPI for a CPU in one group, packed for the direct ICC fast
-   routine: bit 32 valid, bits 16..23 priority, bits 0..15 INTID. */
+   routine: (priority << 16) | INTID, 0 when none (INTIDs are 32 and up, so a
+   priority of 0 still has a nonzero key). */
 static uint64_t spi_best_for(HvGic *g, int c, int grp) {
     int best = -1, best_prio = 0x100;
     for (int w = 0; w < (HV_GIC_NUM_IRQS + 63) / 64; w++)
@@ -140,7 +158,7 @@ static uint64_t spi_best_for(HvGic *g, int c, int grp) {
                 best = i;
             }
         }
-    return best < 0 ? 0 : (uint64_t)best | (uint64_t)best_prio << 16 | UINT64_C(1) << 32;
+    return best < 0 ? 0 : (uint64_t)best | (uint64_t)best_prio << 16;
 }
 
 static void refresh_spi_best_cpu(HvGic *g, int c) {

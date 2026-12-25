@@ -18,6 +18,8 @@ DECLARE_PROGRAM(p_icc_spurious);
 DECLARE_PROGRAM(p_icc_private);
 DECLARE_PROGRAM(p_icc_iar1);
 DECLARE_PROGRAM(p_icc_eoir1);
+DECLARE_PROGRAM(p_icc_sgi);
+DECLARE_PROGRAM(p_icc_sgi_write);
 extern const char p_icc_vectors[];
 DECLARE_PROGRAM(p_timer_wfe);
 DECLARE_PROGRAM(p_isr_poll_wait);
@@ -1330,10 +1332,12 @@ static void capture_uart(void *opaque, uint8_t c) {
 static void gic_clean(void) {
     HvGic *g = board.gic;
     g->ctlr = 0;
-    memset(&g->cpu[0], 0, sizeof g->cpu[0]);
-    g->cpu[0].edge = 0xffffu;
-    g->cpu[0].running = 0x100;
-    g->cpu[0].waker = 6;
+    for (int c = 0; c < HV_MAX_CPUS; c++) {
+        memset(&g->cpu[c], 0, sizeof g->cpu[0]);
+        g->cpu[c].edge = 0xffffu;
+        g->cpu[c].running = 0x100;
+        g->cpu[c].waker = 6;
+    }
     memset(g->group, 0, sizeof g->group);
     memset(g->grpmod, 0, sizeof g->grpmod);
     memset(g->enabled, 0, sizeof g->enabled);
@@ -1484,24 +1488,25 @@ static void test_gic_fast_paths(void) {
         failures++;
     }
 
-    /* A higher-priority shared SPI takes the helper; a tie stays with the private
-       interrupt and no shared SPI is touched by the fast path. */
+    /* A higher-priority shared SPI is acknowledged and EOI'd by the fast path too; a
+       private tie stays with the private interrupt and no shared SPI is touched. */
     gic_clean();
     gic_ready();
     gic_priv(27, 0x80);
     gic_spi(33, 0x20, 1);
     hv_gicv3_update(g);
     if (run_gic_prog(&iar, 28, 0, &mrs, &msr) == 0) {
-        check("fast ICC SPI: helper for SPI", mrs, 1);
+        check("fast ICC SPI: 0 MRS", mrs, 0);
         check("fast ICC SPI: SPI acknowledged", cpu.x[2], 33);
         check("fast ICC SPI: SPI active", g->active[33], 1);
         check("fast ICC SPI: depth 1", k->depth, 1);
         check("fast ICC SPI: running 0x20", k->running, 0x20);
+        check("fast ICC SPI: line down active", m.percpu[0].irq_line, 0);
     } else {
         failures++;
     }
     if (run_gic_prog(&eoi, 29, 33, &mrs, &msr) == 0) {
-        check("fast ICC SPI EOI: helper", msr, 1);
+        check("fast ICC SPI EOI: 0 MSR", msr, 0);
         check("fast ICC SPI EOI: SPI deactivated", g->active[33], 0);
         check("fast ICC SPI EOI: private line repends", m.percpu[0].irq_line, 1);
         check("fast ICC SPI EOI: depth 0", k->depth, 0);
@@ -1533,6 +1538,82 @@ static void test_gic_fast_paths(void) {
         failures++;
     }
 
+    /* Two shared SPIs: acknowledging the best refreshes the CPU's cache to the
+       other one, and its EOI makes the remaining one visible and acknowledged. */
+    gic_clean();
+    gic_ready();
+    gic_spi(33, 0x40, 1);
+    gic_spi(34, 0x80, 1);
+    g->route[34] = 0xff; /* an Aff0 beyond ncpus routes to CPU 0 */
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 38, 0, &mrs, &msr) == 0) {
+        check("fast ICC SPI queue: first acked", cpu.x[2], 33);
+        check("fast ICC SPI queue: 0 MRS first", mrs, 0);
+        check("fast ICC SPI queue: cache moves to 34", k->spi_best, (0x80ull << 16) | 34);
+        check("fast ICC SPI queue: line masked by running", m.percpu[0].irq_line, 0);
+        if (run_gic_prog(&eoi, 39, 33, &mrs, &msr) == 0) {
+            check("fast ICC SPI queue EOI: 0 MSR", msr, 0);
+            check("fast ICC SPI queue EOI: line repends", m.percpu[0].irq_line, 1);
+            if (run_gic_prog(&iar, 40, 0, &mrs, &msr) == 0) {
+                check("fast ICC SPI queue: second acked", cpu.x[2], 34);
+                check("fast ICC SPI queue: 0 MRS second", mrs, 0);
+                check("fast ICC SPI queue: active 34", g->active[34], 1);
+                check("fast ICC SPI queue: cache cleared", k->spi_best, 0);
+            } else {
+                failures++;
+            }
+        } else {
+            failures++;
+        }
+    } else {
+        failures++;
+    }
+
+    /* A level-triggered shared SPI with an IRM route repends after EOI,
+       refreshed by the fast path. */
+    gic_clean();
+    gic_ready();
+    g->group[35] = 1;
+    g->enabled[35] = 1;
+    g->level[35] = 1;
+    g->priority[35] = 0x60;
+    g->route[35] = 1ull << 31; /* IRM: any CPU (CPU 0 here) */
+    g->spi_on[35 / 64] |= 1ull << (35 % 64);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 41, 0, &mrs, &msr) == 0) {
+        check("fast ICC SPI level: acked", cpu.x[2], 35);
+        check("fast ICC SPI level: 0 MRS", mrs, 0);
+        check("fast ICC SPI level: line down active", m.percpu[0].irq_line, 0);
+        if (run_gic_prog(&eoi, 42, 35, &mrs, &msr) == 0) {
+            check("fast ICC SPI level EOI: 0 MSR", msr, 0);
+            check("fast ICC SPI level EOI: repends line", m.percpu[0].irq_line, 1);
+            check("fast ICC SPI level EOI: cache has 35", k->spi_best, (0x60ull << 16) | 35);
+        } else {
+            failures++;
+        }
+    } else {
+        failures++;
+    }
+
+    /* A shared SPI deactivated under EOImode=1 keeps its active bit and line. */
+    gic_clean();
+    gic_ready();
+    gic_spi(36, 0x40, 1);
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 43, 0, &mrs, &msr) == 0 && cpu.x[2] == 36) {
+        k->icc_ctlr = 2;
+        if (run_gic_prog(&eoi, 44, 36, &mrs, &msr) == 0) {
+            check("fast ICC SPI EOImode: 0 MSR", msr, 0);
+            check("fast ICC SPI EOImode: stays active", g->active[36], 1);
+            check("fast ICC SPI EOImode: stack empty", k->depth, 0);
+            check("fast ICC SPI EOImode: line down", m.percpu[0].irq_line, 0);
+        } else {
+            failures++;
+        }
+    } else {
+        failures++;
+    }
+
     /* PMR masks: a down line reads spurious inline; a stale raised line takes the stub's
        mask check and returns spurious without changing the pending state. */
     gic_clean();
@@ -1560,18 +1641,84 @@ static void test_gic_fast_paths(void) {
         failures++;
     }
 
-    /* A pending group-0 private interrupt forces the helper, which still picks the
-       higher-priority group-1 interrupt. */
+    /* Pending group-0 private interrupts are part of hppi now: the group-1 ack
+       still runs fast, and an EOI exposing a group-0 interrupt raises fiq_line. */
     gic_clean();
     gic_ready();
+    g->ctlr = 3; /* enable group 0 too */
+    k->igrpen0 = 1;
     k->group1 = 1u << 27;
     gic_priv(27, 0x80);
     gic_priv(19, 0x90);
     hv_gicv3_update(g);
     if (run_gic_prog(&iar, 34, 0, &mrs, &msr) == 0) {
-        check("fast ICC group0: helper", mrs, 1);
+        check("fast ICC group0: 0 MRS", mrs, 0);
         check("fast ICC group0: group1 acked", cpu.x[2], 27);
         check("fast ICC group0: active 27", k->active & (1u << 27), 1u << 27);
+    } else {
+        failures++;
+    }
+    gic_clean();
+    gic_ready();
+    g->ctlr = 3;
+    k->igrpen0 = 1;
+    k->enabled = (1u << 21) | (1u << 20);
+    k->priority[21] = 0x40;
+    k->priority[20] = 0x80;
+    k->group1 = 1u << 21;
+    k->active = 1u << 21;
+    k->depth = 1;
+    k->stack[0] = (HvGicActive){21, 0x40, 1};
+    k->running = 0x40;
+    k->latch = 1u << 20;
+    hv_gicv3_update(g);
+    check("fast ICC group0 EOI: both lines down while masked", m.percpu[0].irq_line | m.percpu[0].fiq_line, 0);
+    if (run_gic_prog(&eoi, 45, 21, &mrs, &msr) == 0) {
+        check("fast ICC group0 EOI: 0 MSR", msr, 0);
+        check("fast ICC group0 EOI: IRQ line down", m.percpu[0].irq_line, 0);
+        check("fast ICC group0 EOI: FIQ line up", m.percpu[0].fiq_line, 1);
+    } else {
+        failures++;
+    }
+
+    /* A shared group-0 level SPI: EOI deactivates it through the fast path and
+       its refresh puts it in spi_best0; hppi then raises the FIQ line. */
+    gic_clean();
+    gic_ready();
+    g->ctlr = 3;
+    k->igrpen0 = 1;
+    g->group[37] = 0;
+    g->enabled[37] = 1;
+    g->level[37] = 1;
+    g->priority[37] = 0x50;
+    g->route[37] = 0;
+    g->spi_on[37 / 64] |= 1ull << (37 % 64);
+    g->active[37] = 1;
+    hv_gicv3_update(g);
+    check("fast ICC SPI group0: IRQ/FIQ lines down active", m.percpu[0].irq_line | m.percpu[0].fiq_line, 0);
+    if (run_gic_prog(&eoi, 47, 37, &mrs, &msr) == 0) {
+        check("fast ICC SPI group0 EOI: 0 MSR", msr, 0);
+        check("fast ICC SPI group0 EOI: deactivated", g->active[37], 0);
+        check("fast ICC SPI group0 EOI: spi_best0 key", k->spi_best0, (0x50ull << 16) | 37);
+        check("fast ICC SPI group0 EOI: FIQ line up", m.percpu[0].fiq_line, 1);
+        check("fast ICC SPI group0 EOI: IRQ line down", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+
+    /* A full priority stack (depth 32) leaves the top priority current, as the C path does. */
+    gic_clean();
+    gic_ready();
+    gic_priv(27, 0x80);
+    k->depth = 32;
+    k->stack[31] = (HvGicActive){19, 0x55, 1};
+    hv_gicv3_update(g);
+    if (run_gic_prog(&iar, 46, 0, &mrs, &msr) == 0) {
+        check("fast ICC depth 32: acked", cpu.x[2], 27);
+        check("fast ICC depth 32: 0 MRS", mrs, 0);
+        check("fast ICC depth 32: depth stays 32", k->depth, 32);
+        check("fast ICC depth 32: top priority current", k->running, 0x55);
+        check("fast ICC depth 32: active 27", k->active & (1u << 27), 1u << 27);
     } else {
         failures++;
     }
@@ -1636,6 +1783,69 @@ static void test_gic_fast_paths(void) {
         }
     }
 
+    /* An SGI whose target line is down takes the helper, which latches it and
+       raises the line; the fallback keeps the exact SGI1R semantics. */
+    static const TestProgram sgiw = TEST_PROGRAM(p_icc_sgi_write);
+    gic_clean();
+    gic_ready();
+    k->enabled = 1u << 5;
+    k->priority[5] = 0x80;
+    hv_gicv3_update(g);
+    if (run_gic_prog(&sgiw, 48, (5ull << 24) | 1, &mrs, &msr) == 0) {
+        check("fast SGI fallback: 1 MSR helper", msr, 1);
+        check("fast SGI fallback: latch set", k->latch & (1u << 5), 1u << 5);
+        check("fast SGI fallback: line up", m.percpu[0].irq_line, 1);
+        check("fast SGI fallback: x3 kept the value", cpu.x[3], (5ull << 24) | 1);
+    } else {
+        failures++;
+    }
+
+    /* A group-0 SGI whose target FIQ line is already up also latches without the helper. */
+    gic_clean();
+    gic_ready();
+    g->ctlr = 3;
+    k->igrpen0 = 1;
+    k->group1 = 0;
+    k->enabled = 1u << 27;
+    k->priority[27] = 0x80;
+    k->latch = 1u << 27;
+    hv_gicv3_update(g);
+    check("fast SGI group0: FIQ line up", m.percpu[0].fiq_line, 1);
+    check("fast SGI group0: IRQ line down", m.percpu[0].irq_line, 0);
+    if (run_gic_prog(&sgiw, 49, (5ull << 24) | 1, &mrs, &msr) == 0) {
+        check("fast SGI group0: 0 MSR helpers", msr, 0);
+        check("fast SGI group0: SGI 5 latched", k->latch & (1u << 5), 1u << 5);
+        check("fast SGI group0: FIQ line kept", m.percpu[0].fiq_line, 1);
+    } else {
+        failures++;
+    }
+
+    /* A shared SPI deactivated after being retargeted to another CPU takes the
+       helper (which refreshes both CPUs and could wake the other one). */
+    gic_clean();
+    gic_ready();
+    m.ncpus = 2;
+    g->group[38] = 1;
+    g->enabled[38] = 1;
+    g->priority[38] = 0x40;
+    g->route[38] = 1; /* CPU 1 */
+    g->spi_on[38 / 64] |= 1ull << (38 % 64);
+    g->active[38] = 1;
+    k->depth = 1;
+    k->stack[0] = (HvGicActive){38, 0x40, 1};
+    k->running = 0x40;
+    hv_gicv3_update(g);
+    if (run_gic_prog(&eoi, 50, 38, &mrs, &msr) == 0) {
+        check("fast ICC retarget EOI: helper", msr, 1);
+        check("fast ICC retarget EOI: deactivated", g->active[38], 0);
+        check("fast ICC retarget EOI: stack empty", k->depth, 0);
+        check("fast ICC retarget EOI: running idle", k->running, 0x100);
+    } else {
+        failures++;
+    }
+    m.ncpus = 1;
+    m.percpu[1].irq_line = m.percpu[1].fiq_line = 0;
+
     gic_clean(); /* clean for the timer tests that follow */
     check("fast ICC cleanup: line down", m.percpu[0].irq_line, 0);
 }
@@ -1686,6 +1896,27 @@ static void test_guest_programs(void) {
         check("private ICC: running idle", board.gic->cpu[0].running, 0x100);
         check("private ICC: active bit clear", board.gic->cpu[0].active & (1u << 27), 0);
         check("private ICC: IRQ line down", m.percpu[0].irq_line, 0);
+    } else {
+        failures++;
+    }
+    /* SGI delivery to a CPU whose line is already up only latches it; the two
+       setup MSRs are the only helpers in the whole program. */
+    static const TestProgram sgi = TEST_PROGRAM(p_icc_sgi);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 10, VMAPPLE_MEM + 0x10000);
+    hv_stats_total(&m, &st);
+    mrs0 = st.helper[HV_OP_MRS];
+    msr0 = st.helper[HV_OP_MSR];
+    if (run_jit(&m, &sgi, &init, &cpu, NULL) == 0) {
+        hv_stats_total(&m, &st);
+        check("fast SGI: 0 MRS helpers", st.helper[HV_OP_MRS] - mrs0, 0);
+        check("fast SGI: 2 setup MSR helpers", st.helper[HV_OP_MSR] - msr0, 2);
+        check("fast SGI: both latches set", cpu.x[6], (1u << 5) | (1u << 27));
+        check("fast SGI: SGI 5 acknowledged first", cpu.x[4], 5);
+        check("fast SGI: PPI 27 acknowledged second", cpu.x[5], 27);
+        check("fast SGI: stack empty", board.gic->cpu[0].depth, 0);
+        check("fast SGI: running idle", board.gic->cpu[0].running, 0x100);
+        check("fast SGI: line down", m.percpu[0].irq_line, 0);
     } else {
         failures++;
     }

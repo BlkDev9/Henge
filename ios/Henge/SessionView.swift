@@ -301,25 +301,11 @@ struct SessionView: View {
                 // stands over the loupe, and the loupe gives way to its place
                 // (`loupeRoom`): the strip is what says the screen's word while it is up,
                 // the loupe what shows the screen's picture. With the controls on it
-                // clears them: below the upright row, which sits under the screen, and
-                // above the floating pill, which sits at a landscape window's bottom.
+                // clears them: over the Mac's display upright (the tool row and the
+                // trackpad sit below the screen), and above the floating pill, which sits
+                // at a landscape window's bottom.
                 if touchBarOn && (typing || !controlsHidden) {
-                    // Overlays mode sits the strip snug at the window's bottom edge
-                    // (the Mac's picture runs behind it to the edge there), or just
-                    // under the upright row, which itself sits under the screen.
-                    let shelfBottom = !typing
-                        ? (landscape ? -insets.bottom : max(full.height - layout.screen.maxY - 72, 0))
-                        : 0
-                    TouchBarShelf(full: full, keyboard: insets.bottom + shelfBottom, overlay: !typing,
-                                  pastLogin: pastLoginScreen)
-                        // Above every row, the tool buttons included, while both cross the
-                        // window: the row rises behind the display as the keyboard opens,
-                        // and the popup stands at the keyboard's edge — it stays on top of
-                        // it all. Its own rise, from the edge it stands at, so the popup
-                        // and the strip in it travel as one instead of the black arriving
-                        // on the session's spring and the picture on another curve.
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        .zIndex(1)
+                    touchBarShelf(full: full, screen: layout.screen, landscape: landscape, insets: insets)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
@@ -454,8 +440,17 @@ struct SessionView: View {
             .accessibilityHidden(!showDetails)
             .animation(reduceMotion ? nil : DeskMotion.arrive, value: showDetails)
         }
-        .statusBarHidden(zoomed || Device.isPad)
+        // The Mac's session is a full-screen app: the status bar and the home indicator
+        // stand down for its whole life (the boot veil included), and the bottom edge's
+        // system swipe defers to the session. Without the deferral the first swipe up
+        // from the bottom of the Mac's screen — its Dock, a window's lower edge — sent
+        // Henge to the Home Screen at once and paused the Mac; now that swipe brings the
+        // home bar back and only the second one leaves. The window's safe insets move
+        // with them, which the session's layout reads (`full`, `insets`) and the close
+        // waits on (`closeSession` in HengeApp) so the page behind never jumps.
+        .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .bottom)
         // The shut-down question is answered where it is asked (stopPrompt, anchored to the
         // pressed button); the force question has no pressed button of its own — it is the
         // wait's verdict — so it stays a dialog at the screen's bottom.
@@ -1047,12 +1042,14 @@ struct SessionView: View {
             let big = full.height >= 600 // an iPad on its side, or a window on one
             // The picture's corner. Edge to edge the picture takes the device screen's own
             // shape — the device's round corners exactly, as the display is the screen.
-            // Pulled in from that edge — the typing step-back, or the turn to upright — the
-            // corner comes back and stays concentric with the device border: the device's own
-            // corner (`Device.screenCornerRadius`) less the pull-in beyond the strip the
-            // picture must stay out of, at least that pull-in itself, so it scales down with
-            // the shrinking picture instead of staying one flat cut, and a keyboard opening
+            // Pulled in from that edge — the typing step-back — the corner comes back and
+            // stays concentric with the device border: the device's own corner
+            // (`Device.screenCornerRadius`) less the pull-in beyond the strip the picture
+            // must stay out of, at least that pull-in itself, so it scales down with the
+            // shrinking picture instead of staying one flat cut, and a keyboard opening
             // starts the animation from the device's corners rather than a square display.
+            // The upright window scales it by the picture's own height instead (see the
+            // upright branch below).
             let hostCorner: CGFloat = Device.screenCornerRadius
             func concentric(_ pullIn: CGFloat, buffer: CGFloat) -> CGFloat {
                 let beyond = pullIn - buffer
@@ -1116,7 +1113,13 @@ struct SessionView: View {
                 screen = CGRect(x: 8, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
-                corner = concentric(width < full.width - 16 ? 8 : 0, buffer: 8)
+                // Upright the display floats inside the window, smaller than the device's
+                // screen: the device's own radius at full size read over-rounded on the
+                // smaller picture beside the landscape display, whose corners are the
+                // screen's own. The radius keeps the device's proportion instead — the
+                // screen's corner over the device's short side, at the picture's own
+                // height, so upright and landscape wear the same corners at their size.
+                corner = hostCorner * min(1, height / max(min(full.width, full.height), 1))
                 toolsY = screen.maxY + 10
                 let top = typing ? screen.maxY + 8 : toolsY + 54 + 10
                 let bottom = full.height - insets.bottom - (typing ? 8 : 0)
@@ -1312,6 +1315,42 @@ struct SessionView: View {
         }
         .buttonStyle(DeskToolButtonStyle())
         .accessibilityLabel(label)
+    }
+
+    /// The Touch Bar's shelf for a window. Its popup's bottom edge stands a clearance above
+    /// the window's bottom: the keyboard plus `gap` while typing, a `side` margin in the
+    /// landscape overlay (the Mac's picture runs behind it to the edge there), and upright
+    /// above the Mac's display — the tool row and the trackpad sit below the screen, so the
+    /// shelf stands over its top edge and overlaps neither. Its own rise, from the bottom
+    /// edge it stands at, carries the bar itself (the popup's own travel, `touchBarRise`) on
+    /// the controls' bring-up curve, so the touchbar slides up with the row instead of
+    /// riding a full-window container the move transition shifted offscreen.
+    private func touchBarShelf(full: CGSize, screen: CGRect, landscape: Bool, insets: EdgeInsets) -> some View {
+        let strip = touchBar.strip ?? touchBar.lastStrip
+        let height = TouchBarShelf.height(full: full, strip: strip)
+        let bottom: CGFloat
+        if typing {
+            bottom = insets.bottom + TouchBarShelf.gap
+        } else if landscape {
+            bottom = TouchBarShelf.side
+        } else if zoomed {
+            // Magnified upright the display fills the window, so there is no room above
+            // it: the shelf stands over the floating pill at the window's bottom instead
+            // (the pill's 50 points, 9 from the safe bottom, and the 8-point gap).
+            bottom = insets.bottom + 67
+        } else {
+            bottom = full.height - screen.minY + 10
+        }
+        let rise: AnyTransition = reduceMotion
+            ? .opacity
+            : .touchBarRise(travel: bottom + height).combined(with: .opacity)
+        return TouchBarShelf(full: full, bottom: bottom, pastLogin: pastLoginScreen)
+            // Above every row, the tool buttons included, while both cross the window: the
+            // row rises behind the display as the keyboard opens, and the popup stands at
+            // the keyboard's edge — it stays on top of it all.
+            .transition(rise)
+            .transaction { $0.animation = reduceMotion ? nil : DeskMotion.toolsRise }
+            .zIndex(1)
     }
 
     // MARK: Filling the phone
