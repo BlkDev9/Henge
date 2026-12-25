@@ -266,7 +266,30 @@ PROGRAM p_sysreg_el0
     mrs x2, cntfrq_el0         // allowed because CNTKCTL=1
     mrs x3, S3_0_C2_C1_0       // must UNDEF at EL0 (x20=ESR, x24=exc count, x25=vec)
     mrs x4, S3_0_C4_C2_4       // UAO must UNDEF at EL0
+    mrs x6, daif               // DAIF must UNDEF at EL0 without SCTLR_EL1.UMA
 END p_sysreg_el0
+
+// EL0 DAIF accesses with SCTLR_EL1.UMA set: the inline read/write paths.
+PROGRAM p_daif_el0
+    SETUP
+    mrs x0, sctlr_el1
+    orr x0, x0, #(1 << 9)      // UMA
+    msr sctlr_el1, x0
+    mov x0, #0
+    msr daif, x0
+    adr x1, 1f
+    msr elr_el1, x1
+    msr spsr_el1, xzr
+    eret
+1:  mrs x1, daif
+    msr daifset, #3
+    mrs x2, daif
+    mov x3, #0xc0
+    msr daif, x3
+    mrs x4, daif
+    msr daifclr, #3
+    mrs x5, daif
+END p_daif_el0
 
 // The test raises the IRQ line before running; it is masked until DAIFClr.
 PROGRAM p_irq

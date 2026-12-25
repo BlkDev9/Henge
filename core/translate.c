@@ -1591,12 +1591,22 @@ static void put_pstate_bit(Emit *e, int rt, int bit, int read) {
    the new flags' branch cache. PAN: the bit, then likewise. Returns 0 if not
    handled, 1 if the block carries on, 2 if it ended. */
 static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
-    if (!(e->flags & HV_BLOCK_EL1) || e->m->log >= 3) return 0;
+    if (e->m->log >= 3) return 0;
+    int el1 = (e->flags & HV_BLOCK_EL1) != 0;
     int imm_form = ((insn >> 19) & 3) == 0;
     uint32_t field = ((insn >> 16) & 7) << 3 | ((insn >> 5) & 7), imm = (insn >> 8) & 0xf;
     uint32_t reg = (insn >> 5) & 0xffff;
     int daif_reg = !imm_form && reg == (3u << 14 | 3u << 11 | 4u << 7 | 2u << 3 | 1u); /* MSR DAIF, Xt */
-    if (!e->no_ijc && ((imm_form && (field == 036 || field == 037)) || daif_reg)) {
+    int daif = (imm_form && (field == 036 || field == 037)) || daif_reg;
+    if (!el1 && !daif) return 0; /* EL0 reaches only DAIFSet/DAIFClr and DAIF, and only with SCTLR_EL1.UMA */
+    if (!e->no_ijc && daif) {
+        if (!el1) {
+            /* EL0 may write DAIF only when SCTLR_EL1.UMA is set; the helper raises the
+               undefined instruction otherwise. */
+            put(e, LDR_X(6, 28, HV_CPU_SCTLR_EL1));
+            put(e, 0x36000000u | (9u << 19) | 6u);                                   /* tbz x6, #9, ool */
+            put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn});
+        }
         if (daif_reg) {
             int rt = insn & 0x1f;
             if (rt == 31) put(e, 0xd2800006u);                                        /* movz x6, #0 */
@@ -1617,6 +1627,7 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         }
         return 1;
     }
+    if (!el1) return 0;
     if (imm_form && field == 003) { /* MSR UAO, #imm */
         uint8_t s = 15;
         spill(e, &s, 1);
@@ -1819,6 +1830,8 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     return 1;
 }
 
+/* Returns 0 if not handled, 1 if handled and the block carries on, 2 if handled and the
+   block ended (the exit has been emitted). */
 static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     if (((insn >> 19) & 3) == 0 || e->m->log >= 3) return 0; /* MSR (immediate) or sysreg trace */
     int read = (insn >> 21) & 1, rt = insn & 0x1f;
@@ -1994,10 +2007,54 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         if (read) put_load_field(e, rt, HV_CPU_SP_EL0);
         else put_store_field(e, rt, HV_CPU_SP_EL0);
         return 1;
-    case SR(3, 3, 4, 2, 1): /* DAIF: reads only; writes can unmask interrupts */
-        if (!read || !el1) return 0;
-        put_load_field(e, rt, HV_CPU_DAIF);
+    case SR(3, 3, 4, 2, 1): /* DAIF: EL1, or EL0 with SCTLR_EL1.UMA (the helper raises UNDEF otherwise) */
+        if (!read) return 0;
+        if (el1) {
+            put_load_field(e, rt, HV_CPU_DAIF);
+            return 1;
+        }
+        put(e, LDR_X(6, 28, HV_CPU_SCTLR_EL1));
+        put(e, 0x36000000u | (9u << 19) | 6u); /* tbz x6, #9, ool */
+        put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
+        {
+            uint32_t slow = e->nool - 1;
+            put_load_field(e, rt, HV_CPU_DAIF);
+            e->ool[slow].join = e->n;
+        }
         return 1;
+    case SR(3, 0, 12, 12, 0): /* ICC_IAR1_EL1: no line up reads spurious, as hv_sysreg_mrs does without the GIC lock */
+        if (!read || !el1) return 0;
+        put(e, LDR_X(6, 28, HV_CPU_LINES_PTR));
+        put(e, 0xb94000c6u); /* ldr w6, [x6] */
+        {
+            uint32_t to_fast = e->n;
+            put(e, 0x34000006u); /* cbz w6, spurious */
+            put_helper(e, pc, insn, HV_OP_MRS);
+            uint32_t to_join = e->n;
+            put(e, B_OP);
+            patch_branch(&e->w[to_fast], (int64_t)e->n - to_fast);
+            put_const_to(e, rt, 1023);
+            patch_branch(&e->w[to_join], (int64_t)e->n - to_join);
+        }
+        return 1;
+    case SR(3, 0, 12, 12, 1): { /* ICC_EOIR1_EL1: a spurious EOI (1023) touches no GIC state */
+        if (read || !el1 || e->no_ijc) return 0;
+        int r = insn & 0x1f;
+        if (r == 31) put(e, 0xd2800006u); /* movz x6, #0 */
+        else if (is_stolen(r)) put(e, LDR_X(6, 28, slot_of(r)));
+        else put(e, MOV_X(6, r));
+        put(e, UBFM_X(6, 6, 0, 23));                                    /* ubfx x6, x6, #0, #24 */
+        put(e, 0xd1000000u | 1023u << 10 | 6u << 5 | 6u);                /* sub x6, x6, #1023 */
+        uint32_t to_slow = e->n;
+        put(e, CBNZ_X(6));                                               /* not spurious: helper */
+        uint32_t to_join = e->n;
+        put(e, B_OP);
+        patch_branch(&e->w[to_slow], (int64_t)e->n - to_slow);
+        put_helper(e, pc, insn, HV_OP_MSR);
+        patch_branch(&e->w[to_join], (int64_t)e->n - to_join);
+        put_branch_exit(e, pc + 4, 0);
+        return 2;
+    }
     case SR(3, 0, 4, 2, 0): /* SPSel */
         if (!read || !el1) return 0;
         put_const_to(e, rt, (uint64_t)spx);
@@ -2074,8 +2131,9 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_MEMORY:
         translate_mem(e, insn, pc);
         return 0;
-    case HV_INSN_SYSREG:
-        if (translate_sysreg_inline(e, insn, pc)) return 0;
+    case HV_INSN_SYSREG: {
+        int sr = translate_sysreg_inline(e, insn, pc);
+        if (sr) return sr - 1; /* 1: carries on, 2: the block ended */
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
             put_helper(e, pc, insn, HV_OP_MRS);
             return 0;
@@ -2150,6 +2208,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         }
         put_exit(e, pc + 4);
         return 1;
+    }
     case HV_INSN_SYS: {
         uint32_t crn = (insn >> 12) & 0xf, crm = (insn >> 8) & 0xf, op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7;
         /* Data-cache maintenance by VA or set/way: memory here is coherent, so

@@ -7,11 +7,13 @@
 
 #include "pvg_lite.h"
 #include "sysreg.h"
+#include "translate.h"
 #include "vmapple.h"
 #include "vtdec_wire.h"
 
 DECLARE_PROGRAM(p_timer_irq);
 DECLARE_PROGRAM(p_timer_poll);
+DECLARE_PROGRAM(p_icc_spurious);
 DECLARE_PROGRAM(p_timer_wfe);
 DECLARE_PROGRAM(p_isr_poll_wait);
 DECLARE_PROGRAM(p_wfe_stream);
@@ -1334,6 +1336,20 @@ static void test_guest_programs(void) {
     g->cpu[0].waker = 6;
     memset(&init, 0, sizeof init);
     seed_cpu(&init, 3, VMAPPLE_MEM + 0x10000);
+    static const TestProgram spurious = TEST_PROGRAM(p_icc_spurious);
+    m.stats_interval = 1000000;
+    HvStats st;
+    hv_stats_total(&m, &st);
+    uint64_t mrs0 = st.helper[HV_OP_MRS], msr0 = st.helper[HV_OP_MSR];
+    if (run_jit(&m, &spurious, &init, &cpu, NULL) == 0) {
+        check("spurious IAR1", cpu.x[3], 1023);
+        hv_stats_total(&m, &st);
+        check("spurious ICC: 0 MRS helpers", st.helper[HV_OP_MRS] - mrs0, 0);
+        check("spurious ICC: 0 MSR helpers", st.helper[HV_OP_MSR] - msr0, 0);
+    } else {
+        failures++;
+    }
+    m.stats_interval = 0;
     uint64_t t0 = hv_counter();
     if (run_jit(&m, &timer, &init, &cpu, NULL) == 0) {
         check("timer IRQ INTID", cpu.x[20], 27);
@@ -1342,6 +1358,7 @@ static void test_guest_programs(void) {
         check("not absurdly long (< 50 ms)", hv_counter() - t0 < 24000 * 50, 1);
         check("no stray exceptions", cpu.x[23], 0);
         check("RPR idle after EOI", cpu.x[12], 0xff);
+        check("spurious ICC IAR1", cpu.x[14], 1023);
     } else {
         failures++;
     }

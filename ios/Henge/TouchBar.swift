@@ -211,11 +211,19 @@ private struct TouchBarEscapeKey: View {
     @State private var down = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: glass * 0.18, style: .continuous)
+        // The cap is as tall as the Touch Bar's glass popup beside it (its padding
+        // included), as the MacBook Pro's key sits flush with the strip's height, and
+        // its corners round like the glass's own.
+        let capHeight = glass + 2 * TouchBarShelf.padding
+        let shape = RoundedRectangle(cornerRadius: min(capHeight * 0.27, TouchBarShelf.corner),
+                                     style: .continuous)
         return Text("esc")
             .font(.system(size: max(glass * 0.42, 9), weight: .medium, design: .rounded))
             .foregroundStyle(Color.white.opacity(down ? 0.95 : 0.82))
-            .frame(width: glass * TouchBarShelf.escWidthRatio, height: glass)
+            // The label sits at the cap's left edge, as the MacBook Pro's key prints it,
+            // not centred in the cap.
+            .padding(.leading, capHeight * 0.3)
+            .frame(width: glass * TouchBarShelf.escWidthRatio, height: capHeight, alignment: .leading)
             .background(shape.fill(Color(white: down ? 0.10 : 0.16)))
             .overlay {
                 if landscape {

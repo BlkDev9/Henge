@@ -12,6 +12,7 @@ DECLARE_PROGRAM(p_el0);
 DECLARE_PROGRAM(p_sysregs);
 DECLARE_PROGRAM(p_sysreg_fast);
 DECLARE_PROGRAM(p_sysreg_el0);
+DECLARE_PROGRAM(p_daif_el0);
 DECLARE_PROGRAM(p_irq);
 DECLARE_PROGRAM(p_fptrap);
 DECLARE_PROGRAM(p_psci);
@@ -177,10 +178,26 @@ int main(void) {
         check("sysreg_el0", "CNTFRQ EL1", c.x[0], 24000000);
         check("sysreg_el0", "DCZID EL0", c.x[1], 4);
         check("sysreg_el0", "CNTFRQ EL0", c.x[2], 24000000);
-        check("sysreg_el0", "2 UNDEF traps (PAuth+UAO)", c.x[24], 2);
+        check("sysreg_el0", "3 UNDEF traps (PAuth+UAO+DAIF)", c.x[24], 3);
         check("sysreg_el0", "last ESR UNDEF", c.x[20], 0x02000000);
         check("sysreg_el0", "vector lower EL", c.x[25], 0x400);
     }
+
+    static const TestProgram de = TEST_PROGRAM(p_daif_el0);
+    m.stats_interval = 1000000;
+    hv_stats_total(&m, &st);
+    uint64_t mrs1 = st.helper[HV_OP_MRS], msr1 = st.helper[HV_OP_MSR];
+    if (!run(&de, &c, 0)) {
+        check("daif_el0", "initial DAIF", c.x[1], 0);
+        check("daif_el0", "DAIFSet at EL0", c.x[2], 0xc0);
+        check("daif_el0", "MSR DAIF at EL0", c.x[4], 0xc0);
+        check("daif_el0", "DAIFClr at EL0", c.x[5], 0);
+        check("daif_el0", "no exceptions", c.x[24], 0);
+        hv_stats_total(&m, &st);
+        check("daif_el0", "0 MRS helpers", st.helper[HV_OP_MRS] - mrs1, 0);
+        check("daif_el0", "0 MSR helpers", st.helper[HV_OP_MSR] - msr1, 0);
+    }
+    m.stats_interval = 0;
 
     static const TestProgram irq = TEST_PROGRAM(p_irq);
     m.percpu[0].irq_line = 1;

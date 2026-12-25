@@ -2061,12 +2061,21 @@ struct SessionView: View {
         HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the device")")
         // The display's built-in flags and mode ladder are the 27-era driver's; a guest older
         // than Sequoia runs the old one, which misreads them (Sonoma's black regions, missing UI).
+        // The guest's macOS major also goes to the device-tree fixup (HV_GUEST_OS_MAJOR): macOS 27
+        // keys the tall menu bar and the Dynamic Island off Mac17,13's panel alone, and every
+        // other notched model's /product keys are honoured only by Sequoia.
         if let os = mac.osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression),
-           let major = Int(os[r].prefix(while: { $0.isNumber })), major < 15 {
-            setenv("HV_DISPLAY_LEGACY", "1", 1)
-            HengeLog.log("session", "\(os) runs the old GPU driver: the display keeps the page it read before")
+           let major = Int(os[r].prefix(while: { $0.isNumber })) {
+            if major < 15 {
+                setenv("HV_DISPLAY_LEGACY", "1", 1)
+                HengeLog.log("session", "\(os) runs the old GPU driver: the display keeps the page it read before")
+            } else {
+                unsetenv("HV_DISPLAY_LEGACY")
+            }
+            setenv("HV_GUEST_OS_MAJOR", "\(major)", 1)
         } else {
             unsetenv("HV_DISPLAY_LEGACY")
+            unsetenv("HV_GUEST_OS_MAJOR")
         }
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1

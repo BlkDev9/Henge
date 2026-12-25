@@ -38,12 +38,24 @@ static char want_name[40], want_model[32], want_soc[32], want_board[16];
    (artwork-device-subtype: 1986 on the 14-inch trees, 2266 on the 16-inch),
    and whether the panel has a cut-out at all. Zero height: no display
    identity is written -- the panel has no camera housing.
-   The three keys 887aba6 added (artwork-device-subtype, artwork-scale-factor,
-   front-cam-offset-from-center) were taken out in 0b8bdb5 while the macOS 27
-   iBootStage1 panic had no name; the panic was the page-table walk cache
-   answering from before the tables were built (mmu.c), not these writes, so
-   they are back. They stay out until a 27 boot is clean without them. */
+   The guest's macOS major (guest_os_major below) decides which notched
+   models' keys a guest honours: Mac17,13 whatever it runs, the rest only
+   Sequoia. */
 static uint32_t want_island_pt, want_subtype;
+/* The guest's macOS major version: hv_dt_fixup_start reads HV_GUEST_OS_MAJOR,
+   which the app sets from the Mac's osName (0 when nothing said it). macOS 27
+   keys the tall menu bar and the Dynamic Island off Mac17,13's panel alone --
+   a 27 guest shows them for that model and for no other -- while Sequoia
+   (15) honours every notched model's keys. A start that knows the guest's
+   version writes Mac17,13's keys whatever the guest runs and every other
+   notched model's only on Sequoia; unknown keeps the old behaviour, every
+   notched model writes (the tests and the command-line tool). */
+static int guest_os_major;
+static int display_identity_os_ok(void) {
+    if (!guest_os_major) return 1;
+    if (!strcmp(want_model, "Mac17,13")) return 1;
+    return guest_os_major == 15;
+}
 /* The display identity switch for this start (hv_dt_fixup_set_display_identity
    below): 1 writes /product's display keys where the tree carries the slots,
    0 writes none of them. Set before start, taken there; a start with no call
@@ -476,9 +488,68 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         }
         off += (taken + 3) & ~3u;
     }
-    /* The /product display identity is no longer inserted: iBootStage1 walks
-       the tree and a moved tail panics macOS 27 (b52410ccdddf740:497). The keys
-       are set only where the tree already carries the slot (in place, above). */
+    /* The /product display identity, inserted where the tree carries none of the
+       slots (the VM firmware's tree does not): a notched model's keys are appended
+       after its last property, moving its children along in the grow slack the
+       same way a grown value does. The node's prop_count rises to match, and the
+       walk's returned size grows with it, so the published length follows
+       (patch_final republishes it). The Mac's occlusion key goes first: it is the
+       one that turns the tall menu bar and the island on. Only on the finished
+       tree `boot_args` names (grow_final_only), never on a copy iBoot still
+       builds in iBootStage1: patch_final passes final_only=1 and does not wait
+       for iBoot's finalize, so this insert runs at the first poll after
+       `boot_args` names the tree, while iBoot still runs -- before the kernel
+       exists, and before the 20 ms wait 41c18ae added around it. That is the
+       timing the tall bar worked at, and the iBootStage1 panic the insert was
+       twice blamed for was the walk cache (mmu.c) and then the guest's RAM size
+       (6cb12d4: b52410ccdddf740:497 is the 2 GB-or-less panic), not this growth. */
+    if (apply && display_on && parent_is_product && want_island_pt && grow_root && grow_final_only) {
+        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
+                                            "artwork-scale-factor", "front-cam-offset-from-center",
+                                            "has-round-cornered-mac-display", "oled-display",
+                                            "supports-burnin-mitigation"};
+        uint64_t at = (uint64_t)(p - grow_root);
+        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            const char *nm = names[k];
+            uint8_t *q = p + 8;
+            int have = 0;
+            for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
+                uint32_t sz = le32(q + 32) & 0x7fffffff;
+                if (!memcmp(q, nm, strlen(nm) + 1)) have = 1;
+                q += 36 + ((sz + 3) & ~3u);
+            }
+            if (have) continue;
+            uint32_t vsz = !strcmp(nm, "front-cam-offset-from-center") ? 20 : 4;
+            uint64_t need = 36 + ((vsz + 3) & ~3u);
+            if (at + off > grow_span || grow_span + need > grow_room) continue;
+            memmove(p + off + need, p + off, grow_span - (at + off));
+            uint8_t *slot = p + off;
+            memset(slot, 0, 32);
+            memcpy(slot, nm, strlen(nm));
+            put_le32(slot + 32, vsz);
+            memset(slot + 36, 0, (vsz + 3) & ~3u);
+            if (!strcmp(nm, "artwork-device-subtype"))
+                put_le32(slot + 36, want_subtype); /* the panel's native height in pixels */
+            else if (!strcmp(nm, "artwork-scale-factor"))
+                put_le32(slot + 36, 2);
+            else if (!strcmp(nm, "front-cam-offset-from-center")) {
+                static const uint8_t blob[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
+                                                 0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+                                                 0x00, 0x00, 0x00, 0x00};
+                memcpy(slot + 36, blob, 20);
+            } else
+                put_le32(slot + 36, 1); /* the flag keys are 1 */
+            put_le32(p, nprop + 1);
+            nprop++;
+            off += need;
+            grow_span += need;
+            (*changed)++;
+            if (!diag) {
+                diag = 1;
+                fprintf(stderr, "hengevm: device tree: /product gains %s\n", nm);
+            }
+        }
+    }
     /* The root's rom, where the tree carries no slot for it. No tree Apple ships
        has one -- the firmware's DeviceTree.vma2macosap (checked against the macOS
        27.2 restore image) and a real Mac's (DeviceTree.j714sap) alike carry the
@@ -980,12 +1051,14 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     /* The model's panel cut-out: a panel with one gets /product's display
        identity (the Mac's partially-occluded-display and the rest), and the
        cut-out height in points stays the island-notch-location value an
-       iPhone-shaped tree expects. Only a model with a cut-out gets them. */
+       iPhone-shaped tree expects. Only a model with a cut-out gets them, and
+       only where this guest honours them (display_identity_os_ok). */
+    guest_os_major = getenv("HV_GUEST_OS_MAJOR") ? atoi(getenv("HV_GUEST_OS_MAJOR")) : 0;
     if (want_model[0] && display_on) {
         uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
         hv_platform_model_display(want_model, &cpx_w, &cpx_h, &cmm_w, &cmm_h, &cut_w, &cut_h);
         (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
-        if (cut_h && cut_w) {
+        if (cut_h && cut_w && display_identity_os_ok()) {
             want_island_pt = (cut_h + 1) / 2;
             want_subtype = hv_platform_model_artwork(want_model); /* as the model's real tree names it */
         }
@@ -1120,7 +1193,7 @@ static uint64_t room_after(uint64_t off, uint64_t len) {
    structure, so the growth stops there. Only patch_final uses this: by then
    `boot_args` names the tree, so iBootStage1 is over. */
 static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 0, cap = 64;
+    uint64_t room = 0, cap = 368;
     while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
     return room;
 }

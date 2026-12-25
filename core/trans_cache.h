@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 15u
+#define HV_TRANS_CACHE_VERSION 16u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -80,10 +80,12 @@
    15 follows groups refilling their TLB range through HV_OP_GROUP instead of carrying a cold copy
    of their instructions, and the shared cold indirect-branch/return tails: a version 13 plan still
    holds the older words (and the helper call where CLREX now writes two words), and a version 14
-   plan's groups still carry the fallback copy. hv_translate_emitter_stamp
+   plan's groups still carry the fallback copy. Version 16 follows EL0 DAIF accesses being inlined
+   with a runtime SCTLR_EL1.UMA check and the spurious ICC_IAR1/ICC_EOIR1 fast paths: a version 15
+   plan still calls the helper for those. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-15"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-16"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

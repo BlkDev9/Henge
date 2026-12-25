@@ -76,6 +76,9 @@ PROGRAM p_timer_irq
     mrs x11, cntvct_el0
     msr daifset, #2
     mrs x12, icc_rpr_el1            // idle again after EOI
+    mov x14, #1023
+    msr icc_eoir1_el1, x14          // spurious EOI: inline fast path
+    mrs x14, icc_iar1_el1           // no pending interrupt: spurious read fast path
 END p_timer_irq
 
 // The GIC as p_timer_irq brings it up, for the virtual timer's PPI 27 alone.
@@ -202,6 +205,13 @@ PROGRAM p_uart
     b 1b
 2:  ldr w4, [x0, #0xfe0]            // PeriphID0
 END p_uart
+
+// Spurious ICC accesses take the inline fast paths (no helper).
+PROGRAM p_icc_spurious
+    mov x2, #1023
+    msr icc_eoir1_el1, x2
+    mrs x3, icc_iar1_el1
+END p_icc_spurious
 
 uart_msg:
     .asciz "hello from the guest\n"

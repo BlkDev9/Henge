@@ -6,6 +6,50 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar's esc key is as tall as the strip beside it, with the glass's corner radius
+- The esc key was drawn at the glass picture's height without the popup's padding, so it
+  sat shorter than the Touch Bar next to it. It is now as tall as the glass popup itself and
+  takes the same corner radius (scaled down for short strips), matching the MacBook Pro's
+  cap (`ios/Henge/TouchBar.swift`).
+- The "esc" label sits at the cap's left edge with a padding, as the MacBook Pro's key prints
+  it, instead of centred in the cap (`ios/Henge/TouchBar.swift`).
+
+### /product's display identity is inserted again, and only the guest's macOS decides which models get it
+- The tall menu bar and Dynamic Island keys stopped reaching the guest: c4303c8 took the
+  finished-tree `/product` insert out whole, blaming the `b52410ccdddf740:497` iBootStage1
+  panic — but 6cb12d4 later proved that panic is the guest's RAM size (2 GB or less), and the
+  same panic had already been mislaid on the walk cache once. With the insert gone, the keys
+  were written only where the tree already carries the slots, and the VM firmware's tree
+  carries none, so macOS 27 drew the generic menu bar (Sequoia's own reads kept working where
+  they did). The insert is back in `host/dt_fixup.c`: on the finished tree `boot_args` names
+  (`grow_final_only`, the timing the tall bar worked at), occlusion key first, the grow slack
+  cap back to 368 bytes, and `tests/test_dt_fixup.c` expects the keys again — a boot log
+  should say `hengevm: device tree: /product gains partially-occluded-display`.
+- macOS 27 shows the tall menu bar and island for Mac17,13's panel alone; every other notched
+  model's keys it ignores, while Sequoia honours them all. The app now tells the engine the
+  guest's macOS major (`HV_GUEST_OS_MAJOR`, set from the Mac's osName in SessionView beside
+  `HV_DISPLAY_LEGACY`), and `hv_dt_fixup_start` writes Mac17,13's keys whatever the guest runs
+  and every other notched model's only on Sequoia (15). No env var — the tests and the
+  command-line tool — keeps the old every-model behaviour (`host/dt_fixup.c`,
+  `ios/Henge/SessionView.swift`).
+
+### Profile-driven inlining: EL0 DAIF and spurious GIC CPU-interface accesses
+- The first real guest boot's `HV_STATS` `reg_sites` profile put `MRS DAIF`, `MSR DAIF`,
+  `DAIFSet`/`DAIFClr` at EL0 and `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` among the busiest helper calls.
+  EL0 DAIF accesses are now translated inline like the EL1 ones (`core/translate.c`,
+  `translate_sysreg_inline` and `translate_msr_inline`): the emitted code checks `SCTLR_EL1.UMA`
+  at run time and branches to the helper only when it is clear, which leaves the undefined-instruction
+  trap exactly as before. `ICC_IAR1_EL1` reads take the same lock-free spurious path as
+  `icc_read` when this CPU's IRQ line is clear, and `ICC_EOIR1_EL1` writes skip the helper when the
+  value is the spurious 1023, which touches no GIC state. Non-spurious accesses still call the
+  helper.
+- Tests: `test_exc` covers `MRS DAIF`, `MSR DAIF`, `DAIFSet` and `DAIFClr` at EL0 with UMA set
+  (and checks that no helper is called), plus the UMA-clear UNDEF trap; `test_devices` covers both
+  spurious ICC fast paths with zero helper calls, and the existing timer IRQ handler still takes
+  the non-spurious helper path.
+- The translation-cache format is now version 16 (`henge-trans-16`) for these emitter changes;
+  `core/trans_cache.h`, `docs/trans-cache.md`.
+
 ### Groups refill their TLB range; a permanent miss runs a plain block
 - A grouped access's whole-range TLB miss no longer branches to a duplicated cold copy of the
   group's instructions whose memory accesses each called `hv_mem_emulate`. The cold path calls the
