@@ -1935,6 +1935,12 @@ struct SessionView: View {
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)
+        if ram > UInt64(mac.ramMB) {
+            // Raised to macOS 27's least memory (GuestMemory.prepare says why): keep it on the Mac.
+            var raised = mac
+            raised.ramMB = Int(ram)
+            Machines.shared.update(raised)
+        }
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {
             bootFailure = BootFailure(kind: .memory,

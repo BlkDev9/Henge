@@ -117,9 +117,9 @@ struct MacSettingsView: View {
                     Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
                 }
-                Stepper("Memory", value: memoryGB, in: Device.memoryChoices)
+                Stepper("Memory", value: memoryGB, in: Device.minimumRAMGB(forOS: mac.osName)...16)
                     .font(.system(size: 16))
-                if let note = Device.memoryNote(memoryGBShown) {
+                if let note = Device.memoryNote(memoryGBShown, osName: mac.osName) {
                     Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
             }
@@ -381,9 +381,10 @@ struct MacSettingsView: View {
 
     /// The memory figure and the Memory stepper's value, in GB. The stepper takes an explicitly typed Binding, for the
     /// same reason as aspectChoice: get/set closures passed inline make the whole call one big inference.
-    private var memoryGBShown: Int { mac.ramMB / 1024 }
+    private var memoryGBShown: Int { max(mac.ramMB / 1024, Device.minimumRAMGB(forOS: mac.osName)) }
     private var memoryGB: Binding<Int> {
-        Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() })
+        let least = Device.minimumRAMGB(forOS: mac.osName)
+        return Binding(get: { max(mac.ramMB / 1024, least) }, set: { mac.ramMB = $0 * 1024; save() })
     }
 
     /// The model-identifier toggle, with its side effect. Inline, a get/set pair on a Toggle is another

@@ -211,7 +211,13 @@ enum GuestMemory {
         // Mac (#221). They are given back when QEMU starts in any case; this gives them back before the measurement.
         henge_ios_release_high_room()
         let reach = henge_largest_mapping_mb()
-        let ram = min(UInt64(mac.ramMB), room, reach > 512 ? reach - 512 : 0) / 512 * 512
+        // macOS 27's iBootStage1 panics on 2 GB or less, whatever shape the host RAM has: give it 4 GB.
+        let least = Device.minimumRAMGB(forOS: mac.osName) * 1024
+        let asked = max(mac.ramMB, least)
+        if asked > mac.ramMB {
+            HengeLog.log("session", "\(mac.osName ?? "macOS 27") needs more than 2 GB to boot: guest RAM raised from \(mac.ramMB) MB to \(asked) MB")
+        }
+        let ram = min(UInt64(asked), room, reach > 512 ? reach - 512 : 0) / 512 * 512
         HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach))")
         return ram
     }

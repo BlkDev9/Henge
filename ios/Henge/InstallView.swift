@@ -16,6 +16,8 @@ struct InstallView: View {
     @State private var release = MacOSRelease.all.first(where: Installer.haveImage) ?? MacOSRelease.recommended
     @State private var name = "Mac"
     @State private var ramGB = Device.suggestedRAMGB
+    /// The memory the new Mac gets: never below what its macOS boots with (macOS 27 needs 4 GB).
+    private var chosenRAMGB: Int { max(ramGB, Device.minimumRAMGB(forOS: release.name)) }
     @State private var diskGiB = Installer.defaultDiskGiB
     @State private var deleteAfter = false
     @State private var refresh = 0 // redraws the list when a download is deleted
@@ -228,16 +230,17 @@ struct InstallView: View {
                 .padding(.horizontal, 17)
                 .padding(.vertical, 14)
             Rectangle().fill(Desk.hairline).frame(height: 0.5)
-            Stepper(value: $ramGB, in: Device.memoryChoices) {
+            Stepper(value: Binding(get: { chosenRAMGB }, set: { ramGB = $0 }),
+                    in: Device.minimumRAMGB(forOS: release.name)...16) {
                 HStack {
                     Text("Memory").font(.system(size: 16))
                     Spacer()
-                    Text("\(ramGB) GB").font(.system(size: 16, weight: .semibold))
+                    Text("\(chosenRAMGB) GB").font(.system(size: 16, weight: .semibold))
                 }
             }
             .padding(.horizontal, 17)
             .padding(.vertical, 10)
-            if let note = Device.memoryNote(ramGB) {
+            if let note = Device.memoryNote(chosenRAMGB, osName: release.name) {
                 Text(note)
                     .font(.system(size: 13))
                     .foregroundStyle(Desk.dim)
@@ -270,7 +273,7 @@ struct InstallView: View {
         .deskCard()
 
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
-            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter, diskGiB: diskGiB)
+            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: chosenRAMGB * 1024, cpus: cpus, keepImage: !deleteAfter, diskGiB: diskGiB)
         }
         .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
         .disabled(!jitReady || Device.chipTooOld)

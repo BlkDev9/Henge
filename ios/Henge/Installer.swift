@@ -443,6 +443,12 @@ final class Installer: NSObject, ObservableObject {
             phase = .failed("Unsupported disk size. Choose 64, 128, 256 or 512 GiB.")
             return
         }
+        // macOS 27's iBootStage1 panics on 2 GB or less, whatever shape the host RAM has.
+        let leastRAM = Device.minimumRAMGB(forOS: release.name) * 1024
+        let chosenRAM = max(ramMB, leastRAM)
+        if chosenRAM > ramMB {
+            HengeLog.log("install", "\(release.name) needs more than 2 GB to boot: the Mac is made with \(chosenRAM) MB instead of \(ramMB) MB")
+        }
         phase = .checking
         machineName = name
         UIApplication.shared.isIdleTimerDisabled = true // the screen locking would suspend the download and the restore
@@ -459,7 +465,7 @@ final class Installer: NSObject, ObservableObject {
                 let ipsw = try await download(release)
                 try checkImage(ipsw, release.name)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskGiB: diskGiB,
+                var mac = try prepare(name: name, ramMB: chosenRAM, rom: rom, diskGiB: diskGiB,
                                       identity: SoftwareIdentity.make())
                 mac.osName = release.name
                 made = mac

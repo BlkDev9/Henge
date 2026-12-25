@@ -6,6 +6,28 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### macOS 27 needs more than 2 GB: the iBootStage1 panic was the Mac's RAM size, not its shape
+- Every macOS 27 boot that panicked at `iBoot Panic: : b52410ccdddf740:497` (Mac17,13 at 1024 and
+  2048 MB, Mac14,2 at 2048 MB, all anonymous in-footprint) was at 2 GB of guest RAM or less.
+  macOS 27's iBootStage1 (mBoot-20457) does not boot below that: MacStadium's 2026 compatibility
+  matrix says "macOS 27 VMs need more than 2 GB of RAM to boot. With 2 GB or less, the VM fails to
+  start." The same build boots Sequoia 15.6.1 at 2048 and 3072 MB anonymous, and the macOS 27 runs
+  that reached the desktop were 4 GB or more (PR #8's 4 GB guest, the 6144 MB logs). The
+  in-footprint shape was never the difference; the failing runs were simply the small ones.
+- `Device.minimumRAMGB(forOS:)` is 4 GB for macOS 27 (1 GB for earlier releases):
+  `GuestMemory.prepare` raises a smaller Mac to it and says so in the log
+  (`macOS 27 needs more than 2 GB to boot: guest RAM raised from 2048 MB to 4096 MB`), and the
+  boot keeps the raised size in `machine.json`. A new macOS 27 Mac is made with at least 4 GB
+  (`Installer.start`), and the Memory stepper in Mac settings and the Install tab count from that
+  floor. Earlier macOS releases keep their 1–16 GB choices.
+- `madvise(MADV_PROTECT, 1024)` is removed from the anonymous path (`devices/vmapple.c`): XNU has
+  no such advice (10 is MADV_PAGEOUT, 11 MADV_ZERO) and it returned EINVAL on every boot, so the
+  log wrongly reported "MADV_PROTECT refused". The log is the plain `guest RAM (N MB) is anonymous,
+  in the footprint` again, and the prefault thread stays.
+- Not built or booted here (the Linux VM has no Xcode): the next macOS 27 boot at 4 GB in-footprint
+  is the test, and the log must show `guest RAM 4096 MB (asked 2048...)` (or asked 4096) followed
+  by `Supervisor iBootStage1`.
+
 ### The plan arena is the size of the code cache, not a quarter of it
 - The arena held 512 MB of plans against a 1.8 GB code cache (a quarter of it, and the cap-on-env at
   1 GB), and every log had it pinned at 512.0 MB of 512.0: the boot that fills the code cache makes
