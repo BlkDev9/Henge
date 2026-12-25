@@ -160,7 +160,7 @@ A load maps the file (`MAP_PRIVATE`) instead of reading it, when the file is at 
 arena `HV_TRANS_CACHE_MB` asks for. The plans are then a view of the file's own pages: a start costs
 no arena-sized read and no arena-sized heap, and a plan is faulted in when it is first replayed.
 Making room writes into that mapping, so a page it compacts is copied once and the rest stay the
-file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 256 MB
+file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 1.5 GB
 arena a boot asks for -- is read into that arena instead, because a small file must not cap what the
 boot can record; its plans are in the heap, where recording appends to them and a turn-over only
 moves them. A loaded cache gets entry headroom (an eighth more, plus 256) so that recording does not
@@ -180,7 +180,7 @@ written:
 The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
 does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
 done. The copy is of the live plans rather than the whole arena, but while it is live the cache costs
-twice the plans it holds: with the arena the size of the code cache that is over a gigabyte, on top of
+twice the plans it holds: with an arena of 1.5 GB that is over a gigabyte, on top of
 a boot that is already near the app's memory limit. A boot that dies at a save -- the background save
 is the likeliest moment, since that is when iOS is looking -- comes back with `HV_TRANS_CACHE_MB`
 lower. The blobs are written grouped by guest page and VA rather than in translation order, so the
@@ -189,11 +189,12 @@ own order and each entry's offset follows its blob.
 
 ## Bounds, and what happens when they are reached
 
-The cache holds 256 MB of plans per boot by default under a 1.5 GB code cache, and the code cache's
-own size above it (`HV_TRANS_CACHE_MB` names the arena exactly, up to 4 GB -- the most a 32-bit plan
-offset can address) and between 65536 and 8M entries, sized from the arena at about one plan in 512
-bytes. The entries used to stop at 65536 whatever the arena was, which capped a boot at about 30 MB
-of plans however much room it had been given. The spill below is where a bigger cache really lives:
+The cache holds 1.5 GB of plans per boot by default, whatever the code cache is, and the code
+cache's own size when that is above 1.5 GB (the 1.8 GB choice gets 1.8 GB; `HV_TRANS_CACHE_MB`
+names the arena exactly, up to 4 GB -- the most a 32-bit plan offset can address) and between 65536
+and 8M entries, sized from the arena at about one plan in 512 bytes. The entries used to stop at
+65536 whatever the arena was, which capped a boot at about 30 MB of plans however much room it had
+been given. The spill below is where a bigger cache really lives:
 it is the size of the code cache, and it is written as plans are dropped rather than copied whole at
 a save.
 

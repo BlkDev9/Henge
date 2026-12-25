@@ -26,10 +26,11 @@
 
 /* ---- The spill file: what making room drops, kept instead of lost ------------------------------
 
-   The arena is what a guest can afford to hold in RAM (24 MB by default), and the code cache is
-   1.5 GB: a boot drops millions of blocks at the ring's segment boundaries, and the arena can hold a
-   few tens of thousands of their plans. So every plan it drops is appended to a file instead, and a
-   replay that misses the arena asks that file before it decodes anything. A block that comes back is
+   The arena is what one boot keeps in RAM (1.5 GB by default, or the code cache's own size above
+   1.5 GB; core/machine.c), and the code cache is 1 GB by default: a boot drops millions of blocks at
+   the ring's segment boundaries, and the arena holds only part of their plans. So every plan it
+   drops is appended to a file instead, and a replay that misses the arena asks that file before it
+   decodes anything. A block that comes back is
    then placed -- patched, chained, given a slot -- without one guest instruction being decoded or one
    word emitted.
 

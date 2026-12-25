@@ -61,13 +61,13 @@ enum JITBootstrap {
     /// never asks for more). 1 GB takes about 1.5 s to prepare, and a first boot through Setup makes that much code; a full flush drops all of it.
     static let codeCacheKey = "henge.perf.codeCacheMB"
     /// 512 MB, 1 GB, 1.5 GB or 1.8 GB (Settings > Performance > Code cache; without a choice there, by the memory limit:
-    /// 1.5 GB with about 6 GB, as on 12 GB iPhones; 512 MB under 3.5 GB, as on 6 GB devices without the increased memory
-    /// limit, where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). A bigger cache fills and empties
+    /// 1 GB from 3.5 GB of limit; 512 MB under it, as on 6 GB devices without the increased memory limit, where 1 GB and
+    /// its records left a 2 GB Mac too little room in Setup, #70). The default was 1.5 GB where the limit allowed it; it
+    /// starts at 1 GB now, and the translation arena keeps its 1.5 GB (core/machine.c). A bigger cache fills and empties
     /// less often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75
     /// of its size, so 1.8 GB is about 3.15 GB with the region). 2.5 GB was tried and taken back: on the 8 GB iPad it
     /// left too little room for the guest's RAM and was not runnable. Fixed for the launch: the region is claimed once.
-    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536
-        : Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
+    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
     static let jitBytes: Int = {
         switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {
         case 2560: return 1843 << 20 /* the 2.5 GB cache was taken back: run its choice at the new largest */

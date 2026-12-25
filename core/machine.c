@@ -658,19 +658,21 @@ static int init_rest(HvMachine *m) {
        much a warm boot can replay: the boot that fills a 1.8 GB code cache makes about 1.4 GB of plans,
        so 512 MB kept about a third of them and the rest were decoded again (the arena pinned at
        512.0 MB of 512.0 in every log).
-       The arena is therefore the code cache's own size (256 MB under a 1.5 GB code cache, where the
-       memory is not there to match the two): a boot keeps what it translated, and a warm boot whose
-       file is at least this big maps it instead of reading it, so the arena costs nothing until the
-       guest fills it. What is real is the save's copy -- a dump copies the live plans while the Mac
-       runs, so while a save is live the cache costs twice the plans it holds. A boot that is already
-       near the app's limit dies at that moment, not in the translation; HV_TRANS_CACHE_MB lower is the
-       way back. HV_TRANS_CACHE_MB names the arena exactly, up to 4 GB -- past that a 32-bit plan
-       offset cannot point into it. */
+       The arena is therefore 1.5 GB by default whatever the code cache is, and a code cache above
+       1.5 GB takes its own size (the 1.8 GB choice asks for 1.8 GB): a boot keeps what it
+       translated, and a warm boot whose file is at least this big maps it instead of reading it,
+       so the arena costs nothing until the guest fills it. It used to be 256 MB under a 1.5 GB
+       code cache; with the code cache's default back at 1 GB (ios/Henge/JIT/JITBootstrap.swift),
+       256 MB would keep a fifth of what one boot makes. What is real is the save's copy -- a dump
+       copies the live plans while the Mac runs, so while a save is live the cache costs twice the
+       plans it holds. A boot that is already near the app's limit dies at that moment, not in the
+       translation; HV_TRANS_CACHE_MB lower is the way back. HV_TRANS_CACHE_MB names the arena
+       exactly, up to 4 GB -- past that a 32-bit plan offset cannot point into it. */
     {
-        size_t mb = 256;
+        size_t mb = 1536;
         const char *v = getenv("HV_TRANS_CACHE_MB");
         if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 4096 ? 4096 : (size_t)atoi(v);
-        else if (bytes >= (size_t)1536 << 20) mb = bytes >> 20;
+        else if (bytes > (size_t)1536 << 20) mb = bytes >> 20;
         size_t plans = (mb << 20) / 512;
         if (plans < (1u << 16)) plans = 1u << 16;
         if (plans > (1u << 23)) plans = 1u << 23;

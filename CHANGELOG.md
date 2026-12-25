@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translation arena keeps 1.5 GB while the JIT code cache starts at 1 GB
+- The default code cache (`JITBootstrap.defaultCodeCacheMB`) is 1 GB now, where the memory limit
+  allowed 1.5 GB before; 512 MB under 3.5 GB of limit stays. A code cache costs about 1.75 times
+  its size in MB (the Settings note), so the default region goes from about 2.6 GB to about
+  1.75 GB at launch. The 512 MB, 1.5 GB and 1.8 GB choices stay.
+- The translation cache arena (`core/machine.c`, `hv_trans_cache_init`) is 1.5 GB by default
+  whatever the code cache is: it was 256 MB under a 1.5 GB code cache and the code cache's own
+  size above. It still follows the code cache when that is above 1.5 GB, so the 1.8 GB choice
+  keeps its 1.8 GB arena. The arena is `calloc`'d and only costs pages the guest fills, and
+  `HV_TRANS_CACHE_MB` still names it exactly (4 MB to 4 GB). The fingerprint does not cover the
+  arena size, so the existing cache file still loads.
+- `docs/trans-cache.md` and the comments in `JITBootstrap.swift` and `core/machine.c` say the same.
+- Not built or booted here (the Linux VM has no Xcode): the launch line's "a N MB JIT region", the
+  warm boot's `trans cache: ... plans (N MB)`, and the arena pinning at 1536.0 MB of 1536.0 in the
+  stats are the checks.
+
 ### macOS 27 needs more than 2 GB: the iBootStage1 panic was the Mac's RAM size, not its shape
 - Every macOS 27 boot that panicked at `iBoot Panic: : b52410ccdddf740:497` (Mac17,13 at 1024 and
   2048 MB, Mac14,2 at 2048 MB, all anonymous in-footprint) was at 2 GB of guest RAM or less.
