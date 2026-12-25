@@ -8,8 +8,9 @@ import UIKit
 ///
 /// Clicking depends on the input mode (Settings > Trackpad):
 ///  - Touchscreen: the surface itself clicks. A quick tap is a left click, a quick
-///    two-finger tap is a right click, and touching then holding presses the button
-///    down so moving drags. These go out as mouse buttons alongside the pad's fingers.
+///    two-finger tap is a right click, and pressing while standing still (or close
+///    to it) is a right click too; holding down and moving drags. These go out as
+///    mouse buttons alongside the pad's fingers.
 ///  - Volume buttons: the surface only points and gestures; the clicks live on the
 ///    volume keys (VolumeClicks), so a tap here does nothing.
 /// Only fingers count: a real trackpad or mouse goes through HardwareMouse.
@@ -67,8 +68,10 @@ struct Trackpad: UIViewRepresentable {
         private var scrollLeftover = CGPoint.zero
         private static let scrollPixelsPerNotch: CGFloat = 14
 
-        /* Touchscreen-mode clicking. */
+        /* Touchscreen-mode clicking: a still press becomes a right click on lift;
+           moving while held after it arms presses the left button down for a drag. */
         private var holding = false
+        private var held = false
         private var holdTimer: Timer?
         private let buzz = UIImpactFeedbackGenerator(style: .medium)
         private var tapsClick: Bool { MacPointer.current == .touchscreen || VolumeClicks.inputMode == .touchscreen }
@@ -159,6 +162,7 @@ struct Trackpad: UIViewRepresentable {
                 scrolling = false
                 centroid = nil
                 scrollLeftover = .zero
+                held = false
                 if tapsClick { buzz.prepare() }
             }
             for t in touches {
@@ -182,6 +186,7 @@ struct Trackpad: UIViewRepresentable {
             guard tapsClick else { return }
             if fingers.count >= 2 {
                 cancelHold()
+                held = false
                 if holding { /* a drag becomes a multi-finger gesture */
                     holding = false
                     henge_vm_mouse_button(0, 0)
@@ -212,8 +217,17 @@ struct Trackpad: UIViewRepresentable {
                 henge_vm_touch(fingers[i].id, 1, at.0, at.1, ts)
                 moved = true
             }
-            /* Moving means pointing or a gesture, not a tap or a press-to-drag. */
-            if tapsClick && travelled >= Self.tapDistance && !holding { cancelHold() }
+            /* Moving means pointing or a gesture, not a tap; a press that already waited
+               still long enough begins the drag now, and one that did not is no press. */
+            if tapsClick && travelled >= Self.tapDistance && !holding {
+                cancelHold()
+                if held {
+                    held = false
+                    holding = true
+                    henge_vm_mouse_button(0, 1)
+                    buzz.impactOccurred()
+                }
+            }
             /* One frame with every finger that moved, so the guest sees a gesture's
                fingers move together rather than one at a time. */
             if moved { henge_vm_touch_frame(ts) }
@@ -243,10 +257,16 @@ struct Trackpad: UIViewRepresentable {
                 if holding {
                     holding = false
                     henge_vm_mouse_button(0, 0) /* let go of the drag */
-                } else if quick && still {
-                    if mostFingers == 1 {
-                        if tapsClick { click(0) }      /* a tap is a left click (a touch screen clicks itself) */
-                    } else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
+                } else if held && still && mostFingers == 1 {
+                    held = false
+                    click(1)                    /* a still press held past the time is a right click */
+                } else {
+                    held = false
+                    if quick && still {
+                        if mostFingers == 1 {
+                            if tapsClick { click(0) }      /* a tap is a left click (a touch screen clicks itself) */
+                        } else if mostFingers == 2 { click(1) } /* a two-finger tap is a right click */
+                    }
                 }
             }
             if mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
@@ -262,14 +282,13 @@ struct Trackpad: UIViewRepresentable {
             buzz.impactOccurred()
         }
 
-        /// A finger that stays put presses the left button down, so moving it drags.
+        /// A finger that stays put arms the press: lifting it then is a right click, and
+        /// moving it while it stays down begins the left-button drag.
         private func armHold() {
             cancelHold()
             let timer = Timer(timeInterval: Self.holdTime, repeats: false) { [weak self] _ in
-                guard let self, self.fingers.count == 1, self.travelled < Self.tapDistance else { return }
-                self.holding = true
-                henge_vm_mouse_button(0, 1)
-                self.buzz.impactOccurred()
+                guard let self, self.fingers.count == 1, self.travelled < Self.tapDistance, !self.holding else { return }
+                self.held = true
             }
             RunLoop.main.add(timer, forMode: .common)
             holdTimer = timer
@@ -294,6 +313,7 @@ struct Trackpad: UIViewRepresentable {
                 holding = false
                 henge_vm_mouse_button(0, 0)
             }
+            held = false
             cancelHold()
             scrolling = false
             centroid = nil

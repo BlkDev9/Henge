@@ -49,7 +49,7 @@ struct SettingsView: View {
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
         if inputMode == .touchscreen {
-            return "Tap to click once. Tap then hold to begin dragging. Quickly tap with two fingers to right-click."
+            return "Tap to click once. Press and hold still to right-click, or hold and move to drag. Quickly tap with two fingers to right-click."
         }
         switch volumeMode {
         case .delayHold:
