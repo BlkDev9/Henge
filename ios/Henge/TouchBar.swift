@@ -177,9 +177,47 @@ private struct TouchBarPopup: ViewModifier {
     }
 }
 
+/// The esc key at the Touch Bar's left: its own key cap, as the MacBook Pro's is — a separate
+/// key with a gap to the glass, not part of it. A press sends the Esc key to the Mac, held
+/// while the finger stays on the cap (SessionView's cancel does the same through the HID).
+private struct TouchBarEscapeKey: View {
+    let glass: CGFloat
+    let landscape: Bool
+    @State private var down = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: glass * 0.18, style: .continuous)
+        return Text("esc")
+            .font(.system(size: max(glass * 0.42, 9), weight: .medium, design: .rounded))
+            .foregroundStyle(Color.white.opacity(down ? 0.95 : 0.82))
+            .frame(width: glass * TouchBarShelf.escWidthRatio, height: glass)
+            .background(shape.fill(Color(white: down ? 0.10 : 0.16)))
+            .overlay {
+                if landscape {
+                    shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                }
+            }
+            .contentShape(shape)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard !down else { return }
+                        down = true
+                        henge_vm_key_hid(0x29, 1) /* Escape */
+                    }
+                    .onEnded { _ in
+                        down = false
+                        henge_vm_key_hid(0x29, 0)
+                    }
+            )
+            .accessibilityLabel("Escape")
+    }
+}
+
 /// The Touch Bar as a picture inside its popup: the frame the Mac drew, and a finger's
 /// touches sent back across the strip. The bar is one row, so a touch's place along it is
-/// all that is sent; the taller frame is only a touchable margin for a thumb.
+/// all that is sent; the taller frame is only a touchable margin for a thumb. The esc key
+/// stands at the row's left, outside the glass, as the MacBook Pro's does.
 struct TouchBarStrip: View {
     let strip: TouchBarRelay.Strip
     let landscape: Bool
@@ -187,40 +225,48 @@ struct TouchBarStrip: View {
 
     var body: some View {
         GeometryReader { geo in
-            // The picture spans the popup's inner width at its own shape, and the touch is
-            // read over the picture's own frame. Dividing by a wider frame (the picture
-            // aspect-fit inside it) placed every touch left of where it landed, by more the
-            // further right it was; the popup's padding round the picture is not part of
-            // the Mac's strip either.
-            let width = max(geo.size.width, 1)
-            let height = min(geo.size.height, width * CGFloat(max(strip.height, 1)) / CGFloat(max(strip.width, 1)))
-            Image(uiImage: strip.image)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: width, height: height)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let x = Double(min(max(value.location.x / width, 0), 1))
-                            if touching {
-                                TouchBarRelay.shared.touch(1, x: x, y: 0.5)
-                            } else {
-                                touching = true
-                                TouchBarRelay.shared.touch(0, x: x, y: 0.5)
+            let inner = max(geo.size.width - 2 * TouchBarShelf.padding, 1)
+            let aspect = CGFloat(max(strip.width, 1)) / CGFloat(max(strip.height, 1))
+            // The glass height the row affords: its own width's share, never taller than
+            // the row leaves, so a too-tall strip letterboxes instead of stretching.
+            let glass = min(max(geo.size.height - 2 * TouchBarShelf.padding, 1),
+                            TouchBarShelf.escLayout(inner: inner, aspect: aspect).glass)
+            HStack(alignment: .center, spacing: glass * TouchBarShelf.escGapRatio) {
+                TouchBarEscapeKey(glass: glass, landscape: landscape)
+                // The picture spans the popup's inner width at its own shape, and the touch
+                // is read over the picture's own frame. Dividing by a wider frame (the
+                // picture aspect-fit inside it) placed every touch left of where it landed,
+                // by more the further right it was; the popup's padding round the picture
+                // is not part of the Mac's strip either.
+                let width = glass * aspect
+                Image(uiImage: strip.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: width, height: glass)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let x = Double(min(max(value.location.x / width, 0), 1))
+                                if touching {
+                                    TouchBarRelay.shared.touch(1, x: x, y: 0.5)
+                                } else {
+                                    touching = true
+                                    TouchBarRelay.shared.touch(0, x: x, y: 0.5)
+                                }
                             }
-                        }
-                        .onEnded { value in
-                            let x = Double(min(max(value.location.x / width, 0), 1))
-                            TouchBarRelay.shared.touch(2, x: x, y: 0.5)
-                            touching = false
-                        }
-                )
-                .accessibilityLabel("Mac Touch Bar")
-                .frame(width: geo.size.width, height: geo.size.height)
+                            .onEnded { value in
+                                let x = Double(min(max(value.location.x / width, 0), 1))
+                                TouchBarRelay.shared.touch(2, x: x, y: 0.5)
+                                touching = false
+                            }
+                    )
+                    .accessibilityLabel("Mac Touch Bar")
+                    .padding(TouchBarShelf.padding)
+                    .modifier(TouchBarPopup(landscape: landscape))
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
-        .padding(TouchBarShelf.padding)
-        .modifier(TouchBarPopup(landscape: landscape))
     }
 }
 
@@ -228,33 +274,38 @@ struct TouchBarStrip: View {
 /// Bar, with an info sign and the line that says what is waited for. It shows once a boot
 /// for five seconds; then the line blurs away by the page titles' own swap (`deskTitle`)
 /// and the popup closes downward out of the way, until a real strip arrives and takes its
-/// place.
+/// place. The esc key stands at its left, as it will beside the strip itself.
 struct TouchBarWaitingStrip: View {
     let text: String
     let landscape: Bool
+    let glass: CGFloat
     let onShown: () -> Void
     @State private var line = true
     @State private var closed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            if line {
-                HStack(spacing: 5) {
-                    Image(systemName: "info.circle.fill")
-                    Text(text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
+        HStack(alignment: .center, spacing: glass * TouchBarShelf.escGapRatio) {
+            TouchBarEscapeKey(glass: glass, landscape: landscape)
+            ZStack {
+                if line {
+                    HStack(spacing: 5) {
+                        Image(systemName: "info.circle.fill")
+                        Text(text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Desk.dim)
+                    .padding(.horizontal, 10)
+                    .transition(.deskTitle)
                 }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Desk.dim)
-                .padding(.horizontal, 10)
-                .transition(.deskTitle)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(TouchBarShelf.padding)
+            .modifier(TouchBarPopup(landscape: landscape))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(TouchBarShelf.padding)
-        .modifier(TouchBarPopup(landscape: landscape))
         // Closing downward, from its top edge: the top drops to meet the bottom, the
         // popup's black and rim with it, the way the strip would sink back behind the
         // keyboard.
@@ -301,21 +352,37 @@ struct TouchBarShelf: View {
     /// The popup's corner radius.
     static let corner: CGFloat = 12
 
+    /// The esc key, mimicking the MacBook Pro's: its own key cap at the glass's left, a
+    /// key's gap between it and the glass. The cap is a shade lighter than the glass, as the
+    /// physical esc reads beside the bar.
+    static let escWidthRatio: CGFloat = 2.2   // the cap's width, in glass heights
+    static let escGapRatio: CGFloat = 0.25    // the gap cap-to-glass, in glass heights
+
+    /// The row's esc-and-glass geometry for a strip aspect (width / height): the glass
+    /// height that fits the strip, the cap and the gap beside it, and the cap's own width,
+    /// into the row's inner width. Everything scales from the glass, so the cap is always a
+    /// key, never a bar, at any strip size.
+    static func escLayout(inner: CGFloat, aspect: CGFloat) -> (glass: CGFloat, esc: CGFloat, escGap: CGFloat) {
+        let glass = max(inner, 1) / (max(aspect, 1) + escWidthRatio + escGapRatio)
+        return (glass, glass * escWidthRatio, glass * escGapRatio)
+    }
+
     /// The popup's width for a window `full` across: the window less the margin at each side.
     static func width(full: CGSize) -> CGFloat {
         max(full.width - 2 * side, 1)
     }
 
-    /// The popup's height for a window `full` across: the strip's picture at the Touch Bar's
-    /// own shape across the popup's inner width — a strip the helper sent is sized to the
-    /// frame it named, the waiting strip takes the last one seen (a Mac's DFR need not be
-    /// 2170 x 60) — at least 26 points so its line stays legible, and the padding above and
-    /// below it. The typing loupe leaves the popup and its gap their place (SessionView's
+    /// The popup's height for a window `full` across: the strip at its own shape across the
+    /// row's inner width less the esc cap and its gap (a strip the helper sent is sized to
+    /// the frame it named, the waiting strip takes the last one seen — a Mac's DFR need not
+    /// be 2170 x 60) — at least 26 points so its line stays legible, and the padding above
+    /// and below it. The typing loupe leaves the popup and its gap their place (SessionView's
     /// `loupeRoom`).
     static func height(full: CGSize, strip: TouchBarRelay.Strip?) -> CGFloat {
         let inner = max(width(full: full) - 2 * padding, 1)
-        let natural = strip.map { inner * CGFloat($0.height) / CGFloat(max($0.width, 1)) } ?? (inner * 60 / 2170)
-        return max(natural, 26) + 2 * padding
+        let aspect = strip.map { CGFloat(max($0.width, 1)) / CGFloat(max($0.height, 1)) } ?? (CGFloat(2170) / 60)
+        let glass = escLayout(inner: inner, aspect: aspect).glass
+        return max(glass, 26) + 2 * padding
     }
 
     var body: some View {
@@ -326,6 +393,7 @@ struct TouchBarShelf: View {
             placed(TouchBarStrip(strip: strip, landscape: landscape), width: width, height: height)
         } else if !relay.noticeShown {
             placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), landscape: landscape,
+                                        glass: max(height - 2 * Self.padding, 1),
                                         onShown: { relay.noticeShownNow() }),
                    width: width, height: height)
         }

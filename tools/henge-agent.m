@@ -38,8 +38,9 @@
 // sends every line it logs to Henge (hengeReport), which is where a Touch Bar that does not
 // appear says why; 3 starts the Touch Bar server itself, whose DFR wake is dead on macOS 27;
 // 4 leaves the DFR simulator alone on macOS 26 and later, where the emulated USB panel is the
-// display and the simulator calls can wedge the Touch Bar server for minutes.
-#define HENGE_AGENT_VERSION 4
+// display and the simulator calls can wedge the Touch Bar server for minutes; 5 asks only the
+// second generation, woken first, and never the first generation's stream.
+#define HENGE_AGENT_VERSION 5
 
 // Lines the set up command can show. NSLog goes to the unified log, which nobody reads first and
 // which only keeps the session; the same lines are appended to helper.log in
@@ -678,57 +679,39 @@ static void touchBarStart(void) {
         (void)time; (void)update;
         if (status == kCGDisplayStreamFrameStatusFrameComplete && surface) sendTouchBarFrame(surface);
     };
-    /* The second generation first: it is what the system's own Touch Bar window is made of on
-       macOS 11 and later (its simulator object, that object's touch bar, and a display stream of
-       it). Only when it is not there, or gives no touch bar or stream, the first generation's
-       global switch and SkyLight's stream. */
-    if (tbSimCreate && tbSimGetTouchBar && tbSimStreamCreate && tbSimPostEvent) {
-        tbSimulator = tbSimCreate(3, nil, 3);
-        void *bar = tbSimulator ? tbSimGetTouchBar(tbSimulator) : NULL;
-        if (bar) tbStream = tbSimStreamCreate(bar, 0, queue, handler);
-        if (!tbStream)
-            hengeLog(@"Touch Bar: the second generation gave no stream (simulator %@, touch bar %@)",
-                      tbSimulator ? @"yes" : @"no", bar ? @"yes" : @"no");
-        if (!tbStream && tbSimulator) {
-            if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
-            tbSimulator = NULL;
-        }
+    /* The second generation only, and the DFR switched on before its stream is asked for: the
+       second generation's window is what the system's Touch Bar is made of on macOS 11 and
+       later, and it drew nothing on the 15 guest for as long as the wake sat in the
+       first-generation fallback. The first generation is not asked at all: its stream is a
+       different strip (2008 x 60 against 2170 x 60) and its wake used to double as the
+       panel's. If the second generation gives no stream, or draws none, the log says so and
+       the strip stays empty -- there is no fallback to reach for. */
+    if (!(tbSimCreate && tbSimGetTouchBar && tbSimStreamCreate && tbSimPostEvent)) {
+        hengeLog(@"Touch Bar: this macOS offers no second generation to ask");
+        return;
     }
-    if (!tbStream && tbStreamCreate && tbSetStatus) {
-        tbInitialStatus = tbStatus ? tbStatus() : 0;
-        if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
-        tbStream = tbStreamCreate(0, queue, handler);
+    tbInitialStatus = tbStatus ? tbStatus() : 0;
+    if ((tbInitialStatus & 0x01) == 0 && tbSetStatus) tbSetStatus(2);
+    tbSimulator = tbSimCreate(3, nil, 3);
+    void *bar = tbSimulator ? tbSimGetTouchBar(tbSimulator) : NULL;
+    if (bar) tbStream = tbSimStreamCreate(bar, 0, queue, handler);
+    if (!tbStream)
+        hengeLog(@"Touch Bar: the second generation gave no stream (simulator %@, touch bar %@)",
+                  tbSimulator ? @"yes" : @"no", bar ? @"yes" : @"no");
+    if (!tbStream && tbSimulator) {
+        if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
+        tbSimulator = NULL;
     }
     CGError started = tbStream ? CGDisplayStreamStart(tbStream) : kCGErrorSuccess;
-    hengeLog(@"Touch Bar: %@ (%@)", tbStream ? @"streaming" : @"no stream",
-              tbSimulator ? @"second generation" : @"first generation");
+    hengeLog(@"Touch Bar: %@", tbStream ? @"streaming (second generation)" : @"no stream");
     if (tbStream && started != kCGErrorSuccess) hengeLog(@"Touch Bar: the stream did not start (%d)", (int)started);
     if (tbStream) {
-        // A stream can run while the Mac draws nothing into it. On macOS 26 and later the
-        // second generation's stream is known to stay empty even while its DFR display is on,
-        // so after three silent seconds the helper tears it down and asks the first
-        // generation for the strip instead; a log line still says so, so the device sees why.
+        // A stream can run while the Mac draws nothing into it. There is no first generation
+        // to fall back to any more, so a silent stream is only said in the log, once, with
+        // the DFR status -- which is what the wake should have changed.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (tbStarts != starts || tbLastFrame != 0 || !tbStream) return;
-            if (tbSimulator) {
-                CGDisplayStreamStop(tbStream);
-                CFRelease(tbStream);
-                tbStream = NULL;
-                if (tbSimInvalidate) tbSimInvalidate(tbSimulator);
-                tbSimulator = NULL;
-                hengeLog(@"Touch Bar: the second generation drew nothing in 3 s; asking the first generation");
-                if (tbStreamCreate && tbSetStatus) {
-                    tbInitialStatus = tbStatus ? tbStatus() : 0;
-                    if ((tbInitialStatus & 0x01) == 0) tbSetStatus(2);
-                    tbStream = tbStreamCreate(0, queue, handler);
-                    CGError started = tbStream ? CGDisplayStreamStart(tbStream) : kCGErrorSuccess;
-                    hengeLog(@"Touch Bar: %@ (first generation)", tbStream ? @"streaming" : @"no stream");
-                    if (tbStream && started != kCGErrorSuccess) hengeLog(@"Touch Bar: the stream did not start (%d)", (int)started);
-                }
-                if (!tbStream) hengeLog(@"Touch Bar: no first generation to fall back to; the strip stays empty");
-                return;
-            }
-            hengeLog(@"Touch Bar: streaming, and the Mac has drawn no strip yet (DFR status %d)", tbStatus ? tbStatus() : -1);
+            hengeLog(@"Touch Bar: the second generation has drawn nothing in 3 s (DFR status %d)", tbStatus ? tbStatus() : -1);
         });
     }
 }
