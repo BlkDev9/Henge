@@ -224,13 +224,21 @@ uint32_t hv_jit_evict_next(HvJitRegion *region) {
        round, end at the end of the region), which holds the oldest segment kept. */
     uint32_t slot = (uint32_t)(region->end >= total ? 0 : region->end / seg);
     uint32_t p = region->seg_map[slot], k = p;
+    /* Only the kept slots are candidates: those from the one being taken back up to just before the writer's
+       current slot. The slots from the writer to `slot` (its own and any spare already handed over) are not kept
+       code; moving a live segment into one of those would let the writer refill it without another eviction.
+       When the writer is exactly at the ring's end all slots are kept; when the first lap has filled all slots,
+       `slot` is 0 and every other slot is kept. */
+    size_t used = __atomic_load_n(&region->used, __ATOMIC_RELAXED);
+    uint32_t cur = (uint32_t)((used / seg) % nseg);
+    uint32_t kept = (used == region->end ? nseg : (cur + nseg - slot) % nseg);
+    if (!kept) kept = nseg;
     /* What has run in a segment since it was filled keeps it: take back the least recently used of the segments
-       kept (the writer's own, the slot before `slot`, is excluded: it is still being filled), and if that is not
-       the oldest, trade their slots -- the writer fills the cold one now, and the hot one comes round again
-       later. All used alike (or ties): the oldest, as FIFO always did. */
+       kept, and if that is not the oldest, trade their slots -- the writer fills the cold one now, and the hot
+       one comes round again later. All used alike (or ties): the oldest, as FIFO always did. */
     uint32_t used_at = __atomic_load_n(&region->seg_used[p], __ATOMIC_RELAXED);
     uint32_t best_slot = slot;
-    for (uint32_t i = 1; i + 1 < nseg; i++) {
+    for (uint32_t i = 1; i < kept && i < nseg; i++) {
         uint32_t s = (slot + i) % nseg, c = region->seg_map[s];
         uint32_t at = __atomic_load_n(&region->seg_used[c], __ATOMIC_RELAXED);
         if (at < used_at) used_at = at, k = c, best_slot = s;

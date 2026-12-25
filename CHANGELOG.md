@@ -6,6 +6,15 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Details page's backdrop is the Mac's own frame again, captured and kept current
+- The backdrop went back to the live session through a thin material, and read black: the
+  engine's layer is Metal, and Metal drops out of a material's sampling exactly as it
+  dropped out of `blur` — only the cards on top were sampled, and the edge's material was
+  the one place a blur was alive. The backdrop is the Mac's captured frame again
+  (`ios/Henge/SessionView.swift`): read off the main thread as the shutdown's capture is,
+  blurred by the 40 the status screens' backdrop has, and captured again every two
+  seconds while the page is up, so the blur follows the Mac.
+
 ### The home page's first frames sit where they belong, through the JIT screen and all
 - The home page's top spacing hung on a measured inset that started at zero and only
   filled once the root's layout reader had run: the first frames of a launch — the JIT
@@ -156,6 +165,9 @@ Every change keeps its original author in the git history.
   treated as hot on the next turn. Ties and never-used segments still fall back to FIFO (the oldest).
 - `tests/test_jit.c`'s `test_evict_uses` checks the coldest segment is selected, both swapped epochs move, the
   hot segment keeps its use mark, the writer receives the cold segment's memory, and reset restores identity.
+  `test_evict_skips_spares` covers a ring with spare slots ahead of the writer and the segment being filled:
+  the LRU scan considers only kept slots, never the spares or the current slot (the bug that still crashed
+  macOS 27 and Sequoia: a live segment could be moved into a spare slot and then refilled without eviction).
 - Verified on the build Mac: `build/test_jit_region`, `build/test_jit` (12 programs x 2 seeds, 0 failures,
   ring evictions with moved segments), `build/test_mem`, `build/test_mmu`, `build/test_trans_cache`,
   `build/test_devices` all pass. Not booted in a guest: the next 1 GB macOS 27 run's `moved` count and

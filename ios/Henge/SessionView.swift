@@ -154,6 +154,11 @@ struct SessionView: View {
     /// `Sharing.touchBarHelperVersion` the installed helper predates the Touch Bar, and
     /// running the set up command again updates it.
     @State private var helperVersion: Int32 = 0
+    /// The Details page's backdrop: the Mac's last frame, blurred behind the page's wash —
+    /// the JIT status screen's look, of this session's own screen. The live layer cannot
+    /// take that blur (Metal drops out of the blur's sampling, as it did out of `blur`),
+    /// so the page carries a captured picture instead, kept current while the page is up.
+    @State private var detailsBackdrop: UIImage?
     /// The boot's veil: "Mac is starting" while the CPUs work — or the danger sign where
     /// the guest died before it ever drew, or never got under way at all — gone, together
     /// with the screen coming up, when the GPU draws its first frames. The opening itself
@@ -419,6 +424,23 @@ struct SessionView: View {
                     .onChange(of: showDetails) { _, on in
                         guard on else { return }
                         refreshDetails()
+                    }
+                    // The backdrop's frame, captured and kept current while the page is
+                    // up: the engine's layer cannot be sampled by a blur or a material,
+                    // so the page carries the Mac's own picture, read off the main thread
+                    // as the shutdown's capture is.
+                    .task(id: showDetails) {
+                        guard showDetails else { return }
+                        while !Task.isCancelled {
+                            await Task.detached(priority: .userInitiated) {
+                                MacPreview.saveNow(for: mac)
+                            }.value
+                            let image = await Task.detached(priority: .userInitiated) {
+                                UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+                            }.value
+                            detailsBackdrop = image
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        }
                     }
             }
             .opacity(showDetails ? 1 : 0)
@@ -1681,16 +1703,27 @@ struct SessionView: View {
     private var details: some View {
         NavigationStack {
             ZStack {
-                // The page's backdrop: the live session behind it through the system's
-                // thin material, so it follows the Mac as it changes (the saved-picture
-                // snapshot this used to blur only changed when the page opened), and the
-                // darker wash over it sets the page's rows off the Mac.
-                ZStack {
-                    Rectangle().fill(.thinMaterial)
-                    Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
+                // The page's backdrop: the Mac's last frame, blurred by the 40 the root
+                // gives its page under `JITStatusOverlay`, under the wash. Not the live
+                // session through a material: the engine's layer is Metal, and Metal drops
+                // out of the blur's sampling exactly as it dropped out of `blur` — the
+                // material read as black. The frame is captured again every two seconds
+                // while the page is up (`detailsBackdrop`), so the blur follows the Mac.
+                if let detailsBackdrop {
+                    GeometryReader { geo in
+                        Image(uiImage: detailsBackdrop)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                            .blur(radius: 40)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+                Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 ScrollView {
                 VStack(spacing: 0) {
                     DeskSubtitle("Details", key: "details",

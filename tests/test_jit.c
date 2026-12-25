@@ -532,6 +532,53 @@ static int test_evict_uses(void) {
     return bad;
 }
 
+/* Spare slots ahead of the writer are not kept code: the LRU scan must not move a live segment into one of them
+   (or pick the segment being filled), or the writer refills it without another eviction. */
+static int test_evict_skips_spares(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        /* Writer in slot 1, slot 2 is a spare handed over already, slot 3 is the oldest kept; slots 3 and 0
+           are kept and used, slot 1 (being filled) and slot 2 (spare) are coldest. */
+        m.jit.used = seg;
+        m.jit.end = 3 * seg;
+        m.jit.fill_seg = 1;
+        for (uint32_t k = 0; k < 4; k++) m.jit.seg_used[k] = 1;
+        m.jit.seg_used[1] = 0;
+        m.jit.seg_used[2] = 0;
+        m.jit.seg_used[0] = 1;
+        m.jit.evict_seq = 1;
+        uint32_t taken = hv_jit_evict_next(&m.jit);
+        if (taken != 3 || m.jit.seg_map[3] != 3 || m.jit.evict_moved != 0) {
+            printf("  evict_spares: taken %u, map %u %u %u %u, moved %llu\n", taken, m.jit.seg_map[0],
+                   m.jit.seg_map[1], m.jit.seg_map[2], m.jit.seg_map[3], (unsigned long long)m.jit.evict_moved);
+            bad = 1;
+        }
+        /* With kept slot 0 colder than the oldest, it is moved to slot 3; neither the spare nor the current
+           slot moves, and both swapped epochs bump while the spare and current ones do not. */
+        m.jit.seg_map[3] = 3;
+        m.jit.seg_map[0] = 0;
+        m.jit.seg_map[1] = 1;
+        m.jit.seg_map[2] = 2;
+        m.jit.seg_used[3] = 2;
+        m.jit.seg_used[0] = 1;
+        uint32_t ep[4];
+        for (int k = 0; k < 4; k++) ep[k] = m.jit.seg_epoch[k];
+        taken = hv_jit_evict_next(&m.jit);
+        bad |= taken != 0 || m.jit.seg_map[3] != 0 || m.jit.seg_map[0] != 3 || m.jit.evict_moved != 1;
+        bad |= m.jit.seg_map[1] != 1 || m.jit.seg_map[2] != 2;
+        bad |= m.jit.seg_epoch[0] == ep[0] || m.jit.seg_epoch[3] == ep[3];
+        bad |= m.jit.seg_epoch[1] != ep[1] || m.jit.seg_epoch[2] != ep[2];
+        hv_jit_reset(&m.jit);
+    }
+    hv_machine_free(&m);
+    printf("an eviction skips spare slots and the slot being filled: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* A slot chained into the segment being taken back after its bitmap was read (a chain into it as the eviction
    ran: its bit set in a word evict_bucket had just cleared) is unchained before the segment is handed back. Left,
    its site's B points into code the ring fills again, where the old address is another block's middle. */
@@ -659,7 +706,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
+                 test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
