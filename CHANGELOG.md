@@ -6,6 +6,39 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A changed surface's pages get a new buffer, and pause skips a cached mapping whose pages moved
+- Sequoia on bca97ba panicked in `arm_clear_fast_fault` (`pmap.c`): the two passes counted 81 and
+  82 updated mappings. The preceding EL0 PC `ffc78434ffc68434` looks like two adjacent BGRA pixels.
+  The last pause reported 19 GPU-only objects copied. The pool was on, but the log never reached the
+  2000-exec counters. Neither a pool hit nor the source of the corruption is established.
+- A surface's buffer was re-used or re-mapped while the Metal buffer still stood over its old pages.
+  Metal can pin the pages a buffer was made over, so `vm_remap` changes the CPU alias, not what the GPU
+  reads or writes. Two paths did it anyway: a pool take matched only by shape and `vm_remap`ed the
+  taken buffer's pages when the page list differed, and `refresh_surface_list` `vm_remap`ed a live
+  surface when its descriptor named different pages.
+- A pool take now requires the page list to match as well; a different list leaves the entry in the
+  pool and the surface gets a fresh mapping and buffer. A surface whose descriptor's shape, plane
+  layout or pages changed is retired instead: views and textures over it get a fresh buffer on next
+  lookup, and `currentSurface:` and the exec resource loop check before drawing. One bad page remap
+  now fails the fresh surface build instead of zero-filling a page under a live buffer. The old
+  private zero page for a re-mapped buffer is gone with those remaps.
+- Pause (`hv_pvg_metal_quiesce`) used to write every GPU-only object back to whatever task pages its
+  cache had. It now skips any object whose cached task entry, page list, surface, or buffer generation
+  no longer matches, and the quiesce line says `N skipped` beside `N copied`. Write-backs in exec
+  check the surface and mapped buffer first too.
+- Verified on the build Mac: `build/test_pvg_surface` 32 checks, `build/test_pvg_mapper` 51,
+  `build/test_devices` 546, all 0 failures; `make ios-sim-lib IOS_STUBS=1` and simulator
+  `xcodebuild` of Henge both succeed (`devices/pvg_metal.m` has the same four pre-existing
+  shadow-ivar warnings). Metal replay was unavailable for the lifecycle test. Not booted in Sequoia.
+
+### The window's top inset is read from the layout, so Home's top spacing is where it was
+- Home's top padding is the window's top safe inset plus the page height, against a
+  scroll view that ignores the container's top — and the inset it padded by was read once
+  from a scene's first window. That read could land before the safe area had settled, or
+  on the wrong window (the external display's own), and a zero there is the status bar's
+  height the page's top spacing loses. It is read from the root's own layout now, and
+  stays current (`ios/Henge/HengeApp.swift`).
+
 ### The Screen card's resolution size sits under its picker, and the Display identity note says what it writes
 - The Mac's resolution (2420 × 1668 and its like) is its own line under the resolution
   picker, where the choice it describes is made; the costs of Retina and Performance and
@@ -92,6 +125,23 @@ Every change keeps its original author in the git history.
   ramp — at its top it blurs what is behind, the wash included, so it reads as the page
   there, and it fades into it below. The pushed pages keep their tint gradient: their
   background is a flat colour, and the gradient was seamless there.
+
+### The code-cache ring keeps hot segments again, with the moved segment's epoch bumped
+- `hv_jit_evict_next` had been returned to FIFO after the LRU swap's guest panics: it took the oldest segment
+  even when the guest was running in it, so a 1 GB cache churned the hot kernel working set every lap while
+  1.8 GB could hold it. The shortest fix for 1 GB is to keep what is actually used, not just what is newest.
+- The LRU selection is back (`host/jit_region.c`), and the bug in 9991908's swap is fixed at its source:
+  when the oldest slot's segment is hot and trades places with a colder segment, **both** segments' epochs
+  are bumped. The moved live segment's cached chunk in a CPU is now let go before the ring can come round to
+  it and hand its bytes to the writer (previously only the evicted segment was bumped, leaving a CPU writing
+  into the moved segment after it was separated from its ring slot). Its use mark is kept, so it is still
+  treated as hot on the next turn. Ties and never-used segments still fall back to FIFO (the oldest).
+- `tests/test_jit.c`'s `test_evict_uses` checks the coldest segment is selected, both swapped epochs move, the
+  hot segment keeps its use mark, the writer receives the cold segment's memory, and reset restores identity.
+- Verified on the build Mac: `build/test_jit_region`, `build/test_jit` (12 programs x 2 seeds, 0 failures,
+  ring evictions with moved segments), `build/test_mem`, `build/test_mmu`, `build/test_trans_cache`,
+  `build/test_devices` all pass. Not booted in a guest: the next 1 GB macOS 27 run's `moved` count and
+  eviction/drop rates are the measurement.
 
 ### The translation arena keeps 1.5 GB while the JIT code cache starts at 1 GB
 - The default code cache (`JITBootstrap.defaultCodeCacheMB`) is 1 GB now, where the memory limit

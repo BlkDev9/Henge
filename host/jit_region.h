@@ -37,9 +37,10 @@ typedef struct HvJitRegion {
     uint32_t seg_epoch[HV_JIT_MAX_SEGS]; /* bumped as each segment is taken back: space reserved in it before is gone */
     /* Which physical segment each slot of the ring holds, in the order they are written: ring slot i is segment
        seg_map[i]. A segment that is being used when its slot comes round is swapped with a colder one, so it comes
-       round again later instead of being taken back (hv_jit_evict_next). seg_used is the evict_seq a segment was
-       last seen used at (0: not since it was taken back), and fill_seg is the segment the writer is filling now:
-       what runs in a segment while it is still being filled is not what keeps it. */
+       round again later instead of being taken back (hv_jit_evict_next). Moving a live segment to another slot bumps
+       its epoch as well, so a CPU's cached chunk in it lets go before the ring can reuse its bytes. seg_used is the
+       evict_seq a segment was last seen used at (0: not since it was taken back), and fill_seg is the segment the
+       writer is filling now: what runs in a segment while it is still being filled is not what keeps it. */
     uint8_t seg_map[HV_JIT_MAX_SEGS];
     uint32_t seg_used[HV_JIT_MAX_SEGS];
     uint32_t evict_seq;

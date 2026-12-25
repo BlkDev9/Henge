@@ -223,17 +223,28 @@ uint32_t hv_jit_evict_next(HvJitRegion *region) {
     /* Just past what reservations may use: the slot the writer fills next (0 once the ring has gone all the way
        round, end at the end of the region), which holds the oldest segment kept. */
     uint32_t slot = (uint32_t)(region->end >= total ? 0 : region->end / seg);
-    uint32_t k = region->seg_map[slot];
-    /* FIFO, and only FIFO: the segment a ring slot names is fixed (hv_jit_reset sets seg_map[k] = k), so a ring
-       slot, a physical segment and the chunk lists the eviction and the writers keep (`seg_chunk_head`,
-       `chunk_len`, `seg_slots`, and a CPU's cached `chunk`) are the same index everywhere. 9991908 traded slots
-       between the segment being taken back and the least recently used one, which moved a *live* segment to
-       another slot: nothing bumped its epoch, so a CPU with a cached chunk kept writing into it while the ring
-       handed it over and the writer refilled it -- code placed on top of code that was still running, and a
-       guest that panics somewhere unrelated later (opendirectoryd through the AES driver, in every log). The LRU
-       order can come back only with the epoch (and the slot lists) moved with the segment; until then the oldest
-       is taken back, as the ring did before 9991908. */
+    uint32_t p = region->seg_map[slot], k = p;
+    /* What has run in a segment since it was filled keeps it: take back the least recently used of the segments
+       kept (the writer's own, the slot before `slot`, is excluded: it is still being filled), and if that is not
+       the oldest, trade their slots -- the writer fills the cold one now, and the hot one comes round again
+       later. All used alike (or ties): the oldest, as FIFO always did. */
+    uint32_t used_at = __atomic_load_n(&region->seg_used[p], __ATOMIC_RELAXED);
+    uint32_t best_slot = slot;
+    for (uint32_t i = 1; i + 1 < nseg; i++) {
+        uint32_t s = (slot + i) % nseg, c = region->seg_map[s];
+        uint32_t at = __atomic_load_n(&region->seg_used[c], __ATOMIC_RELAXED);
+        if (at < used_at) used_at = at, k = c, best_slot = s;
+    }
     region->evict_seq++;
+    if (k != p) {
+        region->seg_map[slot] = (uint8_t)k;
+        region->seg_map[best_slot] = (uint8_t)p;
+        region->evict_moved++;
+        /* The live segment p moved to another slot, so a CPU holding a cached chunk in it must let go before the
+           ring can come round to p and hand its bytes to the writer: bumping only k's epoch left that CPU writing
+           into p after separation; bump p's as well. Its seg_used stays: p was kept because it is hot. */
+        region->seg_epoch[p]++;
+    }
     __atomic_store_n(&region->seg_used[k], region->evict_seq, __ATOMIC_RELAXED); /* starts over: nothing has run in it yet */
     region->seg_epoch[k]++; /* space reserved in it before this is gone */
     return k;

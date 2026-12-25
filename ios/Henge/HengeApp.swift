@@ -118,6 +118,10 @@ struct RootView: View {
     /// `Desk.titlePinFraction` of its collapse travel. Eased from one state to the other — the
     /// title does not follow the scroll point by point.
     @State private var titlePinned = false
+    /// The window's own top safe inset, measured outside the stacks (from the scene): the
+    /// pushed pages' navigation bars change the stacks' insets, and this one is constant,
+    /// so HomeView pins its top against it and nothing shifts under a push.
+    @State private var windowTopInset: CGFloat = 0
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -310,6 +314,18 @@ struct RootView: View {
         // buttons — the back button, the window's controls beside it — so a window on an
         // iPad (Stage Manager's, or a Mac's) keeps at least this much room. A phone's window
         // is the device's own and has no size to set.
+        // The window's constant top safe inset, for HomeView (see windowTopInset): read
+        // from the root's own layout, which keeps it current — the one-shot scene read it
+        // replaced could land before the safe area had settled, or on the wrong window
+        // (the external display's own), and a zero there is the status bar's height the
+        // page's top spacing loses.
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { windowTopInset = geo.safeAreaInsets.top }
+                    .onChange(of: geo.safeAreaInsets.top) { windowTopInset = $0 }
+            }
+        }
         .task {
             guard Device.isPad else { return }
             for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
@@ -335,9 +351,9 @@ struct RootView: View {
             page(HomeView(start: startMac,
                           press: { mac, down in startPressed(mac, down: down) },
                           zoomingID: running?.id,
-                          safeTop: insets.top,
                           tab: $tab, popToken: popToRoot[.macs] ?? 0,
-                          pushed: pushedBinding(.macs)), .macs)
+                          pushed: pushedBinding(.macs),
+                          safeTop: windowTopInset), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
             page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
                               pushed: pushedBinding(.settings)), .settings)

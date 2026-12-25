@@ -477,11 +477,11 @@ static int test_cross_slide_replay(void) {
     return bad;
 }
 
-/* The ring takes back the oldest segment, and only the oldest: a ring slot's segment never changes (9991908's
-   least-recently-used swap moved a live segment to another slot, and a CPU's cached chunk kept writing into the
-   segment the ring had just handed over). What has run in a segment is still recorded (hv_jit_use, the panic
-   dump's "used"), and taking a segment back bumps its epoch, which is what makes a CPU's cached chunk let go of
-   it. */
+/* The ring takes back the least recently used segment kept, not the oldest outright: what the guest has run
+   since a segment was filled stays (the segment taken back trades slots with the oldest), and the writer
+   fills the cold one. All used alike (or never), the oldest is taken back as before. The live segment moved
+   keeps its use mark and has its epoch bumped too, so a CPU's cached chunk in it lets go before the ring can
+   hand its bytes to the writer. */
 static int test_evict_uses(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 4u << 20)) return 1;
@@ -490,28 +490,34 @@ static int test_evict_uses(void) {
     int bad = !seg || m.jit.nseg != 4;
     if (!bad) {
         for (uint32_t k = 0; k < 4; k++) bad |= m.jit.seg_map[k] != k;
-        /* All unused: the oldest. */
+        /* All unused: the oldest, as FIFO. */
         bad |= hv_jit_evict_next(&m.jit) != 0 || m.jit.evict_moved != 0;
-        /* The writer fills the second slot; the third (the oldest next) has been run, the fourth has not. FIFO
-           takes the third anyway: nothing is moved between slots, whatever has run. */
+        /* The writer fills the second slot; the third (the oldest next) has been run, the fourth has not. */
         m.jit.used = seg;
         m.jit.end = 2 * seg;
         m.jit.fill_seg = 1;
         hv_jit_use(&m.jit, m.jit.base + 2 * seg + 4);
         uint32_t taken = hv_jit_evict_next(&m.jit);
-        bad |= taken != 2 || m.jit.evict_moved != 0;
-        for (uint32_t k = 0; k < 4; k++) bad |= m.jit.seg_map[k] != k;
-        /* The epoch of the segment taken back moved, so a CPU's cached chunk in it is let go; the ones kept did
-           not (segment 0 was taken back by the first eviction above, so it is one of the moved ones). */
-        bad |= m.jit.seg_epoch[1] != m.jit.seg_epoch[3];
-        bad |= m.jit.seg_epoch[0] == m.jit.seg_epoch[1] || m.jit.seg_epoch[2] == m.jit.seg_epoch[1];
-        m.jit.used = 3 * seg;
-        m.jit.end = 4 * seg;
+        if (taken != 3 || m.jit.evict_moved != 1) {
+            printf("  evict_uses: taken %u (want 3), moved %llu (want 1), epochs %u %u %u %u\n", taken,
+                   (unsigned long long)m.jit.evict_moved, m.jit.seg_epoch[0], m.jit.seg_epoch[1],
+                   m.jit.seg_epoch[2], m.jit.seg_epoch[3]);
+            bad = 1;
+        }
+        /* The fourth (cold) was taken back in the third's place: the hot third stays, at the fourth's slot, and
+           the writer is handed the fourth's memory for the third slot. */
+        bad |= m.jit.seg_map[2] != 3 || m.jit.seg_map[3] != 2;
+        /* Both swapped segments' epochs moved, so a CPU's cached chunk in the moved live third lets go too. The
+           untouched second segment keeps its epoch. */
+        bad |= m.jit.seg_epoch[3] == m.jit.seg_epoch[1] || m.jit.seg_epoch[2] == m.jit.seg_epoch[1];
+        bad |= m.jit.seg_used[2] == 0 || m.jit.seg_used[3] != m.jit.evict_seq;
+        m.jit.used = 2 * seg;
+        m.jit.end = 3 * seg;
         uint32_t *p = hv_jit_reserve(&m.jit, 2);
         bad |= p != m.jit.base + 3 * seg || m.jit.fill_seg != 3;
         /* What runs in the segment being filled now (3, after the reservation above) is not what keeps it;
            what runs in one kept (0) marks it used. */
-        bad |= m.jit.seg_used[3] != 0;   /* never taken back, and the one being filled: not marked */
+        m.jit.seg_used[3] = 0;
         hv_jit_use(&m.jit, m.jit.base + 3 * seg + 8);
         bad |= m.jit.seg_used[3] != 0;
         hv_jit_use(&m.jit, m.jit.base + 0);
@@ -522,7 +528,7 @@ static int test_evict_uses(void) {
         for (uint32_t k = 0; k < 4; k++) bad |= m.jit.seg_used[k] != 0;
     }
     hv_machine_free(&m);
-    printf("an eviction takes the oldest segment, and moves none: %s\n", bad ? "FAIL" : "ok");
+    printf("an eviction keeps what the guest is running: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
 

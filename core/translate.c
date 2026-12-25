@@ -2454,11 +2454,6 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     cold_on(e);
     emit_ool(e);
-    if (m->stats_interval) {
-        m->stats.words_inline += inline_words;
-        m->stats.words_ool += e->n - (e->flat ? inline_words : 0);
-        m->stats.words_pool += e->npool * 2;
-    }
 
     /* Pool after the cold code, 8-byte aligned; both parts start 8-byte aligned. */
     if (e->n & 1) put(e, 0xd503201f);
@@ -2476,6 +2471,12 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
 
     e->pool_at = pool_at;
+    if (m->stats_interval) {
+        /* Count the actual allocation, including group copies, TBZ hops and alignment. */
+        m->stats.words_inline += inline_words;
+        m->stats.words_ool += e->nhot + e->ncold - inline_words - e->npool * 2;
+        m->stats.words_pool += e->npool * 2;
+    }
     return 0;
 }
 
