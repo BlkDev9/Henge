@@ -126,8 +126,8 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Translation cache", symbol: "externaldrive", knobs: [], choices: [
             Choice(name: "HV_TRANS_CACHE_SPILL_MB", title: "Spill size",
-                   detail: "Keeps the persistent translation cache's dropped plans in a spill file beside it, mapped from disk, to be placed again later instead of decoded a second time.",
-                   defaultValue: "2048",
+                   detail: "Keeps the persistent translation cache's dropped plans in a spill file beside it, mapped from disk, to be placed again later instead of decoded a second time. The mapped directory also costs memory: about 16 bytes per 640 bytes of ring, so 512 MB is about 32 MB and 2 GB about 128 MB.",
+                   defaultValue: "512",
                    options: [
                        Choice.Option(label: "Off", value: "0"),
                        Choice.Option(label: "256 MB", value: "256"),

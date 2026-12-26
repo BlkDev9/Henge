@@ -944,12 +944,13 @@ static void spill_sync(HvTransCache *c) {
    room drops. What the arena drops is not counted here: the arena turning over is the rate the ring
    is sized for.
    The default rode the ring size: 64 MB kept the boot's own cold plans from crowding the ring, but
-   the ring is now the app's 2 GB (HV_TRANS_CACHE_SPILL_MB), a boot's cold plans are a small part of
-   what it holds, and a cold plan written this boot is what the next boot finds first -- plans are
-   rebased to any boot's slide now, so they replay wherever the guest chose to put the same bytes. So
-   the default is an eighth of the ring, 256 MB of a 2 GB one, 64 MB at least, 512 at most. The writes
-   that buys are bounded by the ring anyway: a boot that spent 2.4 GB of cold appends would wrap even
-   this. HV_SPILL_COLD_MB names it exactly. */
+   the ring is now the app's default 512 MB (2 GB before; HV_TRANS_CACHE_SPILL_MB names it), a boot's
+   cold plans are a small part of what it holds, and a cold plan written this boot is what the next
+   boot finds first -- plans are rebased to any boot's slide now, so they replay wherever the guest
+   chose to put the same bytes. So the default is an eighth of the ring, 64 MB of the app's 512 MB
+   one and 256 MB of a 2 GB one, 64 MB at least, 512 at most. The writes that buys are bounded by the
+   ring anyway: a boot that spent 2.4 GB of cold appends would wrap even this. HV_SPILL_COLD_MB names
+   it exactly. */
 static uint64_t spill_cold_bytes(const HvTransCache *c) {
     static int env_mb = INT_MIN;
     if (env_mb == INT_MIN) env_mb = getenv("HV_SPILL_COLD_MB") ? atoi(getenv("HV_SPILL_COLD_MB")) : 0;

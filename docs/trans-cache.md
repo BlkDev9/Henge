@@ -293,11 +293,12 @@ of a block the code cache lets go before it is translated a second time; that se
 hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
 turning over is the rate the ring is sized for.
 
-The default was 64 MB; it rides the ring now: an eighth of it, 256 MB of the app's 2 GB one, 64 MB at
-least and 512 at most (`HV_SPILL_COLD_MB` names it exactly). A cold plan written this boot is what the
-next boot finds first — plans are rebased to any boot's slide, so they replay wherever the guest chose
-to put the same bytes — and a boot's cold appends are a small part of what a 2 GB ring holds. The writes
-are bounded by the ring either way: 2.4 GB of them would wrap even this.
+The default was 64 MB; it rides the ring now: an eighth of it, 64 MB of the app's default 512 MB ring
+and 256 MB of a 2 GB one, 64 MB at least and 512 MB at most (`HV_SPILL_COLD_MB` names it exactly). A
+cold plan written this boot is what the next boot finds first — plans are rebased to any boot's slide,
+so they replay wherever the guest chose to put the same bytes — and a boot's cold appends are a small
+part of what a warm ring holds. The writes are bounded by the ring either way: 2.4 GB of them would
+wrap even this.
 
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
@@ -319,7 +320,8 @@ wrong translation.
 ## What making room drops is kept
 
 A plan that the arena cannot hold is appended to
-`<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB` megabytes, 256 by default, `0` turns it off) instead
+`<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB` megabytes; the app's Spill size choice starts at 512 MB,
+the engine's own default is 256 MB, and `0` turns it off) instead
 of being lost, and a replay that misses the arena asks that file before it decodes anything. The file
 is a mapped ring: a page of header, a directory of 16-byte slots and a region of records. A record is
 the entry's key and hash, its length and the plan blob exactly as the arena holds it; the directory

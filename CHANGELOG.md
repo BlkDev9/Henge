@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The app's spill file now defaults to 512 MB instead of 2 GB
+
+- The Translation cache › Spill size choice in `ios/Henge/EngineTuning.swift` now starts at 512 MB
+  (`defaultValue` "512"), with Off, 256 MB, 1 GB and 2 GB still available; `apply()` writes every
+  choice on every launch, so installs that never picked a different size move to 512 MB while an
+  explicit choice is kept. A smaller ring was reported to cost no throughput, and it saves the
+  mapped directory's footprint (8.4M slots × 16 bytes = 128 MB at 2 GB against 32 MB at 512 MB) and
+  quarters the cold-write budget (256 MB → 64 MB) and flash traffic. The engine's own default
+  (`core/machine.c`) stays 256 MB; `core/trans_cache.c`'s comment and `docs/trans-cache.md` follow
+  the app default. Not compiled here (no Xcode in the sandbox).
+
 ### Smaller cache files are mapped, and a snapshot save halves its buffers under pressure
 
 - A translation-cache file smaller than the arena the boot configured is no longer read into a heap
