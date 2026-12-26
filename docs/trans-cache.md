@@ -172,16 +172,18 @@ the replay path reads first.
 
 ## Reading it
 
-A load maps the file (`MAP_PRIVATE`) instead of reading it, when the file is at least as long as the
-arena `HV_TRANS_CACHE_MB` asks for. The plans are then a view of the file's own pages: a start costs
-no arena-sized read and no arena-sized heap, and a plan is faulted in when it is first replayed.
-Making room writes into that mapping, so a page it compacts is copied once and the rest stay the
-file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 1.5 GB
-arena a boot asks for -- is read into that arena instead, because a small file must not cap what the
-boot can record; its plans are in the heap, where recording appends to them and a turn-over only
-moves them. A loaded cache gets entry headroom (an eighth more, plus 256, and never less than the
-entry capacity the boot configured for its arena) so that recording does not start by evicting or
-stop at the file's size while the configured arena still has room.
+A load maps the file's plans (`MAP_PRIVATE`) instead of copying them into a heap arena. When the file
+is at least as long as the arena `HV_TRANS_CACHE_MB` asks for, the whole arena is the file's mapping
+and the configured capacity is the file's length. When it is shorter, the file's arena pages are
+mapped over the front of one anonymous reservation of the configured size: the plans are a view of
+the file's own pages and recording grows into the anonymous tail (or a hole a turn-over frees) up to
+the configured capacity. A start costs no arena-sized read and no arena-sized heap; a plan is faulted
+in when it is first replayed, and a page written (recording, or a turn-over reusing a dropped plan's
+bytes) is copied once and stays private to this boot. An empty file has no arena pages to map and
+takes the lazy zero-filled heap arena instead. A loaded cache gets entry headroom (an eighth more,
+plus 256, and never less than the entry capacity the boot configured for its arena) so that
+recording does not start by evicting or stop at the file's size while the configured arena still has
+room.
 
 ## Writing it out
 
@@ -398,7 +400,8 @@ The format, the hash, the index, a file from another emitter, a damaged file, ma
 arena is full, a turn-over after a load keeping every plan and the index naming its entry again, the
 file being replaced whole, a mapped load whose plans still read back, plans
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
-(all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
+(all of it and none of it, including growing past its mapped pages into the anonymous tail), the
+content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's

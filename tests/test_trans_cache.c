@@ -643,6 +643,47 @@ int main(void) {
         hv_trans_cache_free(&roomy);
     }
 
+    /* a non-empty file smaller than the arena this boot asked for is mapped where it is, with the
+       configured room added as an anonymous tail, so loading costs no heap copy of the plans and
+       recording still grows past the file's own bytes into the tail */
+    {
+        HvTransCache src, grown;
+        CHECK(hv_trans_cache_init(&src, 4, 1 << 12) == 0);
+        src.fingerprint = 23;
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry s1 = { .va = 0x11000, .pa = 0x22000, .flags = 1, .ninsns = 5, .hash = 11 };
+        CHECK(hv_trans_cache_add_plan(&src, &s1, &q) == 0);
+        CHECK(hv_trans_cache_dump(&src, tmp_path()) == 0);
+        size_t file_arena = src.arena_len;
+        hv_trans_cache_free(&src);
+        CHECK(file_arena > 0);
+        CHECK(hv_trans_cache_init(&grown, 64, 1 << 16) == 0);
+        grown.fingerprint = 23;
+        CHECK(hv_trans_cache_load(&grown, tmp_path()) == 0);
+        CHECK(grown.mapped == 1 && grown.map_base != NULL && grown.arena_capacity == (1 << 16));
+        CHECK(grown.arena_len == file_arena && grown.count == 1);
+        HvTransCachePlan back;
+        CHECK(hv_trans_cache_plan(&grown, 0, &back) == 0 && back.nhot == q.nhot && back.hot[0] == hot_words[0]);
+        /* Add enough plans to pass the file's last mapped page into the anonymous tail. */
+        for (int i = 0; i < 40; i++) {
+            HvTransCacheEntry more = { .va = 0x20000 + (uint64_t)i * 0x40, .pa = 0x30000 + (uint64_t)i * 0x40,
+                                       .flags = 1, .ninsns = 5, .hash = (uint64_t)(100 + i) };
+            CHECK(hv_trans_cache_add_plan(&grown, &more, &q) == 0);
+        }
+        CHECK(grown.arena_len > 4096 && grown.count == 41);
+        CHECK(hv_trans_cache_plan(&grown, 0, &back) == 0 && back.hot[0] == hot_words[0]);
+        CHECK(hv_trans_cache_plan(&grown, 40, &back) == 0 && back.nhot == q.nhot);
+        CHECK(hv_trans_cache_find_key(&grown, s1.va, s1.pa, 1) == 0);
+        CHECK(hv_trans_cache_dump(&grown, tmp_path()) == 0);
+        hv_trans_cache_free(&grown);
+        HvTransCache regrown;
+        CHECK(hv_trans_cache_init(&regrown, 0, 0) == 0);
+        regrown.fingerprint = 23;
+        CHECK(hv_trans_cache_load(&regrown, tmp_path()) == 0);
+        CHECK(regrown.count == 41 && hv_trans_cache_plan(&regrown, 40, &back) == 0 && back.hot[0] == hot_words[0]);
+        hv_trans_cache_free(&regrown);
+    }
+
     /* the hot window: a key is new once and hot after, the flags are part of the key, and a reset forgets it */
     {
         HvTransCache h;

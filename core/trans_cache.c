@@ -1634,9 +1634,38 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
                 n.arena = (unsigned char *)base + arena_off;
                 n.arena_capacity = (size_t)arena_len;
             }
+        } else if (want && arena_len) {
+            /* A smaller file that still holds plans: map its arena where it is and put the room
+               this boot configured after it as anonymous pages. A start then costs no read of the
+               file into a heap arena and no dirty footprint for pages never replayed; recording
+               appends into the tail (or a hole a turn-over frees) and a page the guest writes is
+               copied once (MAP_PRIVATE), as the full-file map above is. One reservation covers the
+               anonymous tail and the file's pages mapped over its front. */
+            size_t page = (size_t)getpagesize();
+            size_t aligned_off = arena_off & ~(page - 1);
+            size_t pad = arena_off - aligned_off;
+            size_t reserve = pad + want;
+            void *base = mmap(NULL, reserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (base == MAP_FAILED) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
+            else {
+                size_t file_span = pad + (size_t)arena_len;
+                void *mapped = mmap(base, file_span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                                    fileno(f), (off_t)aligned_off);
+                if (mapped == MAP_FAILED) {
+                    munmap(base, reserve);
+                    ok = 0;
+                    if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY;
+                } else {
+                    n.map_base = base;
+                    n.map_len = reserve;
+                    n.mapped = 1;
+                    n.arena = (unsigned char *)base + pad;
+                    n.arena_capacity = want;
+                }
+            }
         } else if (want) {
-            /* A smaller file, or none at all, goes into the arena this boot configured: a boot that
-               asks for 24 MB keeps recording into 24 MB instead of the few megabytes the file holds. */
+            /* An empty file has no arena pages to map: the heap arena is the same lazy zero pages,
+               and recording grows into them as before. */
             n.arena = calloc(want, 1);
             if (!n.arena) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
             else {

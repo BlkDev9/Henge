@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Smaller cache files are mapped, and a snapshot save halves its buffers under pressure
+
+- A translation-cache file smaller than the arena the boot configured is no longer read into a heap
+  arena (`core/trans_cache.c`): its arena pages are mapped `MAP_PRIVATE` over the front of one
+  anonymous reservation of the configured size, and recording appends into the anonymous tail (or a
+  hole a turn-over frees). A start costs no arena-sized read and no dirty footprint for pages never
+  replayed, while the configured arena still has all of its room to record. Empty files still take
+  the lazy zero-filled heap arena. `tests/test_trans_cache.c` loads a one-plan file into a 64 KB
+  arena, checks the mapping and capacity, then records 40 more plans past the file's last mapped page
+  into the anonymous tail and reads both the original and new plans back.
+- Instant Resume's snapshot buffers are now sized from available memory (`host/snapshot.c`): the
+  save path allocates two sets of 8 chunks of output plus stage (about 128 MB) and the restore path
+  two sets of 8 compressed chunks (64 MB). When the app reports less than 1 GB available before
+  jetsam, both paths use a batch of 4 instead, halving the buffers (64 MB save, 32 MB restore) at the
+  cost of compressing and decompressing fewer chunks at once. Snapshot file format and chunking are
+  unchanged.
+- Verified here: `tests/test_trans_cache.c` 0 failures (gcc sandbox clock shim); `host/snapshot.c`
+  was not compiled here (no Apple SDK in the sandbox) and neither change was booted in a guest.
+
 ### A translation-cache save no longer copies the live plans
 
 - `hv_trans_cache_dump` streams each plan blob straight from the arena into the `.tmp` file instead
