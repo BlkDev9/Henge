@@ -14,25 +14,36 @@ func henge_vm_scroll_pair(_ id: Int32, _ phase: Int32, _ left: Int32, _ right: I
 @main
 struct ScrollTests {
     static func testWheel() {
+        // A mouse wheel turns in whole units: a detent is one notch at the default speed,
+        // including after a pause (which no longer throws its fraction away).
         var wheel = ScrollWheel()
-        for i in 0..<3 {
-            precondition(wheel.move(dx: 1, dy: 0, scale: 1, at: Double(i) / 120) == (0, 0))
+        precondition(wheel.move(dx: 0, dy: 1, scale: 1, at: 0) == (0, -1))
+        precondition(wheel.move(dx: 0, dy: 1, scale: 1, at: 0.2) == (0, -1))
+        precondition(wheel.move(dx: 0, dy: -1, scale: 1, at: 0.4) == (0, 1))
+        precondition(wheel.move(dx: 1, dy: 0, scale: 1, at: 0.6) == (1, 0))
+
+        // A trackpad streams fractions of a notch: four units make a notch at the default speed,
+        // across a pause too.
+        wheel = ScrollWheel()
+        precondition(wheel.move(dx: 0, dy: 0.25, scale: 1, at: 0) == (0, 0))
+        for i in 1..<16 {
+            let step = wheel.move(dx: 0, dy: 0.25, scale: 1, at: 0.5 + Double(i) / 120)
+            let y: Int32 = i == 15 ? -1 : 0
+            precondition(step == (0, y))
         }
-        precondition(wheel.move(dx: 1, dy: 4, scale: 1, at: 0.025) == (1, -1))
-        for _ in 0..<1000 {
-            precondition(wheel.move(dx: 80, dy: 160, scale: 1, at: 0.025) == (0, 0))
-        }
-        precondition(wheel.move(dx: 0, dy: 0, scale: 1, at: 0.07) == (0, 0))
+
+        // Speed scales the motion, and negative speed reverses it.
+        wheel = ScrollWheel()
+        precondition(wheel.move(dx: 0, dy: 1, scale: 0.5, at: 0) == (0, 0))
+        precondition(wheel.move(dx: 0, dy: 1, scale: 0.5, at: 0.2) == (0, -1))
+        wheel = ScrollWheel()
+        precondition(wheel.move(dx: 0, dy: 1, scale: -1, at: 0) == (0, 1))
+        wheel = ScrollWheel()
         precondition(wheel.move(dx: -2, dy: -2, scale: 2, at: 0.075) == (-1, 1))
         precondition(wheel.move(dx: -2, dy: -2, scale: -2, at: 0.125) == (1, -1))
-
-        wheel = ScrollWheel()
-        precondition(wheel.move(dx: 3, dy: 0, scale: 1, at: 0) == (0, 0))
-        precondition(wheel.move(dx: 1, dy: 4, scale: 1, at: 0.15) == (0, -1))
         precondition(wheel.move(dx: .nan, dy: .infinity, scale: 1, at: 0.16) == (0, 0))
-        precondition(wheel.move(dx: 3, dy: 4, scale: 1, at: 0.17) == (1, 0))
-        precondition(wheel.move(dx: 0, dy: -4, scale: 1, at: 0.20) == (0, 1))
 
+        // A burst of continuous motion is paced to at most 24 notches a second per axis.
         wheel = ScrollWheel()
         var steps = 0
         for i in 0..<120 {
@@ -41,7 +52,7 @@ struct ScrollTests {
             if y != 0 { steps += 1 }
         }
         precondition((20...24).contains(steps))
-        print("Wheel: \(steps) one-notch steps for 120 samples in one second; burst, reversal, speed and idle reset passed")
+        print("Wheel: \(steps) one-notch steps for 120 samples in one second; detent, pause, fraction, speed, reversal and burst passed")
     }
 
     static func main() {
