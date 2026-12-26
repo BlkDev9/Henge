@@ -277,6 +277,13 @@ struct MacSettingsView: View {
                 SecureField("The Mac's password", text: $guestPassword)
                     .font(.system(size: 16))
                     .submitLabel(.done)
+                    // The card's other text fields end with the MAC address, which iOS
+                    // Password AutoFill takes for this field's username: it then pairs the
+                    // two, offers to fill/save a login, and can put the MAC (the ROM) into
+                    // the password field, which Done then stores in the Keychain. This
+                    // password is Henge's own Keychain item, not an iCloud Keychain login,
+                    // so keep Password AutoFill (and its strong-password fill) out of it.
+                    .textContentType(.oneTimeCode)
                     .onSubmit { GuestPassword.save(guestPassword, for: mac.id) }
                 Text(guestPassword.isEmpty
                      ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Done to save; clear the field and tap Done to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
