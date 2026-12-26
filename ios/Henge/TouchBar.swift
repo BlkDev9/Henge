@@ -466,7 +466,7 @@ struct TouchBarStrip: View {
             TouchBarEscapeKey(glass: layout.glass, faceHeight: layout.faceHeight,
                               depth: layout.depth, landscape: landscape)
             ZStack(alignment: .top) {
-                shape.fill(TouchBarShelf.depthColor)
+                shape.fill(TouchBarShelf.glassDepthColor)
                     .frame(width: layout.faceWidth, height: layout.height)
                 TouchBarGlass()
                     .frame(width: picture.width, height: picture.height)
@@ -534,7 +534,7 @@ struct TouchBarWaitingStrip: View {
             TouchBarEscapeKey(glass: layout.glass, faceHeight: layout.faceHeight,
                               depth: layout.depth, landscape: landscape)
             ZStack(alignment: .top) {
-                shape.fill(TouchBarShelf.depthColor)
+                shape.fill(TouchBarShelf.glassDepthColor)
                     .frame(width: layout.faceWidth, height: layout.height)
                 ZStack {
                     if line {
@@ -619,8 +619,12 @@ struct TouchBarShelf: View {
     static let maxDepth: CGFloat = 6
     /// The least glass height the popup gives its content, so the waiting line stays legible.
     static let minGlass: CGFloat = 26
-    /// The colour of the lip under the faces.
+    /// The colour of the lip under the esc cap: a shade lighter than the cap itself, so
+    /// the base reads as lit behind the key.
     static let depthColor = Color(white: 0.24)
+    /// The colour of the lip under the glass: darker than the esc's, so the black strip's
+    /// base all but vanishes and the picture alone reads as the raised face.
+    static let glassDepthColor = Color(white: 0.12)
 
     /// The row's measurements for a strip shape (width / height): the whole shelf, the
     /// picture height, the face sizes including their padding, the 3D depth and the total

@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Touch Bar's depth lip is darker than the esc key's
+- The shelf drew both faces' depth lip in one colour (`TouchBarShelf.depthColor`, white 0.24):
+  under the black glass the lip read as a lit band rather than a dark base, while the esc cap
+  wanted exactly that lighter base. The glass now has its own darker lip, `glassDepthColor`
+  (white 0.12), so the black strip reads as the raised face with its base all but gone under
+  it, and the esc key keeps the depth it had (TouchBar.swift, both the strip and the waiting
+  popup).
+
 ### A still wallpaper's tiles land at their own places in its surface: the output point's key is `,opb`
 - The log of build `49b138e` (the user's iPad, Sequoia 15.6.1 guest, `HV_VTDEC_TRACE=1`) has the
   video decoder sound and the wallpaper's HEIC grid going into **one** 6016x6016 `420f` surface:
