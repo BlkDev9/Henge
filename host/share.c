@@ -932,14 +932,14 @@ static const char install_script[] =
     /* An input method opens the device's keyboard when a Mac text field takes the text. macOS
        lists a third-party input method only when its bundle id contains "inputmethod", its
        connection name is "<bundle id>_Connection", and its entries are in the enabled list in
-       com.apple.inputsources -- TISEnableInputSource is a no-op for them on macOS 15 and later.
-       The input method writes those entries itself (--enable); the cache clears make the input
-       menu and Keyboard settings read the list again. A new bundle id joins the list only at the
-       next login, so the message asks for one log out if the keyboard does not open by itself.
-       The LaunchAgent keeps the input method running because imklaunchagent may refuse an
-       ad-hoc signed bundle; it publishes the IMK service itself and selects Henge Input once
-       after login. Nothing else depends on it: if the Mac refuses it, the keyboard button still
-       does the same. */
+       com.apple.inputsources -- TISEnableInputSource returns noErr on macOS 15 and later without
+       saving that list. The input method writes those entries itself (--enable and the login
+       agent); replacing the bundle makes macOS rebuild its input source list, so the cache is
+       cleared and the menu agent stopped before registering, and the LaunchAgent keeps the input
+       method running because imklaunchagent may refuse an ad-hoc signed bundle. It publishes the
+       IMK service itself and enables and selects Henge Input once after login, retrying while
+       the input system settles. Nothing else depends on it: if the Mac refuses it, the keyboard
+       button still does the same. */
     "IM=\"$HOME/Library/Input Methods\"\n"
     "if [ -d \"$D/Henge Input.app\" ] && codesign --verify --strict \"$D/Henge Input.app\" 2>/dev/null; then\n"
     "  launchctl bootout \"gui/$(id -u)/dev.henge.inputmethod\" 2>/dev/null || true\n"
@@ -947,8 +947,6 @@ static const char install_script[] =
     "  mkdir -p \"$IM\"\n"
     "  rm -rf \"$IM/Henge Input.app\"\n"
     "  cp -R \"$D/Henge Input.app\" \"$IM/Henge Input.app\"\n"
-    "  RC=0\n"
-    "  \"$IM/Henge Input.app/Contents/MacOS/henge-input\" --enable || RC=$?\n"
     "  CACHE=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)\n"
     "  if [ -n \"$CACHE\" ]; then\n"
     "    rm -f \"$CACHE\"com.apple.IntlDataCache.le* \"$CACHE\"com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>/dev/null\n"
@@ -956,6 +954,10 @@ static const char install_script[] =
     "  killall TextInputMenuAgent 2>/dev/null || true\n"
     "  pkill -KILL -x CursorUIViewService 2>/dev/null || true\n"
     "  pkill -KILL -x TextInputSwitcher 2>/dev/null || true\n"
+    "  sleep 2\n"
+    "  RC=0\n"
+    "  \"$IM/Henge Input.app/Contents/MacOS/henge-input\" --enable || RC=$?\n"
+    "  killall TextInputMenuAgent 2>/dev/null || true\n"
     "  IL=\"$HOME/Library/LaunchAgents/dev.henge.inputmethod.plist\"\n"
     "  cat > \"$IL\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -971,7 +973,7 @@ static const char install_script[] =
     "EOF\n"
     "  launchctl bootstrap \"gui/$(id -u)\" \"$IL\" 2>/dev/null || launchctl load -w \"$IL\" 2>/dev/null || true\n"
     "  if [ \"$RC\" = 0 ]; then\n"
-    "    echo \"Henge Input is installed. If the keyboard does not open by itself, log out and back in once.\"\n"
+    "    echo \"Henge Input is installed. If the Mac asks to allow it, choose Allow; if the keyboard does not open by itself, log out and back in once.\"\n"
     "  else\n"
     "    echo \"Henge Input is installed but not registered: the keyboard button still works.\"\n"
     "  fi\n"
@@ -1049,7 +1051,7 @@ static const char install_script[] =
        service from the session, and this kickstart is the root-privileged way in for the set
        up session (one password prompt, which the lighten command already asks for). If the
        kickstart is refused, the helper's poke carries on and says so in the log. */
-    "echo 'Starting the Touch Bar server (asks for the Mac's password)...'\n"
+    "echo \"Starting the Touch Bar server (asks for the Mac's password)...\"\n"
     "sudo launchctl kickstart system/com.apple.touchbarserver 2>/dev/null || "
     "echo '  The Touch Bar server could not be started here; Guest Tools tries on its own while the strip is asked for.'\n"
     "echo 'Henge is set up. You can close this window.'\n";

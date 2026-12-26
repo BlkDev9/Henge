@@ -229,22 +229,27 @@ The installer delivers two normally signed, unentitled bundles:
   The companion's bundle declares the Local Network purpose, so macOS asks once.
 
 A third bundle, **Henge Input.app**, holds the same binary as Henge Sharing Agent,
-run as an input method. macOS tells an input method when a text field takes the text
-and when it lets go (`activateServer:` and `deactivateServer:`), which no other part
-of the Mac may learn without Accessibility permission; the method passes every key on
-untouched and reports the change to Henge at `/.henge/focus`, and Henge opens its
+run as an input method. macOS activates an input method for an app when a window
+opens or the app comes to the front, which is not the same as a text field taking
+the text, so the method asks the client for its caret once `activateServer:` has
+returned and reports focus only for a real text field (type-to-select views such as
+Finder's lists, which ask for the floating input window, do not count) and keeps
+checking while the app stays active; `deactivateServer:` clears it. Nothing else on
+the Mac may learn this without Accessibility permission; the method passes every key
+on untouched and reports the change to Henge at `/.henge/focus`, and Henge opens its
 on-screen keyboard to match. Its id is `dev.henge.inputmethod` (the picker skips any
 bundle id without `inputmethod`), its connection is `dev.henge.inputmethod_Connection`,
 and its single mode is `dev.henge.inputmethod.Latin`. The installer copies it to
-`~/Library/Input Methods`, runs it with `--enable` to register it and add its two
-entries to the enabled third-party list in `com.apple.inputsources` (TISEnableInputSource
-is a no-op for third-party methods on macOS 15 and later), clears the input-source
-caches, and runs it from a login LaunchAgent (`dev.henge.inputmethod`) so its IMK
-service is there even when imklaunchagent will not start an ad-hoc signed bundle; the
-method selects itself once after login. A new bundle id joins the list only at the
-next login, so the first set up asks for one log out and back in. It reports only
-while it is the Mac's input source; if the Mac refuses it, the keyboard button still
-works.
+`~/Library/Input Methods`, clears the caches and restarts the input menu agent, then
+runs it with `--enable` to register it and add its parent and mode entries to the
+enabled third-party list in `com.apple.inputsources` (TISEnableInputSource returns
+noErr on macOS 15 and later without saving the list). The login LaunchAgent
+(`dev.henge.inputmethod`) keeps the input method running so its IMK service is there
+even when imklaunchagent will not start an ad-hoc signed bundle, and writes, enables
+and selects Henge Input once after login, retrying while the input system settles. A
+new bundle id joins the list only at the next login, so the first set up asks for one
+log out and back in. It reports only while it is the Mac's input source; if the Mac
+refuses it, the keyboard button still works.
 
 All the bundles travel in `henge-touch-agent.tar.gz`, preserving their Mac signatures
 through IPA signing and installation. The installer verifies signatures before

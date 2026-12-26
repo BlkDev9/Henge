@@ -359,13 +359,19 @@ static void superviseTouchCompanion(NSString *companion, NSString *directory) {
     }
 }
 
-/* macOS tells an input method when a text field takes the text and when it lets go — that is
-   what activateServer: and deactivateServer: are — and nothing else on the Mac may learn it
-   without Accessibility permission, which a background helper cannot be given by itself. So the
-   same binary is installed twice: as the sharing helper above, and as Henge Input, an input
-   method in ~/Library/Input Methods. In that bundle it reports the focus changes to Henge, which
-   opens its on-screen keyboard, and passes every key on untouched. It only reports while it is
-   the Mac's input source, and secure fields never reach it. */
+/* macOS activates an input method for a client app when a window opens or the app comes to the
+   front, and that activation is not the same as a text field taking the text: it arrives with no
+   text field focused. A view that really takes text answers the client's caret query with a
+   line-height rectangle, while views that only type-to-select (Finder's desktop and file lists)
+   ask for the floating input window instead. The controller therefore asks the client for its
+   caret once activateServer: has returned (the client is blocked while it runs), and reports
+   focus only for a real text field; a light check while the app stays active follows focus into
+   and out of fields inside one app too. Nothing else on the Mac may learn this without
+   Accessibility permission, which a background helper cannot be given by itself. So the same
+   binary is installed twice: as the sharing helper above, and as Henge Input, an input method in
+   ~/Library/Input Methods. In that bundle it reports the focus changes to Henge, which opens its
+   on-screen keyboard, and passes every key on untouched. It only reports while it is the Mac's
+   input source, and secure fields never reach it. */
 #ifdef HENGE_INPUT
 /* The bundle id must contain "inputmethod" or the input-source picker filters it out silently;
    the connection name must be "<bundle id>_Connection" or imklaunchagent refuses to start it. */
@@ -388,17 +394,108 @@ static void reportKeyboardFocus(BOOL focused) {
     });
 }
 
-@interface HengeInputController : IMKInputController
+/* The two client queries that tell a text field from a window that merely opened. The client is
+   the app's IMKTextInput proxy; validAttributesForMarkedText is the NSTextInputClient method, and
+   attributesForCharacterIndex:lineHeightRectangle: is the IMKTextInput call that answers the
+   caret's screen rectangle. Both are declared here so the proxy does not depend on private
+   headers. */
+@protocol HengeCaretClient <NSObject>
+- (NSArray *)validAttributesForMarkedText;
+- (NSRange)selectedRange;
+- (NSDictionary *)attributesForCharacterIndex:(NSInteger)index lineHeightRectangle:(NSRect *)lineHeightRect;
 @end
 
+static BOOL clientHasTextField(id client) {
+    if (!client) return NO;
+    id<HengeCaretClient> text = (id<HengeCaretClient>)client;
+    NSRect caret = NSZeroRect;
+    BOOL floating = NO;
+    /* Apps are free to misbehave on these calls, and an exception thrown through the client proxy
+       must not take the input method down. */
+    @try {
+        /* Finder's desktop and file lists answer a caret and a selection for type-to-select; they
+           ask for the floating input window, which a real text field does not. */
+        NSArray *attributes = [text validAttributesForMarkedText];
+        floating = [attributes containsObject:@"__NSUsesFloatingInputWindow"];
+        if (!floating) {
+            NSRange selected = [text selectedRange];
+            NSInteger index = selected.location == NSNotFound ? 0 : (NSInteger)selected.location;
+            [text attributesForCharacterIndex:index lineHeightRectangle:&caret];
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+    if (floating) return NO;
+    /* A view that cannot place a character answers an empty rect at the screen origin. */
+    if (caret.size.width == 0 && caret.size.height == 0) return NO;
+    if (caret.origin.x == 0 && caret.origin.y == 0) return NO;
+    return YES;
+}
+
+@interface HengeInputController : IMKInputController {
+@public
+    BOOL _hengeActive;
+    NSUInteger _hengeCheck;
+    NSTimer *_hengeTimer;
+}
+@end
+/* The controller whose app currently owns the text input: IMK may activate the next client before
+   deactivating the last one when apps switch, and the old client's deactivate must not erase the
+   focus the new one just reported. Main thread only, like every IMK callback. */
+static __weak HengeInputController *activeInputController;
+
 @implementation HengeInputController
+- (void)stopFocusChecks {
+    _hengeCheck++;
+    [_hengeTimer invalidate];
+    _hengeTimer = nil;
+}
+- (void)checkFocus {
+    if (!_hengeActive || activeInputController != self) return;
+    reportKeyboardFocus(clientHasTextField([self client]));
+}
 - (void)activateServer:(id)sender {
     [super activateServer:sender];
-    reportKeyboardFocus(YES);
+    [self stopFocusChecks];
+    _hengeActive = YES;
+    activeInputController = self;
+    NSUInteger check = _hengeCheck;
+    __weak HengeInputController *weak = self;
+    /* The client cannot be messaged until activateServer: returns, and the window's focus may
+       settle a frame later: look once after a short wait, then keep watching while active. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        HengeInputController *strong = weak;
+        if (!strong || !strong->_hengeActive || strong->_hengeCheck != check || activeInputController != strong) return;
+        [strong checkFocus];
+    });
+    _hengeTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:YES block:^(NSTimer *timer) {
+        HengeInputController *strong = weak;
+        if (!strong || !strong->_hengeActive) { [timer invalidate]; return; }
+        if (activeInputController != strong) return;
+        [strong checkFocus];
+    }];
 }
 - (void)deactivateServer:(id)sender {
     [super deactivateServer:sender];
-    reportKeyboardFocus(NO);
+    [self stopFocusChecks];
+    _hengeActive = NO;
+    if (activeInputController == self) {
+        activeInputController = nil;
+        reportKeyboardFocus(NO);
+    }
+}
+- (void)inputControllerWillClose {
+    [self stopFocusChecks];
+    _hengeActive = NO;
+    if (activeInputController == self) {
+        activeInputController = nil;
+        reportKeyboardFocus(NO);
+    }
+    [super inputControllerWillClose];
+}
+- (void)dealloc {
+    [_hengeTimer invalidate];
 }
 /* Every key goes to the app: this input method watches focus, it does not change what is typed.
    Returning NO leaves the event to the field, as if the input method were not there. */
@@ -409,28 +506,151 @@ static void reportKeyboardFocus(BOOL focused) {
 }
 @end
 
-/* Make Henge Input the current source. macOS adds a new third-party source to the enabled list
-   only at the next login, so the set up command cannot select it in the session it installed
-   into; calling this once after login is what turns the auto keyboard on without a trip to the
-   input menu. The source is looked for among every installed one, not only the enabled: a mode
-   the system has registered but not yet listed as enabled is still the one to select. Enabling
-   is the --enable path's job (and the one call macOS asks permission for): this only selects,
-   so a retry never re-prompts. The caller runs this on the main thread: the TIS calls answer
-   through the window server's input machinery and fail (-50) from any other. `who` names the
-   path in the log: the same -50 means different things from the login agent (a source TIS
-   holds but the session has not enabled) and from --enable (expected: the session the set up
-   command runs in cannot select a source it just enabled). */
-static BOOL selectHengeInput(NSString *who) {
-    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-    if (!sources.count) {
-        hengeLog(@"input method (%@): no input source named Henge Input is registered", who);
-        return NO;
+/* Where macOS keeps the third-party entries of the enabled input source list: com.apple.inputsources
+   on macOS 14 and later (AppleEnabledThirdPartyInputSources), and the legacy HIToolbox list on
+   earlier systems. An input method that is installed but missing from this list reads as disabled
+   and TISSelectInputSource answers paramErr (-50): that was why Henge Input only worked after
+   being picked in the input menu by hand. TISEnableInputSource returns noErr on macOS 26/27 but
+   does not save the list, so the parent ("Keyboard Input Method") and its mode are written here,
+   parent first, keeping every entry already present. */
+static BOOL inputSourcesInThirdPartyList(void) {
+    if (@available(macOS 14.0, *)) return YES;
+    return NO;
+}
+
+static NSArray *hengeInputEnabledEntries(void) {
+    return @[
+        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"InputSourceKind": @"Keyboard Input Method"},
+        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"Input Mode": HENGE_INPUT_MODE, @"InputSourceKind": @"Input Mode"},
+    ];
+}
+
+static BOOL rowsContainEntry(NSArray *rows, NSDictionary *want) {
+    for (id row in rows) {
+        if (![row isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *entry = row;
+        BOOL match = YES;
+        for (NSString *key in want) {
+            if (![entry[key] isEqual:want[key]]) { match = NO; break; }
+        }
+        if (match) return YES;
     }
-    TISInputSourceRef input = (__bridge TISInputSourceRef)sources.firstObject;
-    OSStatus status = TISSelectInputSource(input);
-    if (status != noErr) hengeLog(@"input method (%@): could not select Henge Input (%d)", who, (int)status);
-    return status == noErr;
+    return NO;
+}
+
+static BOOL ensureHengeInputRows(void) {
+    BOOL thirdParty = inputSourcesInThirdPartyList();
+    NSString *domain = thirdParty ? @"com.apple.inputsources" : @"com.apple.HIToolbox";
+    NSString *key = thirdParty ? @"AppleEnabledThirdPartyInputSources" : @"AppleEnabledInputSources";
+    CFStringRef cfDomain = (__bridge CFStringRef)domain, cfKey = (__bridge CFStringRef)key;
+    NSMutableArray *enabled = [NSMutableArray array];
+    id stored = CFBridgingRelease(CFPreferencesCopyValue(cfKey, cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+    if ([stored isKindOfClass:NSArray.class]) [enabled addObjectsFromArray:stored];
+    BOOL added = NO;
+    for (NSDictionary *entry in hengeInputEnabledEntries()) {
+        if (rowsContainEntry(enabled, entry)) continue;
+        [enabled addObject:entry];
+        added = YES;
+    }
+    if (!added) return NO;
+    CFPreferencesSetValue(cfKey, (__bridge CFPropertyListRef)enabled, cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!CFPreferencesSynchronize(cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) {
+        static BOOL said;
+        if (!said) {
+            said = YES;
+            hengeLog(@"input method: could not save the enabled input source list");
+        }
+    }
+    return YES;
+}
+
+static BOOL hengeInputRowsPresent(void) {
+    BOOL thirdParty = inputSourcesInThirdPartyList();
+    NSString *domain = thirdParty ? @"com.apple.inputsources" : @"com.apple.HIToolbox";
+    NSString *key = thirdParty ? @"AppleEnabledThirdPartyInputSources" : @"AppleEnabledInputSources";
+    id stored = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)domain,
+                                                         kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+    if (![stored isKindOfClass:NSArray.class]) return NO;
+    NSArray *entries = hengeInputEnabledEntries();
+    return rowsContainEntry(stored, entries[1]);
+}
+
+static void notifyEnabledInputSourcesChanged(void) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
+                                         kTISNotifyEnabledKeyboardInputSourcesChanged, NULL, NULL, true);
+}
+
+/* The input menu draws what TextInputMenuAgent read at its start; a restart makes it read the
+   list again after the rows were written, without waiting for the next login. */
+static void restartTextInputMenuAgent(void) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/killall"];
+    task.arguments = @[ @"TextInputMenuAgent" ];
+    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    [task launchAndReturnError:NULL];
+}
+
+static BOOL inputSourceBool(TISInputSourceRef source, CFStringRef key) {
+    CFTypeRef value = (CFTypeRef)TISGetInputSourceProperty(source, key);
+    return value && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
+}
+
+static NSString *inputSourceString(TISInputSourceRef source, CFStringRef key) {
+    CFTypeRef value = (CFTypeRef)TISGetInputSourceProperty(source, key);
+    return value && CFGetTypeID(value) == CFStringGetTypeID() ? (__bridge NSString *)value : nil;
+}
+
+typedef struct {
+    BOOL found;
+    BOOL parentEnabled;
+    BOOL modeEnabled;
+    BOOL selected;
+    BOOL rows;
+    OSStatus selectStatus;
+} HengeInputProbe;
+
+/* Finds Henge Input among every installed source, optionally enables the parent and mode, and
+   optionally selects the mode. The TISInputSourceRefs belong to the array this function holds,
+   so everything is done before it returns. Returns selected (or enabled when select is NO). */
+static BOOL syncHengeInput(BOOL enable, BOOL select, HengeInputProbe *out) {
+    HengeInputProbe probe = {0};
+    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyBundleID: HENGE_INPUT_BUNDLE};
+    NSArray *family = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
+    TISInputSourceRef parent = NULL, mode = NULL;
+    for (id item in family) {
+        TISInputSourceRef source = (__bridge TISInputSourceRef)item;
+        NSString *identifier = inputSourceString(source, kTISPropertyInputSourceID);
+        if ([identifier isEqualToString:HENGE_INPUT_MODE]) mode = source;
+        else if ([identifier isEqualToString:HENGE_INPUT_BUNDLE]) parent = source;
+    }
+    probe.found = mode != NULL;
+    if (mode) {
+        probe.parentEnabled = parent && inputSourceBool(parent, kTISPropertyInputSourceIsEnabled);
+        probe.modeEnabled = inputSourceBool(mode, kTISPropertyInputSourceIsEnabled);
+        if (enable) {
+            if (parent && !probe.parentEnabled) TISEnableInputSource(parent);
+            if (!probe.modeEnabled) TISEnableInputSource(mode);
+            probe.parentEnabled = parent && inputSourceBool(parent, kTISPropertyInputSourceIsEnabled);
+            probe.modeEnabled = inputSourceBool(mode, kTISPropertyInputSourceIsEnabled);
+        }
+        if (select) {
+            if (probe.modeEnabled) {
+                probe.selectStatus = TISSelectInputSource(mode);
+                probe.selected = probe.selectStatus == noErr;
+            } else {
+                probe.selectStatus = paramErr;
+            }
+        }
+    }
+    probe.rows = hengeInputRowsPresent();
+    if (out) *out = probe;
+    return select ? probe.selected : probe.modeEnabled;
+}
+
+static BOOL registerHengeInputBundle(void) {
+    NSURL *url = NSBundle.mainBundle.bundleURL;
+    return url && (TISRegisterInputSource((__bridge CFURLRef)url) == noErr);
 }
 
 static int runInputMethod(void) {
@@ -447,20 +667,35 @@ static int runInputMethod(void) {
         return 1;
     }
     /* The retries sit on a utility thread, but every attempt's TIS work is marshalled onto the
-       main one (which NSApp run is serving): from any other thread the calls fail (-50), and a
-       failed attempt used to re-prompt the enable permission without ever selecting. The
-       attempts select only — the enable permission is asked once by --enable. The app's end is
-       logged and stops the retries: when NSApp run returns the IMK service is gone, and a
-       dispatch_sync onto a main queue nobody serves would hang the loop silently. */
+       main one (which NSApp run is serving): from any other thread the calls fail (-50). Each
+       attempt first makes sure the enabled list has Henge Input (the list can be dropped when
+       the bundle is replaced), notifies the input system and restarts the menu agent once if it
+       had to write it, then registers the bundle if the input source list does not show it yet,
+       enables parent and mode once and selects the mode. The app's end is logged and stops the
+       retries: when NSApp run returns the IMK service is gone, and a dispatch_sync onto a main
+       queue nobody serves would hang the loop silently. */
     static _Atomic int selectAttempts;
     static _Atomic BOOL appFinished;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        for (int attempt = 0; attempt < 5; attempt++) {
+        __block BOOL wrote = NO, enableCalled = NO, refreshed = NO;
+        __block HengeInputProbe probe = {0};
+        for (int attempt = 0; attempt < 15; attempt++) {
             if (atomic_load(&appFinished)) return;
             atomic_store(&selectAttempts, attempt + 1);
             __block BOOL selected = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
-                selected = selectHengeInput(@"login");
+                if (!probe.found) registerHengeInputBundle();
+                if (!wrote || !probe.rows) {
+                    if (ensureHengeInputRows()) {
+                        wrote = YES;
+                        hengeLog(@"input method: Henge Input added to the enabled input sources list");
+                        notifyEnabledInputSourcesChanged();
+                        if (!refreshed) { refreshed = YES; restartTextInputMenuAgent(); }
+                    }
+                }
+                BOOL enable = !enableCalled;
+                selected = syncHengeInput(enable, YES, &probe);
+                if (enable && probe.found) enableCalled = YES;
             });
             if (selected) {
                 hengeLog(@"input method: Henge Input is the current input source");
@@ -468,7 +703,8 @@ static int runInputMethod(void) {
             }
             sleep(2);
         }
-        hengeLog(@"input method: Henge Input could not be made the current input source; choose it in the input menu");
+        hengeLog(@"input method: could not select Henge Input (%d), found=%d, parent=%d, mode=%d, list=%d",
+                 (int)probe.selectStatus, probe.found, probe.parentEnabled, probe.modeEnabled, probe.rows);
     });
     [NSApplication sharedApplication];
     [NSApp run];
@@ -480,52 +716,36 @@ static int runInputMethod(void) {
 /* `Henge Input.app/Contents/MacOS/henge-input --enable`, run by the set up command. macOS only
    offers an input method once it is registered with the input source list, enabled, and selected:
    without the last step the Mac keeps typing through its own layout, and no focus ever arrives.
-   TISEnableInputSource is a no-op for third-party sources on macOS 15 and later; the menu bar and
-   System Settings read the enabled list from com.apple.inputsources, so the method's mode and
-   parent are written there, keeping every entry already present. */
+   The enabled list rows are written here as well as by the login agent, and the bundle is
+   registered again until the input source list carries it: replacing the bundle makes macOS
+   rebuild that list, and a registration that lands before the rebuild settles is lost. The TIS
+   calls run on the main thread directly (the process starts on it), so no app run loop is needed
+   and the command cannot hang here. */
 static int enableInputMethod(void) {
     CFURLRef url = CFURLCreateWithFileSystemPath(NULL, (__bridge CFStringRef)NSBundle.mainBundle.bundlePath,
                                                  kCFURLPOSIXPathStyle, true);
     if (!url) return 1;
-    OSStatus registered = TISRegisterInputSource(url);
-    CFRelease(url);
-    CFStringRef domain = CFSTR("com.apple.inputsources");
-    CFArrayRef stored = CFPreferencesCopyValue(CFSTR("AppleEnabledThirdPartyInputSources"), domain,
-                                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    NSMutableArray *enabled = stored ? [CFBridgingRelease(stored) mutableCopy] : [NSMutableArray array];
-    NSArray *entries = @[
-        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"Input Mode": HENGE_INPUT_MODE, @"InputSourceKind": @"Input Mode"},
-        @{@"Bundle ID": HENGE_INPUT_BUNDLE, @"InputSourceKind": @"Keyboard Input Method"},
-    ];
-    BOOL added = NO;
-    for (NSDictionary *entry in entries) {
-        if ([enabled containsObject:entry]) continue;
-        [enabled addObject:entry];
-        added = YES;
-    }
-    if (added) {
-        CFPreferencesSetValue(CFSTR("AppleEnabledThirdPartyInputSources"), (__bridge CFPropertyListRef)enabled,
-                              domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    }
-    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID: HENGE_INPUT_MODE};
-    /* The TIS calls here need the main thread (they fail -50 from any other), and a one-shot
-       process has no run loop to serve it: a tiny NSApp run serves the main queue just long
-       enough for this block, which registers is over by then anyway. The permission macOS asks
-       for enabling is asked from here, once. */
-    __block BOOL ok = NO;
     [NSApplication sharedApplication];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
-        for (id source in sources) {
-            TISInputSourceRef input = (__bridge TISInputSourceRef)source;
-            TISEnableInputSource(input);
-        }
-        ok = selectHengeInput(@"enable");
-        [NSApp stop:nil];
-    });
-    [NSApp run];
-    (void)ok;
+    OSStatus registered = TISRegisterInputSource(url);
+    if (ensureHengeInputRows()) {
+        hengeLog(@"input method: Henge Input added to the enabled input sources list");
+        notifyEnabledInputSourcesChanged();
+        restartTextInputMenuAgent();
+    }
+    HengeInputProbe probe = {0};
+    BOOL enableCalled = NO;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        BOOL enable = !enableCalled;
+        BOOL selected = syncHengeInput(enable, YES, &probe);
+        if (enable && probe.found) enableCalled = YES;
+        if (selected) break;
+        if (!probe.found) registered = TISRegisterInputSource(url);
+        sleep(1);
+    }
+    CFRelease(url);
+    if (probe.selected) hengeLog(@"input method (enable): Henge Input is the current input source");
+    else hengeLog(@"input method (enable): could not select Henge Input (%d), found=%d, parent=%d, mode=%d, list=%d",
+                  (int)probe.selectStatus, probe.found, probe.parentEnabled, probe.modeEnabled, probe.rows);
     if (registered != noErr) fprintf(stderr, "Henge Input did not register (%d).\n", (int)registered);
     return registered == noErr ? 0 : 1;
 }
