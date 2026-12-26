@@ -1635,6 +1635,13 @@ static int property_scan_slice(double deadline) {
 static int string_scan_slice(double deadline) {
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
     while (scan_cursor + nlen <= ram_size) {
+        /* Once boot_args names the final tree, the copies the string anchor would patch
+           are no longer what the kernel takes: patch_final owns the named tree and the
+           property anchor (1 Hz) covers later copies. On a ≤3 GB boot this scan reached
+           iBoot's template at RAM +40e00000 during handoff and rewrote it while the
+           kernel was starting its CPUs; on 4 GB its slower page scan let boot_args
+           arrive first and the string phase was skipped. */
+        if (have_final) return 1;
         if (now() >= deadline) return 0;
         uint64_t win = 8ull << 20;
         uint64_t avail = ram_size - scan_cursor;
@@ -1755,7 +1762,10 @@ static void scan_slice(double deadline) {
             continue;
         }
         if (scan_phase == SCAN_STRING) {
-            if (!string_scan_slice(deadline)) return;
+            /* The named final tree takes over as soon as boot_args names it: skip the
+               whole-RAM string anchor then, as a pass that ended after boot_args arrived
+               always did. */
+            if (!have_final && !string_scan_slice(deadline)) return;
             scan_phase = SCAN_PROPERTY;
             continue;
         }

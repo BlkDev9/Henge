@@ -1420,6 +1420,27 @@ int main(void) {
         checks++;
         if (hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
             printf("  FAIL iBootStage1 patch matched another build\n"), failures++;
+
+        /* iBootStage2 replaces Stage1 at the same base and repeats the check somewhere in
+           its own image: the page scanner patches the LSR/CBZ pair wherever it sits. */
+        static uint8_t stage2[0x8000];
+        memset(stage2, 0, sizeof stage2);
+        uint8_t *check = stage2 + 0x4000 + 0x124;
+        memcpy(check, sig, sizeof sig);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(stage2, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 1)
+            printf("  FAIL iBootStage2 page patch did not match the check\n"), failures++;
+        uint32_t got = 0;
+        memcpy(&got, check + 4, sizeof got);
+        checks++;
+        if (got != 0xd503201fu)
+            printf("  FAIL iBootStage2 page patch left the branch as %08x\n", got), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(stage2, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 page patch matched twice\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(stage2, 0xc0000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 page patch touched a 3 GB guest\n"), failures++;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

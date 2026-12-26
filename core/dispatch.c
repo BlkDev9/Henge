@@ -921,20 +921,34 @@ static void retire_key(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint3
     }
 }
 
-/* macOS 27's iBootStage1 (mBoot-20457) asserts that usable RAM is at least 2 GB and
-   panics before its banner with 2 GB or less (iBoot Panic b52410ccdddf740:497). The
-   image is linked at 0x7006c000; its check is the block at 0x7007adbc, translated
-   once by the boot CPU. Patch the branch in guest RAM before that block is looked
-   up so the translation sees the patched bytes. HV_IBOOT_PATCH=0 turns it off. */
-static void iboot_stage1_maybe_patch(HvCpu *cpu, uint64_t va, uint64_t pa) {
-    if (va != 0x7007adbcull || pa != 0x7007adbcull) return;
+/* macOS 27's iBootStage1 and the iBootStage2 it loads over itself (mBoot-20457) assert
+   that usable RAM is at least 2 GB and panic before their banner with 2 GB or less
+   (iBoot Panic b52410ccdddf740:497). iBootStage1 is linked at 0x7006c000 and its check
+   is the block at 0x7007adbc, translated once by the boot CPU. iBootStage2 replaces it
+   at the same base and repeats the check; its copy is not at the same address, so any
+   page of an iBoot stage executing at EL1 low VA is scanned for the instruction pair.
+   Patch the branch in guest RAM before its block is looked up so the translation sees
+   the patched bytes. HV_IBOOT_PATCH=0 turns it off. */
+static void iboot_maybe_patch(HvCpu *cpu, uint64_t va, uint64_t pa) {
     const char *v = getenv("HV_IBOOT_PATCH");
     if (v && (!*v || !atoi(v))) return;
     HvRam *r = hv_ram_lookup(cpu->m, pa);
-    if (!r || r->pa != 0x70000000ull) return;
-    if (hv_iboot_stage1_patch(r->host, r->size, r->pa))
+    if (!r || r->pa != 0x70000000ull || r->size >= 0x80a00000ull) return;
+    if (va == 0x7007adbcull && pa == 0x7007adbcull && hv_iboot_stage1_patch(r->host, r->size, r->pa)) {
         fprintf(stderr, "hengevm: iBootStage1: patched the 2 GB usable-RAM check at %llx (guest RAM %llu MB)\n",
                 (unsigned long long)0x7007adc0ull, (unsigned long long)(r->size >> 20));
+        return;
+    }
+    /* iBootStage2 loaded over Stage1 at 0x7006c000 keeps the check somewhere in its own
+       image (and Stage1's page may already have been scanned). Patch the page of the
+       low-VA EL1 block about to be translated. */
+    if (cpu->el == 1 && !(va >> 55) && va >= 0x70000000ull && va < 0x71000000ull) {
+        int n = hv_iboot_patch_low_ram_page(r->host, r->size, r->pa, pa & ~0x3fffull);
+        if (n)
+            fprintf(stderr, "hengevm: iBoot: patched %d 2 GB usable-RAM check%s at %llx (guest RAM %llu MB)\n",
+                    n, n == 1 ? "" : "s", (unsigned long long)(pa & ~0x3fffull),
+                    (unsigned long long)(r->size >> 20));
+    }
 }
 
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
@@ -2326,7 +2340,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 last_fault = cpu->pc;
                 continue;
             }
-            iboot_stage1_maybe_patch(cpu, cpu->pc, pa);
+            iboot_maybe_patch(cpu, cpu->pc, pa);
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes + m->stats.evictions;

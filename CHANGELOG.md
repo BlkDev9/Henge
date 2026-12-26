@@ -6,6 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### iBootStage2's 2 GB RAM check is patched too, and the scan stops rewriting the template once boot_args names the final tree
+
+- A 2 GB macOS 27 boot still looped in `iBoot Panic: : b52410ccdddf740:497`
+  (`hengevm: iBootStage1: patched the 2 GB usable-RAM check at 7007adc0` appeared, then Stage2
+  panicked). iBootStage1 loads iBootStage2 over itself at the same 0x7006c000 base and the
+  Stage2 repeats the same `ram_size - 0xA00000 >= 2 GB` assert somewhere in its own image, so
+  Stage1's NOP never reached it. `hv_iboot_patch_low_ram_page` (`core/machine.c`, called from
+  `core/dispatch.c` for every low-VA EL1 iBoot page about to be translated when guest RAM is
+  under 2 GB + 10 MB) scans the 16 KB page for the `lsr x8, x0, #31 ; cbz x8, ...` pair and
+  NOPs the branch; it covers Stage2 (and any other iBoot stage or build with the same check),
+  and still leaves 3 GB and up untouched. `tests/test_mmu.c` checks the page patch on a fake
+  Stage2 page, its idempotence, and that a 3 GB guest is untouched; `build/test_mmu` passes on
+  the build Mac (369 checks, 0 failures). Not booted in a guest.
+- The ≤3 GB boots stalled right after the first CPU's `hvc 0x8300ff01`: only one CPU ever came
+  on, `irq 0/s`, and the stats showed it in the idle wait. The log's stalled 3 GB boots all
+  patched iBoot's template ADT at RAM +40e00000 (`product-name string at RAM +40e0afe8 ... the
+  name sits in an ADT at RAM +40e00000 ... rewrote 9 identity strings in place`) right after the
+  kernel started, while the 4 GB boots patched it later through the property anchor; the
+  sliced scan (`b2f758b`) reached the whole-RAM product-name string anchor before `boot_args`
+  named the final tree on ≤3 GB, and kept patching the template during handoff. Once
+  `have_final` is set the string anchor is now skipped (`host/dt_fixup.c`, as a pass that ended
+  after boot_args arrived already did), leaving the named tree to `patch_final` and later copies
+  to the root and property scans. `tests/test_dt_fixup.c` checks a string-anchor-only copy is
+  left for the named tree and is still patched when no boot_args names one; `build/test_dt_fixup`
+  passes on the build Mac. Not booted in a guest: the next ≤3 GB boot should show no
+  `product-name string at RAM +40e0afe8` line and should bring its CPUs on.
+
 ### The network device checksums only the IP datagram, and says whether DHCP got through
 - A frame the guest leaves the checksum to the device (`F_CSUM`, on by default) can come with
   Ethernet padding past the IP datagram: `finish_checksum` summed the rest of the frame and put

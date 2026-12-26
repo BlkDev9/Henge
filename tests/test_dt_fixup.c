@@ -1390,6 +1390,61 @@ static void test_display_corner(void) {
     if (second) CHECK(le32t(second + 36) == 0);
 }
 
+/* Once boot_args names the final tree, the whole-RAM product-name anchor must not run and
+   rewrite a template copy: on the ≤3 GB boots the sliced scan reached iBoot's ADT at
+   +40e00000 while the kernel was starting its CPUs, and the boot stalled there; on 4 GB
+   boot_args arrived before the string phase, which was skipped. */
+static void test_string_anchor_skipped_once_final_held(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6165, mac, NULL);
+    uint64_t size = 4 << 20, final_off = 0x10000, copy_off = 0x80004; /* copy is neither page nor 16-byte aligned */
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    /* A final tree boot_args names, with the stock name and a serial-number. */
+    build_tree_adt();
+    uint64_t flen = apos;
+    memcpy(ram + final_off, adt, flen);
+    /* A copy with /product and /arm-io, the stock product-name, and no serial-number: only
+       the string anchor can find it. */
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(2);
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "arm-io\0", 7);
+    a_prop("compatible", "arm-io,vmapple1\0", 18);
+    memcpy(ram + copy_off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(final_off, flen) == 1); /* boot_args named the final tree */
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + final_off, flen, "MacBook Air (M2, 2022)", 23)); /* the named tree is patched */
+    CHECK(memmem(ram + copy_off, apos, "Apple Virtual Machine 1", 24)); /* the string anchor did not run */
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* Without a named final tree (installer/recovery), the same copy is the string anchor's to patch. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + copy_off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + copy_off, apos, "MacBook Air (M2, 2022)", 23));
+    CHECK(!memmem(ram, size, "Apple Virtual Machine 1", 24));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 /* boot_args is read at every poll, not once at the end of a whole-RAM scan pass:
    when it names the final tree, that tree is held and its /product keys inserted in
    the same poll. The 0.3.5 (101) second macOS 27 boot found the tree only after the
@@ -1488,6 +1543,7 @@ int main(void) {
     test_display_corner();
     test_boot_args_holds_and_inserts_at_once();
     test_growth_slack_starts_at_the_tree_end();
+    test_string_anchor_skipped_once_final_held();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();

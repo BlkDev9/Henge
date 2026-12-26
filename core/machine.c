@@ -1297,6 +1297,31 @@ int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
     return 1;
 }
 
+int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, uint64_t page_pa) {
+    /* iBootStage2 replaces iBootStage1 at 0x7006c000 and runs the same RAM check (the 2 GB
+       boot panicked there with the same id, b52410ccdddf740:497, right after Stage1's own
+       check was patched). Its check may sit anywhere in its image, so the pair is matched
+       wherever the low-VA EL1 page about to be translated has it: `lsr x8, x0, #31` and the
+       `cbz x8, ...` (or w8) after it. The page is patched in place before its block is
+       translated, so the translation sees the NOP. */
+    if (!ram || ram_base != 0x70000000ull || ram_size >= 0x80a00000ull) return 0;
+    if ((page_pa & 0x3fffull) || page_pa < ram_base || page_pa + 0x4000 > ram_base + ram_size) return 0;
+    uint8_t *page = ram + (page_pa - ram_base);
+    int patched = 0;
+    for (size_t i = 0; i + 8 <= 0x4000; i += 4) {
+        uint32_t a, b;
+        memcpy(&a, page + i, 4);
+        if (a != 0xd35ffc08u) continue; /* lsr x8, x0, #31 */
+        memcpy(&b, page + i + 4, 4);
+        if ((b & 0xff00001fu) != 0xb4000008u && (b & 0xff00001fu) != 0x34000008u) continue; /* cbz x8/w8, ... */
+        uint32_t nop = 0xd503201fu;
+        memcpy(page + i + 4, &nop, 4);
+        patched++;
+        i += 4;
+    }
+    return patched;
+}
+
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
