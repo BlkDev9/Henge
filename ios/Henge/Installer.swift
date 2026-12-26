@@ -443,11 +443,11 @@ final class Installer: NSObject, ObservableObject {
             phase = .failed("Unsupported disk size. Choose 64, 128, 256 or 512 GiB.")
             return
         }
-        // macOS 27's iBootStage1 panics on 2 GB or less, whatever shape the host RAM has.
+        // macOS 27's iBootStage1 asserts usable RAM is at least 2 GB (patched by the engine for 2 GB).
         let leastRAM = Device.minimumRAMGB(forOS: release.name) * 1024
         let chosenRAM = max(ramMB, leastRAM)
         if chosenRAM > ramMB {
-            HengeLog.log("install", "\(release.name) needs more than 2 GB to boot: the Mac is made with \(chosenRAM) MB instead of \(ramMB) MB")
+            HengeLog.log("install", "\(release.name) needs at least 2 GB to boot: the Mac is made with \(chosenRAM) MB instead of \(ramMB) MB")
         }
         phase = .checking
         machineName = name

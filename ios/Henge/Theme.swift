@@ -2003,9 +2003,9 @@ struct SettingsValueRow: View {
     let title: String
     let value: String
     /// Whether a new reading rolls off the old one (`numericText`). False while the page
-    /// carrying it is still arriving: the Details page's readings refresh the frame it
-    /// opens, and rolled under the page's own arrival spring the numbers danced before the
-    /// page settled.
+    /// carrying it is still arriving: the Details page's and Settings' readings refresh as
+    /// the page opens, and rolled under the page's own arrival spring the numbers danced
+    /// before the page settled.
     var rolls = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

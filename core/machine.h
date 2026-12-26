@@ -309,6 +309,9 @@ typedef struct HvPerCpu {
     char proc_name[24];
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
     uint32_t use_mark;           /* the dispatcher's entries counted (sampled: hv_jit_use, for the ring's eviction) */
+    /* A low-VA EL1 block (iBootStage1/2, whose EL1 text sits at 0x700..., bit 55 clear) has cached branch targets:
+       a low-VA page or range drop must clear the EL1 half of the branch cache as well as the user half. */
+    int low_el1;
 } HvPerCpu;
 
 /* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel, of them in a
@@ -592,6 +595,12 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
+/* Patch macOS 27's iBootStage1 (mBoot-20457) assert that usable RAM is at least 2 GB
+   (iBoot Panic b52410ccdddf740:497): its image sits at 0x7006c000 in the RAM at ram_base
+   (0x70000000); when ram_size is under the 2 GB + 10 MB the check demands, the conditional
+   branch at 0x7007adc0 is replaced with a NOP. Returns 1 when it patched, 0 when the image
+   is not the one this knows. */
+int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base);
 /* Diagnostics: the block whose code starts at or before host address pc (nearest), or NULL. */
 HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc);
 void hv_reset_block_chunks(HvMachine *m);

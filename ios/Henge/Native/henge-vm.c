@@ -697,6 +697,18 @@ void henge_vm_key(uint16_t code, int down) {
     hv_vm_key(code, down);
     pthread_rwlock_unlock(&api_lock);
 }
+int henge_vm_key_precise(uint16_t code, int down) {
+    if (!lock_running()) return 0;
+    hv_vm_key(code, down);
+    pthread_rwlock_unlock(&api_lock);
+    return 1;
+}
+int henge_vm_key_pending(void) {
+    pthread_rwlock_rdlock(&api_lock);
+    int pending = (state == 1 || state == 4) ? hv_vm_key_pending() : 0;
+    pthread_rwlock_unlock(&api_lock);
+    return pending;
+}
 void henge_vm_key_hid(uint8_t usage, int down) {
     if (!lock_running()) return;
     hv_vm_key_hid(usage, down);

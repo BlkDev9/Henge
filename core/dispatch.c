@@ -921,6 +921,22 @@ static void retire_key(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint3
     }
 }
 
+/* macOS 27's iBootStage1 (mBoot-20457) asserts that usable RAM is at least 2 GB and
+   panics before its banner with 2 GB or less (iBoot Panic b52410ccdddf740:497). The
+   image is linked at 0x7006c000; its check is the block at 0x7007adbc, translated
+   once by the boot CPU. Patch the branch in guest RAM before that block is looked
+   up so the translation sees the patched bytes. HV_IBOOT_PATCH=0 turns it off. */
+static void iboot_stage1_maybe_patch(HvCpu *cpu, uint64_t va, uint64_t pa) {
+    if (va != 0x7007adbcull || pa != 0x7007adbcull) return;
+    const char *v = getenv("HV_IBOOT_PATCH");
+    if (v && (!*v || !atoi(v))) return;
+    HvRam *r = hv_ram_lookup(cpu->m, pa);
+    if (!r || r->pa != 0x70000000ull) return;
+    if (hv_iboot_stage1_patch(r->host, r->size, r->pa))
+        fprintf(stderr, "hengevm: iBootStage1: patched the 2 GB usable-RAM check at %llx (guest RAM %llu MB)\n",
+                (unsigned long long)0x7007adc0ull, (unsigned long long)(r->size >> 20));
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
@@ -1276,7 +1292,9 @@ static void *fast_resume(HvCpu *cpu) {
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
-    if ((int)((va >> 55) & 1) != kernel || (va & 3)) return NULL;
+    /* The EL is in the flags, not the address: iBootStage1/2 run EL1 at low VAs (0x700...), whose bit 55 is
+       clear like a user VA's. The old bit-55 EL check refused every kernel target there (SVC/ERET and returns). */
+    if (va & 3) return NULL;
     uint64_t tag = va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
@@ -2308,6 +2326,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 last_fault = cpu->pc;
                 continue;
             }
+            iboot_stage1_maybe_patch(cpu, cpu->pc, pa);
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes + m->stats.evictions;
@@ -2326,9 +2345,10 @@ static int run_loop(HvCpu *cpu, int one) {
             return HV_EXIT_UNSUPPORTED;
         }
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
-        /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
+        /* Each half has its own salt, selected by the block's EL flag; the VA's bit 55 is not the EL: iBoot
+           runs EL1 at low VAs, where that bit is clear as it is for EL0. */
         int kernel = b->flags & HV_BLOCK_EL1;
-        if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
+        if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];

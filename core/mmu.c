@@ -573,6 +573,19 @@ static int ret_new_remote(HvCpu *cpu, int kernel) {
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
+    /* A low-VA EL1 block (iBootStage1/2) is cached under the TTBR0 mapping it ran with, as a user block is: a switch
+       gives the EL1 half a new salt too, once, and the next low-VA EL1 block fill arms it again. */
+    if (cpu->pc_state && cpu->pc_state->low_el1) {
+        cpu->pc_state->low_el1 = 0;
+        cpu->pc_state->last_fill[1] = 0;
+        if (++cpu->kernel_gen >= 0xffff) {
+            ijc_clear(cpu, 1);
+            memset(cpu->pc_state->ijc_pages[1], 0, sizeof cpu->pc_state->ijc_pages[1]);
+            cpu->kernel_gen = 1;
+        }
+        cpu->ijc_salt[1] = (uint64_t)cpu->kernel_gen << 48;
+        ret_new(cpu, 1);
+    }
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
         return;
@@ -607,6 +620,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->m) {
         cpu->m->stats.ijc_resets++;
         memset(cpu->pc_state->ijc_pages[kernel], 0, sizeof cpu->pc_state->ijc_pages[kernel]);
+        if (kernel) cpu->pc_state->low_el1 = 0;
     }
     if (kernel) {
         /* Kernel VAs have 0xffff in bits 63..48, so the salt must not make that 0 (the empty tag). */
@@ -860,16 +874,25 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     int kernel = (va >> 55) & 1;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
+    uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
+    /* Low VAs also hold EL1 blocks (iBootStage1/2 at 0x700...): their branch entries are in the kernel half,
+       with the kernel salt, even though the VA's bit 55 is clear. */
+    int low_el1 = !kernel && p && p->low_el1 && (p->ijc_pages[1][h >> 6] >> (h & 63) & 1);
     {   /* A return may lead into the page. For the kernel only if it is code the CPU has run;
            xnu remaps data all the time and its code hardly ever. For a process only if it is the
            one running: a switch forgets the returns of the others anyway. */
-        uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
         uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
         const HvTlbEntry *t1 = hv_tlb_ent(cpu, sl, 1), *t2 = hv_tlb_ent(cpu, sl, 2);
-        int some = kernel ? t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend) : asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0;
-        if (some) {
-            if (!remote) ret_new(cpu, kernel);
-            else if (!ret_new_remote(cpu, kernel)) return 0;
+        int el1_code = t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend);
+        int user_some = !kernel && (asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0);
+        if (el1_code) { /* kernel half (high kernel VA, or low-VA EL1 code in iBoot) */
+            if (!remote) ret_new(cpu, 1);
+            else if (!ret_new_remote(cpu, 1)) return 0;
+        }
+        if (user_some) {
+            if (!remote) ret_new(cpu, 0);
+            else if (!ret_new_remote(cpu, 0)) return 0;
         }
     }
     if (m && p) {
@@ -878,20 +901,21 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
             uint32_t k = hv_ijc_key(va, cpu->ijc_salt[1]);
             drop = p->ijc_keyed[k >> 6] >> (k & 63) & 1;
         } else if (asid < 0) { /* every address space: any process's targets in the page count */
-            uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
             drop = p->ijc_pages[0][h >> 6] >> (h & 63) & 1;
         } else {
             /* A page no process cached a target in has nothing to drop: the hashed page filter
                answers that without the (id, page) probe, and macOS 27 sends tens of thousands of
                these a second, nearly all of them data. */
-            uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
             uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
             drop = (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) && (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
+        }
+        if (low_el1) {
+            m->stats.reset_why[3]++;
+            ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
         }
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
             m->stats.reset_why[kernel ? 3 : 2]++;
-            uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
             else if (asid < 0) m->stats.reset_why[5]++, hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
             else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
@@ -938,11 +962,30 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
     }
 }
 
+/* Low-VA EL1 cached targets (iBootStage1/2) in a range: their pages have no user chunk filter, so the
+   kernel half's page filter is checked page by page; a range past 4096 pages starts the kernel half over. */
+static void ijc_drop_low_el1_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || !len) return;
+    uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
+    if (last - first >= 4096) {
+        hv_ijc_reset(cpu, 1);
+        return;
+    }
+    for (uint64_t pg = first; pg <= last; pg++) {
+        uint32_t h = (uint32_t)(pg & 0xffff);
+        if (!(p->ijc_pages[1][h >> 6] >> (h & 63) & 1)) continue;
+        ijc_clear_page(cpu, pg << HV_TLB_PAGE_BITS, 1, cpu->ijc_salt[1], 1);
+    }
+}
+
 /* A TLBI by range too big to do page by page in the TLB (which then drops its
    user half): forget cached branch targets only in the range's code pages. */
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvMachine *m = cpu->m;
     if (!m) return;
+    if (len && !((va >> 55) & 1) && cpu->pc_state && cpu->pc_state->low_el1)
+        ijc_drop_low_el1_range(cpu, va, len);
     if (asid < 0) { /* every address space */
         m->stats.reset_why[5]++;
         hv_ijc_reset(cpu, 0);
@@ -1507,6 +1550,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         pcs->ijc_pages[0][h >> 6] |= 1ull << (h & 63);
         uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(cpu->ijc_salt[0] >> 48); /* the id after any reset in ucode_add */
         pcs->cid_chunks[cid][ch >> 6] |= 1ull << (ch & 63);
+    } else if (!((b->va >> 55) & 1)) { /* EL1 at a low VA (iBootStage1/2): tracked so low-VA drops clear its half too */
+        uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
+        pcs->ijc_pages[1][h >> 6] |= 1ull << (h & 63);
+        pcs->low_el1 = 1;
     }
     uint32_t k = hv_ijc_key(b->va, cpu->ijc_salt[kernel]);
     if (!(pcs->ijc_keyed[k >> 6] >> (k & 63) & 1)) {
@@ -1568,6 +1615,12 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
         ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
         return;
     }
+    /* A low-VA page can hold EL1 blocks too (iBootStage1/2): drop their cached targets from the kernel half. */
+    if (cpu->pc_state->low_el1) {
+        uint32_t h = (uint32_t)(page >> HV_TLB_PAGE_BITS) & 0xffff;
+        if (cpu->pc_state->ijc_pages[1][h >> 6] >> (h & 63) & 1)
+            ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
+    }
     if (current_asid(cpu) < 0) {
         ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
         return;
@@ -1617,10 +1670,8 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if (m->stats_interval) hv_cpu_stats(cpu)->ijc_refuse[0]++;
         FAIL(0);
     }
-    if ((int)((va >> 55) & 1) != kernel) {
-        if (m->stats_interval) hv_cpu_stats(cpu)->ijc_refuse[1]++;
-        FAIL(0);
-    }
+    /* No VA-bit-55 EL check: iBootStage1/2 run EL1 at low VAs (0x700...), and the block lookup below is
+       keyed by the flags (which carry the EL), so a low-VA EL1 target resolves exactly as any other does. */
     if (va & 3) {
         if (m->stats_interval) hv_cpu_stats(cpu)->ijc_refuse[2]++;
         FAIL(0);

@@ -77,7 +77,22 @@ static int ntracked;
 static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
+/* The scan pass is sliced (see scan_slice): a page scan of a multi-gigabyte guest
+   takes hundreds of milliseconds, and running it in one call held the thread for
+   all of it while iBoot wrote boot_args and the kernel took the tree it names.
+   Each poll does at most SCAN_SLICE seconds of the pass and reads boot_args at
+   every tick; a small buffer (the tests) still finishes a whole pass in one poll. */
+#define SCAN_SLICE 0.004
+enum { SCAN_DONE = 0, SCAN_TRACKED, SCAN_PAGES, SCAN_FINE, SCAN_STRING, SCAN_PROPERTY };
+static int scan_phase = SCAN_DONE;
+static uint64_t scan_cursor; /* offset within the current phase */
+static int scan_hits;        /* product-name hits seen in this pass's string anchor */
+static int prop_running;     /* the property anchor scan is in progress */
+static uint64_t prop_cursor;
+static int prop_hits;
 static int magic_logged, ba_logged;
+static uint64_t ba_logged_off[3]; /* the boot_args copies already said in the log */
+static uint32_t ba_logged_len[3];
 static uint64_t final_span; /* the held ADT's walked size; a short slot can grow it */
 static uint64_t final_pub_len; /* DeviceTree length as boot_args publishes it */
 static uint64_t final_len_off; /* RAM offset of that length field, if boot_args named the tree */
@@ -1008,8 +1023,16 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     grow_ok = 0;
     property_scan_at = 0;
     settled_at = 0;
+    scan_phase = SCAN_DONE;
+    scan_cursor = 0;
+    scan_hits = 0;
+    prop_running = 0;
+    prop_cursor = 0;
+    prop_hits = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
+    memset(ba_logged_off, 0, sizeof ba_logged_off);
+    memset(ba_logged_len, 0, sizeof ba_logged_len);
     started = last_pass = 0;
     /* One switch for the whole tree pass, for the A/B boot: HV_DT_FIXUP=0 (or
        "off") leaves the firmware's tree exactly as it wrote it, so a guest that
@@ -1267,11 +1290,15 @@ static int patch_final(void) {
             }
         }
         uint64_t span = walked;
-        /* Published length plus the slack a grown value (and the inserts) need:
-           a slot iBoot made eight bytes wide holds the full serial only if the
-           tree may grow. */
-        uint64_t base = final_len > walked ? final_len : walked;
-        uint64_t bound = base + slack_after(final_off, base);
+        /* The room a grown value (and the inserts) may use is the zero run from
+           the tree's real end, walked: not from the length boot_args publishes.
+           iBoot's finalize can write a length shorter or longer than the tree
+           really spans (a page-rounded buffer, or the serialized tree's own
+           padding), and counting from max(published, walked) missed the zero gap
+           between the two when the published length was past the tree's end: on
+           the 0.3.5 (101) second 27 boot only one 40-byte key fit and the rest of
+           the model's keys never went in. */
+        uint64_t bound = walked + slack_after(final_off, walked);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
         if (bound < walked) bound = walked;
         /* The /product display identity is inserted as soon as boot_args names the tree
@@ -1420,15 +1447,22 @@ static void find_boot_args_tree(void) {
         if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size)
             continue;
         if (ba_logged < 3) {
-            ba_logged++;
-            uint64_t pa = dt_phys(q[12], q[1], q[2]);
-            fprintf(stderr, "hengevm: device tree: boot_args at RAM +%llx: virt_base=%llx phys_base=%llx devtree=%llx -> phys %llx, len %u\n",
-                    (unsigned long long)off, (unsigned long long)q[1], (unsigned long long)q[2],
-                    (unsigned long long)q[12], (unsigned long long)pa, (uint32_t)q[13]);
-            if (pa >= ram_base && pa - ram_base + 16 <= ram_size) {
-                const uint8_t *d = ram + (pa - ram_base);
-                fprintf(stderr, "hengevm: device tree:   bytes at the tree: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+            int seen = 0;
+            for (int i = 0; i < ba_logged; i++)
+                if (ba_logged_off[i] == off && ba_logged_len[i] == (uint32_t)q[13]) seen = 1;
+            if (!seen) {
+                ba_logged_off[ba_logged] = off;
+                ba_logged_len[ba_logged] = (uint32_t)q[13];
+                ba_logged++;
+                uint64_t pa = dt_phys(q[12], q[1], q[2]);
+                fprintf(stderr, "hengevm: device tree: boot_args at RAM +%llx: virt_base=%llx phys_base=%llx devtree=%llx -> phys %llx, len %u\n",
+                        (unsigned long long)off, (unsigned long long)q[1], (unsigned long long)q[2],
+                        (unsigned long long)q[12], (unsigned long long)pa, (uint32_t)q[13]);
+                if (pa >= ram_base && pa - ram_base + 16 <= ram_size) {
+                    const uint8_t *d = ram + (pa - ram_base);
+                    fprintf(stderr, "hengevm: device tree:   bytes at the tree: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+                }
             }
         }
         const uint64_t cand[2] = {q[12], q[11]};
@@ -1554,24 +1588,28 @@ static int patch_fdt_containing(uint64_t hoff) {
    is already the chosen one, while its serial, board serial, model number and UUID are still the
    firmware's. Every one of those trees has a serial-number property, so its name anchors the tree
    even when no stock string is left. */
-static void find_by_property(void) {
-    double t = now();
-    if (t - property_scan_at < 1) return; /* the scan repeats; this need not run on each pass */
-    property_scan_at = t;
+/* One slice of the property anchor scan: every copy in RAM, not the first. iBoot's
+   template precedes the tree it builds the final one from, and patching the template
+   alone left the guest with the firmware's eight-character serial and stock
+   target-type written in afterwards (Sonoma's garbled serial; macOS 27's
+   VirtualMac2,1 model identifier). Copies already tracked or held need no search,
+   so their hits are skipped. Returns 1 when the scan is done, 0 on the deadline
+   with its cursor kept for the next poll. */
+static int property_scan_slice(double deadline) {
     static const char marker[] = "serial-number";
-    uint64_t pos = 0;
-    int hits = 0;
-    /* Every copy in RAM, not the first: iBoot's template precedes the tree it builds
-       the final one from, and patching the template alone left the guest with the
-       firmware's eight-character serial and stock target-type written in afterwards
-       (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
-       already tracked or held need no search, so their hits are skipped. */
-    while (pos + sizeof marker <= ram_size && hits < 4096) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
-        if (!hit) break;
+    while (prop_cursor + sizeof marker <= ram_size && prop_hits < 4096) {
+        if (now() >= deadline) return 0;
+        uint64_t win = 8ull << 20;
+        uint64_t avail = ram_size - prop_cursor;
+        uint64_t len = avail < win + sizeof marker - 1 ? avail : win + sizeof marker - 1;
+        const uint8_t *hit = memmem(ram + prop_cursor, (size_t)len, marker, sizeof marker);
+        if (!hit) {
+            prop_cursor += win;
+            continue;
+        }
         uint64_t hoff = (uint64_t)(hit - ram);
-        hits++;
-        pos = hoff + sizeof marker;
+        prop_hits++;
+        prop_cursor = hoff + sizeof marker;
         if (in_tracked_adt(hoff)) continue;
         if (have_final && hoff >= final_off && hoff < final_off + final_span) continue;
         int tracked_fdt = 0;
@@ -1585,23 +1623,32 @@ static void find_by_property(void) {
         patch_fdt_containing(hoff);
         patch_adt_containing_prop(hoff);
     }
+    return 1;
 }
 
-static void find_by_string(void) {
-    /* No have_final early-out: a held final tree does not cover the other copies
-       iBoot built (or its template), and those are the ones a later finalization
-       overwrites. The anchors below skip what patch_final already owns. */
+/* One slice of the product-name anchor search. No have_final early-out: a held
+   final tree does not cover the other copies iBoot built (or its template), and
+   those are the ones a later finalization overwrites. The anchors below skip what
+   patch_final already owns. Returns 1 when the search is over (a tree was patched,
+   or no stock name is left), 0 when the deadline came first with its cursor kept
+   for the next poll. */
+static int string_scan_slice(double deadline) {
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
-    uint64_t pos = 0;
-    int hits = 0;
-    while (pos + nlen <= ram_size) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, STOCK_NAME, nlen);
-        if (!hit) break;
+    while (scan_cursor + nlen <= ram_size) {
+        if (now() >= deadline) return 0;
+        uint64_t win = 8ull << 20;
+        uint64_t avail = ram_size - scan_cursor;
+        uint64_t len = avail < win + nlen - 1 ? avail : win + nlen - 1;
+        const uint8_t *hit = memmem(ram + scan_cursor, (size_t)len, STOCK_NAME, nlen);
+        if (!hit) {
+            scan_cursor += win;
+            continue;
+        }
         uint64_t hoff = (uint64_t)(hit - ram);
         string_hits++;
-        if (hits < 3)
+        scan_hits++;
+        if (scan_hits <= 3)
             fprintf(stderr, "hengevm: device tree: product-name string at RAM +%llx\n", (unsigned long long)hoff);
-        hits++;
         /* The tree's magic precedes the string; walk back to the nearest valid
            header whose span reaches the string. */
         uint64_t floor = hoff > (1u << 20) ? hoff - (1u << 20) : 0;
@@ -1616,64 +1663,121 @@ static void find_by_string(void) {
             found = 1;
             break;
         }
-        if (found) { find_by_property(); return; } /* other copies may still be waiting */
-        if (patch_adt_containing(hoff)) { find_by_property(); return; }
-        if (hits <= 3)
+        if (found) return 1; /* the property anchor still gets its pass, as before */
+        if (patch_adt_containing(hoff)) return 1;
+        if (scan_hits <= 3)
             fprintf(stderr, "hengevm: device tree: no tree magic before the string at +%llx; patching the string\n",
                     (unsigned long long)hoff);
         patch_name_in_place(hoff);
-        pos = hoff + nlen;
+        scan_cursor = hoff + nlen;
     }
-    find_by_property();
+    return 1;
 }
 
-/* One scan pass. Runs on the background thread (or, in tests, inline). */
-static void scan_pass(void) {
-    passes++;
-    /* Trees already found may have had a value put back. */
-    for (int i = 0; i < ntracked; i++) {
-        if (tracked[i] + 40 > ram_size || !is_dtb(ram + tracked[i], ram_size - tracked[i])) continue;
-        int n = hv_dt_fixup_blob(ram + tracked[i], ram_size - tracked[i]);
-        if (n) {
-            fprintf(stderr, "hengevm: device tree at RAM +%llx: rewrote %d string%s again\n",
-                    (unsigned long long)tracked[i], n, n == 1 ? "" : "s");
-            total_changed += n;
-        }
-    }
-    /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. An ADT carries
-       no magic, so a page that starts one is recognised by its root and patched the same
-       way, anchors or not (see consider_adt). */
-    for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
-        const uint8_t *b = ram + off;
-        if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) {
-            if (looks_like_adt_root(b, ram_size - off)) consider_adt(off, ram_size - off);
-            continue;
-        }
-        magic_seen++;
-        if (!is_dtb(b, ram_size - off)) {
-            if (magic_logged < 5) {
-                magic_logged++;
-                fprintf(stderr, "hengevm: device tree: magic at RAM +%llx, header rejected (ver %u, total %u, struct@%u, strings@%u)\n",
-                        (unsigned long long)off, be32(b + 20), be32(b + 4), be32(b + 8), be32(b + 12));
+/* One scan pass, in slices. The poll loop starts a pass (SCAN_TRACKED) when
+   SCAN_EVERY has elapsed since the last one started, and then calls this once per
+   poll with a deadline a few milliseconds out; it returns at the deadline with the
+   phase and cursor kept, so boot_args is read and the final tree patched between
+   slices. A small buffer (the tests) finishes the whole pass in one call. The order
+   is the one the single-call pass had: tracked FDT copies, the page-aligned and
+   16-byte scans (which recognise ADT roots), then the name or property anchor.
+   boot_args itself is read by the poll loop, not here. */
+static void scan_slice(double deadline) {
+    for (;;) {
+        if (scan_phase != SCAN_DONE && now() >= deadline) return;
+        if (scan_phase == SCAN_TRACKED) {
+            passes++;
+            /* Trees already found may have had a value put back. */
+            for (int i = 0; i < ntracked; i++) {
+                if (tracked[i] + 40 > ram_size || !is_dtb(ram + tracked[i], ram_size - tracked[i])) continue;
+                int n = hv_dt_fixup_blob(ram + tracked[i], ram_size - tracked[i]);
+                if (n) {
+                    fprintf(stderr, "hengevm: device tree at RAM +%llx: rewrote %d string%s again\n",
+                            (unsigned long long)tracked[i], n, n == 1 ? "" : "s");
+                    total_changed += n;
+                }
             }
+            scan_cursor = 0;
+            scan_hits = 0;
+            scan_phase = SCAN_PAGES;
             continue;
         }
-        magic_valid++;
-        consider(off, ram_size - off);
+        if (scan_phase == SCAN_PAGES) {
+            /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. An ADT
+               carries no magic, so a page that starts one is recognised by its root and
+               patched the same way, anchors or not (see consider_adt). */
+            uint64_t n = 0;
+            while (scan_cursor + 40 <= ram_size) {
+                uint64_t off = scan_cursor;
+                const uint8_t *b = ram + off;
+                if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) {
+                    if (looks_like_adt_root(b, ram_size - off)) consider_adt(off, ram_size - off);
+                } else {
+                    magic_seen++;
+                    if (!is_dtb(b, ram_size - off)) {
+                        if (magic_logged < 5) {
+                            magic_logged++;
+                            fprintf(stderr, "hengevm: device tree: magic at RAM +%llx, header rejected (ver %u, total %u, struct@%u, strings@%u)\n",
+                                    (unsigned long long)off, be32(b + 20), be32(b + 4), be32(b + 8), be32(b + 12));
+                        }
+                    } else {
+                        magic_valid++;
+                        consider(off, ram_size - off);
+                    }
+                }
+                scan_cursor += 0x1000;
+                if ((++n & 255) == 0 && now() >= deadline) return;
+            }
+            scan_cursor = 0;
+            scan_phase = SCAN_FINE;
+            continue;
+        }
+        if (scan_phase == SCAN_FINE) {
+            /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
+            uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
+            uint64_t n = 0;
+            while (scan_cursor + 40 <= limit) {
+                uint64_t off = scan_cursor;
+                const uint8_t *b = ram + off;
+                if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
+                else if (looks_like_adt_root(b, limit - off)) consider_adt(off, limit - off);
+                scan_cursor += 16;
+                if ((++n & 65535) == 0 && now() >= deadline) return;
+            }
+            scan_cursor = 0;
+            scan_hits = 0;
+            prop_running = 0;
+            /* The string anchors are the expensive part (a whole-RAM search per pass). While no
+               tree is held they can find the only copy; once one is held, its copies are tracked
+               and the root scan above reaches a later one, so the property anchor runs at its
+               own 1 Hz pace. */
+            scan_phase = have_final ? SCAN_PROPERTY : SCAN_STRING;
+            continue;
+        }
+        if (scan_phase == SCAN_STRING) {
+            if (!string_scan_slice(deadline)) return;
+            scan_phase = SCAN_PROPERTY;
+            continue;
+        }
+        if (scan_phase == SCAN_PROPERTY) {
+            if (!prop_running) {
+                double t = now();
+                if (t - property_scan_at < 1) { /* the scan repeats; this need not run on each pass */
+                    scan_phase = SCAN_DONE;
+                    return;
+                }
+                property_scan_at = t;
+                prop_running = 1;
+                prop_cursor = 0;
+                prop_hits = 0;
+            }
+            if (!property_scan_slice(deadline)) return;
+            prop_running = 0;
+            scan_phase = SCAN_DONE;
+            return;
+        }
+        return; /* SCAN_DONE */
     }
-    /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
-    uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
-    for (uint64_t off = 0; off + 40 <= limit; off += 16) {
-        const uint8_t *b = ram + off;
-        if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
-        else if (looks_like_adt_root(b, limit - off)) consider_adt(off, limit - off);
-    }
-    find_boot_args_tree();
-    /* The string anchors are the expensive part (a whole-RAM search per pass). While no tree
-       is held they can find the only copy; once one is held, its copies are tracked and the
-       root scan above reaches a later one, so the property anchor runs at its own 1 Hz pace. */
-    if (have_final) find_by_property();
-    else find_by_string();
 }
 
 /* Re-patch the tracked ADTs. The scan's anchors patch each copy once and
@@ -1713,6 +1817,12 @@ void hv_dt_fixup_poll(void) {
         return;
     }
     if (ntracked_adt) repatch_tracked_adts();
+    /* Read boot_args at every poll, before the scan slices: iBoot writes it while it
+       still finalizes the tree it names, and the kernel takes the tree within
+       milliseconds. Reading it only once at the end of a scan pass over gigabytes of
+       RAM put the hold of the final tree after the kernel had started on the 0.3.5
+       (101) second macOS 27 boot. */
+    find_boot_args_tree();
     /* The final tree, once boot_args has named it: re-patch at once, no throttle. */
     if (have_final) {
         int n = patch_final();
@@ -1721,19 +1831,21 @@ void hv_dt_fixup_poll(void) {
                     (unsigned long long)final_off, n, n == 1 ? "" : "s");
             total_changed += n;
         }
-        /* A held tree is not the last word: iBoot builds copies after the one an earlier
-           boot_args named, and the copy the kernel takes keeps the firmware's serial when
-           nothing ever finds it (Sonoma's garbled serial). The scan knows an ADT by its
-           root, so a later copy needs no anchor, and everything it finds is tracked and
-           re-patched every 1 ms until stop() ends the window. */
+    }
+    /* The scan runs in slices so the next poll can patch the final tree and read
+       boot_args again within SCAN_SLICE; a new pass starts SCAN_EVERY after the last
+       one began (a pass that took longer runs back to back, as before). A held tree is
+       not the last word: iBoot builds copies after the one an earlier boot_args named,
+       and the copy the kernel takes keeps the firmware's serial when nothing ever finds
+       it (Sonoma's garbled serial). The scan knows an ADT by its root, so a later copy
+       needs no anchor, and everything it finds is tracked and re-patched every poll
+       until stop() ends the window. */
+    if (scan_phase == SCAN_DONE) {
         if (t - last_pass < SCAN_EVERY) return;
         last_pass = t;
-        scan_pass();
-        return;
+        scan_phase = SCAN_TRACKED;
     }
-    if (t - last_pass < SCAN_EVERY) return;
-    last_pass = t;
-    scan_pass();
+    scan_slice(now() + SCAN_SLICE);
 }
 
 static void *scan_thread(void *arg) {

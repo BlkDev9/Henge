@@ -16,7 +16,7 @@ struct InstallView: View {
     @State private var release = MacOSRelease.all.first(where: Installer.haveImage) ?? MacOSRelease.recommended
     @State private var name = "Mac"
     @State private var ramGB = Device.suggestedRAMGB
-    /// The memory the new Mac gets: never below what its macOS boots with (macOS 27 needs more than 2 GB).
+    /// The memory the new Mac gets: never below what its macOS boots with (macOS 27 needs at least 2 GB).
     private var chosenRAMGB: Int { max(ramGB, Device.minimumRAMGB(forOS: release.name)) }
     @State private var diskGiB = Installer.defaultDiskGiB
     @State private var deleteAfter = false

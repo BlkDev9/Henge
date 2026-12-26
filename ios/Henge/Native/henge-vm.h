@@ -186,6 +186,11 @@ void henge_vm_set_display_corner(uint32_t radius);
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
 void henge_vm_key(uint16_t code, int down);
 void henge_vm_key_hid(uint8_t usage, int down); /* a hardware keyboard: iOS gives each key's HID usage */
+/* A key queued only while the Mac runs: 1 if taken, 0 when it is paused or not running, so the
+   caller can wait and send it again instead of losing it. */
+int henge_vm_key_precise(uint16_t code, int down);
+/* Keyboard reports the guest's HID driver has not fetched yet. */
+int henge_vm_key_pending(void);
 void henge_vm_mouse_move(int dx, int dy);
 void henge_vm_mouse_button(int button, int down);
 /* Wheel units: dy > 0 up, dx > 0 right. */

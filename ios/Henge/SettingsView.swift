@@ -18,6 +18,9 @@ struct SettingsView: View {
 
     /// Whether this tab is the one on: its title blurs in and out as tabs change.
     var active: Bool = true
+    /// Whether the page has finished arriving: its numeric readings wait for the tab
+    /// switch's spring to land before they roll, as the Details page's do.
+    var settled: Bool = true
     /// Bumped when the Settings pill is pressed while this tab is on: the stack pops to its top.
     var popToken: Int = 0
     /// Kept current with whether this stack sits on a pushed page: the root's scroll edge
@@ -158,7 +161,7 @@ struct SettingsView: View {
     @ViewBuilder private var jitSection: some View {
         DeskHeading("JIT", symbol: "hare")
         VStack(spacing: 0) {
-            SettingsValueRow(title: "Status", value: JITBootstrap.ready ? "On" : "Off")
+            SettingsValueRow(title: "Status", value: JITBootstrap.ready ? "On" : "Off", rolls: settled)
             SettingsDivider()
             Picker("Method", selection: $jit.method) {
                 ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
@@ -180,7 +183,7 @@ struct SettingsView: View {
                 SettingsNote("Henge connects LocalDevVPN first when it is off, and comes back.")
             }
             SettingsDivider()
-            SettingsValueRow(title: "Code region", value: codeRegionText)
+            SettingsValueRow(title: "Code region", value: codeRegionText, rolls: settled)
         }
         .deskCard()
     }
@@ -188,11 +191,11 @@ struct SettingsView: View {
     @ViewBuilder private var memorySection: some View {
         DeskHeading("Memory", symbol: "memorychip")
         VStack(spacing: 0) {
-            SettingsValueRow(title: "Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
+            SettingsValueRow(title: "Extra memory", value: Entitlements.increasedMemory ? "On" : "Off", rolls: settled)
             SettingsDivider()
-            SettingsValueRow(title: "Henge's limit", value: memoryLimitText)
+            SettingsValueRow(title: "Henge's limit", value: memoryLimitText, rolls: settled)
             SettingsDivider()
-            SettingsValueRow(title: "Free for Henge", value: freeMemoryText)
+            SettingsValueRow(title: "Free for Henge", value: freeMemoryText, rolls: settled)
             SettingsNote(memoryNote)
         }
         .deskCard()

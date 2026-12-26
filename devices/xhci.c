@@ -1596,6 +1596,14 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
     if (code < 256) hv_xhci_key(x, linux_to_hid[code], down);
 }
 
+int hv_xhci_key_pending(HvXhci *x) {
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    int pending = (int)(x->rtail - x->rhead);
+    pthread_mutex_unlock(&x->mu);
+    return pending;
+}
+
 /* ---- the Magic Trackpad 2's reports ---- */
 
 /* Build the current report into out: a 12-byte prefix (report ID 2, the press,

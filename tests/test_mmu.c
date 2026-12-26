@@ -376,6 +376,80 @@ int main(void) {
         if (cpu.asid_cid[7] != cid) printf("  FAIL big range dropped the whole address space\n"), failures++;
     }
 
+    /* EL1 at a low VA (iBootStage1/2 run at 0x700...): the branch cache keeps its entries in the EL1 tables under
+       the kernel salt, even though bit 55 of the VA is clear; resolving, dropping by VA, by range and on a code
+       change all take that half too. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        cpu.ttbr0_el1 = 7ull << 48;
+        hv_ijc_switch(&cpu);
+        const uint64_t va = 0x100004010ull; /* low VA, bit 55 clear, EL1 flags */
+        uint64_t salt = cpu.ijc_salt[1];
+        uint64_t *tab1 = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+        uint64_t *ent1 = tab1 + (size_t)hv_ijc_index(va ^ salt) * 2;
+        HvBlock fake = {.va = va, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x1234};
+        hv_ijc_fill(&cpu, &fake);
+        checks++;
+        if (ent1[0] != (va ^ salt) || !m.percpu[0].low_el1) {
+            printf("  FAIL low-VA EL1 block was not cached in the EL1 half\n");
+            failures++;
+        }
+        hv_tlb_flush_va_asid(&cpu, 0x100004000ull, 7);
+        checks++;
+        if (ent1[0] != 0) {
+            printf("  FAIL a TLBI by VA kept a low-VA EL1 branch target\n");
+            failures++;
+        }
+        hv_ijc_fill(&cpu, &fake);
+        hv_ijc_drop_range(&cpu, 0x100004000ull, 0x4000, 7);
+        checks++;
+        if (ent1[0] != 0) {
+            printf("  FAIL a TLBI by range kept a low-VA EL1 branch target\n");
+            failures++;
+        }
+        hv_ijc_fill(&cpu, &fake);
+        hv_ijc_drop_code_page(&cpu, 0x100004000ull | 2);
+        checks++;
+        if (ent1[0] != 0) {
+            printf("  FAIL a code change kept a low-VA EL1 branch target\n");
+            failures++;
+        }
+
+        /* And resolving a low-VA EL1 target caches it in that half (the old VA-bit-55 EL check refused it). */
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r0 = alloc_table();
+        cpu.ttbr0_el1 = r0 | 0x1full << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t rva = 0x400000000ull, rpa = 0xA0000000ull;
+        map(r0, 14, 48, rva, 3, rpa | PAGE | AF | AP(0), 0);
+        HvRam *zram = hv_ram_lookup(&m, rpa);
+        uint32_t zpg = (uint32_t)((rpa - zram->pa) >> HV_TLB_PAGE_BITS);
+        uint32_t gen = __atomic_load_n(&zram->page_gen[zpg], __ATOMIC_ACQUIRE);
+        HvBlock *b = &m.blocks[0];
+        uint32_t h = hv_block_hash(rva, rpa, HV_BLOCK_EL1);
+        HvBlock *saved = m.hash[h];
+        *b = (HvBlock){.va = rva, .pa = rpa, .code = m.jit.base + 16, .ram = zram, .gen = gen, .flags = HV_BLOCK_EL1, .ninsns = 1};
+        b->next = saved;
+        m.hash[h] = b;
+        void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1);
+        uint64_t rsalt = cpu.ijc_salt[1];
+        uint64_t *rent = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) +
+                         (size_t)hv_ijc_index(rva ^ rsalt) * 2;
+        checks += 2;
+        if (code != b->code) {
+            printf("  FAIL low-VA EL1 target did not resolve from the branch cache lookup\n");
+            failures++;
+        }
+        if (rent[0] != (rva ^ rsalt)) {
+            printf("  FAIL resolved low-VA EL1 target was not filled into the EL1 half\n");
+            failures++;
+        }
+        m.hash[h] = saved;
+    }
+
     /* A code change drops the cached branch targets into its page (HV_IJC_PAGES): noted under one VA page when they
        were cached, just that page's; noted under none, none (only the return predictions); under several, all. */
     {
@@ -1307,6 +1381,45 @@ int main(void) {
         checks++;
         if (f->read_tag != HV_TLB_INVALID)
             printf("  FAIL a flush trusted a log code that is not a TLB slot\n"), failures++;
+    }
+
+    /* macOS 27's iBootStage1 asserts usable RAM is at least 2 GB; the image's linked base is
+       0x7006c000 and the check is the block at image+0xedbc. A 2 GB guest (below 2 GB + 10 MB)
+       has its cbz replaced with a nop, while 3 GB, another build or the stock bytes are left. */
+    {
+        static uint8_t iboot[0x7ae00];
+        memset(iboot, 0, sizeof iboot);
+        memcpy(iboot + 0x6c000 + 0x280, "iBootStage1 for vma2", 20);
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.41.3", 16);
+        /* Another build of the same mBoot-20457 with the same check bytes (27.3's .61.4) patches too. */
+        static const uint8_t sig[8] = {0x08, 0xfc, 0x5f, 0xd3, 0xa8, 0x06, 0x00, 0xb4};
+        uint8_t *at = iboot + 0x6c000 + 0xedbc;
+        memcpy(at, sig, sizeof sig);
+        checks++;
+        if (!hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
+            printf("  FAIL iBootStage1 patch did not match the mBoot-20457 image\n"), failures++;
+        uint32_t patched;
+        memcpy(&patched, at + 4, sizeof patched);
+        checks++;
+        if (patched != 0xd503201fu)
+            printf("  FAIL iBootStage1 patch left the branch as %08x\n", patched), failures++;
+        checks++;
+        if (hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
+            printf("  FAIL iBootStage1 patch matched twice\n"), failures++;
+        memcpy(at, sig, sizeof sig);
+        checks++;
+        if (hv_iboot_stage1_patch(iboot, 0x80a00000ull, 0x70000000ull))
+            printf("  FAIL iBootStage1 patch touched a 3 GB guest\n"), failures++;
+        memcpy(at, sig, sizeof sig);
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        checks++;
+        if (!hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
+            printf("  FAIL iBootStage1 patch did not match another mBoot-20457 build\n"), failures++;
+        memcpy(at, sig, sizeof sig);
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-99999.00.0", 16);
+        checks++;
+        if (hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
+            printf("  FAIL iBootStage1 patch matched another build\n"), failures++;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

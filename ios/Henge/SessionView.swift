@@ -1415,9 +1415,11 @@ struct SessionView: View {
         } else {
             bottom = full.height - screen.minY + 10
         }
+        // No fade under the rise: the bar slides in and out as one piece with its
+        // popup, and only Reduce Motion falls back to a plain fade.
         let rise: AnyTransition = reduceMotion
             ? .opacity
-            : .touchBarRise(travel: bottom + height).combined(with: .opacity)
+            : .touchBarRise(travel: bottom + height)
         return TouchBarShelf(full: full, bottom: bottom)
             // Above every row, the tool buttons included, while both cross the window: the
             // row rises behind the display as the keyboard opens, and the popup stands at
@@ -1471,11 +1473,12 @@ struct SessionView: View {
             // The hide is the bring-up run backwards: the pill climbs back up out of the
             // edge it rose from — the same travel the rise's move gives it, the rise's own
             // curve with it — and mounted rather than removed, so no removal can cut the
-            // motion short the way the instant disappear did. Gone, it answers nothing.
+            // motion short the way the instant disappear did. With no fade to cover it,
+            // the travel clears the pill wholly above the window's top edge. Gone, it
+            // answers nothing.
             pill
                 .position(x: layout.touch.midX, y: y)
-                .offset(y: gone ? -50 : 0)
-                .opacity(gone ? 0 : 1)
+                .offset(y: gone ? -(y + 26) : 0)
                 .allowsHitTesting(!gone)
                 .accessibilityHidden(gone)
                 .animation(reduceMotion ? nil : DeskMotion.toolsRise, value: gone)
@@ -1486,7 +1489,7 @@ struct SessionView: View {
             if !controlsHidden && !typing {
                 pill
                     .position(x: layout.touch.midX, y: y)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
         }
         if zoomed { zoomMap(layout) }

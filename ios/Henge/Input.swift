@@ -255,32 +255,52 @@ enum Keys {
         }
     }
 
-    /// One character at a time, slow and deliberate, for the login password: the
+    /// One character at a time, slow and deliberate, for the login password. The
     /// pause under the Face ID sheet stops the Mac's CPUs for a moment, and the
-    /// engine drops every key sent while it is not running. Each key waits for the
-    /// Mac to run again, holds long enough for the guest's HID driver to read its
-    /// press and release as two reports, and leaves a full gap before the next.
+    /// engine drops every key sent while it is not running, so each key is queued
+    /// only once the Mac runs (`henge_vm_key_precise`) and sent again until taken.
+    /// Each report then waits for the guest's HID driver to fetch it from the
+    /// keyboard's queue (`henge_vm_key_pending`) before the hold and gap are timed:
+    /// a busy login screen no longer lets a press and its release pile up as one
+    /// burst the guest can miss, and a character the engine never takes ends the
+    /// typing instead of being skipped.
     @MainActor static func typePrecisely(_ text: String) async {
         for c in text {
-            var waited = 0
-            while henge_vm_state() != 1, waited < 5_000, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                waited += 50
-            }
-            guard !Task.isCancelled, henge_vm_state() == 1, let stroke = typingStroke(c) else { continue }
+            if Task.isCancelled { return }
+            guard let stroke = typingStroke(c) else { continue }
             if stroke.shifted {
-                henge_vm_key(shift, 1)
-                try? await Task.sleep(nanoseconds: 12_000_000)
+                guard await pressPrecisely(shift, down: true) else { return }
+                try? await Task.sleep(nanoseconds: 20_000_000)
             }
-            henge_vm_key(stroke.code, 1)
-            try? await Task.sleep(nanoseconds: 18_000_000)
-            henge_vm_key(stroke.code, 0)
+            guard await pressPrecisely(stroke.code, down: true) else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard await pressPrecisely(stroke.code, down: false) else { return }
             if stroke.shifted {
-                try? await Task.sleep(nanoseconds: 12_000_000)
-                henge_vm_key(shift, 0)
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                guard await pressPrecisely(shift, down: false) else { return }
             }
-            try? await Task.sleep(nanoseconds: 45_000_000)
+            try? await Task.sleep(nanoseconds: 55_000_000)
         }
+    }
+
+    /// Queues one key event without dropping it (waiting while the Mac is paused)
+    /// and waits until the guest has fetched the report from the keyboard's queue.
+    /// False when the task is cancelled or nothing moves for 15 s.
+    @MainActor private static func pressPrecisely(_ code: UInt16, down: Bool) async -> Bool {
+        var waited = 0
+        while !Task.isCancelled {
+            if henge_vm_key_precise(code, down ? 1 : 0) != 0 {
+                while henge_vm_key_pending() > 0, waited < 15_000, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000)
+                    waited += 2
+                }
+                return !Task.isCancelled && henge_vm_key_pending() == 0
+            }
+            if waited >= 15_000 { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 50
+        }
+        return false
     }
 
     /// The key that types `c` in the layout in force: the decision `type(_:)` and
