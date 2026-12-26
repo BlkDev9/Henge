@@ -158,11 +158,13 @@ static inline void prefetch_slot_arrays(HvMachine *m, uint32_t idx) {
 }
 
 /* Mark a slot free for reuse by the next translation. Called with every CPU stopped (evict_begin, evict_drain),
-   so the bit is set before the count that says there is one to claim. */
+   so the bit is set before the count that says there is one to claim, and the stop's mutex/condvar release
+   publishes both to the CPUs that resume and take slots (they load free_bits/nslot_free atomically, which
+   is also what keeps the claim safe once they run). */
 static void slot_mark_free(HvMachine *m, uint32_t idx) {
     if (idx >= m->max_slots) return;
-    __atomic_fetch_or(&m->free_bits[idx >> 6], UINT64_C(1) << (idx & 63), __ATOMIC_RELEASE);
-    __atomic_fetch_add(&m->nslot_free, 1, __ATOMIC_RELEASE);
+    m->free_bits[idx >> 6] |= UINT64_C(1) << (idx & 63);
+    m->nslot_free++;
 }
 
 /* Slots taken out of the trash (translations discarded before their code was placed), for reuse. Called with every
@@ -245,6 +247,9 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     m->evict_inc_n = 0;
     m->evict_slots_at = 0;
     m->evict_slots_n = m->seg_slots_len[seg];
+    m->evict_late_at = 0;
+    m->evict_late_seen = 0;
+    m->evict_late_untagged = 0;
     m->evict_poison = poison_on();
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED); /* the dispatcher may scan at once */
     /* Optimistic, unless the writer is already at the ring's end: then it cannot place a block until this eviction hands
@@ -510,9 +515,9 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         if (deadline && (done & 63) == 0 && mach_absolute_time() >= deadline) break;
     }
     m->evict_slots_at = i;
-    m->stats.evict_phase[1] += mach_absolute_time() - t0;
     if (i < nss) {
         /* Not done: the guest runs until this visit is due (HvMachine.evict_resume_at, read by the dispatcher). */
+        m->stats.evict_phase[1] += mach_absolute_time() - t0;
         uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
         __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
         return;
@@ -525,28 +530,45 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
        (the tag and the value disagree, which a tag scan alone would not catch). Both
        go: the site's B back to its stub (the slot's value no longer names a live block), the
        slot cleared, the tag removed and the page list unlinked. The loop reads every slot's value
-       as well as its tag, so a slot the scan or the tag missed is still taken out. */
+       as well as its tag, so a slot the scan or the tag missed is still taken out. It is sliced
+       like the drain before it: the sweep reads up to every slot the cache ever handed out, and
+       keeping a whole segment hand-back in one stop is what made an eviction a 100 ms stop. */
     {
         const uint8_t mine = (uint8_t)(seg + 1u);
         uint32_t *words[256];
-        size_t nwords = 0, late = 0, untagged = 0;
+        size_t nwords = 0;
         const uint64_t seg_base = (uint64_t)(uintptr_t)(m->jit.base + (size_t)seg * m->jit.seg_words);
         const uint64_t seg_end = seg_base + (uint64_t)m->jit.seg_words * 4;
         const uint32_t limit = m->nslots < m->max_slots ? m->nslots : m->max_slots;
-        for (uint32_t idx = 0; idx < limit; idx++) {
+        uint32_t idx = m->evict_late_at, seen = 0;
+        int split = 0;
+        for (; idx < limit; idx++) {
+            if (idx + 16 < limit) {
+                __builtin_prefetch(&m->slots[idx + 16], 0, 0);
+                __builtin_prefetch(&m->slot_tseg[idx + 16], 0, 0);
+            }
             uint8_t tag = m->slot_tseg[idx];
             int tagged = (tag & ~HV_SLOT_PATCHED) == mine;
             uint64_t val = (uint64_t)(uintptr_t)hv_slot_dec(m, m->slots[idx]);
             int valued = val >= seg_base && val < seg_end;
-            if (!tagged && !valued) continue;
+            if (!tagged && !valued) {
+                seen++;
+                if ((m->evict_slice_slots && seen >= m->evict_slice_slots) ||
+                    (deadline && (seen & 1023) == 0 && mach_absolute_time() >= deadline)) {
+                    idx++;
+                    split = 1;
+                    break;
+                }
+                continue;
+            }
             uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
             uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
             uint32_t xpa = m->slot_xpa[idx];
             if (tag) hv_slot_target_remove(m, idx);
             m->slots[idx] = 0;
             if (xpa) hv_slot_xlist_unlink(m, idx);
-            if (valued && !tagged) untagged++;
-            if (late++ < 4)
+            if (valued && !tagged) m->evict_late_untagged++;
+            if (m->evict_late_seen++ < 4)
                 fprintf(stderr, "hengevm: eviction: slot %u %s segment %u (tag %x, value %llx, site %p, stub %p)\n",
                         idx, valued ? "still held a block in" : "was still chained into", seg, tag,
                         (unsigned long long)val, (void *)site, (void *)stub);
@@ -565,10 +587,26 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
                 }
             }
             if (nwords + 2 > sizeof words / sizeof *words) hv_jit_finish_words(&m->jit, words, nwords), nwords = 0;
+            seen++;
+            if ((m->evict_slice_slots && seen >= m->evict_slice_slots) ||
+                (deadline && (seen & 1023) == 0 && mach_absolute_time() >= deadline)) {
+                idx++;
+                split = 1;
+                break;
+            }
         }
         if (nwords) hv_jit_finish_words(&m->jit, words, nwords);
-        if (late) fprintf(stderr, "hengevm: eviction: %zu slots still named segment %u after its tags were scanned (%zu by value only): unchained\n",
-                          late, seg, untagged);
+        m->stats.evict_phase[1] += mach_absolute_time() - t0;
+        if (split) {
+            m->evict_late_at = idx;
+            uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
+            __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
+            return;
+        }
+        m->evict_late_at = 0;
+        if (m->evict_late_seen)
+            fprintf(stderr, "hengevm: eviction: %u slots still named segment %u after its tags were scanned (%u by value only): unchained\n",
+                    m->evict_late_seen, seg, m->evict_late_untagged);
     }
     /* Done: the entries added to the segment since this eviction began (none while the ring keeps the writer out;
        the tests place code here to check it is kept) move to the front and are the next eviction's. */
@@ -1089,23 +1127,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = hv_alloc_block_in_seg(m, seg);
     *b = nb;
     m->stats.translations++;
-    if (m->stats_interval) {
-        m->stats.translated_words += m->jit.used - used0;
-        uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
-        uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
-        if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
-        if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
-        seen_va[hv >> 6] |= 1ull << (hv & 63);
-        seen_vapa[hp >> 6] |= 1ull << (hp & 63);
-        /* And was it in the cache the last flush dropped? (Each entry counts once.) */
-        if (m->stats.cold_sampled) {
-            uint32_t ck = cold_key(&nb);
-            if (cold_seen[ck >> 6] >> (ck & 63) & 1) {
-                cold_seen[ck >> 6] &= ~(1ull << (ck & 63));
-                m->stats.cold_hits++;
-            }
-        }
-    }
+    if (m->stats_interval) m->stats.translated_words += m->jit.used - used0;
     m->nblocks++;
     b->next = m->hash[h];
     if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
@@ -1116,6 +1138,24 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     hv_tr_unlock(m);
+    if (m->stats_interval) {
+        /* The two 2 MB seen bitmaps and the cold-cache bitmap are diagnostics: updated after the lock
+           so their misses do not hold publishing for another CPU. The marks are atomic because
+           another CPU may be updating the same word now that this is outside tr_mu. */
+        uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
+        uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
+        if (__atomic_fetch_or(&seen_va[hv >> 6], UINT64_C(1) << (hv & 63), __ATOMIC_RELAXED) >> (hv & 63) & 1)
+            __atomic_fetch_add(&m->stats.retrans_va, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_or(&seen_vapa[hp >> 6], UINT64_C(1) << (hp & 63), __ATOMIC_RELAXED) >> (hp & 63) & 1)
+            __atomic_fetch_add(&m->stats.retrans_vapa, 1, __ATOMIC_RELAXED);
+        /* And was it in the cache the last flush dropped? (Each entry counts once.) */
+        if (m->stats.cold_sampled) {
+            uint32_t ck = cold_key(&nb);
+            uint64_t bit = UINT64_C(1) << (ck & 63);
+            if (__atomic_fetch_and(&cold_seen[ck >> 6], ~bit, __ATOMIC_RELAXED) & bit)
+                __atomic_fetch_add(&m->stats.cold_hits, 1, __ATOMIC_RELAXED);
+        }
+    }
     return b;
 evict:
     __atomic_store_n(&m->evict_hurry, 1, __ATOMIC_RELAXED); /* no room: nothing for a gap to let run */
@@ -2057,6 +2097,7 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
     }
     uint32_t tseg = hv_jit_seg_of(m, b->code);
     int patched = 0;
+    uint32_t *finish_site = NULL, *finish_cond = NULL;
     if (list) {
         m->slot_xpa[idx] = hv_xpa_enc(m, b->ram, hv_block_pg(b));
         hv_slot_xlist_insert(m, b->ram, hv_block_pg(b), idx); /* on the target page's list (hv_invalidate_code) */
@@ -2078,14 +2119,14 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
         patched = 1;
-        hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
+        finish_site = site;
     }
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
     if (!xa && cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
         if (hv_branch_retarget(&insn, b->code - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);
-            hv_jit_finish(&m->jit, cond, 1);
+            finish_cond = cond;
             patched = 1;
         }
     }
@@ -2093,6 +2134,12 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
     m->stats.chained++;
     if (xa && m->stats_interval) m->stats.xchained++;
     hv_tr_unlock(m);
+    /* The instruction-cache maintenance is not part of the slot's state another holder waits on: a
+       CPU still running the old branch reaches the target through the slot, which was stored and
+       tagged above. Finishing after the unlock keeps the barrier and the icache operation out of
+       the critical section publishing and unchaining wait for. */
+    if (finish_site) hv_jit_finish_branch(&m->jit, finish_site);
+    if (finish_cond) hv_jit_finish(&m->jit, finish_cond, 1);
 }
 
 static int run_loop(HvCpu *cpu, int one);

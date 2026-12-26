@@ -119,7 +119,7 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 21: in addition to version 13's shrunken exit stub (a slot number instead of
+The format is at version 22: in addition to version 13's shrunken exit stub (a slot number instead of
 inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
 with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
 NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
@@ -133,9 +133,11 @@ S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute inst
 helper (version 18), `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
 latch-only `ICC_SGI1R_EL1` delivery call `hv_gic_fast_entry` directly instead of the C helper
 (version 19), and the TLB widened to 16 bits (65536 entries per table, with `HV_CPU_RET_TAB` moved
-past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20), and the
+past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20), the
 shared TLB-miss slow path's two-word descriptor with its placement-patched retry offset in the
-first pool word (a pool-entry relocation, version 21); an older
+first pool word (a pool-entry relocation, version 21), and the inline memory path's LDP tag+addend
+load in the reordered `HvTlbEntry` with its 4 KB-aligned base and 8-byte-access adjustment
+(version 22); an older
 file holds the larger or helper-calling words and is made again.
 
 ## When it is used
@@ -240,7 +242,13 @@ The arena's free space is a bitmap, one bit per eight bytes (`free_map`, `HV_TC_
 plans that went left those bytes behind and cleared when a plan takes them. A dropped plan is a run
 of bits and nothing else: the surviving plans keep the offsets they were written at, and the loop
 that used to `memmove` them down is gone. What a turn-over costs now is the drop choice over the
-entry table, the entry table rewritten in place, and the two indexes built again -- milliseconds.
+entry table, the surviving runs of the entry table moved down, and the two indexes built again --
+milliseconds. The used marks are a bitmap over entries (`used_bits`) rather than a byte in every
+entry, so clearing them is one small `memset` and the surviving entries are moved with `memmove`:
+the 2026-12-26 log (build `dc64c73b77bf`, 3.07M plans loaded) had one turn-over spend 447 ms in
+that `free` phase over the 3.4M-entry table, mostly touching every line to clear a byte and copy
+entries one at a time. The file layout is unchanged: record byte 37 still carries the mark, read
+into the bitmap at load and written back from it on a dump.
 
 It has to be this way on a device. Compacting the arena was the largest stall in the engine: the log
 of 2026-12-23 (iPad Pro M4, `henge.log`) has eight turn-overs of `1175` to `8746 ms`, every one of
@@ -315,7 +323,8 @@ the warm threshold, and past either sends them to the spill while its cold budge
 arena is full making room prefers plans not replayed this boot.
 
 What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
-replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into `used`. Before
+replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into the
+`used_bits` bitmap. Before
 that the loaded cache was dropped by insertion order: the eviction's first pass is "the oldest plan nothing
 replayed since the last turn-over", and at a warm boot's first eviction nothing has been replayed yet, so
 it threw away the previous boot's first plans -- which are the ones a boot runs first, so exactly the
@@ -413,7 +422,7 @@ written grouped by page, recording into a mapped cache, a file smaller than the 
 (all of it and none of it, including growing past its mapped pages into the anonymous tail), the
 content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
-copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
+copy), the `used` mark crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
 turn-over gate (arena bytes and the entry-table count), the cold budget (`spill_full`, and a put past
 it refused), a hole beyond the short scan window found with no turn-over, the fragmentation branch's

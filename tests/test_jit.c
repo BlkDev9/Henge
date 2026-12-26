@@ -653,6 +653,43 @@ static int test_evict_untagged(void) {
     return bad;
 }
 
+/* The drain's late sweep is sliced like the slot reclaim: a visit reads a bounded number of slots
+   and keeps its cursor in evict_late_at, and the segment is handed back only after the last of
+   them, so a slot whose tag or value still names the segment is caught before the ring reuses it. */
+static int test_evict_late_sweep_slices(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    m.evict_slice_us = 0; /* only the slot count slices this test */
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        uint32_t *target = m.jit.base + 4;
+        uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
+        uint32_t branch = 0x14000000u | (uint32_t)((target - site) & 0x3ffffff);
+        hv_jit_write(&m.jit, site, &branch, 4);
+        /* Two slots at the far end: one tagged into the segment, one whose tag lost it. */
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t idx = 300 + k;
+            m.slots[idx] = hv_slot_enc(&m, target);
+            m.slot_site[idx] = hv_slot_enc(&m, site);
+            m.slot_stub[idx] = hv_slot_enc(&m, stub);
+        }
+        m.slot_tseg[300] = (uint8_t)(HV_SLOT_PATCHED | 1u);
+        m.nslots = 302;
+        m.evict_slice_slots = 5;
+        int visits = 0;
+        do { hv_evict_blocks(&m); visits++; } while (m.evict_state && visits < 4096);
+        uint32_t back = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        bad |= m.evict_state != 0 || visits < 50;
+        bad |= m.slots[300] != 0 || m.slot_tseg[300] != 0 || m.slots[301] != 0;
+        bad |= m.jit.base[site - m.jit.base] != back;
+    }
+    hv_machine_free(&m);
+    printf("a late sweep over many slots is sliced across visits: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* A call in a block the guest still runs in the segment being evicted pushes its return entry after the
    eviction's first visit cleared the tables. Its address is the host code after the call, in that segment,
    which the writer fills again next: a return that still finds its tag would jump into another block's middle.
@@ -709,7 +746,8 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
+                 test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
+                 test_evict_late_sweep_slices() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {

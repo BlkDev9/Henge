@@ -58,12 +58,15 @@ Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is one 16 KB page, so a working set larger than 1 GB of pages (65536 slots per table) keeps
-taking entries back, and each one taken back was a walk thrown away. A writable page that carries
+taking entries back, and each one taken back was a walk thrown away. Each entry keeps its read
+and write tags next to the addend so translated memory accesses fetch a tag and addend with one
+`LDP`; the table-major layout's base is 4 KB-aligned, folding the table offset and `HV_CPU_TLB`
+into one rotated `ADD` for the pointer. A writable page that carries
 translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its entry instead of an
 invalid write tag: the inline check still sends every write to the slow path, while C paths read
 the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
 still there.
-`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 4096 sets of four ways per CPU (16384 entries, 1 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 8192 sets of four ways per CPU (32768 entries, 2 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26 macOS 27 boot (`dc64c73b77bf`) showed the 4096-set cache at 22-44% hit rate late with up to 181K/s inserts into a full set, so the extra MB halves the set collisions and doubles the capacity. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
 names it for a process, the table base alone for the kernel, so two address spaces never see each
@@ -80,7 +83,9 @@ drops the space that ASID was last switched in under (`asid_base`, and every sta
 a process switch drops nothing -- the stash keeps the incoming space's TLB entries, and the cache
 keeps every space's walks the same way -- a TTBR0 value rewritten with the same one drops that
 space (`iBootStage1` building its tables), and a flush of everything bumps the half's generation,
-which is one store rather than 256 KB of memset. Another CPU's TLBI drops it in the same window
+which is one store rather than a memset of the cache's half. A TTBR1 table change with TCR.A1 clear
+flushes only the kernel half (the `TTBR1`-to-`hv_tlb_flush_kernel` path in `core/mmu.c`), leaving
+every process's TTBR0 entries, walks and branch targets intact. Another CPU's TLBI drops it in the same window
 `walk_seq` guards for the TLB, so a fill that raced it is retried or left to that CPU. Each walk
 sits in one such window and no more: the TLB-miss paths' (`walk_fill` in `core/mmu.c`) spans the
 lookup and the fill it ends in, since the race check is about the fill's install; a caller that

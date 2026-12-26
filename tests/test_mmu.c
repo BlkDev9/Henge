@@ -1314,6 +1314,67 @@ int main(void) {
         hv_wc_on = wc_on;
     }
 
+    /* A TTBR1 table change without TCR.A1 (the kernel's first boot second rewrites it ~14K times a
+       second): only the kernel half's TLB entries, walks and branch targets go; the user half's stay. */
+    {
+        static HvCpu cpu8;
+        hv_cpu_reset_index(&cpu8, &m, 1);
+        cpu8.wc_armed = 1;
+        uint64_t r0 = alloc_table(), r1 = alloc_table();
+        cpu8.ttbr0_el1 = r0 | 0x1eull << 48;
+        cpu8.ttbr1_el1 = r1;
+        cpu8.mair_el1 = 0x00ff;
+        cpu8.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu8.sctlr_el1 |= 1;
+        const uint64_t vu = 0x700000000ull, vk = 0xffffffc050000000ull;
+        map(r0, 14, 48, vu, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r1, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        int wc_on = hv_wc_on;
+        hv_wc_on = 1;
+        uint64_t pa;
+        hv_mmu_access(&cpu8, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu8, vk + 0x20, HV_ACC_READ, 1, &pa);
+        HvTlbEntry *eu = hv_tlb_ent(&cpu8, (uint32_t)(vu >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        HvTlbEntry *ek = hv_tlb_ent(&cpu8, (uint32_t)(vk >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID || cpu8.nuser_fills != 1 || cpu8.nkernel_fills != 1)
+            printf("  FAIL kernel flush setup: user %llx kernel %llx fills %u/%u\n",
+                   (unsigned long long)eu->read_tag, (unsigned long long)ek->read_tag, cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        uint64_t salt0 = cpu8.ijc_salt[0], salt1 = cpu8.ijc_salt[1];
+        uint32_t gen0 = cpu8.wc_gen[0], gen1 = cpu8.wc_gen[1];
+        hv_tlb_flush_kernel(&cpu8);
+        checks += 5;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL kernel flush dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL kernel flush kept a kernel TLB entry\n"), failures++;
+        if (cpu8.nuser_fills != 1 || cpu8.nkernel_fills != 0)
+            printf("  FAIL kernel flush changed the fill logs (%u/%u)\n", cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        if (cpu8.wc_gen[0] != gen0 || cpu8.wc_gen[1] == gen1)
+            printf("  FAIL kernel flush dropped the wrong walk-cache half (%u/%u -> %u/%u)\n", gen0, gen1, cpu8.wc_gen[0], cpu8.wc_gen[1]), failures++;
+        if (cpu8.ijc_salt[0] != salt0 || cpu8.ijc_salt[1] == salt1)
+            printf("  FAIL kernel flush changed the user branch salt or kept the kernel one\n"), failures++;
+        m.stats_interval = 1000000;
+        HvStats before, after;
+        hv_stats_total(&m, &before);
+        expect("kernel flush: user walk stays cached", &cpu8, vu + 0x20, HV_ACC_READ, 1, 0xA0000020, 0);
+        expect("kernel flush: kernel walk is cached again", &cpu8, vk + 0x20, HV_ACC_READ, 1, 0xA0000020, 0);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        checks++;
+        if (after.wc_hits - before.wc_hits != 1 || after.wc_misses - before.wc_misses != 1)
+            printf("  FAIL kernel flush walk cache: %llu hits, %llu misses, expected 1 and 1\n",
+                   (unsigned long long)(after.wc_hits - before.wc_hits), (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
+        /* An overflowed kernel fill log falls back to scanning the tables, still keeping the user half. */
+        hv_mmu_access(&cpu8, vk + 0x20, HV_ACC_READ, 1, &pa);
+        cpu8.nkernel_fills = HV_KERNEL_FILLS + 1;
+        hv_tlb_flush_kernel(&cpu8);
+        checks += 3;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL kernel flush scan kept a kernel TLB entry\n"), failures++;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL kernel flush scan dropped a user TLB entry\n"), failures++;
+        if (cpu8.nkernel_fills != 0 || cpu8.nuser_fills != 1)
+            printf("  FAIL kernel flush scan changed the fill logs (%u/%u)\n", cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        hv_wc_on = wc_on;
+    }
+
     /* HV_SWITCH_FLUSH=2's check: every entry the CPU holds is walked again in its own space, the live TLB's
        included, and what the tables no longer say counts. Its window (walk_seq odd) covers all of it, so no
        remote TLBI acts on a half-walked TLB: a drop arriving meanwhile is left to this CPU. Afterwards the

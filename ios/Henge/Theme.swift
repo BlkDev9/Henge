@@ -1531,6 +1531,10 @@ struct DeskPageEdge: View {
     /// lower than its scroll view's top (the session's Details pins on its Done pill's
     /// row, `Desk.detailsPinTop`). The pushed pages pass nothing: their line is their top.
     var pinnedTop: CGFloat = 0
+    /// A full-page backdrop to fade in place of `tint`'s flat colour: the session's Details
+    /// passes its blurred, washed Mac, so the edge is the same tinted blur the page draws
+    /// behind its content instead of a black band over it. Nil keeps the tint gradient.
+    var backdrop: AnyView? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is
     /// instant, its travel and the edge's growth behind it are not.
@@ -1538,15 +1542,32 @@ struct DeskPageEdge: View {
     /// The title's drawn size (large, unscaled): its centred place comes from it.
     @State private var titleSize: CGSize = .zero
 
+    private var height: CGFloat {
+        Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0)
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            LinearGradient(stops: [
-                .init(color: tint.opacity(0.96), location: 0),
-                .init(color: tint.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-            .frame(maxWidth: .infinity)
-            .ignoresSafeArea(edges: .top)
+            if let backdrop {
+                backdrop
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white.opacity(0.96), location: 0),
+                            .init(color: .clear, location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
+                    .ignoresSafeArea()
+            } else {
+                LinearGradient(stops: [
+                    .init(color: tint.opacity(0.96), location: 0),
+                    .init(color: tint.opacity(0), location: 1),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: height)
+                .frame(maxWidth: .infinity)
+                .ignoresSafeArea(edges: .top)
+            }
             GeometryReader { geo in
                 let column = min(geo.size.width, 680)
                 let leading = (geo.size.width - column) / 2 + 24

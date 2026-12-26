@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 21u
+#define HV_TRANS_CACHE_VERSION 22u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -95,10 +95,14 @@
    slot shifts and return-table offsets name the old layout. Version 21 follows
    the shared TLB-miss slow path: its descriptor's second pool word carries a
    retry offset patched by placement (a pool-entry relocation, rel kind 2), a
-   version 20 plan still carries the per-site helper tail. hv_translate_emitter_stamp
+   version 20 plan still carries the per-site helper tail. Version 22 follows
+   the inline memory path's LDP tag/addend load in a reordered HvTlbEntry
+   (read_tag, addend, write_tag, exec_tag), the 4 KB-aligned HV_CPU_TLB base
+   and the HV_TLB_ADJ change to 7 for 8-byte accesses: a version 21 plan's TLB
+   offsets and page-check adjustments name the old layout. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-21"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-22"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -182,11 +186,6 @@ typedef struct HvTransCacheEntry {
     uint32_t plan_off;   /* into the arena; plan_len 0: metadata only, nothing to replay */
     uint32_t plan_len;
     uint8_t  ninsns;
-    /* Something asked for those bytes again: in the boot that wrote the file (record byte 37), or
-       in this one since the last turn-over (make_room_locked spends the marks it honoured). It is
-       what makes room keeps and what it drops first, and it crosses a boot so a warm boot's first
-       eviction does not throw away its first boot's first plans. */
-    uint8_t  used;
     /* The text anchor of the boot that recorded it -- where the guest's kernel image sat when the
        plan was made (the verified vmm-present handler, found every boot), 0 when none was known yet
        or the block sits outside the slid image (user code, iBoot: addresses that do not move with
@@ -213,6 +212,15 @@ typedef struct HvTransCache {
     HvTransCacheEntry *entries;
     size_t capacity;   /* allocated entries */
     size_t count;      /* entries in use */
+    /* Something asked for entry i's bytes again: in the boot that wrote the file (record byte 37),
+       or in this one since the last turn-over (make_room_locked spends the marks it honoured). It is
+       what makes room keeps and what it drops first, and it crosses a boot so a warm boot's first
+       eviction does not throw away its first boot's first plans. Kept out of the entry itself: a
+       turn-over clears all of it with one small memset instead of writing a byte in every surviving
+       48-byte entry (the log of 2026-12-26 had a 447 ms `free` phase over 3.4M entries of a loaded
+       cache, most of it touching every line to clear that byte). */
+    uint64_t *used_bits;
+    size_t used_words; /* 64-bit words of used_bits */
     unsigned char *arena;      /* plan blobs, appended; read in place */
     size_t arena_capacity;
     size_t arena_len;          /* the high-water mark: what the tail starts after, which only grows */
@@ -320,6 +328,12 @@ void hv_trans_cache_reset(HvTransCache *c);
 
 /* Append one metadata-only entry. Returns 0 on success, -1 when full. */
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
+
+/* The replay path's mark: entry i was asked for since the last turn-over (record byte 37 in the
+   file). The caller holds c->lock (replay_fill runs under hv_translate_replay's hold); the tests
+   call it single-threaded. Out-of-range indices are ignored. */
+void hv_trans_cache_set_used(HvTransCache *c, size_t i, int used);
+int hv_trans_cache_used(const HvTransCache *c, size_t i);
 
 /* Append one entry with its translation, copied into the arena. When the entries or the arena are
    full the oldest plans that this boot has not replayed are dropped to make room (and, only if

@@ -523,10 +523,13 @@ typedef struct HvMachine {
     uint32_t evict_inc_n;        /* entries in it (0 until the scan is done) */
     uint32_t evict_slots_at;     /* next entry of seg_slots[evict_seg] to free */
     uint32_t evict_slots_n;      /* the entries this eviction owns (later ones are new code in the segment) */
+    uint32_t evict_late_at;      /* next slot of the final late sweep (after the segment's own slots are free) */
+    uint32_t evict_late_seen;    /* slots the final sweep unchained (diagnostics) */
+    uint32_t evict_late_untagged; /* of those, slots whose tag did not name the segment (diagnostics) */
     uint64_t evict_resume_at;    /* host time the next visit is due */
     uint32_t evict_slice_us;     /* host microseconds one visit may spend on slots (0: no limit) */
     uint32_t evict_gap_us;       /* how long the guest runs between visits (0: at once) */
-    uint32_t evict_slice_slots;  /* slots one visit may free (0: no limit; the tests force many visits with it) */
+    uint32_t evict_slice_slots;  /* slots one visit may free or sweep (0: no limit; the tests force many visits with it) */
     int evict_poison;            /* poison the segment at the end (HV_JIT_POISON, and not one the ring reuses at once) */
     int evict_hurry;             /* the writer found no room (hv_translate's `evict`): the guest cannot place a block until
                                     the segment is handed over, so the slices' gaps have nothing to let run. Set by the

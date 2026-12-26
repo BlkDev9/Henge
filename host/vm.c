@@ -408,22 +408,25 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                         ci, cpu->el, (unsigned long long)cpu->ttbr0_el1, (unsigned long long)cpu->ttbr1_el1,
                         (unsigned long long)cpu->tcr_el1, (unsigned long long)cpu->sctlr_el1,
                         (unsigned long long)cpu->pstate_extra, hv_tlb_current_asid(cpu));
-                /* x7 is the slot base put_tlb_slot computed: its entry is HV_CPU_TLB past it,
-                   in the layout in force when the block was made (table-major adds the table to x7). */
+                /* T (often x7) is the TLB entry pointer put_tlb_slot computed: x28 + HV_CPU_TLB +
+                   slot*32, plus the table offset in table-major. Slot-major leaves table*32 to the
+                   load; in table-major the offset from x28 is HV_CPU_TLB plus the entry's offset in
+                   cpu->tlb. */
                 uint64_t off = x7 >= x28 ? x7 - x28 : ~0ull;
+                uint64_t tlb_off = off >= HV_CPU_TLB ? off - HV_CPU_TLB : ~0ull;
                 uint64_t tlbsz = (uint64_t)HV_TLB_SIZE * 32u * 4u;
-                if (off != ~0ull && off < tlbsz) {
+                if (tlb_off != ~0ull && tlb_off < tlbsz) {
                     if (hv_tlb_tmajor) {
-                        uint32_t table = (uint32_t)(off / ((uint64_t)HV_TLB_SIZE * 32u));
-                        uint32_t slot = (uint32_t)((off % ((uint64_t)HV_TLB_SIZE * 32u)) / 32u);
+                        uint32_t table = (uint32_t)(tlb_off / ((uint64_t)HV_TLB_SIZE * 32u));
+                        uint32_t slot = (uint32_t)((tlb_off % ((uint64_t)HV_TLB_SIZE * 32u)) / 32u);
                         const HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
                         fprintf(stderr, "tlb entry at +%llx (cpu %d, table %u slot %u, table-major): read %llx write %llx exec %llx addend %llx\n",
-                                (unsigned long long)(off + HV_CPU_TLB), ci, table, slot,
+                                (unsigned long long)off, ci, table, slot,
                                 (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
                                 (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend);
                     } else {
-                        uint32_t slot = (uint32_t)(off / 128u);
-                        fprintf(stderr, "tlb entry at +%llx (cpu %d, slot %u, slot-major):", (unsigned long long)(off + HV_CPU_TLB), ci, slot);
+                        uint32_t slot = (uint32_t)(tlb_off / 128u);
+                        fprintf(stderr, "tlb entry at +%llx (cpu %d, slot %u, slot-major):", (unsigned long long)off, ci, slot);
                         for (int t = 0; t < 3; t++) {
                             const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
                             fprintf(stderr, " [table %d read %llx write %llx exec %llx addend %llx]", t,

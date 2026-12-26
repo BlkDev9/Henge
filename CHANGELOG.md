@@ -6,6 +6,87 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Details page's top edge fades into its tinted blurred Mac, not a black band
+
+- The Details page's top edge used the black wash as its gradient, drawn over a backdrop that
+  already had the wash and the blurred frame in it, so the top read as pitch black instead of
+  matching the tinted blur below. `DeskPageEdge` (`ios/Henge/Theme.swift`) now takes an
+  optional `backdrop` view and masks it with the edge's own ramp, and the session's Details
+  passes the same captured frame, two thin materials and wash it draws behind the page
+  (`detailsBackground` in `ios/Henge/SessionView.swift`), so the fade matches the backdrop.
+
+### The memory fast path drops a load and an adjustment, the walk cache doubles, and a TTBR1 rewrite keeps the user half
+
+- The 2026-12-26 log of build `dc64c73b77bf` (macOS 27.3, 3 GB guest, 2 CPUs) still put memory at 28–31% of
+  guest instructions and 7.7–8.1 hot words each, with 42–49% of out-of-line words in TLB-miss slow paths;
+  its walk cache ran at 22–44% hit rate late with up to 181K/s inserts into a full set, and its first
+  second rewrote TTBR1 about 14,195 times a second. Three Rank 5 changes attack those numbers:
+  - `HvTlbEntry` (`core/cpu.h`) now orders each tag beside the addend (`read_tag`, `addend`, `write_tag`,
+    `exec_tag`), and `put_tlb_slot` (`core/translate.c`) builds the entry pointer with a 4 KB-aligned
+    `HV_CPU_TLB` so the table-major table offset folds into one rotated `ADD`. The inline memory path
+    and grouped range check load the tag and addend with one `LDP` instead of two `LDR`s (the tag check
+    moves to T, leaving the addend in U for the access and group cache). `HV_TLB_ADJ` is now 7 rather
+    than 15, so 8-byte accesses need no correction between the subtract and the page check. On
+    `build/density` with `HV_SUPERBLOCKS=1 HV_GROUPS=1`, `/bin/ls /bin/zsh /usr/lib/dyld` drop from
+    8.18 to 7.97 memory words per memory instruction (hot words 4.09 to 4.03), and EL1 code gets the
+    extra table-major table-add saving as well. The old slot-major layout (`HV_TLBT=0`) keeps its word
+    count; `core/translate.c`'s AT/IC IVAU/DC ZVA offsets and the cross-page chain tag offset follow
+    the new entry layout.
+  - The walk cache (`HV_WC_BITS` 12 -> 13, `core/cpu.h`) is now 8192 sets of four ways per CPU
+    (32768 entries, 2 MB, +1 MB per CPU): the same working set spreads over twice the sets and
+    capacity, cutting the full-set replacements and walks the 27 boot logged. `sizeof(HvCpu)` grows
+    with it, so the instant-resume snapshot fingerprint refuses a file saved by an earlier build.
+  - A TTBR1 table change with `TCR.A1` clear now calls `hv_tlb_flush_kernel` (`core/mmu.c`,
+    `core/mmu.h`, from `core/sysreg.c`) instead of flushing everything: it drops only the kernel
+    half's TLB entries (from the kernel fill log, or a scan), its walk-cache generation and its branch
+    cache/return salt, leaving every process's TTBR0 entries, walks and cached branch targets intact.
+    `tests/test_mmu.c` adds a check that a user TLB entry and walk survive while the kernel's are
+    dropped and the branches' salts change (398 checks).
+  - The persistent translation cache format is version 22 (`henge-trans-22`, `core/trans_cache.h`):
+    a version 21 plan holds the old TLB offsets and page-check words, so the file is refused whole
+    and made again on the first boot of this build.
+- Verified on the build Mac: `build/test_mmu` (398 checks), `build/test_mem` (12 programs x 4 modes +
+  mmio, 0 failures), `build/test_jit` (12 programs x 2 seeds, 0 failures), `build/test_exc` (110 checks),
+  `build/test_workload` (16 checks) all pass, and `make ios-sim-lib IOS_STUBS=1 -j4` compiles clean.
+  Not booted in a guest here: the next 27 log should show fewer walk-cache misses/replacements, a
+  smaller memory word count per guest instruction, and a much smaller TTBR1 flush cost in the first
+  second (user half preserved).
+
+### The translation lock's critical sections shrink, the eviction late sweep is sliced, and a turn-over stops writing every entry
+
+- The 2026-12-26 log of build `dc64c73b77bf` (macOS 27.3, 3 GB guest, 2 CPUs, 512 MB code cache) attributes
+  the translation lock's long holds to stop-the-world eviction (`evict-blocks` 15.6%/8.3% of one CPU at
+  35–36 s) rather than contention on published blocks (`publish` and `chain` held 1.2–1.8% with under 0.6%
+  waited). Three changes shorten those paths:
+  - `chain()` (`core/dispatch.c`) now performs the instruction-cache maintenance for the exit's page
+    (`hv_jit_finish_branch` and `hv_jit_finish`) after releasing the translation lock: the slot and its tag
+    are stored under the lock, and a CPU still running the old branch reaches the target through the slot
+    meanwhile. `lookup()`'s publish path updates the diagnostic `seen_va`/`seen_vapa`/cold-cache bitmaps
+    (2 MB each, touched by hash) after unlocking, atomically, instead of while holding `tr_mu`.
+  - The final late sweep of an evicted code-cache segment (`evict_drain`, `core/dispatch.c`), which reads
+    every slot's tag and value, is now sliced across visits with its cursor in `evict_late_at` like the
+    slot reclaim before it (`core/machine.h`); the segment is only handed back after the last slice, so a
+    visit no longer holds every CPU stopped for the whole `min(nslots, max_slots)` walk. `evict_slice_slots`
+    (the tests' visit limiter) also bounds this sweep, and `tests/test_jit.c` adds a case with an untagged
+    slot near the end of a 302-slot table swept over many visits. The slot-free marks made while every
+    CPU is stopped are plain stores too (`slot_mark_free`), not two atomic read-modify-writes a slot;
+    the stop's mutex/condvar release publishes them to the CPUs that resume and claim slots.
+  - The trans-cache turn-over's `free` phase (447 ms in the same log over a 3.45M-entry table) no longer
+    copies entries one at a time or clears a `used` byte inside every surviving 48-byte entry:
+    `HvTransCache` keeps the replay marks in a `used_bits` bitmap (`core/trans_cache.h`), so the turn-over
+    moves the surviving runs of the table with `memmove` and clears all marks with one small `memset`
+    (`core/trans_cache.c`, `core/translate.c`). The file format is unchanged: record byte 37 is still the
+    mark, read into the bitmap at load and written from it on a dump; the four existing mark/turn-over
+    tests now call `hv_trans_cache_set_used`/`hv_trans_cache_used`.
+- Verified on the build Mac: `build/test_trans_cache` (0 failures), `build/test_jit` (0 failures, including
+  the new sliced late-sweep case), `build/test_mmu` (384 checks), `build/test_mem` (0 failures),
+  `build/test_exc` (110 checks), `build/test_workload` (16 checks), `build/test_devices` (742 checks),
+  `build/test_bench`, `build/test_classify` (43 cases), `build/test_operands` (36 cases) and
+  `build/test_jit_region` all pass; `make ios-sim-lib IOS_STUBS=1 -j4` compiled clean. Not booted in a
+  guest here: the next 27 log should show shorter `evict-blocks` stops (no one-stop late sweep) and the
+  next large turn-over's `free` phase well under the 447 ms it read, while `used` marks still protect
+  replayed plans across a save/load.
+
 ### A scattered translation arena stops turning over on every allocation, and a TLB refill that cannot help goes to the helper
 
 - The translation cache no longer turns over once per allocation when its free bytes are scattered:

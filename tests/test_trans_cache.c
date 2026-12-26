@@ -275,7 +275,7 @@ int main(void) {
     CHECK(c.arena_capacity - c.arena_len < unit); /* full to the last plan that fit */
     size_t filled = c.count;
     uint64_t replayed_va = c.entries[0].va, replayed_pa = c.entries[0].pa;
-    c.entries[0].used = 1; /* what replay_fill marks */
+    hv_trans_cache_set_used(&c, 0, 1); /* what replay_fill marks */
     HvTransCacheEntry extra = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
     CHECK(hv_trans_cache_add_plan(&c, &extra, &p) == 0);
     CHECK(c.count < filled && c.evicted > 0 && c.arena_len <= c.arena_capacity);
@@ -286,7 +286,7 @@ int main(void) {
         if (c.entries[i].plan_len) CHECK(hv_trans_cache_plan(&c, i, &back) == 0);
     }
     CHECK(kept && newest);
-    CHECK(c.entries[c.count - 1].used == 0); /* a new plan is not marked as replayed */
+    CHECK(!hv_trans_cache_used(&c, c.count - 1)); /* a new plan is not marked as replayed */
     CHECK(hv_trans_cache_find_key(&c, replayed_va, replayed_pa, 1) >= 0); /* the index was built again */
     CHECK(hv_trans_cache_find_key(&c, extra.va, extra.pa, 2) >= 0);
     hv_trans_cache_free(&c);
@@ -302,12 +302,12 @@ int main(void) {
     }
     CHECK(c.count > 1);
     uint64_t came_va = c.entries[0].va, came_pa = c.entries[0].pa;
-    c.entries[0].used = 1;                             /* it came back before this turn-over */
+    hv_trans_cache_set_used(&c, 0, 1);                 /* it came back before this turn-over */
     HvTransCacheEntry came = { .va = 0xabcdef8, .pa = 0x1234568, .flags = 2, .ninsns = 5, .hash = 97 };
     CHECK(hv_trans_cache_add_plan(&c, &came, &p) == 0); /* the arena is full: making room runs */
     int at = hv_trans_cache_find_key(&c, came_va, came_pa, 1);
     CHECK(at >= 0);                                    /* what came back is kept ... */
-    CHECK(c.entries[at].used == 0);                    /* ... and its mark went with the turn-over */
+    CHECK(!hv_trans_cache_used(&c, at));               /* ... and its mark went with the turn-over */
     uint64_t ev0 = c.evicted;
     for (int i = 0; i < 256 && c.evicted == ev0; i++) {
         HvTransCacheEntry more = { .va = 0x50000 + (uint64_t)i * 4, .pa = 0x60000 + (uint64_t)i * 4,
@@ -337,7 +337,7 @@ int main(void) {
         CHECK(filled > 2 && mv.arena_capacity - mv.arena_len < mv.entries[0].plan_len);
         uint32_t off[64];
         for (size_t i = 0; i < filled; i++) off[i] = mv.entries[i].plan_off;
-        mv.entries[1].used = 1;   /* what a replay marks */
+        hv_trans_cache_set_used(&mv, 1, 1);   /* what a replay marks */
         HvTransCacheEntry mex = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
         CHECK(hv_trans_cache_add_plan(&mv, &mex, &mp) == 0);
         CHECK(mv.evicted > 0);
@@ -371,7 +371,7 @@ int main(void) {
         CHECK(filled > 8);
         /* every other plan came back this boot, so the turn-over keeps them and drops the rest: the
            holes are one plan wide, and after it no run anywhere is more than one plan */
-        for (size_t i = 0; i < filled; i += 2) sc.entries[i].used = 1;
+        for (size_t i = 0; i < filled; i += 2) hv_trans_cache_set_used(&sc, i, 1);
         static const uint32_t big_hot[1024] = { 0xd503201f };   /* nops, and the test reads them back */
         HvTransCachePlan big = sample_plan();
         big.nhot = 1024, big.hot = big_hot, big.ncold = 0, big.cold = NULL;
@@ -502,13 +502,13 @@ int main(void) {
     }
     /* "used" is the one piece of this boot's bookkeeping that goes in the file: what came back in the
        boot that wrote it is what making room on the next one must not drop first */
-    c.entries[0].used = 1;
+    hv_trans_cache_set_used(&c, 0, 1);
     CHECK(hv_trans_cache_dump(&c, tmp_path()) == 0);
     hv_trans_cache_free(&c);
     CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
     c3.fingerprint = 11;
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == 0);
-    CHECK(c3.count == 1 && c3.entries[0].used == 1);
+    CHECK(c3.count == 1 && hv_trans_cache_used(&c3, 0));
     hv_trans_cache_free(&c3);
 
     /* reset keeps the allocation and drops the plans */
@@ -787,7 +787,7 @@ int main(void) {
         }
         for (int i = 0; i < 3; i++) {
             /* the two in the table came back: worth keeping when they go */
-            if (i == 2) for (size_t k = 0; k < s.count; k++) s.entries[k].used = 1;
+            if (i == 2) for (size_t k = 0; k < s.count; k++) hv_trans_cache_set_used(&s, k, 1);
             CHECK(hv_trans_cache_add_plan(&s, &e[i], &q) == 0);
         }
         /* the table holds two, so the oldest was dropped -- and spilled, not lost */
@@ -857,7 +857,7 @@ int main(void) {
                 HvTransCacheEntry x = { .va = 0x100000 + (uint64_t)i * 4, .pa = 0x200000 + (uint64_t)i * 4,
                                         .flags = 1, .ninsns = 5, .hash = 0x1000 + i };
                 if (hv_trans_cache_add_plan(&w, &x, &bp) != 0) break;
-                w.entries[w.count - 1].used = 1;   /* stands for a plan that came back */
+                hv_trans_cache_set_used(&w, w.count - 1, 1);   /* stands for a plan that came back */
                 added++;
             }
             CHECK(added == 4000);
@@ -925,7 +925,7 @@ int main(void) {
                                   .hash = hv_trans_cache_hash(pc, sizeof pc) };
         CHECK(hv_trans_cache_promote(&p2, &hit, &q) == 0);
         CHECK(p2.count == 1 && p2.promoted == 1);
-        CHECK(p2.entries[0].used == 1);                                 /* it came back */
+        CHECK(hv_trans_cache_used(&p2, 0));                                 /* it came back */
         CHECK(hv_trans_cache_find_key(&p2, hit.va, hit.pa, 1) == 0);     /* the arena answers now */
         uint32_t n = 0;
         CHECK(hv_trans_cache_find_content(&p2, hit.va, 1, pc, 5, &n) == 0 && n == 5);
@@ -966,7 +966,7 @@ int main(void) {
         HvTransCacheEntry rec;
         CHECK(hv_trans_cache_spill_replay(&pr, a.va, a.pa, 1, 0, pcode, 5, &out, NULL, &rec) == 0);
         CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) == 0);
-        CHECK(pr.promoted == 1 && pr.entries[pr.count - 1].used == 1);
+        CHECK(pr.promoted == 1 && hv_trans_cache_used(&pr, pr.count - 1));
         CHECK(hv_trans_cache_find_key(&pr, a.va, a.pa, 1) >= 0);   /* the arena answers from now on */
         {
             uint32_t n = 0;
@@ -1038,7 +1038,7 @@ int main(void) {
         CHECK(hv_trans_cache_init(&back, 0, 0) == 0);   /* a mapped load: the arena is the file exactly */
         back.fingerprint = 41;
         CHECK(hv_trans_cache_load(&back, tmp_path()) == 0);
-        for (size_t i = 0; i < back.count; i++) back.entries[i].used = (i >= 3);   /* the three oldest go first */
+        for (size_t i = 0; i < back.count; i++) hv_trans_cache_set_used(&back, i, i >= 3);   /* the three oldest go first */
         uint64_t ex_va[16];
         size_t last_ev = back.evicted;
         for (int r = 0; r < 12; r++) {
@@ -1082,14 +1082,14 @@ int main(void) {
         HvTransCacheEntry k2 = { .va = 0x2000, .pa = 0x3000, .flags = 1, .ninsns = 5, .hash = 2 };
         CHECK(hv_trans_cache_add_plan(&keep, &k1, &q) == 0);
         CHECK(hv_trans_cache_add_plan(&keep, &k2, &q) == 0);
-        keep.entries[0].used = 1;   /* the first one came back in that boot */
+        hv_trans_cache_set_used(&keep, 0, 1);   /* the first one came back in that boot */
         CHECK(hv_trans_cache_dump(&keep, tmp_path()) == 0);
         hv_trans_cache_free(&keep);
         CHECK(hv_trans_cache_init(&warm, 4, 1 << 12) == 0);
         warm.fingerprint = 31;
         CHECK(hv_trans_cache_load(&warm, tmp_path()) == 0);
         CHECK(warm.count == 2);
-        CHECK(warm.entries[0].used == 1 && warm.entries[1].used == 0);   /* read back, not zeroed */
+        CHECK(hv_trans_cache_used(&warm, 0) && !hv_trans_cache_used(&warm, 1));   /* read back, not zeroed */
         /* make room: nothing was replayed yet this boot, and the one that came back in the boot that
            wrote the file stays while the one that did not goes */
         warm.capacity = warm.count;   /* the file filled it, as a loaded file does */

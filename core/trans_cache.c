@@ -186,8 +186,14 @@ int hv_trans_cache_init(HvTransCache *c, size_t capacity, size_t arena_capacity)
     }
     if (capacity) {
         c->entries = calloc(capacity, sizeof *c->entries);
-        if (!c->entries) return -1;
+        c->used_bits = calloc((capacity + 63u) / 64u, sizeof *c->used_bits);
+        if (!c->entries || !c->used_bits) {
+            free(c->entries);
+            free(c->used_bits);
+            return -1;
+        }
         c->capacity = capacity;
+        c->used_words = (capacity + 63u) / 64u;
     }
     if (arena_capacity) {
         c->arena = calloc(arena_capacity, 1);
@@ -195,6 +201,7 @@ int hv_trans_cache_init(HvTransCache *c, size_t capacity, size_t arena_capacity)
             free(c->arena);
             free(c->free_map);
             free(c->entries);
+            free(c->used_bits);
             memset(c, 0, sizeof *c);
             return -1;
         }
@@ -218,6 +225,7 @@ void hv_trans_cache_free(HvTransCache *c) {
     pthread_mutex_destroy(&c->lock);
     hv_trans_cache_spill_close(c);
     free(c->entries);
+    free(c->used_bits);
     release_arena(c);
     free(c->index);
     free(c->content);
@@ -230,6 +238,7 @@ void hv_trans_cache_free(HvTransCache *c) {
 void hv_trans_cache_reset(HvTransCache *c) {
     if (!c) return;
     c->count = 0;
+    if (c->used_bits) memset(c->used_bits, 0, c->used_words * sizeof *c->used_bits);
     c->arena_len = 0;
     c->arena_live = 0;
     if (c->free_map) memset(c->free_map, 0, map_words(c) * sizeof *c->free_map);
@@ -274,6 +283,17 @@ static size_t content_slot(const uint32_t *ctable, size_t csize, const HvTransCa
     return (size_t)-1;
 }
 
+void hv_trans_cache_set_used(HvTransCache *c, size_t i, int used) {
+    if (!c || !c->used_bits || (i >> 6) >= c->used_words) return;
+    if (used) c->used_bits[i >> 6] |= UINT64_C(1) << (i & 63);
+    else c->used_bits[i >> 6] &= ~(UINT64_C(1) << (i & 63));
+}
+
+int hv_trans_cache_used(const HvTransCache *c, size_t i) {
+    if (!c || !c->used_bits || (i >> 6) >= c->used_words) return 0;
+    return (int)((c->used_bits[i >> 6] >> (i & 63)) & 1);
+}
+
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
     if (!c || !e) return -1;
     pthread_mutex_lock(&c->lock);
@@ -282,6 +302,7 @@ int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e) {
         c->entries[c->count] = *e;
         c->entries[c->count].plan_off = 0;
         c->entries[c->count].plan_len = 0;
+        hv_trans_cache_set_used(c, c->count, 0);
         c->count++;
         rc = 0;
     }
@@ -503,7 +524,7 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     /* Two passes: what nothing replayed, then (if that was not enough) the oldest replayed plans. */
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < c->count; i++) {
-            if (drop[i] || (pass == 0 && c->entries[i].used)) continue;
+            if (drop[i] || (pass == 0 && hv_trans_cache_used(c, i))) continue;
             if (freed >= target && ndropped >= need_entries) break;
             drop[i] = 1;
             freed += align8(c->entries[i].plan_len);
@@ -535,24 +556,29 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     size_t k = 0;
     /* The entries move down; the plans do not. A dropped plan's bytes become a run of set bits
        (arena_give_locked) that the next plan of that size finds, and every survivor keeps the offset
-       it was written at -- so this loop reads and writes the entry table and touches no plan at all. */
-    for (size_t i = 0; i < c->count; i++) {
-        HvTransCacheEntry x = c->entries[i];
+       it was written at -- so this loop moves the surviving runs of the entry table with memmove and
+       touches no plan at all. The used marks live in their own bitmap, cleared with one memset below,
+       so no surviving entry is read or written just to clear a byte in it. */
+    for (size_t i = 0; i < c->count; ) {
         if (drop[i]) {
+            const HvTransCacheEntry *x = &c->entries[i];
             c->evicted++;
-            if (x.plan_len) {
-                size_t bytes = align8(x.plan_len);
-                arena_give_locked(c, x.plan_off, bytes);
+            if (x->plan_len) {
+                size_t bytes = align8(x->plan_len);
+                arena_give_locked(c, x->plan_off, bytes);
                 c->arena_live = c->arena_live > bytes ? c->arena_live - bytes : 0;
             }
+            i++;
             continue;
         }
-        /* The mark is good for one turn-over: what came back since the last one is kept by this
-           one, and asked for again is kept by the next (see the comment above the function). */
-        x.used = 0;
-        c->entries[k++] = x;
+        size_t run = i + 1;
+        while (run < c->count && !drop[run]) run++;
+        if (k != i) memmove(&c->entries[k], &c->entries[i], (run - i) * sizeof *c->entries);
+        k += run - i;
+        i = run;
     }
     c->count = k;
+    if (c->used_bits) memset(c->used_bits, 0, c->used_words * sizeof *c->used_bits);
     uint64_t t_free = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     free(drop);
     free(c->index);
@@ -657,7 +683,7 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
     HvTransCacheEntry x = *e;
     x.plan_off = (uint32_t)at;
     x.plan_len = (uint32_t)need;
-    x.used = (uint8_t)(used != 0);
+    hv_trans_cache_set_used(c, c->count, used != 0);
     c->entries[c->count++] = x;
     /* The lookup index has to know about it: replay asks on every block the JIT wants a miss for,
        and once a boot records a few thousand plans the linear walk it falls back to costs more than
@@ -1500,9 +1526,9 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
                                         .idx = (uint32_t)i, .off = 0 };
         if (!e->plan_len) file_off[i] = e->plan_off;
         /* A replay marks an entry `used` under the lock while the dump streams: it is the one entry
-           byte that changes, so it is the one byte copied here, under the lock. Everything else the
-           file reads is still until `saving` is cleared. */
-        used[i] = e->used;
+           state that changes, so it is copied here, under the lock. Everything else the file reads
+           is still until `saving` is cleared. */
+        used[i] = (unsigned char)hv_trans_cache_used(c, i);
     }
     c->saving = 1;
     pthread_mutex_unlock(&c->lock);
@@ -1659,7 +1685,15 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         if (cap < (size_t)count) cap = (size_t)count;
         n.entries = calloc(cap, sizeof *n.entries);
         if (!n.entries) { ok = 0; if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY; }
-        else n.capacity = cap;
+        else {
+            n.capacity = cap;
+            n.used_words = (cap + 63u) / 64u;
+            n.used_bits = calloc(n.used_words, sizeof *n.used_bits);
+            if (!n.used_bits) {
+                ok = 0;
+                if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY;
+            }
+        }
         if (ok && fseek(f, (long)FILE_HEADER, SEEK_SET) != 0) {
             ok = 0;
             if (refused) *refused = HV_TRANS_CACHE_LOAD_OPEN;
@@ -1680,7 +1714,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         e->plan_off = get_u32(rec + 28);
         e->plan_len = get_u32(rec + 32);
         e->ninsns = rec[36];
-        e->used = (uint8_t)(rec[37] & 1u);   /* what came back in the boot that wrote the file */
+        hv_trans_cache_set_used(&n, i, rec[37] & 1u); /* what came back in the boot that wrote the file */
         e->anchor = get_u64(rec + 40);
         if (e->plan_len == 0) continue;
         if (e->plan_len > HV_TRANS_CACHE_MAX_PLAN || (size_t)e->plan_off + e->plan_len > arena_len) {
@@ -1773,6 +1807,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     }   /* nothing is placed at load time: the index is all */
     if (!ok) {
         free(n.entries);
+        free(n.used_bits);
         if (n.map_base) munmap(n.map_base, n.map_len);
         else free(n.arena);
         free(n.index);
@@ -1785,6 +1820,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     /* Commit into c, keeping its lock and its recording flag: those belong to this run, not to the
        file that was just read. */
     free(c->entries);
+    free(c->used_bits);
     release_arena(c);
     free(c->index);
     free(c->content);
@@ -1796,6 +1832,8 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     c->map_cursor = 0;
     c->entries = n.entries;
     c->capacity = n.capacity;
+    c->used_bits = n.used_bits;
+    c->used_words = n.used_words;
     c->count = n.count;
     c->arena = n.arena;
     c->arena_capacity = n.arena_capacity;

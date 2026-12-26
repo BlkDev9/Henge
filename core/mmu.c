@@ -666,6 +666,43 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
 }
 
+/* A TTBR1 table change with TCR.A1 clear changes only the kernel half's translations. The kernel's
+   entries, walks and branch targets go; every process's TTBR0 entries, walks and cached targets stay.
+   macOS 27's first boot second rewrote TTBR1 ~14K times a second, each full flush discarding all of
+   that state too. */
+static int entry_page_tag(const HvTlbEntry *e, uint64_t *tag) {
+    if (e->read_tag != HV_TLB_INVALID) *tag = e->read_tag + HV_TLB_ADJ;
+    else if (e->exec_tag != HV_TLB_INVALID) *tag = hv_exec_key(e->exec_tag, e->addend);
+    else if (e->write_tag != HV_TLB_INVALID) *tag = e->write_tag + HV_TLB_ADJ;
+    else return 0;
+    return 1;
+}
+
+void hv_tlb_flush_kernel(HvCpu *cpu) {
+    if (cpu->m) hv_cpu_stats(cpu)->tlb_flushes++;
+    wc_drop_all(cpu, 1);
+    hv_ijc_reset(cpu, 1);
+    uint32_t nk = cpu->nkernel_fills;
+    cpu->nkernel_fills = 0;
+    int all = nk > (uint32_t)HV_KERNEL_FILLS;
+    for (uint32_t k = 0; k < nk && !all; k++)
+        if (cpu->kernel_fills[k] >= HV_TLB_SIZE * 4u) all = 1;
+    if (!all) {
+        for (uint32_t k = 0; k < nk; k++) {
+            HvTlbEntry *e = &cpu->tlb[0] + cpu->kernel_fills[k];
+            uint64_t tag;
+            if (entry_page_tag(e, &tag) && (tag >> 55) & 1) memset(e, 0x80, sizeof *e);
+        }
+        return;
+    }
+    for (int t = 0; t < 3; t++)
+        for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
+            HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
+            uint64_t tag;
+            if (entry_page_tag(e, &tag) && (tag >> 55) & 1) memset(e, 0x80, sizeof *e);
+        }
+}
+
 /* A TLBI by ASID (ASIDE1, hv_tlbi_apply): every walk of the space that ASID names goes, whether
    or not that space is the one running -- another process's tables were freed, and the ASID will be
    given to the next one. Which space it is: the base it was last switched in under (asid_base, from

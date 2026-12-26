@@ -1877,31 +1877,35 @@ struct SessionView: View {
     private var scrollSpeedText: String { String(format: "%.1f×", scrollSpeed) }
     private var networkText: String { "\(framesOut) out · \(framesIn) in" }
 
+    /// The Details page's backdrop: the booted Mac's own frame, blurred by the same 40 the
+    /// status screens' backdrop uses, under two thin materials and the wash. A Metal layer
+    /// drops out of SwiftUI's materials, so the live session behind cannot serve as the blur
+    /// — the frame is captured from the guest framebuffer instead, never the saved home
+    /// preview, and the page is pitch black until the first frame arrives. The top edge draws
+    /// the same stack, so its fade matches the tinted blur behind the page.
+    private var detailsBackground: some View {
+        ZStack {
+            Color.black
+            if let detailsBackdrop {
+                Image(uiImage: detailsBackdrop)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .blur(radius: 40)
+            }
+            Rectangle().fill(.thinMaterial)
+            Rectangle().fill(.thinMaterial)
+            Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
+        }
+    }
+
     private var details: some View {
         NavigationStack {
             ZStack {
-                // The page's backdrop: the booted Mac's own frame, blurred by the same
-                // 40 the status screens' backdrop uses, under two thin materials and the
-                // wash. A Metal layer drops out of SwiftUI's materials, so the live
-                // session behind cannot serve as the blur — the frame is captured from
-                // the guest framebuffer instead, never the saved home preview, and the
-                // page is pitch black until the first frame arrives.
-                ZStack {
-                    Color.black
-                    if let detailsBackdrop {
-                        Image(uiImage: detailsBackdrop)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                            .blur(radius: 40)
-                    }
-                    Rectangle().fill(.thinMaterial)
-                    Rectangle().fill(.thinMaterial)
-                    Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86)
-                }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+                detailsBackground
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 ScrollView {
                 VStack(spacing: 0) {
                     DeskSubtitle("Details", key: "details",
@@ -2086,15 +2090,16 @@ struct SessionView: View {
             }
             .coordinateSpace(name: "page scroll")
             // The page's own top edge and pinned title, above the scrolling content: the
-            // edge is the page's own background fading (a material over the live Mac, so
-            // the same material on the edge), not a black band over it. The Done is the
-            // system's, in the sheet's own bar — and the title pins up on the row that
-            // button floats on, which both copies are told (the edge's copy hangs on the
-            // scroll view's top, lower than the line the page's own copy travels to).
+            // edge is the page's own backdrop fading (the same blurred, washed Mac the page
+            // draws behind it), not a black band over it. The Done is the system's, in the
+            // sheet's own bar — and the title pins up on the row that button floats on,
+            // which both copies are told (the edge's copy hangs on the scroll view's top,
+            // lower than the line the page's own copy travels to).
             .overlay(alignment: .top) {
                 DeskPageEdge(title: "Details", pinned: detailsTitlePinned,
                              tint: Color.black.opacity(colorScheme == .dark ? 0.62 : 0.86),
-                             pinnedTop: Desk.detailsPinTop)
+                             pinnedTop: Desk.detailsPinTop,
+                             backdrop: AnyView(detailsBackground))
             }
             .deskClearBar()
             // The bar's row is not the page's to respect: the content runs under the clear

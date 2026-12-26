@@ -222,9 +222,14 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
         return 0;
     }
     case R(3, 0, 2, 0, 1): { /* TTBR1: rewritten unchanged on context switches; its ASID field only counts with TCR.A1 */
-        uint64_t changed = (cpu->ttbr1_el1 ^ v) & ((cpu->tcr_el1 >> 22) & 1 ? ~0ull : 0x0000ffffffffffffull);
+        int a1 = (int)((cpu->tcr_el1 >> 22) & 1);
+        uint64_t changed = (cpu->ttbr1_el1 ^ v) & (a1 ? ~0ull : 0x0000ffffffffffffull);
         cpu->ttbr1_el1 = v;
-        if (changed) cpu->m->stats.flush_why[3]++, hv_tlb_flush(cpu);
+        if (changed) {
+            cpu->m->stats.flush_why[3]++;
+            if (a1) hv_tlb_flush(cpu); /* the ASID names user spaces too: everything changes */
+            else hv_tlb_flush_kernel(cpu);
+        }
         return 0;
     }
     case R(3, 0, 2, 0, 2):

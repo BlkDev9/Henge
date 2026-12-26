@@ -14,18 +14,22 @@ enum HvHaltReason {
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
    VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
    translated code checks "same page, and the access ends in it" with one
-   subtract, one add and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
+   subtract, an adjustment and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
    must be below 16 KB. (Only an access that crosses into the next page takes
    the slow path.) Invalid tags are HV_TLB_INVALID, which no address minus it
    brings near 0. A write tag may also be HV_TLB_WRITE_CODE: a writable mapping
    whose page has translated code, so every write takes the slow path (the
    inline check reads it as a tag for a page no guest maps); the entry still
-   maps the page, whose read tag is valid, and C paths use that. */
+   maps the page, whose read tag is valid, and C paths use that.
+
+   read_tag and write_tag each sit next to addend so the inline memory path
+   loads a tag and the addend with one LDP: read_tag at 0, addend at 8,
+   write_tag at 16, exec_tag at 24. */
 typedef struct HvTlbEntry {
-    uint64_t read_tag;
-    uint64_t write_tag;
-    uint64_t exec_tag;
-    int64_t addend;
+    uint64_t read_tag;  /*  0 */
+    int64_t addend;     /*  8 */
+    uint64_t write_tag; /* 16 */
+    uint64_t exec_tag;  /* 24 */
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -35,7 +39,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 }
 
 #define HV_TLB_PAGE_BITS 14
-#define HV_TLB_ADJ 15
+#define HV_TLB_ADJ 7 /* 8-byte accesses, the commonest, need no adjustment: bytes - 1 == HV_TLB_ADJ */
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 /* The write tag of a writable mapping whose page has translated code: the page VA is 0x8080808080808000, which
    the inline check's one subtract/shift sees as a different page, so every write takes the slow path. It is
@@ -66,7 +70,7 @@ static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
    cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
    table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
    never a wrong answer. */
-#define HV_WC_BITS 12 /* 4096 sets of 4 ways: 16384 entries, 1 MB per CPU (a warm profile filled 90K/s of 2048-set ones) */
+#define HV_WC_BITS 13 /* 8192 sets of 4 ways: 32768 entries, 2 MB per CPU (the 2026-12-26 27 boot saw 22-44% hit rate and up to 181K/s inserts into a full 4096-set cache) */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
@@ -179,14 +183,15 @@ typedef struct HvCpu {
     uint64_t gic_ptr;        /* 0x5e8 */
     uint64_t gic_cpu_idx;    /* 0x5f0 */
     uint64_t gic_fast_fn;    /* 0x5f8 */
-    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    /* 0x1000: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
+       Table-major unless HV_TLBT=0: the three tables sit at 0, 2 MB and 4 MB, and
+       the base is 4 KB aligned so the translated pointer adds its table offset with
+       one ADD. */
+    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(4096))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -304,7 +309,7 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x600
+#define HV_CPU_TLB         0x1000
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -414,6 +419,9 @@ _Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
+_Static_assert(offsetof(HvTlbEntry, addend) == 8 && offsetof(HvTlbEntry, write_tag) == 16 &&
+               offsetof(HvTlbEntry, exec_tag) == 24, "TLB entry field layout used by translated code");
+_Static_assert(HV_CPU_TLB % 4096 == 0, "TLB base is added to its table offset with one ADD #imm, LSL #12");
 
 /* Why the last block returned to the dispatcher. */
 enum {
