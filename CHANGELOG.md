@@ -6,6 +6,44 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A macOS 27 install keeps the 4 GB its restore system needs
+
+- A macOS 27 install failed at "Writing macOS" 40% (`henge: install step 2 40%`, then
+  `[1] Device 1: ERROR: socketIsClosed sock_receive returned errno 54`, `Could not read data
+  (-256). Aborting.`, `install: restore finished: -11`, and the guest requesting a restart some
+  seconds later). The report followed the change that lowered macOS 27's boot memory floor
+  from 4 GB to 3 GB and then 2 GB (`Device.minimumRAMGB`): `Installer.install` took
+  `max(mac.ramMB, 2048)` for the restore VM, so a Mac configured for 2–3 GB gave the restore
+  system only that much. The restore OS caches the ~15 GB it writes and fills all the memory
+  it is given; in 2 GB macOS 27's larger restore runs out mid-restore and the restore
+  daemon's connection resets, as the log shows. `Device.minimumInstallRAMGB(forOS:)`
+  (`ios/Henge/Hardware.swift`) is 4 GB for macOS 27 and 2 GB for earlier releases, and
+  `Installer.install` gives the restore system at least that much (still capped at 4 GB)
+  while the installed Mac keeps the memory the user chose; the log says what the restore
+  system was given and what the Mac keeps.
+- A failed install now stops the restore machine and waits for it to stop before removing the
+  unfinished Mac's folder (`ios/Henge/Installer.swift`): a restore that failed while the guest
+  was still running left the machine running until the guest restarted by itself, and its disk
+  folder behind. Not compiled or booted here (no Xcode or arm64 device in the sandbox): the
+  check is a macOS 27 install configured for 2 GB, whose log must show the restore system given
+  4096 MB and reach "Restore Finished".
+
+### The starting and couldn't-start screens stand alone, each with its own description
+
+- The session's boot screen ("Mac is starting" / "This Mac couldn't start") is now the only
+  status on screen while it is up (`ios/Henge/SessionView.swift`). The retryable failed boot's
+  small "This Mac could not start" card is gone: its engine message — e.g. the restart-Henge
+  message after a Mac app ran — is now the failed-boot screen's own description
+  (`BootFailure.veilSubtext`), alongside the memory failure's note and the kept-boot restart
+  line, so no card sits over the veil. The stopped Mac's card stands down until the first
+  frame has drawn, letting "This Mac couldn't start" carry a stop before the guest ever drew.
+  The "Mac on external display" note and the floating hints only show once the boot screen has
+  left, and a resume that had to start from cold says why as the starting screen's subtext
+  instead of a banner over it; a start on the external display says its screen will appear
+  there. The pausing card takes the screen exclusively while it is up. The first starts'
+  four-finger reveal hint now waits for the Mac's frames and then shows for its four seconds,
+  instead of expiring hidden behind the starting screen.
+
 ### The final device tree is held and patched as soon as boot_args names it, so macOS 27's tall menu bar survives the second boot
 
 - macOS 27 still drew the regular-height menu bar on a MacBook Air (Mac14,2) second boot

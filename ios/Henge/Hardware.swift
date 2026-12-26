@@ -93,10 +93,24 @@ enum Device {
     /// (`hv_iboot_stage1_patch` in core/machine.c, called by core/dispatch.c before the check's
     /// block is translated), so 2 GB is the floor the app offers again; without the patch
     /// (HV_IBOOT_PATCH=0) 3 GB clears the check.
+    private static func majorVersion(ofOS osName: String?) -> Int? {
+        guard let os = osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression) else { return nil }
+        return Int(os[r].prefix(while: { $0.isNumber }))
+    }
+
     static func minimumRAMGB(forOS osName: String?) -> Int {
-        guard let os = osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression),
-              let major = Int(os[r].prefix(while: { $0.isNumber })), major >= 27 else { return 1 }
+        guard let major = majorVersion(ofOS: osName), major >= 27 else { return 1 }
         return 2
+    }
+
+    /// The memory the restore system that installs a release needs, in GB, whatever memory the
+    /// installed Mac will use afterwards. macOS 27's restore writes the larger image and fills all
+    /// the memory it is given: in the 2–3 GB the Mac itself may now boot with it runs out
+    /// mid-restore (the restore connection resets and the guest restarts), so macOS 27 keeps the
+    /// 4 GB every install got while the boot floor was 4 GB. Earlier releases' restores need 2 GB.
+    static func minimumInstallRAMGB(forOS osName: String?) -> Int {
+        guard let major = majorVersion(ofOS: osName), major >= 27 else { return 2 }
+        return 4
     }
 
     /// What a choice risks on this device, if anything. An install always gets at least 2 GB (Installer.install).

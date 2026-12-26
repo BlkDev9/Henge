@@ -1,22 +1,32 @@
 import LocalAuthentication
 import SwiftUI
 
-/// A boot that failed before it ever drew, and what the user can do about it. `.retry`
-/// keeps the small card the session has always shown; the two dead ends take the
-/// fullscreen veil instead — the memory failure names the room the Mac needs, and a
-/// boot the engine kept names the restart that starts another Mac.
+/// A boot that failed before it ever drew, and what the user can do about it. Every kind
+/// takes the same fullscreen "This Mac couldn't start" screen, each with its own
+/// description: the memory failure names the room the Mac needs, a boot the engine kept
+/// names the restart that starts another Mac, and a boot it released says why in the
+/// engine's own words — no second card over the veil.
 struct BootFailure {
     enum Kind { case memory, needsRestart, retry }
     let kind: Kind
     /// The prepare step's or the engine's own words.
     let message: String
 
-    /// What the veil says under the title. Nil for `.retry`, which stays with the card.
-    var veilSubtext: String? {
+    /// What the failed-boot screen says under its title, exclusive to this failure.
+    var veilSubtext: String {
         switch kind {
-        case .memory: return message
-        case .needsRestart: return "The guest couldn't boot, and only a restart of Henge starts another Mac."
-        case .retry: return nil
+        case .memory:
+            return message.isEmpty
+                ? "There is not room for this Mac's memory: it needs a few GB of free storage."
+                : message
+        case .needsRestart:
+            return message.isEmpty
+                ? "The guest couldn't boot, and only a restart of Henge starts another Mac."
+                : "\(message)\nOnly a restart of Henge starts another Mac."
+        case .retry:
+            return message.isEmpty
+                ? "The guest couldn't boot.\nThe reason is reported in the log."
+                : message
         }
     }
 }
@@ -100,6 +110,10 @@ struct SessionView: View {
     @State private var detailsSettleTask: Task<Void, Never>?
     @State private var controlsHidden = true
     @State private var showRevealHint = false
+    /// The first starts' four-finger hint waits for the boot's own screen to leave, so it
+    /// never draws over "Mac is starting": set when a start begins, shown once the Mac's
+    /// frames arrive.
+    @State private var revealHintAfterBoot = false
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
@@ -229,7 +243,10 @@ struct SessionView: View {
                             stopped: state == 2 || state == 3)
                     .opacity(display.isExternal ? 0 : 1)
                     .overlay {
-                        if display.isExternal && state != 2 {
+                        // The external display's own note stands only once the Mac is up:
+                        // the boot's screen ("Mac is starting" / "This Mac couldn't start")
+                        // takes its place while it is up, never drawn together with it.
+                        if display.isExternal && state != 2 && !bootScreenUp {
                             VStack(spacing: 8) {
                                 Image(systemName: "display").font(.largeTitle)
                                 Text("Mac on external display").font(.headline)
@@ -290,7 +307,9 @@ struct SessionView: View {
                         if layout.fillsPhone {
                             floatingControls(layout)
                         }
-                        hints(insets: insets, width: full.width)
+                        if !bootScreenUp {
+                            hints(insets: insets, width: full.width)
+                        }
                     }
                 }
                 .allowsHitTesting(!veilDanger)
@@ -322,15 +341,6 @@ struct SessionView: View {
                 // and the veil moved with them.
                 stoppedCard(layout)
                     .animation(reduceMotion ? nil : DeskMotion.panel, value: state == 2)
-                // A boot that failed before the engine had a machine at all takes the
-                // fullscreen veil, not the small card: the two dead ends — no room for
-                // the Mac's memory, and a boot the engine kept so only a restart starts
-                // another — say what to do where the Share log lives. A retryable boot
-                // keeps the card.
-                if let failure = bootFailure, failure.kind == .retry {
-                    errorCard(failure.message, layout)
-                        .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
-                }
                 if pausing {
                     pausingCard(full)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
@@ -364,6 +374,7 @@ struct SessionView: View {
                 withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
                     controlsHidden = false
                     showRevealHint = false
+                    revealHintAfterBoot = false
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.controlsRequest)) { note in
@@ -371,6 +382,7 @@ struct SessionView: View {
                     withAnimation(reduceMotion ? nil : DeskMotion.toolsRise) {
                         controlsHidden = false
                         showRevealHint = false
+                        revealHintAfterBoot = false
                     }
                     return
                 }
@@ -587,8 +599,9 @@ struct SessionView: View {
         }
     }
 
-    /// The session's floating notes: the four-finger reveal hint, the resume note and the
-    /// wallpaper tip. One at a time, over the top edge.
+    /// The session's floating notes: the four-finger reveal hint and the wallpaper tip.
+    /// One at a time, over the top edge. (A resume that had to start from cold says so on
+    /// the starting screen itself, `startingSubtext`, never as a second note over it.)
     @ViewBuilder private func hints(insets: EdgeInsets, width: CGFloat) -> some View {
         if showRevealHint {
             Label("Tap with four fingers to show the controls", systemImage: "hand.tap")
@@ -597,17 +610,6 @@ struct SessionView: View {
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .deskGlass(in: Capsule())
                 .position(x: width / 2, y: insets.top + 40)
-                .transition(.opacity)
-                .allowsHitTesting(false)
-        } else if let resumeNote {
-            Label(resumeNote, systemImage: "arrow.clockwise")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: min(width - 40, 520))
-                .padding(.horizontal, 18).padding(.vertical, 12)
-                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .position(x: width / 2, y: insets.top + 56)
                 .transition(.opacity)
                 .allowsHitTesting(false)
         } else if showWallpaperTip {
@@ -629,7 +631,9 @@ struct SessionView: View {
     /// the session the moment it reaches the stopped state, the way a forced shutdown does,
     /// so there is no "Mac shut down" card to dismiss or restart from.
     @ViewBuilder private func stoppedCard(_ layout: Layout) -> some View {
-        if state == 2 && !pausing && !closing {
+        // Before the first frame a stop is a boot that couldn't start: the failed-boot
+        // screen carries it (Share log, Close) instead of the stopped Mac's card.
+        if state == 2 && !pausing && !closing && screenIn {
             StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                            start: { bootAttempt += 1 }, close: close)
                 .frame(width: min(layout.touch.width - 32, 360))
@@ -676,79 +680,83 @@ struct SessionView: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// The boot's own screen is up: "Mac is starting", or "This Mac couldn't start" when
+    /// the boot failed before the first frame. While it is, it stands in place of the
+    /// session's other status views — the external display's note, the floating hints,
+    /// the stopped Mac's card and the old failed-boot card — so one description at a time
+    /// is ever on screen. The pausing card is exclusive in its own right: it takes the
+    /// screen while it is up.
+    private var bootScreenUp: Bool {
+        guard !screenIn, !veilOut, !pausing else { return false }
+        if bootFailure != nil { return true }
+        if bootFailed || state == 2 || state == 3 { return true }
+        return !closing
+    }
+
+    /// The starting screen's description, exclusive to how the Mac is starting: from cold
+    /// it has none, a start after its save could not be picked up says why, and a start
+    /// whose screen is going to an external display says that instead of the external
+    /// display's own note.
+    private var startingSubtext: String? {
+        if let resumeNote { return resumeNote }
+        if display.isExternal { return "Its screen will appear on the external display." }
+        return nil
+    }
+
+    /// The one failed-boot screen: the danger sign over "This Mac couldn't start", the
+    /// description for the failure's use case under it, and Share log and Close together
+    /// in the veil's stack.
+    private func failedVeil(_ subtext: String, screen: CGRect) -> some View {
+        StatusOverlay(danger: true,
+                      title: "This Mac couldn't start",
+                      subtext: subtext,
+                      buttons: { AnyView(
+                        HStack(spacing: 12) {
+                            // The chrome is per button — it sat on the pair's
+                            // HStack once, and the two buttons came out as one
+                            // capsule with their contents adrift inside it.
+                            veilAction(ShareLink(item: HengeLog.logFileURL) {
+                                shareLogLabel
+                            })
+                            // Ends the machine, not just the view: in a wedged
+                            // boot the engine still runs the guest — the plain
+                            // close left it running with no UI over it, holding
+                            // its memory until the app quit. `finish` stops the
+                            // engine, throws the resume save away and closes.
+                            veilAction(Button("Close") { finish() })
+                        }
+                      ) },
+                      contentFrame: screen)
+            .transition(.opacity)
+    }
+
     /// What covers everything while the Mac is not drawing yet: the wheel and "Mac is
     /// starting" while the CPUs work; where the guest died before it ever drew a frame,
-    /// or never got under way at all, the danger sign in the wheel's place over "This mac
+    /// or never got under way at all, the danger sign in the wheel's place over "This Mac
     /// couldn't start". Gone with the screen coming up, when the GPU's frames arrive.
     /// The wash is the window's; the content sits on the guest display (`screen`) and
     /// scales with it, so turning the device or moving or shrinking the picture for the
     /// keyboard keeps the lines the size and place the display is at.
     @ViewBuilder private func bootVeil(_ screen: CGRect) -> some View {
-        if !screenIn && !veilOut {
-            // A stop the engine itself reported is the stopped Mac's card to carry — Start
-            // and Close live there — so the veil stands down while that card shows, the
-            // way it keeps showing the error while the session closes on its own controls
-            // instead of turning back into "Mac is starting" over it. A guest wedged
-            // before it ever drew has no card: the veil is the interface, and its buttons
-            // are the only way out.
-            let cardShows = state == 2 && !pausing && !closing
+        if !screenIn && !veilOut && !pausing {
             if let failure = bootFailure {
                 // A boot that failed before the engine ever had a machine: the veil
-                // carries it, with the description naming what to do — the room the
-                // memory needs, or the restart that starts another Mac.
-                StatusOverlay(danger: true,
-                              title: "This Mac couldn't start",
-                              subtext: failure.veilSubtext,
-                              buttons: { AnyView(
-                                HStack(spacing: 12) {
-                                    // The chrome is per button — it sat on the pair's
-                                    // HStack once, and the two buttons came out as one
-                                    // capsule with their contents adrift inside it.
-                                    veilAction(ShareLink(item: HengeLog.logFileURL) {
-                                        shareLogLabel
-                                    })
-                                    // Ends the machine, not just the view: in a wedged
-                                    // boot the engine still runs the guest — the plain
-                                    // close left it running with no UI over it, holding
-                                    // its memory until the app quit. `finish` stops the
-                                    // engine, throws the resume save away and closes.
-                                    veilAction(Button("Close") { finish() })
-                                }
-                              ) },
-                              contentFrame: screen)
-                    .transition(.opacity)
-            } else if (state == 2 || state == 3 || bootFailed) && !cardShows {
-                // Centred on the screen, like the starting veil: the reason itself stays
-                // with the log the Share log button opens, and the veil only says what
-                // happened. No lift — lifted to clear the stopped card it sat visibly
-                // off-centre.
-                StatusOverlay(danger: true,
-                              title: "This Mac couldn't start",
-                              subtext: "The guest couldn't boot.\nThe reason is reported in the log.",
-                              buttons: { AnyView(
-                                HStack(spacing: 12) {
-                                    // The chrome is per button — it sat on the pair's
-                                    // HStack once, and the two buttons came out as one
-                                    // capsule with their contents adrift inside it.
-                                    veilAction(ShareLink(item: HengeLog.logFileURL) {
-                                        shareLogLabel
-                                    })
-                                    // Ends the machine, not just the view: in a wedged
-                                    // boot the engine still runs the guest — the plain
-                                    // close left it running with no UI over it, holding
-                                    // its memory until the app quit. `finish` stops the
-                                    // engine, throws the resume save away and closes.
-                                    veilAction(Button("Close") { finish() })
-                                }
-                              ) },
-                              contentFrame: screen)
-                    .transition(.opacity)
-            } else if !closing && !cardShows {
-                // Smaller and heavier than the other status lines: the title is the whole
-                // of the veil, and it should read as a statement, not a heading. It takes
-                // no touches — the Mac beneath is listening even while it boots.
+                // carries it, with the description exclusive to the failure — the room
+                // the memory needs, the restart that starts another Mac, or the engine's
+                // own reason.
+                failedVeil(failure.veilSubtext, screen: screen)
+            } else if bootFailed || state == 2 || state == 3 {
+                // The guest died or wedged before it ever drew: the veil carries that
+                // too, in place of the stopped Mac's card, with the reason left to the
+                // log the Share log button opens.
+                failedVeil("The guest couldn't boot.\nThe reason is reported in the log.", screen: screen)
+            } else if !closing {
+                // Smaller and heavier than the other status lines: the title reads as a
+                // statement, not a heading. It takes no touches — the Mac beneath is
+                // listening even while it boots.
                 StatusOverlay(title: "Mac is starting",
                               titleFont: .system(size: 32, weight: .semibold),
+                              subtext: startingSubtext,
                               contentFrame: screen)
                     .scaleEffect(reduceMotion || veilIn ? 1 : 0.98)
                     .opacity(reduceMotion || veilIn ? 1 : 0)
@@ -805,6 +813,7 @@ struct SessionView: View {
         if reduceMotion {
             veilOut = true
             screenIn = true
+            showRevealHintIfDue()
             return
         }
         // Out first, then in: the Mac's screen fades from black under a veil that is
@@ -813,6 +822,17 @@ struct SessionView: View {
         try? await Task.sleep(nanoseconds: 220_000_000)
         guard !Task.isCancelled else { return }
         withAnimation(.easeInOut(duration: 0.5)) { screenIn = true }
+        showRevealHintIfDue()
+    }
+
+    /// The first starts' four-finger hint waits for the boot's screen to leave and then
+    /// shows for its four seconds: drawn during the boot, it sat over "Mac is starting"
+    /// and was gone before the Mac's own screen ever arrived.
+    private func showRevealHintIfDue() {
+        guard revealHintAfterBoot else { return }
+        revealHintAfterBoot = false
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { showRevealHint = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showRevealHint = false }
     }
 
     /// The Mac's login screen, told by the login window's own password process: the guest's
@@ -1789,18 +1809,6 @@ struct SessionView: View {
 
     // MARK: Status
 
-    private func errorCard(_ text: String, _ layout: Layout) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("This Mac could not start").font(.system(size: 17, weight: .semibold))
-            Text(text).font(.system(size: 14)).foregroundStyle(Desk.dim)
-            Button("Close") { close() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
-        }
-        .padding(18)
-        .frame(width: min(layout.touch.width, 390) - 32, alignment: .leading)
-        .background(Desk.raised, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .position(x: (layout.fillsPhone ? layout.touch.midX : layout.pad.midX), y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
-    }
-
     private var phase: String {
         switch state {
         case 0: return bootFailure == nil ? "Starting…" : "Not started"
@@ -2144,13 +2152,15 @@ struct SessionView: View {
         framesIn = 0
         zoomed = false
         // A guest starts with the controls out of the way; the first few starts say how
-        // to bring them back, the way hiding them does.
+        // to bring them back, the way hiding them does. The hint itself waits for the
+        // boot's screen to leave (watchFrames), so it never draws over "Mac is starting".
         controlsHidden = true
         typing = false
+        showRevealHint = false
+        revealHintAfterBoot = false
         if revealHintsShown < 3 {
             revealHintsShown += 1
-            showRevealHint = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showRevealHint = false }
+            revealHintAfterBoot = true
         }
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
@@ -2259,8 +2269,9 @@ struct SessionView: View {
             henge_vm_set_sound_device(bootSound ? 1 : 0)
             rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
             if rc == 0, let notResumed {
+                /* The starting screen's own description (`startingSubtext`): it stays as
+                   long as that screen does, and the next start clears it in `run`. */
                 resumeNote = "This Mac could not pick up where it was paused, so it is starting up. \(notResumed)"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { resumeNote = nil }
             }
         }
         if rc != 0 {
