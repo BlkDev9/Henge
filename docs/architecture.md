@@ -199,8 +199,11 @@ the finished tree for that (the panic
 those days' boots died of later turned out to be the walk cache answering before the tables
 were built, not the growth — `76ed1f5` had taken the insert out whole while the panic had no
 name). A copy may still grow only 64 bytes, for a longer serial alone; the finished tree may
-use up to 320 bytes of the zero padding after its published length, and `patch_final`
-republishes its length in `boot_args` after a grow. All of it goes in only with the Mac's
+grow into the zero run from its real end (up to 368 bytes: the seven keys and the root's
+rom), and `patch_final` republishes its length in `boot_args` after a grow. `boot_args` is
+read at every poll tick and the scan pass runs in short slices, so the final tree is held and
+patched while iBoot is still finalizing it, before the kernel copies it. All of it goes in
+only with the Mac's
 display identity switch on (in the app's machine settings, on by default;
 `HvVmConfig.omit_display_identity` / `hv_dt_fixup_set_display_identity()`). Resolution, the
 selected mode and the display page are untouched.

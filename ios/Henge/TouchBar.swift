@@ -318,9 +318,12 @@ struct TouchBarStrip: View {
                 Image(uiImage: strip.image)
                     .resizable()
                     .interpolation(.high)
-                    // A new frame swaps the picture in place: no transition is ever applied
-                    // to it, even when it lands while the session's chrome is animating.
-                    .transaction { $0.animation = nil }
+                    // A new frame swaps the picture in place — no fade, no motion —
+                    // without silencing the slide the whole popup takes as it rises:
+                    // the no-animation transaction used to sit on the image and cut
+                    // the image out of the popup's own transition, so the background
+                    // slid up while the picture stayed at its place.
+                    .animation(nil, value: strip.image)
                     .frame(width: width, height: glass)
                     .contentShape(Rectangle())
                     .gesture(

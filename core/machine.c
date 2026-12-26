@@ -1276,6 +1276,27 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
     return 0;
 }
 
+int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
+    /* The image's linked base is 0x7006c000: the vector/BSS area below it is the
+       firmware's own, and the file's offsets are from that base. The check reads
+       VMAppleCfg.ram_size (0x400020), computes ram_size - 0xA00000, and asserts it
+       is at least 2 GB, so 2048 MB fails by the 10 MB reserve. The branch sits in
+       the block after the call at image+0xedb8; replacing cbz x8 with nop lets the
+       function go on with the memory it has. */
+    const uint64_t linked = 0x7006c000ull;
+    if (!ram || ram_base != 0x70000000ull || ram_size >= 0x80a00000ull || ram_size < 0x7ae00ull) return 0;
+    if (memcmp(ram + (linked - ram_base) + 0x280, "iBootStage1 for vma2", 20) != 0) return 0;
+    /* The check's bytes below are its signature; any mBoot-20457 build whose check still sits there is patched. */
+    if (memcmp(ram + (linked - ram_base) + 0x300, "mBoot-20457.", 12) != 0) return 0;
+    uint8_t *at = ram + (linked - ram_base) + 0xedbc;
+    static const uint8_t expect[8] = { 0x08, 0xfc, 0x5f, 0xd3, /* lsr x8, x0, #31 */
+                                       0xa8, 0x06, 0x00, 0xb4 }; /* cbz x8, panic 497 */
+    if (memcmp(at, expect, sizeof expect) != 0) return 0;
+    uint32_t nop = 0xd503201f;
+    memcpy(at + 4, &nop, sizeof nop);
+    return 1;
+}
+
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
@@ -1624,6 +1645,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->ijc_pages, 0, sizeof p->ijc_pages);
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
     memset(p->jc, 0, sizeof p->jc);
+    p->low_el1 = 0;
     p->walk_depth = 0; /* no walk is open across a reset (walk_seq itself is left, as the tests expect) */
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;

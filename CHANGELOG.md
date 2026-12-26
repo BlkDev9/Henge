@@ -13,6 +13,210 @@ Every change keeps its original author in the git history.
   (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Machines.swift`, `ios/Henge/InstantResume.swift`,
   `docs/architecture.md`).
 
+### A macOS 27 install keeps the 4 GB its restore system needs
+
+- A macOS 27 install failed at "Writing macOS" 40% (`henge: install step 2 40%`, then
+  `[1] Device 1: ERROR: socketIsClosed sock_receive returned errno 54`, `Could not read data
+  (-256). Aborting.`, `install: restore finished: -11`, and the guest requesting a restart some
+  seconds later). The report followed the change that lowered macOS 27's boot memory floor
+  from 4 GB to 3 GB and then 2 GB (`Device.minimumRAMGB`): `Installer.install` took
+  `max(mac.ramMB, 2048)` for the restore VM, so a Mac configured for 2–3 GB gave the restore
+  system only that much. The restore OS caches the ~15 GB it writes and fills all the memory
+  it is given; in 2 GB macOS 27's larger restore runs out mid-restore and the restore
+  daemon's connection resets, as the log shows. `Device.minimumInstallRAMGB(forOS:)`
+  (`ios/Henge/Hardware.swift`) is 4 GB for macOS 27 and 2 GB for earlier releases, and
+  `Installer.install` gives the restore system at least that much (still capped at 4 GB)
+  while the installed Mac keeps the memory the user chose; the log says what the restore
+  system was given and what the Mac keeps.
+- A failed install now stops the restore machine and waits for it to stop before removing the
+  unfinished Mac's folder (`ios/Henge/Installer.swift`): a restore that failed while the guest
+  was still running left the machine running until the guest restarted by itself, and its disk
+  folder behind. Not compiled or booted here (no Xcode or arm64 device in the sandbox): the
+  check is a macOS 27 install configured for 2 GB, whose log must show the restore system given
+  4096 MB and reach "Restore Finished".
+
+### The starting and couldn't-start screens stand alone, each with its own description
+
+- The session's boot screen ("Mac is starting" / "This Mac couldn't start") is now the only
+  status on screen while it is up (`ios/Henge/SessionView.swift`). The retryable failed boot's
+  small "This Mac could not start" card is gone: its engine message — e.g. the restart-Henge
+  message after a Mac app ran — is now the failed-boot screen's own description
+  (`BootFailure.veilSubtext`), alongside the memory failure's note and the kept-boot restart
+  line, so no card sits over the veil. The stopped Mac's card stands down until the first
+  frame has drawn, letting "This Mac couldn't start" carry a stop before the guest ever drew.
+  The "Mac on external display" note and the floating hints only show once the boot screen has
+  left, and a resume that had to start from cold says why as the starting screen's subtext
+  instead of a banner over it; a start on the external display says its screen will appear
+  there. The pausing card takes the screen exclusively while it is up. The first starts'
+  four-finger reveal hint now waits for the Mac's frames and then shows for its four seconds,
+  instead of expiring hidden behind the starting screen.
+
+### The final device tree is held and patched as soon as boot_args names it, so macOS 27's tall menu bar survives the second boot
+
+- macOS 27 still drew the regular-height menu bar on a MacBook Air (Mac14,2) second boot
+  (`0.3.5 (101) 3f0f81604c85`, host iPad16,3): the log showed `/product gains
+  partially-occluded-display` and `device tree (final) at RAM +34e0000: rewrote 1 string`
+  only after `pvg-metal` and `aes2` lines, so the kernel had already copied the tree into
+  its registry with `artwork-device-subtype = 0` and no occlusion key. `find_boot_args_tree`
+  ran only at the end of a whole-RAM scan pass, and that pass (page scan of every 4 KB of a
+  multi-gigabyte guest, then whole-RAM string searches) held the scan thread for hundreds of
+  milliseconds to seconds; iBoot writes boot_args while it still finalizes the tree and the
+  kernel takes the tree within milliseconds, so the hold landed too late (`host/dt_fixup.c`).
+  The poll now reads `boot_args` at every tick and patches the held tree immediately, and
+  the scan pass is a resumable state machine that yields after at most 4 ms per poll (the
+  page scan, 16-byte scan and the two anchors each keep their cursor); a small buffer, as in
+  the tests, still completes a whole pass in one poll. `boot_args` diagnostic lines now
+  print once per copy and length instead of repeating on every poll.
+- The grow slack `patch_final` allows is now the zero run from the tree's real end
+  (`walked`), not from the larger of it and the length `boot_args` publishes: iBoot's
+  published length can sit past the tree's own end (page padding or its finalize writes),
+  and counting from the published length either missed the zero gap or treated non-zero
+  bytes as room and overwrote them. The cap stays 368 bytes (the seven display keys and the
+  root's 44-byte rom).
+- `tests/test_dt_fixup.c`: a boot_args-named ADT gains all three of Mac14,2's keys in the
+  same poll that holds it and has its length republished; a non-zero byte inside the
+  published padding stops the growth and is left untouched. `test_dt_fixup` (gcc, Linux
+  sandbox) and `test_platform` pass. Not built on the build Mac or booted in a guest: the
+  next macOS 27 boot log should show `boot_args at RAM ...` and `/product gains
+  partially-occluded-display` before the kernel's lines, and the tall menu bar for
+  Mac14,2.
+
+### The branch cache and fast resume know EL1 runs at low addresses in iBoot
+
+- macOS 27's mBoot-20457 iBootStage2 showed `blocks 4.23M/s` in its first second with only 18,643 blocks
+  held and 12,951 translations/s, while 59,482 synchronous exceptions/s were taken: nearly every branch
+  and exception was going back through the dispatcher. `fast_resume`, `hv_ijc_resolve`, the dispatcher's
+  branch-cache fill and its fill condition all took `(va >> 55) & 1` for the EL and required it to equal
+  the block's EL1 flag. That holds for xnu (EL1 high VAs, EL0 low VAs), but iBootStage1/2 run EL1 at
+  `0x7006c000`, whose bit 55 is clear like a user VA's: `hv_ijc_resolve` refused every low-VA EL1 target
+  with an EL mismatch, no low-VA EL1 block was ever put in the indirect-branch cache, and every
+  SVC/ERET, indirect branch and return-table miss went through the dispatcher (4.23M entries/s against
+  18K blocks).
+- The EL now comes only from the block flags: `fast_resume`, `hv_ijc_resolve` and the dispatcher's fill
+  no longer compare bit 55. So low-VA EL1 targets are filled, resolved and fast-resumed like any other.
+  To keep drops correct for the kernel half on low VAs, `hv_ijc_fill` records low-VA EL1 pages in
+  `ijc_pages[1]` and arms `HvPerCpu.low_el1` (`core/machine.h`, reset in `hv_cpu_reset_index`);
+  `hv_ijc_drop_va`, `hv_ijc_drop_code_page` and `hv_ijc_drop_range` clear that half too for a low-VA
+  page or range (the range helper starts the kernel half over past 4096 pages), and `hv_ijc_switch`
+  gives the kernel half a new salt once when a TTBR0 switch happens while low-VA EL1 targets are cached.
+- `tests/test_mmu.c` adds low-VA EL1 branch-cache fill, TLBI-by-VA, range, code-change and resolve checks
+  (`hv_ijc_resolve` returns the block and fills the EL1 table under `ijc_salt[1]`). Verified with the
+  sandbox's gcc: `core/mmu.c` compiles and a standalone harness of the same calls passes 0 failures;
+  `tests/test_mmu.c` compiles there too, but was not built or run on a Mac and not booted in a guest: the
+  next macOS 27 boot's `stats` line should show the dispatcher entries collapse and `ijc fills` rise.
+
+### Settings' numbers roll only once their page has landed
+
+- The Settings tab's rows (JIT status, code region, memory limit and free memory) rolled
+  their number swap while the page was still arriving: the tab page is kept mounted, so
+  its figures refresh as `pageOn` switches and the arrival spring starts, and the roll
+  played under the scale and fade. The root now tracks whether the shown page's arrival
+  spring (`DeskMotion.arrive`, 0.42 s) has landed — set just past it at 0.45 s, the same
+  wait the Details page uses — and passes that to `SettingsView`, whose rows take it as
+  `rolls` (`ios/Henge/HengeApp.swift`, `ios/Henge/SettingsView.swift`).
+- The Mac settings page's memory and CPU figures do the same: they stay on an identity
+  content transition until 0.45 s after the page appears, past the navigation push
+  (`ios/Henge/MacSettingsView.swift`).
+
+### The Touch Bar rises with its picture, and the controls no longer fade as they slide
+
+- The Touch Bar's strip picture carried a no-animation transaction that silenced its part
+  of the popup's bring-up transition: the black popup slid up from below the screen while
+  the picture stayed at its rest place above it. The transaction is now scoped to the image
+  value (`animation(nil, value:)`), so a new frame still swaps in place without motion and
+  the picture slides with the popup it sits in (`ios/Henge/TouchBar.swift`). Both curves
+  also lose the opacity they were combined with, so the popup only slides — Reduce Motion
+  still fades (`ios/Henge/SessionView.swift`).
+- The overlay controls drop their fade on the same bring-up slide: the floating pill in
+  landscape no longer fades out, and hides by travelling wholly above the window's top
+  edge instead; the phone portrait pill's move transition no longer combines with opacity
+  (`ios/Henge/SessionView.swift`).
+
+### Precise password typing waits for the Mac to take each key, so no character is dropped
+
+- The login password's `Keys.typePrecisely` (`ios/Henge/Input.swift`) sent each key on fixed
+  sleeps and skipped a character whenever the engine was not in state 1 for more than 5 s; a
+  busy login screen could also let a press and its release sit in the keyboard's queue and
+  reach the guest as one burst. It now queues each key through `henge_vm_key_precise` (which
+  returns 0 while the Mac is paused, so the key is waited on and retried instead of dropped),
+  waits for the guest's HID driver to fetch the report (`henge_vm_key_pending`), and times the
+  hold (30 ms) and gap (55 ms, with 20 ms around Shift) from the guest taking it. A character
+  the engine never takes ends the typing instead of being skipped, and cancellation returns at
+  once.
+- The engine reports keyboard reports the guest has not fetched (`hv_xhci_key_pending` in
+  `devices/xhci.c`, `hv_vm_key_pending` in `host/vm.c`, bridged as `henge_vm_key_precise` and
+  `henge_vm_key_pending` in `ios/Henge/Native/henge-vm.c` and `henge-vm.h`).
+
+### macOS 27's minimum guest memory drops to 2 GB, with the iBootStage1 RAM assert patched
+
+- macOS 27.2's iBootStage1 (mBoot-20457, `Firmware/all_flash/LLB.vma2.RELEASE.im4p` in the
+  restore IPSW) is linked at 0x7006c000. Its check reads `VMAppleCfg.ram_size` (0x400020), computes
+  `ram_size - 0xA00000` (a 10 MB reserve) and asserts the result is at least 2 GB before the
+  banner: a 2048 MB guest has 2038 MB "usable", takes the `cbz` at 0x7007adc0 (image offset
+  0xedc0) and panics at `iBoot Panic: : b52410ccdddf740:497`. A 4 GB guest passes, a 3 GB guest
+  passes, and a 2 GB guest now passes when the engine replaces that `cbz` with a `nop`
+  (`hv_iboot_stage1_patch` in `core/machine.c`, called from `core/dispatch.c` just before the
+  block at 0x7007adbc is translated so placement sees the patched bytes). The patch verifies the
+  iBootStage1 banner, the mBoot-20457 build prefix (the exact `lsr x8, x0, #31` / `cbz x8` bytes
+  remain the signature, so any build of that series whose check is unchanged is patched) and that
+  pair, applies only when guest RAM is under 2 GB + 10 MB, logs once
+  (`hengevm: iBootStage1: patched the 2 GB usable-RAM check`), and is off with
+  `HV_IBOOT_PATCH=0`. A 2 GB guest may still be slow in macOS; tests cover the 2 GB patch, the
+  second call leaving it alone, 3 GB untouched, another mBoot-20457 build and another build
+  untouched (`tests/test_mmu.c`).
+- `Device.minimumRAMGB(forOS:)` returns 2 GB for macOS 27 (`ios/Henge/Hardware.swift`), so a 2 GB
+  Mac is no longer raised at boot and the Memory stepper and installer allow 2 GB; messages and
+  `GuestMemory.prepare`/`Installer.start` comments follow. Not compiled here (no Xcode or arm64
+  test run in the sandbox) and not booted in a guest: the next 2 GB macOS 27 boot's log should
+  show the patch line followed by iBootStage1's banner, and a panic there would be a later check
+  to look at.
+
+### The app's spill file now defaults to 512 MB instead of 2 GB
+
+- The Translation cache › Spill size choice in `ios/Henge/EngineTuning.swift` now starts at 512 MB
+  (`defaultValue` "512"), with Off, 256 MB, 1 GB and 2 GB still available; `apply()` writes every
+  choice on every launch, so installs that never picked a different size move to 512 MB while an
+  explicit choice is kept. A smaller ring was reported to cost no throughput, and it saves the
+  mapped directory's footprint (8.4M slots × 16 bytes = 128 MB at 2 GB against 32 MB at 512 MB) and
+  quarters the cold-write budget (256 MB → 64 MB) and flash traffic. The engine's own default
+  (`core/machine.c`) stays 256 MB; `core/trans_cache.c`'s comment and `docs/trans-cache.md` follow
+  the app default. Not compiled here (no Xcode in the sandbox).
+
+### Smaller cache files are mapped, and a snapshot save halves its buffers under pressure
+
+- A translation-cache file smaller than the arena the boot configured is no longer read into a heap
+  arena (`core/trans_cache.c`): its arena pages are mapped `MAP_PRIVATE` over the front of one
+  anonymous reservation of the configured size, and recording appends into the anonymous tail (or a
+  hole a turn-over frees). A start costs no arena-sized read and no dirty footprint for pages never
+  replayed, while the configured arena still has all of its room to record. Empty files still take
+  the lazy zero-filled heap arena. `tests/test_trans_cache.c` loads a one-plan file into a 64 KB
+  arena, checks the mapping and capacity, then records 40 more plans past the file's last mapped page
+  into the anonymous tail and reads both the original and new plans back.
+- Instant Resume's snapshot buffers are now sized from available memory (`host/snapshot.c`): the
+  save path allocates two sets of 8 chunks of output plus stage (about 128 MB) and the restore path
+  two sets of 8 compressed chunks (64 MB). When the app reports less than 1 GB available before
+  jetsam, both paths use a batch of 4 instead, halving the buffers (64 MB save, 32 MB restore) at the
+  cost of compressing and decompressing fewer chunks at once. Snapshot file format and chunking are
+  unchanged.
+- Verified here: `tests/test_trans_cache.c` 0 failures (gcc sandbox clock shim); `host/snapshot.c`
+  was not compiled here (no Apple SDK in the sandbox) and neither change was booted in a guest.
+
+### A translation-cache save no longer copies the live plans
+
+- `hv_trans_cache_dump` streams each plan blob straight from the arena into the `.tmp` file instead
+  of copying every live plan into a second allocation first (`core/trans_cache.c`): earlier a save
+  doubled what the plans cost in `phys_footprint` right when the app was near its memory limit, and
+  the background dump -- when iOS is most likely to kill -- was the moment jetsam took the process.
+  A `saving` flag on `HvTransCache` (`core/trans_cache.h`) keeps recording and promotion off the
+  arena while the blobs are copied; blocks translated during the save simply skip the arena (the
+  JIT still runs them) and recording resumes as soon as the last blob is read, before the flush and
+  rename. The dump keeps only the entry-order and per-entry file-offset arrays (a few bytes per
+  entry) and the entry table keeps its order while blobs stay grouped by guest page and VA.
+- Tests: `tests/test_trans_cache.c` checks that a plan added while `saving` is refused without
+  touching the arena, that a successful dump and a failed dump (missing directory) both clear the
+  flag, and that the streamed file loads back with both entries and plan words intact; 0 failures.
+  Not booted in a guest.
+
 ### Every MacBook's own display identity, with no macOS-version gate
 - The tall menu bar and Dynamic Island still went missing on some MacBook identities, or the
   wrong identity was written for them: `HV_GUEST_OS_MAJOR` gated `/product`'s display keys so

@@ -168,6 +168,9 @@ void hv_xhci_set_native_touch(HvXhci *x, int native);
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+/* Keyboard reports queued for the guest's interrupt IN endpoint that it has not fetched yet:
+   0 once its HID driver has taken every one of them. */
+int hv_xhci_key_pending(HvXhci *x);
 /* Any thread: a Magic Trackpad 2 touch. phase: 0 down, 1 move, 2 up. id: a
    stable 1..15 for this touch; x, y in sensor units (HV_TP_SENSOR_*). Down and up
    report at once; a move only updates the finger, and hv_xhci_touch_frame commits

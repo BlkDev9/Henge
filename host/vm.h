@@ -134,6 +134,8 @@ const char *hv_vm_reason_name(int reason);
 /* Input from the host UI, any thread. Keys are Linux input codes (KEY_A = 30). */
 void hv_vm_key(uint16_t code, int down);
 void hv_vm_key_hid(uint8_t usage, int down); /* HID keyboard usage, which is what iOS reports for a hardware keyboard */
+/* Keyboard reports the guest's HID driver has not fetched yet. */
+int hv_vm_key_pending(void);
 void hv_vm_mouse_move(int dx, int dy);
 void hv_vm_mouse_button(int button, int down); /* 0 left, 1 right, 2 middle */
 void hv_vm_mouse_wheel(int dy);

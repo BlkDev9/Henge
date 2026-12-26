@@ -11,6 +11,13 @@
 
 #include "snapshot.h"
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
+
 #include <compression.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -35,7 +42,7 @@
 #define PAGE 0x4000ull
 #define CHUNK_PAGES 256u
 #define CHUNK_BYTES ((uint64_t)CHUNK_PAGES * PAGE)
-#define BATCH 8 /* chunks compressed at once: 2 x 32 MB of buffers */
+#define BATCH 8 /* most chunks compressed at once: 2 x 8 slots, up to 128 MB of buffers; halved under pressure */
 
 #define TAG(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
@@ -313,16 +320,29 @@ static double mono(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+/* The snapshot's compression buffers are the largest allocation a save makes besides the guest's
+   RAM and the caches: 2 sets x 8 slots x (4 MB out + 4 MB stage) is 128 MB. A background save runs
+   when iOS is watching the footprint most closely, so under low available memory the batch is
+   halved to 64 MB -- fewer chunks are compressed at once, at half the peak. */
+static int snapshot_batch(void) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    size_t avail = os_proc_available_memory();
+    if (avail && avail < ((size_t)1 << 30)) return BATCH / 2;
+#endif
+    return BATCH;
+}
+
 /* Chunks are compressed a batch at a time on every core, the next batch while the last one is written. */
 static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     uint32_t nchunks = (uint32_t)((ram->size + CHUNK_BYTES - 1) / CHUNK_BYTES);
     RamHdr rh = {ram->pa, ram->size, CHUNK_PAGES, nchunks};
     w_raw(w, &(SecHdr){TAG('R', 'A', 'M', ' '), 0, sizeof rh}, sizeof(SecHdr));
     w_raw(w, &rh, sizeof rh);
+    int batch = snapshot_batch();
     Slot set[2][BATCH];
     memset(set, 0, sizeof set);
-    if (slots_alloc(set[0], BATCH, 1) || slots_alloc(set[1], BATCH, 1)) {
-        slots_free(set[0], BATCH), slots_free(set[1], BATCH);
+    if (slots_alloc(set[0], batch, 1) || slots_alloc(set[1], batch, 1)) {
+        slots_free(set[0], batch), slots_free(set[1], batch);
         return w->err = ENOMEM, -1;
     }
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -337,16 +357,16 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
             packed += mono() - t0;
         });
     };
-    uint32_t n0 = nchunks < BATCH ? nchunks : BATCH;
+    uint32_t n0 = nchunks < (uint32_t)batch ? nchunks : (uint32_t)batch;
     if (n0) pack(set[0], 0, n0);
     int cur = 0;
-    for (uint32_t first = 0; first < nchunks && !w->err; first += BATCH, cur ^= 1) {
-        uint32_t n = nchunks - first < BATCH ? nchunks - first : BATCH;
+    for (uint32_t first = 0; first < nchunks && !w->err; first += (uint32_t)batch, cur ^= 1) {
+        uint32_t n = nchunks - first < (uint32_t)batch ? nchunks - first : (uint32_t)batch;
         double t0 = mono();
         dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
         double t1 = mono();
-        uint32_t next = first + BATCH;
-        if (next < nchunks) pack(set[cur ^ 1], next, nchunks - next < BATCH ? nchunks - next : BATCH);
+        uint32_t next = first + (uint32_t)batch;
+        if (next < nchunks) pack(set[cur ^ 1], next, nchunks - next < (uint32_t)batch ? nchunks - next : (uint32_t)batch);
         Slot *sl = set[cur];
         /* The batch's chunks at once, each at its own place in the file: past the page cache a write waits for
            the flash, and one at a time leaves it mostly idle. */
@@ -385,7 +405,7 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     }
     dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
     pack_secs += packed;
-    slots_free(set[0], BATCH), slots_free(set[1], BATCH);
+    slots_free(set[0], batch), slots_free(set[1], batch);
     return w->err ? -1 : 0;
 }
 
@@ -448,10 +468,11 @@ static int load_ram(R *r, HvRam *ram) {
     if (r_section(r, TAG('R', 'A', 'M', ' '), &rh, sizeof rh)) return -1;
     uint32_t nchunks = (uint32_t)((ram->size + CHUNK_BYTES - 1) / CHUNK_BYTES);
     if (rh.pa != ram->pa || rh.size != ram->size || rh.chunk_pages != CHUNK_PAGES || rh.nchunks != nchunks) return r->err = EINVAL, -1;
+    int batch = snapshot_batch();
     Slot set[2][BATCH];
     memset(set, 0, sizeof set);
-    if (slots_alloc(set[0], BATCH, 0) || slots_alloc(set[1], BATCH, 0)) {
-        slots_free(set[0], BATCH), slots_free(set[1], BATCH);
+    if (slots_alloc(set[0], batch, 0) || slots_alloc(set[1], batch, 0)) {
+        slots_free(set[0], batch), slots_free(set[1], batch);
         return r->err = ENOMEM, -1;
     }
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -461,8 +482,8 @@ static int load_ram(R *r, HvRam *ram) {
     uint8_t *base = ram->host;
     uint64_t size = ram->size;
     int cur = 0;
-    for (uint32_t first = 0; first < nchunks && !bad; first += BATCH, cur ^= 1) {
-        uint32_t n = nchunks - first < BATCH ? nchunks - first : BATCH;
+    for (uint32_t first = 0; first < nchunks && !bad; first += (uint32_t)batch, cur ^= 1) {
+        uint32_t n = nchunks - first < (uint32_t)batch ? nchunks - first : (uint32_t)batch;
         Slot *sl = set[cur];
         double t0 = mono();
         for (uint32_t k = 0; k < n; k++) {
@@ -485,7 +506,7 @@ static int load_ram(R *r, HvRam *ram) {
     }
     dispatch_group_wait(unpacking, DISPATCH_TIME_FOREVER);
     unpack_secs += unpacked;
-    slots_free(set[0], BATCH), slots_free(set[1], BATCH);
+    slots_free(set[0], batch), slots_free(set[1], batch);
     if (bad && !r->err) r->err = EINVAL;
     return bad ? -1 : 0;
 }

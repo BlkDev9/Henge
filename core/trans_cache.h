@@ -264,6 +264,11 @@ typedef struct HvTransCache {
     uint64_t promoted;         /* plans the spill handed back and the arena now keeps (diagnostics) */
     uint64_t fingerprint;      /* this run's; a file written with another is refused */
     int recording;             /* append a plan as each block is placed */
+    /* A dump is reading the arena straight into the file: while it is set, recording and promoting
+       leave the arena and its entries alone (a block translated meanwhile simply skips the arena),
+       so a save needs no second copy of the live plans -- on a device that copy was the moment jetsam
+       took the process. Cleared when the blobs have been read out. */
+    int saving;
     size_t evicted;            /* plans dropped to make room for newer ones (diagnostics) */
     /* Which blocks came back: a bitmap over the keys record_plan offers, cleared whenever the arena turns
        over (make_room_locked). hv_trans_cache_hot tells the first sighting of a block from the second. */

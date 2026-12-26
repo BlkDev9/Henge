@@ -25,6 +25,9 @@ struct MacSettingsView: View {
     /// top edge and pinned title are an overlay beside the scroll view, which no
     /// preference reaches, so the page passes the pin down itself.
     @State private var titlePinned = false
+    /// Whether the pushed page has landed: its memory and CPU figures wait for the push
+    /// to finish before they roll, as the Details page's readings do after its arrival.
+    @State private var settled = false
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
 
     var body: some View {
@@ -58,6 +61,13 @@ struct MacSettingsView: View {
         .onAppear {
             guestPassword = GuestPassword.load(for: mac.id) ?? ""
             generated = MachineIdentity.generated(mac)
+        }
+        .task {
+            // The push has landed (and is past the system slide): the figures may roll
+            // only from here, so a reading arriving with the page never rolls under it.
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            settled = true
         }
         .onChange(of: mac.model) { _ in generated = MachineIdentity.generated(mac) }
         .onChange(of: mac.reportHostIdentity) { _ in generated = MachineIdentity.generated(mac) }
@@ -114,8 +124,8 @@ struct MacSettingsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(memoryGBShown) GB").font(.system(size: 26, weight: .bold))
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .animation(reduceMotion ? nil : DeskMotion.glide, value: memoryGBShown)
+                        .contentTransition(reduceMotion || !settled ? .identity : .numericText())
+                        .animation(reduceMotion || !settled ? nil : DeskMotion.glide, value: memoryGBShown)
                     Spacer()
                     Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
@@ -140,8 +150,8 @@ struct MacSettingsView: View {
             DeskHeading("Processors", symbol: "cpu")
             VStack(alignment: .leading, spacing: 12) {
                 Text("\(cpus) CPUs").font(.system(size: 26, weight: .bold))
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                    .animation(reduceMotion ? nil : DeskMotion.glide, value: cpus)
+                    .contentTransition(reduceMotion || !settled ? .identity : .numericText())
+                    .animation(reduceMotion || !settled ? nil : DeskMotion.glide, value: cpus)
                 Stepper("Processors", value: $cpus, in: 1...6)
                     .font(.system(size: 16))
                 Text("Extra CPUs help only work that keeps several cores busy.")

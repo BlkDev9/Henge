@@ -1441,6 +1441,10 @@ void hv_vm_key_hid(uint8_t usage, int down) {
     else hv_xhci_key(board.usb, usage, down);
 }
 
+int hv_vm_key_pending(void) {
+    return board.usb ? hv_xhci_key_pending(board.usb) : 0;
+}
+
 static void move_now(void *ctx) {
     if (atomic_load(&input_stopping)) return;
     int64_t packed = (int64_t)(intptr_t)ctx;

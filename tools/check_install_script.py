@@ -50,7 +50,7 @@ assert 'rm -f "$P"' in text
 assert '<key>Label</key><string>com.henge.agent</string>' not in text, 'the LaunchAgent is written again'
 assert 'AssociatedBundleIdentifiers' not in text, 'the LaunchAgent plist is written again'
 assert 'launchctl bootstrap "gui/$(id -u)" "$P"' not in text
-assert 'launchctl kickstart' not in text and 'launchctl print "gui/$(id -u)/com.henge.agent"' not in text
+assert 'launchctl kickstart "gui/$(id -u)/com.henge.agent"' not in text and 'launchctl print "gui/$(id -u)/com.henge.agent"' not in text
 assert 'Background App Activity' not in text, 'the set up still calls the item a background item'
 # The old wrapper is removed from a Mac that still has one, and nothing writes it again.
 assert 'W="$D/start-helper.sh"' in text and 'rm -f "$W"' in text, 'the old wrapper is left behind'

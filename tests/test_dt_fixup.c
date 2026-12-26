@@ -1390,6 +1390,73 @@ static void test_display_corner(void) {
     if (second) CHECK(le32t(second + 36) == 0);
 }
 
+/* boot_args is read at every poll, not once at the end of a whole-RAM scan pass:
+   when it names the final tree, that tree is held and its /product keys inserted in
+   the same poll. The 0.3.5 (101) second macOS 27 boot found the tree only after the
+   kernel had started (a multi-gigabyte page scan held the thread through the
+   handoff), so the guest read a tree without the keys. */
+static void test_boot_args_holds_and_inserts_at_once(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, tree = 0x30000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    uint64_t virt = 0xfffffe0000000000ull, v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    uint32_t l = (uint32_t)tlen;
+    memcpy(ram + ba + 104, &l, 4);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_poll(); /* one poll: boot_args names the tree and it is patched */
+    const uint8_t *oc = memmem(ram + tree, size - tree, "partially-occluded-display", 26);
+    CHECK(oc != NULL);
+    if (oc) CHECK(le32t(oc + 36) == 1);
+    const uint8_t *sub = memmem(ram + tree, size - tree, "artwork-device-subtype", 23);
+    CHECK(sub != NULL);
+    if (sub) CHECK(le32t(sub + 36) == 1665);
+    const uint8_t *scale = memmem(ram + tree, size - tree, "artwork-scale-factor", 21);
+    CHECK(scale != NULL);
+    if (scale) CHECK(le32t(scale + 36) == 2);
+    uint32_t got = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120)); /* three 40-byte keys inserted; length republished */
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
+/* The grow slack is the zero run from the tree's real end, walked, not from the
+   length boot_args publishes: a non-zero byte inside the published padding stops
+   the growth too, and is not overwritten. */
+static void test_growth_slack_starts_at_the_tree_end(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, tree = 0x30000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    ram[tree + tlen + 4] = 0xaa; /* something lives inside the forty-byte gap */
+    uint64_t virt = 0xfffffe0000000000ull, v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    uint32_t l = (uint32_t)(tlen + 40); /* published past the tree's end */
+    memcpy(ram + ba + 104, &l, 4);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_poll();
+    CHECK(!memmem(ram + tree, size - tree, "partially-occluded-display", 26)); /* only four zero bytes */
+    CHECK(ram[tree + tlen + 4] == 0xaa); /* nothing inside the gap was overwritten */
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -1419,6 +1486,8 @@ int main(void) {
     test_waits_for_iboot_finalize();
     test_final_length_keeps_command_line();
     test_display_corner();
+    test_boot_args_holds_and_inserts_at_once();
+    test_growth_slack_starts_at_the_tree_end();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();

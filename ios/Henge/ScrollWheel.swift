@@ -1,18 +1,19 @@
 import Foundation
 
 /// GameController reports the scroll axes separately. The guest mouse accepts whole wheel notches.
+/// A mouse wheel turns in whole units (one per detent), and a unit is a notch at the default
+/// speed; a trackpad streams fractions of a notch, four units to a notch at the default speed.
+/// Notches are paced to 24 a second per axis so a burst does not flood the guest.
 struct ScrollWheel {
     private struct Axis {
         var remainder = 0.0
-        var lastInput: TimeInterval?
         var nextStep = 0.0
 
         mutating func step(_ delta: Double, at now: TimeInterval) -> Int32 {
             guard delta.isFinite, delta != 0 else { return 0 }
-            if let lastInput, now - lastInput >= 0.1 || delta.sign != remainder.sign {
+            if delta.sign != remainder.sign {
                 remainder = 0
             }
-            lastInput = now
             remainder += delta
             guard abs(remainder) >= 1 else { return 0 }
             guard now >= nextStep else {
@@ -29,8 +30,12 @@ struct ScrollWheel {
     private var horizontal = Axis(), vertical = Axis()
 
     mutating func move(dx: Float, dy: Float, scale: Float, at now: TimeInterval) -> (x: Int32, y: Int32) {
-        // Four units of hardware motion per notch at the default scroll speed.
-        let gain = Double(scale) / 4
-        return (horizontal.step(Double(dx) * gain, at: now), vertical.step(-Double(dy) * gain, at: now))
+        func gained(_ value: Float) -> Double {
+            let raw = Double(value)
+            // A whole unit is a wheel detent; a fraction is trackpad motion.
+            let gain = abs(raw) >= 0.5 ? 1.0 : 0.25
+            return raw * gain * Double(scale)
+        }
+        return (horizontal.step(gained(dx), at: now), vertical.step(-gained(dy), at: now))
     }
 }

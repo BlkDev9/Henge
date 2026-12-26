@@ -443,11 +443,11 @@ final class Installer: NSObject, ObservableObject {
             phase = .failed("Unsupported disk size. Choose 64, 128, 256 or 512 GiB.")
             return
         }
-        // macOS 27's iBootStage1 panics on 2 GB or less, whatever shape the host RAM has.
+        // macOS 27's iBootStage1 asserts usable RAM is at least 2 GB (patched by the engine for 2 GB).
         let leastRAM = Device.minimumRAMGB(forOS: release.name) * 1024
         let chosenRAM = max(ramMB, leastRAM)
         if chosenRAM > ramMB {
-            HengeLog.log("install", "\(release.name) needs more than 2 GB to boot: the Mac is made with \(chosenRAM) MB instead of \(ramMB) MB")
+            HengeLog.log("install", "\(release.name) needs at least 2 GB to boot: the Mac is made with \(chosenRAM) MB instead of \(ramMB) MB")
         }
         phase = .checking
         machineName = name
@@ -477,7 +477,14 @@ final class Installer: NSObject, ObservableObject {
             } catch {
                 HengeLog.log("install", "failed: \(error.localizedDescription)")
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
-                if let made, henge_vm_state() != 1 { try? FileManager.default.removeItem(at: made.directory) }
+                // A failed restore can leave the restore system running; stop it before its folder goes.
+                if let made {
+                    if henge_vm_state() == 1 { henge_vm_stop() }
+                    for _ in 0..<50 where henge_vm_state() == 1 || henge_vm_state() == 3 {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    if henge_vm_state() != 1 && henge_vm_state() != 3 { try? FileManager.default.removeItem(at: made.directory) }
+                }
                 phase = .failed(error.localizedDescription)
             }
         }
@@ -580,10 +587,12 @@ final class Installer: NSObject, ObservableObject {
         // The restore needs 2 GB, whatever the Mac is set to use afterwards, and gets at most 4 GB: the restore system
         // caches the ~15 GB it writes, so it fills all the memory it is given, and 10 GB of a 12 GB iPhone's RAM in use
         // (it is outside Henge's footprint, so iOS does not stop it) stalls the whole phone two thirds of the way through.
+        // macOS 27's restore needs 4 GB even when the Mac itself is made with 2 GB (Device.minimumInstallRAMGB).
         var restoring = mac
-        restoring.ramMB = min(max(mac.ramMB, 2048), 4096)
+        restoring.ramMB = min(max(mac.ramMB, Device.minimumInstallRAMGB(forOS: mac.osName) * 1024), 4096)
         let ram = GuestMemory.prepare(restoring)
         guard ram >= 2048 else { throw message("Installing needs a few more GB of free storage for the Mac's memory.") }
+        HengeLog.log("install", "\(mac.name): restore system given \(ram) MB RAM (the Mac keeps \(mac.ramMB) MB)")
         setenv("HV_WRITE_CACHE", "0", 1) // the ~15 GB the restore writes goes straight to storage (host/disk.c); this process runs no other Mac
         EngineTuning.apply()
         EngineTuning.setTransCache(for: mac.id) // the install boot's translations warm this Mac's own cache

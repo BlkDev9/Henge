@@ -85,6 +85,11 @@ struct RootView: View {
     @State private var pageOn = Tab.macs
     @State private var pageLeaving = false
     @State private var pageSwitch: Task<Void, Never>?
+    /// Whether the page on screen has landed: false while the tab switch's fade and
+    /// arrival spring are still running, so a page's numeric readings (the Settings
+    /// rows, as the Details page's own) only roll once the page has settled.
+    @State private var pageSettled = true
+    @State private var pageSettle: Task<Void, Never>?
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top
     /// and scrolls up to its title.
     @State private var popToRoot: [Tab: Int] = [:]
@@ -355,7 +360,9 @@ struct RootView: View {
                           pushed: pushedBinding(.macs),
                           safeTop: windowTopInset), .macs)
             page(InstallView(active: tab == .install, popToken: popToRoot[.install] ?? 0), .install)
-            page(SettingsView(active: tab == .settings, popToken: popToRoot[.settings] ?? 0,
+            page(SettingsView(active: tab == .settings,
+                              settled: pageOn == .settings && !pageLeaving && pageSettled,
+                              popToken: popToRoot[.settings] ?? 0,
                               pushed: pushedBinding(.settings)), .settings)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -670,12 +677,16 @@ struct RootView: View {
     private func switchPage(to new: Tab) {
         pageSwitch?.cancel()
         pageSwitch = nil
+        pageSettle?.cancel()
+        pageSettle = nil
         guard new != pageOn else {
             if pageLeaving {
+                pageSettled = reduceMotion
                 withAnimation(reduceMotion ? nil : DeskMotion.arrive) {
                     pageLeaving = false
                     titleOpacity = 1
                 }
+                if !reduceMotion { settlePage() }
             }
             return
         }
@@ -684,12 +695,14 @@ struct RootView: View {
             pageOn = new
             pageLeaving = false
             titleOpacity = 1
+            pageSettled = true
             // The arriving page re-lays out at its top (the settle's frame change), so its
             // title stands at rest: reading the page's old offset here pinned the title for a
             // moment and then bounced it back to idle as the view reset.
             titlePinned = false
             return
         }
+        pageSettled = false
         withAnimation(DeskMotion.dismiss) {
             pageLeaving = true
             titleOpacity = 0
@@ -712,6 +725,19 @@ struct RootView: View {
                 pageLeaving = false
                 titleOpacity = 1
             }
+            settlePage()
+        }
+    }
+
+    /// The page has started its arrival spring (`DeskMotion.arrive`, 0.42 s): mark it
+    /// settled just past the spring, the same 0.45 s the Details page waits, so a value
+    /// that changes as the page comes up never rolls under the bring-up animation.
+    private func settlePage() {
+        pageSettle?.cancel()
+        pageSettle = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            pageSettled = true
         }
     }
 

@@ -172,16 +172,18 @@ the replay path reads first.
 
 ## Reading it
 
-A load maps the file (`MAP_PRIVATE`) instead of reading it, when the file is at least as long as the
-arena `HV_TRANS_CACHE_MB` asks for. The plans are then a view of the file's own pages: a start costs
-no arena-sized read and no arena-sized heap, and a plan is faulted in when it is first replayed.
-Making room writes into that mapping, so a page it compacts is copied once and the rest stay the
-file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 1.5 GB
-arena a boot asks for -- is read into that arena instead, because a small file must not cap what the
-boot can record; its plans are in the heap, where recording appends to them and a turn-over only
-moves them. A loaded cache gets entry headroom (an eighth more, plus 256, and never less than the
-entry capacity the boot configured for its arena) so that recording does not start by evicting or
-stop at the file's size while the configured arena still has room.
+A load maps the file's plans (`MAP_PRIVATE`) instead of copying them into a heap arena. When the file
+is at least as long as the arena `HV_TRANS_CACHE_MB` asks for, the whole arena is the file's mapping
+and the configured capacity is the file's length. When it is shorter, the file's arena pages are
+mapped over the front of one anonymous reservation of the configured size: the plans are a view of
+the file's own pages and recording grows into the anonymous tail (or a hole a turn-over frees) up to
+the configured capacity. A start costs no arena-sized read and no arena-sized heap; a plan is faulted
+in when it is first replayed, and a page written (recording, or a turn-over reusing a dropped plan's
+bytes) is copied once and stays private to this boot. An empty file has no arena pages to map and
+takes the lazy zero-filled heap arena instead. A loaded cache gets entry headroom (an eighth more,
+plus 256, and never less than the entry capacity the boot configured for its arena) so that
+recording does not start by evicting or stop at the file's size while the configured arena still has
+room.
 
 ## Writing it out
 
@@ -194,15 +196,19 @@ written:
 - when the app goes to the background (`henge_vm_trans_cache_save`), because iOS can kill a
   backgrounded app without the engine's own stop path ever running.
 
-The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
-does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done. The copy is of the live plans rather than the whole arena, but while it is live the cache costs
-twice the plans it holds: with an arena of 1.5 GB that is over a gigabyte, on top of
-a boot that is already near the app's memory limit. A boot that dies at a save -- the background save
-is the likeliest moment, since that is when iOS is looking -- comes back with `HV_TRANS_CACHE_MB`
-lower. The blobs are written grouped by guest page and VA rather than in translation order, so the
-plans one page owns are one file page apart when the next load maps them; the entry table keeps its
-own order and each entry's offset follows its blob.
+The dump takes a snapshot of the entry table under the cache's lock, then reads the plan blobs straight
+out of the arena into the file while a `saving` flag keeps recording and promotion off the arena, so
+no second copy of the live plans is made: on a device near the app's memory limit that copy was the
+save's whole cost, and a 1.5 GB arena made the cache cost twice its plans at exactly the moment
+jetsam looks hardest. Blocks translated while a dump runs are simply not recorded in the arena (the
+JIT still runs them); recording resumes as soon as the last blob has been copied, before the file is
+flushed and renamed. The order and offset arrays are the only extra memory a save needs, a few bytes
+per entry rather than the plans themselves. A boot that dies at a save -- the background save is the
+likeliest moment, since that is when iOS is looking -- still comes back with whatever earlier file
+was whole, and `HV_TRANS_CACHE_MB` lower if its cache was too big. The blobs are written grouped by
+guest page and VA rather than in translation order, so the plans one page owns are one file page
+apart when the next load maps them; the entry table keeps its own order and each entry's offset
+follows its blob.
 
 ## Bounds, and what happens when they are reached
 
@@ -287,11 +293,12 @@ of a block the code cache lets go before it is translated a second time; that se
 hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
 turning over is the rate the ring is sized for.
 
-The default was 64 MB; it rides the ring now: an eighth of it, 256 MB of the app's 2 GB one, 64 MB at
-least and 512 at most (`HV_SPILL_COLD_MB` names it exactly). A cold plan written this boot is what the
-next boot finds first — plans are rebased to any boot's slide, so they replay wherever the guest chose
-to put the same bytes — and a boot's cold appends are a small part of what a 2 GB ring holds. The writes
-are bounded by the ring either way: 2.4 GB of them would wrap even this.
+The default was 64 MB; it rides the ring now: an eighth of it, 64 MB of the app's default 512 MB ring
+and 256 MB of a 2 GB one, 64 MB at least and 512 MB at most (`HV_SPILL_COLD_MB` names it exactly). A
+cold plan written this boot is what the next boot finds first — plans are rebased to any boot's slide,
+so they replay wherever the guest chose to put the same bytes — and a boot's cold appends are a small
+part of what a warm ring holds. The writes are bounded by the ring either way: 2.4 GB of them would
+wrap even this.
 
 The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
 making room has run at least once this boot. A boot with no file to start from has nothing worth
@@ -313,7 +320,8 @@ wrong translation.
 ## What making room drops is kept
 
 A plan that the arena cannot hold is appended to
-`<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB` megabytes, 256 by default, `0` turns it off) instead
+`<cache path>.spill` (`HV_TRANS_CACHE_SPILL_MB` megabytes; the app's Spill size choice starts at 512 MB,
+the engine's own default is 256 MB, and `0` turns it off) instead
 of being lost, and a replay that misses the arena asks that file before it decodes anything. The file
 is a mapped ring: a page of header, a directory of 16-byte slots and a region of records. A record is
 the entry's key and hash, its length and the plan blob exactly as the arena holds it; the directory
@@ -394,7 +402,8 @@ The format, the hash, the index, a file from another emitter, a damaged file, ma
 arena is full, a turn-over after a load keeping every plan and the index naming its entry again, the
 file being replaced whole, a mapped load whose plans still read back, plans
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
-(all of it and none of it), the content-addressed lookup in the arena and the spill (now one run per
+(all of it and none of it, including growing past its mapped pages into the anonymous tail), the
+content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
