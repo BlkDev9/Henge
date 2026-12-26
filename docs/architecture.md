@@ -546,20 +546,23 @@ are made either way; a short slot still grows where the slack is all zero.
 The tree's length is
 `boot_args`' `deviceTreeLength`, a 32-bit field
 at +104 (with `CommandLine` at +108); after a grow it is republished there as a
-uint32, every poll while the fixup stands, so a length iBoot wrote from before the
-move is put right again. XNU fixes its own `DTEnd` once, from that length at
-`SecureDTInit` (its first instructions), so the last grow must happen before the
-kernel runs: the dispatcher calls the host's kernel-entry hook
-(`HvMachine.on_kernel_entry` in `core/machine.h`, `hv_dt_fixup_kernel_entry` in
-`host/dt_fixup.c`) on the first high-VA EL1 block, before that block is
-translated or executed. There the final tree is found through `boot_args`,
-patched (the display identity insert, a grown slot, the root's rom) and its length
-republished; after that the tree is frozen (in-place writes only). A tree grown
-after XNU started left nodes past `DTEnd` and panicked in `device_tree.c`
-("Device tree pointer outside of device tree region"), or stalled the 3 GB boot
-in the kernel with no frame; turning the display identity switch off avoided it.
-The scan thread and the kernel-entry hook share a mutex so a poll cannot grow the
-tree while the hook freezes it.
+uint32, every poll while the fixup stands, in every `boot_args` copy that names the
+tree, so a length iBoot wrote from before the move is put right again. A length
+already covering the tree (iBoot's page-rounded value) is left as iBoot wrote it:
+XNU uses it as its DTEnd radius, so the fixup never shrinks it. XNU fixes its own
+`DTEnd` once, from that length at `SecureDTInit` (its first instructions), so the
+last grow must happen before the kernel runs: the dispatcher calls the host's
+kernel-entry hook (`HvMachine.on_kernel_entry` in `core/machine.h`,
+`hv_dt_fixup_kernel_entry` in `host/dt_fixup.c`) on the first high-VA EL1 block,
+before that block is translated or executed. There the final tree is found through
+`boot_args`, patched (the display identity insert, a grown slot, the root's rom) and
+a length it outgrew is republished; the tree is frozen before the scan, so any
+other copy the scan finds is only patched in place, and after that only in-place
+writes are made. A tree grown after XNU started left nodes past `DTEnd` and panicked
+in `device_tree.c` ("Device tree pointer outside of device tree region"), or stalled
+the 3 GB boot in the kernel with no frame; turning the display identity switch off
+avoided it. The scan thread and the kernel-entry hook share a mutex so a poll cannot
+grow the tree while the hook freezes it.
 
 ## Sharing
 

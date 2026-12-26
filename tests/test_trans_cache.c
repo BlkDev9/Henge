@@ -1234,6 +1234,73 @@ int main(void) {
         remove(bf);
     }
 
+    /* A hole beyond the short scan's window is found by the wider look before any turn-over: the
+       table has room and the free bytes are there, so evicting plans would be pure loss. */
+    {
+        HvTransCache w;
+        CHECK(hv_trans_cache_init(&w, 4, 512 * 512) == 0); /* 512 map words: two short windows */
+        w.arena_len = w.arena_capacity;                    /* tail spent */
+        w.arena_live = 0;
+        w.count = 1;
+        w.entries[0] = (HvTransCacheEntry){ .va = 0x1000, .pa = 0x2000, .flags = 1, .ninsns = 5, .hash = 1, .plan_len = 0 };
+        size_t unit = 25000, words = (w.map_units + 63) / 64;
+        CHECK(words == 512);
+        for (size_t k = 0; k < 20; k++) {
+            size_t u = unit + k;
+            w.free_map[u >> 6] |= UINT64_C(1) << (u & 63);
+        }
+        w.free_units = 20;
+        HvTransCachePlan wp = sample_plan();
+        HvTransCacheEntry we = { .va = 0x3000, .pa = 0x4000, .flags = 1, .ninsns = 5, .hash = 2 };
+        CHECK(hv_trans_cache_add_plan(&w, &we, &wp) == 0);
+        CHECK(w.evicted == 0 && w.count == 2 && w.entries[1].plan_off == unit * 8);
+        hv_trans_cache_free(&w);
+    }
+
+    /* The gate also reads the entry table: a warm cache whose entries reach the threshold sends
+       first-seen plans past the arena even while the arena's bytes are below theirs. Plans average
+       less than the 512 bytes an entry is sized for, so the table can fill first. */
+    {
+        HvTransCache gt;
+        CHECK(hv_trans_cache_init(&gt, 10, 1 << 20) == 0);
+        gt.warm = 1;
+        HvTransCacheEntry te = { .va = 0x9000, .pa = 0xa000, .flags = 1, .ninsns = 5, .hash = 0x77 };
+        gt.count = 9; /* 90% of 10 entries: at the gate */
+        CHECK(hv_trans_cache_admit(&gt, te.va, te.pa, te.flags) == 2);
+        CHECK(gt.gate_dropped == 1);
+        gt.count = 8; /* below both thresholds */
+        CHECK(hv_trans_cache_admit(&gt, te.va, te.pa, te.flags) == 0);
+        hv_trans_cache_free(&gt);
+    }
+
+    /* No run for the waiting plan while free bytes exist: making room drops a batch (count/32+1
+       entries), not one plan. Dropping one entry at a time rebuilt the whole entry index on every
+       allocation of a scattered arena. */
+    {
+        HvTransCache bt;
+        CHECK(hv_trans_cache_init(&bt, 256, 128 * 176) == 0); /* 128 slots of 160 B plan + 16 B gap */
+        for (int i = 0; i < 128; i++) {
+            size_t slot = (size_t)((i * 37) % 128); /* entry order is not arena order, as after a turn-over */
+            bt.entries[i] = (HvTransCacheEntry){ .va = 0x10000 + (uint64_t)i * 4, .pa = 0x20000 + (uint64_t)i * 4,
+                                                 .flags = 1, .ninsns = 5, .hash = (uint64_t)i + 1,
+                                                 .plan_off = (uint32_t)(slot * 176), .plan_len = 160 };
+            size_t u0 = slot * 22 + 20; /* the 16-byte gap after the plan */
+            for (size_t k = 0; k < 2; k++) bt.free_map[(u0 + k) >> 6] |= UINT64_C(1) << ((u0 + k) & 63);
+        }
+        bt.count = 128;
+        bt.arena_len = bt.arena_capacity; /* tail spent */
+        bt.arena_live = 128 * 160;
+        bt.free_units = 256; /* 2048 bytes in 16-byte gaps: enough bytes, no run of 400 */
+        static const uint32_t bhot[65] = { 0xd503201f }; /* plan_bytes = 400 */
+        HvTransCachePlan bp = sample_plan();
+        bp.nhot = 65, bp.hot = bhot;
+        HvTransCacheEntry be = { .va = 0x99000, .pa = 0xa9000, .flags = 1, .ninsns = 8, .hash = 0x77 };
+        unsetenv("HV_TRANS_CACHE_PACK");
+        CHECK(hv_trans_cache_add_plan(&bt, &be, &bp) == -1); /* no run of 400 anywhere, even after the drop */
+        CHECK(bt.evicted == 128 / 32 + 1);                  /* the fragmentation branch's batch, not one */
+        hv_trans_cache_free(&bt);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

@@ -625,6 +625,31 @@ int main(void) {
             printf("  FAIL sentinel: cleared code page kept the sentinel (%llx)\n", (unsigned long long)e->write_tag), failures++;
     }
 
+    /* A refill whose page is already in the TLB for this access returns 1 (the helper's job): the
+       inline check did not fail for a missing mapping, so it failed for something a refill cannot
+       change (a misaligned atomic, say), and returning 0 would send the retry back to the same
+       failing check for ever. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x1bull << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t va = 0x320000000ull;
+        map(r, 14, 48, va, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        uint32_t rflags = 1u << 1 | 3u << 3; /* read, table 1, 8 bytes */
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x40, rflags) != 0)
+            printf("  FAIL refill progress: first refill did not fill\n"), failures++;
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x40, rflags) != 1)
+            printf("  FAIL refill progress: refill of an already-mapped page returned 0\n"), failures++;
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x3ffc, rflags) != 1)
+            printf("  FAIL refill progress: page-crossing access returned 0\n"), failures++;
+    }
+
     /* Another CPU's big range TLBI (64 user pages of ASID 5: over the 32 done from here by default). With HV_RANGE_DROP it is done from here in one pass:
        the second CPU's TLB slots and stashed entries in the range go, the rest stay, nothing is queued for it.
        Without, it is queued for that CPU to do (as before) and only happens when it does. */

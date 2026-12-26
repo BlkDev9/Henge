@@ -1494,6 +1494,18 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
         }
         return 1;
     }
+    /* The entry already maps this page for this access: the inline check did not fail for a missing
+       mapping, so it failed for something a refill cannot change (an atomic's alignment, say). Hand
+       it to the helper before walking; returning 0 would send the retry back to the same failing
+       check for ever. */
+    uint64_t have = write ? e->write_tag : e->read_tag;
+    if (have != HV_TLB_INVALID && have != HV_TLB_WRITE_CODE && have + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK)) {
+        if (cpu->m->stats_interval) {
+            hv_cpu_stats(cpu)->refills++;
+            hv_cpu_stats(cpu)->refill_failed++;
+        }
+        return 1;
+    }
     HvWalk w;
     walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
     if (w.fsc) {
@@ -1528,6 +1540,13 @@ int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params) {
     /* As hv_tlb_refill: a store group to a code page never passes the hot check on the sentinel,
        so leave for the plain block without walking. */
     if (write && hv_tlb_write_code_for(e, va)) {
+        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
+        return 1;
+    }
+    /* Already mapped for this access: the hot range check failed for something else, so a retry
+       would fail the same way (as hv_tlb_refill). */
+    uint64_t have = write ? e->write_tag : e->read_tag;
+    if (have != HV_TLB_INVALID && have != HV_TLB_WRITE_CODE && have + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK)) {
         if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
         return 1;
     }

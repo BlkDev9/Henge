@@ -1534,6 +1534,78 @@ static void test_kernel_entry_finalizes_and_freezes(void) {
     free(ram);
 }
 
+/* The length boot_args publishes is XNU's DTEnd radius: a tree grow publishes a longer one in every
+   boot_args copy naming the tree, while an iBoot-published length already covering the tree is left
+   alone (never shrunk to the walked span). And at kernel entry the final tree's inserts happen
+   before the freeze while another tree copy the scan finds is only patched in place. */
+static void put_boot_args_test(uint8_t *ram, uint64_t ba, uint64_t size, uint64_t virt, uint64_t tree, uint32_t len) {
+    uint64_t v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    memcpy(ram + ba + 104, &len, 4);
+}
+static void test_final_length_and_kernel_entry_copies(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, ba2 = 0x20000, tree = 0x30000, copy = 0x40000;
+    uint64_t virt = 0xfffffe0000000000ull;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    memcpy(ram + copy, adt, tlen);
+    put_boot_args_test(ram, ba, size, virt, tree, (uint32_t)tlen);
+    put_boot_args_test(ram, ba2, size, virt, copy, (uint32_t)tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    /* The final tree grew with its three keys; the other copy the scan found stayed its size. */
+    uint32_t got = 0, got2 = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120));
+    CHECK(memmem(ram + tree, tlen + 120, "partially-occluded-display", 26) != NULL);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got2 == (uint32_t)tlen);
+    CHECK(memmem(ram + copy, tlen, "partially-occluded-display", 26) == NULL);
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* A page-rounded published length larger than the walked span is kept; the hook's inserts fit
+       under it and it stays as iBoot published it, in both copies naming the tree. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    uint32_t pub = (uint32_t)(tlen + 0x2000);
+    put_boot_args_test(ram, ba, size, virt, tree, pub);
+    put_boot_args_test(ram, ba2, size, virt, tree, pub);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    CHECK(memmem(ram + tree, tlen + 120, "artwork-device-subtype", 23) != NULL);
+    memcpy(&got, ram + ba + 104, 4);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got == pub && got2 == pub); /* never shrunk below what iBoot published */
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* Both copies naming the final tree get the new length when the tree grows past it. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    put_boot_args_test(ram, ba, size, virt, tree, (uint32_t)tlen);
+    put_boot_args_test(ram, ba2, size, virt, tree, (uint32_t)tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    memcpy(&got, ram + ba + 104, 4);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120) && got2 == (uint32_t)(tlen + 120));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 /* The grow slack is the zero run from the tree's real end, walked, not from the
    length boot_args publishes: a non-zero byte inside the published padding stops
    the growth too, and is not overwritten. */
@@ -1593,6 +1665,7 @@ int main(void) {
     test_display_corner();
     test_boot_args_holds_and_inserts_at_once();
     test_kernel_entry_finalizes_and_freezes();
+    test_final_length_and_kernel_entry_copies();
     test_growth_slack_starts_at_the_tree_end();
     test_string_anchor_skipped_once_final_held();
     test_tracked_adt_repatched_after_iboot_write();

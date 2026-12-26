@@ -1762,7 +1762,7 @@ static void print_stats(HvCpu *cpu) {
             promoted_last = tc->promoted;
             fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s (%.0f promoted/s), %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
                     tc->count, (double)tc->arena_live / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
-                    from_cache, from_spill, promoted, 100.0 * from_cache / (from_cache + fresh + 1e-9), fresh,
+                    from_cache, from_spill, promoted, 100.0 * from_cache / (fresh + 1e-9), fresh,
                     (unsigned long long)tc->spill_written, (unsigned long long)tc->spill_hits);
             fprintf(stderr, "  trans cache gate: file %s (loaded %llu plans, %.1f MB), %s at %d%% fill; cold budget %.1f MB; spilled %llu, dropped %llu; turn-overs %llu (%.0f ms)\n",
                     tc->loaded_warm ? "warm" : (tc->loaded_plans ? "cold" : "none"), (unsigned long long)tc->loaded_plans,

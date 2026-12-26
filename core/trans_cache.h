@@ -259,8 +259,9 @@ typedef struct HvTransCache {
     /* The arena already holds plans worth keeping: a file that covered at least half the arena gave
        them, or it has turned over this boot (making room has run). A cache that is not warm has
        nothing to defend, so record_plan records every block. A warm cache admits first-seen plans
-       while its live plans are below warm_pct of the arena (HV_TRANS_WARM_PCT, default 90), past
-       which only blocks that came back once go in (hv_trans_cache_hot). */
+       while its live plans and its entry count are both below warm_pct of their capacities
+       (HV_TRANS_WARM_PCT, default 90), past which only blocks that came back once go in
+       (hv_trans_cache_hot). */
     int warm;
     int warm_pct;              /* percent full at which the warm gate starts (HV_TRANS_WARM_PCT) */
     int loaded_warm;           /* the file loaded at start put the cache in warm mode (diagnostics) */
@@ -366,9 +367,9 @@ int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uin
 int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
 
 /* record_plan's admission decision for a first-seen block: 0 record it in the arena, 1 put it only in
-   the spill (the arena is at or past its warm threshold and the block is not hot), 2 drop it (the same,
-   with the spill's cold budget spent). The gate reads warm, arena_live and warm_pct; it records hot
-   keys through hv_trans_cache_hot and counts what it drops (gate_dropped). */
+   the spill (the arena or its entry table is at or past the warm threshold and the block is not hot), 2
+   drop it (the same, with the spill's cold budget spent). The gate reads warm, arena_live, count and
+   warm_pct; it records hot keys through hv_trans_cache_hot and counts what it drops (gate_dropped). */
 int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
 
 /* Build the (va, pa, flags) index the lookup path uses; a no-op on a cache with no entries.

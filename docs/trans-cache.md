@@ -254,13 +254,16 @@ not change, the memory state did.
 
 `compact_locked` still exists and is still the only thing that moves a plan, but it is a knob now
 (`HV_TRANS_CACHE_PACK`, off by default). The retry that runs before it looks over the whole free map:
-the first take searches 128 KB around the cursor, and on a scattered arena that window can sit
-between runs while a run of the plan's size exists a few KB away — the log of 2026-12-22 (build
-`0929f69c968d`) paid `packed a scattered arena in 3067 ms (192352 entries, 111.1 MB held)` for
-exactly that, one faulting move of the whole live arena under the cache's lock, with 25 and 27 ms
-twice after it. A plan the whole map cannot hold a run for is simply not recorded now, which the
-block pays for as a re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores
-the pass for a boot that would rather have the plan.
+the first take searches 128 KB around the cursor (which moves past a window that found nothing rather
+than looking at the front again), a wider 2 MB window is tried next while the entry table still has
+room, and only then the whole map. A scattered arena whose holes were all outside the first window
+used to turn over on every allocation of a size the window had no run for; making room for that case
+drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, and the gate
+also reads the entry count against the same warm percentage as the arena's bytes (plans average under
+the 512 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
+whole map cannot hold a run for is simply not recorded now, which the block pays for as a
+re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores the pass for a boot
+that would rather have the plan.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
@@ -307,9 +310,9 @@ trans-cache stats and save lines.
 
 A boot started from a file is warm only when the file covered at least half the arena: a tiny
 leftover file (the logs' iBoot-only cache from failed boots) is a cold boot with somewhere to start.
-A warm cache records first-seen blocks into the arena while they fit below the warm threshold, and
-past it sends them to the spill while its cold budget lasts; once the arena is full
-making room prefers plans not replayed this boot.
+A warm cache records first-seen blocks into the arena while both they and its entry count fit below
+the warm threshold, and past either sends them to the spill while its cold budget lasts; once the
+arena is full making room prefers plans not replayed this boot.
 
 What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
 replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into `used`. Before
@@ -412,10 +415,11 @@ content-addressed lookup in the arena and the spill (now one run per
 guest page), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` bit crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
-turn-over gate, the cold budget (`spill_full`, and a put past it refused), and a turn-over leaving
-every surviving plan at the offset it was written at while the plan after it takes the bytes of one
-that went, and the packing pass behind `HV_TRANS_CACHE_PACK` with the plan it does not record are
-covered by
+turn-over gate (arena bytes and the entry-table count), the cold budget (`spill_full`, and a put past
+it refused), a hole beyond the short scan window found with no turn-over, the fragmentation branch's
+batch drop, and a turn-over leaving every surviving plan at the offset it was written at while the
+plan after it takes the bytes of one that went, and the packing pass behind `HV_TRANS_CACHE_PACK`
+with the plan it does not record are covered by
 `tests/test_trans_cache.c`. Placement
 from a plan runs on the same path as placement of a fresh translation and is not exercised without an
 arm64 host: the sandbox this was written in can syntax-check `core/translate.c` and compile the cache,

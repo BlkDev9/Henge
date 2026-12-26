@@ -350,14 +350,22 @@ private struct TouchBarPopup: ViewModifier {
 /// key with a gap to the glass, not part of it. Like the glass, it sits on a darker base
 /// that leaves a lip under its face; a press sends the Esc key to the Mac and pushes the
 /// face down onto the base, the click of a 3D key cap. The key is held while the finger
-/// stays on the cap (SessionView's cancel does the same through the HID).
+/// stays on the cap (SessionView's cancel does the same through the HID), and a tap keeps
+/// the cap's face down for `minimumPress` so its click-down is seen, not just passed through.
 private struct TouchBarEscapeKey: View {
     let glass: CGFloat
     let faceHeight: CGFloat
     let depth: CGFloat
     let landscape: Bool
+    @State private var held = false
     @State private var down = false
+    @State private var downAt = Date.distantPast
+    @State private var releaseToken = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// The shortest the cap stays down for a tap: a finger lifts before the press's spring
+    /// can draw it, so the down state is kept at least this long before it lets go.
+    private static let minimumPress: TimeInterval = 0.15
 
     var body: some View {
         // The cap is as tall as the Touch Bar glass beside it, and its corners round like
@@ -365,17 +373,28 @@ private struct TouchBarEscapeKey: View {
         let capWidth = glass * TouchBarShelf.escWidthRatio
         let radius = min(faceHeight * 0.27, TouchBarShelf.corner)
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        // The base is only the lip under the cap, never the area behind its top: when the
+        // face slides down there is no lighter band left where the cap was.
+        let lip = UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: radius,
+                                         bottomTrailingRadius: radius, topTrailingRadius: 0,
+                                         style: .continuous)
         let total = faceHeight + depth
+        // The cap compresses as it goes down: the face keeps its bottom on the base's
+        // bottom edge, so the lip is covered and the face itself gets shorter instead of
+        // sliding down at full height.
+        let shown = down ? faceHeight - depth : faceHeight
+        let drop = down ? 2 * depth : 0
         ZStack(alignment: .top) {
-            shape.fill(TouchBarShelf.depthColor)
-                .frame(width: capWidth, height: total)
+            lip.fill(TouchBarShelf.depthColor)
+                .frame(width: capWidth, height: depth + radius)
+                .offset(y: faceHeight - radius)
             Text("esc")
                 .font(.system(size: max(glass * 0.42, 9), weight: .medium, design: .rounded))
                 .foregroundStyle(Color.white.opacity(down ? 0.95 : 0.82))
                 // The label sits at the cap's left edge, as the MacBook Pro's key prints it,
                 // not centred in the cap.
                 .padding(.leading, faceHeight * 0.3)
-                .frame(width: capWidth, height: faceHeight, alignment: .leading)
+                .frame(width: capWidth, height: shown, alignment: .leading)
                 .background(shape.fill(Color(white: down ? 0.10 : 0.16)))
                 .overlay {
                     if landscape {
@@ -383,26 +402,43 @@ private struct TouchBarEscapeKey: View {
                     }
                 }
                 .clipShape(shape)
-                .offset(y: down ? depth : 0)
+                .offset(y: drop)
         }
         .frame(width: capWidth, height: total, alignment: .top)
         .contentShape(shape)
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    guard !down else { return }
+                    guard !held else { return }
+                    held = true
+                    releaseToken += 1
+                    downAt = Date()
                     down = true
                     henge_vm_key_hid(0x29, 1) /* Escape */
                 }
                 .onEnded { _ in
-                    down = false
+                    guard held else { return }
+                    held = false
                     henge_vm_key_hid(0x29, 0)
+                    let remaining = Self.minimumPress - Date().timeIntervalSince(downAt)
+                    releaseToken += 1
+                    if remaining > 0 {
+                        let token = releaseToken
+                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                            guard token == releaseToken else { return }
+                            down = false
+                        }
+                    } else {
+                        down = false
+                    }
                 }
         )
         .animation(reduceMotion ? nil : DeskMotion.press, value: down)
         .onDisappear {
-            if down {
-                down = false
+            releaseToken += 1
+            down = false
+            if held {
+                held = false
                 henge_vm_key_hid(0x29, 0)
             }
         }

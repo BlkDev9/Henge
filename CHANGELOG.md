@@ -6,6 +6,46 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A scattered translation arena stops turning over on every allocation, and a TLB refill that cannot help goes to the helper
+
+- The translation cache no longer turns over once per allocation when its free bytes are scattered:
+  a limited map scan that finds no run moves its cursor past the window it looked at instead of
+  resetting to the front, and while the entry table still has room `add_plan_locked`
+  (`core/trans_cache.c`) tries a wider 2 MB window and then the whole map before making room. When
+  room really has to be made for a scattered arena the fragmentation branch of `make_room_locked`
+  drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, so the
+  index rebuild is amortized instead of paid over and over. The warm gate (`hv_trans_cache_admit`)
+  now also reads the entry count against `HV_TRANS_WARM_PCT`: plans average under the 512 bytes an
+  entry is sized for, so the table filled at about 80% of the arena's bytes before the byte gate
+  ever tripped. In the field log this was 1023 turn-overs in 45 s on Sequoia at 2 GB, each dropping
+  one or two plans with the whole entry index rebuilt under the cache's lock (about 44 ms), the
+  guest's translated rate collapsing to ~1K/s until it froze; the 27 boot's long iBoot fills the same
+  table. The interval stats line's replay share is now `from the file / translated` (the translated
+  count already includes replayed blocks, so the old formula halved it). `tests/test_trans_cache.c`
+  adds a hole beyond the short window that must be found with no eviction, the entry-count gate, and
+  the fragmentation batch drop; `build/test_trans_cache` and the other host tests pass on the build
+  Mac.
+- `hv_tlb_refill` and `hv_tlb_group_refill` (`core/mmu.c`) return 1 (the helper's job) when the TLB
+  entry already maps the page for the access: the inline check then did not fail for a missing
+  mapping, so it failed for something a walk cannot change, such as an atomic or CASP whose
+  alignment the inline check refused (`align=1` for LSE atomics, CAS and CASP). Returning 0 sent the
+  block back to the same failing check for ever inside the JIT. `tests/test_mmu.c` checks the
+  second refill of an already-mapped page returns 1; `build/test_mmu` passes (384 checks).
+- The device tree's published `deviceTreeLength` is never shrunk: `patch_final` (`host/dt_fixup.c`)
+  writes a new length only into copies that publish less than the tree's walked span, and into
+  every `boot_args` copy that names the held tree, not just the first one found. iBoot 27 published
+  573440 (page-rounded) for a 565060-byte tree; writing 565060 before XNU read it was new with the
+  kernel-entry hook, while Sequoia's published length already equaled its tree's span. The hook
+  (`hv_dt_fixup_kernel_entry`) now freezes before `find_boot_args_tree`, so other tree copies the
+  scan finds are patched in place while only the final tree's own patch still inserts and grows;
+  `tests/test_dt_fixup.c` adds the never-shrink check, two `boot_args` copies updated on a grow, and
+  another copy the hook leaves un-grown; `build/test_dt_fixup` passes.
+- Not booted in a guest: the next Sequoia run should no longer slow down and freeze (no run of
+  `making room took` lines, no turn-over storm, the stats replay share near its real value), and the
+  next macOS 27 boot should reach `kprintf initialized`; the 27 stall itself was not reproduced here,
+  so these are the candidate fixes (the trans-cache storm, the refill retry loop, and the device-tree
+  length/hook changes above) rather than a confirmed one.
+
 ### The JIT cache keeps its cold code in bounds, TLB misses go through one shared slow path, and engine diagnostics move into their own section
 
 - The translation cache's on-disk warm image is only admitted once the arena is mostly full
@@ -60,7 +100,11 @@ Every change keeps its original author in the git history.
 - The Touch Bar and the esc key now wear a three-dimensional key cap: each face sits on a
   darker base that leaves a lip below it, and the esc key's face moves down onto that base
   as its press begins (with the label dimming under the finger), then rises again on
-  release, while it still sends Escape down and up to the Mac (`ios/Henge/TouchBar.swift`).
+  release, while it still sends Escape down and up to the Mac. The pressed face compresses
+  as it goes down (its bottom meets the base's bottom, the lip is covered and the face
+  shortens instead of sliding at full height), a quick tap keeps it down for 0.15 s so the
+  click-down is seen, and the esc base is only the lip below the cap, so no lighter band is
+  left at the top (`ios/Henge/TouchBar.swift`).
 - The emulated panel's HID touch report was shifted one byte out of step with its own report
   descriptor: the tip/in-range bits sat at byte 2, the contact id at byte 3, X and Y across
   bytes 4-7, and the contact count at byte 31 (the descriptor also declared X's logical

@@ -353,10 +353,12 @@ static int tc_move_cmp(const void *a, const void *b) {
 
 /* How far one allocation searches for a run before it gives up and lets making room run: 256 words
    is 128 KB of arena, and a turn-over that was going to happen anyway is cheaper than a scan of the
-   whole map on the translation path. The retry after a turn-over looks over the whole map, because
-   a run that window missed is the ordinary shape of a scattered arena and the turn-over has already
-   been paid for; the packing pass is only asked for when the whole map holds no run of the size. */
+   whole map on the translation path. A window that finds nothing moves the cursor past itself, so
+   the next look covers the next window rather than the front of the map again; a wider window
+   (2 MB of arena) is tried before a turn-over while the table still has room, and the whole map
+   after it. The packing pass is only asked for when the whole map holds no run of the size. */
 #define HV_TC_SCAN_WORDS 256u
+#define HV_TC_SCAN_WIDE 4096u
 
 /* Give `len` bytes at `off` back to the arena. Word at a time: a plan is a few units, so this is a
    couple of masks per plan rather than a bit per unit. */
@@ -411,7 +413,11 @@ static int map_take(HvTransCache *c, size_t units, size_t *unit_at, size_t scan_
             } else run = 0;
         }
     }
-    c->map_cursor = 0;   /* nothing here: the next one looks from the front */
+    /* A limited scan that finds nothing starts the next one where it ended: resetting the cursor to
+       the front made every allocation look at the same window while every hole behind it was missed,
+       and each miss paid a turn-over. A full scan that finds nothing leaves the cursor at the front. */
+    if (scan_words && scan_words < words) c->map_cursor = ((begin + limit) % words) << 6;
+    else c->map_cursor = 0;
     return -1;
 }
 
@@ -486,9 +492,11 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     size_t need_entries = c->count < c->capacity ? 0 : c->count / 8 + 1;
     /* Here with room to spare means the short scan found no run and the tail is spent: the window
        may simply have missed one, which the retry after this answers by looking over the whole map
-       (add_plan_locked), before anything is asked to move. One plan's bytes may be enough once its
-       neighbours join it. */
-    if (!target && !need_entries) target = align8(need), need_entries = 1;
+       (add_plan_locked), before anything is asked to move. Dropping a batch rather than one plan
+       keeps that turn-over's index rebuild amortized: a single plan's bytes are often too few or
+       too scattered to hold the waiting plan anyway, and dropping one plan per allocation rebuilt a
+       multi-million-entry index every time. */
+    if (!target && !need_entries) target = align8(need), need_entries = c->count / 32 + 1;
     unsigned char *drop = calloc(c->count, 1);
     if (!drop) return -1;
     size_t freed = 0, ndropped = 0;
@@ -615,11 +623,24 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
         }
         memset(blob, 0, need);
         plan_write(blob, p);
-        if (make_room_locked(c, alloc) != 0 || c->count >= c->capacity) return -1;
-        /* The short scan's miss is what asked for the turn-over; the retry looks over the whole map
-           first, because a run that window skipped is the ordinary shape of a scattered arena and
-           finding it costs microseconds next to a turn-over that has already run. */
-        if (arena_take_locked(c, alloc, &at, map_words(c)) != 0) {
+        int placed = 0;
+        if (c->count < c->capacity && arena_free_locked(c) >= alloc) {
+            /* The table has room and the free bytes are there, just not in the short window: look
+               wider, then over the whole map, before paying for a turn-over. Without this a
+               scattered arena whose holes were all outside the window turned over on every
+               allocation of a size the window had no run for. */
+            size_t words = map_words(c), wide = words > HV_TC_SCAN_WIDE ? HV_TC_SCAN_WIDE : words;
+            if (arena_take_locked(c, alloc, &at, wide) == 0) placed = 1;
+            else if (wide < words && arena_take_locked(c, alloc, &at, words) == 0) placed = 1;
+        }
+        if (!placed) {
+            if (make_room_locked(c, alloc) != 0 || c->count >= c->capacity) return -1;
+            /* The short scan's miss is what asked for the turn-over; the retry looks over the whole
+               map, because a run that window skipped is the ordinary shape of a scattered arena and
+               finding it costs microseconds next to a turn-over that has already run. */
+            if (arena_take_locked(c, alloc, &at, map_words(c)) == 0) placed = 1;
+        }
+        if (!placed) {
             /* No run anywhere is the plan's size: the packing pass answers that, and it is a knob
                now (pack_on above). Without it the plan is simply not recorded, which the block pays
                for as a re-translation the next time it runs. */
@@ -978,15 +999,20 @@ int hv_trans_cache_spill_full(const HvTransCache *c) {
 }
 
 /* The recording gate's policy: a cold cache records everything into the arena; a warm cache records
-   first-seen plans into the arena while its live plans are below warm_pct of the capacity, and past
-   that only blocks that came back once (hv_trans_cache_hot). What does not go into the arena goes to
-   the spill until the boot's cold budget is spent, then is dropped. The threshold is a percentage of
-   the arena the app configured rather than a fixed half so the reserve for hot plans scales with the
-   arena (1.5 GB by default): the 2026-12-26 log sat at 1104 MB of 1536 MB with
-   `evicted 0` while fresh plans went to the spill or were dropped. */
+   first-seen plans into the arena while both its live plans and its entry count are below warm_pct of
+   their capacities, and past either threshold only blocks that came back once (hv_trans_cache_hot).
+   The entry table fills before the bytes gate can when plans are smaller than the 512 bytes an entry is
+   sized for (the 2026-12-26 Sequoia log filled all 3.1M entries at 80% of the arena live), so gating on
+   both keeps the table from packing with first-seen plans and turning over on every allocation past it.
+   What does not go into the arena goes to the spill until the boot's cold budget is spent, then is
+   dropped. The threshold is a percentage of the arena the app configured rather than a fixed half so
+   the reserve for hot plans scales with the arena (1.5 GB by default): the 2026-12-26 log sat at 1104
+   MB of 1536 MB with `evicted 0` while fresh plans went to the spill or were dropped. */
 int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
     if (!c || !c->warm || !c->arena_capacity) return 0;
-    if (c->arena_live * 100u < c->arena_capacity * (uint64_t)c->warm_pct) return 0;
+    int bytes_below = c->arena_live * 100u < c->arena_capacity * (uint64_t)c->warm_pct;
+    int entries_below = !c->capacity || c->count * 100u < c->capacity * (uint64_t)c->warm_pct;
+    if (bytes_below && entries_below) return 0;
     if (hv_trans_cache_hot(c, va, pa, flags)) return 0;
     if (hv_trans_cache_spill_full(c)) {
         __atomic_add_fetch(&c->gate_dropped, 1, __ATOMIC_RELAXED);

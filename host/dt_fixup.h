@@ -104,8 +104,10 @@ void hv_dt_fixup_run(void);
 /* The guest's kernel is about to execute its first high-VA EL1 block (XNU entry), before
    it has read boot_args' deviceTreeLength into its own DTEnd. Everything that moves the
    tree's tail -- the /product display identity insert, a grown identity slot, the root's
-   rom -- happens here at the latest, and the new length is published in boot_args; after
-   this call the tree is frozen (in-place writes only), because XNU's DTEnd is fixed. */
+   rom -- happens here at the latest, and a grown tree's new length is published in every
+   boot_args copy naming it (a length iBoot published that already covers the tree is left
+   alone); after this call the tree is frozen (in-place writes only, other copies the scan
+   finds included), because XNU's DTEnd is fixed. */
 void hv_dt_fixup_kernel_entry(void);
 /* One synchronous pass (tests; the thread calls this too). */
 void hv_dt_fixup_poll(void);
