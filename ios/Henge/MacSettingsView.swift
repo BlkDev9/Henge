@@ -168,15 +168,6 @@ struct MacSettingsView: View {
                 .contentShape(Rectangle())
                 Button("Generate New Serials", action: generateSerials)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
-                if mac.reportsThisDevice {
-                    Toggle(isOn: reportsHostModelID) {
-                        Text("Also report a model identifier").font(.system(size: 16))
-                    }
-                    Text(modelReport)
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                }
-                Text(identitySummary)
-                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 // The SMBIOS identity the guest reports, in this same card: each field shows what
                 // the Mac will report (the value changed here, or the one its machine identifier
                 // makes) and takes an edit, cut to the engine's own slot. Label above, the full
@@ -401,28 +392,16 @@ struct MacSettingsView: View {
         return Binding(get: { max(mac.ramMB / 1024, least) }, set: { mac.ramMB = $0 * 1024; save() })
     }
 
-    /// The model-identifier toggle, with its side effect. Inline, a get/set pair on a Toggle is another
-    /// expression whose type the compiler has to work out around the label closure.
-    private var reportsHostModelID: Binding<Bool> {
-        Binding(get: { mac.reportHostModelID ?? true }, set: { mac.reportHostModelID = $0; save() })
-    }
-
-    /// The display identity switch, with its side effect, like reportsHostModelID: on for a Mac
+    /// The display identity switch, with its side effect: on for a Mac
     /// that never chose (nil), off only when this Mac turned it off. Save on every change.
     private var displayIdentityOn: Binding<Bool> {
         Binding(get: { mac.displayIdentity ?? true }, set: { mac.displayIdentity = $0; save() })
     }
 
     /// The line under the display identity switch: what it writes, and what it is for.
-    /// Hoisted for the same type-checker reason as modelReport.
+    /// Hoisted for the same type-checker reason as screenSummary.
     private var displayIdentityReport: String {
         "Writes the notched panel's /product flags where this Mac's tree already carries them, for the taller menu bar and Dynamic Island."
-    }
-
-    /// The line under the model-identifier toggle: three interpolations, one of them a call, in one Text. Hoisted for
-    /// the reason given on screenSummary.
-    private var modelReport: String {
-        "Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model."
     }
 
     /// The disk-size dialog's title and its flag. Both hoisted: an interpolation with a nil-coalesce plus an inline
@@ -440,7 +419,7 @@ struct MacSettingsView: View {
     }
 
     /// The paragraph under the Screen card's toggles: what Retina and Performance cost,
-    /// and when the change takes effect. Hoisted for the same reason as identitySummary: as one
+    /// and when the change takes effect. Hoisted for the same reason as displayIdentityReport: as one
     /// expression with a ternary inside its interpolation it outran Swift 6's type checker at MacSettingsView.swift:131.
     private var screenSummary: String {
         return "Retina is sharper and slower. Performance draws about 30% fewer pixels. Applies the next time this Mac starts."
@@ -467,7 +446,6 @@ struct MacSettingsView: View {
             return mac.model ?? Self.deviceIdentity
         }, set: { choice in
             mac.reportHostIdentity = choice == Self.deviceIdentity
-            if choice != Self.deviceIdentity { mac.reportHostModelID = false }
             mac.model = choice == Self.deviceIdentity ? nil : choice
             save()
         })
@@ -479,10 +457,6 @@ struct MacSettingsView: View {
     /// reasonable time").
     private var aspectChoice: Binding<String> { Binding(get: { selectedAspect }, set: setAspect) }
     private var resolutionChoice: Binding<String> { Binding(get: { selectedResolution }, set: setResolution) }
-    /// What the card says: short, and what the choices do.
-    private var identitySummary: String {
-        "A model reports that Mac instead of this \(Device.name). Set before the first start."
-    }
 
     /// Which shape segment the Mac's screen is on: the value side of aspectChoice. The three
     /// performance sizes have a width of their own (1600), so the size tells shape and resolution

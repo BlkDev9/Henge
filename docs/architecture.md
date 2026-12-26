@@ -491,9 +491,9 @@ said once in the log; the ADT the kernel reads carries the whole name either way
 The tree is Apple's ADT — no FDT magic: nodes of property and child counts, properties
 of a 32-byte name, a size and a value (m1n1's adt.py documents it). The fixup rewrites
 `product-name` and `model` by property name, leaving `compatible` (driver matching)
-alone. The model identifier is opt-in: the app snaps it to the newest iPhone the guest
-macOS recognises, same variant, so the About artwork follows (`DeviceIdentity.swift`);
-macOS keys some hardware decisions off `hw.model`.
+alone. The model identifier is reported with the device identity: the app snaps it to the
+newest iPhone the guest macOS recognises, same variant, so the About artwork follows
+(`DeviceIdentity.swift`); macOS keys some hardware decisions off `hw.model`.
 The tree is only moved once iBoot has finalized it: `boot_args` can name the tree
 while its template still carries iBoot's own references into its configuration
 (`syscfg/...`, e.g. `/chosen`'s `mac-address-ethernet0`, the root's `config-number`

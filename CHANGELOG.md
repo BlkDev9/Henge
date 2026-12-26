@@ -6,6 +6,13 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The About This Mac card drops the model-identifier switch and its summary line
+- *Also report a model identifier* and the line *A model reports that Mac instead of this iPad. Set
+  before the first start.* are gone from the About This Mac card: the device's model identifier is
+  reported with the rest of its identity, as any other model's is, so there is nothing to switch
+  (`ios/Henge/MacSettingsView.swift`, `ios/Henge/Machines.swift`, `ios/Henge/InstantResume.swift`,
+  `docs/architecture.md`).
+
 ### Every MacBook's own display identity, with no macOS-version gate
 - The tall menu bar and Dynamic Island still went missing on some MacBook identities, or the
   wrong identity was written for them: `HV_GUEST_OS_MAJOR` gated `/product`'s display keys so

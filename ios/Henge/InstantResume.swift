@@ -27,7 +27,7 @@ enum InstantResume {
         return "Henge \(version) (\(build)) \(commit) \(stamp) mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
             + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)"
             + " serial \(mac.serial ?? "-") model \(mac.model ?? "-")"
-            + " host \(mac.reportHostIdentity == true ? 1 : 0) hostmodel \(mac.reportHostModelID == true ? 1 : 0) display \(mac.writesDisplayIdentity ? 1 : 0)"
+            + " host \(mac.reportHostIdentity == true ? 1 : 0) display \(mac.writesDisplayIdentity ? 1 : 0)"
             + (sound ? "" : " sound off")
     }
 

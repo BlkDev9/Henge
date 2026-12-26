@@ -27,9 +27,6 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// Reports this device unless a model was chosen. A Mac with neither a choice nor a model reports
     /// the device, which is the default.
     var reportsThisDevice: Bool { model == nil || reportHostIdentity == true }
-    /// With reportHostIdentity: also report the device's model identifier (hw.model).
-    /// Experimental — it may bring the device's icon, and may confuse macOS.
-    var reportHostModelID: Bool?
     /// Write /product's display identity (the tall menu bar / Dynamic Island flags) for this
     /// Mac, where its tree carries the slots. nil: on, as before this switch. The resolution,
     /// the selected mode and the display page are untouched either way. Applied at the next boot.
