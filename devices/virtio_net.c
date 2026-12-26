@@ -136,13 +136,29 @@ static int group_tcp(const uint8_t *const *frames, const uint32_t *lens, int cou
    and, for a TCP send of up to 64 KB, cutting it into segments. The segments are not cut: libslirp takes
    the whole send as one segment, and acknowledges it once instead of segment by segment. A checksum is
    computed afresh for TCP and UDP over IPv4 and IPv6, whatever the guest left in the field; else as
-   the virtio spec says, the field holding the sum's start. */
+   the virtio spec says, the field holding the sum's start.
+   A virtqueue can include Ethernet padding beyond the IP datagram. It belongs in neither the
+   transport pseudo-header nor the checksum: the length is the IP datagram's (or the UDP header's),
+   so a padded DHCP request or a short frame padded to Ethernet's 60 bytes gets the checksum of the
+   packet it carries. */
 static void finish_checksum(uint8_t *f, uint32_t len, uint32_t start, uint32_t off) {
-    if (start >= len || off > len - start || len - start - off < 2) return;
+    if (len < 14 || start >= len || off > len - start || len - start - off < 2) return;
     uint8_t *l4 = f + start, *field = l4 + off;
     uint32_t l4len = len - start, sum;
     int proto = off == 16 ? 6 : off == 6 ? 17 : 0;
     uint16_t type = net16(f + 12);
+    if (type == 0x0800 && start >= 34) {
+        uint32_t end = 14u + net16(f + 16);
+        if (end >= start && end <= len) l4len = end - start;
+    } else if (type == 0x86dd && start >= 54 && net16(f + 18)) {
+        uint32_t end = 54u + net16(f + 18);
+        if (end >= start && end <= len) l4len = end - start;
+    }
+    if (proto == 17 && l4len >= 8) {
+        uint32_t udp = net16(l4 + 4);
+        if (udp >= 8 && udp < l4len) l4len = udp;
+    }
+    if (off + 2 > l4len) return;
     if (proto && type == 0x0800 && start >= 34 && (f[14] >> 4) == 4 && f[23] == proto)
         sum = checksum_sum(f + 26, 8) + (uint32_t)proto + l4len;
     else if (proto && type == 0x86dd && start >= 54 && (f[14] >> 4) == 6)
@@ -154,6 +170,16 @@ static void finish_checksum(uint8_t *f, uint32_t len, uint32_t start, uint32_t o
     put16be(field, 0);
     uint16_t c = (uint16_t)~fold_sum(sum + checksum_sum(l4, l4len));
     put16be(field, proto == 17 && !c ? 0xffff : c);
+}
+
+/* Only count the guest's DHCPv4 exchange, without logging addresses: a request from the guest's
+   68 to the server's 67 (TX), or a reply the other way (RX). */
+static int dhcp_packet(const uint8_t *f, uint32_t len, uint16_t source) {
+    if (len < 42 || net16(f + 12) != 0x0800 || (f[14] >> 4) != 4 ||
+        f[23] != 17 || (net16(f + 20) & 0x1fff)) return 0;
+    uint32_t udp = 14 + 4u * (f[14] & 15);
+    return udp >= 34 && udp + 8 <= len && net16(f + udp) == source &&
+           net16(f + udp + 2) == (source == 68 ? 67 : 68);
 }
 
 static void finish_tx(HvVirtioNet *n, uint8_t *f, uint32_t len, const NetHeader *h) {
@@ -183,6 +209,7 @@ static void notify(HvVirtio *v, int q) {
         uint32_t got = hv_virtq_read(v, &e, 0, &h, HDR_LEN);
         uint32_t len = hv_virtq_read(v, &e, HDR_LEN, frame, sizeof frame);
         if (got == HDR_LEN && (h.flags || h.gso_type)) finish_tx(n, frame, len, &h);
+        if (dhcp_packet(frame, len, 68)) n->dhcp_tx++;
         if (n->transmit) n->transmit(n->opaque, frame, len);
         n->tx_frames++;
         n->tx_bytes += len;
@@ -216,6 +243,7 @@ static int push_rx(HvVirtioNet *n, const uint8_t *const *frames, const uint32_t 
         hv_virtq_write(v, &e, HDR_LEN, frame, len) != len) goto drop;
     hv_virtq_push(v, RXQ, &e, HDR_LEN + len);
     *notify = 1;
+    if (dhcp_packet(frame, len, 67)) n->dhcp_rx++;
     n->rx_frames += consumed;
     n->rx_buffers++;
     /* The counters measure the original Ethernet traffic. */

@@ -769,6 +769,55 @@ static void test_tcp_send_offload(int slot, uint64_t bar, uint64_t ring, uint64_
     check("UDP checksum finished", l4_valid(sent, ulen, 17), 1);
     check("a single datagram joins nothing", board.net->tx_joined - joined, 1);
     check("both checksums finished here", board.net->tx_checksums - summed, 2);
+
+    /* A frame the virtqueue pads past its IP datagram: the padding belongs to neither the
+       pseudo-header's length nor the sum. A padded DHCP request (68 -> 67, two bytes here) and a
+       54-byte ACK in Ethernet's 60-byte frame carry the checksum of the datagram they hold, and
+       the padding is handed on as it came. */
+    const uint32_t padded = ulen + 2;
+    memset(h, 0, 12 + padded);
+    h[0] = 1;
+    put_le16(h + 6, 34), put_le16(h + 8, 6);
+    put_ipv4(f, 17, (uint16_t)(ulen - 14));
+    f[34] = 0x00, f[35] = 68, f[36] = 0x00, f[37] = 67;
+    f[39] = (uint8_t)(ulen - 34), f[40] = 0xab;
+    memcpy(f + 42, "hello world", 11);
+    f[ulen] = 0xaa, f[ulen + 1] = 0xbb;
+    put_desc(txq, 2, buf, 12 + padded, 0, 0);
+    offer(txq, 2);
+    wr16(bar + 0x3000 + 4, 1);
+    check("padded UDP frame handed on whole", sent_len, padded);
+    check("padded UDP checksum covers the datagram", l4_valid(sent, ulen, 17), 1);
+    check("padding left as it came", sent[ulen] == 0xaa && sent[ulen + 1] == 0xbb, 1);
+    check("DHCP request counted out", board.net->dhcp_tx, 1);
+
+    const uint32_t ack = 54, ackframe = 60;
+    memset(h, 0, 12 + ackframe);
+    h[0] = 1;
+    put_le16(h + 6, 34), put_le16(h + 8, 16);
+    put_ipv4(f, 6, (uint16_t)(ack - 14));
+    f[34] = 0xc3, f[35] = 0x50, f[36] = 0x01, f[37] = 0xbb, f[41] = 7, f[46] = 0x50, f[47] = 0x10, f[48] = 0x08;
+    put_desc(txq, 3, buf, 12 + ackframe, 0, 0);
+    offer(txq, 3);
+    wr16(bar + 0x3000 + 4, 1);
+    check("padded ACK handed on whole", sent_len, ackframe);
+    check("padded ACK checksum covers its 40 bytes", l4_valid(sent, ack, 6), 1);
+
+    /* The reply the other way (67 -> 68) is the DHCP packet counted in, and an ordinary UDP frame
+       is not counted as one. */
+    uint8_t reply[64];
+    memset(reply, 0, sizeof reply);
+    put_ipv4(reply, 17, 40);
+    reply[34] = 0x00, reply[35] = 67, reply[36] = 0x00, reply[37] = 68, reply[39] = 20;
+    put_desc(ring, 4, buf + 0x2000, 2048, 2, 0);
+    offer(ring, 4);
+    check("DHCP reply delivered", hv_virtio_net_receive(board.net, reply, 54), 1);
+    check("DHCP reply counted in", board.net->dhcp_rx, 1);
+    reply[35] = 69;
+    put_desc(ring, 5, buf + 0x2000, 2048, 2, 0);
+    offer(ring, 5);
+    check("other UDP delivered", hv_virtio_net_receive(board.net, reply, 54), 1);
+    check("other UDP not counted as DHCP", board.net->dhcp_rx, 1);
 }
 
 static void test_virtio_net(void) {

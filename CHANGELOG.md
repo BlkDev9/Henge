@@ -6,6 +6,24 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The network device checksums only the IP datagram, and says whether DHCP got through
+- A frame the guest leaves the checksum to the device (`F_CSUM`, on by default) can come with
+  Ethernet padding past the IP datagram: `finish_checksum` summed the rest of the frame and put
+  that length in the pseudo-header, so a padded packet carried the wrong TCP or UDP checksum and
+  was dropped (a DHCP request padded by two bytes, a 54-byte ACK in Ethernet's 60-byte frame).
+  The length is now the IPv4 total length or the IPv6 payload length, then the UDP header's own
+  length for UDP, and the padding is handed on as it came (`devices/virtio_net.c`; from
+  proeaz9-collab's Henge commit `8ea68d5`, "Fix padded DHCP checksums...").
+- The device counts the guest's DHCPv4 exchange — requests out (UDP 68 -> 67) and replies in
+  (67 -> 68) — and the session's Details page shows them beside the dropped receive buffers
+  (`HvVirtioNet.dhcp_tx`/`dhcp_rx` in `devices/virtio_net.h`, `henge_vm_dhcp` in
+  `ios/Henge/Native/henge-vm.c`/`.h`, `ios/Henge/SessionView.swift`): a Mac with no network says
+  there whether its request left and whether an answer came back.
+- Verified on the build Mac: `build/test_devices` passes (742 checks, 0 failures), with padded
+  UDP and ACK frames in `test_tcp_send_offload` checking the checksum over the datagram and the
+  padding handed on, and the DHCP counters counting a 68 -> 67 request and a 67 -> 68 reply and
+  not other UDP traffic; `henge-vm.c` compiles for iphoneos. Not booted in a guest.
+
 ### The About This Mac card drops the model-identifier switch and its summary line
 - *Also report a model identifier* and the line *A model reports that Mac instead of this iPad. Set
   before the first start.* are gone from the About This Mac card: the device's model identifier is

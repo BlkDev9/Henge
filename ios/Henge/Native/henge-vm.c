@@ -556,6 +556,20 @@ uint64_t henge_vm_net_frames(int sent) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
+void henge_vm_dhcp(uint64_t *sent, uint64_t *received, uint64_t *dropped) {
+    *sent = *received = *dropped = 0;
+    if (!lock_running()) return;
+    HvVirtioNet *net = hv_vm_board()->net;
+    if (net) {
+        HvMachine *m = hv_vm_machine();
+        hv_dev_lock(m);
+        *sent = net->dhcp_tx;
+        *received = net->dhcp_rx;
+        *dropped = net->rx_dropped;
+        hv_dev_unlock(m);
+    }
+    pthread_rwlock_unlock(&api_lock);
+}
 void henge_vm_net_bytes(uint64_t *sent, uint64_t *received) {
     *sent = *received = 0;
     if (!lock_running()) return;

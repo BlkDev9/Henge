@@ -61,6 +61,7 @@ struct SessionView: View {
     @State private var blocksPerSecond: Double = 0
     @State private var framesOut: UInt64 = 0
     @State private var framesIn: UInt64 = 0
+    @State private var dhcpText = "—"
     @State private var log: [String] = []
     @State private var started = Date()
     @State private var thermalState = ProcessInfo.processInfo.thermalState
@@ -1849,6 +1850,9 @@ struct SessionView: View {
         cpusOn = henge_vm_cpus_on()
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
+        var requests: UInt64 = 0, replies: UInt64 = 0, drops: UInt64 = 0
+        henge_vm_dhcp(&requests, &replies, &drops)
+        dhcpText = "\(requests) out · \(replies) in · \(drops) RX drops"
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
         log = HengeLog.recentLines(30)
@@ -1914,6 +1918,8 @@ struct SessionView: View {
                         SettingsValueRow(title: "Translated code", value: blocksText, rolls: detailsSettled)
                         SettingsDivider()
                         SettingsValueRow(title: "Network", value: networkText, rolls: detailsSettled)
+                        SettingsDivider()
+                        SettingsValueRow(title: "DHCP / Ethernet", value: dhcpText, rolls: detailsSettled)
                         SettingsDivider()
                         SettingsValueRow(title: "Running time", value: upText, rolls: detailsSettled)
                     }
@@ -2150,6 +2156,7 @@ struct SessionView: View {
         blocksPerSecond = 0
         framesOut = 0
         framesIn = 0
+        dhcpText = "—"
         zoomed = false
         // A guest starts with the controls out of the way; the first few starts say how
         // to bring them back, the way hiding them does. The hint itself waits for the
