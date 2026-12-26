@@ -6,7 +6,7 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### macOS 27's iBoot RAM patch reaches Stage2, stays off earlier releases' iBoot, and a stalled boot says what CPU 0 is waiting on
+### macOS 27's iBoot patches cover Stage2's 2 GB allocator panic, stay off earlier releases' iBoot, and a stalled boot says what CPU 0 is waiting on
 
 - macOS 27's iBootStage1 and the iBootStage2 it loads over itself (mBoot-20457) assert that
   usable RAM is at least 2 GB (`ram_size - 0xA00000 >= 2 GB`) and panic before their banners
@@ -20,25 +20,50 @@ Every change keeps its original author in the git history.
   (which already booted at 2 GB) and earlier releases' iBoot are not rewritten. Stage1's
   fixed-address patch (`hv_iboot_stage1_patch`) looks for the stage banner in the image too,
   since 27.3's reads "Microkernel iBootStage1 for vma2".
-- The 2 GB boot still does not reach the kernel: after both checks are patched, Stage1 and
-  Stage2 print their banners and Stage2 then panics at `iBoot Panic: : 12fee2c9d9c358a:703`
-  (pvpanic event 2, guest restart). That second assert is not identified or patched yet.
-  `tests/test_mmu.c` checks the Stage1 and Stage2 patches, their idempotence, that a 3 GB
-  guest is untouched, and that a Sequoia-tagged iBoot image is left alone; `build/test_mmu`
-  passes on the build Mac. Not booted in a guest.
-- The ≤3 GB stall is still open: with 3072 MB and 3 CPUs the boot stops after the first
-  `hvc 0x8300ff01` (the one from `lck_init_pv`), CPU 0 in a WFE wait on a monitored word
-  (`WFE waits in place ~20K/s`, `irq 0/s`, `exc 0/s`), CPUs 1 and 2 never on, while
-  4096 MB with 4 CPUs boots to the desktop in the same log. The earlier dt_fixup change
-  stays — once `boot_args` names the final tree the whole-RAM product-name anchor is skipped
-  (`host/dt_fixup.c`), so iBoot's template is not rewritten during handoff — but the latest
-  log's third 3072 MB run shows no template ADT patch and still stalls, so that was not the
-  cause. To identify it, the app's "the guest isn't starting" judge now calls
-  `henge_vm_note_stall` (`ios/Henge/Native/henge-vm.c`, `hv_vm_note_stall` in `host/vm.c`):
-  once per boot it prints each CPU's state, guest PC, DAIF and monitored exclusive address,
-  the 8-byte word there read through the guest's page tables, and the CPU's last
-  dispatcher-entered blocks. The next 3072 MB log should name the lock or loop CPU 0 is in.
-  `tests/test_dt_fixup.c` still checks the string-anchor skip; not booted in a guest.
+- The 2 GB boot then panicked in iBootStage2's region allocator at
+  `iBoot Panic: : 12fee2c9d9c358a:703` (pvpanic event 2, guest restart). That line is the
+  allocator's out-of-space check: mBoot-20457's Stage2 starts its free span at 0xE8A90000
+  (just past the last fixed region, 0xE8A8C000) and its kernelcache reservation (region
+  0x1FA) asks for 480 MB, while 2 GB has only 117 MB above the base; 3 GB and 4 GB fit.
+  The same page patch now also rewrites two unique Stage2 instruction sequences when guest
+  RAM is under 2 GB + 10 MB: the free-span base becomes the unused 246 MB hole
+  [0xD1400000, 0xE0A00000) (the allocator's own fixed-region scan stops the top at that
+  region, leaving 245.5 MB after its 448 KB top-placed regions), and the kernelcache
+  reservation drops from 480 MB to 128 MB (0x08000000), enough for the 78.3 MB kernelcache
+  and the 48 MB region 0xBF with about 69 MB to spare. Only mBoot-20457 images are matched,
+  so 3 GB, 4 GB and Sequoia's iBoot-11881 are unchanged. `tests/test_mmu.c` checks the
+  Stage1 and Stage2 patches, the new encodings, their idempotence, that a 3 GB guest is
+  untouched, and that a Sequoia-tagged iBoot image is left alone; `build/test_mmu`
+  (381 checks) and `build/test_dt_fixup` pass on the build Mac. Not booted in a guest: the
+  next 2 GB boot should log `hengevm: iBoot: patched ... 2 GB boot fixup ...` and pass
+  Stage2 without the `12fee2c9d9c358a:703` panic.
+- The ≤3 GB Sequoia (iBoot-11881) stall and the 2 GB Sequoia XNU panic had the same cause, the
+  `/product` display identity insert growing the final device tree after XNU had started
+  (`b2f758b` reads `boot_args` every poll and inserted at once): XNU's `SecureDTInit`
+  (`pexpert/gen/device_tree.c`) fixes `DTEnd = DTRootNode + boot_args->deviceTreeLength` when
+  the kernel starts, before the host poll finds `boot_args` and inserts the keys. The insert
+  then moves the tree's tail (`filesystems-props`, `port-virtual-1`) past `DTEnd`: the 2 GB
+  boot panicked in XNU with `Device tree pointer outside of device tree region` and the 3 GB
+  boot looped in the kernel with no frame (the stall diagnostic printed CPU 0's PC in
+  `fffffe...` and the same recent PC repeatedly, not a WFE wait). Turning off display
+  identity let it boot. The engine's dispatcher now calls a one-shot `HvMachine.on_kernel_entry`
+  callback (`core/machine.h`, `core/dispatch.c`) on the first high-VA EL1 block, before that
+  block is translated or executed; `host/vm.c` points it at `hv_dt_fixup_kernel_entry`
+  (`host/dt_fixup.c`), which finds `boot_args`, runs the final patch (the display insert, a
+  grown slot, the root's rom) and republishes `deviceTreeLength` before XNU reads it, then
+  freezes growth (in-place writes only). The scan thread and the hook share a mutex, so a poll
+  cannot grow the tree while the hook freezes it. `tests/test_dt_fixup.c` checks the hook
+  finalizes without a poll, republishes the length, and that later polls or a tree held after
+  kernel entry never grow it; `build/test_dt_fixup` and `build/test_mmu` (370 checks) pass on
+  the build Mac. Not booted in a guest: the next Sequoia 2 GB and 3 GB boots with display
+  identity should log `device tree: kernel entry: tree frozen ...` before XNU's lines and boot.
+- The "the guest isn't starting" judge still calls `henge_vm_note_stall`
+  (`ios/Henge/Native/henge-vm.c`, `hv_vm_note_stall` in `host/vm.c`): once per boot it prints
+  each CPU's state, guest PC, DAIF and monitored exclusive address, the word there read
+  through the guest's page tables, and the CPU's last dispatcher-entered blocks.
+- The earlier dt_fixup change stays: once `boot_args` names the final tree the whole-RAM
+  product-name anchor is skipped (`host/dt_fixup.c`), so iBoot's template is not rewritten
+  during handoff; `test_string_anchor_skipped_once_final_held` covers it.
 
 ### The network device checksums only the IP datagram, and says whether DHCP got through
 - A frame the guest leaves the checksum to the device (`F_CSUM`, on by default) can come with

@@ -1449,6 +1449,66 @@ int main(void) {
             printf("  FAIL iBoot page patch touched Sequoia's iBoot\n"), failures++;
         memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
         memcpy(check, sig2, sizeof sig2);
+
+        /* macOS 27.3's iBootStage2 also panics at 2 GB in its region allocator
+           (iBoot Panic 12fee2c9d9c358a:703): the page scanner moves the free span to
+           [0xD1400000, 0xE0A00000) and cuts the kernelcache reservation from 480 MB to
+           128 MB. The stage's check and kernelcache request share a page; the free-span
+           init is on another page. Each sequence is matched by its exact instructions. */
+        static const uint32_t free_init[3] = {0x52ae1408u, 0x8b080261u, 0x52bd1520u};
+        static const uint32_t free_new[3] = {0x52ae1408u, 0x8b080261u, 0x52ba2800u};
+        static const uint32_t kcache_init[3] = {0x52803f40u, 0x52a3c001u, 0xd2800002u};
+        static const uint32_t kcache_new[3] = {0x52803f40u, 0x52a10001u, 0xd2800002u};
+        uint8_t *kc0 = iboot + 0x4000 + 0x200;
+        uint8_t *fr = iboot + 0x8000 + 0x100;
+        uint8_t *kc = iboot + 0x8000 + 0x200;
+        memcpy(kc0, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 2)
+            printf("  FAIL iBootStage2 page patch did not patch the check and kernelcache reservation\n"), failures++;
+        checks++;
+        if (memcmp(kc0, kcache_new, sizeof kcache_new) != 0)
+            printf("  FAIL iBootStage2 page patch left the kernelcache reservation wrong\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 check/kernelcache patch matched twice\n"), failures++;
+        memset(kc0, 0, sizeof kcache_init);
+        memcpy(check, sig2, sizeof sig2);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        memcpy(fr, free_init, sizeof free_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull) != 2)
+            printf("  FAIL iBootStage2 allocator patch did not patch the free span and kernelcache reservation\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_new, sizeof free_new) != 0)
+            printf("  FAIL iBootStage2 free-span patch left the wrong span\n"), failures++;
+        checks++;
+        if (memcmp(kc, kcache_new, sizeof kcache_new) != 0)
+            printf("  FAIL iBootStage2 allocator patch left the kernelcache reservation wrong\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch matched twice\n"), failures++;
+        memcpy(fr, free_init, sizeof free_init);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0xc0000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch touched a 3 GB guest\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_init, sizeof free_init) != 0 || memcmp(kc, kcache_init, sizeof kcache_init) != 0)
+            printf("  FAIL iBootStage2 allocator patch changed a 3 GB guest's bytes\n"), failures++;
+        /* Sequoia's iBoot gets neither allocator patch either. */
+        memcpy(iboot + 0x6c000 + 0x300, "iBoot-11881.140.96", 18);
+        memcpy(fr, free_init, sizeof free_init);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch touched Sequoia's iBoot\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_init, sizeof free_init) != 0 || memcmp(kc, kcache_init, sizeof kcache_init) != 0)
+            printf("  FAIL iBootStage2 allocator patch changed Sequoia's iBoot bytes\n"), failures++;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memset(fr, 0, sizeof free_init);
+        memset(kc, 0, sizeof kcache_init);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

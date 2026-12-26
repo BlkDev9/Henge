@@ -58,6 +58,12 @@ static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
 static int dt_fixup_on;
+/* XNU entry: the engine's dispatcher calls this on CPU 0 before the first high-VA block runs,
+   so the device tree's last growth and boot_args length update happen before XNU's DTEnd is set. */
+static void on_kernel_entry(HvMachine *mm) {
+    (void)mm;
+    if (dt_fixup_on) hv_dt_fixup_kernel_entry();
+}
 static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
@@ -966,7 +972,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                 builtin ? "built-in" : "external", model_id, panel_id);
     }
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
-    if (dt_fixup_on) hv_dt_fixup_run();
+    if (dt_fixup_on) {
+        hv_dt_fixup_run();
+        m.on_kernel_entry = on_kernel_entry;
+    }
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;

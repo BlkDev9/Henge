@@ -425,6 +425,11 @@ typedef struct HvMachine {
     /* The guest executed XNU's debugger trap (0xe7ffdeff, Debugger()/panic). The board prints the
        panic text it can find, once per machine. NULL until a board sets it. */
     void (*guest_trap)(struct HvMachine *m, uint64_t pc);
+    /* The guest's kernel is about to run its first high-VA EL1 block: called once per machine,
+       before that block is translated or executed, so the host can finish the device tree before
+       XNU fixes its DTEnd from boot_args' deviceTreeLength (host/vm.c, host/dt_fixup.c). NULL when
+       no board sets it. */
+    void (*on_kernel_entry)(struct HvMachine *m);
     _Atomic int power_off_asked; /* the host pressed the virtual power button: a debugger trap from here
                                     on is a panic on the way out, not one to ride out for 64 repeats */
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
@@ -602,11 +607,15 @@ HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
    is not the one this knows (only mBoot-20457 is matched; earlier releases' iBoot is left
    alone). */
 int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base);
-/* Both macOS 27 iBoot stages (Stage1 and the Stage2 it loads over itself at the same base)
-   assert usable RAM is at least 2 GB with `lsr x8, x0, #31 ; cbz x8, <panic>`. Patch that
-   pair anywhere in the 16 KB firmware page at page_pa (the page being translated), so a
-   Stage2 whose check Stage1's patch never reached passes at 2 GB too. Only mBoot-20457
-   iBoot images are patched. Returns how many checks were patched. */
+/* macOS 27's iBootStage2 (mBoot-20457) at 2 GB: the 2 GB usable-RAM check (both stages
+   assert usable RAM is at least 2 GB with `lsr x8, x0, #31 ; cbz x8, <panic>`, patched
+   anywhere in the 16 KB firmware page at page_pa), the region allocator's free-span base
+   (moved into the unused [0xD1400000, 0xE0A00000) hole, where the allocator's fixed-region
+   scan caps the top) and the kernelcache reservation (480 MB cut to 128 MB), so the
+   allocator does not panic with iBoot Panic 12fee2c9d9c358a:703. Each matching
+   instruction sequence in the page being translated is patched once. Only mBoot-20457
+   iBoot images and guest RAM under 2 GB + 10 MB are patched. Returns how many patches
+   were applied. */
 int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, uint64_t page_pa);
 /* Diagnostics: the block whose code starts at or before host address pc (nearest), or NULL. */
 HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc);

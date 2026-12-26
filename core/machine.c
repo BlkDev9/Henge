@@ -1312,13 +1312,27 @@ int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
 }
 
 int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, uint64_t page_pa) {
-    /* iBootStage2 replaces iBootStage1 at 0x7006c000 and runs the same RAM check (the 2 GB
-       boot panicked there with the same id, b52410ccdddf740:497, right after Stage1's own
-       check was patched). Its check may sit anywhere in its image, so the pair is matched
-       wherever the low-VA EL1 page about to be translated has it: `lsr x8, x0, #31` and the
-       `cbz x8, ...` (or w8) after it. The page is patched in place before its block is
-       translated, so the translation sees the NOP. Only mBoot-20457 iBoot is matched: an
-       earlier release's iBoot (Sequoia's iBoot-11881) boots at 2 GB without the patch. */
+    /* macOS 27's iBoot (mBoot-20457) is sized for more than 2 GB of RAM in three ways.
+       iBootStage2 replaces iBootStage1 at 0x7006c000 and repeats the 2 GB usable-RAM check
+       (the boot panicked there with the same id, b52410ccdddf740:497, right after Stage1's
+       check was patched). Its check may sit anywhere in its image, so the pair `lsr x8, x0,
+       #31` and the `cbz x8, ...` (or w8) after it is matched wherever the low-VA EL1 page
+       about to be translated has it and its branch is NOPed. The page is patched in place
+       before its block is translated, so the translation sees the patch.
+       The same stage then panics in its region allocator with iBoot Panic
+       12fee2c9d9c358a:703 (out of space) at 2 GB: the free span starts at 0xE8A90000, just
+       above the fixed regions' last block (0xE8A8C000), and the kernelcache asks region
+       0x1FA for 480 MB (0x1E000000), while 2 GB leaves only 117 MB above the base. Two
+       unique instruction sequences fix that for 2 GB: the free-span init's
+       `mov w0, #-0x17570000` (the 0xE8A90000 base; `x1` stays the RAM end) becomes
+       `mov w0, #0xD1400000`, starting the span in the unused 246 MB hole
+       [0xD1400000, 0xE0A00000) below the fixed region at 0xE0A00000 (the allocator's own
+       fixed-region scan then stops the top at that region, leaving 245.5 MB after its
+       448 KB top-placed regions), and the kernelcache reservation's size drops from
+       480 MB to 128 MB (0x08000000), enough for the 78 MB kernelcache and its other
+       allocations with room to spare. The 3 GB and 4 GB boots fit 480 MB and are left
+       alone, as are earlier releases' iBoot (Sequoia's iBoot-11881 boots at 2 GB without
+       the patch); only mBoot-20457 images are matched. */
     if (!ram || ram_base != 0x70000000ull || ram_size >= 0x80a00000ull) return 0;
     if ((page_pa & 0x3fffull) || page_pa < ram_base || page_pa + 0x4000 > ram_base + ram_size) return 0;
     if (!iboot_is_macos27(ram, ram_size, ram_base)) return 0;
@@ -1334,6 +1348,23 @@ int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_ba
         memcpy(page + i + 4, &nop, 4);
         patched++;
         i += 4;
+    }
+    static const uint32_t free_init[3] = {0x52ae1408u, 0x8b080261u, 0x52bd1520u}; /* mov w8,#0x70a00000 ; add x1,x19,x8 ; mov w0,#-0x17570000 */
+    const uint32_t free_new = 0x52ba2800u; /* mov w0, #0xd1400000 */
+    static const uint32_t kcache_init[3] = {0x52803f40u, 0x52a3c001u, 0xd2800002u}; /* mov w0,#0x1fa ; mov w1,#0x1e000000 ; mov x2,#0 */
+    const uint32_t kcache_new = 0x52a10001u; /* mov w1, #0x08000000 */
+    for (size_t i = 0; i + 12 <= 0x4000; i += 4) {
+        uint32_t w[3];
+        memcpy(w, page + i, sizeof w);
+        if (w[0] == free_init[0] && w[1] == free_init[1] && w[2] == free_init[2]) {
+            memcpy(page + i + 8, &free_new, sizeof free_new);
+            patched++;
+            i += 8;
+        } else if (w[0] == kcache_init[0] && w[1] == kcache_init[1] && w[2] == kcache_init[2]) {
+            memcpy(page + i + 4, &kcache_new, sizeof kcache_new);
+            patched++;
+            i += 8;
+        }
     }
     return patched;
 }

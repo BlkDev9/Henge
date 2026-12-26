@@ -11,10 +11,10 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-/* The root's rom insert waits for iBoot's finalize, so it lands after the guest's kernel has
-   the tree: it is off unless HV_DT_INSERTS asks for it (host/dt_fixup.c, rom_insert). The
-   tests that check the rom turn the knob on, and off again: a real boot's default is off.
-   The /product display identity insert runs without the knob, as it always did. */
+/* The root's rom insert waits for iBoot's finalize: it is off unless HV_DT_INSERTS asks for it
+   (host/dt_fixup.c, rom_insert). The tests that check the rom turn the knob on, and off again:
+   a real boot's default is off. The /product display identity insert runs without the knob, as
+   it always did, and both are finalized before XNU starts by hv_dt_fixup_kernel_entry. */
 static void inserts_on(void) { setenv("HV_DT_INSERTS", "1", 1); }
 static void inserts_off(void) { unsetenv("HV_DT_INSERTS"); }
 
@@ -1484,6 +1484,56 @@ static void test_boot_args_holds_and_inserts_at_once(void) {
     free(ram);
 }
 
+/* XNU fixes DTEnd from boot_args' deviceTreeLength at its first instructions; a tree that
+   grew after that panics in device_tree.c. The kernel-entry hook finishes the tree and
+   republishes the length before any kernel code runs, and freezes growth after it. */
+static void test_kernel_entry_finalizes_and_freezes(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, tree = 0x30000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    uint64_t virt = 0xfffffe0000000000ull, v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    uint32_t l = (uint32_t)tlen;
+    memcpy(ram + ba + 104, &l, 4);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry(); /* no poll: the hook finds boot_args and finalizes at once */
+    CHECK(memmem(ram + tree, size - tree, "partially-occluded-display", 26) != NULL);
+    CHECK(memmem(ram + tree, size - tree, "artwork-device-subtype", 23) != NULL);
+    uint32_t got = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120)); /* three 40-byte keys inserted; length republished */
+    hv_dt_fixup_kernel_entry();           /* a second call is a no-op */
+    hv_dt_fixup_poll();                   /* and later polls cannot grow the frozen tree */
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120));
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* A tree held only after kernel entry still gets its identity written in place, but no
+       inserts: growing it would move nodes past the DTEnd XNU already fixed. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry(); /* no boot_args anywhere: freezes with no final tree yet */
+    CHECK(hv_dt_fixup_tree(tree, tlen) == 1);
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + tree, tlen, "MacBook Air (M2, 2022)", 23) != NULL); /* in-place identity */
+    CHECK(memmem(ram + tree, tlen, "partially-occluded-display", 26) == NULL); /* no growth after entry */
+    CHECK(memmem(ram + tree, tlen, "artwork-device-subtype", 23) == NULL);
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 /* The grow slack is the zero run from the tree's real end, walked, not from the
    length boot_args publishes: a non-zero byte inside the published padding stops
    the growth too, and is not overwritten. */
@@ -1542,6 +1592,7 @@ int main(void) {
     test_final_length_keeps_command_line();
     test_display_corner();
     test_boot_args_holds_and_inserts_at_once();
+    test_kernel_entry_finalizes_and_freezes();
     test_growth_slack_starts_at_the_tree_end();
     test_string_anchor_skipped_once_final_held();
     test_tracked_adt_repatched_after_iboot_write();

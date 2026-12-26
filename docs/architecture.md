@@ -201,8 +201,10 @@ were built, not the growth — `76ed1f5` had taken the insert out whole while th
 name). A copy may still grow only 64 bytes, for a longer serial alone; the finished tree may
 grow into the zero run from its real end (up to 368 bytes: the seven keys and the root's
 rom), and `patch_final` republishes its length in `boot_args` after a grow. `boot_args` is
-read at every poll tick and the scan pass runs in short slices, so the final tree is held and
-patched while iBoot is still finalizing it, before the kernel copies it. All of it goes in
+read at every poll tick and the scan pass runs in short slices; the final tree is held and
+patched while iBoot is still finalizing it or, at the latest, by the kernel-entry hook before
+XNU's first instruction (see below), and frozen there so a later poll cannot move it past
+XNU's `DTEnd`. All of it goes in
 only with the Mac's
 display identity switch on (in the app's machine settings, on by default;
 `HvVmConfig.omit_display_identity` / `hv_dt_fixup_set_display_identity()`). Resolution, the
@@ -508,11 +510,13 @@ resolved values over the shifted bytes: the AppleImage4 "non-sensical crypto
 hash method" panic, 2026-12-15). That wait came from 41c18ae (12-16, the
 rounded-corners commit), and it also caught the `/product` display identity
 insert, which had run at the first poll after `boot_args` named the tree,
-while iBoot still ran. The display identity insert is back at that time (the
-tall menu bar and Dynamic Island worked there, and need no knob); the root's
+while iBoot still ran. The display identity insert runs at the first poll after `boot_args` names the
+tree (the tall menu bar and Dynamic Island worked there, and need no knob), or in
+the kernel-entry hook below if no poll gets there first; the root's
 rom insert is off unless `HV_DT_INSERTS=1` (or `on`): it waits for iBoot's
-finalize, so it lands after the guest's kernel has the tree, and the log of
-22:01 shows it: the kernel's own vmm-present answer was 1 for apsd and
+finalize, and before the hook the log of
+22:01 shows it landing after the guest's kernel had the tree: the kernel's own
+vmm-present answer was 1 for apsd and
 WindowServer until `root gains rom` (the root's rom moved every child node by
 44 bytes, `/chosen` among them), then 0 at the hook's block, the hook took 0
 for not being the handler and stood down, and the guest -- answering bare
@@ -526,7 +530,19 @@ The tree's length is
 `boot_args`' `deviceTreeLength`, a 32-bit field
 at +104 (with `CommandLine` at +108); after a grow it is republished there as a
 uint32, every poll while the fixup stands, so a length iBoot wrote from before the
-move is put right again.
+move is put right again. XNU fixes its own `DTEnd` once, from that length at
+`SecureDTInit` (its first instructions), so the last grow must happen before the
+kernel runs: the dispatcher calls the host's kernel-entry hook
+(`HvMachine.on_kernel_entry` in `core/machine.h`, `hv_dt_fixup_kernel_entry` in
+`host/dt_fixup.c`) on the first high-VA EL1 block, before that block is
+translated or executed. There the final tree is found through `boot_args`,
+patched (the display identity insert, a grown slot, the root's rom) and its length
+republished; after that the tree is frozen (in-place writes only). A tree grown
+after XNU started left nodes past `DTEnd` and panicked in `device_tree.c`
+("Device tree pointer outside of device tree region"), or stalled the 3 GB boot
+in the kernel with no frame; turning the display identity switch off avoided it.
+The scan thread and the kernel-entry hook share a mutex so a poll cannot grow the
+tree while the hook freezes it.
 
 ## Sharing
 
