@@ -6,6 +6,17 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### macOS 27's minimum guest memory drops from 4 GB to 3 GB
+
+- `Device.minimumRAMGB(forOS:)` now returns 3 GB for macOS 27 instead of 4
+  (`ios/Henge/Hardware.swift`): MacStadium's 2026 matrix puts the iBootStage1 panic at 2 GB or
+  less ("macOS 27 VMs need more than 2 GB of RAM to boot"), and Henge was rounding that up to
+  4 GB and raising any smaller machine to it. A 3 GB Mac now stays 3 GB at boot
+  (`GuestMemory.prepare`), the Memory stepper and install picker allow 3 GB for macOS 27, and a
+  new macOS 27 Mac on a 6 GB device is made with its suggested 3 GB instead of being forced to 4.
+  The memory notes say the floor is 3 GB. If a 3 GB macOS 27 still panics in iBootStage1, return
+  the floor to 4; not compiled or booted here (no Xcode in the sandbox).
+
 ### The app's spill file now defaults to 512 MB instead of 2 GB
 
 - The Translation cache › Spill size choice in `ios/Henge/EngineTuning.swift` now starts at 512 MB

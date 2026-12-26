@@ -88,18 +88,19 @@ enum Device {
 
     /// The least memory a macOS release boots with, in GB. macOS 27's iBootStage1 (mBoot-20457)
     /// panics at 2 GB or less before its first banner (MacStadium, 2026: "macOS 27 VMs need more
-    /// than 2 GB of RAM to boot"); 15.x and 26.x boot at 2 GB and below. 4 GB is the least this
-    /// app gives macOS 27.
+    /// than 2 GB of RAM to boot"); 15.x and 26.x boot at 2 GB and below. 3 GB clears that floor
+    /// and leaves the memory 2 GB does not; if a 3 GB macOS 27 still panics in iBootStage1, raise
+    /// this back to 4.
     static func minimumRAMGB(forOS osName: String?) -> Int {
         guard let os = osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression),
               let major = Int(os[r].prefix(while: { $0.isNumber })), major >= 27 else { return 1 }
-        return 4
+        return 3
     }
 
     /// What a choice risks on this device, if anything. An install always gets at least 2 GB (Installer.install).
     static func memoryNote(_ gb: Int, osName: String? = nil) -> String? {
         if gb < minimumRAMGB(forOS: osName) {
-            return "macOS 27's first boot stage panics with 2 GB or less: this Mac needs 4 GB."
+            return "macOS 27's first boot stage panics with 2 GB or less: this Mac needs at least 3 GB."
         }
         if gb < 4 { return "macOS has little room under 4 GB, so it can be very slow." }
         if gb > suggestedRAMGB { return "More than \(suggestedRAMGB) GB is a lot for this \(name): iOS may close Henge when macOS gets busy." }
