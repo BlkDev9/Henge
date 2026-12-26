@@ -6,6 +6,91 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The JIT cache keeps its cold code in bounds, TLB misses go through one shared slow path, and engine diagnostics move into their own section
+
+- The translation cache's on-disk warm image is only admitted once the arena is mostly full
+  (`hv_trans_cache_admit`, `core/trans_cache.c`): a plan is replaced only after the loaded
+  image has been used past a gate threshold, 90% of the arena by default
+  (`HV_TRANS_WARM_PCT`, clamped 5..100), so loading a warm image no longer throws away its
+  hot plans almost immediately. Cold spills get their own smaller budget, half the spill
+  ring clamped to 64..512 MB (`HV_SPILL_COLD_MB` overrides), instead of crowding out warm
+  code. The stats log prints the load's warm/cold fill and arena MB, plus the cold budget,
+  gate spilled and dropped counts, and arena turn-overs with their total time.
+- The TLB-miss slow path is one shared routine instead of a per-site block: a site's cold
+  out-of-line stub is now a two-pool-entry descriptor (pc48, operation, flags, join distance,
+  and a placement-patched retry offset) that jumps through `hv_memslow_thunk`
+  (`host/enter.S`, `HV_CPU_MEMSLOW_THUNK`) and either refills and returns straight to the
+  retry word or saves state and calls `hv_helper`, preserving guest x30 across the jump.
+  Placement patches the retry offset's low 32 bits into the pool entry (new relocation
+  kind 2, new pool kinds `POD_DESC` and `POD_DESC_PATCH`, `core/translate.c`), and the
+  cache format is bumped to version 21 (`henge-trans-21`). Sites that need the old tail
+  (`o->reload`, `HV_K_TEST3`, a join distance of 64 or more, or pool overflow) keep it.
+  On the density microbenchmark (`HV_SUPERBLOCKS=1 HV_GROUPS=1 ./build/density /usr/lib/dyld
+  /bin/ls /bin/zsh`) the TLB-miss slow path drops from 1.45 to 0.60 JIT words per
+  instruction and the total from 7.83 to 7.33 (about 6%).
+- The translation metadata no longer keeps a 1-bit-per-2KB page bitmap and a 32-bit
+  slot-free array: `incoming_bits` (about 107 MB at a 1 GB cache) and `slot_free` (about
+  51 MB) are gone, replaced by one per-slot `slot_tseg` byte that is scanned directly in
+  slices and a `free_bits` atomic bitmap with a free count and hint (about 1.7 MB at 1 GB)
+  (`core/machine.h`, `core/dispatch.c`, `core/translate.c`, `core/machine.c`,
+  `host/vm.c`). Invalidation and eviction claim and release slots through `free_bits`.
+  `tests/test_jit.c` is updated for the removed arrays and still passes.
+- Engine tuning's diagnostics now sit in a `Diagnostics` section (`ios/Henge/EngineTuning.swift`)
+  holding `HV_WC_CHECK`, `HV_TLB_FLUSH_ALL`, `HV_JIT_CAP`, `HV_PREDSTAT`, `HV_VTDEC_LOG`,
+  `HV_VTDEC_TRACE`, `HV_STATS_HASH`, `HV_SCROLL_TRACE` and the `HV_STATS` cadence
+  (Off/1s/5s/10s). New diagnostics report translation-lock waiters and hold time by holder
+  (`HV_TR_PUBLISH`, `HV_TR_RETIRE`, `HV_TR_REVIVE`, `HV_TR_CHAIN`, `HV_TR_UNCHAIN`,
+  `HV_TR_FLUSH`, `HV_TR_EVICT_BLOCKS`, `HV_TR_INVALIDATE`), failed TLB refills, per-holder
+  lock waits, the trans-cache gate and load coverage, and a memory MB breakdown (JIT extent
+  and region, blocks live/reserved, slots touched/reserved, trans arena and entries, spill,
+  guest RAM). The iOS app's default JIT code cache budget now scales with the guest memory
+  limit and physical RAM: 512 MB below a 3.5 GB limit, 1024 MB otherwise, 1331 MB with a
+  5 GB limit on a 15 GB device and 1536 MB with an 8 GB limit on one
+  (`ios/Henge/JIT/JITBootstrap.swift`).
+- Tests added to `tests/test_trans_cache.c` (warm gate threshold, cold spill budget and its
+  override, loaded warm/cold coverage), `tests/test_jit.c` (metadata layout) and
+  `tests/test_mem.c` (shared slow-path replay after a flush and a plan dumped and loaded
+  from a file into another machine). They pass on the build Mac along with
+  `test_classify test_jit_region test_operands test_mmu test_exc test_devices test_workload
+  test_dt_fixup test_shutdown`. Not booted in a guest; the iOS app was not rebuilt after
+  the tuning view changes.
+
+### The Touch Bar's esc key and glass sit on a 3D base, its touches match its picture, and its frames go straight to a layer
+
+- The Touch Bar and the esc key now wear a three-dimensional key cap: each face sits on a
+  darker base that leaves a lip below it, and the esc key's face moves down onto that base
+  as its press begins (with the label dimming under the finger), then rises again on
+  release, while it still sends Escape down and up to the Mac (`ios/Henge/TouchBar.swift`).
+- The emulated panel's HID touch report was shifted one byte out of step with its own report
+  descriptor: the tip/in-range bits sat at byte 2, the contact id at byte 3, X and Y across
+  bytes 4-7, and the contact count at byte 31 (the descriptor also declared X's logical
+  maximum as 2217 instead of 2169). The report now starts after the report ID as the
+  descriptor says (tip byte 1, contact id byte 2, X bytes 3-4, Y bytes 5-6, contact count
+  byte 13 after the two finger collections), and the descriptor's X range is 0..2169, so a
+  touch lands where it is made along the whole strip (`devices/xhci.c`,
+  `tests/test_usb_touchbar.c`). The strip's SwiftUI touch is read through a `GeometryReader`
+  over the picture's exact frame, whatever the esc key, gap or padding surround it with.
+- The Touch Bar's picture no longer goes through `UIImage`/`preparingForDisplay()` and a
+  SwiftUI `Image` update for every frame: it is a plain layer (`TouchBarPictureView`) whose
+  `contents` the relay sets directly from a decoded `CGImage` on a background decode queue,
+  with the newest frame winning. `strip` is published only when its shape appears or
+  changes, so a normal frame does no SwiftUI body evaluation at all. The frame store keeps
+  one buffer, skips frames whose pixels did not change, and coalesces its sink wake to at
+  most one queued call, so a burst of guest frames cannot flood the main queue or stall
+  older pictures (`ios/Henge/TouchBar.swift`, `host/share.c`, `tests/test_share.c`).
+- The panel's GINF and UDCL replies now carry the response header (`0x01140000`) the real
+  device's protocol defines, alongside the echoed update id (`devices/xhci.c`).
+
+### Session overlay tools give on single taps, and have a little more room in portrait
+
+- The session's overlay tool buttons (`DeskToolButtonStyle` in `ios/Henge/Theme.swift`) hold
+  their pressed give for a minimum 0.15 s after the finger lifts, so a single quick tap plays
+  the same scale and fade the press does instead of passing too fast to see.
+- The portrait tool row and the floating pill's portrait spacing are slightly wider: the
+  upright row's gap goes from 10 to 12 points (4 from 2 when a saved password adds the
+  biometric tool), and the pill's narrow portrait spacing from 0 to 2
+  (`ios/Henge/SessionView.swift`).
+
 ### macOS 27's iBoot patches cover Stage2's 2 GB allocator panic, stay off earlier releases' iBoot, and a stalled boot says what CPU 0 is waiting on
 
 - macOS 27's iBootStage1 and the iBootStage2 it loads over itself (mBoot-20457) assert that

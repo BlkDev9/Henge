@@ -846,14 +846,51 @@ struct SessionToolsRise: ViewModifier {
     }
 }
 
-/// A session control floating over the Mac's screen: it gives under the finger.
+/// A session control floating over the Mac's screen: it gives under the finger, and a single
+/// tap holds that give long enough to be seen instead of passing too fast to draw.
 struct DeskToolButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
+        DeskToolButtonBody(configuration: configuration)
+    }
+}
+
+/// One tool button's give: down as soon as the finger lands, and held down to `minimumGive`
+/// even when the tap lifts sooner, then let go on `DeskMotion.press` as a press is.
+private struct DeskToolButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var give = false
+    @State private var downAt = Date.distantPast
+    @State private var releaseToken = 0
+
+    /// The shortest give a tap gets: a finger does not stay down long enough for the spring's
+    /// dip to read, so the down state is kept at least this long before it lets go.
+    private static let minimumGive: TimeInterval = 0.15
+
+    var body: some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.86 : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
+            .scaleEffect(give ? 0.86 : 1)
+            .opacity(give ? 0.75 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: give)
+            .onChange(of: configuration.isPressed, initial: true) { _, pressed in
+                if pressed {
+                    releaseToken += 1
+                    downAt = Date()
+                    give = true
+                } else if give {
+                    let remaining = Self.minimumGive - Date().timeIntervalSince(downAt)
+                    releaseToken += 1
+                    if remaining > 0 {
+                        let token = releaseToken
+                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                            guard token == releaseToken else { return }
+                            give = false
+                        }
+                    } else {
+                        give = false
+                    }
+                }
+            }
     }
 }
 

@@ -379,7 +379,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 (unsigned long long)((uint64_t)m.jit.seg_words * m.jit.nseg * 4), m.jit.used, m.jit.end,
                 m.jit.wrapped, m.jit.fill_seg, m.jit.evict_seq, (unsigned long long)m.jit.evict_moved, m.nblocks);
         fprintf(stderr, "  eviction: scan %u/%u done %d, list %u/%u, slots %u/%u, resume %llu; pc is seg %u",
-                m.evict_scan_at, m.evict_scan_words, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
+                m.evict_scan_at, m.evict_scan_n, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
                 m.evict_slots_at, m.evict_slots_n, (unsigned long long)m.evict_resume_at,
                 hv_jit_seg_of(&m, (const uint32_t *)(uintptr_t)pc));
         if (in_rx && m.jit.seg_words) {

@@ -21,6 +21,7 @@
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
 extern void hv_helper_thunk(void);
+extern void hv_memslow_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_ijc_exit_thunk(void);
@@ -612,10 +613,9 @@ static int init_rest(HvMachine *m) {
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
     m->slot_xprev = calloc(m->max_slots, sizeof *m->slot_xprev);
     m->slot_tseg = calloc(m->max_slots, sizeof *m->slot_tseg);
-    m->incoming_stride = (uint32_t)(((size_t)m->max_slots + 63) / 64);
-    m->incoming_bits = calloc((size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
-    m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
-    if (!m->slot_free) return -1;
+    m->free_words = (uint32_t)(((size_t)m->max_slots + 63) / 64);
+    m->free_bits = calloc(m->free_words, sizeof *m->free_bits);
+    if (!m->free_bits) return -1;
     /* Reclaim 64 MiB at a time in the app's 1.5 GiB cache. Every guest CPU waits while one is taken back, but not for
        all of it: the ring takes the segment a segment's fill before the writer needs it, so the exits chained into it
        and the slots its own exits used can both be done in slices, the guest running between them (HV_EVICT_SLICE_US,
@@ -634,7 +634,7 @@ static int init_rest(HvMachine *m) {
        enough resolution to keep hot code in a small cache and each turn-over stays short. */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit));
     if (!m->slots || !m->slot_target || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
-        !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
+        !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->free_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -707,8 +707,10 @@ static int init_rest(HvMachine *m) {
                was named another build's. */
             int refused = HV_TRANS_CACHE_LOADED;
             if (hv_trans_cache_load_why(&m->trans_cache, lp, &refused) == 0)
-                fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s\n", m->trans_cache.count,
-                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp);
+                fprintf(stderr, "hengevm: trans cache: %zu plans (%.1f MB) from %s; %s (arena %.1f MB)\n", m->trans_cache.count,
+                        (double)m->trans_cache.arena_len / (1024.0 * 1024.0), lp,
+                        m->trans_cache.warm ? "warm" : "cold fill (under half the arena)",
+                        (double)m->trans_cache.arena_capacity / (1024.0 * 1024.0));
             else if (refused == HV_TRANS_CACHE_LOAD_MISSING)
                 fprintf(stderr, "hengevm: trans cache: no file at %s yet; translating everything once\n", lp);
             else {
@@ -1146,7 +1148,7 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
    directly by the recording gate (spill_written, and of those how much the boot's cold budget
    allowed: spill_cold), what came back from it (spill_hits: of them, promoted = how many went
    back into the arena), and how many plans making room dropped (evicted). A spill_written far
-   past spill_hits is the gate writing plans nothing asks for; spill_cold at 64 MB with a boot
+   past spill_hits is the gate writing plans nothing asks for; spill_cold at its budget with a boot
    that went on is the budget having been spent, and everything past it dropped unrecorded. */
 int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
@@ -1156,10 +1158,13 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
     }
     HvTransCache *tc = &m->trans_cache;
     fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
-                    "(cold %.1f MB), replayed %llu, promoted %llu, evicted %zu\n",
+                    "(cold %.1f MB of %.1f MB budget), replayed %llu, promoted %llu, evicted %zu; gate spilled %llu, "
+                    "dropped %llu; turn-overs %llu (%.1f ms)\n",
             tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
-            (double)tc->spill_cold / (1024.0 * 1024.0), (unsigned long long)tc->spill_hits,
-            (unsigned long long)tc->promoted, tc->evicted);
+            (double)tc->spill_cold / (1024.0 * 1024.0), (double)hv_trans_cache_spill_cold_budget(tc) / (1024.0 * 1024.0),
+            (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
+            (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
+            (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
     return 0;
 }
 
@@ -1212,8 +1217,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xnext);
     free(m->slot_xprev);
     free(m->slot_tseg);
-    free(m->incoming_bits);
-    free(m->slot_free);
+    free(m->free_bits);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);
@@ -1438,7 +1442,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     /* Exits from other pages chained into the stale blocks go back to their stub
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
-    pthread_mutex_lock(&m->tr_mu);
+    hv_tr_lock(m, HV_TR_INVALIDATE);
     uint32_t *words[256];
     size_t nwords = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
@@ -1479,7 +1483,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     }
     if (nwords) hv_jit_finish_words(&m->jit, words, nwords);
     r->xhead[pg] = 0;
-    pthread_mutex_unlock(&m->tr_mu);
+    hv_tr_unlock(m);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the
        whole cache), here at once and on the other CPUs before they next leave a block (their cache lookups and
        chained exits check exit_req first). Which entries: the page's blocks were cached under one VA page (ijc_va,
@@ -1741,6 +1745,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->exit_routine = (uint64_t)hv_exit;
     cpu->helper_routine = (uint64_t)hv_helper_entry;
     cpu->helper_thunk = (uint64_t)hv_helper_thunk;
+    cpu->memslow_thunk = (uint64_t)hv_memslow_thunk;
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->ijc_exit_thunk = (uint64_t)hv_ijc_exit_thunk;

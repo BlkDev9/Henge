@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 20u
+#define HV_TRANS_CACHE_VERSION 21u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -92,10 +92,13 @@
    every non-spurious acknowledge, EOI and SGI send. Version 20 follows the
    TLB widening to 16 bits (65536 entries per table, HV_CPU_RET_TAB moved past
    it) and the ICC_IAR0_EL1/ICC_EOIR0_EL1 fast path: a version 19 plan's TLB
-   slot shifts and return-table offsets name the old layout. hv_translate_emitter_stamp
+   slot shifts and return-table offsets name the old layout. Version 21 follows
+   the shared TLB-miss slow path: its descriptor's second pool word carries a
+   retry offset patched by placement (a pool-entry relocation, rel kind 2), a
+   version 20 plan still carries the per-site helper tail. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
    file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-20"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-21"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -213,8 +216,8 @@ typedef struct HvTransCache {
     unsigned char *arena;      /* plan blobs, appended; read in place */
     size_t arena_capacity;
     size_t arena_len;          /* the high-water mark: what the tail starts after, which only grows */
-    /* The bytes the plans still hold, which is what "half full" means once the arena has holes in
-       it: the gate (core/translate.c's record_plan) and the log's megabytes read this, and
+    /* The bytes the plans still hold, which is what the warm gate measures against the arena's
+       capacity (HV_TRANS_WARM_PCT): the gate (core/translate.c's record_plan) and the log's megabytes read this, and
        arena_len is only where the tail begins. */
     size_t arena_live;
     /* Where the bytes of the plans that went are: one bit per HV_TC_UNIT of arena, set when no plan
@@ -253,10 +256,20 @@ typedef struct HvTransCache {
     uint32_t *content;
     size_t content_size;
     uint32_t *content_next;   /* per entry: next plan of the same page, entry number + 1 or 0 */
-    /* The arena already holds plans worth keeping: a file gave them, or it has turned over this
-       boot (making room has run). A cache that is not warm has nothing to defend, so record_plan
-       records every block rather than only what came back once the arena is half full. */
+    /* The arena already holds plans worth keeping: a file that covered at least half the arena gave
+       them, or it has turned over this boot (making room has run). A cache that is not warm has
+       nothing to defend, so record_plan records every block. A warm cache admits first-seen plans
+       while its live plans are below warm_pct of the arena (HV_TRANS_WARM_PCT, default 90), past
+       which only blocks that came back once go in (hv_trans_cache_hot). */
     int warm;
+    int warm_pct;              /* percent full at which the warm gate starts (HV_TRANS_WARM_PCT) */
+    int loaded_warm;           /* the file loaded at start put the cache in warm mode (diagnostics) */
+    uint64_t loaded_plans;     /* plans the file at start supplied (diagnostics) */
+    uint64_t loaded_bytes;     /* bytes those plans held in the arena (diagnostics) */
+    uint64_t gate_spilled;     /* first-seen plans the gate sent to the spill (diagnostics) */
+    uint64_t gate_dropped;     /* first-seen plans the gate dropped after the cold budget (diagnostics) */
+    uint64_t turn_overs;       /* turn-overs (making room) this boot (diagnostics) */
+    uint64_t turn_over_ns;     /* time making room held the cache's lock (diagnostics) */
     /* HV_TRANS_PROMOTE (on unless asked): a plan the spill hands back is put into the arena as
        well, marked as one that came back, so the next lookup for those bytes is one index probe.
        Off leaves the arena what this boot translated and the spill where the rest is asked. */
@@ -284,6 +297,7 @@ typedef struct HvTransCache {
        Reading it in the gate is racy by a plan or two, which is what it is for: an exact count here
        would be another lock on the translation path. */
     uint64_t spill_cold;
+    uint64_t spill_cold_cap;   /* bytes of cold plans this boot may append: half the ring, 64..512 MB, or HV_SPILL_COLD_MB */
     /* This boot's text anchor, 0 until it is known (hv_trans_cache_set_anchor): the difference
        between it and an entry's own anchor is what moves that plan's guest addresses to this
        boot's space, and the lookup's invariant keys come from it. */
@@ -346,10 +360,16 @@ int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t fla
 int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
 
 /* Has this (va, pa, flags) already been offered since the arena last turned over? It is recorded either
-   way. A boot asks this before it records once its arena is half full, so that what the arena holds is what
+   way. A boot asks this before it records once its arena is at the warm threshold, so that what the arena holds is what
    came back rather than the newest few thousand translations (see record_plan); two keys in one bit cost a
    plan kept that was not wanted, and nothing else -- the plan still has to match the guest bytes to run. */
 int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
+
+/* record_plan's admission decision for a first-seen block: 0 record it in the arena, 1 put it only in
+   the spill (the arena is at or past its warm threshold and the block is not hot), 2 drop it (the same,
+   with the spill's cold budget spent). The gate reads warm, arena_live and warm_pct; it records hot
+   keys through hv_trans_cache_hot and counts what it drops (gate_dropped). */
+int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
 
 /* Build the (va, pa, flags) index the lookup path uses; a no-op on a cache with no entries.
    Returns 0 on success, -1 on allocation failure. */
@@ -417,11 +437,17 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
 /* Keep one plan in the spill directly, for a block the arena's recording gate did not keep (core/translate.c's
    record_plan: room in a warm arena goes to blocks that came back): the block is still one the code cache will
    take back, and the spill is where its plan can be replayed from until it is asked for twice. Builds the plan
-   blob in a per-thread scratch buffer and appends it to the ring under c->lock. One boot appends only
-   HV_SPILL_COLD_MB of these (64 MB): a caller past that gets -1 and records nothing, see
-   hv_trans_cache_spill_full. Returns 0 when it went in, -1 when there is no spill, its cold budget is spent,
+   blob in a per-thread scratch buffer and appends it to the ring under c->lock. One boot appends only the cold
+   budget (`hv_trans_cache_spill_cold_budget`, half the ring clamped to 64..512 MB): a caller past that gets -1
+   and records nothing, see hv_trans_cache_spill_full. Returns 0 when it went in, -1 when there is no spill, its cold budget is spent,
    or the plan does not fit the format. */
 int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
+
+/* Bytes of cold plans this boot may append to the spill: half the ring, clamped to 64 MB at least and
+   512 MB at most, or HV_SPILL_COLD_MB when set. 0 when there is no spill. */
+uint64_t hv_trans_cache_spill_cold_budget(const HvTransCache *c);
+/* Bytes of the spill mapping (its ring), 0 when there is none. */
+size_t hv_trans_cache_spill_bytes(const HvTransCache *c);
 
 /* 1 when a cold plan would not be taken: no spill at all, or this boot has appended its HV_SPILL_COLD_MB of
    them. The recording gate asks before it builds a plan, so a block past the budget costs nothing. */

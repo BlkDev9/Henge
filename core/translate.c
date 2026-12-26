@@ -264,7 +264,7 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08; on the lab desktop's benchmark, 2026-11-30, 20-70% slower, one
    JavaScriptCore run 11x). */
-enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST, POD_PC48, POD_HELPER };
+enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST, POD_PC48, POD_HELPER, POD_DESC, POD_DESC_PATCH };
 
 /* A literal use of a pool entry, for the fix-up pass to patch into the pool. Counted on its own:
    dedup shares a pool entry between several LDRs, so the fixes no longer share the pool's bound. */
@@ -513,12 +513,36 @@ static int use_xjump(void) {
 }
 
 /* One exit slot, from the ones the last eviction freed or a new one. ~0u when there are none, which
-   means the exit is written without chaining. Translations run in parallel: the counters are looked
-   at before they are bumped, so that a long run with no eviction or flush cannot take them round
-   past 2^32 and hand out a slot in use. */
+   means the exit is written without chaining. Translations run in parallel: freed slots are bits in
+   m->free_bits, claimed with an atomic clear of the bit (nslot_free is the hint that there are any);
+   new slots are handed out by an atomic bump of nslots. A long run with no eviction or flush cannot
+   take the counters round past 2^32 and hand out a slot in use. */
 static uint32_t slot_take(HvMachine *m) {
-    uint32_t k = __atomic_load_n(&m->slot_take, __ATOMIC_RELAXED) < m->nslot_free ? __atomic_fetch_add(&m->slot_take, 1, __ATOMIC_RELAXED) : ~0u;
-    if (k < m->nslot_free) return m->slot_free[k]; /* freed by the last eviction */
+    if (__atomic_load_n(&m->nslot_free, __ATOMIC_ACQUIRE) > 0) {
+        uint32_t words = m->free_words;
+        uint32_t hint = __atomic_load_n(&m->slot_free_hint, __ATOMIC_RELAXED);
+        for (uint32_t k = 0; k < words; k++) {
+            uint32_t w = (hint + k) % words;
+            uint64_t bits = __atomic_load_n(&m->free_bits[w], __ATOMIC_ACQUIRE);
+            while (bits) {
+                uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                uint64_t expect = bits;
+                if (__atomic_compare_exchange_n(&m->free_bits[w], &expect, bits & ~(UINT64_C(1) << b), 1,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    uint32_t idx = w * 64 + b;
+                    if (idx >= m->max_slots) { /* cannot happen: bits are set only below max_slots */
+                        bits = expect & ~(UINT64_C(1) << b);
+                        continue;
+                    }
+                    __atomic_store_n(&m->slot_free_hint, w, __ATOMIC_RELAXED);
+                    __atomic_fetch_sub(&m->nslot_free, 1, __ATOMIC_RELAXED);
+                    return idx;
+                }
+                bits = expect;
+            }
+            if (__atomic_load_n(&m->nslot_free, __ATOMIC_RELAXED) == 0) break;
+        }
+    }
     if (__atomic_load_n(&m->nslots, __ATOMIC_RELAXED) < m->max_slots) {
         uint32_t slot = __atomic_fetch_add(&m->nslots, 1, __ATOMIC_RELAXED);
         return slot < m->max_slots ? slot : ~0u;
@@ -2547,13 +2571,39 @@ static void emit_ool(Emit *e) {
         uint32_t before = e->n;
         int why = o->kind == OOL_EXIT ? 0 : o->kind == OOL_GROUP ? 4 : refill ? 2 : 1;
 #define TALLY_WORDS() do { if (e->m->stats_interval) e->m->stats.words_ool_kind[why] += e->n - before; } while (0)
-        if (refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
+        /* The shared TLB-miss slow path: a compact descriptor (two pool entries) and a three or four
+           word stub that jumps to hv_memslow_thunk. Only for the common shape -- no live-base reload,
+           scratch registers are the free ones (so no unspill), and the join is within 63 hot words of
+           the retry -- with the legacy inline tail kept for the rest. */
+        uint32_t jdist = o->join >= o->retry ? o->join - o->retry : 64u;
+        int shared = refill && !hv_knob[HV_K_TEST3] && o->reload == 0 && jdist < 64u &&
+                     e->npool + 2 <= MAX_LITS && e->nfix + 1 <= MAX_FIXES && e->nrel + 1 <= MAX_RELS;
+        if (!shared && refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
+        if (shared) {
+            uint32_t desc = e->npool;
+            e->pool[desc] = (o->pc & 0xffffffffffffull) | ((uint64_t)HV_OP_MEM << 48) |
+                            ((uint64_t)o->rflags << 52) | ((uint64_t)jdist << 58);
+            e->pkind[desc] = POD_DESC;
+            e->pool[desc + 1] = (uint64_t)o->insn << 32;   /* low 32 bits patched with the retry offset */
+            e->pkind[desc + 1] = POD_DESC_PATCH;
+            e->npool += 2;
+            if (o->addr != 6) put(e, MOV_X(6, o->addr));
+            put_adr_pool(e, 7, desc);
+            put(e, LDR_X(15, 28, HV_CPU_MEMSLOW_THUNK));
+            put(e, BR_X(15));
+            e->rel[e->nrel].at = desc + 1;
+            e->rel[e->nrel].target = o->retry;
+            e->rel[e->nrel].from_cold = 2;
+            e->nrel++;
+            TALLY_WORDS();
+            continue;
+        }
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
             uint32_t len = (uint32_t)(g->hi - g->lo);
@@ -2926,32 +2976,19 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     /* A full table is not the end of recording when there is a spill: add_plan makes room, which
        appends what it drops before it drops it. Without one a full table just stops, as it did. */
     if (!b->ninsns || (c->count >= c->capacity && !c->spill)) return;
-    /* A block not translated before in this window is recorded in the arena only while it is under half full,
-       where a cold boot still leaves a file of what it translated; past that, the room goes to blocks that came
-       back (hv_trans_cache_hot). One it has not seen twice yet goes to the spill instead
-       (hv_trans_cache_spill_put) while the spill's cold budget lasts -- it is still a block the code cache will
-       take back, and the ring is where its plan can wait for it without turning the arena over -- and is not
-       recorded at all once that budget is spent.
-       The budget is what keeps a boot's writes to the flash bounded. The gate does not slow recording down, it
-       moves it: without a budget every block the guest translates is appended to the ring, and a macOS boot is
-       about 4M blocks -- 2.4 GB of writes, the 2 GB ring wrapped inside the boot, and the guest's own disk
-       waiting behind the host's writes on the same flash. That is the boot of build 0929f69, unusable for it,
-       and why a boot with a cache file in front of it ran slower than one without. A cold plan past the budget
-       costs nothing to skip: a block the code cache lets go is translated again, and that second translation
-       marks it hot, which is what the arena keeps.
-       What this is not: a bound on the arena's own drops. Those are written too (make_room_locked), and the
-       arena turning over is the rate the ring is sized for. A cache is warm when a file gave it plans or making
-       room has run, not when the arena is half full: a boot with no file to start from has nothing worth
-       defending, and stopping it at half full left half of a 256 MB arena unused on exactly the boot whose file
-       every boot after it reads. So the first boot fills, and from a file or the first turn-over the half-full
-       rule is what keeps the arena to what came back, and the ring to what came back too. The gate reads the
-       live bytes (`arena_live`), not the arena's high-water mark: with a free list the arena keeps its holes,
-       so what the plans still occupy is the only thing "half full" can mean. */
-    int spill_only = 0;
-    if (c->warm && c->arena_live * 2 >= c->arena_capacity && !hv_trans_cache_hot(c, b->va, b->pa, b->flags)) {
-        if (hv_trans_cache_spill_full(c)) return;
-        spill_only = 1;
-    }
+    /* The policy is hv_trans_cache_admit's (core/trans_cache.c): a cold cache records first-seen plans
+       into the arena; a warm one records them while the arena is below its warm threshold
+       (HV_TRANS_WARM_PCT, 90% by default) and past that only blocks that came back once
+       (hv_trans_cache_hot). A plan the gate sends past the arena goes to the spill while the boot's
+       cold budget lasts (hv_trans_cache_spill_put) and is dropped once that is spent. The budget
+       bounds a boot's flash writes: without it a macOS boot appends ~4M blocks -- 2.4 GB -- to the
+       ring. A cache is warm only when a file covered at least half the arena, or making room has run;
+       a file that supplied a handful of plans is a cold boot with somewhere to start. The gate reads
+       live bytes (arena_live), not the arena's high-water mark: with a free list the arena keeps its
+       holes, so what the plans still occupy is the only thing "room" can mean. */
+    int admit = hv_trans_cache_admit(c, b->va, b->pa, b->flags);
+    if (admit == 2) return;
+    int spill_only = admit == 1;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL || e->nocache) return;
     /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
@@ -2994,8 +3031,14 @@ static void record_plan(HvMachine *m, HvBlock *b) {
             break;
         case POD_PC48:
         case POD_HELPER:
+        case POD_DESC:
             /* A packed record with a canonical guest address in its low 48 bits: only those move. */
             kind = HV_TC_POOL_PC48;
+            break;
+        case POD_DESC_PATCH:
+            /* The shared TLB-miss descriptor's second word: retry offset (patched at placement) and guest
+               instruction word (a constant). */
+            kind = HV_TC_POOL_PLAIN;
             break;
         case POD_KEY:
             /* A TLB exec tag of a guest page and the recording run's host mapping: not an address that
@@ -3042,7 +3085,14 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
-        if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
+        if (e->rel[k].from_cold == 2) {
+            /* A shared TLB-miss slow-path descriptor: patch its low 32 bits with the retry site's word
+               offset from jit.base. The high 32 bits hold the guest instruction, left as emitted. */
+            if (at < e->npool) {
+                uint64_t off = (uint64_t)((dst + target) - m->jit.base);
+                e->pool[at] = (e->pool[at] & ~0xffffffffull) | (uint32_t)off;
+            }
+        } else if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
     }
     /* The cross-page addend each exit chains with, which put_branch_exit gave the slot as the block was emitted:
@@ -3313,7 +3363,9 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
        the block is decoded again and the rest of the plan is not tried. */
     for (uint32_t k = 0; k < e->nrel; k++) {
         const HvTransCacheRel *r = &e->rel[k];
-        if (r->at < (r->from_cold ? e->pool_at : e->nhot)) continue;
+        if (r->from_cold == 2) {
+            if (r->at < e->npool) continue;   /* a pool entry of the block's descriptor */
+        } else if (r->at < (r->from_cold ? e->pool_at : e->nhot)) continue;
         if (m->stats.plan_bad++ < 4)
             fprintf(stderr, "hengevm: trans cache: plan at va %llx: link %u at %u (cold %u) to %u, out of hot %u, cold %u; decoded again\n",
                     (unsigned long long)b->va, k, r->at, (unsigned)r->from_cold, r->target, e->nhot, e->pool_at);

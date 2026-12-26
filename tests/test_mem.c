@@ -218,6 +218,80 @@ int main(void) {
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
     failed += test_mmio(&m);
+
+    /* The shared TLB-miss slow path's descriptor must survive a plan: record the blocks, flush the code
+       cache, and run the program again with an empty TLB so the replayed descriptor's placement-patched
+       retry offset is the one used. */
+    {
+        const TestProgram *p = &programs[0];
+        static HvCpu init, native, jit;
+        hv_trans_cache_free(&m.trans_cache);
+        if (hv_trans_cache_init(&m.trans_cache, 64, 1u << 20) != 0) return 1;
+        m.trans_cache.recording = 1;
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 97, (uint64_t)(uintptr_t)stack + STACK_SIZE / 2);
+        init.x[0] = (uint64_t)(uintptr_t)data;
+        data_seed = 13;
+        run_native(p, &init, &native, reset_data);
+        static uint8_t native_data[DATA_SIZE];
+        memcpy(native_data, data, DATA_SIZE);
+        reset_data();
+        int bad = m.trans_cache.count != 0;
+        bad |= run_jit(&m, p, &init, &jit, NULL);
+        bad |= m.trans_cache.count == 0;
+        hv_flush_blocks(&m);
+        reset_data();
+        m.stats_interval = 1000000;
+        m.stats.cache_replays = 0;
+        if (!bad) bad = run_jit(&m, p, &init, &jit, NULL);
+        bad |= m.stats.cache_replays == 0;
+        m.stats_interval = 0;
+        if (!bad) bad = compare_cpus("replay", &native, &jit);
+        for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
+            if (memcmp(native_data + off, data + off, 8) != 0) bad = 1;
+        printf("%-11s %-18s: %s (%llu replayed)\n", "replay", "shared slow path", bad ? "FAIL" : "ok",
+               (unsigned long long)m.stats.cache_replays);
+        /* The same plan through the file: a plan's descriptor kinds and pool-patch link survive a dump
+           and load into another machine, and place with a fresh retry offset there. */
+        char path[512];
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !*tmp) tmp = "/tmp";
+        snprintf(path, sizeof path, "%s%stest-mem-replay.cache", tmp, tmp[strlen(tmp) - 1] == '/' ? "" : "/");
+        remove(path);
+        int bad_file = hv_trans_cache_dump(&m.trans_cache, path) != 0;
+        static HvMachine m2;
+        if (!bad_file && hv_machine_init(&m2, 4u << 20) != 0) bad_file = 1;
+        if (!bad_file) {
+            uint64_t code = (uint64_t)(uintptr_t)mem_programs_begin;
+            hv_machine_add_ram(&m2, code, (uint64_t)(mem_programs_finish - mem_programs_begin), (void *)mem_programs_begin, 1);
+            hv_machine_add_ram(&m2, (uint64_t)(uintptr_t)stack, STACK_SIZE, stack, 0);
+            hv_machine_add_ram(&m2, (uint64_t)(uintptr_t)data, DATA_SIZE, data, 0);
+            hv_trans_cache_free(&m2.trans_cache);
+            if (hv_trans_cache_init(&m2.trans_cache, 64, 1u << 20) != 0) bad_file = 1;
+            m2.trans_cache.fingerprint = m.trans_cache.fingerprint;
+            if (!bad_file && hv_trans_cache_load(&m2.trans_cache, path) != 0) bad_file = 1;
+            static HvCpu jit2;
+            reset_data();
+            m2.stats_interval = 1000000;
+            m2.stats.cache_replays = 0;
+            if (!bad_file && run_jit(&m2, p, &init, &jit2, NULL) != 0) bad_file = 1;
+            if (m2.stats.cache_replays == 0) bad_file = 1;
+            m2.stats_interval = 0;
+            if (!bad_file && compare_cpus("replay-file", &native, &jit2) != 0) bad_file = 1;
+            for (size_t off = 0; off < DATA_SIZE && !bad_file; off += 8)
+                if (memcmp(native_data + off, data + off, 8) != 0) bad_file = 1;
+            printf("%-11s %-18s: %s (%llu replayed)\n", "replay", "from file",
+                   bad_file ? "FAIL" : "ok", (unsigned long long)m2.stats.cache_replays);
+            failed += bad_file;
+            hv_machine_free(&m2);
+        } else {
+            printf("%-11s %-18s: FAIL\n", "replay", "from file");
+            failed++;
+        }
+        remove(path);
+        failed += bad != 0;
+        hv_trans_cache_free(&m.trans_cache);
+    }
     printf("%zu programs x 4 modes + mmio, %d failures, %llu chained exits\n", count, failed,
            (unsigned long long)m.stats.chained);
     return failed != 0;

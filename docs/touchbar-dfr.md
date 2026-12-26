@@ -73,6 +73,7 @@ u32 unk_08, u32 size` (size = payload after this header). Response header
 | `CLRD` (0x434c5244) | host → device | clear the strip |
 | framebuffer request | host → device | header + frame rects (`u16 begin_x, begin_y, width, height, u32 buf_size`) + raw pixels + 80-byte footer (markers at +12, +28, +52, +76; the 8-byte update id at +32; optional alignment padding after it) |
 | `UDCL` (0x5544434c) | device → host | update complete, echoing the footer's update id at offset 32 |
+| response header | device → host | the first 16 bytes carry the response header `0x01140000` (little-endian `00 00 14 01`) before the message key |
 | `SBTN` (0x4e544253) | host → device | brightness (T2), IEEE float |
 | `WDSP` (0x57445350) | host → device | white test display |
 | `STAT` (0x53544154) | device → host | stats |
@@ -99,7 +100,12 @@ A composite USB device on the guest's XHCI (port 5, `devices/xhci.c`):
    cannot replay the last one.
 2. **HID interface** — a two-finger digitizer whose X runs along the strip and
    Y across it; the device's touches (`hv_share_touchbar_touch`, through a sink
-   the host registers) land there as report ID 1.
+   the host registers) land there as report ID 1. Its report follows the
+   descriptor exactly: tip/in-range bits at byte 1, contact id at byte 2, X at
+   bytes 3-4 and Y at bytes 5-6, the second finger's six bytes, and the contact
+   count at byte 13; X's logical range is 0..2169 and Y's 0..59. The app's
+   `TouchBarStrip` reads its touches through a `GeometryReader` over the
+   picture's own frame, so the esc cap, gap and padding never shift them.
 3. **Presence** — the panel is on the bus while the device asks for the strip
    (`hv_share_set_touchbar`); the CPU thread's poll syncs it
    (`hv_xhci_touchbar_connect`). macOS's `TouchBarServer`, once the helper has
@@ -108,8 +114,11 @@ A composite USB device on the guest's XHCI (port 5, `devices/xhci.c`):
 
 The frames reach the app through the same store the helper's JPEGs do
 (`tb_frame`, now carrying a format: 0 JPEG, 1 BGR888 rows), so the app's
-polls, waiting strip and touch routing all work unchanged; TouchBar.swift
-decodes the panel's rows as a 24-bit CGImage directly.
+polls, waiting strip and touch routing all work unchanged. The store keeps one
+copy of the newest frame, skips identical frames and wakes the app at most once
+per burst; the app wraps the rows as a `CGImage` and sets it straight on the
+strip layer (no `UIImage` preparation or SwiftUI `Image` update per frame), so
+the bar is drawn at whatever rate the guest sends.
 
 The helper keeps its DFR stream as the fallback for older macOS; below macOS 26
 its `DFRSetStatus(2)` (three seconds after the ask, on the first-generation

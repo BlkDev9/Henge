@@ -95,6 +95,12 @@ static inline uint64_t hv_block_pg(const HvBlock *b) {
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
 #define HV_FLUSH_EVICT 2        /* flush_pending: the code cache is full; taking back its oldest segment will do */
 
+/* What held the translation lock while another CPU waited on it (--stats): which path to shorten. */
+enum {
+    HV_TR_OTHER = 0, HV_TR_PUBLISH, HV_TR_RETIRE, HV_TR_REVIVE, HV_TR_CHAIN,
+    HV_TR_UNCHAIN, HV_TR_INVALIDATE, HV_TR_FLUSH, HV_TR_EVICT_BLOCKS, HV_TR_COUNT
+};
+
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
@@ -105,7 +111,7 @@ typedef struct HvStats {
     uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
     uint64_t evict_hurried;   /* visits that did the rest of the eviction in one go: the writer had no room to run in */
     uint64_t evict_phase[4];  /* of those ticks: caches, blocks and hash; the chains and the slots; the icache lines;
-                                 the walk of the incoming bitmap that builds the list (evict_scan) */
+                                 the walk of the slot target tags that builds the list (evict_scan) */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -121,10 +127,14 @@ typedef struct HvStats {
                                           (HV_SYNC_BOOST), of them on a thread with no importance of its own */
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
+    /* Translation lock waits and hold ticks by HV_TR_* owner (--stats): which path holds it and
+       whether eviction, chaining, publishing or invalidation is what a CPU is waiting for. */
+    uint64_t tr_waits_by[HV_TR_COUNT], tr_wait_ticks_by[HV_TR_COUNT], tr_hold_ticks[HV_TR_COUNT];
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
     uint64_t words_ool_kind[5]; /* of words_ool: 0 exit stub, 1 sysreg/MRS helper, 2 TLB-miss slow path, 3 unused (the page-end recheck is gone: the fast check is exact), 4 group copy */
     uint64_t cold_sampled, cold_hits; /* the cache the last flush dropped: blocks sampled, and how many were wanted again */
     uint64_t refills;
+    uint64_t refill_failed;   /* of refills: hv_tlb_refill returned 1 and the helper has to emulate the access */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
@@ -483,29 +493,30 @@ typedef struct HvMachine {
     uint64_t *slot_xa;
     uint32_t *slot_xpa;      /* page list entry: 0 none, else 1 | ram index << 1 | page << 4 */
     uint32_t *slot_xnext, *slot_xprev, nxchained;
-    /* Incoming slots for each target segment, indexed by slot number. slot_tseg also records
-       whether chaining patched an instruction. seg_slots lists exits owned by each source segment. */
+    /* slot_tseg records the segment each chained slot leads into (HV_SLOT_PATCHED: its B was rewritten) and
+       is what evict_scan and evict_drain read; seg_slots lists exits owned by each source segment. */
     uint8_t *slot_tseg;
-    uint64_t *incoming_bits;
-    uint32_t incoming_stride, incoming_used[HV_JIT_MAX_SEGS]; /* bitmap words per segment and used prefix */
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
     uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
     uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
-    /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
-       ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
-    uint32_t *slot_free, nslot_free, slot_take;
+    /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before
+       new ones: a bit per slot, set only while every CPU is stopped and claimed atomically by slot_take
+       (core/translate.c). This replaces the old slot_free array (one 32-bit entry a slot: 51 MB at a 1 GB
+       code cache) with 1.7 MB. free_bits/slot_free_hint are atomic; nslot_free is the count of set bits. */
+    uint64_t *free_bits;
+    uint32_t free_words, nslot_free, slot_free_hint;
     /* An eviction is spread over visits, the guest running between them (hv_evict_blocks): where it has got to, and
-       its pace. The first visit does everything that keeps a CPU from entering the segment; the visits after it walk
-       its incoming bitmap for the exits chained into it (evict_scan), send those back to their stubs
+       its pace. The first visit does everything that keeps a CPU from entering the segment; the visits after it scan
+       the slots' target tags for the exits chained into it (evict_scan), send those back to their stubs
        (evict_unchain), and then free the segment's own exits' slots (evict_drain). The ring keeps the writer out of
        the segment until all of that is done (hv_jit_evict_done), which is what makes those parts sliceable. Only the
        CPU in stop_the_world writes these; the dispatcher reads evict_state and evict_resume_at to ask for the next
        visit. */
     int evict_state;             /* 0: none, 1: between the unchaining visits, 2: between the slot visits */
     uint32_t evict_seg;          /* the segment being taken back */
-    uint32_t evict_scan_at;      /* next word of its incoming bitmap the scan has to read */
-    uint32_t evict_scan_words;   /* the words that scan owns (the bitmap's used prefix when it began) */
+    uint32_t evict_scan_at;      /* next slot whose target tag the scan has to read */
+    uint32_t evict_scan_n;       /* the slots that scan owns (nslots when it began) */
     int evict_scan_done;         /* the scan read them all: evict_inc_n is the work list's length from here */
     uint32_t evict_n;            /* entries the scan has found (its list, before evict_bucket groups it) */
     uint32_t evict_inc_at;       /* next entry of that list the unchain has to undo */
@@ -538,6 +549,8 @@ typedef struct HvMachine {
     pthread_mutex_t dev_mu;
     /* Translating and inserting blocks, the JIT region and the slots. */
     pthread_mutex_t tr_mu;
+    uint32_t tr_owner;           /* --stats: HV_TR_* id of tr_mu's current holder (0 none/other) */
+    uint64_t tr_hold_t0;         /* --stats: host ticks when tr_mu was last taken */
     /* One eviction's visits, between the guest's blocks (hv_evict_blocks): the scan, the chains and the slot
        reclaim. Not the translation lock: publishing and chaining never wait for an eviction's walk, and the
        walk itself takes the translation lock only per slot (evict_unchain), never for a whole slice. */
@@ -662,21 +675,12 @@ static inline void hv_slot_target_set(HvMachine *m, uint32_t idx, uint64_t va) {
     for (int i = 0; i < 6; i++) p[i] = (uint8_t)(va >> (8 * i));
 }
 
-static inline uint64_t *hv_incoming_bits(HvMachine *m, uint32_t seg) {
-    return m->incoming_bits + (size_t)seg * m->incoming_stride;
-}
-
 static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t idx, int patched) {
-    uint32_t word = idx >> 6;
-    __atomic_fetch_or(&hv_incoming_bits(m, seg)[word], UINT64_C(1) << (idx & 63), __ATOMIC_RELEASE);
-    if (word >= m->incoming_used[seg]) m->incoming_used[seg] = word + 1;
     __atomic_store_n(&m->slot_tseg[idx], (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0)), __ATOMIC_RELEASE);
 }
 
 static inline void hv_slot_target_remove(HvMachine *m, uint32_t idx) {
-    uint8_t tag = m->slot_tseg[idx] & ~HV_SLOT_PATCHED;
-    if (!tag) return;
-    __atomic_fetch_and(&hv_incoming_bits(m, tag - 1u)[idx >> 6], ~(UINT64_C(1) << (idx & 63)), __ATOMIC_RELEASE);
+    if (!(m->slot_tseg[idx] & ~HV_SLOT_PATCHED)) return;
     __atomic_store_n(&m->slot_tseg[idx], 0, __ATOMIC_RELEASE);
 }
 
@@ -759,6 +763,9 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len);
 
 void hv_cpu_reset(HvCpu *cpu, HvMachine *m); /* CPU 0 */
 void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index);
+/* The translation lock, with an HV_TR_* owner id for the --stats hold/wait attribution. */
+void hv_tr_lock(HvMachine *m, int owner);
+void hv_tr_unlock(HvMachine *m);
 /* The CPU this thread runs (NULL outside the dispatcher: tests, devices). */
 extern __thread HvCpu *hv_self;
 void hv_dev_lock(HvMachine *m);

@@ -1247,7 +1247,7 @@ struct SessionView: View {
                         let pasteAvailable = UIPasteboard.general.hasStrings
                         // The spacing is the floating pill's own — with its divider — only a
                         // little wider: a spaced group under the Mac, not a tight strip.
-                        HStack(spacing: savedPassword != nil ? 2 : 10) {
+                        HStack(spacing: savedPassword != nil ? 4 : 12) {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
                             // Face ID and the saved password, for any prompt the Mac puts
@@ -1456,7 +1456,7 @@ struct SessionView: View {
     @ViewBuilder private func floatingControls(_ layout: Layout) -> some View {
         let landscape = layout.touch.width > layout.touch.height
         let top = layout.insets.top + (landscape ? 8 : 6)
-        let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
+        let pill = HStack(spacing: layout.touch.width < 440 ? 2 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typingFromFocus = false; typing.toggle() }
             if savedPassword != nil {

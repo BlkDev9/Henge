@@ -143,7 +143,7 @@ typedef struct HvCpu {
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    uint64_t inline_pad;     /* 0x518: leaves slot open for win_base (#157) before the inline sysregs */
+    uint64_t memslow_thunk;  /* 0x518: hv_memslow_thunk (shared TLB-miss slow path) */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before the timer
        registers; then 0x580..0x590: the generic timer registers read inline (translate.c). */
     uint64_t ttbr0_el1;      /* 0x520 */
@@ -311,6 +311,7 @@ typedef struct HvCpu {
 #define HV_CPU_TCR_EL1     0x4e8
 #define HV_CPU_PAR_EL1     0x4f0
 #define HV_CPU_CNTVOFF     0x4f8
+#define HV_CPU_MEMSLOW_THUNK 0x518
 #define HV_CPU_TTBR0_EL1   0x520
 #define HV_CPU_TTBR1_EL1   0x528
 #define HV_CPU_CONTEXTIDR_EL1 0x530
@@ -361,6 +362,7 @@ _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, memslow_thunk) == HV_CPU_MEMSLOW_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, contextidr_el1) == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");

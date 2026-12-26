@@ -79,17 +79,21 @@ static unsigned long tb_seq;
 static struct { unsigned long seq; int phase; double x, y; } tb_touches[TB_TOUCHES];
 static int tb_touch_count;
 static void *tb_frame;
-static size_t tb_frame_len;
+static size_t tb_frame_len, tb_frame_cap;
 static int tb_frame_w, tb_frame_h;
 static int tb_frame_fmt; /* 0 the helper's JPEG, 1 the panel's BGR888 rows */
 static unsigned long tb_frame_seq, tb_frame_taken;
 static unsigned tb_frames_logged; /* reset when the device asks for the bar: a boot's own first lines */
 static void (*tb_touch_sink)(void *ctx, int phase, double x, double y);
 static void *tb_touch_sink_ctx;
-/* Told when a new frame is stored, so the app takes it at once instead of at its next poll. */
+/* Told when a new frame is stored, so the app takes it at once instead of at its next poll.
+   A serial queue carries the sink calls, and at most one is queued at a time: the frames
+   can come far faster than the app draws them, and the one queued call takes the newest. */
 static void (*tb_frame_sink)(void *ctx);
 static void *tb_frame_sink_ctx;
-static dispatch_queue_t tb_frame_sink_queue; /* serial: the sink never runs beside itself */
+static dispatch_queue_t tb_frame_sink_queue;
+static dispatch_once_t tb_frame_sink_once;
+static int tb_frame_sink_scheduled;
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -253,7 +257,7 @@ void hv_share_set_touchbar(int on) {
             /* Off: no strip is left for the next time it is asked for, and the device drops
                the picture it has. */
             free(tb_frame);
-            tb_frame = NULL, tb_frame_len = 0, tb_frame_w = tb_frame_h = 0;
+            tb_frame = NULL, tb_frame_len = tb_frame_cap = 0, tb_frame_w = tb_frame_h = 0;
             tb_frame_seq++;
         }
         pthread_cond_broadcast(&clip_cond);
@@ -322,36 +326,69 @@ void *hv_share_take_touchbar_frame(size_t *n, int *w, int *h, int *fmt) {
     return copy;
 }
 
+/* The newest frame, into the one buffer kept across frames: a frame no different from
+   the one already there changes nothing, so a panel that repeats itself does not wake the
+   app to decode the same pixels again. Returns 1 when the store changed. */
+static int tb_store_frame(const void *p, size_t n, int w, int h, int fmt, int require_on) {
+    pthread_mutex_lock(&clip_mu);
+    if (require_on && !touchbar_wanted) {
+        pthread_mutex_unlock(&clip_mu);
+        return 0;
+    }
+    int changed = 0;
+    if (tb_frame && tb_frame_len == n && tb_frame_w == w && tb_frame_h == h && tb_frame_fmt == fmt &&
+        memcmp(tb_frame, p, n) == 0) {
+        pthread_mutex_unlock(&clip_mu);
+        return 0;
+    }
+    if (tb_frame_cap < n) {
+        void *grown = realloc(tb_frame, n);
+        if (!grown) {
+            pthread_mutex_unlock(&clip_mu);
+            return 0;
+        }
+        tb_frame = grown, tb_frame_cap = n;
+    }
+    memcpy(tb_frame, p, n);
+    tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = fmt;
+    tb_frame_seq++;
+    changed = 1;
+    pthread_mutex_unlock(&clip_mu);
+    return changed;
+}
+
+/* Tell the device at once that the store moved on, at most one sink call queued: the
+   app's take reads the newest frame, so a burst of guest frames needs only one wake. */
+static void tb_notify_sink(void) {
+    void (*sink)(void *) = NULL;
+    void *ctx = NULL;
+    pthread_mutex_lock(&clip_mu);
+    sink = tb_frame_sink;
+    ctx = tb_frame_sink_ctx;
+    pthread_mutex_unlock(&clip_mu);
+    if (!sink) return;
+    if (__atomic_exchange_n(&tb_frame_sink_scheduled, 1, __ATOMIC_ACQ_REL)) return;
+    dispatch_once(&tb_frame_sink_once, ^{
+        tb_frame_sink_queue = dispatch_queue_create("henge.tbframe", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(tb_frame_sink_queue, ^{
+        __atomic_store_n(&tb_frame_sink_scheduled, 0, __ATOMIC_RELEASE);
+        sink(ctx);
+    });
+}
+
 /* The emulated panel's finished strip, from host/vm.c: raw BGR888 rows. The
    device's own store, so the app's polls see it like a helper frame. */
 void hv_share_touchbar_panel_frame(int w, int h, const void *bgr, unsigned long n) {
     if (w < 1 || h < 1 || w > 8192 || h > 8192 || !bgr || !n || n > (8u << 20)) return;
-    void *copy = malloc(n);
-    if (!copy) return;
-    memcpy(copy, bgr, n);
-    pthread_mutex_lock(&clip_mu);
-    if (!touchbar_wanted) { /* the device stopped asking while the panel drew */
-        free(copy);
-        pthread_mutex_unlock(&clip_mu);
-        return;
-    }
-    free(tb_frame);
-    tb_frame = copy, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 1;
-    tb_frame_seq++;
-    void (*sink)(void *) = tb_frame_sink;
-    void *ctx = tb_frame_sink_ctx;
-    pthread_mutex_unlock(&clip_mu);
+    if (!tb_store_frame(bgr, n, w, h, 1, 1)) return;
     if (tb_frames_logged < 2) {
         tb_frames_logged++;
         fprintf(stderr, "hengevm: touch bar: frame %d x %d, %lu bytes (from the panel)\n", w, h, n);
     }
     /* Off the caller's thread (the CPU thread's): the sink is the app's hop to its main
        queue, and a frame must never wait behind the device's work. */
-    if (sink) {
-        if (!tb_frame_sink_queue)
-            tb_frame_sink_queue = dispatch_queue_create("henge.tbframe", DISPATCH_QUEUE_SERIAL);
-        dispatch_async(tb_frame_sink_queue, ^{ sink(ctx); });
-    }
+    tb_notify_sink();
 }
 
 void hv_share_touchbar_touch_sink(void (*fn)(void *ctx, int phase, double x, double y), void *ctx) {
@@ -1297,23 +1334,16 @@ static int touchbar_frame_put(Conn *c, Request *r) {
         free(body);
         return respond_empty(c, r, 400, "Bad Request");
     }
+    int changed = tb_store_frame(body, n, w, h, 0, 0);
+    free(body);
     pthread_mutex_lock(&clip_mu);
-    free(tb_frame);
-    tb_frame = body, tb_frame_len = n, tb_frame_w = w, tb_frame_h = h, tb_frame_fmt = 0;
-    tb_frame_seq++;
     heard_from(r);
-    void (*sink)(void *) = tb_frame_sink;
-    void *ctx = tb_frame_sink_ctx;
     pthread_mutex_unlock(&clip_mu);
-    if (tb_frames_logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
+    if (changed && tb_frames_logged < 2) { /* the first frames only: at ten a second the rest would fill the log */
         tb_frames_logged++;
         fprintf(stderr, "hengevm: touch bar: frame %d x %d, %zu bytes\n", w, h, n);
     }
-    if (sink) {
-        if (!tb_frame_sink_queue)
-            tb_frame_sink_queue = dispatch_queue_create("henge.tbframe", DISPATCH_QUEUE_SERIAL);
-        dispatch_async(tb_frame_sink_queue, ^{ sink(ctx); });
-    }
+    if (changed) tb_notify_sink();
     return respond_empty(c, r, 204, "No Content");
 }
 

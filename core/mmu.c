@@ -1477,21 +1477,40 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint32_t bytes = 1u << ((flags >> 3) & 7);
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
-    if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
+    if (off + bytes > PAGE_MASK + 1) { /* crosses into the next page: the helper */
+        if (cpu->m->stats_interval) {
+            hv_cpu_stats(cpu)->refills++;
+            hv_cpu_stats(cpu)->refill_failed++;
+        }
+        return 1;
+    }
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     /* A code page's sentinel already says the page is mapped writable: the inline check can never
        accept the tag, so hand it to the helper without a walk (hv_mmu_access uses the mapping). */
     if (write && hv_tlb_write_code_for(e, va)) {
-        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
+        if (cpu->m->stats_interval) {
+            hv_cpu_stats(cpu)->refills++;
+            hv_cpu_stats(cpu)->refill_failed++;
+        }
         return 1;
     }
     HvWalk w;
     walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
-    if (w.fsc) return 1;
+    if (w.fsc) {
+        if (cpu->m->stats_interval) {
+            hv_cpu_stats(cpu)->refills++;
+            hv_cpu_stats(cpu)->refill_failed++;
+        }
+        return 1;
+    }
     e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
-    if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
-    return tag != HV_TLB_INVALID && tag != HV_TLB_WRITE_CODE && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+    int failed = !(tag != HV_TLB_INVALID && tag != HV_TLB_WRITE_CODE && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK));
+    if (cpu->m->stats_interval) {
+        hv_cpu_stats(cpu)->refills++;
+        if (failed) hv_cpu_stats(cpu)->refill_failed++;
+    }
+    return failed ? 1 : 0;
 }
 
 /* A grouped access's whole-range TLB miss: fill the page for va and say whether the group's

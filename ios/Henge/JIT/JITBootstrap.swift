@@ -67,7 +67,22 @@ enum JITBootstrap {
     /// less often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75
     /// of its size, so 1.8 GB is about 3.15 GB with the region). 2.5 GB was tried and taken back: on the 8 GB iPad it
     /// left too little room for the guest's RAM and was not runnable. Fixed for the launch: the region is claimed once.
-    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
+    ///
+    /// The default is chosen from the app's memory limit and the device's RAM: the region plus its metadata costs about
+    /// 1.75x its MB, and the translation arena can hold up to 1.5 GB. An 8 GB device (limit 3.5 GB) stays at 1 GB: the
+    /// 2026-12-26 macOS 27 log had only 372 MB before jetsam with a 3 GB guest and this cache, and the slot metadata
+    /// compaction frees about 150 MB. A 16 GB device whose limit allows it can take 1.3 GB, or 1.5 GB at a limit of 8 GB+;
+    /// an explicit choice in Performance always wins.
+    static func budgetCodeCacheMB(limit: Int, physicalMemory phys: Int) -> Int {
+        if limit < 3_500 << 20 { return 512 }
+        if phys >= 15 << 30 {
+            if limit >= 8_000 << 20 { return 1536 }
+            if limit >= 5_000 << 20 { return 1331 }
+        }
+        return 1024
+    }
+    static let defaultCodeCacheMB: Int = budgetCodeCacheMB(limit: Entitlements.memoryLimitAtLaunch,
+                                                            physicalMemory: Int(ProcessInfo.processInfo.physicalMemory))
     static let jitBytes: Int = {
         switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {
         case 2560: return 1843 << 20 /* the 2.5 GB cache was taken back: run its choice at the new largest */

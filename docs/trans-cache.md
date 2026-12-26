@@ -119,7 +119,7 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 20: in addition to version 13's shrunken exit stub (a slot number instead of
+The format is at version 21: in addition to version 13's shrunken exit stub (a slot number instead of
 inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
 with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
 NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
@@ -133,7 +133,9 @@ S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute inst
 helper (version 18), `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
 latch-only `ICC_SGI1R_EL1` delivery call `hv_gic_fast_entry` directly instead of the C helper
 (version 19), and the TLB widened to 16 bits (65536 entries per table, with `HV_CPU_RET_TAB` moved
-past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20); an older
+past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20), and the
+shared TLB-miss slow path's two-word descriptor with its placement-patched retry offset in the
+first pool word (a pool-entry relocation, version 21); an older
 file holds the larger or helper-calling words and is made again.
 
 ## When it is used
@@ -262,9 +264,10 @@ the pass for a boot that would rather have the plan.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
-has not been translated before in the current window is recorded in the arena only while the arena is under half full:
-a cold boot still leaves a file of what it ran, and past that the room goes to blocks that came back. "Half full"
-is the bytes the plans hold (`arena_live`), not the arena's high-water mark: with a free list the arena
+has not been translated before in the current window is recorded in the arena while the arena is below
+its warm threshold (90% of the capacity by default, `HV_TRANS_WARM_PCT`), and past that the room goes to
+blocks that came back. If the arena is warm and past the threshold the plan goes to the spill instead
+while its cold budget lasts. "Live" is the bytes the plans hold (`arena_live`), not the arena's high-water mark: with a free list the arena
 keeps its holes, so the high-water mark says nothing about how much of it is worth defending. The
 window is a 1 MB bitmap of (VA, PA, flags) keys, cleared whenever making room turns the arena over, so it
 means "translated twice since the last turn-over", not "ever".
@@ -293,18 +296,20 @@ of a block the code cache lets go before it is translated a second time; that se
 hot, and the arena keeps it then. What making room drops is not counted against the budget: the arena
 turning over is the rate the ring is sized for.
 
-The default was 64 MB; it rides the ring now: an eighth of it, 64 MB of the app's default 512 MB ring
-and 256 MB of a 2 GB one, 64 MB at least and 512 MB at most (`HV_SPILL_COLD_MB` names it exactly). A
+The default is half the ring now, 64 MB at least and 512 MB at most (`HV_SPILL_COLD_MB` names it
+exactly): the old eighth pinned both the app's 256 MB and 512 MB spill choices at 64 MB, which the
+2026-12-26 macOS 27 log spent in the first half of the boot while the arena still had 430 MB free. A
 cold plan written this boot is what the next boot finds first — plans are rebased to any boot's slide,
 so they replay wherever the guest chose to put the same bytes — and a boot's cold appends are a small
 part of what a warm ring holds. The writes are bounded by the ring either way: 2.4 GB of them would
-wrap even this.
+wrap even this. The gate's admissions, spill-only plans, drops and turn-overs are printed in the
+trans-cache stats and save lines.
 
-The half-full rule applies once the arena is warm (`HvTransCache.warm`): a file has given it plans, or
-making room has run at least once this boot. A boot with no file to start from has nothing worth
-defending, so stopping it at half full left half a 256 MB arena unused on exactly the boot whose file
-every boot after it reads; the first boot now fills, and from a file or the first turn-over the rule
-is what keeps the file to what came back.
+A boot started from a file is warm only when the file covered at least half the arena: a tiny
+leftover file (the logs' iBoot-only cache from failed boots) is a cold boot with somewhere to start.
+A warm cache records first-seen blocks into the arena while they fit below the warm threshold, and
+past it sends them to the spill while its cold budget lasts; once the arena is full
+making room prefers plans not replayed this boot.
 
 What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
 replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into `used`. Before
@@ -367,7 +372,7 @@ hengevm: trans cache: wrote 24011 plans (24.0 MB) to /var/mobile/.../Documents/t
 
 The spill's numbers are what says whether it pays: plans appended since the boot, how much of that
 was written (`HV_SPILL_DROPS`, off unless asked), how much of it was the recording gate's cold plans
-(and so how much of the budget the boot spent: 64 MB is the cap, and there it stopped appending them),
+(and so how much of the budget the boot spent: half the ring, and there it stopped appending them),
 and replays that came from the file rather than the arena. They are on the save line too (`spill
 wrote`, `cold`, `replayed`, `promoted`, `evicted`, since this boot), so a log whose `HV_STATS` is off
 still has them at every save. With the drop writes off, `written` should be about the cold plans the

@@ -44,6 +44,14 @@ translated block unchanged. Only these are rewritten:
 Each block has a hot part and a cold part, so the paths rarely taken don't sit
 between the ones that are.
 
+The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
+and a three- or four-word stub that branches to `hv_memslow_thunk` in `host/enter.S`. The thunk tries
+`hv_tlb_refill` first and jumps straight to the access's retry site (a word offset from `m->jit.base`,
+patched at placement into the descriptor's second pool word), else calls `hv_helper` and jumps to the join
+site (retry + the distance stored in the descriptor). The older per-site helper tail stays for a live-base
+reload, `HV_K_TEST3` and joins more than 63 words away. That removes about 60% of the TLB-miss cold words and
+about 6% of all emitted code words (measured with `build/density`).
+
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
 ### Walking the page tables once per page
@@ -80,6 +88,15 @@ only asks for the answer takes `hv_mmu_walk`'s own. `HV_STATS` prints its hit ra
 that evicted a walk still in the cache (`wc_replaced`), which is how a run tells capacity from
 drops. `HV_WC=0` turns it off, and `HV_WC_CHECK=1` walks every hit again to count the stale
 answers the leaf read cannot see.
+
+`HV_STATS` also prints the shared TLB-miss slow path's outcome (`refill_failed`: fills that had to fall
+back to the helper), slow-memory causes and TLB miss kinds, the translation lock's hold and wait ticks by
+holder (publishing, chaining, eviction unchain, invalidation, flush), the persistent translation cache's
+recording gate (file coverage, warm threshold, spill-only plans, drops, turn-overs) and a memory breakdown
+by region, live blocks, slot-array prefix, trans-cache arena and entries, spill mapping and guest RAM.
+The diagnostics switches (stats, stats hash, scroll trace, walk-cache check, whole-TLB flush, JIT cap,
+predictor stats and video-decoder log/trace) share the **Diagnostics** section of the app's Engine settings
+(`ios/Henge/EngineTuning.swift`).
 
 ### Apple's matrix instructions
 

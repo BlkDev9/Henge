@@ -1160,6 +1160,80 @@ int main(void) {
         hv_trans_cache_free(&sv);
     }
 
+    /* The warm gate: a file that covers less than half the arena leaves the boot cold (a tiny leftover
+       cache is not worth defending), the default gate starts at 90% live, and a warm cache past it sends
+       first-seen plans to the spill until the cold budget is spent, then drops them. A key seen before is
+       admitted even past the gate. */
+    {
+        HvTransCache f;
+        CHECK(hv_trans_cache_init(&f, 4, 1 << 20) == 0);   /* 1 MB configured arena */
+        f.fingerprint = 51;
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry k1 = { .va = 0x1000, .pa = 0x2000, .flags = 1, .ninsns = 5, .hash = 1 };
+        CHECK(hv_trans_cache_add_plan(&f, &k1, &q) == 0);
+        CHECK(hv_trans_cache_dump(&f, tmp_path()) == 0);
+        hv_trans_cache_free(&f);
+        HvTransCache tiny;
+        CHECK(hv_trans_cache_init(&tiny, 4, 1 << 20) == 0);
+        tiny.fingerprint = 51;
+        CHECK(hv_trans_cache_load(&tiny, tmp_path()) == 0);
+        CHECK(tiny.count == 1 && tiny.loaded_plans == 1 && tiny.loaded_bytes > 0);
+        CHECK(tiny.warm == 0 && tiny.loaded_warm == 0);     /* 160 bytes in 1 MB: cold fill */
+        hv_trans_cache_free(&tiny);
+
+        HvTransCache g;
+        unsetenv("HV_TRANS_WARM_PCT");
+        CHECK(hv_trans_cache_init(&g, 8, 4096) == 0);
+        CHECK(g.warm_pct == 90);
+        g.warm = 1;
+        g.arena_live = 4096 * 89 / 100;
+        HvTransCacheEntry e1 = { .va = 0x2000, .pa = 0x3000, .flags = 1, .ninsns = 5, .hash = 2 };
+        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 0);   /* below the gate */
+        g.arena_live = (4096 * 90 + 99) / 100;
+        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 2);   /* no spill: dropped */
+        CHECK(g.gate_dropped == 1);
+        char gp[280], gf[288];
+        snprintf(gp, sizeof gp, "%shenge-trans-cache-test-gate", fixture_root());
+        snprintf(gf, sizeof gf, "%s.spill", gp);
+        remove(gf);
+        setenv("HV_SPILL_COLD_MB", "3", 1);
+        CHECK(hv_trans_cache_spill(&g, gp, 8) == 0);
+        CHECK(hv_trans_cache_spill_cold_budget(&g) == (3ull << 20));   /* HV_SPILL_COLD_MB names it exactly */
+        HvTransCacheEntry e2 = { .va = 0x3000, .pa = 0x4000, .flags = 1, .ninsns = 5, .hash = 3 };
+        CHECK(hv_trans_cache_admit(&g, e2.va, e2.pa, e2.flags) == 1);   /* past the gate: spill only */
+        CHECK(hv_trans_cache_spill_put(&g, &e2, &q) == 0 && g.gate_spilled == 1);
+        CHECK(hv_trans_cache_spill_full(&g) == 0);
+        g.spill_cold = 3ull << 20;
+        HvTransCacheEntry e3 = { .va = 0x4000, .pa = 0x5000, .flags = 1, .ninsns = 5, .hash = 4 };
+        CHECK(hv_trans_cache_admit(&g, e3.va, e3.pa, e3.flags) == 2 && g.gate_dropped == 2); /* budget spent; key now marked hot */
+        g.spill_cold = 0;
+        CHECK(hv_trans_cache_admit(&g, e3.va, e3.pa, e3.flags) == 0);    /* came back: arena */
+        hv_trans_cache_free(&g);
+        remove(gf);
+        unsetenv("HV_SPILL_COLD_MB");
+
+        /* The default cold budget is half the ring, clamped to 64..512 MB: the 8 MB ring gives 64 MB
+           and a 160 MB ring gives 80 MB (the old eighth-of-ring rule pinned 256/512 MB spills at 64). */
+        char bp[280], bf[288];
+        snprintf(bp, sizeof bp, "%shenge-trans-cache-test-budget", fixture_root());
+        snprintf(bf, sizeof bf, "%s.spill", bp);
+        remove(bf);
+        HvTransCache b1;
+        CHECK(hv_trans_cache_init(&b1, 2, 4096) == 0);
+        b1.fingerprint = 52;
+        CHECK(hv_trans_cache_spill(&b1, bp, 8) == 0);
+        CHECK(hv_trans_cache_spill_cold_budget(&b1) == (64ull << 20));
+        hv_trans_cache_free(&b1);
+        remove(bf);
+        HvTransCache b2;
+        CHECK(hv_trans_cache_init(&b2, 2, 4096) == 0);
+        b2.fingerprint = 52;
+        CHECK(hv_trans_cache_spill(&b2, bp, 160) == 0);
+        CHECK(hv_trans_cache_spill_cold_budget(&b2) == (80ull << 20));
+        hv_trans_cache_free(&b2);
+        remove(bf);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

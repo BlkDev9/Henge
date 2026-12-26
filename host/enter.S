@@ -41,6 +41,7 @@
 #define CPU_SLOTS_BASE 0x598
 #define CPU_TARGETS_BASE 0x5a0
 #define CPU_JIT_BASE 0x5b0
+#define CPU_MEMSLOW 0x518
 #define CPU_IJC_EXIT_THUNK 0x5b8
 #define CPU_IJC_RAW_THUNK 0x5c0
 #define IJC_BITS 18
@@ -51,6 +52,7 @@
     .globl _hv_exit
     .globl _hv_helper_entry
     .globl _hv_helper_thunk
+    .globl _hv_memslow_thunk
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_ijc_exit_thunk
@@ -294,6 +296,98 @@ _hv_helper_thunk:
 3:  stp x0, x1, [x28]
     mov x0, x6
     b _hv_helper_entry
+
+// hv_memslow_thunk: the shared TLB-miss slow path. The cold stub sets x6 = the guest access address
+// and x7 = its descriptor (two 8-byte pool entries, patched at placement), and branches here with
+// x30 still the guest's (BR, so guest x30 is live and saved here). Descriptor entry 0 holds the
+// guest PC (low 48 bits), the helper op HV_OP_MEM in bits 48..51, hv_tlb_refill's flags in bits
+// 52..57 and the join-minus-retry distance in words in bits 58..63; entry 1 holds the retry offset
+// from m->jit.base in its low 32 bits (written by placement) and the guest instruction in its high
+// 32 bits. The light refill is tried first; if it fills the TLB this jumps straight to the retry
+// site, else it calls hv_helper (which may resume a different block through helper_ret) and jumps
+// to the join site. Host x6/x7/x15 are scratch; spill[0..2] are free in a slow path.
+    .globl _hv_memslow_thunk
+    .p2align 2
+_hv_memslow_thunk:
+    str x30, [x28, #240]         // save guest x30
+    str x6, [x28, #0x128]        // spill[2] = the access address
+    ldr x15, [x7]
+    str x15, [x28, #0x118]       // spill[0] = descriptor entry 0
+    ldr x15, [x7, #8]
+    str x15, [x28, #0x120]       // spill[1] = descriptor entry 1 (retry offset | insn << 32)
+    stp x0, x1, [x28]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    ldr x15, [x28, #0x118]
+    ubfx x2, x15, #52, #6        // hv_tlb_refill flags
+    ldr x1, [x28, #0x128]        // guest address
+    mov x0, x28
+    bl _hv_tlb_refill
+    mov x7, x0                   // 0: filled; nonzero: let the helper emulate it
+    ldr x15, [x28, #CPU_SP]
+    mov sp, x15
+    ldr x15, [x28, #CPU_NZCV]
+    msr nzcv, x15
+    ldp x0, x1, [x28]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    cbnz x7, Lmemslow_helper
+    ldr x15, [x28, #CPU_JIT_BASE]
+    ldr w6, [x28, #0x120]        // retry offset in words from jit.base
+    add x6, x15, w6, uxtw #2
+    br x6
+Lmemslow_helper:
+    // Full helper path: guest x0/x1 were restored above; save everything and call hv_helper.
+    stp x0, x1, [x28]
+    SAVE_X2_X29
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    SAVE_FLAGS_FP
+    ldr x1, [x28, #0x118]        // packed helper record (pc | HV_OP_MEM << 48)
+    ldr x15, [x28, #0x120]
+    lsr x2, x15, #32             // guest instruction
+    ldr x3, [x28, #0x128]        // extra = the access address
+    mov x0, x28
+    str xzr, [x28, #CPU_HELPER_RET] // 0: continue at join unless fast_resume names a block
+    bl _hv_helper
+    cbnz w0, Lrestore_host
+    ldr x15, [x28, #CPU_HELPER_RET]
+    LOAD_FLAGS_FP
+    LOAD_X1_X30
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28]
+    cbnz x15, Lmemslow_block
+    ldr x6, [x28, #CPU_JIT_BASE]
+    ldr w7, [x28, #0x120]        // retry offset in words
+    ubfx x7, x7, #0, #30
+    ldr x15, [x28, #0x118]
+    ubfx x15, x15, #58, #6       // distance to the join site
+    add x7, x7, x15
+    add x6, x6, x7, lsl #2
+    br x6
+Lmemslow_block:
+    isb                          // the next block may be one another CPU just wrote
+    br x15
 
 // hv_chain_thunk: a chainable exit's slow side. x7 is the stub's 32-bit slot number and the
 // stub has saved guest x30 at [x28, #240]. Follows the slot when chained beyond the stub's B

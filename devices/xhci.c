@@ -252,14 +252,14 @@ static const uint8_t tb_touch_report_desc[] = {
     0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
     0x75, 6, 0x95, 1, 0x81, 3,
     0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
-    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00, /* X: 0..2169 */
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0x79, 0x08, 0x00, 0x00, /* X: 0..2169 */
     0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,          /* Y: 0..59 */
     0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
     0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
     0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
     0x75, 6, 0x95, 1, 0x81, 3,
     0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
-    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00,
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0x79, 0x08, 0x00, 0x00,
     0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,
     0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
     0x05, 0x0d, 0x09, 0x54, 0x15, 0, 0x25, 2, 0x75, 8, 0x95, 1, 0x81, 2, /* contact count */
@@ -511,6 +511,7 @@ static void tp_select(HvXhci *x, int reg) {
 /* The panel's own GINF reply: shape and pixel layout, 65 bytes. */
 static void tb_ginf_reply(uint8_t *r) {
     memset(r, 0, 65);
+    memcpy(r, &(uint32_t){0x01140000}, 4);         /* the response header */
     memcpy(r + 16, &(uint32_t){TB_MSG_GINF}, 4);   /* the response header's msg */
     memcpy(r + 32, &(uint32_t){HV_TB_W}, 4);       /* width */
     memcpy(r + 36, &(uint32_t){HV_TB_H}, 4);       /* height */
@@ -526,6 +527,7 @@ static void tb_ginf_reply(uint8_t *r) {
 /* The framebuffer request's ack: the header plus the request's timestamp, 40 bytes. */
 static void tb_udcl_reply(uint8_t *r, uint64_t timestamp) {
     memset(r, 0, 40);
+    memcpy(r, &(uint32_t){0x01140000}, 4); /* the response header */
     memcpy(r + 16, &(uint32_t){TB_MSG_UDCL}, 4);
     memcpy(r + 32, &timestamp, 8);
 }
@@ -2057,19 +2059,21 @@ void hv_xhci_touchbar_touch(HvXhci *x, int phase, int px, int py) {
     if (py < 0) py = 0;
     if (py > HV_TB_H - 1) py = HV_TB_H - 1;
     pthread_mutex_lock(&x->mu);
-    /* One contact: the strip is a row; report ID 1, one finger collection used. */
+    /* One contact: the strip is a row; report ID 1, the first finger collection used.
+       The fields follow tb_touch_report_desc: report ID, one byte of tip/in-range bits
+       and padding, the contact id, X and Y (16 bits each), then the second finger's six
+       bytes and the contact count at byte 13. */
     uint8_t report[HV_TS_REPORT_LEN] = {0};
     report[0] = 1;
     if (phase != 2) {
-        uint8_t *b = report + 2;
-        b[0] = phase == 0 ? 3 : 3;      /* tip down, in range */
-        b[1] = 1;                        /* contact id */
-        b[2] = (uint8_t)(px & 0xff);
-        b[3] = (uint8_t)((px >> 8) & 0xff);
-        b[4] = (uint8_t)(py & 0xff);
-        b[5] = (uint8_t)((py >> 8) & 0xff);
+        report[1] = 3;                   /* tip down, in range */
+        report[2] = 1;                   /* contact id */
+        report[3] = (uint8_t)(px & 0xff);
+        report[4] = (uint8_t)((px >> 8) & 0xff);
+        report[5] = (uint8_t)(py & 0xff);
+        report[6] = (uint8_t)((py >> 8) & 0xff);
     }
-    report[HV_TS_REPORT_LEN - 1] = phase == 2 ? 0 : 1; /* contact count */
+    report[13] = phase == 2 ? 0 : 1;     /* contact count */
     if (x->tb_touch_rtail - x->tb_touch_rhead < HV_TB_TOUCHES)
         memcpy(x->tb_touch_reports[x->tb_touch_rtail++ % HV_TB_TOUCHES], report, HV_TS_REPORT_LEN);
     pthread_mutex_unlock(&x->mu);

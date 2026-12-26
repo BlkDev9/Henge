@@ -178,6 +178,12 @@ int hv_trans_cache_init(HvTransCache *c, size_t capacity, size_t arena_capacity)
     if (!c) return -1;
     memset(c, 0, sizeof *c);
     pthread_mutex_init(&c->lock, NULL);
+    {
+        const char *g = getenv("HV_TRANS_WARM_PCT");
+        c->warm_pct = g ? atoi(g) : 90;
+        if (c->warm_pct < 5) c->warm_pct = 5;
+        if (c->warm_pct > 100) c->warm_pct = 100;
+    }
     if (capacity) {
         c->entries = calloc(capacity, sizeof *c->entries);
         if (!c->entries) return -1;
@@ -239,6 +245,9 @@ void hv_trans_cache_reset(HvTransCache *c) {
     c->content_next = NULL;
     if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
     c->warm = 0;   /* an emptied arena is cold again: the next boot fills it */
+    c->loaded_warm = 0;
+    c->loaded_plans = 0;
+    c->loaded_bytes = 0;
     c->anchor = 0; /* and no slide is known: the next boot's own lands when its kernel does */
 }
 
@@ -556,6 +565,8 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        the log of 2026-12-23); the fields now say what a turn-over actually does, so a run of them that
        reads in the hundreds of milliseconds is the drop choice or the index, not the arena. */
     uint64_t took = t_index - t0;
+    c->turn_overs++;
+    c->turn_over_ns += took;
     if (took > 100ull * 1000ull * 1000ull)
         fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, %zu to the ring, "
                         "freed %.1f MB, holding %.1f MB of %zu free units, %zu entries; pick %llu ms, ring %llu ms, "
@@ -565,7 +576,7 @@ static int make_room_locked(HvTransCache *c, size_t need) {
                 (unsigned long long)((t_pick - t0) / 1000000ull), (unsigned long long)((t_ring - t_pick) / 1000000ull),
                 (unsigned long long)((t_free - t_ring) / 1000000ull), (unsigned long long)((t_index - t_free) / 1000000ull));
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
-       no longer cold -- recording is gated on it being under half full from now on (record_plan).
+       no longer cold -- recording is gated on the arena's warm threshold from now on (record_plan).
        The `used` marks were spent above: the next turn-over's first pass drops what is not asked
        for again between the two. */
     c->warm = 1;
@@ -943,31 +954,49 @@ static void spill_sync(HvTransCache *c) {
    in front of it than without one, and it is what the budget bounds; 0 keeps the ring to what making
    room drops. What the arena drops is not counted here: the arena turning over is the rate the ring
    is sized for.
-   The default rode the ring size: 64 MB kept the boot's own cold plans from crowding the ring, but
-   the ring is now the app's default 512 MB (2 GB before; HV_TRANS_CACHE_SPILL_MB names it), a boot's
-   cold plans are a small part of what it holds, and a cold plan written this boot is what the next
-   boot finds first -- plans are rebased to any boot's slide now, so they replay wherever the guest
-   chose to put the same bytes. So the default is an eighth of the ring, 64 MB of the app's 512 MB
-   one and 256 MB of a 2 GB one, 64 MB at least, 512 at most. The writes that buys are bounded by the
-   ring anyway: a boot that spent 2.4 GB of cold appends would wrap even this. HV_SPILL_COLD_MB names
-   it exactly. */
+   Half the ring, 64 MB at least and 512 MB at most: the old eighth-of-the-ring rule put both the
+   app's 256 MB and 512 MB spill choices at the 64 MB floor (the 2026-12-26 macOS 27 log spent it in
+   the first half of the boot while the arena still had 430 MB free, and dropped every later plan it
+   did not see twice). A cold plan written this boot is what the next boot finds first -- plans are
+   rebased to any boot's slide now, so they replay wherever the guest chose to put the same bytes.
+   The writes that buys are bounded by the ring anyway: a boot that spent 2.4 GB of cold appends
+   would wrap even this. HV_SPILL_COLD_MB names it exactly. */
 static uint64_t spill_cold_bytes(const HvTransCache *c) {
-    static int env_mb = INT_MIN;
-    if (env_mb == INT_MIN) env_mb = getenv("HV_SPILL_COLD_MB") ? atoi(getenv("HV_SPILL_COLD_MB")) : 0;
-    if (env_mb) return (uint64_t)(env_mb > 0 ? env_mb : 0) << 20;
-    uint64_t ring_mb = c && c->spill ? (uint64_t)c->spill->len >> 20 : 0;
-    uint64_t mb = ring_mb >> 3; /* an eighth of the ring */
-    if (mb < 64) mb = 64;
-    if (mb > 512) mb = 512;
-    return mb << 20;
+    return c && c->spill ? c->spill_cold_cap : 0;
+}
+
+uint64_t hv_trans_cache_spill_cold_budget(const HvTransCache *c) {
+    return spill_cold_bytes(c);
+}
+
+size_t hv_trans_cache_spill_bytes(const HvTransCache *c) {
+    return c && c->spill ? c->spill->len : 0;
 }
 
 int hv_trans_cache_spill_full(const HvTransCache *c) {
     return !c || !c->spill || c->spill_cold >= spill_cold_bytes(c);
 }
 
+/* The recording gate's policy: a cold cache records everything into the arena; a warm cache records
+   first-seen plans into the arena while its live plans are below warm_pct of the capacity, and past
+   that only blocks that came back once (hv_trans_cache_hot). What does not go into the arena goes to
+   the spill until the boot's cold budget is spent, then is dropped. The threshold is a percentage of
+   the arena the app configured rather than a fixed half so the reserve for hot plans scales with the
+   arena (1.5 GB by default): the 2026-12-26 log sat at 1104 MB of 1536 MB with
+   `evicted 0` while fresh plans went to the spill or were dropped. */
+int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!c || !c->warm || !c->arena_capacity) return 0;
+    if (c->arena_live * 100u < c->arena_capacity * (uint64_t)c->warm_pct) return 0;
+    if (hv_trans_cache_hot(c, va, pa, flags)) return 0;
+    if (hv_trans_cache_spill_full(c)) {
+        __atomic_add_fetch(&c->gate_dropped, 1, __ATOMIC_RELAXED);
+        return 2;
+    }
+    return 1;
+}
+
 /* A plan the arena's recording gate did not keep, straight into the spill. The arena is a window of what came
-   back (record_plan stops recording what it has not seen twice once it is warm and half full); the code cache
+   back (record_plan stops recording what it has not seen twice past its warm threshold); the code cache
    still takes every block back, and the ring is where a plan can wait for a block to come back without the arena
    turning over for it. The blob is built in a per-thread buffer (the recorder is the CPU translating, and only
    one block is placed at a time per CPU), appended under the cache's lock, and written back in batches of 256
@@ -992,6 +1021,7 @@ int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const 
         rc = spill_add(c, e, blob, need);
         if (rc == 0) {
             c->spill_cold += need;
+            c->gate_spilled++;
             if (c->spill->unsynced >= 256) spill_sync(c);
         }
     }
@@ -1168,6 +1198,18 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb) {
     s->sync_hi = SPILL_HEADER;   /* the header's page goes out with the first batch */
     hv_trans_cache_spill_close(c);
     c->spill = s;
+    {
+        const char *cm = getenv("HV_SPILL_COLD_MB");
+        uint64_t cap;
+        if (cm) cap = (uint64_t)(atoi(cm) > 0 ? atoi(cm) : 0) << 20;
+        else {
+            uint64_t mb = len >> 21; /* half the ring in MB */
+            if (mb < 64) mb = 64;
+            if (mb > 512) mb = 512;
+            cap = mb << 20;
+        }
+        c->spill_cold_cap = cap;
+    }
     free(spill_path);
     return 0;
 }
@@ -1183,6 +1225,7 @@ void hv_trans_cache_spill_close(HvTransCache *c) {
     if (s->fd >= 0) close(s->fd);
     free(s);
     c->spill = NULL;
+    c->spill_cold_cap = 0;
 }
 
 /* 1 MB for up to a few hundred thousand keys between turn-overs (a 64 MiB segment of the ring fills in
@@ -1688,7 +1731,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     }
     /* Every plan must parse: one that does not means the file is not one of ours. What the plans
        occupy -- which the file packs, so it is the arena minus the gaps alignment leaves -- is what
-       "half full" is measured against from here on. */
+       the warm-coverage check measures against the configured capacity from here on. */
     for (size_t i = 0; ok && i < n.count; i++) {
         if (!n.entries[i].plan_len) continue;
         HvTransCachePlan p;
@@ -1741,9 +1784,14 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     c->content_size = n.content_size;
     c->content_next = n.content_next;
     c->fingerprint = n.fingerprint;
-    /* A file gave the arena these plans: it is not cold, so recording is gated on it being under
-       half full from the first block, as the boot that wrote it was. */
-    c->warm = 1;
+    c->loaded_plans = n.count;
+    c->loaded_bytes = n.arena_live;
+    /* A file is warm only when it covered at least half the arena: a tiny leftover file (the logs'
+       iBoot-only cache from failed boots) has nothing worth defending, and marking it warm stopped a
+       cold boot from filling the arena like it should. A smaller file leaves the boot in cold-fill
+       mode. */
+    c->warm = n.arena_live > 0 && n.arena_live * 2 >= n.arena_capacity;
+    c->loaded_warm = c->warm;
     return 0;
 }
 

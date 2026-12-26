@@ -196,6 +196,8 @@ int main(void) {
         f = hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff);
         check("panel frame taken as rows", f && fn == 9 && fw == 3 && fh == 1 && ff == 1 && !memcmp(f, px, 9));
         free(f);
+        hv_share_touchbar_panel_frame(3, 1, px, sizeof px);
+        check("an identical panel frame stores nothing new", hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff) == NULL);
         hv_share_set_touchbar(0);
         check("touch bar off", hv_share_touchbar_on() == 0 && hv_share_touchbar_ready() == 0);
         check("frame dropped when off", hv_share_take_touchbar_frame(&fn, &fw, &fh, &ff) == NULL);

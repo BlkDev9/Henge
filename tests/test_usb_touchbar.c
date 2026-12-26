@@ -95,7 +95,7 @@ int main(void) {
     assert(memory[0x5000 + 39] == 0x10 && memory[0x5000 + 40] == 0); /* interface 1: class 0x10 */
     control(x, 0x81, 6, 0x2200, 255); /* the HID interface's report descriptor */
     assert(memory[0x5000] == 0x05 && memory[0x5001] == 0x0d);
-    assert(memory[0x5000 + 52] == 0xa9 && memory[0x5000 + 53] == 0x08); /* X max 2169 */
+    assert(memory[0x5000 + 52] == 0x79 && memory[0x5000 + 53] == 0x08); /* X max 2169 */
 
     /* Attach, address and configure, then the GINF handshake. */
     assert(hv_xhci_touchbar_connect(x, 1));
@@ -109,6 +109,7 @@ int main(void) {
     send_out(x, ginf, sizeof ginf);
     uint8_t reply[256];
     take_in(x, 65, reply, NULL);
+    assert(reply[0] == 0x00 && reply[1] == 0x00 && reply[2] == 0x14 && reply[3] == 0x01); /* response header */
     assert(reply[16] == 0x46 && reply[17] == 0x4e && reply[18] == 0x49 && reply[19] == 0x47);
     unsigned w = reply[32] | reply[33] << 8 | reply[34] << 16 | reply[35] << 24;
     unsigned h = reply[36] | reply[37] << 8 | reply[38] << 16 | reply[39] << 24;
@@ -148,6 +149,7 @@ int main(void) {
     /* The ack echoes the timestamp. */
     uint8_t ack[40];
     take_in(x, 40, ack, NULL);
+    assert(ack[0] == 0x00 && ack[2] == 0x14 && ack[3] == 0x01); /* response header */
     assert(ack[16] == 0x4c && ack[17] == 0x43 && ack[18] == 0x44 && ack[19] == 0x55); /* UDCL, little-endian */
     assert(memcmp(ack + 32, &stamp, 8) == 0);
 
@@ -226,18 +228,21 @@ int main(void) {
     assert(frames_out == 1);
     for (int i = 0; i < 64; i++) assert(x->tb_fb[i] == 0);
 
-    /* The HID digitizer: a touch lands as report ID 1 with one contact, a lift as none. */
+    /* The HID digitizer: a touch lands as report ID 1 with one contact, a lift as none.
+       The fields follow tb_touch_report_desc: tip/in-range byte 1, contact id byte 2,
+       X bytes 3-4, Y bytes 5-6, and the contact count after the two finger collections. */
     uint8_t touch[HV_TS_REPORT_LEN];
     hv_xhci_touchbar_touch(x, 0, 1234, 30);
     take_touch(x, touch);
-    assert(touch[0] == 1 && touch[HV_TS_REPORT_LEN - 1] == 1);
-    assert(touch[2] == 3 && touch[3] == 1); /* tip, contact id */
-    unsigned px = touch[4] | touch[5] << 8;
-    unsigned py = touch[6] | touch[7] << 8;
+    assert(touch[0] == 1 && touch[13] == 1);
+    assert(touch[1] == 3 && touch[2] == 1); /* tip, contact id */
+    unsigned px = touch[3] | touch[4] << 8;
+    unsigned py = touch[5] | touch[6] << 8;
     assert(px == 1234 && py == 30);
+    for (int i = 7; i < 13; i++) assert(touch[i] == 0); /* the second finger collection stays empty */
     hv_xhci_touchbar_touch(x, 2, 1234, 30);
     take_touch(x, touch);
-    assert(touch[HV_TS_REPORT_LEN - 1] == 0); /* the lift carries no contact */
+    assert(touch[13] == 0 && touch[1] == 0); /* the lift carries no contact */
 
     /* Detach: the request being received is dropped, and the port goes down. */
     assert(hv_xhci_touchbar_connect(x, 0));
