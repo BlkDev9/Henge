@@ -577,6 +577,7 @@ static int make_room_locked(HvTransCache *c, size_t need) {
    (hv_trans_cache_promote, under the lock replay_fill already holds) can use the same placement in
    the arena. `used` marks the plan as one something asked for this boot. */
 static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p, int used) {
+    if (c->saving) return -1;   /* a dump is reading the arena: keep its entries and bytes still */
     size_t need = plan_bytes(p->nhot, p->pool_at, p->npool, p->nrel, p->nsite);
     /* A plan is a whole number of the arena's eight-byte units, which is the grain the free map works
        in: the bytes it takes and the bytes it gives back are the same ones. */
@@ -1365,7 +1366,7 @@ uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void 
 struct blob_order {
     uint64_t page, va;
     uint32_t idx;
-    uint32_t old_off, len;
+    uint32_t off;   /* where the plan is written in the file */
 };
 
 static int blob_order_cmp(const void *a, const void *b) {
@@ -1375,93 +1376,101 @@ static int blob_order_cmp(const void *a, const void *b) {
     return x->idx < y->idx ? -1 : x->idx > y->idx;
 }
 
-/* The plan blobs are copied out under the lock and written after it is released: a 24 MB write to
-   flash on the CPU that is placing blocks would be a hitch the guest can see, and a plan can be
-   dropped and its bytes handed to another block while the copy is being written. Only the plans the
-   cache holds are copied -- not the runs among them, which with a free list are most of what a
-   turn-over frees -- and each is given its own offset in the copy, so a file never carries a hole. */
+/* The plans are read straight out of the arena into the file while `saving` holds recording and
+   promotion off the arena: that is what lets a save hold no second copy of the live plans. On a
+   device near the app's memory limit that copy was the save's whole cost -- a 1 GB arena made the
+   cache cost two while the dump was live -- and the moment jetsam took the process
+   (docs/trans-cache.md, "Writing it out"). The entry order is the file's entry order; the blobs are
+   written in page order, and each blob's offset is taken from the order that was sorted here. */
 int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     if (!c || !path || !*path) return -1;
     if (!c->entries && c->count) return -1;
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 5);
+    if (!tmp) return -1;
+    memcpy(tmp, path, plen);
+    memcpy(tmp + plen, ".tmp", 5);
     pthread_mutex_lock(&c->lock);
-    size_t count = c->count, arena_len = c->arena_len;
-    uint64_t fingerprint = c->fingerprint;
-    HvTransCacheEntry *entries = count ? malloc(count * sizeof *entries) : NULL;
-    if (count && !entries) {
+    if (c->saving) {
         pthread_mutex_unlock(&c->lock);
+        free(tmp);
         return -1;
     }
-    if (count) memcpy(entries, c->entries, count * sizeof *entries);
+    size_t count = c->count, arena_len = c->arena_len;
+    uint64_t fingerprint = c->fingerprint;
     size_t live = 0;
     int whole = 1;
     for (size_t i = 0; whole && i < count; i++) {
-        if (!entries[i].plan_len) continue;
+        const HvTransCacheEntry *e = &c->entries[i];
+        if (!e->plan_len) continue;
         /* A plan that does not lie in this cache's own arena is not one of ours to write. */
-        if ((size_t)entries[i].plan_off + entries[i].plan_len > arena_len) whole = 0;
-        else live += entries[i].plan_len;
+        if ((size_t)e->plan_off + e->plan_len > arena_len) whole = 0;
+        else live += e->plan_len;
     }
-    unsigned char *arena = (whole && live) ? malloc(live) : NULL;
-    if (whole) {
-        size_t at = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (!entries[i].plan_len) continue;
-            memcpy(arena + at, c->arena + entries[i].plan_off, entries[i].plan_len);
-            entries[i].plan_off = (uint32_t)at;   /* where the write below reads it from */
-            at += entries[i].plan_len;
-        }
+    struct blob_order *order = NULL;
+    uint32_t *file_off = NULL;
+    unsigned char *used = NULL;
+    if (whole && count) {
+        order = malloc(count * sizeof *order);
+        file_off = malloc(count * sizeof *file_off);
+        used = malloc(count);
+        if (!order || !file_off || !used) whole = 0;
     }
-    struct blob_order *order = count ? malloc(count * sizeof *order) : NULL;
-    pthread_mutex_unlock(&c->lock);
-    if (!whole || (live && !arena) || (count && !order)) {
-        free(entries);
-        free(arena);
+    if (!whole || (live && !c->arena)) {
+        pthread_mutex_unlock(&c->lock);
         free(order);
+        free(file_off);
+        free(used);
+        free(tmp);
         return -1;
     }
-    size_t written_len = 0;
     for (size_t i = 0; i < count; i++) {
-        const HvTransCacheEntry *e = &entries[i];
-        order[i].page = e->pa >> PLAN_PAGE_BITS;
-        order[i].va = e->va;
-        order[i].idx = (uint32_t)i;
-        order[i].old_off = e->plan_off;
-        order[i].len = e->plan_len;
+        const HvTransCacheEntry *e = &c->entries[i];
+        order[i] = (struct blob_order){ .page = e->pa >> PLAN_PAGE_BITS, .va = e->va,
+                                        .idx = (uint32_t)i, .off = 0 };
+        if (!e->plan_len) file_off[i] = e->plan_off;
+        /* A replay marks an entry `used` under the lock while the dump streams: it is the one entry
+           byte that changes, so it is the one byte copied here, under the lock. Everything else the
+           file reads is still until `saving` is cleared. */
+        used[i] = e->used;
     }
+    c->saving = 1;
+    pthread_mutex_unlock(&c->lock);
     if (count) qsort(order, count, sizeof *order, blob_order_cmp);
-    /* The entry table keeps its order; only the blobs move, so each entry's plan_off is rewritten
-       to where its blob will be written. */
+    /* The entry table keeps its order; only the blobs move, so each entry's file offset is worked
+       out here and written below, while its bytes stay where the arena already has them. */
+    size_t written_len = 0;
     for (size_t k = 0; k < count; k++) {
-        if (!order[k].len) continue;
+        const HvTransCacheEntry *e = &c->entries[order[k].idx];
+        if (!e->plan_len) continue;
         size_t at = align8(written_len);
-        entries[order[k].idx].plan_off = (uint32_t)at;
-        written_len = at + order[k].len;
+        order[k].off = (uint32_t)at;
+        file_off[order[k].idx] = (uint32_t)at;
+        written_len = at + e->plan_len;
     }
     /* Written beside the file and renamed over it: a write the process does not finish (a kill,
        jetsam, a guest panic on the way out) leaves the previous cache whole rather than truncated. */
-    size_t plen = strlen(path);
-    char *tmp = malloc(plen + 5);
-    if (!tmp) { free(entries); free(arena); free(order); return -1; }
-    memcpy(tmp, path, plen);
-    memcpy(tmp + plen, ".tmp", 5);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { free(tmp); free(entries); free(arena); free(order); return -1; }
     int ok = 1;
+    FILE *f = fopen(tmp, "wb");
+    if (!f) ok = 0;
     unsigned char head[8], word[8];
-    put_u32(head, HV_TRANS_CACHE_MAGIC);
-    put_u32(head + 4, HV_TRANS_CACHE_VERSION);
-    if (fwrite(head, 1, 8, f) != 8) ok = 0;
+    if (ok) {
+        put_u32(head, HV_TRANS_CACHE_MAGIC);
+        put_u32(head + 4, HV_TRANS_CACHE_VERSION);
+        if (fwrite(head, 1, 8, f) != 8) ok = 0;
+    }
     if (ok) { put_u64(word, fingerprint); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
     if (ok) { put_u64(word, (uint64_t)count); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
     if (ok) { put_u64(word, (uint64_t)written_len); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
     for (size_t i = 0; ok && i < count; i++) {
-        const HvTransCacheEntry *e = &entries[i];
+        const HvTransCacheEntry *e = &c->entries[i];
         unsigned char rec[48];
         memset(rec, 0, sizeof rec);
         put_u64(rec + 0, e->va);
         put_u64(rec + 8, e->pa);
         put_u64(rec + 16, e->hash);
         put_u32(rec + 24, e->flags);
-        put_u32(rec + 28, e->plan_off);
+        put_u32(rec + 28, file_off[i]);
         put_u32(rec + 32, e->plan_len);
         rec[36] = e->ninsns;
         /* The one bit of this boot's bookkeeping that earns its place in the file: a plan something
@@ -1469,7 +1478,7 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
            cache is dropped by insertion order -- its first boot's oldest plans, which are exactly the
            ones a boot runs first and so exactly the ones worth keeping -- because the eviction's first
            pass ("the oldest plan nothing replayed this boot") finds nothing replayed yet. */
-        rec[37] = (unsigned char)(e->used ? 1 : 0);
+        rec[37] = (unsigned char)(used[i] ? 1 : 0);
         /* The anchor the plan's addresses are stated in: the boot that recorded it. A plan under no
            anchor (recorded before this boot's was known, or outside the slid image) carries 0 and is
            answered only by a boot whose addresses are the same. */
@@ -1479,22 +1488,30 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     /* The blobs, in the grouped order: the gap before each one is at most 7 bytes of alignment. */
     size_t written = 0;
     for (size_t k = 0; ok && k < count; k++) {
-        if (!order[k].len) continue;
-        size_t at = entries[order[k].idx].plan_off;
+        const HvTransCacheEntry *e = &c->entries[order[k].idx];
+        if (!e->plan_len) continue;
+        size_t at = order[k].off;
         for (; written < at; written++)
             if (fputc(0, f) == EOF) { ok = 0; break; }
         if (!ok) break;
-        if (fwrite(arena + order[k].old_off, 1, order[k].len, f) != order[k].len) { ok = 0; break; }
-        written = at + order[k].len;
+        if (fwrite(c->arena + e->plan_off, 1, e->plan_len, f) != e->plan_len) { ok = 0; break; }
+        written = at + e->plan_len;
     }
-    if (fflush(f) != 0) ok = 0;
-    if (fclose(f) != 0) ok = 0;
+    /* Nothing reads the arena after the last blob copy: recording may put plans back in it while
+       the file is still being flushed and renamed. */
+    pthread_mutex_lock(&c->lock);
+    c->saving = 0;
+    pthread_mutex_unlock(&c->lock);
+    if (f) {
+        if (fflush(f) != 0) ok = 0;
+        if (fclose(f) != 0) ok = 0;
+    }
     if (ok && rename(tmp, path) != 0) ok = 0;
     if (!ok) unlink(tmp);
     free(tmp);
-    free(entries);
-    free(arena);
     free(order);
+    free(file_off);
+    free(used);
     return ok ? 0 : -1;
 }
 

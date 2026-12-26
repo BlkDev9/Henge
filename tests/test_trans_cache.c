@@ -1086,6 +1086,39 @@ int main(void) {
         hv_trans_cache_free(&w);
     }
 
+    /* a dump reads the live plans straight out of the arena instead of copying them into a second
+       allocation, so recording skips the arena while it runs; the flag clears on success and on a
+       failed write, and what the dump writes loads back whole */
+    {
+        HvTransCache sv;
+        CHECK(hv_trans_cache_init(&sv, 4, 1 << 12) == 0);
+        sv.fingerprint = 77;
+        HvTransCachePlan q = sample_plan();
+        HvTransCacheEntry e1 = { .va = 0x1000, .pa = 0x2000, .flags = 1, .ninsns = 5, .hash = 1 };
+        HvTransCacheEntry e2 = { .va = 0x2000, .pa = 0x3000, .flags = 1, .ninsns = 5, .hash = 2 };
+        CHECK(hv_trans_cache_add_plan(&sv, &e1, &q) == 0);
+        sv.saving = 1;
+        CHECK(hv_trans_cache_add_plan(&sv, &e2, &q) == -1);
+        CHECK(sv.count == 1 && hv_trans_cache_find_key(&sv, e2.va, e2.pa, 1) == -1);
+        sv.saving = 0;
+        CHECK(hv_trans_cache_add_plan(&sv, &e2, &q) == 0);
+        CHECK(hv_trans_cache_dump(&sv, tmp_path()) == 0);
+        CHECK(sv.saving == 0);
+        char missing[280];
+        snprintf(missing, sizeof missing, "%shenge-no-such-dir/cache.bin", fixture_root());
+        CHECK(hv_trans_cache_dump(&sv, missing) == -1);
+        CHECK(sv.saving == 0);
+        HvTransCache back;
+        CHECK(hv_trans_cache_init(&back, 0, 0) == 0);
+        back.fingerprint = 77;
+        CHECK(hv_trans_cache_load(&back, tmp_path()) == 0);
+        CHECK(back.count == 2 && hv_trans_cache_find_key(&back, e2.va, e2.pa, 1) == 1);
+        HvTransCachePlan got;
+        CHECK(hv_trans_cache_plan(&back, 0, &got) == 0 && got.nhot == 5 && got.hot[0] == hot_words[0]);
+        hv_trans_cache_free(&back);
+        hv_trans_cache_free(&sv);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

@@ -194,15 +194,19 @@ written:
 - when the app goes to the background (`henge_vm_trans_cache_save`), because iOS can kill a
   backgrounded app without the engine's own stop path ever running.
 
-The dump copies the entries and the arena under the cache's lock and writes the copy, so a large write
-does not hold up the CPUs placing blocks, and an eviction compacting the arena cannot be caught half
-done. The copy is of the live plans rather than the whole arena, but while it is live the cache costs
-twice the plans it holds: with an arena of 1.5 GB that is over a gigabyte, on top of
-a boot that is already near the app's memory limit. A boot that dies at a save -- the background save
-is the likeliest moment, since that is when iOS is looking -- comes back with `HV_TRANS_CACHE_MB`
-lower. The blobs are written grouped by guest page and VA rather than in translation order, so the
-plans one page owns are one file page apart when the next load maps them; the entry table keeps its
-own order and each entry's offset follows its blob.
+The dump takes a snapshot of the entry table under the cache's lock, then reads the plan blobs straight
+out of the arena into the file while a `saving` flag keeps recording and promotion off the arena, so
+no second copy of the live plans is made: on a device near the app's memory limit that copy was the
+save's whole cost, and a 1.5 GB arena made the cache cost twice its plans at exactly the moment
+jetsam looks hardest. Blocks translated while a dump runs are simply not recorded in the arena (the
+JIT still runs them); recording resumes as soon as the last blob has been copied, before the file is
+flushed and renamed. The order and offset arrays are the only extra memory a save needs, a few bytes
+per entry rather than the plans themselves. A boot that dies at a save -- the background save is the
+likeliest moment, since that is when iOS is looking -- still comes back with whatever earlier file
+was whole, and `HV_TRANS_CACHE_MB` lower if its cache was too big. The blobs are written grouped by
+guest page and VA rather than in translation order, so the plans one page owns are one file page
+apart when the next load maps them; the entry table keeps its own order and each entry's offset
+follows its blob.
 
 ## Bounds, and what happens when they are reached
 

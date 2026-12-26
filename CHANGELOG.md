@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A translation-cache save no longer copies the live plans
+
+- `hv_trans_cache_dump` streams each plan blob straight from the arena into the `.tmp` file instead
+  of copying every live plan into a second allocation first (`core/trans_cache.c`): earlier a save
+  doubled what the plans cost in `phys_footprint` right when the app was near its memory limit, and
+  the background dump -- when iOS is most likely to kill -- was the moment jetsam took the process.
+  A `saving` flag on `HvTransCache` (`core/trans_cache.h`) keeps recording and promotion off the
+  arena while the blobs are copied; blocks translated during the save simply skip the arena (the
+  JIT still runs them) and recording resumes as soon as the last blob is read, before the flush and
+  rename. The dump keeps only the entry-order and per-entry file-offset arrays (a few bytes per
+  entry) and the entry table keeps its order while blobs stay grouped by guest page and VA.
+- Tests: `tests/test_trans_cache.c` checks that a plan added while `saving` is refused without
+  touching the arena, that a successful dump and a failed dump (missing directory) both clear the
+  flag, and that the streamed file loads back with both entries and plan words intact; 0 failures.
+  Not booted in a guest.
+
 ### Every MacBook's own display identity, with no macOS-version gate
 - The tall menu bar and Dynamic Island still went missing on some MacBook identities, or the
   wrong identity was written for them: `HV_GUEST_OS_MAJOR` gated `/product`'s display keys so
