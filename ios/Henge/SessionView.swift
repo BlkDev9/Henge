@@ -294,6 +294,16 @@ struct SessionView: View {
                     }
                 }
                 .allowsHitTesting(!veilDanger)
+                // While the keyboard is up the touch surface sends no fingers to the Mac, so a
+                // tap on the display outside the keyboard would otherwise do nothing: it puts
+                // the keyboard away instead, the way tapping outside a keyboard minimizes it.
+                // A tap on the loupe, the Touch Bar shelf or a card above keeps going to it.
+                if typing {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .frame(width: full.width, height: full.height)
+                        .onTapGesture { typing = false }
+                }
                 typingLoupe(layout)
                 // The Mac's Touch Bar, over the keyboard while it is up, and beside the
                 // session's controls otherwise (Settings › Keyboard, on by default): the
