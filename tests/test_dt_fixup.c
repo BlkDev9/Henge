@@ -360,21 +360,22 @@ static void test_adt(void) {
     (void)again;
 }
 
-/* A model's own display identity in /product: a real Mac17,13's product node
-   (DeviceTree.k114sap, macOS 27.2.1) carries partially-occluded-display = 1
-   -- the camera housing the menu bar wraps and the island sits in --
-   has-round-cornered-mac-display = 1, oled-display = 1 and
+/* A model's own display identity in /product: each model's keys are the ones its
+   real tree carries (the macOS 27.2 restore image's DeviceTree.j413ap &c., and
+   Mac17,13's DeviceTree.k114sap from 27.2.1). Mac17,13 carries
+   partially-occluded-display = 1 -- the camera housing the menu bar wraps and the
+   island sits in -- has-round-cornered-mac-display = 1, oled-display = 1 and
    supports-burnin-mitigation = 1, plus artwork-device-subtype = the panel's
    native height in pixels (1986 on the 14-inch trees), artwork-scale-factor = 2
    and front-cam-offset-from-center (the same 20-byte blob on all four 2026
-   trees). The host sets slots the tree already carries in place, and
-   inserts the missing ones only on the finished tree `boot_args` names
-   (hv_dt_fixup_tree holds it, then a poll patches it as the final tree):
-   inserting into a copy iBoot is still building in iBootStage1 is what
-   30814ab scoped the insert away from. The tests run with no HV_GUEST_OS_MAJOR,
-   so the OS gate is off and every notched model writes (see dt_fixup.c).
-   A model with no cut-out (the Neo) gets nothing either way. Mac17,13's
-   cut-out is 118x80 px at 2x, so 40 pt. */
+   trees). The other notched MacBooks carry partially-occluded-display and the
+   two artwork keys and none of the PROLED flags or the front-camera blob; the
+   Neo and the 13-inch Pro the artwork keys alone. The host sets slots the tree
+   already carries in place, and inserts the missing ones only on the finished
+   tree `boot_args` names (hv_dt_fixup_tree holds it, then a poll patches it as
+   the final tree): inserting into a copy iBoot is still building in
+   iBootStage1 is what 30814ab scoped the insert away from. Mac17,13's cut-out
+   is 118x80 px at 2x, so 40 pt. */
 static void test_adt_display_identity(void) {
     /* A tree with none of the slots: the holding pass inserts nothing; the final-tree
        patch on the next poll does, with no knob and no wait for iBoot (the timing it
@@ -411,38 +412,43 @@ static void test_adt_display_identity(void) {
         const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
         CHECK(in && !memcmp(in + 36, blob, 20));
     }
-    /* A model with no cut-out gains no display identity, held or not. */
+    /* The Neo's real tree carries the two artwork keys and nothing that says notch:
+       artwork-device-subtype 1506, artwork-scale-factor 2, no occlusion key, no
+       PROLED flags, no front-camera blob. */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Neo", "Mac17,5", "Apple A18 Pro", "J700ap") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     hv_dt_fixup_poll();
     CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
     CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
-    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
     CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
-    /* The guest's macOS gates which models' keys it honours (HV_GUEST_OS_MAJOR, read
-       at start): macOS 27 shows the tall bar for Mac17,13 alone, Sequoia for every
-       notched model. Mac14,2 (notched, 326x64 px, artwork 1665) on 27 gains nothing;
-       Mac17,13 on 27 does; Mac14,2 on 15 does. */
-    setenv("HV_GUEST_OS_MAJOR", "27", 1);
+    const uint8_t *sub = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+    CHECK(sub != NULL);
+    if (sub) CHECK(le32t(sub + 36) == 1506);
+    const uint8_t *scale = memmem(adt, sizeof adt, "artwork-scale-factor", 21);
+    CHECK(scale != NULL);
+    if (scale) CHECK(le32t(scale + 36) == 2);
+    /* A notched model other than Mac17,13 gets its own tree's keys: Mac14,2 (a
+       326x64 px notch, artwork 1665) gets partially-occluded-display = 1 and the
+       two artwork keys, and none of Mac17,13's PROLED flags or front-camera blob.
+       (The guest's macOS does not gate them: a 27 guest boots these same keys.) */
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     hv_dt_fixup_poll();
-    CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
-    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
-    build_adt();
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", "Apple M5 Pro", "K114sAP") == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(memmem(adt, sizeof adt, "partially-occluded-display", 26) != NULL);
-    setenv("HV_GUEST_OS_MAJOR", "15", 1);
-    build_adt();
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(memmem(adt, sizeof adt, "artwork-device-subtype", 23) != NULL);
-    unsetenv("HV_GUEST_OS_MAJOR");
+    const uint8_t *oc = memmem(adt, sizeof adt, "partially-occluded-display", 26);
+    CHECK(oc != NULL);
+    if (oc) CHECK(le32t(oc + 36) == 1);
+    sub = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+    CHECK(sub != NULL);
+    if (sub) CHECK(le32t(sub + 36) == 1665);
+    scale = memmem(adt, sizeof adt, "artwork-scale-factor", 21);
+    CHECK(scale != NULL);
+    if (scale) CHECK(le32t(scale + 36) == 2);
+    CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
+    CHECK(!memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30));
+    CHECK(!memmem(adt, sizeof adt, "oled-display", 12));
+    CHECK(!memmem(adt, sizeof adt, "supports-burnin-mitigation", 25));
     /* Slots the tree already carries are set in place, nothing grows. */
     build_adt_with_identity();
     uint32_t before = apos;
@@ -465,6 +471,23 @@ static void test_adt_display_identity(void) {
                                          0x00, 0x00, 0x00, 0x00};
         const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
         CHECK(in && !memcmp(in + 36, blob, 20));
+    }
+    /* In place too, only the model's own keys are rewritten: Mac14,2's slots
+       take 1 / 1665 / 2 and the PROLED flags and front camera stay as built. */
+    build_adt_with_identity();
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    hv_dt_fixup_poll();
+    static const uint32_t m2vals[] = {1, 1665, 2, 0, 0, 0};
+    for (size_t k = 0; k < sizeof ikeys / sizeof ikeys[0]; k++) {
+        const uint8_t *in = memmem(adt, sizeof adt, ikeys[k], strlen(ikeys[k]));
+        CHECK(in != NULL);
+        if (in) CHECK(le32t(in + 36) == m2vals[k]);
+    }
+    { /* its tree carries the front-camera slot at 0: unset, as built */
+        const uint8_t *in = memmem(adt, sizeof adt, "front-cam-offset-from-center", 28);
+        CHECK(in != NULL);
+        if (in) CHECK(le32t(in + 36) == 0);
     }
     /* The display switch off: none of the flags is written, even where the
        tree carries the slots. The name and model still go in. */
@@ -1260,8 +1283,9 @@ static void test_final_length_keeps_command_line(void) {
 }
 
 /* The display identity values follow the model's real tree: the 14-inch Pro's
-   artwork-device-subtype is 1964 (not the 13.6-inch Air's 1665), the Air's 1665, and a
-   model whose panel has no cut-out (the 13-inch Pro's Touch Bar panel) gains none. */
+   artwork-device-subtype is 1964 (not the 13.6-inch Air's 1665), the Air's 1665,
+   and the 13-inch Pro's Touch Bar panel -- no notch -- gets the artwork keys alone,
+   subtype 0 and scale factor 2. */
 static void test_display_identity_values(void) {
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro (14-inch, 2023)", "Mac14,9", "Apple M2 Pro", "J414sap") == 1);
@@ -1273,6 +1297,8 @@ static void test_display_identity_values(void) {
     in = memmem(adt, sizeof adt, "partially-occluded-display", 26);
     CHECK(in != NULL);
     if (in) CHECK(le32t(in + 36) == 1);
+    CHECK(!memmem(adt, sizeof adt, "front-cam-offset-from-center", 28));
+    CHECK(!memmem(adt, sizeof adt, "has-round-cornered-mac-display", 30));
     build_adt();
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
@@ -1288,7 +1314,12 @@ static void test_display_identity_values(void) {
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
     hv_dt_fixup_poll();
     CHECK(!memmem(adt, sizeof adt, "partially-occluded-display", 26));
-    CHECK(!memmem(adt, sizeof adt, "artwork-device-subtype", 23));
+    in = memmem(adt, sizeof adt, "artwork-device-subtype", 23);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 0);
+    in = memmem(adt, sizeof adt, "artwork-scale-factor", 21);
+    CHECK(in != NULL);
+    if (in) CHECK(le32t(in + 36) == 2);
 }
 
 /* A tree with the display's corner slots: /chosen's display-corner-radius (a u32, as every

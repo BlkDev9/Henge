@@ -96,8 +96,25 @@ uint32_t hv_platform_model_display_id(const char *model);
 
 /* The artwork-device-subtype a real tree of the model carries: its panel's native
    height in pixels (hv_platform_model_display), and the 13.6-inch Airs' 1665 (a
-   pixel past their panels' 1664). The value /product's artwork-device-subtype holds. */
+   pixel past their panels' 1664); the M2 13-inch Pro's tree names 0 (its Touch Bar
+   panel has no artwork identity). The value /product's artwork-device-subtype holds. */
 uint32_t hv_platform_model_artwork(const char *model);
+
+/* Which of /product's display-identity keys a model's real tree carries, one bit per
+   group of properties (see devices/platform.c and host/dt_fixup.c, which writes only
+   the keys a model's own tree names):
+     ARTWORK      artwork-device-subtype and artwork-scale-factor;
+     OCCLUDED     partially-occluded-display (the camera housing the menu bar wraps);
+     PANEL_FLAGS  has-round-cornered-mac-display, oled-display, supports-burnin-mitigation;
+     FRONT_CAMERA front-cam-offset-from-center.
+   0 for the desktops and anything unknown. */
+enum {
+    HV_DISPLAY_ARTWORK = 1 << 0,
+    HV_DISPLAY_OCCLUDED = 1 << 1,
+    HV_DISPLAY_PANEL_FLAGS = 1 << 2,
+    HV_DISPLAY_FRONT_CAMERA = 1 << 3,
+};
+unsigned hv_platform_model_display_keys(const char *model);
 
 /* The UUID as macOS writes it: 8-4-4-4-12 upper case, NUL terminated (out holds 37 bytes). */
 void hv_platform_uuid_text(const uint8_t uuid[16], char out[37]);

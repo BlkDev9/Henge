@@ -179,8 +179,9 @@ Making room writes into that mapping, so a page it compacts is copied once and t
 file's. A shorter file -- the ordinary case, since the log's 198.1 MB file is shorter than the 1.5 GB
 arena a boot asks for -- is read into that arena instead, because a small file must not cap what the
 boot can record; its plans are in the heap, where recording appends to them and a turn-over only
-moves them. A loaded cache gets entry headroom (an eighth more, plus 256) so that recording does not
-start by evicting.
+moves them. A loaded cache gets entry headroom (an eighth more, plus 256, and never less than the
+entry capacity the boot configured for its arena) so that recording does not start by evicting or
+stop at the file's size while the configured arena still has room.
 
 ## Writing it out
 

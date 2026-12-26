@@ -50,8 +50,12 @@ Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is one 16 KB page, so a working set larger than 1 GB of pages (65536 slots per table) keeps
-taking entries back, and each one taken back was a walk thrown away.
-`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 2048 sets of four ways per CPU, a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
+taking entries back, and each one taken back was a walk thrown away. A writable page that carries
+translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its entry instead of an
+invalid write tag: the inline check still sends every write to the slow path, while C paths read
+the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
+still there.
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 4096 sets of four ways per CPU (16384 entries, 1 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
 names it for a process, the table base alone for the kernel, so two address spaces never see each
@@ -181,11 +185,17 @@ profile (Jakjjeong's UniXNU-gts8wifi, which builds its whole tree):
 `artwork-device-subtype` — the panel's native height in pixels, 1986 on the 14-inch
 trees and 2266 on the 16-inch — `artwork-scale-factor` = 2, and
 `front-cam-offset-from-center`, the same 20-byte blob on all four 2026 trees. `/product` is the host's to
-write, and `host/dt_fixup.c` sets those seven for a model with a cut-out wherever the tree
-already carries the slot; the iPhone keys it used to insert are not read by macOS for the
-island. Missing keys are inserted too (about 296 bytes), but only on the finished tree
-`boot_args` names: the scan and the string anchors run while iBootStage1 still builds that
-tree and its copies, and `30814ab` scoped the insert to the finished tree for that (the panic
+write, and `host/dt_fixup.c` sets the model's own keys wherever the tree already carries the
+slot, and inserts the missing ones: only the keys that model's real tree carries
+(`hv_platform_model_display_keys` in `devices/platform.c`) — every MacBook the two artwork
+keys, every notched model `partially-occluded-display = 1` too (the macOS 27.2 trees of
+Mac14,2/15/9/5/10/6 and Mac17,3/4 carry it beside the artwork keys and none of the PROLED
+flags), and Mac17,13 alone `has-round-cornered-mac-display`, `oled-display`,
+`supports-burnin-mitigation` and the front-camera blob. The iPhone keys it used to insert are
+not read by macOS for the island. Mac17,13's insert is the full seven keys (about 296 bytes),
+and goes in only on the finished tree `boot_args` names: the scan and the string anchors run
+while iBootStage1 still builds that tree and its copies, and `30814ab` scoped the insert to
+the finished tree for that (the panic
 those days' boots died of later turned out to be the walk cache answering before the tables
 were built, not the growth — `76ed1f5` had taken the insert out whole while the panic had no
 name). A copy may still grow only 64 bytes, for a longer serial alone; the finished tree may

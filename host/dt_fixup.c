@@ -33,29 +33,18 @@ static uint64_t ram_size, ram_base;
    than written cut short, so nothing here depends on the stock length. */
 static char want_name[40], want_model[32], want_soc[32], want_board[16];
 /* The model's own panel display identity for /product (set in start from the
-   chosen model, via hv_platform_model_display): the cut-out height in points
+   chosen model, via hv_platform_model_display and
+   hv_platform_model_display_keys): the cut-out height in points
    (island-notch-location), the panel's native height in pixels
    (artwork-device-subtype: 1986 on the 14-inch trees, 2266 on the 16-inch),
-   and whether the panel has a cut-out at all. Zero height: no display
-   identity is written -- the panel has no camera housing.
-   The guest's macOS major (guest_os_major below) decides which notched
-   models' keys a guest honours: Mac17,13 whatever it runs, the rest only
-   Sequoia. */
+   which of the display keys the model's real tree carries
+   (want_display_keys, one bit per group: see devices/platform.h), and
+   whether the panel has a cut-out at all. Only the keys the model's own tree
+   names are written -- all of them on Mac17,13, the occlusion key and the two
+   artwork keys on the other notched MacBooks, the artwork keys alone on the
+   13-inch Pro and the Neo -- and nothing on a model whose tree names none. */
 static uint32_t want_island_pt, want_subtype;
-/* The guest's macOS major version: hv_dt_fixup_start reads HV_GUEST_OS_MAJOR,
-   which the app sets from the Mac's osName (0 when nothing said it). macOS 27
-   keys the tall menu bar and the Dynamic Island off Mac17,13's panel alone --
-   a 27 guest shows them for that model and for no other -- while Sequoia
-   (15) honours every notched model's keys. A start that knows the guest's
-   version writes Mac17,13's keys whatever the guest runs and every other
-   notched model's only on Sequoia; unknown keeps the old behaviour, every
-   notched model writes (the tests and the command-line tool). */
-static int guest_os_major;
-static int display_identity_os_ok(void) {
-    if (!guest_os_major) return 1;
-    if (!strcmp(want_model, "Mac17,13")) return 1;
-    return guest_os_major == 15;
-}
+static unsigned want_display_keys;
 /* The display identity switch for this start (hv_dt_fixup_set_display_identity
    below): 1 writes /product's display keys where the tree carries the slots,
    0 writes none of them. Set before start, taken there; a start with no call
@@ -315,47 +304,55 @@ static int replace_compatible_root(uint8_t *data, uint32_t len, uint32_t *grown,
    whole in 76ed1f5 while the macOS 27 iBootStage1 panic had no name, and the
    panic has since turned out to be the walk cache answering before the tables
    were built, not the tree growth). An FDT has no room to insert, so there
-   only existing slots are rewritten. The values are a real Mac17,13's, read
-   from `DeviceTree.k114sap` in macOS 27.2.1: partially-occluded-display = 1
-   (the camera housing the menu bar wraps and the Dynamic Island sits in),
-   has-round-cornered-mac-display = 1, oled-display = 1 and
-   supports-burnin-mitigation = 1 for the PROLED panel,
-   artwork-device-subtype = the panel's native height in pixels (1986 here),
-   artwork-scale-factor = 2, and front-cam-offset-from-center, the 20-byte blob
-   every 2026 Mac tree carries. Those three are the rest of the /product
-   identity UniXNU's macOS profile boots with (Jakjjeong's UniXNU-gts8wifi);
-   with only the first four the guest drew the generic menu bar.
-   macOS reads these for the taller menu bar and the island; the display page
-   carries no such field (see docs/architecture.md). The iPhone's own island
-   keys (island-notch-location, thin-bezel, display-corner-radius, from
-   UniXNU's D94AP profile) are rewritten too when a tree already has them, but
-   nothing inserts them: macOS never reads them for the island. Only a model with a cut-out gets them; a panel
-   without one (the Neo) keeps the tree as written. */
+   only existing slots are rewritten. The values are each model's own real tree's
+   (the macOS 27.2 restore image's DeviceTree.j413ap &c., and Mac17,13's
+   DeviceTree.k114sap from 27.2.1): every notched model carries
+   partially-occluded-display = 1 -- the camera housing the menu bar wraps and
+   the Dynamic Island sits in -- and artwork-device-subtype (the panel's native
+   height in pixels, 1986 on Mac17,13) with artwork-scale-factor = 2; Mac17,13
+   alone also carries has-round-cornered-mac-display = 1, oled-display = 1,
+   supports-burnin-mitigation = 1 for the PROLED panel, and
+   front-cam-offset-from-center, the 20-byte blob the 2026 trees carry. Those
+   three are the rest of the /product identity UniXNU's macOS profile boots with
+   (Jakjjeong's UniXNU-gts8wifi); with only the first four the guest drew the
+   generic menu bar. macOS reads these for the taller menu bar and the island;
+   the display page carries no such field (see docs/architecture.md). The
+   iPhone's own island keys (island-notch-location, thin-bezel,
+   display-corner-radius, from UniXNU's D94AP profile) are rewritten too when a
+   notched model's tree already has them, but nothing inserts them: macOS never
+   reads them for the island. Only the keys a model's real tree names are
+   written or inserted (hv_platform_model_display_keys): the Neo and the
+   13-inch Pro get their artwork keys and no occlusion key, and the desktops
+   get none. */
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
 }
 
 static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) {
-    if (!display_on || !want_island_pt) return 0;
-    if ((!strcmp(name, "partially-occluded-display") ||
-         !strcmp(name, "has-round-cornered-mac-display") ||
-         !strcmp(name, "oled-display") ||
-         !strcmp(name, "supports-burnin-mitigation")) && len >= 4) {
+    if (!display_on || !want_display_keys) return 0;
+    if (!strcmp(name, "partially-occluded-display") && (want_display_keys & HV_DISPLAY_OCCLUDED) && len >= 4) {
         if (le32(data) == 1) return 0;
         put_le32(data, 1);
         return 1;
     }
-    if (!strcmp(name, "artwork-device-subtype") && want_subtype && len >= 4) {
+    if ((!strcmp(name, "has-round-cornered-mac-display") ||
+         !strcmp(name, "oled-display") ||
+         !strcmp(name, "supports-burnin-mitigation")) && (want_display_keys & HV_DISPLAY_PANEL_FLAGS) && len >= 4) {
+        if (le32(data) == 1) return 0;
+        put_le32(data, 1);
+        return 1;
+    }
+    if (!strcmp(name, "artwork-device-subtype") && (want_display_keys & HV_DISPLAY_ARTWORK) && len >= 4) {
         if (le32(data) == want_subtype) return 0;
         put_le32(data, want_subtype);
         return 1;
     }
-    if (!strcmp(name, "artwork-scale-factor") && len >= 4) {
+    if (!strcmp(name, "artwork-scale-factor") && (want_display_keys & HV_DISPLAY_ARTWORK) && len >= 4) {
         if (le32(data) == 2) return 0;
         put_le32(data, 2);
         return 1;
     }
-    if (!strcmp(name, "front-cam-offset-from-center") && len >= 20) {
+    if (!strcmp(name, "front-cam-offset-from-center") && (want_display_keys & HV_DISPLAY_FRONT_CAMERA) && len >= 20) {
         static const uint8_t want[20] = {0x00, 0x00, 0x00, 0x00, 0xe1, 0x2a, 0x00, 0x00,
                                          0xe2, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
                                          0x00, 0x00, 0x00, 0x00};
@@ -363,6 +360,7 @@ static int display_identity_prop(const char *name, uint8_t *data, uint32_t len) 
         memcpy(data, want, 20);
         return 1;
     }
+    if (!want_island_pt) return 0; /* the iPhone-shaped keys need a cut-out */
     if (!strcmp(name, "island-notch-location") && len >= 4) {
         if (le32(data) == want_island_pt) return 0;
         put_le32(data, want_island_pt);
@@ -481,7 +479,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                (e.g. arm-io's) is a device match and never follows the machine. */
             else if (depth == 0 && !strcmp(name, "compatible"))
                 *changed += replace_compatible_root(p + off, size, &taken, 1);
-            else if (display_on && want_island_pt && depth == 1 && parent_is_product)
+            else if (display_on && want_display_keys && depth == 1 && parent_is_product)
                 *changed += display_identity_prop(name, p + off, size);
             else
                 *changed += identity_prop(name, p + off, size, &taken);
@@ -503,14 +501,20 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        timing the tall bar worked at, and the iBootStage1 panic the insert was
        twice blamed for was the walk cache (mmu.c) and then the guest's RAM size
        (6cb12d4: b52410ccdddf740:497 is the 2 GB-or-less panic), not this growth. */
-    if (apply && display_on && parent_is_product && want_island_pt && grow_root && grow_final_only) {
-        static const char *const names[] = {"partially-occluded-display", "artwork-device-subtype",
-                                            "artwork-scale-factor", "front-cam-offset-from-center",
-                                            "has-round-cornered-mac-display", "oled-display",
-                                            "supports-burnin-mitigation"};
+    if (apply && display_on && parent_is_product && want_display_keys && grow_root && grow_final_only) {
+        static const struct { const char *name; unsigned bit; } keys[] = {
+            {"partially-occluded-display", HV_DISPLAY_OCCLUDED},
+            {"artwork-device-subtype", HV_DISPLAY_ARTWORK},
+            {"artwork-scale-factor", HV_DISPLAY_ARTWORK},
+            {"front-cam-offset-from-center", HV_DISPLAY_FRONT_CAMERA},
+            {"has-round-cornered-mac-display", HV_DISPLAY_PANEL_FLAGS},
+            {"oled-display", HV_DISPLAY_PANEL_FLAGS},
+            {"supports-burnin-mitigation", HV_DISPLAY_PANEL_FLAGS},
+        };
         uint64_t at = (uint64_t)(p - grow_root);
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
-            const char *nm = names[k];
+        for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+            if (!(want_display_keys & keys[k].bit)) continue;
+            const char *nm = keys[k].name;
             uint8_t *q = p + 8;
             int have = 0;
             for (uint32_t i = 0; i < nprop && q + 36 <= p + off; i++) {
@@ -609,7 +613,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         /* /product is the root's child named "product": only there do the
            display-identity properties belong, so the walk marks its node. */
         int is_product = 0;
-        if (apply && display_on && want_island_pt && depth == 0) {
+        if (apply && display_on && want_display_keys && depth == 0) {
             const char *cn = adt_node_name(p + off, avail - off);
             is_product = cn && !strcmp(cn, "product");
         }
@@ -937,7 +941,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = patch_real ? replace_identity(data, len, pname, want_soc, NULL, 0)
                                : replace(data, len, STOCK_SOC, want_soc);
             if (r) changed += r;
-        } else if (depth == 2 && in_product && display_on && want_island_pt) {
+        } else if (depth == 2 && in_product && display_on && want_display_keys) {
             /* /product's display identity, rewritten in place where the blob
                carries the slots (an FDT property cannot grow or be inserted). */
             if (display_identity_prop(pname, data, len)) changed++;
@@ -976,6 +980,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = want_soc[0] = want_board[0] = 0;
     want_island_pt = want_subtype = 0;
+    want_display_keys = 0;
     display_on = display_ready ? display_pending : 1; /* the switch, or on: as before */
     display_ready = 0;
     display_corner = display_corner_pending; /* 0 when no call: Apple's own value */
@@ -1048,22 +1053,20 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the board slot; leaving it\n", board_id);
         else snprintf(want_board, sizeof want_board, "%s", board_id);
     }
-    /* The model's panel cut-out: a panel with one gets /product's display
-       identity (the Mac's partially-occluded-display and the rest), and the
-       cut-out height in points stays the island-notch-location value an
-       iPhone-shaped tree expects. Only a model with a cut-out gets them, and
-       only where this guest honours them (display_identity_os_ok). */
-    guest_os_major = getenv("HV_GUEST_OS_MAJOR") ? atoi(getenv("HV_GUEST_OS_MAJOR")) : 0;
+    /* The model's own display identity for /product: which keys its real tree
+       carries (hv_platform_model_display_keys), the panel's artwork-device-subtype
+       value, and -- for a panel with a cut-out -- the cut-out height in points that
+       stays the island-notch-location value an iPhone-shaped tree expects. */
     if (want_model[0] && display_on) {
         uint32_t cpx_w = 0, cpx_h = 0, cmm_w = 0, cmm_h = 0, cut_w = 0, cut_h = 0;
         hv_platform_model_display(want_model, &cpx_w, &cpx_h, &cmm_w, &cmm_h, &cut_w, &cut_h);
         (void)cpx_w; (void)cpx_h; (void)cmm_w; (void)cmm_h;
-        if (cut_h && cut_w && display_identity_os_ok()) {
-            want_island_pt = (cut_h + 1) / 2;
-            want_subtype = hv_platform_model_artwork(want_model); /* as the model's real tree names it */
-        }
+        want_display_keys = hv_platform_model_display_keys(want_model);
+        want_subtype = hv_platform_model_artwork(want_model); /* as the model's real tree names it */
+        if (cut_h && cut_w) want_island_pt = (cut_h + 1) / 2;
     }
-    active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt || have_identity;
+    active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt ||
+             want_display_keys || have_identity;
     if (active) {
         started = now();
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\", chip \"%s\", board \"%s\")\n",

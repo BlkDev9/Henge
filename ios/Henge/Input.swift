@@ -255,21 +255,55 @@ enum Keys {
         }
     }
 
-    static func type(_ c: Character) {
+    /// One character at a time, slow and deliberate, for the login password: the
+    /// pause under the Face ID sheet stops the Mac's CPUs for a moment, and the
+    /// engine drops every key sent while it is not running. Each key waits for the
+    /// Mac to run again, holds long enough for the guest's HID driver to read its
+    /// press and release as two reports, and leaves a full gap before the next.
+    @MainActor static func typePrecisely(_ text: String) async {
+        for c in text {
+            var waited = 0
+            while henge_vm_state() != 1, waited < 5_000, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                waited += 50
+            }
+            guard !Task.isCancelled, henge_vm_state() == 1, let stroke = typingStroke(c) else { continue }
+            if stroke.shifted {
+                henge_vm_key(shift, 1)
+                try? await Task.sleep(nanoseconds: 12_000_000)
+            }
+            henge_vm_key(stroke.code, 1)
+            try? await Task.sleep(nanoseconds: 18_000_000)
+            henge_vm_key(stroke.code, 0)
+            if stroke.shifted {
+                try? await Task.sleep(nanoseconds: 12_000_000)
+                henge_vm_key(shift, 0)
+            }
+            try? await Task.sleep(nanoseconds: 45_000_000)
+        }
+    }
+
+    /// The key that types `c` in the layout in force: the decision `type(_:)` and
+    /// the precise typer both make.
+    static func typingStroke(_ c: Character) -> (code: UInt16, shifted: Bool)? {
         let layout = Self.layout
         // German and French move the letter rows themselves, so their letters come from
         // their own tables; the US and UK letter rows agree with the shared one.
         switch layout {
         case .de:
-            if let code = deLetters[c] { press(code); return }
-            if let lower = c.lowercased().first, let code = deLetters[lower] { press(code, shifted: true); return }
+            if let code = deLetters[c] { return (code, false) }
+            if let lower = c.lowercased().first, let code = deLetters[lower] { return (code, true) }
         case .fr:
-            if let code = frLetters[c] { press(code); return }
-            if let lower = c.lowercased().first, let code = frLetters[lower] { press(code, shifted: true); return }
+            if let code = frLetters[c] { return (code, false) }
+            if let lower = c.lowercased().first, let code = frLetters[lower] { return (code, true) }
         default:
             break
         }
-        if let stroke = stroke(for: c, in: layout) { press(stroke.code, shifted: stroke.shifted) }
+        return stroke(for: c, in: layout)
+    }
+
+    static func type(_ c: Character) {
+        if let stroke = typingStroke(c) { press(stroke.code, shifted: stroke.shifted) }
     }
 }
 

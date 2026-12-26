@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "machine.h"
+#include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
 
@@ -472,7 +473,7 @@ int main(void) {
         hv_tlb_protect_code_page(&cpu, ram, 0);
         HvTlbEntry *e = hv_tlb_ent(&cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(&cpu, 1));
         checks++;
-        if (e->write_tag != HV_TLB_INVALID) printf("  FAIL DC ZVA: code page kept its write tag\n"), failures++;
+        if (e->write_tag != HV_TLB_WRITE_CODE) printf("  FAIL DC ZVA: code page did not get the write sentinel\n"), failures++;
         cpu.x[0] = va + 0x83;
         checks++;
         if (hv_sysreg_sys(&cpu, 0xd50b7420u, 0) != 0) printf("  FAIL DC ZVA: took a fault\n"), failures++;
@@ -487,6 +488,67 @@ int main(void) {
             if (page[i] != want) { block_ok = 0; break; }
         }
         if (!block_ok) printf("  FAIL DC ZVA: wrong bytes zeroed\n"), failures++;
+    }
+
+    /* A writable code page keeps its mapping in the TLB as a code-page sentinel: the inline check cannot
+       use the tag, but C paths need no walk while the page still carries code; clearing the page's code
+       makes the next access refill an ordinary write tag. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x1bull << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t va = 0x310000000ull;
+        map(r, 14, 48, va, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        HvRam *ram = hv_ram_lookup(&m, 0xA0000000ull);
+        uint64_t pa = 0;
+        HvTlbEntry *e = hv_tlb_ent(&cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        checks++;
+        if (hv_mmu_access(&cpu, va + 0x40, HV_ACC_WRITE, 1, &pa) != 0 || pa != 0xA0000000ull + 0x40)
+            printf("  FAIL sentinel: first write did not fill (%llx)\n", (unsigned long long)pa), failures++;
+        checks++;
+        if (e->write_tag != va - HV_TLB_ADJ) printf("  FAIL sentinel: ordinary page did not get a write tag\n"), failures++;
+        ram->code_pages[0] = 1;
+        hv_tlb_protect_code_page(&cpu, ram, 0);
+        checks++;
+        if (e->write_tag != HV_TLB_WRITE_CODE) printf("  FAIL sentinel: code page did not get the write sentinel\n"), failures++;
+        uint32_t fills0 = cpu.nuser_fills;
+        uint32_t rflags = 1u | 1u << 1 | 3u << 3; /* write, table 1, 8 bytes */
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x40, rflags) != 1 || cpu.nuser_fills != fills0 || e->write_tag != HV_TLB_WRITE_CODE)
+            printf("  FAIL sentinel: refill walked a mapped code page (fills %u -> %u)\n", fills0, cpu.nuser_fills), failures++;
+        checks++;
+        pa = 0;
+        if (hv_mmu_access(&cpu, va + 0x40, HV_ACC_WRITE, 1, &pa) != 0 || pa != 0xA0000000ull + 0x40 ||
+            cpu.nuser_fills != fills0 || e->write_tag != HV_TLB_WRITE_CODE)
+            printf("  FAIL sentinel: write access walked a mapped code page (%llx, fills %u -> %u)\n",
+                   (unsigned long long)pa, fills0, cpu.nuser_fills), failures++;
+        checks++;
+        if (hv_tlb_group_refill(&cpu, va + 0x40, 7u | 1u << 12 | 1u << 14) != 1 ||
+            cpu.nuser_fills != fills0 || e->write_tag != HV_TLB_WRITE_CODE)
+            printf("  FAIL sentinel: group refill walked a mapped code page (fills %u -> %u)\n", fills0, cpu.nuser_fills), failures++;
+        /* A code-page store through the helper is still a code-page write, not a TLB conflict. */
+        HvStats before, after;
+        m.stats_interval = 1000000;
+        hv_stats_total(&m, &before);
+        uint64_t word = 0x1122334455667788ull;
+        int rc = hv_vmem_xfer(&cpu, va + 0x40, &word, 8, 1, 1, 0);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        checks++;
+        if (rc != 0 || after.tlb_miss_kind[3] != before.tlb_miss_kind[3] || after.tlb_miss_kind[2] != before.tlb_miss_kind[2] ||
+            after.slow_why[1] != before.slow_why[1] + 1 || *(uint64_t *)(ram->host + 0x40) != word)
+            printf("  FAIL sentinel: code-page write counted as a TLB miss (slow %llu, conflicts %llu)\n",
+                   (unsigned long long)(after.slow_why[1] - before.slow_why[1]),
+                   (unsigned long long)(after.tlb_miss_kind[3] - before.tlb_miss_kind[3])), failures++;
+        ram->code_pages[0] = 0;
+        checks++;
+        pa = 0;
+        if (hv_mmu_access(&cpu, va + 0x40, HV_ACC_WRITE, 1, &pa) != 0 || pa != 0xA0000000ull + 0x40 ||
+            e->write_tag != va - HV_TLB_ADJ)
+            printf("  FAIL sentinel: cleared code page kept the sentinel (%llx)\n", (unsigned long long)e->write_tag), failures++;
     }
 
     /* Another CPU's big range TLBI (64 user pages of ASID 5: over the 32 done from here by default). With HV_RANGE_DROP it is done from here in one pass:
@@ -602,19 +664,20 @@ int main(void) {
                 e->addend = (int64_t)((uintptr_t)host_page - va);
                 cpu.user_fills[cpu.nuser_fills++] = slot;
             }
-            for (int pass = 0; pass < 3; pass++) {
+            for (int pass = 0; pass < 5; pass++) {
                 cpu.ttbr0_el1 = b;
                 hv_tlb_switch_user(&cpu, a, b);
                 if (pass == 1) {
                     ram->code_pages[2] = 1;
                     hv_tlb_protect_code_page(&cpu, ram, 2);
                 }
+                if (pass == 3) ram->code_pages[2] = 0; /* its code went while the space was away */
                 cpu.ttbr0_el1 = a;
                 hv_tlb_switch_user(&cpu, b, a);
                 for (int i = 0; i <= aliases; i++) {
                     uint64_t va = 0x120000000ull + ((uint64_t)i << HV_TLB_PAGE_BITS);
                     HvTlbEntry *e = hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
-                    uint64_t write = pass && i < aliases ? HV_TLB_INVALID : va - HV_TLB_ADJ;
+                    uint64_t write = (pass == 1 || pass == 2) && i < aliases ? HV_TLB_WRITE_CODE : va - HV_TLB_ADJ;
                     checks++;
                     if (e->read_tag != va - HV_TLB_ADJ || e->write_tag != write) {
                         printf("  FAIL restored permissions for alias %d of %d, pass %d\n", i, aliases, pass);

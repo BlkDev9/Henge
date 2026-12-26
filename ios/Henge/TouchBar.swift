@@ -412,16 +412,14 @@ struct TouchBarWaitingStrip: View {
 /// view, and floats a margin in from the window's sides at the bottom clearance its caller
 /// gives (`bottom`) — above the keyboard, at the window's bottom edge in the landscape
 /// overlay, or above the Mac's display in the upright window. With no strip yet, the
-/// waiting popup takes its place until it has had its say once a boot.
+/// waiting popup takes its place until it has had its say once a boot. The session mounts
+/// it only once macOS has finished logging in.
 struct TouchBarShelf: View {
     let full: CGSize
     /// How far the popup's bottom edge stands from the window's bottom: the keyboard and
     /// its gap while typing, the side margin in the landscape overlay, or the space above
     /// the Mac's display upright.
     let bottom: CGFloat
-    /// Whether macOS has got past its login screen: the waiting message is only shown
-    /// from then on, never over the boot or login screen.
-    var pastLogin = false
     @ObservedObject private var relay = TouchBarRelay.shared
 
     /// The space between the strip's picture and the popup's rounded edge, so the corners
@@ -473,7 +471,7 @@ struct TouchBarShelf: View {
         let height = Self.height(full: full, strip: relay.strip ?? relay.lastStrip)
         if let strip = relay.strip {
             placed(TouchBarStrip(strip: strip, landscape: landscape), width: width, height: height)
-        } else if pastLogin, !relay.noticeShown {
+        } else if !relay.noticeShown {
             placed(TouchBarWaitingStrip(text: Self.waitingText(relay.helper), landscape: landscape,
                                         glass: max(height - 2 * Self.padding, 1),
                                         onShown: { relay.noticeShownNow() }),

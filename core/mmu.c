@@ -786,9 +786,17 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
 }
 
 /* A page just got translated code: writes to it must take the slow path from now
-   on, so drop just the write permission of the entries that map it. */
+   on, so mark just the entries that map it writable as code pages. */
 static int maps_writable(const HvTlbEntry *e, const uint8_t *host_page) {
-    return e->write_tag != HV_TLB_INVALID && (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend) == host_page;
+    return e->write_tag != HV_TLB_INVALID && e->write_tag != HV_TLB_WRITE_CODE &&
+           (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend) == host_page;
+}
+
+static void protect_write_tag(HvTlbEntry *e) {
+    /* The sentinel is only usable beside a read tag (hv_tlb_write_code_for): a writable mapping is
+       readable, so tlb_fill's entries always have one; a write-only entry made by hand keeps the
+       old slow-path miss instead. */
+    e->write_tag = e->read_tag != HV_TLB_INVALID ? HV_TLB_WRITE_CODE : HV_TLB_INVALID;
 }
 
 /* RAM page pg just became code: drop write permission from cpu's entries for it. */
@@ -805,7 +813,7 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         uint64_t c = h >> (HV_WHINT_BITS * k) & ((1ull << HV_WHINT_BITS) - 1);
         if (!c) continue;
         HvTlbEntry *e = &cpu->tlb[0] + (c - 1);
-        if (maps_writable(e, host_page)) e->write_tag = HV_TLB_INVALID;
+        if (maps_writable(e, host_page)) protect_write_tag(e);
     }
 }
 
@@ -813,8 +821,7 @@ void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page) {
     for (int t = 0; t < 3; t++)
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
             HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
-            if (e->write_tag != HV_TLB_INVALID && (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend) == host_page)
-                e->write_tag = HV_TLB_INVALID;
+            if (maps_writable(e, host_page)) protect_write_tag(e);
         }
 }
 
@@ -1017,7 +1024,7 @@ static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
     write_hint(cpu, ram, pg, code);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) e->write_tag = HV_TLB_INVALID;
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) protect_write_tag(e);
 }
 
 /* HV_KVA_HIST (measuring, for a kernel fastmem window): which kernel VAs get TLB fills, per GB from the bottom of xnu's
@@ -1152,14 +1159,18 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     }
     e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
     e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
-    /* Writes to ROM or to pages we translated from take the slow path. */
-    e->write_tag = w->w && !ram->readonly && !ram->code_pages[pg] ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
+    /* Writes to ROM or to pages we translated from take the slow path; a code page's write tag is
+       HV_TLB_WRITE_CODE, which still maps the page for C paths and fails the inline write check. */
+    int code = __atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED);
+    e->write_tag = !w->w || ram->readonly ? HV_TLB_INVALID
+                 : code ? (e->read_tag != HV_TLB_INVALID ? HV_TLB_WRITE_CODE : HV_TLB_INVALID)
+                 : page_va - HV_TLB_ADJ;
     /* A watched page takes the slow path for every write. */
     if (cpu->m->watch_va && (cpu->m->watch_va & ~PAGE_MASK & 0x00ffffffffffffffull) == (page_va & 0x00ffffffffffffffull))
         e->write_tag = HV_TLB_INVALID;
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
-    if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
+    if (e->write_tag != HV_TLB_INVALID && e->write_tag != HV_TLB_WRITE_CODE) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
 }
 
 /* Walks that may fill the TLB are bracketed by the CPU's walk_seq (odd while
@@ -1211,13 +1222,28 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
        last bytes, the access kind) need no walk (macOS 27: 100-250K a second). */
     if (acc != HV_ACC_EXEC && cpu->m) {
         const HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
-        uint64_t tag = acc == HV_ACC_WRITE ? e->write_tag : e->read_tag;
-        if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK)) {
+        if (acc == HV_ACC_WRITE && hv_tlb_write_code_for(e, va)) {
+            /* A code page's writable mapping: the write still takes the slow path (the inline check
+               cannot trust this tag), but its address needs no walk while the page is still code. */
             const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
             HvRam *ram = ram_of_host(cpu->m, host);
-            if (ram) {
-                *pa = ram->pa + (uint64_t)(host - ram->host);
-                return 0;
+            if (ram && !ram->readonly) {
+                uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
+                if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+                    *pa = ram->pa + (uint64_t)(host - ram->host);
+                    return 0;
+                }
+            }
+            /* The code is gone: fall through to a walk, whose fill restores an ordinary write tag. */
+        } else {
+            uint64_t tag = acc == HV_ACC_WRITE ? e->write_tag : e->read_tag;
+            if (tag != HV_TLB_INVALID && tag != HV_TLB_WRITE_CODE && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK)) {
+                const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+                HvRam *ram = ram_of_host(cpu->m, host);
+                if (ram) {
+                    *pa = ram->pa + (uint64_t)(host - ram->host);
+                    return 0;
+                }
             }
         }
     }
@@ -1409,13 +1435,20 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
     if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
+    HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    /* A code page's sentinel already says the page is mapped writable: the inline check can never
+       accept the tag, so hand it to the helper without a walk (hv_mmu_access uses the mapping). */
+    if (write && hv_tlb_write_code_for(e, va)) {
+        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
+        return 1;
+    }
     HvWalk w;
     walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
     if (w.fsc) return 1;
-    HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
     if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
-    return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+    return tag != HV_TLB_INVALID && tag != HV_TLB_WRITE_CODE && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
 }
 
 /* A grouped access's whole-range TLB miss: fill the page for va and say whether the group's
@@ -1429,13 +1462,20 @@ int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params) {
     uint64_t off = va & PAGE_MASK;
     if (table > 2 || off + len > PAGE_MASK + 1) return 1;
     int el = table ? 1 : 0;
+    HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    /* As hv_tlb_refill: a store group to a code page never passes the hot check on the sentinel,
+       so leave for the plain block without walking. */
+    if (write && hv_tlb_write_code_for(e, va)) {
+        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
+        return 1;
+    }
     HvWalk w;
     walk_fill(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
     if (w.fsc) return 1;
-    HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
     if (cpu->m->stats_interval) hv_cpu_stats(cpu)->refills++;
-    return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+    return tag != HV_TLB_INVALID && tag != HV_TLB_WRITE_CODE && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
 }
 
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
@@ -1947,7 +1987,25 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                two steps the fill does (write while there is room, then the marker). */
             if (cpu->nuser_fills < (uint32_t)HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = r->slot[j];
             if (cpu->nuser_fills <= (uint32_t)HV_USER_FILLS) cpu->nuser_fills++;
-            if (e->write_tag != HV_TLB_INVALID) {
+            if (e->write_tag == HV_TLB_WRITE_CODE) {
+                /* The page was code when stashed. If it still is, keep the sentinel; if its code went
+                   while the process was away, restore an ordinary write tag, guarded like a fresh fill
+                   (write_hint + fence + check below). The host page comes from the read tag, which a
+                   writable mapping has. */
+                const uint8_t *host = from->read_tag != HV_TLB_INVALID
+                    ? (const uint8_t *)(uintptr_t)(from->read_tag + HV_TLB_ADJ + from->addend) : NULL;
+                HvRam *ram = host ? ram_of_host(m, host) : NULL;
+                if (!ram) e->write_tag = HV_TLB_INVALID;
+                else {
+                    uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
+                    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+                        e->write_tag = from->read_tag;
+                        write_hint(cpu, ram, pg, r->slot[j]);
+                        pend[npend].code_page = &ram->code_pages[pg];
+                        pend[npend++].entry = e;
+                    }
+                }
+            } else if (e->write_tag != HV_TLB_INVALID) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
                 HvRam *ram = ram_of_host(m, host);
                 if (!ram) e->write_tag = HV_TLB_INVALID;
@@ -1962,7 +2020,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         if (npend) __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (uint32_t q = 0; q < npend; q++) {
             if (__atomic_load_n(pend[q].code_page, __ATOMIC_RELAXED))
-                pend[q].entry->write_tag = HV_TLB_INVALID;
+                protect_write_tag(pend[q].entry);
         }
         if (m->stats_interval) hv_cpu_stats(cpu)->stash_hits++, hv_cpu_stats(cpu)->stash_entries += r->n;
         break;

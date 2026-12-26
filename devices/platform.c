@@ -268,12 +268,48 @@ uint32_t hv_platform_model_display_id(const char *model) {
 uint32_t hv_platform_model_artwork(const char *model) {
     /* The artwork-device-subtype a real tree carries: the panel's native height in pixels
        (see hv_platform_model_display), except the 13.6-inch Airs': their trees (Mac14,2's
-       and Mac17,3's) name 1665, a pixel past the active area's 1664. The 15-inch Air's
-       tree names its 1864 as it is. */
-    if (model && (!strcmp(model, "Mac17,3") || !strcmp(model, "Mac14,2"))) return 1665;
+       and Mac17,3's) name 1665, a pixel past the active area's 1664, and the 13-inch Pro's
+       names 0 (its Touch Bar panel has no artwork identity). The 15-inch Air's tree names
+       its 1864 as it is. */
+    if (!model) return 0;
+    if (!strcmp(model, "Mac17,3") || !strcmp(model, "Mac14,2")) return 1665;
+    if (!strcmp(model, "Mac14,7")) return 0;
     uint32_t h = 0;
     hv_platform_model_display(model, NULL, &h, NULL, NULL, NULL, NULL);
     return h;
+}
+
+unsigned hv_platform_model_display_keys(const char *model) {
+    /* What each model's own /product node carries, from the real trees in the macOS 27.2
+       restore image (DeviceTree.j413ap &c., fetched with tools/kcfetch.py and decoded with
+       tools/dtdec + tools/dtnames.py; Mac17,13's k114sap from 27.2.1):
+       - every MacBook's tree names artwork-device-subtype and artwork-scale-factor = 2
+         (the 13-inch Pro's subtype 0, the Neo's 1506);
+       - every notched model's names partially-occluded-display = 1 -- the key the tall
+         menu bar and the Dynamic Island hang off -- and none of them names the three PROLED
+         panel flags or the front camera offset;
+       - Mac17,13 alone names has-round-cornered-mac-display, oled-display,
+         supports-burnin-mitigation and front-cam-offset-from-center (the 2026 M5 Pro/Max
+         Pros Mac17,6/7/8/9 name the front-camera key too, for when their profiles join the
+         picker);
+       - the desktops have no built-in panel identity written here. */
+    static const struct { const char *model; unsigned keys; } table[] = {
+        {"Mac17,13", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED | HV_DISPLAY_PANEL_FLAGS | HV_DISPLAY_FRONT_CAMERA},
+        {"Mac17,3", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac17,4", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac17,5", HV_DISPLAY_ARTWORK},
+        {"Mac14,2", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac14,15", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac14,7", HV_DISPLAY_ARTWORK},
+        {"Mac14,9", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac14,5", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac14,10", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+        {"Mac14,6", HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED},
+    };
+    if (!model || !*model) return 0;
+    for (size_t i = 0; i < sizeof table / sizeof table[0]; i++)
+        if (!strcmp(table[i].model, model)) return table[i].keys;
+    return 0;
 }
 
 void hv_platform_model_display(const char *model, uint32_t *px_w, uint32_t *px_h,

@@ -244,7 +244,8 @@ static void test_model_display(void) {
     CHECK(hv_platform_model_display_id(NULL) == 0);
     CHECK(hv_platform_model_display_id("") == 0);
     /* The artwork-device-subtype a real tree names: the panel's native height, with the
-       13.6-inch Airs' 1665 (a pixel past their 1664). */
+       13.6-inch Airs' 1665 (a pixel past their 1664) and the 13-inch Pro's 0 (its Touch
+       Bar panel has no artwork identity). */
     CHECK(hv_platform_model_artwork("Mac17,13") == 1986);
     CHECK(hv_platform_model_artwork("Mac14,9") == 1964);
     CHECK(hv_platform_model_artwork("Mac14,10") == 2234);
@@ -252,10 +253,30 @@ static void test_model_display(void) {
     CHECK(hv_platform_model_artwork("Mac14,2") == 1665);
     CHECK(hv_platform_model_artwork("Mac14,15") == 1864);
     CHECK(hv_platform_model_artwork("Mac17,4") == 1864);
-    CHECK(hv_platform_model_artwork("Mac14,7") == 1600);
+    CHECK(hv_platform_model_artwork("Mac14,7") == 0);
     CHECK(hv_platform_model_artwork("Mac17,5") == 1506);
     CHECK(hv_platform_model_artwork("Mac13,1") == 0);
     CHECK(hv_platform_model_artwork(NULL) == 0);
+    /* Each model's display identity is the set of keys its real tree carries:
+       Mac17,13 all four groups, the other notched MacBooks occlusion and artwork,
+       the Neo and the 13-inch Pro artwork alone, the desktops nothing. */
+    CHECK(hv_platform_model_display_keys("Mac17,13") ==
+          (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED | HV_DISPLAY_PANEL_FLAGS | HV_DISPLAY_FRONT_CAMERA));
+    CHECK(hv_platform_model_display_keys("Mac17,3") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac17,4") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac17,5") == HV_DISPLAY_ARTWORK);
+    CHECK(hv_platform_model_display_keys("Mac14,2") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,15") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,9") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,5") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,10") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,6") == (HV_DISPLAY_ARTWORK | HV_DISPLAY_OCCLUDED));
+    CHECK(hv_platform_model_display_keys("Mac14,7") == HV_DISPLAY_ARTWORK);
+    CHECK(hv_platform_model_display_keys("iMac21,1") == 0);
+    CHECK(hv_platform_model_display_keys("Mac13,1") == 0);
+    CHECK(hv_platform_model_display_keys("Mac99,1") == 0);
+    CHECK(hv_platform_model_display_keys(NULL) == 0);
+    CHECK(hv_platform_model_display_keys("") == 0);
 }
 
 static void test_uuid_text(void) {

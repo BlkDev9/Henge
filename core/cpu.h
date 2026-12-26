@@ -17,7 +17,10 @@ enum HvHaltReason {
    subtract, one add and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
    must be below 16 KB. (Only an access that crosses into the next page takes
    the slow path.) Invalid tags are HV_TLB_INVALID, which no address minus it
-   brings near 0. */
+   brings near 0. A write tag may also be HV_TLB_WRITE_CODE: a writable mapping
+   whose page has translated code, so every write takes the slow path (the
+   inline check reads it as a tag for a page no guest maps); the entry still
+   maps the page, whose read tag is valid, and C paths use that. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
     uint64_t write_tag;
@@ -34,8 +37,19 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_PAGE_BITS 14
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
+/* The write tag of a writable mapping whose page has translated code: the page VA is 0x8080808080808000, which
+   the inline check's one subtract/shift sees as a different page, so every write takes the slow path. It is
+   page-aligned once HV_TLB_ADJ is added back, as an ordinary tag is, and distinct from HV_TLB_INVALID: the entry
+   is a hit for the address in C, only not one the inline write check may take. */
+#define HV_TLB_WRITE_CODE (0x8080808080808000ull - HV_TLB_ADJ)
 #define HV_TLB_BITS 16 /* 65536 entries per EL: 1 GB of 16 KB pages (the warm iPad profile still saw 61-193K/s EL1 conflict misses at 512 MB) */
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
+/* Whether this entry has the code-page write sentinel for va's page (whose read tag must be valid: a writable
+   mapping is readable, and tlb_fill and the protect paths keep the two together). */
+static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
+    return e->write_tag == HV_TLB_WRITE_CODE && e->read_tag != HV_TLB_INVALID &&
+           e->read_tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1));
+}
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
@@ -52,7 +66,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
    cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
    table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
    never a wrong answer. */
-#define HV_WC_BITS 11 /* 2048 sets of 4 ways: 8192 entries, 512 KB per CPU */
+#define HV_WC_BITS 12 /* 4096 sets of 4 ways: 16384 entries, 1 MB per CPU (a warm profile filled 90K/s of 2048-set ones) */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {

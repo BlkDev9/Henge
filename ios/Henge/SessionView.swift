@@ -304,7 +304,7 @@ struct SessionView: View {
                 // clears them: over the Mac's display upright (the tool row and the
                 // trackpad sit below the screen), and above the floating pill, which sits
                 // at a landscape window's bottom.
-                if touchBarOn && (typing || !controlsHidden) {
+                if touchBarOn && pastLoginScreen && (typing || !controlsHidden) {
                     touchBarShelf(full: full, screen: layout.screen, landscape: landscape, insets: insets)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
@@ -547,6 +547,7 @@ struct SessionView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
+            savedPassword = GuestPassword.load(for: mac.id)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -829,19 +830,36 @@ struct SessionView: View {
     /// login screen has been seen since boot, not that it is still there, so the loupe's
     /// bottom-centre look cannot key off it forever. This clears when the engine's own
     /// walk finds no SecurityAgent any more — three process-list walks in a row, the Mac
-    /// logged in — or once the biometric unlock has typed the password in; a console
+    /// has finished logging in — not when the password has merely been typed; a console
     /// lock event arms it again, and the engine's gone latch clears with it.
     @State private var atLoginScreen = false
     @State private var loginCleared = false
-    /// Whether macOS has got past its login screen: the Touch Bar's waiting message is
-    /// only shown from then on, so it does not sit over the boot or login screen. Set by
-    /// the engine's login-gone signal, by the biometric unlock, by a resumed Mac that
-    /// shows no login screen, or by the desktop-time fallback for a Mac that logs in by
-    /// itself.
+    /// Whether macOS has finished logging in: the Touch Bar's waiting message (and the
+    /// Touch Bar itself) is only shown from then on, so it does not sit over the boot or
+    /// login screen. Set by the engine's login-gone signal — three process-list walks in
+    /// a row without SecurityAgent, after the password has been accepted and the login
+    /// window closes — by a resumed Mac that shows no login screen, or by the
+    /// desktop-time fallback for a Mac that logs in by itself.
     @State private var pastLoginScreen = false
     /// This session picked the Mac up from a save: its picture is already on screen
     /// (no paint to wait for), and its login screen, if it was at one, is the same one.
     @State private var macResumed = false
+    /// The Mac's saved password (GuestPassword), read once as the session stands up: the
+    /// overlay's Face ID button is shown while there is one to type.
+    @State private var savedPassword: String?
+    /// The overlay's Face ID button has an ask under way: a second tap while the sheet is
+    /// up must not stack another prompt and another password.
+    @State private var unlockRunning = false
+    /// This device's biometry kind, read once: the overlay's unlock button wears the face
+    /// or the fingerprint to match, and names the one the device has.
+    private static let biometry: LABiometryType = {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType
+    }()
+    private var biometrySymbol: String { Self.biometry == .touchID ? "touchid" : "faceid" }
+    private var biometryName: String { Self.biometry == .touchID ? "Touch ID" : "Face ID" }
 
     private var loginLoupe: Bool { !pastLoginScreen || atLoginScreen }
 
@@ -951,30 +969,70 @@ struct SessionView: View {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                       localizedReason: "Unlock \(mac.name)")
             guard ok, !Task.isCancelled, !closing else { return }
-            // Face ID's prompt is a system sheet: Henge goes inactive under it and the
-            // session pauses the Mac (`InstantResume.pause`), then runs it on as the sheet
-            // closes (`cameBack`). Wait for the Mac to run again — typed into a paused
-            // Mac, the password went nowhere.
-            var back = 0.0
-            while !Task.isCancelled, !closing, back < 10, scenePhase != .active || state != 1 {
-                try? await Task.sleep(for: .milliseconds(100))
-                back += 0.1
-            }
-            guard !Task.isCancelled, state == 1, !closing else { return }
             HengeLog.log("input", "biometric unlock: typing the password into the login screen")
-            await Keys.typeSlowly(password)
-            Keys.type("\n")
-            // The password is in and Return goes to the login window: it closes within
-            // a moment, so the loupe stops looking at the password box once it is gone.
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(2))
-                loginCleared = true
-                atLoginScreen = false
-                pastLoginScreen = true
-            }
+            await typePasswordAfterSheet(password)
+            // The password is in and Return goes to the login window. The Touch Bar and
+            // the loupe stay as they are until the engine's own walks report the login
+            // screen gone — macOS finished logging in — not merely because the password
+            // was typed; a rejected password leaves the login screen up, and the next
+            // unlock's typing is watched by the same walk.
+            HengeLog.log("input", "biometric unlock: password and Return sent; waiting for the Mac to finish logging in")
         } catch {
             HengeLog.log("input", "biometric unlock: \(error.localizedDescription)")
         }
+    }
+
+    /// The overlay's Face ID button: asks for Face ID or Touch ID and, once it passes,
+    /// types the Mac's saved password and Return at whatever prompt the Mac is showing —
+    /// the login screen, a lock screen, or a password sheet in an app. The automatic
+    /// unlock watches the login screen only, so a prompt on the desktop (or a re-lock the
+    /// console never printed) is answered from here, with the same precise typing.
+    private func typePasswordWithBiometrics() {
+        guard !closing, !unlockRunning,
+              let password = GuestPassword.load(for: mac.id), !password.isEmpty else {
+            HengeLog.log("input", "biometric unlock: no password saved for \(mac.name)")
+            return
+        }
+        unlockRunning = true
+        Task { @MainActor in
+            defer { unlockRunning = false }
+            let context = LAContext()
+            var error: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+                HengeLog.log("input", "biometric unlock: biometrics are not available: \(error?.localizedDescription ?? "no reason given")")
+                return
+            }
+            do {
+                let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                          localizedReason: "Type \(mac.name)'s password")
+                guard ok, !Task.isCancelled, !closing else { return }
+                HengeLog.log("input", "biometric unlock: typing the password for the overlay button")
+                await typePasswordAfterSheet(password)
+                HengeLog.log("input", "biometric unlock: password and Return sent from the overlay button")
+            } catch {
+                HengeLog.log("input", "biometric unlock: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// After Face ID or Touch ID passes: the system sheet makes Henge inactive and the
+    /// session pauses the Mac (`InstantResume.pause`), then runs it on as the sheet closes
+    /// (`cameBack`, queued behind the pause on InstantResume's own queue). The session's
+    /// `state` is a poll behind: wait on the engine's own state, and let the Mac settle
+    /// before typing — `henge_vm_key` drops every key while the engine is paused, so
+    /// typing a moment too early lost the whole password.
+    private func typePasswordAfterSheet(_ password: String) async {
+        var back = 0.0
+        while !Task.isCancelled, !closing, back < 10,
+              scenePhase != .active || henge_vm_state() != 1 {
+            try? await Task.sleep(for: .milliseconds(100))
+            back += 0.1
+        }
+        guard !Task.isCancelled, henge_vm_state() == 1, !closing else { return }
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled, henge_vm_state() == 1, !closing else { return }
+        await Keys.typePrecisely(password)
+        await Keys.typePrecisely("\n")
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
@@ -1157,9 +1215,15 @@ struct SessionView: View {
                         let pasteAvailable = UIPasteboard.general.hasStrings
                         // The spacing is the floating pill's own — with its divider — only a
                         // little wider: a spaced group under the Mac, not a tight strip.
-                        HStack(spacing: 10) {
+                        HStack(spacing: savedPassword != nil ? 2 : 10) {
                             tool("eye.slash", "Hide controls") { hideControls() }
                             tool("keyboard", "Keyboard") { typingFromFocus = false; typing = true }
+                            // Face ID and the saved password, for any prompt the Mac puts
+                            // up (a lock screen, a password sheet): the automatic unlock
+                            // only watches the login screen itself.
+                            if savedPassword != nil {
+                                tool(biometrySymbol, "Type password with \(biometryName)") { typePasswordWithBiometrics() }
+                            }
                             if pasteAvailable { pasteTool }
                             if zoomAvailable {
                                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
@@ -1172,7 +1236,7 @@ struct SessionView: View {
                                     Color.clear.preference(key: StopAnchorKey.self, value: g.frame(in: .global))
                                 })
                         }
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, savedPassword != nil ? 6 : 22)
                         // A little narrower than the pad: the tools stand together as one
                         // group under the Mac.
                         .frame(width: layout.pad.width - 26, height: 54)
@@ -1344,7 +1408,7 @@ struct SessionView: View {
         let rise: AnyTransition = reduceMotion
             ? .opacity
             : .touchBarRise(travel: bottom + height).combined(with: .opacity)
-        return TouchBarShelf(full: full, bottom: bottom, pastLogin: pastLoginScreen)
+        return TouchBarShelf(full: full, bottom: bottom)
             // Above every row, the tool buttons included, while both cross the window: the
             // row rises behind the display as the keyboard opens, and the popup stands at
             // the keyboard's edge — it stays on top of it all.
@@ -1361,6 +1425,9 @@ struct SessionView: View {
         let pill = HStack(spacing: layout.touch.width < 440 ? 0 : 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typingFromFocus = false; typing.toggle() }
+            if savedPassword != nil {
+                tool(biometrySymbol, "Type password with \(biometryName)", tint: .white) { typePasswordWithBiometrics() }
+            }
             // Only while there is something to paste: the disc is the app's own now, and
             // without the gate a clipboard with nothing in it left a dead disc behind
             // (the system button, which used to hide itself, is invisible under it).
@@ -2133,9 +2200,6 @@ struct SessionView: View {
         HengeLog.log("session", "identity: serial \(mac.serial ?? "from the machine identifier"), model \(mac.model ?? "from the device")")
         // The display's built-in flags and mode ladder are the 27-era driver's; a guest older
         // than Sequoia runs the old one, which misreads them (Sonoma's black regions, missing UI).
-        // The guest's macOS major also goes to the device-tree fixup (HV_GUEST_OS_MAJOR): macOS 27
-        // keys the tall menu bar and the Dynamic Island off Mac17,13's panel alone, and every
-        // other notched model's /product keys are honoured only by Sequoia.
         if let os = mac.osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression),
            let major = Int(os[r].prefix(while: { $0.isNumber })) {
             if major < 15 {
@@ -2144,10 +2208,8 @@ struct SessionView: View {
             } else {
                 unsetenv("HV_DISPLAY_LEGACY")
             }
-            setenv("HV_GUEST_OS_MAJOR", "\(major)", 1)
         } else {
             unsetenv("HV_DISPLAY_LEGACY")
-            unsetenv("HV_GUEST_OS_MAJOR")
         }
         let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
         var rc: Int32 = -1

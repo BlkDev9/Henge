@@ -25,14 +25,16 @@
    reading boot_args pointers), which the scan reads and writes. The board
    identifier rewrites the root node's `compatible` list's first entry (and the
    tree's target-type); its family entry is left as the firmware wrote it. A model
-   with its own notched panel also gets the product node's display identity
-   (partially-occluded-display and artwork-device-subtype, artwork-scale-factor,
-   front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
-   supports-burnin-mitigation) -- each value the one the model's real tree names
-   (devices/platform.c; the Airs' artwork-device-subtype is 1665), which macOS
-   reads for the taller menu bar / Dynamic Island, with the panel's DisplayID
-   (display_attributes in devices/pvg_lite.c) naming the description it finds the
-   cut-out in (see display_identity_prop and the /product insert in dt_fixup.c).
+   with its own panel also gets the product node's display identity -- only the
+   keys that model's real tree carries (hv_platform_model_display_keys): every
+   MacBook the two artwork keys (artwork-device-subtype, artwork-scale-factor),
+   every notched model partially-occluded-display too, and Mac17,13 alone the
+   PROLED panel flags and front-cam-offset-from-center -- each value the one the
+   model's real tree names (devices/platform.c; the Airs' artwork-device-subtype
+   is 1665), which macOS reads for the taller menu bar / Dynamic Island, with the
+   panel's DisplayID (display_attributes in devices/pvg_lite.c) naming the
+   description it finds the cut-out in (see display_identity_prop and the
+   /product insert in dt_fixup.c).
    Slots the tree
    already carries are set in place anywhere; missing keys are inserted only
    on the finished tree boot_args names, never on a copy iBoot is still

@@ -128,7 +128,7 @@ int main(void) {
     CHECK(hv_trans_cache_init(&c2, 0, 0) == 0);
     c2.fingerprint = c.fingerprint;
     CHECK(hv_trans_cache_load(&c2, tmp_path()) == 0);
-    CHECK(c2.count == 2 && c2.capacity > c2.count);   /* room to keep recording this boot */
+    CHECK(c2.count == 2 && c2.capacity == 2 + 2 / 8 + 256);   /* room to keep recording this boot */
     CHECK(c2.entries[0].va == 0x4000 && c2.entries[0].hash == 0xdeadbeef && c2.entries[0].ninsns == 5);
     CHECK(c2.entries[1].plan_len == 0);
     CHECK(hv_trans_cache_plan(&c2, 0, &back) == 0 && back.nsite == 2 && back.site[0].target == 0x10080);
@@ -136,6 +136,16 @@ int main(void) {
     CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 1, 0xdeadbeee) == -1);  /* same place, other bytes */
     CHECK(hv_trans_cache_find(&c2, 0x4000, 0x8000, 2, 0xdeadbeef) == -1);  /* other flags */
     CHECK(hv_trans_cache_find(&c2, 0x4001, 0x8000, 1, 0xdeadbeef) == -1);  /* other VA */
+    /* A boot whose arena configured a larger entry table keeps it across the load: the file's
+       own count plus an eighth is a floor for recording, not a ceiling under the configured room. */
+    {
+        HvTransCache wide;
+        CHECK(hv_trans_cache_init(&wide, 100000, 1 << 16) == 0);
+        wide.fingerprint = c.fingerprint;
+        CHECK(hv_trans_cache_load(&wide, tmp_path()) == 0);
+        CHECK(wide.count == 2 && wide.capacity == 100000);
+        hv_trans_cache_free(&wide);
+    }
 
     /* content-addressed: the same VA and bytes in another physical page keep their plan, the
        entry's own length decides how much is hashed, and another version of the page does not */

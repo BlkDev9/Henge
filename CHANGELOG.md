@@ -6,6 +6,63 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Every MacBook's own display identity, with no macOS-version gate
+- The tall menu bar and Dynamic Island still went missing on some MacBook identities, or the
+  wrong identity was written for them: `HV_GUEST_OS_MAJOR` gated `/product`'s display keys so
+  macOS 27 wrote them for Mac17,13 alone, and every other model that did get them was given
+  Mac17,13's seven keys (PROLED panel flags and all). Re-decoding the macOS 27.2 restore
+  image's trees (`DeviceTree.j413ap` &c.) shows every notched model on 27 carries
+  `partially-occluded-display = 1` beside the two artwork keys and none of the PROLED flags or
+  the front-camera blob, so the OS gate is gone (`HV_GUEST_OS_MAJOR` unset from SessionView)
+  and each model now writes only the keys its own real tree carries
+  (`hv_platform_model_display_keys` in `devices/platform.c`, used by `host/dt_fixup.c`):
+  every MacBook the artwork keys (`artwork-device-subtype`, `artwork-scale-factor = 2`, the
+  13-inch Pro's 0 and the Neo's 1506 among them — `hv_platform_model_artwork` returns 0 for
+  Mac14,7 now, as its tree does), every notched model `partially-occluded-display` as well,
+  and Mac17,13 alone `has-round-cornered-mac-display`, `oled-display`,
+  `supports-burnin-mitigation` and `front-cam-offset-from-center`. `tests/test_dt_fixup.c`
+  checks each model's keys in place and inserted, and `tests/test_platform.c` the key masks
+  and Mac14,7's artwork value.
+
+### The overlay's unlock button wears Touch ID's fingerprint on a Touch ID device
+- The button's symbol and label were fixed to `faceid` / "Face ID". The device's biometry
+  kind is read once through `LAContext` (the same policy the prompt asks), and the button
+  now shows `touchid` / "Touch ID" on a Touch ID device and keeps `faceid` / "Face ID"
+  otherwise (`ios/Henge/SessionView.swift`).
+
+### The session overlay has a Face ID button that types the Mac's saved password at any prompt
+- A new tool button (`faceid`), shown in both the upright tool row and the floating pill
+  whenever the Mac has a password saved in the Unlock card, asks for Face ID or Touch ID and,
+  once it passes, types that password and Return at whatever prompt the Mac is showing — a
+  lock screen, a password sheet in an app, or the login screen — through the same
+  `Keys.typePrecisely` path as the automatic unlock, after waiting on the engine's own state
+  for the Mac to run again from the system sheet's pause. A second tap while the prompt is up
+  is ignored while the first runs (`ios/Henge/SessionView.swift`).
+- The automatic unlock's post-authentication wait-and-type block moved to
+  `typePasswordAfterSheet`, shared with the button, so both wait the same way on
+  `henge_vm_state()`, settle for 400 ms, and type precisely
+  (`ios/Henge/SessionView.swift`). The upright row tightens its spacing and side padding while
+  the extra button is present so all of its tools still fit on a phone.
+
+### The Touch Bar and the loupe wait for macOS to finish logging in, and the Face ID password types reliably
+- The Touch Bar shelf (its waiting strip and its strip) was mounted as soon as `pastLoginScreen`
+  turned true, and the biometric unlock set that two seconds after typing the password and
+  Return — so it appeared, and the typing loupe stopped watching the login password box, while
+  macOS was still logging in (or after a password the Mac rejected). The two-second timer is
+  gone: the session's `atLoginScreen`/`loginCleared`/`pastLoginScreen` now follow only the
+  engine's own process-list walks (three walks in a row without `SecurityAgent`, the login
+  window closed), and the shelf is mounted only once `pastLoginScreen` is set
+  (`ios/Henge/SessionView.swift`, `ios/Henge/TouchBar.swift`).
+- Typing the password sometimes lost every key: after the Face ID sheet Henge goes inactive and
+  the session pauses the Mac (`InstantResume.pause`), and runs it on as the sheet closes
+  (`cameBack` on the same serial queue), but the unlock waited on the session's polled `state`
+  and the app's active flag — which can both read ready before the pause has run or the continue
+  has landed — and `henge_vm_key` silently drops every key while the engine is not in state 1.
+  It now waits on `henge_vm_state()` directly, lets the resumed Mac settle for 400 ms, and types
+  through a new `Keys.typePrecisely` (`ios/Henge/Input.swift`): each key waits for the engine to
+  be running, is held briefly so its press and release reach the guest as two reports, and
+  leaves a full gap before the next. `typeSlowly` keeps its timing for commands and autopilot.
+
 ### Larger TLB and walk cache, and group-0 ICC fast paths
 
 - The software TLB is now 16 bits per table (65536 slots: 1 GB of 16 KB pages, up from 512 MB)
@@ -24,6 +81,35 @@ Every change keeps its original author in the git history.
   sum and clean FIQ/stack state, plus IAR0/EOIR0 private and shared-SPI scenarios, spurious
   line-down reads and stack group checks (`test_devices` 732 checks). The translation-cache
   format is now version 20 (`henge-trans-20`, `core/trans_cache.h`, `docs/trans-cache.md`).
+
+### Code-page writes skip the walk, larger walk cache, and loaded cache keeps its configured entry table
+
+- Writable pages that carry translated code now keep an `HV_TLB_WRITE_CODE` sentinel in their TLB
+  `write_tag` instead of `HV_TLB_INVALID` (`core/cpu.h`, `core/mmu.c`, `core/memop.c`): the inline
+  write check still misses (the sentinel is page `0x8080808080808000` minus `HV_TLB_ADJ`), while
+  `hv_tlb_refill`, `hv_tlb_group_refill` and `hv_mmu_access` recognize it through `read_tag` and
+  need no `walk_fill`/`tlb_fill`/`write_guard` while `code_pages` is still set. The next access
+  after the code is dropped refreshes an ordinary tag; stash restore keeps the sentinel if the
+  page is still code and converts and guards it otherwise; the slow-memory stats no longer count
+  code-page writes as EL1 TLB conflicts (the latest log's 133K/s code-page writes matched its 136K/s
+  EL1 conflict count).
+- `hv_trans_cache_load_why` keeps the entry capacity the boot configured for its arena
+  (`HV_TRANS_CACHE_MB / 512`, capped at `1 << 23`) when that is larger than the loaded file's
+  count + count/8 + 256 (`core/trans_cache.c`, `docs/trans-cache.md`). The latest log's 1115470
+  plans in 514.1 MB of a 1024 MB arena evicted 150778 plans at a time with half the arena unused
+  because the loaded table stopped at 1.2M entries.
+- The walk cache is raised from 2048 to 4096 sets of four ways (16384 entries, 1 MB per CPU;
+  `HV_WC_BITS 12` in `core/cpu.h`), for the ~90K/s inserts that replaced a live way in a full set
+  at `HV_WC_BITS 11`; the range TLBI page-by-page cutoff doubles from 32 MB to 64 MB (`core/mmu.c`,
+  `docs/architecture.md`).
+- Tests: `test_mmu` (353 checks) checks the sentinel on protect, that `hv_tlb_refill`,
+  `hv_tlb_group_refill` and `hv_mmu_access` answer without fills, that a code-page store through
+  the helper counts as a code-page write and not a TLB conflict, that clearing code restores the
+  normal write tag, and that a process switch keeps the sentinel across a restore while the page is
+  code, turns a restored writable entry into the sentinel when code arrived while stashed, and
+  converts a sentinel back to an ordinary tag when code went while stashed. `test_trans_cache`
+  checks loaded headroom and retention of a larger configured capacity. No translation-cache
+  format change (`henge-trans-20`); the snapshot fingerprint follows `sizeof(HvCpu)`.
 
 ### The Touch Bar sits above the display upright, rises with the controls, and the upright display keeps the device's corner proportion
 - In the upright window the Touch Bar's popup stood under the display, over the tool row and

@@ -303,7 +303,8 @@ static int vmem_xfer_ext(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int w
         if (cpu->m->stats_interval) { /* --stats: was the TLB entry there before this access? */
             HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
             uint64_t tag = write ? t->write_tag : t->read_tag;
-            had_entry = tag != HV_TLB_INVALID && ((va - tag) >> HV_TLB_PAGE_BITS) == 0 ? 1 :
+            if (write && tag == HV_TLB_WRITE_CODE) had_entry = hv_tlb_write_code_for(t, va) ? 1 : 0;
+            else had_entry = tag != HV_TLB_INVALID && ((va - tag) >> HV_TLB_PAGE_BITS) == 0 ? 1 :
                         tag != HV_TLB_INVALID && ((va - tag - HV_TLB_ADJ) >> HV_TLB_PAGE_BITS) == 0 ? 2 : 0;
             if (!had_entry) {
                 int other = t->read_tag != HV_TLB_INVALID || t->write_tag != HV_TLB_INVALID || t->exec_tag != HV_TLB_INVALID;
