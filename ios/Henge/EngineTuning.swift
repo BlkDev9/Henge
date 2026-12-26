@@ -117,7 +117,7 @@ enum EngineTuning {
         ]),
         KnobSection(title: "Translation cache", symbol: "externaldrive", knobs: [], choices: [
             Choice(name: "HV_TRANS_CACHE_SPILL_MB", title: "Spill size",
-                   detail: "Keeps the persistent translation cache's dropped plans in a spill file beside it, mapped from disk, to be placed again later instead of decoded a second time. Its cold budget for plans the recording gate diverts is half the ring (64 MB at 256 MB, 256 MB at 512 MB, capped at 512 MB). The mapped directory also costs memory: about 16 bytes per 640 bytes of ring, so 512 MB is about 32 MB and 2 GB about 128 MB.",
+                   detail: "Keeps the persistent translation cache's dropped plans in a spill file beside it, mapped from disk, to be placed again later instead of decoded a second time. Its cold budget for plans the recording gate diverts is half the ring, raised to a quarter of the translation arena when that is larger (64 MB at 256 MB, 384 MB at 512 MB with the 1.5 GB arena, capped at 512 MB). The mapped directory also costs memory: about 16 bytes per 640 bytes of ring, so 512 MB is about 32 MB and 2 GB about 128 MB.",
                    defaultValue: "512",
                    options: [
                        Choice.Option(label: "Off", value: "0"),

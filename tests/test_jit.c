@@ -729,6 +729,25 @@ static int test_evict_return(void) {
     return bad;
 }
 
+static int test_knob_cache_reset(void) {
+    static HvMachine km;
+    if (hv_machine_init(&km, 4u << 20)) return 1;
+    HvTransCache *c = &km.trans_cache;
+    c->count = 1;
+    uint64_t fp0 = c->fingerprint;
+    int sw = hv_knob[HV_K_SWITCHFLUSH], ho = hv_knob[HV_K_HOIST];
+    hv_knob_set(&km, "HV_SWITCH_FLUSH", sw ^ 1); /* runtime-only: keeps the cache and its fingerprint */
+    int bad = c->count != 1 || c->fingerprint != fp0;
+    hv_knob_set(&km, "HV_HOIST_CHECK", ho ^ 1);   /* emitter knob: empties the cache, new fingerprint */
+    bad |= c->count != 0 || c->fingerprint == fp0;
+    hv_knob_set(&km, "HV_HOIST_CHECK", ho);
+    bad |= c->fingerprint != fp0;
+    hv_knob_set(&km, "HV_SWITCH_FLUSH", sw);
+    hv_machine_free(&km);
+    printf("runtime knobs keep the trans cache fingerprint: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -875,6 +894,7 @@ int main(void) {
         }
         failed += bad_rounds;
     }
+    failed += test_knob_cache_reset();
     printf("%zu programs x 2 seeds, %d failures, %d blocks translated\n", count, failed, m.nblocks);
     return failed != 0;
 }

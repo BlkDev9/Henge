@@ -58,6 +58,13 @@ typedef struct HvXhciRing {
     int ccs;          /* consumer cycle state */
 } HvXhciRing;
 
+/* --stats diagnostics: what the guest's driver is doing when it spins on the registers (the
+   2026-12-26 log had 1-2M MMIO accesses/s at the xHCI BAR, so the next log can tell a reset loop
+   from a command/port poll without another build). */
+typedef struct HvXhciDiag {
+    uint64_t reads, writes, crcr, hcrst, usbcmd, usbsts, portsc, iman, erdp, db0, cmds, events, port_events;
+} HvXhciDiag;
+
 typedef struct HvXhci {
     HvPciDev pci;
     HvMachine *m;
@@ -155,6 +162,10 @@ typedef struct HvXhci {
     /* Where finished frames go (set by the host): the app's strip store. */
     void (*tb_frame_out)(void *ctx, int w, int h, const uint8_t *bgr, unsigned long n);
     void *tb_frame_ctx;
+    /* --stats register-loop diagnostics (see HvXhciDiag). */
+    HvXhciDiag dg, dg_last;
+    uint32_t dg_last_cmd;
+    uint64_t dg_at_ns, dg_last_total;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);

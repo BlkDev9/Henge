@@ -25,6 +25,12 @@ typedef struct HvPciDev {
     void (*bar_write)(struct HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size);
 } HvPciDev;
 
+typedef struct HvPciBarWin {
+    uint64_t base, size;
+    HvPciDev *dev;
+    int bar;
+} HvPciBarWin;
+
 typedef struct HvPcie {
     HvMachine *m;
     HvGic *gic;
@@ -33,6 +39,11 @@ typedef struct HvPcie {
     HvPciDev *dev[HV_PCI_SLOTS];
     HvPciDev bridge;
     uint64_t mmio_base, mmio_size;
+    /* Active BAR ranges, rebuilt when guest ECAM writes change a command or BAR word: the MMIO window
+       dispatches by this list instead of scanning 32 slots x 6 BARs and reading their config space on
+       every register access (xHCI polling is 1-2M accesses/s in the 2026-12-26 log). */
+    HvPciBarWin win[HV_PCI_SLOTS * 6];
+    int nwin;
 } HvPcie;
 
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,

@@ -372,7 +372,7 @@ with the host's hardware decoder and emits the tile (`TDem`, with the tile's UUI
 landed), and lets the tile's surface go with `rels` once the emit is out, as a frame's is. Each tile's picture is written into the guest's surface the `dtil` lent — its `subs`
 atom names the IOSurface ID, which is the PVG mapper's mapping id, and the mapper's descriptor
 lays the tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`; the wallpaper's tiles are
-`444f` and `420f`) — its region (`,tco`, `,tcd` and `,obp`) at its place in the surface. The
+`444f` and `420f`) — its region (`,tco`, `,tcd` and `,opb`) at its place in the surface. The
 device asks the mapper for the surface's format (`hv_vtdec_lent_format`) before decoding and has
 the hardware decoder return the picture in that format first, so a tile of the same format is
 copied row for row; only a host that gives another format converts, as a frame's is (below). Only

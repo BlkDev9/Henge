@@ -6,6 +6,32 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A still wallpaper's tiles land at their own places in its surface: the output point's key is `,opb`
+- The log of build `49b138e` (the user's iPad, Sequoia 15.6.1 guest, `HV_VTDEC_TRACE=1`) has the
+  video decoder sound and the wallpaper's HEIC grid going into **one** 6016x6016 `420f` surface:
+  36 `dtil` tiles, each `decoded a 1024x1024 tile ('420f') ... the picture is written into the
+  guest's surface`, all lending surface 42 — and the trace of each tile's message reads its region
+  `,tco =32p`, `,tcd =32s`, **`,opb =32p`**. The device looked for `,obp` (`devices/vtdec_wire.h`'s
+  `VT_K_OBP` was spelled `o b p`), so the output point read as absent — and an absent point is
+  (0, 0), as the protocol allows — and every one of the 36 tiles was written to the surface's
+  top-left 1024x1024: the last tile's picture there, the rest of the plane zero. A zero `420f`
+  plane is green (Y, Cb, Cr 0 is (0, 135, 0)), so the wallpaper showed as green with one tile's
+  picture in its corner. The earlier per-tile surfaces (one small surface per tile, the 78bc7ef
+  log) hid it: each tile was its own surface, at (0, 0) by definition.
+- `VT_K_OBP` is now `VT_FOURCC(',', 'o', 'p', 'b')` (`devices/vtdec_wire.h`), so the region's
+  destination is the guest's own point and each tile lands where the grid puts it; the comments and
+  `docs/architecture.md` that spelled it `,obp` say `,opb` too. The trace now prints the value of a
+  `=32p`/`=32s` pair (`devices/vtdec.c`'s `param_line`: `,opb =32p 2048, 1024`), so a log says where
+  each tile was put instead of only that a pair was 8 bytes long.
+- `tests/test_vtdec.c` checks the constant's spelling (`VT_K_OBP == VT_FOURCC(',', 'o', 'p', 'b')`)
+  beside the tile session checks; the tile's region write itself was already covered
+  (`check_lent`: 4x2 samples from (2, 0) at (4, 0) land at (4, 0) of the surface).
+- Verified on the build Mac: the objects and tests below. Not booted in a guest: the next Sequoia
+  log's tile lines read `,opb =32p <x>, <y>` with the grid's points, and the still wallpapers draw
+  whole. The time the Wallpapers pane takes per picture was not this: the log's 36 tiles ran at the
+  guest's own pace, no tile failed (`vtdec: end` has no `fails`), and the device answered each one
+  within its queue's round trips.
+
 ### The Details page's top edge fades into its tinted blurred Mac, not a black band
 
 - The Details page's top edge used the black wash as its gradient, drawn over a backdrop that

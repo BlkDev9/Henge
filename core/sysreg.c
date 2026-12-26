@@ -223,12 +223,23 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     }
     case R(3, 0, 2, 0, 1): { /* TTBR1: rewritten unchanged on context switches; its ASID field only counts with TCR.A1 */
         int a1 = (int)((cpu->tcr_el1 >> 22) & 1);
-        uint64_t changed = (cpu->ttbr1_el1 ^ v) & (a1 ? ~0ull : 0x0000ffffffffffffull);
+        uint64_t old = cpu->ttbr1_el1;
         cpu->ttbr1_el1 = v;
-        if (changed) {
+        /* The ASID field (bits 63..48) only names user spaces when TCR.A1=1. A changed table base with
+           the ASID unchanged still leaves every TTBR0 mapping and process alone, so only the kernel
+           half's entries/walks/targets need dropping; a changed ASID changes what the current user
+           space is keyed by, so everything must go. */
+        int base_changed = ((old ^ v) & 0x0000ffffffffffffull) != 0;
+        int asid_changed = a1 && (((old ^ v) >> 48) & 0xffff) != 0;
+        if (base_changed || asid_changed) {
             cpu->m->stats.flush_why[3]++;
-            if (a1) hv_tlb_flush(cpu); /* the ASID names user spaces too: everything changes */
-            else hv_tlb_flush_kernel(cpu);
+            if (asid_changed) {
+                cpu->m->stats.ttbr1_asid_flushes++;
+                hv_tlb_flush(cpu);
+            } else {
+                cpu->m->stats.ttbr1_base_flushes++;
+                hv_tlb_flush_kernel(cpu);
+            }
         }
         return 0;
     }

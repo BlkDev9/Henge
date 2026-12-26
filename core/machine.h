@@ -50,9 +50,10 @@ typedef struct HvMmio {
 } HvMmio;
 
 /* The busiest MMIO addresses this interval, hashed by physical address: which device, and which of its registers,
-   the guest is polling. The stats line names them. */
+   the guest is polling. The stats line names them; the top site also keeps the guest PC, access size and last
+   value so a poll loop can be located without another build. */
 #define HV_MMIO_SKETCH 64
-typedef struct { uint64_t pa, n; } HvMmioHit;
+typedef struct { uint64_t pa, n, pc, val; uint32_t aux; } HvMmioHit;
 
 typedef struct HvBlock {
     uint64_t va, pa;
@@ -168,6 +169,7 @@ typedef struct HvStats {
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
     uint64_t flush_why[8];
+    uint64_t ttbr1_base_flushes, ttbr1_asid_flushes; /* TTBR1 changes: kernel-only flush vs full (ASID field changed under TCR.A1) */
     uint64_t smc_kept, smc_quiet, smc_atomic; /* HV_SMC_FINE: writes to a code page that kept its blocks; pages dropped for too many such writes, and by atomics */
     uint64_t revived, revive_changed, revive_born_stale, revive_unchained; /* HV_REVIVE: stale blocks put back, lookups whose instructions had changed, blocks published stale, in-page exits unchained */
     uint64_t flush_after_switch[4];
@@ -185,6 +187,7 @@ typedef struct HvStats {
     uint64_t helper[14];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
+    uint64_t dtlb_hits, dtlb_fills; /* device-translation cache: non-RAM mappings (MMIO) answered without a page-table walk */
     uint64_t wc_replaced;        /* inserts with no empty way and no spent half: that set was full, so capacity (or the spaces sharing it), not a drop, is what the miss cost */
     uint64_t wc_check_bad;       /* HV_WC_CHECK: hits whose answer the tables no longer give (the hit was walked again and differed) */
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
@@ -220,10 +223,24 @@ typedef struct HvTlbStash {
     HvTlbEntry *ent;
 } HvTlbStash;
 
+/* The device translation cache (mmu.c): non-RAM (MMIO) mappings, which the main TLB cannot hold
+   because its entry is a host addend. A page-table walk of a device page costs several dependent
+   descriptor reads; the xHCI poll loop in the 2026-12-26 log walked one MMIO page ~2M times a
+   second. Same key and invalidation as the walk cache (address space, VA, TCR/MAIR/SCTLR state,
+   per-space and half generations) plus the leaf descriptor re-read. */
+#define HV_DEV_TLB_ENTRIES 8
+typedef struct HvDeviceTlbEntry {
+    uint64_t va_base, space, pa_base, desc_pa, desc, state;
+    uint32_t bgen;
+    uint8_t valid, half, shift, attr, ap, ap_table, uxn, pxn, level;
+} HvDeviceTlbEntry;
+
 typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
        translated code reads both with one load (HvCpu.lines_ptr). */
     int irq_line, fiq_line;
+    HvDeviceTlbEntry dev_tlb[HV_DEV_TLB_ENTRIES];
+    uint32_t dev_tlb_clock;
     uint64_t *ijc;           /* indirect-branch cache tables (cpu->ijc points here) */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one

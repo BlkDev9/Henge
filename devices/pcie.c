@@ -80,6 +80,9 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     return v;
 }
 
+static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size);
+static void rebuild_windows(HvPcie *p);
+
 static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
@@ -94,21 +97,33 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         int level = (get16(d->config + PCI_STATUS) & STATUS_INTX) != 0;
         hv_pci_set_intx(d, level);
     }
+    rebuild_windows(p);
 }
 
-/* The MMIO window: find the BAR that claims the address. */
-static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
+/* The MMIO window: find the BAR that claims the address. The list is the active BARs, rebuilt from
+   config space when ECAM writes change it; one small scan instead of every slot's six BARs. */
+static void rebuild_windows(HvPcie *p) {
+    int n = 0;
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         HvPciDev *d = p->dev[s];
         if (!d || !(get16(d->config + PCI_COMMAND) & CMD_MEMORY)) continue;
-        for (int b = 0; b < 6; b++) {
+        for (int b = 0; b < 6 && n < (int)(sizeof p->win / sizeof p->win[0]); b++) {
             if (!d->bar_size[b]) continue;
             uint64_t base = hv_pci_bar_addr(d, b);
-            if (base && pa - base < d->bar_size[b]) {
-                *bar = b;
-                *off = pa - base;
-                return d;
-            }
+            if (!base) continue;
+            p->win[n++] = (HvPciBarWin){ base, d->bar_size[b], d, b };
+        }
+    }
+    p->nwin = n;
+}
+
+static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
+    for (int i = 0; i < p->nwin; i++) {
+        HvPciBarWin *w = &p->win[i];
+        if (pa - w->base < w->size) {
+            *bar = w->bar;
+            *off = pa - w->base;
+            return w->dev;
         }
     }
     return NULL;
@@ -137,6 +152,7 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
         p->dev[s] = d;
         d->bus = p;
         d->slot = s;
+        rebuild_windows(p);
         return s;
     }
     return -1;

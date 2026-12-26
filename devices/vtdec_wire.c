@@ -563,7 +563,7 @@ void hv_vtdec_surface_layout(uint32_t width, uint32_t height, uint32_t row_align
     out->length = round_up(out->chroma_at + out->pitch * out->chroma_rows, 4096);
 }
 
-/* A tile's region: 1 when its `,tco`, `,tcd` and `,obp` read as one (even source origin, the
+/* A tile's region: 1 when its `,tco`, `,tcd` and `,opb` read as one (even source origin, the
    output point on the 8-pixel alignment, not empty), as reims-vgpu's tile_region takes it; 0
    when they do not. */
 static int tile_region(const int32_t origin[2], const int32_t size[2], const int32_t at[2],
@@ -1731,7 +1731,7 @@ static int answer_dsts(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 }
 
 /* dtil: one tile of a tile session: the sample buffer decodes with the host's hardware decoder
-   into a picture of the stream's size, its region (`,tco`, `,tcd` and `,obp`) is written into
+   into a picture of the stream's size, its region (`,tco`, `,tcd` and `,opb`) is written into
    the guest's surface the tile lent with the message (the element's writable segments past the
    4-byte slot, laid out as TDrs's attributes lay it out: x420, rows on 512 bytes and planes on
    4 KB pages), and it is emitted (TDem with the buffer's UUID and its status). A tile the
@@ -1760,7 +1760,7 @@ static int answer_dtil(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
     uint8_t buf_uuid[16];
     int has_uuid = hv_vtdec_msg_uuid(m, VT_K_UIU, buf_uuid) == 1;
     /* the tile's region: 0 when the message names none (no `,tcd`: the whole picture), 1 when
-       its `,tco`, `,tcd` and `,obp` read (a point or origin left out is (0, 0), as reims-vgpu
+       its `,tco`, `,tcd` and `,opb` read (a point or origin left out is (0, 0), as reims-vgpu
        takes it), -1 when they do not */
     int have_region = 0;
     HvVtdecRegion region;

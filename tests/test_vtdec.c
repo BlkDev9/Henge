@@ -1530,6 +1530,10 @@ static void check_tiles(void) {
     CHECK(hv_vtdec_msg_parse(&tdm, sent[0], sent_len[0]));
     CHECK(hv_vtdec_msg_s64(&tdm, be32key(",til"), &tid) == 1 && tid == 3);
     CHECK(hv_vtdec_msg_s32(&tdm, K_ERR, &terr) == 1 && terr == -12909);
+    /* the tile's output point is `,opb` on the wire (the log of build 49b138e prints it so): read
+       under any other spelling (`,obp` was the first), the point is absent and every tile of a still
+       wallpaper lands at (0, 0) of the surface -- one tile's picture in its corner, the rest zero */
+    CHECK(VT_K_OBP == VT_FOURCC(',', 'o', 'p', 'b'));
     /* with the knob off, dsts is refused (unimplemented) and nothing is sent */
     HvVtdec off;
     memset(&off, 0, sizeof off);

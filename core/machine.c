@@ -64,16 +64,40 @@ static void knobs_init(void) {
 
 static uint64_t trans_cache_fingerprint(HvMachine *m);
 
+/* Which knobs change what the translator emits (and so what a plan contains). Every other knob is a
+   runtime policy: switching it between boots must not refuse a whole saved cache (the 2026-12-26 log
+   lost a 1.2 GB cache to HV_SWITCH_FLUSH 2 -> 3 alone). Keep in step with the reads of hv_knob in
+   core/translate.c; the emitter stamp catches a translator change itself. */
+static int knob_affects_cache(int k) {
+    switch (k) {
+    case HV_K_NO_RAS:
+    case HV_K_SUPERBLOCKS:
+    case HV_K_GROUPS:
+    case HV_K_TEST1:
+    case HV_K_TEST2:
+    case HV_K_TEST3:
+    case HV_K_TLBT:
+    case HV_K_MOVIMM:
+    case HV_K_PREDSTAT:
+    case HV_K_HOIST:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
-            /* A plan made under one setting is not a plan under another: the cache holds what the knobs were
-               when each block was emitted, and a file written now must not be replayed by a boot whose knobs
-               are the others (the fingerprint names every knob, init_rest). So the cache starts again from
-               the new setting -- an empty arena and no index -- and the fingerprint follows it: the next
-               boot's file is refused unless its own knobs are these. */
-            if (m && m->trans_cache.entries && (m->trans_cache.capacity || m->trans_cache.arena_capacity)) {
+            /* A plan made under another emitter setting is not a plan under this one: the cache holds
+               what the knobs were when each block was emitted, and a file written now must not be
+               replayed by a boot whose emitter knobs are the others (the fingerprint names exactly
+               the knobs that change the words, init_rest). An emitter knob changed while a Mac runs
+               starts the cache again from the new setting; a runtime-only knob leaves the saved plans
+               alone, since its fingerprint did not move. */
+            if (m && knob_affects_cache(i) && m->trans_cache.entries &&
+                (m->trans_cache.capacity || m->trans_cache.arena_capacity)) {
                 pthread_mutex_lock(&m->trans_cache.lock);
                 hv_trans_cache_reset(&m->trans_cache);
                 m->trans_cache.fingerprint = trans_cache_fingerprint(m);
@@ -479,22 +503,27 @@ void hv_qos_pointer(HvMachine *m) {
     __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
-/* What the persistent cache's whole file is keyed by: the emitter's format version, every knob and the things
-   a block's code depends on that are not per block. A file written with another of these is not replayed --
-   the per-block hash only covers the guest's bytes, not what made the code. The emitter's own stamp is part
-   of it too, so a rebuild that changed it refuses an older file by itself: the format string is bumped by
-   hand, and was not the time replay stopped placing its own copy -- which left files holding blocks with a
-   branch to that run's host address. */
+/* What the persistent cache's whole file is keyed by: the emitter's format version, the emitter knobs and
+   the things a block's code depends on that are not per block. A file written with another of these is not
+   replayed -- the per-block hash only covers the guest's bytes, not what made the code. The emitter's own
+   stamp is part of it too, so a rebuild that changed it refuses an older file by itself: the format string
+   is bumped by hand, and was not the time replay stopped placing its own copy -- which left files holding
+   blocks with a branch to that run's host address. Runtime-only knobs (HV_SWITCH_FLUSH, HV_SMC_FINE,
+   HV_WALK_LOG, ...) are deliberately left out: knob_affects_cache lists the ones that reach the emitter. */
 static uint64_t trans_cache_fingerprint(HvMachine *m) {
     struct {
         int32_t slow_mem, chain, stopping, max_insns, block_bytes;
     } shape = { m->slow_mem || getenv("HV_SLOW_MEM") != NULL, m->chain,
                 m->stop_pc != ~0ull || m->stop_pc2 != ~0ull,
                 HV_MAX_BLOCK_INSNS, (int32_t)sizeof(HvBlock) };
+    int knobs[HV_K_COUNT];
+    size_t nknobs = 0;
+    for (int i = 0; i < HV_K_COUNT; i++)
+        if (knob_affects_cache(i)) knobs[nknobs++] = hv_knob[i];
     /* slow_mem is read here and not from m: host/vm.c sets it straight after init, after this fingerprint
-       is taken, and a plan made with slow memory translated differently. A knob changed while a Mac runs
-       (hv_knob_set) takes the fingerprint again and empties the cache's arena. */
-    uint64_t fp = hv_trans_cache_fingerprint(hv_knob, HV_K_COUNT, &shape, sizeof shape);
+       is taken, and a plan made with slow memory translated differently. An emitter knob changed while a Mac
+       runs (hv_knob_set) takes the fingerprint again and empties the cache's arena. */
+    uint64_t fp = hv_trans_cache_fingerprint(knobs, nknobs, &shape, sizeof shape);
     fp = hv_trans_cache_hash(hv_translate_emitter_stamp(), strlen(hv_translate_emitter_stamp())) ^
          (fp * UINT64_C(0x100000001b3));
     /* The guest this boot runs: the app tags every boot with the Mac's own id
@@ -675,7 +704,12 @@ static int init_rest(HvMachine *m) {
         const char *v = getenv("HV_TRANS_CACHE_MB");
         if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 4096 ? 4096 : (size_t)atoi(v);
         else if (bytes > (size_t)1536 << 20) mb = bytes >> 20;
-        size_t plans = (mb << 20) / 512;
+        /* An entry is 48 B and the mean plan in the 2026-12-26 logs was 420-424 B, so sizing the
+           table at 512 B a plan filled it at ~72-79% of the arena and turned over before the byte
+           gate could use the space (the turn-over then left it at 87.5% of the table, above the
+           gate's headroom). 448 B a plan leaves a small margin over the measured mean and gives the
+           arena the entries its bytes can actually hold. The absolute ceiling stays 2^23 entries. */
+        size_t plans = (mb << 20) / 448;
         if (plans < (1u << 16)) plans = 1u << 16;
         if (plans > (1u << 23)) plans = 1u << 23;
         if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
@@ -1604,9 +1638,19 @@ void hv_code_check_all(HvMachine *m) {
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
+    /* Almost every device access is to the same region as the last one on this thread (the xHCI poll
+       loop in the 2026-12-26 log: 1-2M accesses/s to one BAR). Check it before scanning the table. */
+    static __thread HvMachine *last_m;
+    static __thread int last_i = -1;
+    if (last_m == m && last_i >= 0 && last_i < m->nmmio && pa - m->mmio[last_i].pa < m->mmio[last_i].size)
+        return &m->mmio[last_i];
     for (int i = 0; i < m->nmmio; i++) {
         HvMmio *d = &m->mmio[i];
-        if (pa - d->pa < d->size) return d;
+        if (pa - d->pa < d->size) {
+            last_m = m;
+            last_i = i;
+            return d;
+        }
     }
     return NULL;
 }
@@ -1617,15 +1661,23 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
-/* Note one device access for the stats line: a hashed site, so the hot register shows up by name and offset. */
-static inline void mmio_note(HvMachine *m, uint64_t pa) {
+/* Note one device access for the stats line: a hashed site, so the hot register shows up by name and offset.
+   The top site's guest PC, size and last value are kept beside the count (only while --stats samples), so a
+   poll loop can be located from the next log (the xHCI storm of the 2026-12-26 log). */
+static inline void mmio_note(HvMachine *m, uint64_t pa, unsigned len, int write, uint64_t val) {
+    if (!m->stats_interval) return;
     uint32_t i = (uint32_t)((pa >> 2) ^ (pa >> 13)) & (HV_MMIO_SKETCH - 1);
-    if (__atomic_load_n(&m->mmio_hits[i].pa, __ATOMIC_RELAXED) == pa) {
-        __atomic_add_fetch(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+    HvMmioHit *h = &m->mmio_hits[i];
+    uint32_t aux = (uint32_t)(len & 0xffu) | (write ? 0x100u : 0u);
+    if (__atomic_load_n(&h->pa, __ATOMIC_RELAXED) == pa) {
+        __atomic_add_fetch(&h->n, 1, __ATOMIC_RELAXED);
     } else {
-        __atomic_store_n(&m->mmio_hits[i].pa, pa, __ATOMIC_RELAXED);
-        __atomic_store_n(&m->mmio_hits[i].n, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->pa, pa, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->n, 1, __ATOMIC_RELAXED);
     }
+    __atomic_store_n(&h->pc, m->access_pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->aux, aux, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->val, val, __ATOMIC_RELAXED);
 }
 
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
@@ -1637,10 +1689,10 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
-    mmio_note(m, pa);
     if (!d->self_locked) hv_dev_lock(m);
     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
     if (!d->self_locked) hv_dev_unlock(m);
+    mmio_note(m, pa, len, 0, v);
     memcpy(buf, &v, len);
     if (m->log >= 3)
         fprintf(stderr, "mmio read  %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
@@ -1677,15 +1729,15 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
-    mmio_note(m, pa);
     uint64_t v = 0;
     memcpy(&v, buf, len);
-    if (m->log >= 3)
-        fprintf(stderr, "mmio write %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
-                (unsigned long long)v, (unsigned long long)m->access_pc);
     if (!d->self_locked) hv_dev_lock(m);
     if (d->write) d->write(d->opaque, pa - d->pa, v, len);
     if (!d->self_locked) hv_dev_unlock(m);
+    mmio_note(m, pa, len, 1, v);
+    if (m->log >= 3)
+        fprintf(stderr, "mmio write %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
+                (unsigned long long)v, (unsigned long long)m->access_pc);
     return 0;
 }
 
@@ -1723,6 +1775,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->jc, 0, sizeof p->jc);
     p->low_el1 = 0;
     p->walk_depth = 0; /* no walk is open across a reset (walk_seq itself is left, as the tests expect) */
+    memset(p->dev_tlb, 0, sizeof p->dev_tlb);
+    p->dev_tlb_clock = 0;
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
     cpu->tlb_attr_base = (uint64_t)(uintptr_t)p->tlb_attr;

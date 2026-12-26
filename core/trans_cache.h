@@ -253,6 +253,7 @@ typedef struct HvTransCache {
     int mapped;
     uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
     size_t index_size; /* a power of two, 0 when not built */
+    size_t index_next_size; /* capacity of content_next (its length follows capacity/count) */
     /* The content-addressed view: one table slot per guest page and flags, holding the head of that
        page's chain of plans (entry number + 1), and content_next: the rest of the chain for each
        entry (0 at the end). A page is one probe however many blocks the cache holds for it, and the
@@ -400,7 +401,7 @@ uint64_t hv_trans_cache_hash(const void *bytes, size_t len);
 void hv_trans_cache_hash_memo_arm(void);
 void hv_trans_cache_hash_memo_reset(void);
 
-/* What this build's emitter writes: the format string, every knob and whatever the caller adds
+/* What this build's emitter writes: the format string, the emitter knobs and whatever the caller adds
    (a block's flags, the block's size). A file with another value is refused. */
 uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void *extra, size_t extralen);
 
@@ -458,8 +459,9 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb);
    or the plan does not fit the format. */
 int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const HvTransCachePlan *p);
 
-/* Bytes of cold plans this boot may append to the spill: half the ring, clamped to 64 MB at least and
-   512 MB at most, or HV_SPILL_COLD_MB when set. 0 when there is no spill. */
+/* Bytes of cold plans this boot may append to the spill: half the ring (64..512 MB) raised to a
+   quarter of the arena when that is larger (never past a ring of at least 64 MB), or HV_SPILL_COLD_MB
+   when set. 0 when there is no spill. */
 uint64_t hv_trans_cache_spill_cold_budget(const HvTransCache *c);
 /* Bytes of the spill mapping (its ring), 0 when there is none. */
 size_t hv_trans_cache_spill_bytes(const HvTransCache *c);

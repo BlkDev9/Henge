@@ -1232,6 +1232,24 @@ int main(void) {
         CHECK(hv_trans_cache_spill_cold_budget(&b2) == (80ull << 20));
         hv_trans_cache_free(&b2);
         remove(bf);
+        /* The arena scales the budget when the ring alone would leave it too small, and the ring still
+           caps a budget larger than itself. */
+        HvTransCache b3;
+        CHECK(hv_trans_cache_init(&b3, 2, 4096) == 0);
+        b3.fingerprint = 52;
+        b3.arena_capacity = 512ull << 20;   /* only the budget formula reads this here */
+        CHECK(hv_trans_cache_spill(&b3, bp, 160) == 0);
+        CHECK(hv_trans_cache_spill_cold_budget(&b3) == (128ull << 20));
+        hv_trans_cache_free(&b3);
+        remove(bf);
+        HvTransCache b4;
+        CHECK(hv_trans_cache_init(&b4, 2, 4096) == 0);
+        b4.fingerprint = 52;
+        b4.arena_capacity = 1536ull << 20;
+        CHECK(hv_trans_cache_spill(&b4, bp, 96) == 0);
+        CHECK(hv_trans_cache_spill_cold_budget(&b4) == (96ull << 20));
+        hv_trans_cache_free(&b4);
+        remove(bf);
     }
 
     /* A hole beyond the short scan's window is found by the wider look before any turn-over: the

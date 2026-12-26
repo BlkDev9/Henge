@@ -1746,6 +1746,9 @@ static void print_stats(HvCpu *cpu) {
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));
+        if (s->flush_why[3])
+            fprintf(stderr, "  TTBR1 changes/s: kernel-only %.0f, full (ASID changed) %.0f; TCR.A1 now %d\n",
+                    RATE(ttbr1_base_flushes), RATE(ttbr1_asid_flushes), (int)((cpu->tcr_el1 >> 22) & 1));
         fprintf(stderr, "  TLBI all here/s by time since a TTBR0 change: <2us %.0f, <20us %.0f, <200us %.0f, later %.0f; left out %.0f (%.0f of them late); at",
                 RATE(flush_after_switch[0]), RATE(flush_after_switch[1]), RATE(flush_after_switch[2]), RATE(flush_after_switch[3]), RATE(flush_skipped),
                 RATE(flush_skipped_late));
@@ -1804,11 +1807,12 @@ static void print_stats(HvCpu *cpu) {
                     tc->count, (double)tc->arena_live / (1 << 20), (double)tc->arena_capacity / (1 << 20), tc->evicted,
                     from_cache, from_spill, promoted, 100.0 * from_cache / (fresh + 1e-9), fresh,
                     (unsigned long long)tc->spill_written, (unsigned long long)tc->spill_hits);
-            fprintf(stderr, "  trans cache gate: file %s (loaded %llu plans, %.1f MB), %s at %d%% fill; cold budget %.1f MB; spilled %llu, dropped %llu; turn-overs %llu (%.0f ms)\n",
+            fprintf(stderr, "  trans cache gate: file %s (loaded %llu plans, %.1f MB), %s at %d%% fill; cold budget %.1f MB; spilled %llu, dropped %llu; turn-overs %llu (%.0f ms); entries %zu/%zu\n",
                     tc->loaded_warm ? "warm" : (tc->loaded_plans ? "cold" : "none"), (unsigned long long)tc->loaded_plans,
                     (double)tc->loaded_bytes / (1 << 20), tc->warm ? "warm" : "cold", tc->warm_pct,
                     (double)hv_trans_cache_spill_cold_budget(tc) / (1 << 20), (unsigned long long)tc->gate_spilled,
-                    (unsigned long long)tc->gate_dropped, (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
+                    (unsigned long long)tc->gate_dropped, (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6,
+                    tc->count, tc->capacity);
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
@@ -1909,6 +1913,7 @@ static void print_stats(HvCpu *cpu) {
                 RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3,
                 100.0 * RATE(wc_hits) / (RATE(wc_hits) + RATE(wc_misses) + 1e-9), RATE(wc_replaced) / 1e3,
                 RATE(wc_check_bad));
+        fprintf(stderr, "  device tlb: hits %.0fK/s, fills %.0f/s\n", RATE(dtlb_hits) / 1e3, RATE(dtlb_fills));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last->stash_hits ? (double)(s->stash_entries - last->stash_entries) / (s->stash_hits - last->stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
@@ -1916,8 +1921,12 @@ static void print_stats(HvCpu *cpu) {
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
                 RATE(slow_why[0]) / 1e3, RATE(slow_why[1]) / 1e3, RATE(slow_why[2]) / 1e3, RATE(slow_why[3]) / 1e3,
                 RATE(slow_why[4]) / 1e3, RATE(slow_why[5]) / 1e3);
-        {   /* The busiest MMIO sites this interval: the device and the register inside it the guest polls. */
+        {   /* The busiest MMIO sites this interval: the device and the register inside it the guest polls.
+               The top site's guest PC, access size and last value come with it, so the polling loop can be
+               found without another build. */
             int any = 0;
+            uint64_t top_pc = 0, top_val = 0, top_pa = 0;
+            uint32_t top_aux = 0;
             for (int k = 0; k < 8; k++) {
                 int bi = -1;
                 uint64_t top = 0;
@@ -1927,6 +1936,12 @@ static void print_stats(HvCpu *cpu) {
                 }
                 if (bi < 0) break;
                 uint64_t pa = __atomic_load_n(&m->mmio_hits[bi].pa, __ATOMIC_RELAXED);
+                if (k == 0) {
+                    top_pa = pa;
+                    top_pc = __atomic_load_n(&m->mmio_hits[bi].pc, __ATOMIC_RELAXED);
+                    top_val = __atomic_load_n(&m->mmio_hits[bi].val, __ATOMIC_RELAXED);
+                    top_aux = __atomic_load_n(&m->mmio_hits[bi].aux, __ATOMIC_RELAXED);
+                }
                 __atomic_store_n(&m->mmio_hits[bi].n, 0, __ATOMIC_RELAXED);
                 HvMmio *d = hv_mmio_lookup(m, pa);
                 fprintf(stderr, "%s %s+%llx %.0fK/s", k ? "," : "  hot mmio/s:", d ? d->name : "?",
@@ -1934,6 +1949,12 @@ static void print_stats(HvCpu *cpu) {
                 any = 1;
             }
             if (any) fputc('\n', stderr);
+            if (any && top_pc) {
+                HvMmio *d = hv_mmio_lookup(m, top_pa);
+                fprintf(stderr, "  top mmio pc: %s+%llx pc %llx %s size %u val %llx\n", d ? d->name : "?",
+                        (unsigned long long)(d ? top_pa - d->pa : top_pa), (unsigned long long)top_pc,
+                        (top_aux & 0x100u) ? "write" : "read", top_aux & 0xffu, (unsigned long long)top_val);
+            }
         }
         fprintf(stderr, "  slow mem on pages mapped under 16 KB: %.0fK/s; at (MB, el)", RATE(small_pages) / 1e3);
         for (int i = 0; i < 8 && s->small_at[i].mb; i++)

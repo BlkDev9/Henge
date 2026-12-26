@@ -42,8 +42,9 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
-/* The kernel half's TLB entries, walks and branch targets only: a TTBR1 table change with
-   TCR.A1 clear leaves every TTBR0 mapping and process's cached targets as they were. */
+/* The kernel half's TLB entries, walks and branch targets only: a TTBR1 table change whose ASID
+   field (only used with TCR.A1) did not change leaves every TTBR0 mapping and process's cached
+   targets as they were. */
 void hv_tlb_flush_kernel(HvCpu *cpu);
 /* The user half's TLB entries only: the walk cache's walks are the caller's, by the space it
    names (hv_wc_drop_asid, or hv_tlb_switch_user with no stash to keep them). */

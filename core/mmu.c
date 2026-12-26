@@ -220,6 +220,120 @@ static uint64_t wc_va(const HvCpu *cpu, uint64_t va, HvAccess acc) {
     return tbi ? va & 0x00ffffffffffffffull : va;
 }
 
+/* ---- the device translation cache ---- */
+
+static uint64_t dtlb_state(const HvCpu *cpu) {
+    uint64_t h = wc_state(cpu);
+    h ^= ((cpu->sctlr_el1 & 1) ? UINT64_C(0x243f6a8885a308d3) : 0) + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+    return h;
+}
+
+static void dtlb_drop_half(HvCpu *cpu, int half) {
+    HvPerCpu *p = cpu ? cpu->pc_state : NULL;
+    if (!p) return;
+    for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++)
+        if (__atomic_load_n(&p->dev_tlb[i].valid, __ATOMIC_RELAXED) && p->dev_tlb[i].half == (uint8_t)(half & 1))
+            __atomic_store_n(&p->dev_tlb[i].valid, 0, __ATOMIC_RELAXED);
+}
+
+static void dtlb_drop_va(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu ? cpu->pc_state : NULL;
+    if (!p) return;
+    uint64_t raw = va, ev[2];
+    ev[0] = wc_va(cpu, va, HV_ACC_READ);
+    ev[1] = wc_va(cpu, va, HV_ACC_EXEC);
+    for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++) {
+        HvDeviceTlbEntry *e = &p->dev_tlb[i];
+        if (!__atomic_load_n(&e->valid, __ATOMIC_RELAXED)) continue;
+        uint64_t size = 1ull << (12u + e->shift);
+        uint64_t mask = ~(size - 1);
+        if ((raw & mask) == e->va_base || (ev[0] & mask) == e->va_base || (ev[1] & mask) == e->va_base)
+            __atomic_store_n(&e->valid, 0, __ATOMIC_RELAXED);
+    }
+}
+
+static int dtlb_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    HvPerCpu *p = cpu ? cpu->pc_state : NULL;
+    if (!p || !cpu->m || !(cpu->sctlr_el1 & 1)) return 0;
+    uint64_t eva = wc_va(cpu, va, acc);
+    uint64_t space = wc_space(cpu, eva);
+    uint64_t state = dtlb_state(cpu);
+    uint32_t bgen = wc_bgen_of(cpu, eva);
+    uint8_t half = (uint8_t)((eva >> 55) & 1);
+    for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++) {
+        HvDeviceTlbEntry *e = &p->dev_tlb[i];
+        if (!__atomic_load_n(&e->valid, __ATOMIC_ACQUIRE) || e->half != half || e->space != space ||
+            e->state != state || e->bgen != bgen) continue;
+        uint64_t size = 1ull << (12u + e->shift);
+        if ((eva & ~(size - 1)) != e->va_base) continue;
+        if (e->desc_pa) {
+            uint64_t desc;
+            if (read_desc(cpu->m, e->desc_pa, &desc) != 0 || desc != e->desc) {
+                __atomic_store_n(&e->valid, 0, __ATOMIC_RELAXED);
+                continue;
+            }
+        }
+        *out = (HvWalk){0};
+        out->block_size = size;
+        out->pa = e->pa_base | (eva & (size - 1));
+        out->attr = e->attr;
+        out->desc_pa = e->desc_pa;
+        out->desc = e->desc;
+        out->ap = e->ap;
+        out->ap_table = e->ap_table;
+        out->uxn = e->uxn;
+        out->pxn = e->pxn;
+        out->level = e->level;
+        walk_perms(cpu, out, el, acc);
+        if (cpu->m->stats_interval) hv_cpu_stats(cpu)->dtlb_hits++;
+        return 1;
+    }
+    return 0;
+}
+
+static void dtlb_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
+    HvPerCpu *p = cpu ? cpu->pc_state : NULL;
+    if (!p || !cpu->m || w->fsc || !w->block_size) return;
+    uint64_t size = w->block_size;
+    if (size < 4096 || size > (1ull << 30) || (size & (size - 1))) return;
+    uint64_t eva = wc_va(cpu, va, acc);
+    uint64_t va_base = eva & ~(size - 1);
+    uint64_t space = wc_space(cpu, eva);
+    uint8_t half = (uint8_t)((eva >> 55) & 1);
+    int slot = -1;
+    for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++) {
+        HvDeviceTlbEntry *e = &p->dev_tlb[i];
+        if (!__atomic_load_n(&e->valid, __ATOMIC_RELAXED)) {
+            if (slot < 0) slot = i;
+            continue;
+        }
+        if (e->half == half && e->space == space && e->va_base == va_base) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = (int)(p->dev_tlb_clock++ & (HV_DEV_TLB_ENTRIES - 1));
+    HvDeviceTlbEntry *e = &p->dev_tlb[slot];
+    __atomic_store_n(&e->valid, 0, __ATOMIC_RELAXED);
+    e->va_base = va_base;
+    e->space = space;
+    e->pa_base = w->pa & ~(size - 1);
+    e->desc_pa = w->desc_pa;
+    e->desc = w->desc;
+    e->state = dtlb_state(cpu);
+    e->bgen = wc_bgen_of(cpu, eva);
+    e->half = half;
+    e->shift = (uint8_t)(__builtin_ctzll(size) - 12);
+    e->attr = w->attr;
+    e->ap = w->ap;
+    e->ap_table = w->ap_table;
+    e->uxn = w->uxn;
+    e->pxn = w->pxn;
+    e->level = w->level;
+    __atomic_store_n(&e->valid, 1, __ATOMIC_RELAXED);
+    if (cpu->m->stats_interval) hv_cpu_stats(cpu)->dtlb_fills++;
+}
+
 static HvWalkCacheEntry *wc_set(HvCpu *cpu, uint64_t va, HvAccess acc) {
     return cpu->wc[(wc_va(cpu, va, acc) >> wc_granule(cpu, va)) & (HV_WC_SETS - 1)];
 }
@@ -325,6 +439,7 @@ static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
    hv_tlb_flush, which drops the half outright. Under TBID a fetch and a data access tag the page
    differently (wc_va), so both sets go: a TLBI names a VA, not an access type. */
 static void wc_drop_page(HvCpu *cpu, uint64_t va) {
+    dtlb_drop_va(cpu, va);
     for (int a = 0; a < 2; a++) {
         HvWalkCacheEntry *s = wc_set(cpu, va, a ? HV_ACC_EXEC : HV_ACC_READ);
         for (int w = 0; w < HV_WC_WAYS; w++)
@@ -336,6 +451,7 @@ static void wc_drop_page(HvCpu *cpu, uint64_t va) {
 /* A TLBI of everything in one half. The bump is the drop: no entry of that half matches any
    more, and one made before it leaves like any other. */
 static void wc_drop_all(HvCpu *cpu, int half) {
+    dtlb_drop_half(cpu, half);
     __atomic_add_fetch(&cpu->wc_gen[half & 1], 1, __ATOMIC_RELAXED);
 }
 
@@ -1289,9 +1405,13 @@ static void walk_end(HvCpu *cpu) {
    not fill opens its window in walk_lookup, only where the walk reads the tables; the windows
    nest (walk_depth), so no walk is bracketed twice. */
 static void walk_fill(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    if (dtlb_lookup(cpu, va, acc, el, out)) return;
     walk_begin(cpu, va);
     walk_lookup(cpu, va, acc, el, out);
-    if (!out->fsc) tlb_fill(cpu, va, el, out);
+    if (!out->fsc) {
+        tlb_fill(cpu, va, el, out);
+        if (cpu->m && !ram_of(cpu->m, out->pa)) dtlb_insert(cpu, va, acc, out);
+    }
     walk_end(cpu);
 }
 

@@ -10,7 +10,7 @@
 #include "sysreg.h"
 
 #define PT_PA 0x80000000ull
-#define PT_SIZE (4u << 20) /* the tables these checks build: the walk cache's need a few roots of their own */
+#define PT_SIZE (8u << 20) /* the tables these checks build: the walk cache's need a few roots of their own */
 
 static uint8_t *pt;
 static uint64_t pt_next;
@@ -1312,6 +1312,108 @@ int main(void) {
             printf("  FAIL walk cache check counted with it off (%llu)\n",
                    (unsigned long long)(after.wc_check_bad - before.wc_check_bad)), failures++;
         hv_wc_on = wc_on;
+    }
+
+    /* TTBR1 with TCR.A1=1: the ASID field is live, but a changed table base with the ASID unchanged
+       still changes only the kernel half; only a changed ASID needs the full flush. With A1=0 an
+       ASID-only change needs no flush at all. */
+    {
+        static HvCpu cpu9;
+        hv_cpu_reset_index(&cpu9, &m, 1);
+        cpu9.el = 1;
+        uint64_t r0 = alloc_table(), r1 = alloc_table(), r2 = alloc_table();
+        cpu9.ttbr0_el1 = r0 | 0x22ull << 48;
+        cpu9.ttbr1_el1 = r1 | 0x1234ull << 48;
+        cpu9.mair_el1 = 0x00ff;
+        cpu9.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37 | 1u << 22;
+        cpu9.sctlr_el1 |= 1;
+        const uint64_t vu = 0x710000000ull, vk = 0xffffffc060000000ull;
+        map(r0, 14, 48, vu, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r1, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r2, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        uint64_t pa;
+        hv_mmu_access(&cpu9, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa);
+        HvTlbEntry *eu = hv_tlb_ent(&cpu9, (uint32_t)(vu >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        HvTlbEntry *ek = hv_tlb_ent(&cpu9, (uint32_t)(vk >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        uint64_t f3 = m.stats.flush_why[3], bfl = m.stats.ttbr1_base_flushes, afl = m.stats.ttbr1_asid_flushes;
+        checks++;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1 setup: TLB entries not filled\n"), failures++;
+        cpu9.x[1] = r2 | 0x1234ull << 48; /* base changed, ASID unchanged under A1=1 */
+        checks++;
+        if (hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0) != 0) printf("  FAIL A1 MSR TTBR1\n"), failures++;
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL A1 base change dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL A1 base change kept a kernel TLB entry\n"), failures++;
+        if (m.stats.flush_why[3] - f3 != 1 || m.stats.ttbr1_base_flushes - bfl != 1 || m.stats.ttbr1_asid_flushes != afl)
+            printf("  FAIL A1 base change counts: flush %llu base %llu asid %llu\n",
+                   (unsigned long long)(m.stats.flush_why[3] - f3), (unsigned long long)(m.stats.ttbr1_base_flushes - bfl),
+                   (unsigned long long)(m.stats.ttbr1_asid_flushes - afl)), failures++;
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa); /* refill the kernel entry */
+        uint64_t f3b = m.stats.flush_why[3], aflb = m.stats.ttbr1_asid_flushes;
+        cpu9.x[1] = r2 | 0x5678ull << 48; /* ASID changed under A1=1: everything */
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 2;
+        if (eu->read_tag != HV_TLB_INVALID || ek->read_tag != HV_TLB_INVALID)
+            printf("  FAIL A1 ASID change did not flush both halves\n"), failures++;
+        if (m.stats.flush_why[3] - f3b != 1 || m.stats.ttbr1_asid_flushes - aflb != 1)
+            printf("  FAIL A1 ASID change counts: flush %llu asid %llu\n", (unsigned long long)(m.stats.flush_why[3] - f3b),
+                   (unsigned long long)(m.stats.ttbr1_asid_flushes - aflb)), failures++;
+        cpu9.tcr_el1 &= ~(1ull << 22); /* A1 clear: the ASID field is ignored */
+        hv_mmu_access(&cpu9, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa);
+        uint64_t f3c = m.stats.flush_why[3];
+        cpu9.x[1] = r2 | 0x9abcull << 48;
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 2;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1=0 ASID-only change flushed the TLB\n"), failures++;
+        if (m.stats.flush_why[3] != f3c) printf("  FAIL A1=0 ASID-only change counted a flush\n"), failures++;
+    }
+
+    /* Device translations (non-RAM leaves) are cached in the small device TLB: a second access answers
+       without walking (one fill for the page), a leaf change behind its back is noticed by the
+       descriptor re-read, the cached permissions are applied per access, and a page TLBI drops it. */
+    {
+        static HvCpu cpu10;
+        hv_cpu_reset_index(&cpu10, &m, 1);
+        uint64_t r = alloc_table();
+        cpu10.ttbr0_el1 = r | 0x23ull << 48;
+        cpu10.mair_el1 = 0x00ff;
+        cpu10.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu10.sctlr_el1 |= 1;
+        const uint64_t va = 0x720000000ull;
+        uint64_t *leaf = map(r, 14, 48, va, 3, 0x40008000ull | PAGE | AF | AP(0), 0);
+        uint64_t pa = 0;
+        int si = m.stats_interval;
+        m.stats_interval = 1000000;
+        HvStats before, after;
+        hv_stats_total(&m, &before);
+        uint32_t fsc1 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_READ, 1, &pa);
+        uint64_t pa1 = pa;
+        uint32_t fsc2 = hv_mmu_access(&cpu10, va + 0x80, HV_ACC_WRITE, 1, &pa);
+        hv_stats_total(&m, &after);
+        checks += 3;
+        if (fsc1 != 0 || fsc2 != 0 || pa1 != 0x40008040 || pa != 0x40008080)
+            printf("  FAIL device TLB access: fsc %x/%x pa %llx/%llx\n", fsc1, fsc2, (unsigned long long)pa1, (unsigned long long)pa), failures++;
+        if (after.dtlb_fills - before.dtlb_fills != 1 || after.dtlb_hits - before.dtlb_hits < 1)
+            printf("  FAIL device TLB counters: fills %llu hits %llu\n",
+                   (unsigned long long)(after.dtlb_fills - before.dtlb_fills), (unsigned long long)(after.dtlb_hits - before.dtlb_hits)), failures++;
+        *leaf = 0x40008000ull | PAGE | AF | AP(2); /* EL1 read-only now */
+        uint64_t pa2 = 0;
+        uint32_t fsc3 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_WRITE, 1, &pa2);
+        uint32_t fsc4 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_READ, 1, &pa2);
+        checks += 3;
+        if (fsc3 != HV_FSC_PERMISSION(3)) printf("  FAIL device TLB leaf change: write fsc %x\n", fsc3), failures++;
+        if (fsc4 != 0 || pa2 != 0x40008040) printf("  FAIL device TLB leaf change: read fsc %x pa %llx\n", fsc4, (unsigned long long)pa2), failures++;
+        hv_tlb_flush_va_page(&cpu10, va, -1);
+        int anyvalid = 0;
+        for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++)
+            if (__atomic_load_n(&cpu10.pc_state->dev_tlb[i].valid, __ATOMIC_RELAXED)) anyvalid = 1;
+        checks++;
+        if (anyvalid) printf("  FAIL device TLB entry survived its page TLBI\n"), failures++;
+        m.stats_interval = si;
     }
 
     /* A TTBR1 table change without TCR.A1 (the kernel's first boot second rewrites it ~14K times a

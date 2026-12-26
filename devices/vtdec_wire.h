@@ -72,7 +72,9 @@
 /* A tile session's: dtil's region of the picture, TDrs's asks, TDem's tile. */
 #define VT_K_TCO VT_FOURCC(',', 't', 'c', 'o')
 #define VT_K_TCD VT_FOURCC(',', 't', 'c', 'd')
-#define VT_K_OBP VT_FOURCC(',', 'o', 'b', 'p')
+/* `,opb`: the guest's output point of a tile (its key is spelled `opb`, not `obp` -- read
+   under the wrong name every tile was placed at (0, 0) of the surface). */
+#define VT_K_OBP VT_FOURCC(',', 'o', 'p', 'b')
 #define VT_K_UIU VT_FOURCC(',', 'u', 'i', 'u')
 #define VT_K_CBA VT_FOURCC(',', 'c', 'b', 'a')
 #define VT_K_TRD VT_FOURCC(',', 't', 'r', 'd')
@@ -247,7 +249,7 @@ typedef struct HvVtdecSurfaceLayout {
 void hv_vtdec_surface_layout(uint32_t width, uint32_t height, uint32_t row_alignment,
                               HvVtdecSurfaceLayout *layout);
 /* A part of a picture a tile lands: `width` by `height` luma samples of the picture from
-   (source_x, source_y) land at (x, y) in the surface (`,tco`, `,tcd` and `,obp`). */
+   (source_x, source_y) land at (x, y) in the surface (`,tco`, `,tcd` and `,opb`). */
 typedef struct HvVtdecRegion {
     uint32_t source_x, source_y, width, height, x, y;
 } HvVtdecRegion;

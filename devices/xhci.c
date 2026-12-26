@@ -355,6 +355,7 @@ static void load_segment(HvXhci *x, struct HvXhciIntr *it) {
 static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uint32_t control) {
     struct HvXhciIntr *it = &x->intr[target < HV_XHCI_INTRS ? target : 0];
     if (!it->erstsz || !it->seg_size) return;
+    x->dg.events++;
     uint32_t trb[4] = {(uint32_t)param, (uint32_t)(param >> 32), status, (control & ~1u) | (uint32_t)it->pcs};
     wr(x, it->seg_base + 16ull * it->index, trb, 16);
     if (++it->index == it->seg_size) { /* next segment, or wrap and flip the cycle */
@@ -374,6 +375,7 @@ static void event(HvXhci *x, uint64_t param, uint32_t status, uint32_t control) 
 }
 
 static void port_event(HvXhci *x, int port) {
+    x->dg.port_events++;
     event(x, (uint64_t)(port + 1) << 24, (uint32_t)CC_SUCCESS << 24, TRB_PORT_STATUS << 10);
 }
 
@@ -1124,6 +1126,8 @@ static void run_commands(HvXhci *x) {
         ring_advance(&x->cmd);
         int type = (trb[3] >> 10) & 0x3f;
         int slot = (int)(trb[3] >> 24);
+        x->dg.cmds++;
+        x->dg_last_cmd = (uint32_t)type;
         uint64_t ptr = ((uint64_t)trb[1] << 32 | trb[0]) & ~0xfull;
         int cc = CC_SUCCESS;
         if (xlog()) fprintf(stderr, "xhci: command %d slot %d ptr %llx dw3 %08x\n", type, slot, (unsigned long long)ptr, trb[3]);
@@ -1301,6 +1305,7 @@ static void reset(HvXhci *x) {
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvXhci *x = d->opaque;
     if (bar != 0) return 0;
+    x->dg.reads++;
     uint64_t v = 0;
     if (xlog()) {
         static int n;
@@ -1366,12 +1371,15 @@ static void set64(uint64_t *f, uint64_t off_in_reg, uint64_t v, unsigned size) {
 static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size) {
     HvXhci *x = d->opaque;
     if (bar != 0) return;
+    x->dg.writes++;
     if (xlog() && off < DB) fprintf(stderr, "xhci: write +%llx = %llx (%u)\n", (unsigned long long)off, (unsigned long long)v, size);
     if (off >= OP && off < PORTREGS) {
         uint64_t r = off - OP;
         switch (r) {
         case 0x00:
+            x->dg.usbcmd++;
             if (v & 2) { /* HCRST */
+                x->dg.hcrst++;
                 reset(x);
                 port_connect(x);
                 x->usbsts |= 1;
@@ -1390,11 +1398,13 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             update_irq(x);
             break;
         case 0x04:
+            x->dg.usbsts++;
             x->usbsts &= ~((uint32_t)v & (1u << 2 | 1u << 3 | 1u << 4 | 1u << 10)); /* HSE, EINT, PCD, SRE: write 1 to clear */
             break;
         case 0x14: x->dnctrl = (uint32_t)v; break;
         case 0x18:
         case 0x1c: {
+            x->dg.crcr++;
             uint64_t crcr = 0;
             set64(&crcr, r - 0x18, v, size);
             if (r == 0x18 && size == 4) { /* low half: pointer low bits and RCS */
@@ -1413,12 +1423,16 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         case 0x38: x->config = (uint32_t)v; break;
         }
     } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
-        if ((off - PORTREGS) % 16 == 0) port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
+        if ((off - PORTREGS) % 16 == 0) {
+            x->dg.portsc++;
+            port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
+        }
     } else if (off >= RT + 0x20 && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         struct HvXhciIntr *it = &x->intr[(off - RT - 0x20) / 32];
         uint64_t r = (off - RT - 0x20) % 32;
         switch (r) {
         case 0x00:
+            x->dg.iman++;
             if (v & 1) it->iman &= ~1u; /* IP: write 1 to clear */
             it->iman = (it->iman & 1) | ((uint32_t)v & 2);
             update_irq(x);
@@ -1437,6 +1451,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             break;
         case 0x18:
         case 0x1c:
+            x->dg.erdp++;
             set64(&it->erdp, r - 0x18, v, size);
             if (r == 0x18 && (v & 8)) it->erdp &= ~8ull; /* EHB: write 1 to clear */
             break;
@@ -1444,6 +1459,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
     } else if (off >= DB && off < DB + 4u * (HV_XHCI_SLOTS + 1)) {
         int slot = (int)(off - DB) / 4;
         if (slot == 0) {
+            x->dg.db0++;
             x->cmd_running = 1;
             run_commands(x);
         } else if (slot <= HV_XHCI_SLOTS && x->slots[slot].dev >= 0) {
@@ -1868,6 +1884,37 @@ int hv_xhci_scroll_at(HvXhci *x, int px, int py, int dy) {
     return touchscreen;
 }
 
+static void xhci_diag(HvXhci *x) {
+    if (!x->m || !x->m->stats_interval) return;
+    uint64_t now = touchscreen_now();
+    uint64_t total = x->dg.reads + x->dg.writes + x->dg.cmds + x->dg.events + x->dg.port_events;
+    if (!x->dg_at_ns) {
+        x->dg_at_ns = now;
+        x->dg_last_total = total;
+        x->dg_last = x->dg;
+        return;
+    }
+    uint64_t every = (uint64_t)x->m->stats_interval * 1000000000ull;
+    if (every < 1000000000ull) every = 1000000000ull;
+    if (now - x->dg_at_ns < every) return;
+    double dt = (double)(now - x->dg_at_ns) / 1e9;
+    if (total != x->dg_last_total) {
+        fprintf(stderr, "hengevm: xhci diag/s: regs read %.0f write %.0f (crcr %.0f, hcrst %.0f, usbcmd %.0f, usbsts %.0f, portsc %.0f, iman %.0f, erdp %.0f, doorbell0 %.0f); "
+                        "commands %.0f (last type %u), events %.0f, port events %.0f; usbcmd %x usbsts %x portsc1 %x portsc3 %x\n",
+                (double)(x->dg.reads - x->dg_last.reads) / dt, (double)(x->dg.writes - x->dg_last.writes) / dt,
+                (double)(x->dg.crcr - x->dg_last.crcr) / dt, (double)(x->dg.hcrst - x->dg_last.hcrst) / dt,
+                (double)(x->dg.usbcmd - x->dg_last.usbcmd) / dt, (double)(x->dg.usbsts - x->dg_last.usbsts) / dt,
+                (double)(x->dg.portsc - x->dg_last.portsc) / dt, (double)(x->dg.iman - x->dg_last.iman) / dt,
+                (double)(x->dg.erdp - x->dg_last.erdp) / dt, (double)(x->dg.db0 - x->dg_last.db0) / dt,
+                (double)(x->dg.cmds - x->dg_last.cmds) / dt, x->dg_last_cmd,
+                (double)(x->dg.events - x->dg_last.events) / dt, (double)(x->dg.port_events - x->dg_last.port_events) / dt,
+                x->usbcmd, x->usbsts, x->portsc[0], x->portsc[2]);
+    }
+    x->dg_at_ns = now;
+    x->dg_last_total = total;
+    x->dg_last = x->dg;
+}
+
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
     int changed = 0;
@@ -1975,6 +2022,7 @@ void hv_xhci_poll(HvXhci *x) {
     }
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
+    xhci_diag(x);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {

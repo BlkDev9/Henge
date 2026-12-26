@@ -252,6 +252,7 @@ void hv_trans_cache_reset(HvTransCache *c) {
     c->content_size = 0;
     free(c->content_next);
     c->content_next = NULL;
+    c->index_next_size = 0;
     if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
     c->warm = 0;   /* an emptied arena is cold again: the next boot fills it */
     c->loaded_warm = 0;
@@ -366,6 +367,68 @@ struct tc_move {
     uint32_t off, idx;
 };
 
+/* A dropped plan's arena range, for freeing a turn-over's plans in coalesced runs (see
+   arena_give_ranges below). */
+struct tc_range {
+    uint32_t off, len;
+};
+
+static void map_give_range(HvTransCache *c, size_t unit, size_t units);
+static void arena_give_locked(HvTransCache *c, size_t off, size_t len);
+
+static int tc_range_cmp(const void *a, const void *b) {
+    const struct tc_range *x = a, *y = b;
+    if (x->off != y->off) return x->off < y->off ? -1 : 1;
+    return x->len < y->len ? -1 : x->len > y->len;
+}
+
+/* Sort by offset and merge adjacent/overlapping ranges, then give each run back in one pass. The
+   turn-over drops ranges of the arena in entry order, which after any hole reuse is scattered; the
+   per-plan bit clearing was the largest phase of a loaded cache's turn-over (2026-12-26 log: free
+   82-100 ms of 115-137 ms for 393K plans). Radix is two 16-bit passes over uint32 offsets rather
+   than qsort's comparisons; any allocation failure falls back to the per-range bit clear. */
+static void arena_give_ranges(HvTransCache *c, struct tc_range *r, size_t n) {
+    if (!c->free_map || !n) return;
+    if (n > 1) {
+        struct tc_range *tmp = malloc(n * sizeof *tmp);
+        uint32_t *counts = malloc(65536u * sizeof *counts);
+        if (tmp && counts) {
+            for (int pass = 0; pass < 2; pass++) {
+                int shift = pass * 16;
+                memset(counts, 0, 65536u * sizeof *counts);
+                for (size_t i = 0; i < n; i++) counts[(r[i].off >> shift) & 0xffffu]++;
+                uint32_t sum = 0;
+                for (uint32_t k = 0; k < 65536u; k++) {
+                    uint32_t kc = counts[k];
+                    counts[k] = sum;
+                    sum += kc;
+                }
+                for (size_t i = 0; i < n; i++) tmp[counts[(r[i].off >> shift) & 0xffffu]++] = r[i];
+                memcpy(r, tmp, n * sizeof *r);
+            }
+        } else {
+            qsort(r, n, sizeof *r, tc_range_cmp);
+        }
+        free(tmp);
+        free(counts);
+    }
+    size_t i = 0;
+    while (i < n) {
+        uint64_t end = (uint64_t)r[i].off + r[i].len;
+        size_t j = i + 1;
+        while (j < n && r[j].off <= end) {
+            uint64_t e2 = (uint64_t)r[j].off + r[j].len;
+            if (e2 > end) end = e2;
+            j++;
+        }
+        if ((r[i].off & 7u) == 0 && ((end - r[i].off) & 7u) == 0)
+            map_give_range(c, r[i].off / HV_TC_UNIT, (size_t)(end - r[i].off) / HV_TC_UNIT);
+        else
+            for (size_t k = i; k < j; k++) arena_give_locked(c, r[k].off, r[k].len);
+        i = j;
+    }
+}
+
 static int tc_move_cmp(const void *a, const void *b) {
     const struct tc_move *x = a, *y = b;
     if (x->off != y->off) return x->off < y->off ? -1 : 1;
@@ -383,18 +446,25 @@ static int tc_move_cmp(const void *a, const void *b) {
 
 /* Give `len` bytes at `off` back to the arena. Word at a time: a plan is a few units, so this is a
    couple of masks per plan rather than a bit per unit. */
-static void arena_give_locked(HvTransCache *c, size_t off, size_t len) {
-    if (!c->free_map || !len) return;
-    size_t units = align8(len) / HV_TC_UNIT;
-    size_t unit = off / HV_TC_UNIT;
+static void map_give_range(HvTransCache *c, size_t unit, size_t units) {
+    if (!c->free_map || !units) return;
     if (unit + units > c->map_units) return;   /* not this arena's bytes: nothing to give back */
-    size_t first = unit >> 6, last = (unit + units - 1) >> 6;
-    for (size_t w = first; w <= last; w++) {
-        size_t lo = w == first ? unit & 63 : 0;
-        size_t hi = w == last ? (unit + units - 1) & 63 : 63;
-        c->free_map[w] |= (~0ull << lo) & (~0ull >> (63 - hi));
+    size_t end = unit + units;
+    size_t first = unit >> 6, last = (end - 1) >> 6;
+    if (first == last) {
+        size_t lo = unit & 63, hi = (end - 1) & 63;
+        c->free_map[first] |= (~0ull << lo) & (~0ull >> (63 - hi));
+    } else {
+        c->free_map[first] |= ~0ull << (unit & 63);
+        for (size_t w = first + 1; w < last; w++) c->free_map[w] = ~0ull;
+        c->free_map[last] |= ~0ull >> (63 - ((end - 1) & 63));
     }
     c->free_units += units;
+}
+
+static void arena_give_locked(HvTransCache *c, size_t off, size_t len) {
+    if (!c->free_map || !len) return;
+    map_give_range(c, off / HV_TC_UNIT, align8(len) / HV_TC_UNIT);
 }
 
 /* Take `units` consecutive free units, from the cursor onwards and round the end of the map back to
@@ -509,8 +579,13 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     /* Only a full arena pays for half of it: a full entry table with room in the arena just frees
        entries, or every plan would turn over a 24 MB arena. */
     if (target && c->arena_capacity / 2 > target) target = c->arena_capacity / 2;
-    /* And entries go in a batch, for the same reason. Zero when the table has room. */
-    size_t need_entries = c->count < c->capacity ? 0 : c->count / 8 + 1;
+    /* And entries go in a batch, for the same reason. Zero when the table has room. A full table
+       drops a quarter, not an eighth: with the gate at 90% of the table, dropping only 1/8 leaves
+       the table at 87.5% -- only 2.5% above the gate -- so nearly every first-seen plan after a
+       turn-over is diverted to the spill or dropped while the arena still has hundreds of MB free
+       (the 2026-12-26 log dropped 2.2-3.7M plans with the arena at 72-79% of 1.5 GB). A quarter
+       leaves 25% of the table (and room for the arena's bytes) before the gate engages. */
+    size_t need_entries = c->count < c->capacity ? 0 : c->count / 4 + 1;
     /* Here with room to spare means the short scan found no run and the tail is spent: the window
        may simply have missed one, which the retry after this answers by looking over the whole map
        (add_plan_locked), before anything is asked to move. Dropping a batch rather than one plan
@@ -554,18 +629,23 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     }
     uint64_t t_ring = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     size_t k = 0;
+    struct tc_range *ranges = ndropped ? malloc(ndropped * sizeof *ranges) : NULL;
+    size_t nranges = 0;
     /* The entries move down; the plans do not. A dropped plan's bytes become a run of set bits
        (arena_give_locked) that the next plan of that size finds, and every survivor keeps the offset
        it was written at -- so this loop moves the surviving runs of the entry table with memmove and
        touches no plan at all. The used marks live in their own bitmap, cleared with one memset below,
-       so no surviving entry is read or written just to clear a byte in it. */
+       so no surviving entry is read or written just to clear a byte in it. The dropped ranges are
+       collected and freed in coalesced runs afterwards: clearing one run's bits word at a time is
+       faster than a per-plan miss into the free map in entry order. */
     for (size_t i = 0; i < c->count; ) {
         if (drop[i]) {
             const HvTransCacheEntry *x = &c->entries[i];
             c->evicted++;
             if (x->plan_len) {
                 size_t bytes = align8(x->plan_len);
-                arena_give_locked(c, x->plan_off, bytes);
+                if (ranges && nranges < ndropped) ranges[nranges++] = (struct tc_range){ (uint32_t)x->plan_off, (uint32_t)bytes };
+                else arena_give_locked(c, x->plan_off, bytes);
                 c->arena_live = c->arena_live > bytes ? c->arena_live - bytes : 0;
             }
             i++;
@@ -578,17 +658,13 @@ static int make_room_locked(HvTransCache *c, size_t need) {
         i = run;
     }
     c->count = k;
+    if (ranges) {
+        arena_give_ranges(c, ranges, nranges);
+        free(ranges);
+    }
     if (c->used_bits) memset(c->used_bits, 0, c->used_words * sizeof *c->used_bits);
     uint64_t t_free = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     free(drop);
-    free(c->index);
-    free(c->content);
-    free(c->content_next);
-    c->index = NULL;
-    c->content = NULL;
-    c->content_next = NULL;
-    c->index_size = 0;
-    c->content_size = 0;
     hv_trans_cache_index(c);
     uint64_t t_index = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     /* A turn-over is a quarter of the arena written back to the ring (unless HV_SPILL_DROPS asked for
@@ -603,10 +679,10 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     c->turn_over_ns += took;
     if (took > 100ull * 1000ull * 1000ull)
         fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, %zu to the ring, "
-                        "freed %.1f MB, holding %.1f MB of %zu free units, %zu entries; pick %llu ms, ring %llu ms, "
+                        "freed %.1f MB, holding %.1f MB of %zu free units, %zu/%zu entries; pick %llu ms, ring %llu ms, "
                         "free %llu ms, index %llu ms)\n",
                 (unsigned long long)(took / 1000000ull), ndropped, nspilled, (double)freed / (1024.0 * 1024.0),
-                (double)c->arena_live / (1024.0 * 1024.0), c->free_units, c->count,
+                (double)c->arena_live / (1024.0 * 1024.0), c->free_units, c->count, c->capacity,
                 (unsigned long long)((t_pick - t0) / 1000000ull), (unsigned long long)((t_ring - t_pick) / 1000000ull),
                 (unsigned long long)((t_free - t_ring) / 1000000ull), (unsigned long long)((t_index - t_free) / 1000000ull));
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
@@ -1255,9 +1331,18 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb) {
         uint64_t cap;
         if (cm) cap = (uint64_t)(atoi(cm) > 0 ? atoi(cm) : 0) << 20;
         else {
+            uint64_t ring_mb = len >> 20;
             uint64_t mb = len >> 21; /* half the ring in MB */
+            /* A larger arena needs cold plans too: with the gate at 90% and the table sized from
+               the arena, 256 MB was spent well before a 1.5 GB boot stopped translating and every
+               later first-seen plan was dropped (2026-12-26 log, spill 512 MB: 3.7M dropped). Scale
+               with the arena as well (a quarter of it), and with the ring when the ring is larger;
+               bounded 64..512 MB and never beyond a ring that itself holds at least 64 MB. */
+            uint64_t arena_mb = c->arena_capacity >> 20;
+            if (arena_mb / 4 > mb) mb = arena_mb / 4;
             if (mb < 64) mb = 64;
             if (mb > 512) mb = 512;
+            if (ring_mb >= 64 && mb > ring_mb) mb = ring_mb;
             cap = mb << 20;
         }
         c->spill_cold_cap = cap;
@@ -1304,40 +1389,67 @@ int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags
 
 int hv_trans_cache_index(HvTransCache *c) {
     if (!c) return -1;
-    free(c->index);
-    free(c->content);
-    free(c->content_next);
-    c->index = NULL;
-    c->content = NULL;
-    c->content_next = NULL;
-    c->index_size = 0;
-    c->content_size = 0;
-    if (c->count == 0) return 0;
+    if (c->count == 0) {
+        free(c->index);
+        free(c->content);
+        free(c->content_next);
+        c->index = NULL;
+        c->content = NULL;
+        c->content_next = NULL;
+        c->index_size = 0;
+        c->content_size = 0;
+        c->index_next_size = 0;
+        return 0;
+    }
     /* Sized for the whole entry table, not for the entries in it now: growing it again at every power
-       of two was another full rebuild under the cache's lock in the middle of a boot. */
+       of two was another full rebuild under the cache's lock in the middle of a boot. A turn-over
+       rebuilds at the same capacity, so its arrays are reused (cleared) rather than freed and faulted
+       in again: the 2026-12-26 log's index phase was 32-35 ms a turn-over with 2.75M entries. */
     size_t want = c->capacity > c->count ? c->capacity : c->count;
     size_t size = 16;
     while (size < want * 2) size *= 2;
-    uint32_t *table = calloc(size, sizeof *table);
-    uint32_t *ctable = calloc(size, sizeof *ctable);
-    uint32_t *next = calloc(want, sizeof *next);
-    if (!table || !ctable || !next) { free(table); free(ctable); free(next); return -1; }
+    if (c->index && c->index_size != size) {
+        free(c->index);
+        c->index = NULL;
+        c->index_size = 0;
+    }
+    if (c->content && c->content_size != size) {
+        free(c->content);
+        c->content = NULL;
+        c->content_size = 0;
+    }
+    if (c->content_next && c->index_next_size != want) {
+        free(c->content_next);
+        c->content_next = NULL;
+        c->index_next_size = 0;
+    }
+    if (c->index) memset(c->index, 0, size * sizeof *c->index);
+    else if ((c->index = calloc(size, sizeof *c->index)) != NULL) c->index_size = size;
+    if (c->content) memset(c->content, 0, size * sizeof *c->content);
+    else if ((c->content = calloc(size, sizeof *c->content)) != NULL) c->content_size = size;
+    if (c->content_next) memset(c->content_next, 0, want * sizeof *c->content_next);
+    else if ((c->content_next = calloc(want, sizeof *c->content_next)) != NULL) c->index_next_size = want;
+    if (!c->index || !c->content || !c->content_next) {
+        free(c->index);
+        free(c->content);
+        free(c->content_next);
+        c->index = NULL;
+        c->content = NULL;
+        c->content_next = NULL;
+        c->index_size = c->content_size = c->index_next_size = 0;
+        return -1;
+    }
     size_t mask = size - 1;
     for (size_t i = 0; i < c->count; i++) {
         const HvTransCacheEntry *e = &c->entries[i];
         size_t at = key_of(entry_iv(e), e->pa, e->flags) & mask;
-        while (table[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
-        table[at] = (uint32_t)i + 1u;
-        size_t cat = content_slot(ctable, size, c->entries, entry_iv(e), e->flags);
-        if (cat == (size_t)-1) { free(table); free(ctable); free(next); return -1; }
-        next[i] = ctable[cat];
-        ctable[cat] = (uint32_t)i + 1u;
+        while (c->index[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
+        c->index[at] = (uint32_t)i + 1u;
+        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->flags);
+        if (cat == (size_t)-1) return -1;
+        c->content_next[i] = c->content[cat];
+        c->content[cat] = (uint32_t)i + 1u;
     }
-    c->index = table;
-    c->content = ctable;
-    c->content_next = next;
-    c->index_size = size;
-    c->content_size = size;
     return 0;
 }
 
@@ -1847,6 +1959,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     c->content = n.content;
     c->content_size = n.content_size;
     c->content_next = n.content_next;
+    c->index_next_size = n.index_next_size;
     c->fingerprint = n.fingerprint;
     c->loaded_plans = n.count;
     c->loaded_bytes = n.arena_live;

@@ -160,6 +160,11 @@ static void param_line(void *ctx, uint32_t key, uint32_t type, const uint8_t *pa
         int64_t v = 0;
         for (int i = 0; i < 8; i++) v = v << 8 | (int64_t)(uint64_t)payload[i];
         fprintf(stderr, "vtdec:   %s =s64 %lld\n", k, (long long)v);
+    } else if ((type == VT_T_32P || type == VT_T_32S) && len == 8) {
+        /* a tile's pair: its source origin, its size, its output point (`,tco`, `,tcd`, `,opb`) */
+        uint32_t a = (uint32_t)payload[0] << 24 | (uint32_t)payload[1] << 16 | (uint32_t)payload[2] << 8 | payload[3];
+        uint32_t b = (uint32_t)payload[4] << 24 | (uint32_t)payload[5] << 16 | (uint32_t)payload[6] << 8 | payload[7];
+        fprintf(stderr, "vtdec:   %s %s %u, %u\n", k, t, a, b);
     } else
         fprintf(stderr, "vtdec:   %s %s %u bytes\n", k, t, len);
     if (len && (type == VT_T_FDS || type == VT_T_SBF || type == VT_T_PLS || type == VT_T_DAT ||
