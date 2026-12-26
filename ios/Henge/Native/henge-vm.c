@@ -618,6 +618,11 @@ int henge_vm_cpus_on(void) {
     pthread_rwlock_unlock(&api_lock);
     return n;
 }
+void henge_vm_note_stall(void) {
+    if (!lock_running()) return;
+    hv_vm_note_stall();
+    pthread_rwlock_unlock(&api_lock);
+}
 int henge_vm_guest_el0(void) {
     if (!lock_running()) return 0;
     int found = 0;

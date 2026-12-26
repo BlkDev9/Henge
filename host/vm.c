@@ -82,6 +82,49 @@ HvVmapple *hv_vm_board(void) { return &board; }
 HvCpu *hv_vm_cpu(int index) { return index >= 0 && index < ncpus ? &cpus[index] : NULL; }
 int hv_vm_ncpus(void) { return ncpus; }
 
+/* The boot veil's "the guest isn't starting": say what the CPUs are doing, once per boot.
+   A guest stalled before its secondary CPUs come on has its boot CPU in a WFE wait (a
+   ticket lock or a wait loop); the monitored word and the recent block PCs say where. */
+void hv_vm_note_stall(void) {
+    static int told;
+    if (told || !machine_created) return;
+    told = 1;
+    int on = 0;
+    for (int i = 0; i < m.ncpus; i++)
+        if (m.cpus[i] && !m.cpus[i]->off && !m.cpus[i]->halted) on++;
+    fprintf(stderr, "hengevm: stall: %d of %d CPUs on\n", on, m.ncpus);
+    for (int i = 0; i < m.ncpus; i++) {
+        HvCpu *c = m.cpus[i];
+        if (!c) continue;
+        HvPerCpu *p = c->pc_state;
+        fprintf(stderr, "  cpu %d: %s el%u pc %llx daif %llx halted %d in_wait %d irq %d excl %llx size %u val %llx x0 %llx x1 %llx\n",
+                i, c->off ? "off" : "on", c->el, (unsigned long long)c->pc, (unsigned long long)c->daif, c->halted,
+                p ? p->in_wait : -1, p ? p->irq_line : -1, (unsigned long long)c->excl_addr, c->excl_size,
+                (unsigned long long)c->excl_val[0], (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+        if (c->excl_addr != ~0ull && c->sctlr_el1 & 1) {
+            HvWalk w;
+            hv_mmu_walk(c, c->excl_addr, HV_ACC_READ, c->el, &w);
+            if (w.fsc) {
+                fprintf(stderr, "    monitored word at %llx: walk faulted (%x)\n", (unsigned long long)c->excl_addr, w.fsc);
+            } else {
+                HvRam *r = hv_ram_lookup(&m, w.pa);
+                uint64_t v = 0;
+                if (r && w.pa - r->pa + 8 <= r->size) memcpy(&v, r->host + (w.pa - r->pa), 8);
+                fprintf(stderr, "    monitored word at %llx (pa %llx) = %llx\n", (unsigned long long)c->excl_addr,
+                        (unsigned long long)w.pa, (unsigned long long)v);
+            }
+        }
+        if (p) {
+            fprintf(stderr, "    recent:");
+            for (int k = 0; k < 8 && k < (int)p->nrecent; k++) {
+                uint64_t e = p->recent[(p->nrecent - 1 - k) & 15];
+                fprintf(stderr, " %llx/el%llu", (unsigned long long)(e & ~1ull), (unsigned long long)(e & 1));
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
 /* arm64 boot_args: {u16 Revision, u16 Version, u64 virtBase, physBase, memSize,
    topOfKernelData, Video {baseAddr, display, rowBytes, width, height, depth}, ...}.
    Found by scanning page starts for one whose physBase is the RAM base. */

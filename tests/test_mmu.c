@@ -1423,12 +1423,12 @@ int main(void) {
 
         /* iBootStage2 replaces Stage1 at the same base and repeats the check somewhere in
            its own image: the page scanner patches the LSR/CBZ pair wherever it sits. */
-        static uint8_t stage2[0x8000];
-        memset(stage2, 0, sizeof stage2);
-        uint8_t *check = stage2 + 0x4000 + 0x124;
-        memcpy(check, sig, sizeof sig);
+        static const uint8_t sig2[8] = {0x08, 0xfc, 0x5f, 0xd3, 0xa8, 0x06, 0x00, 0xb4};
+        uint8_t *check = iboot + 0x4000 + 0x124;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memcpy(check, sig2, sizeof sig2);
         checks++;
-        if (hv_iboot_patch_low_ram_page(stage2, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 1)
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 1)
             printf("  FAIL iBootStage2 page patch did not match the check\n"), failures++;
         uint32_t got = 0;
         memcpy(&got, check + 4, sizeof got);
@@ -1436,11 +1436,19 @@ int main(void) {
         if (got != 0xd503201fu)
             printf("  FAIL iBootStage2 page patch left the branch as %08x\n", got), failures++;
         checks++;
-        if (hv_iboot_patch_low_ram_page(stage2, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
             printf("  FAIL iBootStage2 page patch matched twice\n"), failures++;
         checks++;
-        if (hv_iboot_patch_low_ram_page(stage2, 0xc0000000ull, 0x70000000ull, 0x70004000ull))
+        if (hv_iboot_patch_low_ram_page(iboot, 0xc0000000ull, 0x70000000ull, 0x70004000ull))
             printf("  FAIL iBootStage2 page patch touched a 3 GB guest\n"), failures++;
+        /* Sequoia's iBoot (iBoot-11881) boots at 2 GB already and is not patched. */
+        memcpy(iboot + 0x6c000 + 0x300, "iBoot-11881.140.96", 18);
+        memcpy(check, sig2, sizeof sig2);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBoot page patch touched Sequoia's iBoot\n"), failures++;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memcpy(check, sig2, sizeof sig2);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

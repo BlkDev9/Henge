@@ -1276,6 +1276,19 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
     return 0;
 }
 
+/* Whether the iBoot image at 0x7006c000 in guest RAM is macOS 27's (mBoot-20457): the one
+   whose stages carry the 2 GB usable-RAM assert. Sequoia's iBoot-11881 and the earlier
+   releases boot at 2 GB already and must not be patched. The build tag sits in the image's
+   first page; 27.3 moved the stage banners ("Microkernel iBootStage1 for vma2"), so it is
+   looked for in the image's first 4 KB rather than matched at one fixed offset. */
+static int iboot_is_macos27(const uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
+    const uint64_t linked = 0x7006c000ull, win = 0x1000;
+    if (!ram || ram_base != 0x70000000ull) return 0;
+    uint64_t off = linked - ram_base;
+    if (off + win > ram_size) return 0;
+    return memmem(ram + off, (size_t)win, "mBoot-20457.", 12) != NULL;
+}
+
 int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
     /* The image's linked base is 0x7006c000: the vector/BSS area below it is the
        firmware's own, and the file's offsets are from that base. The check reads
@@ -1285,10 +1298,11 @@ int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base) {
        function go on with the memory it has. */
     const uint64_t linked = 0x7006c000ull;
     if (!ram || ram_base != 0x70000000ull || ram_size >= 0x80a00000ull || ram_size < 0x7ae00ull) return 0;
-    if (memcmp(ram + (linked - ram_base) + 0x280, "iBootStage1 for vma2", 20) != 0) return 0;
+    if (!iboot_is_macos27(ram, ram_size, ram_base)) return 0;
+    uint8_t *img = ram + (linked - ram_base);
+    if (!memmem(img, 0x1000, "iBootStage1 for vma2", 20)) return 0;
     /* The check's bytes below are its signature; any mBoot-20457 build whose check still sits there is patched. */
-    if (memcmp(ram + (linked - ram_base) + 0x300, "mBoot-20457.", 12) != 0) return 0;
-    uint8_t *at = ram + (linked - ram_base) + 0xedbc;
+    uint8_t *at = img + 0xedbc;
     static const uint8_t expect[8] = { 0x08, 0xfc, 0x5f, 0xd3, /* lsr x8, x0, #31 */
                                        0xa8, 0x06, 0x00, 0xb4 }; /* cbz x8, panic 497 */
     if (memcmp(at, expect, sizeof expect) != 0) return 0;
@@ -1303,9 +1317,11 @@ int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_ba
        check was patched). Its check may sit anywhere in its image, so the pair is matched
        wherever the low-VA EL1 page about to be translated has it: `lsr x8, x0, #31` and the
        `cbz x8, ...` (or w8) after it. The page is patched in place before its block is
-       translated, so the translation sees the NOP. */
+       translated, so the translation sees the NOP. Only mBoot-20457 iBoot is matched: an
+       earlier release's iBoot (Sequoia's iBoot-11881) boots at 2 GB without the patch. */
     if (!ram || ram_base != 0x70000000ull || ram_size >= 0x80a00000ull) return 0;
     if ((page_pa & 0x3fffull) || page_pa < ram_base || page_pa + 0x4000 > ram_base + ram_size) return 0;
+    if (!iboot_is_macos27(ram, ram_size, ram_base)) return 0;
     uint8_t *page = ram + (page_pa - ram_base);
     int patched = 0;
     for (size_t i = 0; i + 8 <= 0x4000; i += 4) {

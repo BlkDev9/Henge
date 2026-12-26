@@ -599,13 +599,14 @@ HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
    (iBoot Panic b52410ccdddf740:497): its image sits at 0x7006c000 in the RAM at ram_base
    (0x70000000); when ram_size is under the 2 GB + 10 MB the check demands, the conditional
    branch at 0x7007adc0 is replaced with a NOP. Returns 1 when it patched, 0 when the image
-   is not the one this knows. */
+   is not the one this knows (only mBoot-20457 is matched; earlier releases' iBoot is left
+   alone). */
 int hv_iboot_stage1_patch(uint8_t *ram, uint64_t ram_size, uint64_t ram_base);
 /* Both macOS 27 iBoot stages (Stage1 and the Stage2 it loads over itself at the same base)
    assert usable RAM is at least 2 GB with `lsr x8, x0, #31 ; cbz x8, <panic>`. Patch that
    pair anywhere in the 16 KB firmware page at page_pa (the page being translated), so a
-   Stage2 whose check Stage1's patch never reached passes at 2 GB too. Returns how many
-   checks were patched. */
+   Stage2 whose check Stage1's patch never reached passes at 2 GB too. Only mBoot-20457
+   iBoot images are patched. Returns how many checks were patched. */
 int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, uint64_t page_pa);
 /* Diagnostics: the block whose code starts at or before host address pc (nearest), or NULL. */
 HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc);

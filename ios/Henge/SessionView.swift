@@ -801,6 +801,7 @@ struct SessionView: View {
                 if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 5 {
                     bootFailed = true
                     HengeLog.log("session", "only \(on) of \(expected) CPUs on for 5 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
+                    henge_vm_note_stall()
                 }
             } else {
                 shortSince = nil

@@ -927,6 +927,8 @@ static void retire_key(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint3
    is the block at 0x7007adbc, translated once by the boot CPU. iBootStage2 replaces it
    at the same base and repeats the check; its copy is not at the same address, so any
    page of an iBoot stage executing at EL1 low VA is scanned for the instruction pair.
+   Only mBoot-20457 iBoot images are matched (iboot_is_macos27 in core/machine.c), so
+   earlier releases' iBoot, which boots at 2 GB without the patch, is left alone.
    Patch the branch in guest RAM before its block is looked up so the translation sees
    the patched bytes. HV_IBOOT_PATCH=0 turns it off. */
 static void iboot_maybe_patch(HvCpu *cpu, uint64_t va, uint64_t pa) {

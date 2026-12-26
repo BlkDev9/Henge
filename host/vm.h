@@ -75,6 +75,10 @@ uint64_t hv_vm_gpu_frames(void);
 uint64_t hv_vm_display_swaps(void);
 uint64_t hv_vm_display_refreshes(void);
 int hv_vm_ncpus(void);
+/* Once per boot, when the app judges the guest isn't starting: print what each CPU is
+   doing -- PC, EL, DAIF, the monitored exclusive address and the word there, and the
+   last blocks the dispatcher entered -- so a stalled boot names its lock or loop. */
+void hv_vm_note_stall(void);
 
 /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
    the Apple logo and progress bar while booting or installing, before a GPU
