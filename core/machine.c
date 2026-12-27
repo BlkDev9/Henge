@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "amx.h"
+#include "anchor.h"
 #include "mmu.h"
 #include "proc_scan.h"
 #include "sysreg.h"
@@ -33,10 +34,15 @@ static int init_rest(HvMachine *m);
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
+    /* HV_ANCHORS (user mappings' translation anchors) and HV_PRECACHE (a page's other block
+       starts recorded as it is first translated) are on by default: they change what the cache
+       holds, not what any emitter writes, so they are runtime policy, not emitter shape. */
+    if (!getenv("HV_ANCHORS")) hv_knob[HV_K_ANCHORS] = 1;
+    if (!getenv("HV_PRECACHE")) hv_knob[HV_K_PRECACHE] = 1;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -544,6 +550,7 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
 static int init_rest(HvMachine *m) {
     hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
     qos_init(m);
+    hv_anchor_init(m); /* user mappings' translation anchors (core/anchor.c) */
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;

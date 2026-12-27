@@ -429,6 +429,20 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
+/* User mappings' translation anchors (core/anchor.c): the base of a user mapping's contiguous run
+   this boot, grown only by descents that reached it. Constants here, functions in anchor.h, so
+   HvMachine can hold the registry without a cycle. */
+#define HV_MAP_ANCHORS 24              /* mappings this boot has anchored */
+#define HV_NO_ANCHORS 8                /* runs a descent gave up on */
+#define HV_ANCHOR_WALK_STEPS 65536     /* a descent's cap: 1 GiB of 16 KB pages, 8 GB of 8 MB blocks */
+#define HV_ANCHOR_SPAN_MAX (2ull << 30) /* how far above its base a block may sit and still be anchored */
+typedef struct HvMapAnchor {
+    uint64_t base, span;               /* the confirmed extent [base, base + span) */
+} HvMapAnchor;
+typedef struct HvNoAnchor {
+    uint64_t base, span;               /* a run walked without finding an end or the shared cache's magic */
+} HvNoAnchor;
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -478,6 +492,16 @@ typedef struct HvMachine {
                                     translation cache records plans under it and replays other boots' plans rebased
                                     by the difference (core/trans_cache.h). */
     uint32_t compat_proc_comm;   /* proc's command_t offset, found in the guest, 0 until a routed caller */
+
+    /* User mappings' translation anchors (core/anchor.h): the base of each user mapping's
+       contiguous run this boot, written once under anchor_mu before nmap_anchors names it, and
+       read without it on the record and lookup paths. A block is anchored when its VA falls in
+       one extent; plans recorded under it replay at another boot's (or process's) addresses. */
+    pthread_mutex_t anchor_mu;
+    HvMapAnchor map_anchors[HV_MAP_ANCHORS];
+    uint32_t nmap_anchors;
+    HvNoAnchor no_anchors[HV_NO_ANCHORS];   /* runs the descent gave up on: blocks there record raw */
+    uint32_t nno_anchors, no_anchor_next;
 
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
@@ -765,7 +789,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_ANCHORS, HV_K_PRECACHE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

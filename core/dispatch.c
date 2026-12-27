@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "exception.h"
+#include "anchor.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -1008,6 +1009,11 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         return NULL;
 
     if (m->flush_pending) goto flush_unlocked;
+    /* This mapping's translation anchor (core/anchor.c), for user blocks: discovered once per run
+       (the registry answers after), so the plan this translation records -- and the replay lookup
+       below -- are keyed by the mapping-relative address that survives a boot and a process. */
+    int user_block = !(flags & HV_BLOCK_EL1);
+    if (user_block && !once) (void)hv_anchor_for_block(cpu, va, 1);
     /* Writes to this page must take the slow path from now on so we notice them:
        before its code is read (so a write after that, or the IC IVAU after it,
        invalidates what we make), and without the lock (it may scan every CPU's
@@ -1015,7 +1021,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     /* HV_SMC_FINE: counted as translating this page before its code is read, until the block's part of the page is
        noted (hv_code_written: a write that finds neither drops nothing). */
     __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+    int new_code_page = !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED);
+    if (new_code_page) {
         __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
         m->stats.code_protects++;
         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
@@ -1145,6 +1152,18 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     hv_tr_unlock(m);
+    /* The page pre-decode pass (core/translate.c): once, when this translation made the page
+       carry code, record the page's other plausible block starts as plans, so a return, an
+       indirect branch or another process's call into the same code is answered from the cache
+       instead of decoded. Runs on this CPU's thread after publish: it takes the cache's own
+       lock, and no locks above are held here. */
+    if (new_code_page && user_block && !once && m->trans_cache.recording) {
+        uint64_t pgmask = (1ull << HV_TLB_PAGE_BITS) - 1;
+        uint64_t page_va = va & ~pgmask;
+        hv_translate_precache_page(cpu, page_va, pa - (va & pgmask), flags,
+                                   __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE),
+                                   (void *)((char *)code - (va & pgmask)), va);
+    }
     if (m->stats_interval) {
         /* The two 2 MB seen bitmaps and the cold-cache bitmap are diagnostics: updated after the lock
            so their misses do not hold publishing for another CPU. The marks are atomic because

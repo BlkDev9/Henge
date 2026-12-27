@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #include "chain_layout.h"
+#include "anchor.h"
 #include "classify.h"
 #include "gic_layout.h"
 #include "memop.h"
@@ -3142,7 +3143,10 @@ static void record_plan(HvMachine *m, HvBlock *b) {
                            .rel = e->rel, .site = e->site };
     HvTransCacheEntry entry = { .va = b->va, .pa = b->pa, .flags = b->flags, .ninsns = b->ninsns,
                                 .hash = hv_trans_cache_hash(guest, (size_t)b->ninsns * 4),
-                                .anchor = hv_trans_cache_entry_anchor(m->text_anchor, b->va) };
+                                /* The text anchor for the kernel image's blocks, a user mapping's own
+                                   base for an anchored EL0 one (core/anchor.c), 0 for the rest --
+                                   what the lookup's invariant is, and what a replay slides the plan by. */
+                                .anchor = hv_map_anchor_lookup(m, b->va, !(b->flags & HV_BLOCK_EL1)) };
     if (spill_only) hv_trans_cache_spill_put(c, &entry, &p);
     else hv_trans_cache_add_plan(c, &entry, &p);
 }
@@ -3282,6 +3286,90 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     return 0;
 }
+
+/* -- The page pre-decode pass. A block's own plan answers only the entry point it was made from;
+   every other way into the same code -- a return, an indirect branch, a call from elsewhere --
+   starts a block at another address, which is what the desktop spends its translation on (the
+   2026-12-27 log: 25-95K blocks/s during desktop use, the code cache ring turning over every
+   few tens of seconds). Those starts are predictable: a return lands after a call, an indirect
+   branch leaves after itself, a direct branch targets one place. So when a user page is first
+   translated, decode its other plausible starts and record their plans without placing them, so
+   the block is answered from the cache when it is really wanted -- this boot (a return after the
+   ring took its block back) and, for a mapping that has an anchor, the next boot and the next
+   process too.
+
+   The recording goes through the ordinary gate (record_plan): the arena is not filled with
+   predictions, because each key is marked seen once first (hv_trans_cache_hot) -- the gate takes
+   the plan while the arena is below its warm threshold, and past it only when the block really
+   executes (the mark's second sighting). Runs once per page: the caller passes it only when it
+   had just marked the page as carrying code. Nothing is placed, so no JIT region, no exits and
+   no chains: the slots the emitter took for the plans' exits go straight back. */
+void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags,
+                                uint64_t gen, void *host, uint64_t skip_va) {
+    HvMachine *m = cpu->m;
+    HvTransCache *c = &m->trans_cache;
+    if (!host || !hv_knob[HV_K_PRECACHE] || !c->recording || !c->arena || !c->entries) return;
+    HvRam *ram = hv_ram_lookup(m, page_pa);
+    if (!ram || page_pa - ram->pa + (1ull << HV_TLB_PAGE_BITS) > ram->size) return;
+    uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    /* Candidates: the page's own start, every in-page branch target, and the word after every
+       call and indirect branch. The scan is the guest's own words, as the fetch read them. */
+    uint32_t cands[64];
+    uint32_t ncands = 0;
+    cands[ncands++] = 0;
+    const uint32_t *w = host;
+    enum { PAGE_INSNS = 1u << (HV_TLB_PAGE_BITS - 2) };   /* a 16 KB page is 4096 words */
+    for (uint32_t i = 0; i < PAGE_INSNS && ncands < 64; i++) {
+        uint32_t a = w[i];
+        uint32_t t = ~0u;
+        if ((a & 0x7c000000u) == 0x14000000u) {                      /* B / BL */
+            int64_t imm = ((int64_t)(a & 0x3ffffffu) << 38) >> 36;    /* sign-extend 26, *4 */
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i && ncands < 64)
+                cands[ncands++] = (uint32_t)to;
+            t = i + 1;                                               /* after BL: the return site */
+        } else if ((a & 0xff000010u) == 0x54000000u || (a & 0x7e000000u) == 0x34000000u) {
+            int64_t imm = ((int64_t)((a >> 5) & 0x7ffffu) << 45) >> 43; /* sign-extend 19, *4 */
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i)
+                if (ncands < 63) cands[ncands++] = (uint32_t)to;
+        } else if ((a & 0x7e000000u) == 0x36000000u) {               /* TBZ / TBNZ */
+            int64_t imm = ((int64_t)((a >> 5) & 0x3fffu) << 50) >> 48; /* sign-extend 14, *4 */
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i && ncands < 64)
+                cands[ncands++] = (uint32_t)to;
+        } else if ((a & 0xfffffc1fu) == 0xd61f0000u || (a & 0xfffffc1fu) == 0xd63f0000u ||
+                   (a & 0xfffffc1fu) == 0xd65f0000u) {               /* BR / BLR / RET */
+            t = i + 1;
+        }
+        if (t < PAGE_INSNS && ncands < 64) cands[ncands++] = t;
+    }
+    uint64_t anchor = hv_map_anchor_lookup(m, page_va, 1);
+    if (!anchor) return;   /* an unanchored mapping's page: its starts replay within this boot only;
+                              the volume is not worth the arena on a guess the anchor cannot carry */
+    for (uint32_t k = 0; k < ncands; k++) {
+        uint32_t i = cands[k];
+        uint64_t va = page_va + 4ull * i;
+        if (va == skip_va) continue;   /* the block that brought us here: its plan was just recorded */
+        uint32_t avail = PAGE_INSNS - i;
+        HvBlock nb = { .va = va, .pa = page_pa + 4ull * i, .flags = flags, .gen = gen, .ram = ram,
+                       .maker = (uint8_t)(cpu->index + 1),
+                       .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) };
+        /* The same guard a translation runs under: a write landing while the plan is being
+           recorded drops the page's blocks and the plan's hash then refuses it. */
+        __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+        if (hv_trans_cache_find_key(c, nb.va, nb.pa, nb.flags, anchor, NULL) < 0 &&
+            hv_translate_emit(m, &nb, w + i, avail) == 0) {
+            /* Mark the key as seen once: the gate takes the plan now if the arena is below its
+               warm threshold, and takes it even past the threshold when the block really runs. */
+            hv_trans_cache_hot(c, nb.va, nb.pa, nb.flags);
+            record_plan(m, &nb);
+        }
+        hv_translate_discard_slots(m);   /* the exits' slots go back: nothing was placed */
+        __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+    }
+}
+
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }
 
@@ -3491,11 +3579,15 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
 
 static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
-    /* The slide a plan's guest addresses are read under: the difference between this boot's text
-       anchor and the one the plan was recorded under. Zero means the plan is in this boot's space
-       already (recorded here, or recorded under no anchor, or outside the image). */
-    #define PLAN_SLIDE(anchor_file) ((c)->anchor && (anchor_file) ? (c)->anchor - (anchor_file) : 0)
-    int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
+    /* The anchor the block is looked up under, and the slide a plan from another boot's (or
+       another process's) placement moves by: the difference between this boot's anchor for the
+       mapping and the one the plan was recorded under. The kernel image's text anchor answers
+       its blocks; a user mapping's own base answers its (core/anchor.c). Zero means the plan is
+       in this boot's space already (recorded here, or recorded under no anchor, or outside the
+       image), and the raw space is the only one asked. */
+    uint64_t anchor = hv_map_anchor_lookup(m, b->va, !(b->flags & HV_BLOCK_EL1));
+    #define PLAN_SLIDE(anchor_file) ((anchor) && (anchor_file) ? (anchor) - (anchor_file) : 0)
+    int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags, anchor, NULL);
     if (idx >= 0) {
         m->stats.replay_key_hits++;
         const HvTransCacheEntry *entry = &c->entries[idx];
@@ -3516,7 +3608,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
        so it still applies with its RAM pointers moved to the new page (use_plan). */
     {
         uint32_t ninsns = 0;
-        int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns);
+        int cidx = hv_trans_cache_find_content(c, b->va, b->flags, code, avail, &ninsns, anchor, NULL);
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
@@ -3539,7 +3631,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         HvTransCachePlan p;
         HvTransCacheEntry rec;
         uint32_t ninsns = 0;
-        if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec) == 0 &&
+        if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec, anchor) == 0 &&
             use_plan(m, b, &p, ninsns, b->pa, PLAN_SLIDE(rec.anchor)) == 0) {
             /* The record's own entry is the key the arena has to answer under, and its hash is of the
                same bytes: a promotion that cannot go in (already there, no room) costs nothing. */
@@ -3553,7 +3645,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         uint64_t spa = 0;
         /* The locked form here would take c->lock again under hv_translate_replay's own hold:
            the first block of a boot with a spill file never came back from it. */
-        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec) == 0 &&
+        if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec, anchor) == 0 &&
             use_plan(m, b, &p, ninsns, spa, PLAN_SLIDE(rec.anchor)) == 0) {
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;

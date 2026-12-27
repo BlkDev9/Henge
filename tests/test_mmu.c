@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "machine.h"
+#include "anchor.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -600,6 +601,68 @@ int main(void) {
         hv_ijc_drop_asid(&cpu, 0x31);
         checks++;
         if (cpu.ret_salt[0] == sp || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+    }
+
+    /* A user mapping's translation anchor: the descent from a block's page finds the bottom of
+       the contiguous readable run it executes in (an image's text sits on its PAGEZERO hole, so
+       the run's base is the text's first page), the registry answers for the whole extent
+       afterwards, and a run the descent cannot finish is remembered so it is not walked for
+       again. The kernel rule still answers kernel blocks. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 16 | 2u << 14 | 5ull << 32;      /* T0SZ 16, TG0 16K, IPS 48 bits */
+        cpu.sctlr_el1 |= 1;
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x40ull << 48;
+        hv_ijc_switch(&cpu);
+        /* Two runs: one with a hole below (an image's text on its PAGEZERO), one mapped
+           contiguously below itself further than the descent's step cap (the descent gives up,
+           remembers the range, and a later block there does not walk again). */
+        const uint64_t image_text = 0x0000001000000000ull;
+        const uint64_t deep_top = 0x000000100000000ull;   /* 256 MB, mapped 24 pages below itself */
+        setenv("HV_ANCHOR_WALK_STEPS", "8", 1);           /* the cap the descent reads on its first use */
+        uint64_t pa = 0xA0000000ull;
+        map(r, 14, 48, image_text, 3, pa | PAGE | AF | AP(1), 0);
+        map(r, 14, 48, image_text + (1ull << 14), 3, (pa + 0x4000) | PAGE | AF | AP(1), 0);
+        for (int i = 0; i < 24; i++)
+            map(r, 14, 48, deep_top - (uint64_t)i * (1ull << 14), 3,
+                (pa + 0x80000 + (uint64_t)i * 0x4000) | PAGE | AF | AP(1), 0);
+        /* A block at the image's text: the descent stops at the hole below it. */
+        uint64_t a1 = hv_anchor_for_block(&cpu, image_text, 1);
+        checks++;
+        if (a1 != image_text) printf("  FAIL anchor: image anchor %llx, expected %llx\n",
+                                     (unsigned long long)a1, (unsigned long long)image_text), failures++;
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text + 0x4000, 1) != 0)
+            printf("  FAIL anchor: the extent covered a page no descent had confirmed\n"), failures++;
+        /* A block there walks down to the known base, and the extent grows over what it walked. */
+        checks++;
+        if (hv_anchor_for_block(&cpu, image_text + 0x4000, 1) != a1)
+            printf("  FAIL anchor: a block beside the extent did not find the same base\n"), failures++;
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text + 0x4000, 1) != a1)
+            printf("  FAIL anchor: the extent did not grow over the block's page\n"), failures++;
+        /* The long run: the descent walks past its cap and publishes a no-anchor range. */
+        checks++;
+        if (hv_anchor_for_block(&cpu, deep_top, 1) != 0)
+            printf("  FAIL anchor: a run past the descent's cap got an anchor\n"), failures++;
+        checks++;
+        if (hv_anchor_for_block(&cpu, deep_top - 4 * (1ull << 14), 1) != 0)
+            printf("  FAIL anchor: the capped run was walked for again\n"), failures++;
+        unsetenv("HV_ANCHOR_WALK_STEPS");
+        /* Kernel blocks keep the text anchor's rule, whatever their mapping; an EL1 block at a
+           user VA is never anchored to a user mapping's extent. */
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text, 0) != 0)
+            printf("  FAIL anchor: an EL1 block took a user mapping's extent\n"), failures++;
+        m.text_anchor = 0xfffffe0000000000ull;
+        checks++;
+        if (hv_anchor_for_block(&cpu, 0xfffffe0001000000ull, 0) != m.text_anchor)
+            printf("  FAIL anchor: a kernel block lost the text anchor\n"), failures++;
+        checks++;
+        if (hv_anchor_for_block(&cpu, image_text, 1) != a1)
+            printf("  FAIL anchor: the kernel anchor shadowed a user mapping\n"), failures++;
+        m.text_anchor = 0;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list

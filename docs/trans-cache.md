@@ -147,6 +147,27 @@ change in every indirect branch and xjump) and the compact plan records -- a 16-
 old offsets; an older
 file holds the larger or helper-calling words and is made again.
 
+## The anchors a plan is recorded under
+
+A plan's entry carries the anchor its addresses were read under. The kernel image's blocks carry the
+boot's text anchor (the verified vmm-present handler): the image slides as one piece every boot, and
+`VA less the anchor` is the invariant both boots compute for the same block, so another boot's plan is
+placed at this boot's addresses, moved by the difference. Everything else used to be recorded raw, by
+its VA -- which is why a warm file answered a boot's desktop hardly at all: the dyld shared cache
+slides per boot, an app's binary per process, and 35-65% of a desktop boot's translations were fresh
+decodes of code the last boot had already translated.
+
+User mappings are anchored now too (`core/anchor.c`). A block's anchor is the base of the contiguous
+mapped, readable run its page sits in, found by walking the guest's page tables down from the block's
+page until the run ends (a hole -- an image's PAGEZERO -- or an unreadable page) or the dyld shared
+cache header's magic shows. The same build lays the same mappings out the same way every boot, so the
+invariant holds for them as it does for the kernel's, and it holds across processes too: two processes
+map the same binary at different slides, and both compute the same `VA less the base`. Discovery runs
+once per run per boot, on the translating CPU's thread (one `user mapping anchored at` line per
+mapping); a descent that runs out of steps publishes the range it walked as one without an anchor, so
+a mapping whose base is far above the block costs one bounded walk and nothing after. `HV_ANCHORS=0`
+records user blocks by their raw VA again.
+
 ## When it is used
 
 On a miss in `lookup()`, before translating: a matching plan is placed instead. Nothing is placed

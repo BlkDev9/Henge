@@ -76,7 +76,8 @@ struct HvTransSpill {
 static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len);
 static void spill_sync(HvTransCache *c);
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out, uint64_t *found_pa,
+                      const uint32_t *code, uint32_t avail, int any_pa, uint64_t anchor,
+                      HvTransCachePlan *out, uint64_t *found_pa,
                       HvTransCacheEntry *found);
 
 static void put_u16(unsigned char *p, uint16_t v) {
@@ -831,7 +832,7 @@ int hv_trans_cache_promote_locked(HvTransCache *c, const HvTransCacheEntry *x, c
        or a fresh translation recorded it): nothing to do, and a second copy would be a second hit. */
     /* The record's VA is in the boot that appended it; the arena answers in this boot's space. */
     uint64_t qva = x->anchor && c->anchor ? x->va + (c->anchor - x->anchor) : x->va;
-    if (hv_trans_cache_find_key(c, qva, x->pa, x->flags) >= 0) return -1;
+    if (hv_trans_cache_find_key(c, qva, x->pa, x->flags, c->anchor, NULL) >= 0) return -1;
     if (add_plan_locked(c, x, p, 1) != 0) return -1;
     __atomic_add_fetch(&c->promoted, 1, __ATOMIC_RELAXED);
     return 0;
@@ -914,7 +915,8 @@ uint64_t hv_trans_cache_entry_anchor(uint64_t anchor, uint64_t va) {
     return d < HV_TRANS_SLIDE_WINDOW ? anchor : 0;
 }
 
-int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
+int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
+                            uint64_t anchor, uint64_t *matched) {
     if (!c || !c->entries) return -1;
     if (c->index && c->index_size) {
         size_t mask = c->index_size - 1;
@@ -923,10 +925,12 @@ int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uin
            other space's entries interleave with this one's and are stepped past. Several entries
            can hold one key (a plan recorded again for the same bytes, as a one-shot plain
            translation does over a grouped plan): the newest -- the largest entry number, entries
-           being appended in time order -- is the one a replay must take. */
+           being appended in time order -- is the one a replay must take. The invariant space's
+           probe anchor is the caller's: the kernel image's text anchor, or a user mapping's own
+           base for this boot (core/anchor.c), whichever holds va. */
         for (int space = 0; space < 2; space++) {
-            if (space && !c->anchor) return -1;
-            uint64_t qva = space ? va - c->anchor : va;
+            if (space && !anchor) return -1;
+            uint64_t qva = space ? va - anchor : va;
             int best = -1;
             for (size_t probe = 0; probe <= mask; probe++) {
                 uint32_t slot = c->index[(key_of(qva, pa, flags) + probe) & mask];
@@ -935,20 +939,27 @@ int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uin
                 if ((space ? e->anchor != 0 : e->anchor == 0) && e->pa == pa && e->flags == flags &&
                     entry_iv(e) == qva && (int)(slot - 1) > best) best = (int)(slot - 1);
             }
-            if (best >= 0) return best;
+            if (best >= 0) {
+                if (matched) *matched = space ? anchor : 0;
+                return best;
+            }
         }
         return -1;
     }
     for (size_t i = c->count; i-- > 0;) {
         const HvTransCacheEntry *e = &c->entries[i];
         if (e->pa != pa || e->flags != flags) continue;
-        if (e->anchor ? (c->anchor && entry_iv(e) == va - c->anchor) : e->va == va) return (int)i;
+        if (e->anchor ? (anchor && entry_iv(e) == va - anchor) : e->va == va) {
+            if (matched) *matched = e->anchor ? anchor : 0;
+            return (int)i;
+        }
     }
     return -1;
 }
 
-int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash) {
-    int i = hv_trans_cache_find_key(c, va, pa, flags);
+int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                        uint64_t anchor) {
+    int i = hv_trans_cache_find_key(c, va, pa, flags, anchor, NULL);
     if (i < 0 || c->entries[i].hash != hash) return -1;
     return i;
 }
@@ -1194,7 +1205,8 @@ int hv_trans_cache_spill_put(HvTransCache *c, const HvTransCacheEntry *e, const 
    its key, its length and the hash of the bytes it was made from -- which is what promoting it into
    the arena needs, since the arena has to be able to answer the next lookup for the same block. */
 static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                      const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out, uint64_t *found_pa,
+                      const uint32_t *code, uint32_t avail, int any_pa, uint64_t anchor,
+                      HvTransCachePlan *out, uint64_t *found_pa,
                       HvTransCacheEntry *found) {
     struct HvTransSpill *s = c->spill;
     if (!s || !out) return -1;
@@ -1202,10 +1214,11 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
     uint64_t mask = s->slots - 1;
     /* Two spaces, as the arena's index: a record appended under this boot's anchor (or with none)
        by its own VA, one from an earlier boot by the invariant. The ring keeps records of several
-       boots at once, so both are probed. */
+       boots at once, so both are probed. The invariant space's probe anchor is the caller's, as
+       the arena's index takes it (the kernel image's text anchor, or a user mapping's base). */
     for (int space = 0; space < 2; space++) {
-        if (space && !c->anchor) break;
-        uint64_t qva = space ? va - c->anchor : va;
+        if (space && !anchor) break;
+        uint64_t qva = space ? va - anchor : va;
         uint64_t key = key_of(qva, 0, flags);
         uint32_t k32 = (uint32_t)(key ^ (key >> 32));
         for (int probe = 0; probe < SPILL_PROBES; probe++) {
@@ -1223,7 +1236,7 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
             /* A record from an earlier boot's anchor is answered here: the key probe is in the
                invariant, so the record's VA less its own anchor is what this boot asks for at its
                addresses, and placement moves the plan by the slide (core/translate.c use_plan). */
-            if (rec_anchor ? !(c->anchor && get_u64(r + 16) - rec_anchor == qva) : get_u64(r + 16) != va) continue;
+            if (rec_anchor ? !(anchor && get_u64(r + 16) - rec_anchor == qva) : get_u64(r + 16) != va) continue;
             if (get_u32(r + 8) != flags) continue;
             if (!any_pa && get_u64(r + 24) != pa) continue;
             /* The record's own sum: one whose header's page and blob's pages do not both belong to it is refused
@@ -1252,9 +1265,9 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
 
 int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns,
-                                HvTransCacheEntry *found) {
+                                HvTransCacheEntry *found, uint64_t anchor) {
     if (!c || !c->spill) return -1;
-    int n = spill_find(c, va, pa, flags, hash, code, avail, 0, out, NULL, found);
+    int n = spill_find(c, va, pa, flags, hash, code, avail, 0, anchor, out, NULL, found);
     if (n < 0) return -1;
     if (ninsns) *ninsns = (uint32_t)n;
     return 0;
@@ -1268,9 +1281,9 @@ int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint3
 int hv_trans_cache_spill_replay_content_locked(HvTransCache *c, uint64_t va, uint32_t flags,
                                                const uint32_t *code, uint32_t avail,
                                                HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa,
-                                               HvTransCacheEntry *found) {
+                                               HvTransCacheEntry *found, uint64_t anchor) {
     if (!c || !c->spill || !code || avail == 0) return -1;
-    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, out, pa, found);
+    int n = spill_find(c, va, 0, flags, 0, code, avail, 1, anchor, out, pa, found);
     if (n < 0) return -1;
     if (ninsns) *ninsns = (uint32_t)n;
     return 0;
@@ -1278,19 +1291,20 @@ int hv_trans_cache_spill_replay_content_locked(HvTransCache *c, uint64_t va, uin
 
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
-                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa) {
+                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa,
+                                        uint64_t anchor) {
     if (!c || !c->spill || !code || avail == 0) return -1;
     pthread_mutex_lock(&c->lock);
-    int rc = hv_trans_cache_spill_replay_content_locked(c, va, flags, code, avail, out, ninsns, pa, NULL);
+    int rc = hv_trans_cache_spill_replay_content_locked(c, va, flags, code, avail, out, ninsns, pa, NULL, anchor);
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
 
 int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out) {
+                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint64_t anchor) {
     if (!c || !c->spill) return -1;
     pthread_mutex_lock(&c->lock);
-    int rc = hv_trans_cache_spill_replay(c, va, pa, flags, hash, code, avail, out, NULL, NULL);
+    int rc = hv_trans_cache_spill_replay(c, va, pa, flags, hash, code, avail, out, NULL, NULL, anchor);
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
@@ -1496,16 +1510,20 @@ int hv_trans_cache_index(HvTransCache *c) {
    match: the plan names guest addresses and is only placed where it was made. A plan whose
    pool names the page it was made in is refused by the caller when the page differs. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
-                                const uint32_t *code, uint32_t avail, uint32_t *ninsns) {
+                                const uint32_t *code, uint32_t avail, uint32_t *ninsns,
+                                uint64_t anchor, uint64_t *matched) {
     if (!c || !c->entries || !code || avail == 0) return -1;
     if (c->content && c->content_size && c->content_next) {
         size_t mask = c->content_size - 1;
         /* Two spaces, as the index: a plan filed under this boot's space by its own address, one
            from an earlier boot by the invariant address. The chain a slot names is entirely in one
-           space; the other space is still asked after this one comes up empty. */
+           space; the other space is still asked after this one comes up empty. The invariant
+           space's probe anchor is the caller's (the kernel image's text anchor, or a user
+           mapping's base for this boot); the slide a replay moves the plan by is anchor less the
+           entry's own. */
         for (int space = 0; space < 2; space++) {
-            if (space && !c->anchor) return -1;
-            uint64_t qva = space ? va - c->anchor : va;
+            if (space && !anchor) return -1;
+            uint64_t qva = space ? va - anchor : va;
             size_t slot = key_of(qva, (uint64_t)space, flags) & mask;
             for (size_t probe = 0; probe < c->content_size; probe++) {
                 uint32_t head = c->content[slot];
@@ -1518,6 +1536,7 @@ int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t fla
                             x->plan_len && x->ninsns && x->ninsns <= avail &&
                             hv_trans_cache_hash(code, (size_t)x->ninsns * 4) == x->hash) {
                             if (ninsns) *ninsns = x->ninsns;
+                            if (matched) *matched = space ? anchor : 0;
                             return (int)(head - 1);
                         }
                         head = c->content_next[head - 1];
@@ -1532,9 +1551,10 @@ int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t fla
     for (size_t i = 0; i < c->count; i++) {   /* no index (an allocation failure): the same rule, slower */
         const HvTransCacheEntry *e = &c->entries[i];
         if (e->flags != flags || !e->plan_len || !e->ninsns || e->ninsns > avail) continue;
-        if (e->anchor ? !(c->anchor && entry_iv(e) == va - c->anchor) : e->va != va) continue;
+        if (e->anchor ? !(anchor && entry_iv(e) == va - anchor) : e->va != va) continue;
         if (hv_trans_cache_hash(code, (size_t)e->ninsns * 4) != e->hash) continue;
         if (ninsns) *ninsns = e->ninsns;
+        if (matched) *matched = e->anchor ? anchor : 0;
         return (int)i;
     }
     return -1;

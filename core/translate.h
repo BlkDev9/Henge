@@ -46,6 +46,15 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_placed_seg(void);
+/* The page pre-decode pass ("compile locally"): after a user page's first block was placed, decode
+   the page's other plausible block starts -- the page's own start, every branch target within the
+   page, and the word after every call and indirect branch -- and record their plans without
+   placing them. Each key is marked seen once first (hv_trans_cache_hot), so a warm cache records
+   the plan when the block really executes, and a boot or process that starts a block at one of
+   these addresses is answered from the cache instead of decoding again. `page_va`/`page_pa` name
+   the 16 KB page, `host` its bytes in guest RAM; `skip_va` is the block just translated. */
+void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags,
+                                uint64_t gen, void *host, uint64_t skip_va);
 /* Place the block from a cached plan instead of decoding it again (core/trans_cache.h). 0: placed;
        1: nothing cached for these bytes, VA and flags (translate it); -1: no room, as place. */
 int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);

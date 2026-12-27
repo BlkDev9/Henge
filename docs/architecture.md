@@ -55,6 +55,18 @@ translated block unchanged. Only these are rewritten:
 Each block has a hot part and a cold part, so the paths rarely taken don't sit
 between the ones that are.
 
+The block's plan goes into the persistent translation cache under an anchor:
+the kernel image's blocks under its text anchor, a user mapping's blocks under
+the base of the contiguous run the page sits in (`core/anchor.c`, found once
+per run per boot by walking the guest's page tables down), so a plan replays at
+the next boot's -- and the next process's -- addresses. And when a user page is
+first translated, the page's other plausible block starts (its own start, every
+in-page branch target, the word after every call and indirect branch) are
+decoded and recorded as plans without being placed (`HV_PRECACHE`), so a return,
+an indirect branch or another process's entry into the same code is answered
+from the cache instead of decoded; the recording gate still decides what the
+arena keeps. Both are engine settings switches (`HV_ANCHORS`, `HV_PRECACHE`).
+
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
 and a two- or three-word stub (a MOV when the address is not already in x6, an ADR to the descriptor and a
 branch to the block's 1 MB chunk's shared `hv_memslow_thunk` loader). The chunk's trampoline block at its

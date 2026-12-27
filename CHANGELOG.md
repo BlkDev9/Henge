@@ -6,6 +6,44 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### User mappings' translation anchors, and a page pre-decode pass (the desktop's translation churn)
+- The 2026-12-27 log's desktop numbers (`/scratchpad/henge.log`: 25-95K blocks/s translated, translate
+  ticks at 70-290% of wall time, the 512 MB ring turning over 5.5-7.4M blocks a session, the arena at
+  3.99M of 4.19M entries) are user-space work, and the persistent cache answered almost none of it
+  across boots: the desktop hit rate with a warm 1.34 GB file was the same as a cold boot's
+  (44-62% late versus 61-65% intra-boot), because a user plan is keyed by its raw VA, and a user VA
+  is good for one boot -- the dyld shared cache slides per boot, an app binary per process. Two
+  changes attack that, both off-switchable (`HV_ANCHORS=0`, `HV_PRECACHE=0`; both on by default, and
+  neither changes what the emitter writes, so neither is in the cache file's fingerprint):
+  - **Mapping anchors** (`core/anchor.c`, new): a user block's plan is recorded under the base of
+    the contiguous mapped, readable run its page sits in, found by walking the guest's page tables
+    down from the block's page until the run ends (a hole -- an image's PAGEZERO -- or an unreadable
+    page) or the dyld shared cache header's magic (`dyld_v1`) shows. The same build lays the same
+    mappings out the same way every boot, so `va - base` is the same value for the same block every
+    boot and in every process that maps the same binary, whatever each slid: the shared cache's
+    plans and an app's binary plans replay at the next boot's (and next process's) addresses, moved
+    by the difference of the two bases, exactly as the kernel image's plans already replay under its
+    text anchor. Discovery runs on the translating CPU's own thread, once per run per boot (the
+    registry answers after; one line per mapping says where it put the base); a descent that hits
+    its step cap (65536, `HV_ANCHOR_WALK_STEPS` for the tests) publishes the range it walked as one
+    that has no anchor, so nothing is walked twice and the hitch is paid once. The replay path
+    probes the anchored space with the mapping's own base and slides the plan by the difference;
+    the bytes' hash at replay is what keeps one mapping's plan off another mapping's code, as for
+    the kernel's (`tests/test_mmu.c` adds the descent, registry, capped-run and kernel-rule cases).
+  - **Page pre-decode** (`hv_translate_precache_page`, called from the dispatcher after a user
+    page's first block is placed): the page's other plausible block starts -- its own start, every
+    in-page branch target, and the word after every call and indirect branch -- are decoded and
+    recorded as plans *without placing them*, so a return, an indirect branch or another process's
+    call into the same code is answered from the cache instead of decoded again. Each key is marked
+    seen once first (`hv_trans_cache_hot`), so the recording gate still rules: a warm arena takes
+    the plan past its threshold only when the block really executes, and the arena is not filled
+    with predictions for code nobody runs. The plans' exits' slots go straight back -- nothing was
+    placed, so no JIT region, no chains; a write landing while a plan is being recorded drops the
+    page's blocks and the plan's own hash refuses it, the same guards a real translation runs under.
+- Verification: `make test` and `make ios-sim-lib IOS_STUBS=1` pass (run below); the pre-decode and
+  anchor behaviour in a running guest is for the next boot log to say (`user mapping anchored at`
+  lines, and the cache's replay percentages on a warm boot's desktop).
+
 ### The `4af7f0d` log: entry sizing aligned with compact plans, bounded turn-overs, and return salts that survive process switches
 - The 2026-12-27 log (build `0.3.5 (101) 4af7f0d72914`: two macOS 27 runs, one macOS 15 run) showed the
   warm macOS 27 cache loading 3,984,714 plans (1342.3 MB, mean **353.3 B**) into a 4,194,304-entry table:

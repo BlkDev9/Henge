@@ -164,10 +164,10 @@ static int bench_trans_cache_lookup(void) {
     const uint64_t cva = vbase;                 /* the first (oldest) plan on page 0 */
     const uint64_t mva = vbase + 0x1000;        /* a block VA absent from page 0 */
     uint32_t nins = 0;
-    const int kh = hv_trans_cache_find_key(&c, kva, kpa, 1);
-    const int km = hv_trans_cache_find_key(&c, vbase + 0x3fff0000ull, pbase, 1);
-    const int ch = hv_trans_cache_find_content(&c, cva, 1, one, 1, &nins);
-    const int cm = hv_trans_cache_find_content(&c, mva, 1, one, 1, &nins);
+    const int kh = hv_trans_cache_find_key(&c, kva, kpa, 1, 0, NULL);
+    const int km = hv_trans_cache_find_key(&c, vbase + 0x3fff0000ull, pbase, 1, 0, NULL);
+    const int ch = hv_trans_cache_find_content(&c, cva, 1, one, 1, &nins, 0, NULL);
+    const int cm = hv_trans_cache_find_content(&c, mva, 1, one, 1, &nins, 0, NULL);
     check("trans cache lookup", "key hit", kh >= 0, 1);
     check("trans cache lookup", "key miss", km == -1, 1);
     check("trans cache lookup", "content hit", ch >= 0, 1);
@@ -176,19 +176,19 @@ static int bench_trans_cache_lookup(void) {
     double t0, t1;
     int acc = 0;
     t0 = now_ms();
-    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_key(&c, kva, kpa, 1);
+    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_key(&c, kva, kpa, 1, 0, NULL);
     t1 = now_ms();
     printf("  trans cache key hit        %6.1f ns/op\n", (t1 - t0) * 1e6 / iters);
     t0 = now_ms();
-    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_key(&c, vbase + 0x3fff0000ull, pbase, 1);
+    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_key(&c, vbase + 0x3fff0000ull, pbase, 1, 0, NULL);
     t1 = now_ms();
     printf("  trans cache key miss       %6.1f ns/op\n", (t1 - t0) * 1e6 / iters);
     t0 = now_ms();
-    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_content(&c, cva, 1, one, 1, &nins);
+    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_content(&c, cva, 1, one, 1, &nins, 0, NULL);
     t1 = now_ms();
     printf("  trans cache content hit    %6.1f ns/op\n", (t1 - t0) * 1e6 / iters);
     t0 = now_ms();
-    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_content(&c, mva, 1, one, 1, &nins);
+    for (int i = 0; i < iters; i++) acc += hv_trans_cache_find_content(&c, mva, 1, one, 1, &nins, 0, NULL);
     t1 = now_ms();
     printf("  trans cache content miss   %6.1f ns/op\n", (t1 - t0) * 1e6 / iters);
     sink += acc;

@@ -381,20 +381,28 @@ int hv_trans_cache_promote_locked(HvTransCache *c, const HvTransCacheEntry *x, c
 int hv_trans_cache_plan(const HvTransCache *c, size_t i, HvTransCachePlan *out);
 
 /* Find an entry matching all of va, pa, flags and the guest bytes' hash. Returns its index, or -1.
-   Uses the index when hv_trans_cache_index built one. */
-int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash);
+   Uses the index when hv_trans_cache_index built one. `anchor` is the probe anchor for va (0:
+   the raw space only); `matched`, when given, receives the anchor that matched (0: raw). */
+int hv_trans_cache_find(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
+                        uint64_t anchor);
 
 /* Find the plan for these guest bytes at this VA and flags, whatever physical page they are in: a page
    that was mapped again with the same code keeps its plan. The bytes are hashed with the entry's own
    length, so a different version of the page -- or one whose first word is the same -- is refused.
+   `anchor` is the probe anchor for va (0: the raw space only); `matched`, when given, receives the
+   anchor that matched (0: raw) -- the slide a replay moves the plan by is anchor less the entry's own.
    `*ninsns` receives the matching entry's length. Returns the entry index, or -1: the caller reads the
    entry's `pa` to move the plan's RAM pointers to the page it is placing them in. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
-                                const uint32_t *code, uint32_t avail, uint32_t *ninsns);
+                                const uint32_t *code, uint32_t avail, uint32_t *ninsns,
+                                uint64_t anchor, uint64_t *matched);
 
 /* The entry for (va, pa, flags), whatever bytes it was made from, or -1: the caller has to read
-   the entry's length before it can hash the bytes, so the hash is checked in a second step. */
-int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags);
+   the entry's length before it can hash the bytes, so the hash is checked in a second step.
+   `anchor` is the probe anchor for va (0: the raw space only); `matched`, when given, receives
+   the anchor that matched (0: raw). */
+int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
+                            uint64_t anchor, uint64_t *matched);
 
 /* Has this (va, pa, flags) already been offered since the arena last turned over? It is recorded either
    way. A boot asks this before it records once its arena is at the warm threshold, so that what the arena holds is what
@@ -493,31 +501,34 @@ int hv_trans_cache_spill_full(const HvTransCache *c);
 
 /* Find a spilled plan. 0: `*out` views the mapping and is valid until the next spill; -1: it is
    not there, or it was made from other guest bytes. `code` and `avail` are checked against the
-   record's own length and hash when they are given (the replay path); NULL skips that check. */
+   record's own length and hash when they are given (the replay path); NULL skips that check.
+   `anchor` is the probe anchor for va (0: the raw space only). */
 int hv_trans_cache_spill_plan(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
-                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out);
+                              const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint64_t anchor);
 
 /* The same for a caller that already holds the cache's lock (the replay path, which reads the
    arena under it as well): 0 and the record's length in guest instructions, or -1. `found`, when
-   given, receives the record's own entry, for promoting it into the arena. */
+   given, receives the record's own entry, for promoting it into the arena. `anchor` is the probe
+   anchor for va (0: the raw space only). */
 int hv_trans_cache_spill_replay(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags, uint64_t hash,
                                 const uint32_t *code, uint32_t avail, HvTransCachePlan *out, uint32_t *ninsns,
-                                HvTransCacheEntry *found);
+                                HvTransCacheEntry *found, uint64_t anchor);
 
 /* The content-addressed spill lookup: the same VA, flags and guest bytes, in whatever physical page the
    record was made from. The record's own hash is checked against `code` with the record's length, and
    `pa` receives the record's physical page (the replay moves the plan's RAM pointers by its delta).
    `found`, when given, receives the record's own entry, which is what promoting it into the arena
-   needs. */
+   needs. `anchor` is the probe anchor for va (0: the raw space only). */
 /* The same lookup for a caller that already holds c->lock (core/translate.c's replay_fill runs
    under hv_translate_replay's hold); the public form locks for everyone else. */
 int hv_trans_cache_spill_replay_content_locked(HvTransCache *c, uint64_t va, uint32_t flags,
                                                const uint32_t *code, uint32_t avail,
                                                HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa,
-                                               HvTransCacheEntry *found);
+                                               HvTransCacheEntry *found, uint64_t anchor);
 int hv_trans_cache_spill_replay_content(HvTransCache *c, uint64_t va, uint32_t flags,
                                         const uint32_t *code, uint32_t avail,
-                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa);
+                                        HvTransCachePlan *out, uint32_t *ninsns, uint64_t *pa,
+                                        uint64_t anchor);
 
 /* Flush the spill's mapping and release it (hv_trans_cache_free calls it). */
 void hv_trans_cache_spill_close(HvTransCache *c);
