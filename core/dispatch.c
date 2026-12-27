@@ -27,6 +27,8 @@ static uint32_t *evict_cross;
 static size_t evict_cross_cap;
 static uint8_t *evict_cross_seg;
 static size_t evict_cross_seg_cap;
+/* Milestone lines default on; HV_MILESTONES=0 turns them off (tests that count what runs). */
+static int milestones_on = -1;
 static uint32_t *evict_order;
 static size_t evict_order_cap;
 
@@ -58,6 +60,11 @@ static int poison_on(void) {
     static int poison = -1;
     if (poison < 0) poison = getenv("HV_JIT_POISON") != NULL;
     return poison;
+}
+
+static int milestones_lazy(void) {
+    if (milestones_on < 0) milestones_on = !getenv("HV_MILESTONES") || atoi(getenv("HV_MILESTONES")) != 0;
+    return milestones_on;
 }
 
 /* Was this code translated before? (hashed, approximate). Cleared on a full flush or eviction so the diagnostic
@@ -1746,9 +1753,9 @@ static void print_stats(HvCpu *cpu) {
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));
-        if (s->flush_why[3])
-            fprintf(stderr, "  TTBR1 changes/s: kernel-only %.0f, full (ASID changed) %.0f; TCR.A1 now %d\n",
-                    RATE(ttbr1_base_flushes), RATE(ttbr1_asid_flushes), (int)((cpu->tcr_el1 >> 22) & 1));
+        if (s->flush_why[3] || s->ttbr1_asid_only)
+            fprintf(stderr, "  TTBR1 changes/s: kernel-only base %.0f, base+ASID (A1=1, still kernel-only) %.0f, ASID-only (no flush) %.0f; TCR.A1 now %d\n",
+                    RATE(ttbr1_base_flushes), RATE(ttbr1_asid_flushes), RATE(ttbr1_asid_only), (int)((cpu->tcr_el1 >> 22) & 1));
         fprintf(stderr, "  TLBI all here/s by time since a TTBR0 change: <2us %.0f, <20us %.0f, <200us %.0f, later %.0f; left out %.0f (%.0f of them late); at",
                 RATE(flush_after_switch[0]), RATE(flush_after_switch[1]), RATE(flush_after_switch[2]), RATE(flush_after_switch[3]), RATE(flush_skipped),
                 RATE(flush_skipped_late));
@@ -1801,6 +1808,7 @@ static void print_stats(HvCpu *cpu) {
             /* Promotions are the cache's own count, not a stat: what a spill hit put back into the
                arena this interval. RATE reads HvStats, so the difference is taken here. */
             static uint64_t promoted_last;
+            if (tc->promoted < promoted_last) promoted_last = 0; /* a new machine in this process: the static outlives it */
             double promoted = (double)(tc->promoted - promoted_last) / dt;
             promoted_last = tc->promoted;
             fprintf(stderr, "  trans cache: %zu plans (%.1f MB of %.1f, %zu evicted), %.0f from the file/s, of them %.0f from the spill/s (%.0f promoted/s), %.0f%%, %.0f translated/s; spill: %llu written, %llu replayed\n",
@@ -1813,6 +1821,15 @@ static void print_stats(HvCpu *cpu) {
                     (double)hv_trans_cache_spill_cold_budget(tc) / (1 << 20), (unsigned long long)tc->gate_spilled,
                     (unsigned long long)tc->gate_dropped, (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6,
                     tc->count, tc->capacity);
+            /* Where warm replays come from, next run answers the 2026-12-27 anomaly (a 3.3M-plan
+               warm file replaying 1-3%): whether the direct (va, pa, flags) key answers, whether the
+               same-bytes content lookup has to (a different physical page each boot), whether key
+               hits are unusable, and how many plans were recorded before their boot's text anchor
+               was known (those are indexed by raw VA and only content can move them). */
+            if (tc->loaded_plans)
+                fprintf(stderr, "  trans cache replay: key hits %.0f/s (bad %.0f/s), content hits %.0f/s (misses %.0f/s), from the spill %.0f/s, anchor0 %.0f/s\n",
+                        RATE(replay_key_hits), RATE(replay_key_bad), RATE(replay_content_hits),
+                        RATE(replay_content_miss), RATE(cache_spill), RATE(replay_anchor0));
         }
         { /* where the out-of-line words go, as shares of that tail that add up: what to attack next */
             double to = RATE(words_ool_kind[2]) + RATE(words_ool_kind[0]) + RATE(words_ool_kind[1]) +
@@ -2413,6 +2430,22 @@ static int run_loop(HvCpu *cpu, int one) {
             void (*entry)(HvMachine *) = m->on_kernel_entry;
             m->on_kernel_entry = NULL; /* one shot: XNU entry happens once */
             entry(m);
+        }
+        /* The plan's comparable phase labels: iBoot's exit is the first high-VA EL1 block (this
+           site is on every miss, so the first kernel and first user translations are caught),
+           and userspace's start is the first EL0 one. One line each, per machine. The print runs
+           as print_stats does: the host FPCR/FPSR hold the guest's here, so park them around it
+           (an fprintf's FP use under the guest's FPCR/FPSR shows up as wrong results in it). */
+        if (milestones_lazy()) {
+            int say = cpu->el == 1 ? (int)((cpu->pc >> 55) & 1) : !cpu->el;
+            if (say) {
+                hv_fp_leave(cpu);
+                uint64_t fpzero = 0;
+                __asm__ volatile("msr fpcr, %0" ::"r"(fpzero));
+                hv_machine_milestone(m, cpu->el ? HV_MS_KERNEL : HV_MS_USER,
+                                     cpu->el ? "kernel entry" : "first user code");
+                hv_fp_enter(cpu);
+            }
         }
         uint64_t pa;
         uint32_t avail;

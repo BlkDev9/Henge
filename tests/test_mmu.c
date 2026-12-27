@@ -1314,9 +1314,11 @@ int main(void) {
         hv_wc_on = wc_on;
     }
 
-    /* TTBR1 with TCR.A1=1: the ASID field is live, but a changed table base with the ASID unchanged
-       still changes only the kernel half; only a changed ASID needs the full flush. With A1=0 an
-       ASID-only change needs no flush at all. */
+    /* TTBR1 with TCR.A1=1: the ASID field is live, but our TLB entries are keyed by VA alone and
+       user entries are dropped on the TTBR0 switch, so a changed ASID changes no translation at
+       all. A changed table base drops only the kernel half, whether or not the ASID field moved
+       with it; an ASID-only write drops nothing (macOS 27's first boot second rewrites TTBR1 with
+       a new ASID ~16K times a second). With A1=0 the ASID field is ignored. */
     {
         static HvCpu cpu9;
         hv_cpu_reset_index(&cpu9, &m, 1);
@@ -1352,24 +1354,35 @@ int main(void) {
                    (unsigned long long)(m.stats.ttbr1_asid_flushes - afl)), failures++;
         hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa); /* refill the kernel entry */
         uint64_t f3b = m.stats.flush_why[3], aflb = m.stats.ttbr1_asid_flushes;
-        cpu9.x[1] = r2 | 0x5678ull << 48; /* ASID changed under A1=1: everything */
+        cpu9.x[1] = r1 | 0x5678ull << 48; /* base and ASID both changed under A1=1: kernel half only */
         hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
-        checks += 2;
-        if (eu->read_tag != HV_TLB_INVALID || ek->read_tag != HV_TLB_INVALID)
-            printf("  FAIL A1 ASID change did not flush both halves\n"), failures++;
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL A1 base+ASID change dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL A1 base+ASID change kept a kernel TLB entry\n"), failures++;
         if (m.stats.flush_why[3] - f3b != 1 || m.stats.ttbr1_asid_flushes - aflb != 1)
-            printf("  FAIL A1 ASID change counts: flush %llu asid %llu\n", (unsigned long long)(m.stats.flush_why[3] - f3b),
+            printf("  FAIL A1 base+ASID change counts: flush %llu asid %llu\n", (unsigned long long)(m.stats.flush_why[3] - f3b),
                    (unsigned long long)(m.stats.ttbr1_asid_flushes - aflb)), failures++;
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa); /* refill the kernel entry */
+        uint64_t f3d = m.stats.flush_why[3], aod = m.stats.ttbr1_asid_only;
+        cpu9.x[1] = r1 | 0x9abcull << 48; /* ASID only under A1=1: nothing changes */
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1 ASID-only change flushed the TLB\n"), failures++;
+        if (m.stats.flush_why[3] != f3d) printf("  FAIL A1 ASID-only change counted a flush\n"), failures++;
+        if (m.stats.ttbr1_asid_only - aod != 1)
+            printf("  FAIL A1 ASID-only change not counted (asid_only %llu)\n", (unsigned long long)(m.stats.ttbr1_asid_only - aod)), failures++;
         cpu9.tcr_el1 &= ~(1ull << 22); /* A1 clear: the ASID field is ignored */
         hv_mmu_access(&cpu9, vu + 0x20, HV_ACC_READ, 1, &pa);
         hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa);
         uint64_t f3c = m.stats.flush_why[3];
-        cpu9.x[1] = r2 | 0x9abcull << 48;
+        cpu9.x[1] = r1 | 0xdef0ull << 48;
         hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
-        checks += 2;
+        checks += 3;
         if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
             printf("  FAIL A1=0 ASID-only change flushed the TLB\n"), failures++;
         if (m.stats.flush_why[3] != f3c) printf("  FAIL A1=0 ASID-only change counted a flush\n"), failures++;
+        if (m.stats.ttbr1_asid_only != aod + 1) printf("  FAIL A1=0 ASID-only change counted asid_only\n"), failures++;
     }
 
     /* Device translations (non-RAM leaves) are cached in the small device TLB: a second access answers

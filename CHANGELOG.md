@@ -6,13 +6,73 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Warm-cache replay diagnostics, the entry table stops creeping, and comparable milestone lines
+- The plan's open items that needed no new diagnostics are in. The persistent cache's load no longer
+  lets a warm file grow its own entry table: `hv_trans_cache_load` keeps the capacity the boot
+  configured for its arena (`HV_TRANS_CACHE_MB / 512`) and takes the file's count plus an eighth only
+  when nothing was configured, so the gate's percentage thresholds hold from boot to boot instead of
+  creeping up one-eighth of the file a boot (`core/trans_cache.c`; `tests/test_trans_cache.c` covers
+  the configured-smaller case, whose table used to grow 3,595,117 → 3,706,029).
+- The warm-replay anomaly of the `0ccac10` log (a 3.3M-plan warm file answering only 1–3% of
+  translations in its first intervals) is now answerable from one stats line: `replay_fill`
+  (`core/translate.c`) counts the direct `(va, pa, flags)` key's hits and unusable hits, the
+  same-bytes content lookup's hits and misses, and how many placed plans were recorded before their
+  boot's text anchor was known (`replay_key_hits`, `replay_key_bad`, `replay_content_hits`,
+  `replay_content_miss`, `replay_anchor0` in `HvStats`), printed under the trans-cache stats block
+  when a file was loaded (`core/dispatch.c`). `tests/test_mem.c`'s replay runs assert the counters
+  agree with what happened.
+- The dispatcher prints one-line milestone timestamps — `kernel entry` (the first high-VA EL1 block,
+  iBoot's exit) and `first user code` (the first EL0 translation) at ms since the machine's RAM was
+  added (`hv_machine_milestone`, `HvMachine.born_at`/`milestones`, `core/machine.c`/`.h`) — so a
+  boot's log carries comparable phase labels whatever the OS, CPU count or cache state.
+  `HV_MILESTONES=0` turns them off. The print follows `print_stats`' rule on the dispatcher path:
+  the host FPCR/FPSR hold the guest's between blocks, so they are parked with `hv_fp_leave`/zero
+  FPCR and restored after — an fprintf's FP use under the guest's FP state otherwise shows up as
+  wrong results in it (`tests/test_mem.c`'s EL0 run caught exactly that).
+- `hv_ram_lookup` (`core/machine.c`) checks the last region hit on this thread before scanning, as
+  `hv_mmio_lookup` already did: the slow-memory helper asks for each access's region, and an MMIO
+  address walked every region.
+- Verified on the build Mac: `test_trans_cache`, `test_mem`, `test_mmu` (419), `test_jit`, `test_exc`
+  (110), `test_devices`, `test_workload`, `test_operands`, `test_classify`, `test_jit_region`,
+  `test_dt_fixup`, `test_shutdown`, `test_usb_touchscreen`, `test_usb_touchbar`, `test_net_wait`,
+  `test_share`, `test_serial`, `test_platform`, `test_legacy_vmm`, `test_aux_nvram`, `test_vtdec`,
+  `test_proc_scan`, `test_pvg_surface` pass, and `make ios-sim-lib IOS_STUBS=1` is clean.
+  (`test_pvg_mapper` keeps its pre-existing `hv_pvg_metal_set_cursor_touch` link failure.)
+  Not booted in a guest; the next run's log should carry the milestone lines and the
+  `trans cache replay:` line.
+
+### The xHCI poll storm: a PORTSC write that did not move the link no longer raises an event
+- The `0ccac10` log's xHCI storm (1–2M MMIO accesses/s for ~20 s at boot and at login, `port events
+  80K–130K/s` against 8–31 real commands/s, guest kernel ~50%) came from `port_write`
+  (`devices/xhci.c`) raising a port-status event on every PORTSC write with `LWS` and `PLS=U0`,
+  whether or not the link state changed. macOS's driver rewrites PORTSC with `LWS|U0` while the
+  port is already in U0; the event's interrupt brought it straight back to write again. The write
+  now reports a link change only when the state actually moves (QEMU's `xhci_port_write` rule), U3
+  is set without an event, and a port reset on a port with no device (CCS clear) does nothing.
+  `tests/test_usb_touchscreen.c` checks that a repeated `LWS|U0` write raises one event and PLC
+  once, then nothing.
+- `tests/test_usb_touchscreen.c` passes.
+
+### TTBR1 rewritten with only a new ASID under TCR.A1 flushes nothing
+- The first boot second's `TTBR1 ~16K/s`, `cache drops/s: full ~16K/s` burst (the log's
+  `TTBR1 changes/s: kernel-only 5, full (ASID changed) 16260; TCR.A1 now 0`) is macOS 27 writing
+  TTBR1 with the same kernel table base and a new ASID field while TCR.A1=1; the end-of-interval
+  print showed A1=0 only because the last TCR write clears it. Our TLB entries are keyed by VA and
+  user entries are dropped on the TTBR0 switch, so a TTBR1 write whose base is unchanged changes no
+  translation we hold: `core/sysreg.c` now drops only the kernel half when the base changes
+  (whatever the ASID says, `hv_tlb_flush_kernel`, never a full flush) and just counts
+  `ttbr1_asid_only` when only the ASID moved (`core/machine.h`, `core/dispatch.c` stats line).
+  `tests/test_mmu.c` covers base-only, base+ASID, ASID-only under A1=1 and A1=0.
+- Also fixed: the `promoted/s` column printed a huge number on the first interval of a new machine
+  (`core/dispatch.c`'s function-local static outlived the machine the count belongs to).
+
 ### The Touch Bar's depth lip is darker than the esc key's
-- The shelf drew both faces' depth lip in one colour (`TouchBarShelf.depthColor`, white 0.24):
-  under the black glass the lip read as a lit band rather than a dark base, while the esc cap
-  wanted exactly that lighter base. The glass now has its own darker lip, `glassDepthColor`
-  (white 0.12), so the black strip reads as the raised face with its base all but gone under
-  it, and the esc key keeps the depth it had (TouchBar.swift, both the strip and the waiting
-  popup).
+- The shelf drew both faces' depth lip in one colour (white 0.24): under the black glass the
+  lip read as a lit band rather than a dark base, while the esc cap wanted exactly that lighter
+  base. The glass now has its own darker lip, `glassDepthColor` (white 0.10), so the black
+  strip reads as the raised face with its base all but gone under it, and the esc key's lip
+  lightened a step to `depthColor` (white 0.20) to set the two apart (TouchBar.swift, both
+  the strip and the waiting popup).
 
 ### A still wallpaper's tiles land at their own places in its surface: the output point's key is `,opb`
 - The log of build `49b138e` (the user's iPad, Sequoia 15.6.1 guest, `HV_VTDEC_TRACE=1`) has the

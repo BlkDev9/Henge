@@ -243,8 +243,14 @@ int main(void) {
         reset_data();
         m.stats_interval = 1000000;
         m.stats.cache_replays = 0;
+        m.stats.replay_key_hits = m.stats.replay_key_bad = 0;
+        m.stats.replay_content_hits = m.stats.replay_content_miss = m.stats.replay_anchor0 = 0;
         if (!bad) bad = run_jit(&m, p, &init, &jit, NULL);
         bad |= m.stats.cache_replays == 0;
+        /* The replay diagnostics agree with what happened: the same VA, PA and bytes answer through
+           the direct key every time (no content lookup reached, none refused). */
+        bad |= m.stats.replay_key_hits != m.stats.cache_replays || m.stats.replay_key_bad != 0;
+        bad |= m.stats.replay_content_hits != 0 || m.stats.replay_content_miss != 0;
         m.stats_interval = 0;
         if (!bad) bad = compare_cpus("replay", &native, &jit);
         for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
@@ -274,8 +280,15 @@ int main(void) {
             reset_data();
             m2.stats_interval = 1000000;
             m2.stats.cache_replays = 0;
+            m2.stats.replay_key_hits = m2.stats.replay_key_bad = 0;
+            m2.stats.replay_content_hits = m2.stats.replay_content_miss = m2.stats.replay_anchor0 = 0;
             if (!bad_file && run_jit(&m2, p, &init, &jit2, NULL) != 0) bad_file = 1;
             if (m2.stats.cache_replays == 0) bad_file = 1;
+            /* The loaded file has no anchor and the plan was recorded under none, so every replay
+               here is a direct key hit counted as an anchor0 plan. */
+            bad_file |= m2.stats.replay_key_hits != m2.stats.cache_replays || m2.stats.replay_key_bad != 0;
+            bad_file |= m2.stats.replay_content_hits != 0 || m2.stats.replay_content_miss != 0;
+            bad_file |= m2.stats.replay_anchor0 != m2.stats.cache_replays;
             m2.stats_interval = 0;
             if (!bad_file && compare_cpus("replay-file", &native, &jit2) != 0) bad_file = 1;
             for (size_t off = 0; off < DATA_SIZE && !bad_file; off += 8)

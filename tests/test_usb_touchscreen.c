@@ -152,6 +152,19 @@ int main(void) {
     x->pci.bar_write(&x->pci, 0, 0x470, (1u << 9) | (1u << 17), 4);
     assert(hv_xhci_touchscreen_connect(x, 1)); hv_xhci_poll(x);
     assert(!(x->pci.bar_read(&x->pci, 0, 0x470, 4) & (1u << 17)));
+    /* A driver rewriting PORTSC with LWS|U0 while the link is already in U0 (the poll loop of
+       the 2026-12-27 log) gets no further port-status event: only a link that actually moves
+       reports PLC. The port was left polling at connect; moving it to U0 reports once, and a
+       second write of U0 reports nothing. */
+    {
+        uint32_t events_before = (uint32_t)x->dg.port_events;
+        x->pci.bar_write(&x->pci, 0, 0x470, (1u << 9) | (1u << 16) | (0u << 5), 4); /* LWS, PLS=U0 */
+        assert(((x->pci.bar_read(&x->pci, 0, 0x470, 4) >> 5) & 0xf) == 0);
+        assert((uint32_t)x->dg.port_events == events_before + 1);
+        assert(x->pci.bar_read(&x->pci, 0, 0x470, 4) & (1u << 22)); /* PLC */
+        x->pci.bar_write(&x->pci, 0, 0x470, (1u << 9) | (1u << 16) | (0u << 5), 4); /* still U0: no event */
+        assert((uint32_t)x->dg.port_events == events_before + 1);
+    }
     setenv("HV_USB_TOUCHSCREEN_DELAYED", "1", 1);
     HvXhci *delayed = hv_xhci_create(&machine, &bus);
     unsetenv("HV_USB_TOUCHSCREEN_DELAYED");

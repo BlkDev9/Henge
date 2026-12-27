@@ -1787,12 +1787,16 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         n.fingerprint = fingerprint;
         n.recording = c->recording;
         size_t cap = (size_t)count + (size_t)count / 8 + 256;   /* room to keep learning this boot */
-        /* A boot that configured an entry table for its arena (HV_TRANS_CACHE_MB / 512) keeps that
-           capacity when the file is smaller: the file is a window on one boot, not a ceiling on what
-           the arena can hold. The log of 2026-12-25 showed 1115470 plans in 514.1 MB of a 1024 MB
-           arena evicting 150778 at a time because the loaded table stopped at the file's own size
-           plus an eighth. */
-        if (c->capacity > cap) cap = c->capacity;
+        /* A boot that configured an entry table for its arena (HV_TRANS_CACHE_MB / 512) keeps exactly
+           that capacity, whatever the file says: the table stays where the arena sized it, so the
+           gate's percentages hold from boot to boot. Taking the file's own count plus an eighth
+           whenever it was larger crept the table (and with it the gate threshold) up a boot at a time
+           -- 3,595,117, then 3,706,029 -- while the arena could not grow to match. The +1/8 form is
+           only the fallback for a caller that configured no table. (The log of 2026-12-25 showed
+           1115470 plans in 514.1 MB of a 1024 MB arena evicting 150778 at a time because the loaded
+           table stopped at the file's own size plus an eighth; a configured table answers that the
+           same way, by being at least the arena's plan budget.) */
+        if (c->capacity) cap = c->capacity;
         if (cap > (1u << 23)) cap = 1u << 23;
         if (cap < (size_t)count) cap = (size_t)count;
         n.entries = calloc(cap, sizeof *n.entries);

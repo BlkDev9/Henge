@@ -3409,6 +3409,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
     #define PLAN_SLIDE(anchor_file) ((c)->anchor && (anchor_file) ? (c)->anchor - (anchor_file) : 0)
     int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags);
     if (idx >= 0) {
+        m->stats.replay_key_hits++;
         const HvTransCacheEntry *entry = &c->entries[idx];
         if (entry->plan_len && entry->ninsns && entry->ninsns <= avail && entry->ninsns <= HV_MAX_BLOCK_INSNS &&
             hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
@@ -3417,9 +3418,11 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
                 use_plan(m, b, &p, entry->ninsns, b->pa, PLAN_SLIDE(entry->anchor)) == 0) {
                 /* Something asked for these bytes again: what makes room keeps this plan. */
                 hv_trans_cache_set_used(c, (size_t)idx, 1);
+                if (!entry->anchor) m->stats.replay_anchor0++;
                 return 0;
             }
         }
+        m->stats.replay_key_bad++;
     }
     /* The same VA and the same bytes, in another physical page: the plan holds no physical address,
        so it still applies with its RAM pointers moved to the new page (use_plan). */
@@ -3431,9 +3434,12 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
                 use_plan(m, b, &p, ninsns, c->entries[cidx].pa, PLAN_SLIDE(c->entries[cidx].anchor)) == 0) {
                 hv_trans_cache_set_used(c, (size_t)cidx, 1);
+                m->stats.replay_content_hits++;
+                if (!c->entries[cidx].anchor) m->stats.replay_anchor0++;
                 return 0;
             }
         }
+        m->stats.replay_content_miss++;
     }
     /* Making room dropped it from the arena -- which the ring does to every block it takes back -- so
        the spill file is asked before anything is decoded. A hit places the plan the block already had,

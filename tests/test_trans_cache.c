@@ -147,6 +147,18 @@ int main(void) {
         hv_trans_cache_free(&wide);
     }
 
+    /* And a boot that configured a smaller table than the file's count plus an eighth keeps its
+       configured capacity too: the file's own growth must not creep the table (and with it the
+       gate's percentage thresholds) up a boot at a time (2 + 2/8 + 256 would be 258). */
+    {
+        HvTransCache snug;
+        CHECK(hv_trans_cache_init(&snug, 3, 1 << 16) == 0);
+        snug.fingerprint = c.fingerprint;
+        CHECK(hv_trans_cache_load(&snug, tmp_path()) == 0);
+        CHECK(snug.count == 2 && snug.capacity == 3);
+        hv_trans_cache_free(&snug);
+    }
+
     /* content-addressed: the same VA and bytes in another physical page keep their plan, the
        entry's own length decides how much is hashed, and another version of the page does not */
     {

@@ -621,10 +621,10 @@ struct TouchBarShelf: View {
     static let minGlass: CGFloat = 26
     /// The colour of the lip under the esc cap: a shade lighter than the cap itself, so
     /// the base reads as lit behind the key.
-    static let depthColor = Color(white: 0.24)
+    static let depthColor = Color(white: 0.20)
     /// The colour of the lip under the glass: darker than the esc's, so the black strip's
     /// base all but vanishes and the picture alone reads as the raised face.
-    static let glassDepthColor = Color(white: 0.12)
+    static let glassDepthColor = Color(white: 0.10)
 
     /// The row's measurements for a strip shape (width / height): the whole shelf, the
     /// picture height, the face sizes including their padding, the 3D depth and the total

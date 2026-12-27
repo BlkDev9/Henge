@@ -1229,21 +1229,31 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
     uint32_t s = x->portsc[p];
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
     if (v & PORT_PED) s &= ~PORT_PED;
-    if (v & PORT_PR) { /* reset: enabled, in U0 */
+    if (v & PORT_PR) { /* reset: a port with no device has nothing to reset (no event) */
+        if (!(s & PORT_CCS)) {
+            x->portsc[p] = s;
+            return;
+        }
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
         x->portsc[p] = s;
         port_event(x, p);
         return;
     }
     if ((v & PORT_LWS) && (s & PORT_CCS)) {
-        uint32_t pls = (v >> PORT_PLS_SHIFT) & 0xf;
-        s = (s & ~(0xfu << PORT_PLS_SHIFT)) | pls << PORT_PLS_SHIFT;
-        if (pls == 0 || pls == 15) { /* U0 or resume: report the link change */
+        uint32_t old_pls = (s >> PORT_PLS_SHIFT) & 0xfu;
+        uint32_t pls = (v >> PORT_PLS_SHIFT) & 0xfu;
+        /* Report a link change only when the link state actually moves, as QEMU's xhci_port_write
+           does. macOS rewrites PORTSC with LWS|U0 while the port is already in U0; emitting a
+           port-status event for that made the interrupt handler write it again, the 1-2M/s xHCI
+           storm of the 2026-12-27 boot (130K port events/s against 16K/s of real commands). */
+        if (pls == 0 && old_pls != 0) { /* U0: link change */
             s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PLC;
             x->portsc[p] = s;
             port_event(x, p);
             return;
         }
+        if (pls == 3 && old_pls < 3) /* U3 suspend: the link state changes, no event (scenario 3) */
+            s = (s & ~(0xfu << PORT_PLS_SHIFT)) | (3u << PORT_PLS_SHIFT);
     }
     s = (s & ~PORT_PP) | (v & PORT_PP);
     x->portsc[p] = s;

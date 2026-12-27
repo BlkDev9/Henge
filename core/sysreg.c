@@ -225,21 +225,22 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
         int a1 = (int)((cpu->tcr_el1 >> 22) & 1);
         uint64_t old = cpu->ttbr1_el1;
         cpu->ttbr1_el1 = v;
-        /* The ASID field (bits 63..48) only names user spaces when TCR.A1=1. A changed table base with
-           the ASID unchanged still leaves every TTBR0 mapping and process alone, so only the kernel
-           half's entries/walks/targets need dropping; a changed ASID changes what the current user
-           space is keyed by, so everything must go. */
+        /* The ASID field (bits 63..48) only names user spaces when TCR.A1=1. Our TLB entries are
+           keyed by VA alone (user entries are dropped on the TTBR0 switch), so a changed ASID with
+           the table base unchanged changes no translation at all: the first boot second writes
+           TTBR1 ~16K times a second with a new ASID and the same kernel tables, and every one was
+           a full flush of the user TLB, walks and branch caches. Only a changed table base drops
+           anything, and only the kernel half: every TTBR0 mapping and process's cached targets
+           stay. */
         int base_changed = ((old ^ v) & 0x0000ffffffffffffull) != 0;
         int asid_changed = a1 && (((old ^ v) >> 48) & 0xffff) != 0;
-        if (base_changed || asid_changed) {
+        if (base_changed) {
             cpu->m->stats.flush_why[3]++;
-            if (asid_changed) {
-                cpu->m->stats.ttbr1_asid_flushes++;
-                hv_tlb_flush(cpu);
-            } else {
-                cpu->m->stats.ttbr1_base_flushes++;
-                hv_tlb_flush_kernel(cpu);
-            }
+            if (asid_changed) cpu->m->stats.ttbr1_asid_flushes++;
+            else cpu->m->stats.ttbr1_base_flushes++;
+            hv_tlb_flush_kernel(cpu);
+        } else if (asid_changed) {
+            cpu->m->stats.ttbr1_asid_only++;
         }
         return 0;
     }

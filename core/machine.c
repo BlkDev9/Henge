@@ -1274,6 +1274,7 @@ void hv_machine_free(HvMachine *m) {
 
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
     if (m->nram == HV_MAX_RAM) return -1;
+    if (!m->born_at) m->born_at = mach_absolute_time(); /* milestone lines run from the first RAM region */
     HvRam *r = &m->ram[m->nram++];
     r->pa = pa;
     r->size = size;
@@ -1312,6 +1313,18 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
     if (m->nmmio == HV_MAX_MMIO) return -1;
     m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0};
     return 0;
+}
+
+/* One-shot milestone lines (the plan's comparable phase labels): each phase of a boot is printed
+   once, at ms since the machine's first RAM region was added, so a log's boot-to-login can be
+   read the same way across OSes, CPU counts and cache states without lining up interval lines.
+   The dispatcher calls this from its fetch/translate path (which every miss passes); the atomic
+   bit test keeps it one line per phase per machine. */
+void hv_machine_milestone(HvMachine *m, unsigned bit, const char *name) {
+    uint32_t mask = 1u << bit;
+    if (__atomic_fetch_or(&m->milestones, mask, __ATOMIC_ACQ_REL) & mask) return;
+    fprintf(stderr, "hengevm: milestone: %s at %.1f ms\n", name,
+            m->born_at ? (double)(mach_absolute_time() - m->born_at) / 24000.0 : 0.0);
 }
 
 /* Whether the iBoot image at 0x7006c000 in guest RAM is macOS 27's (mBoot-20457): the one
@@ -1408,9 +1421,22 @@ int hv_iboot_patch_low_ram_page(uint8_t *ram, uint64_t ram_size, uint64_t ram_ba
 }
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
+    /* Almost every lookup is the region of the last one on this thread (the slow-memory helper asks
+       for each access's region; an MMIO address misses all of them). Check the last region before
+       scanning; the bounds check makes a hit correct whatever the cache holds. */
+    static __thread HvMachine *last_m;
+    static __thread int last_i = -1;
+    if (last_m == m && last_i >= 0 && last_i < m->nram) {
+        HvRam *r = &m->ram[last_i];
+        if (pa - r->pa < r->size) return r;
+    }
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
-        if (pa - r->pa < r->size) return r;
+        if (pa - r->pa < r->size) {
+            last_m = m;
+            last_i = i;
+            return r;
+        }
     }
     return NULL;
 }

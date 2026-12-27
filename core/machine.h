@@ -169,7 +169,8 @@ typedef struct HvStats {
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
     uint64_t flush_why[8];
-    uint64_t ttbr1_base_flushes, ttbr1_asid_flushes; /* TTBR1 changes: kernel-only flush vs full (ASID field changed under TCR.A1) */
+    uint64_t ttbr1_base_flushes, ttbr1_asid_flushes; /* TTBR1 changes: kernel-only flush (base only) and kernel-only with TCR.A1's ASID field also changed */
+    uint64_t ttbr1_asid_only;  /* TTBR1 writes that changed only the ASID field under TCR.A1: no translation changed, no flush */
     uint64_t smc_kept, smc_quiet, smc_atomic; /* HV_SMC_FINE: writes to a code page that kept its blocks; pages dropped for too many such writes, and by atomics */
     uint64_t revived, revive_changed, revive_born_stale, revive_unchained; /* HV_REVIVE: stale blocks put back, lookups whose instructions had changed, blocks published stale, in-page exits unchained */
     uint64_t flush_after_switch[4];
@@ -183,6 +184,9 @@ typedef struct HvStats {
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t cache_replays;   /* blocks placed from the persistent translation cache instead of being emitted */
     uint64_t cache_spill;     /* of them, from the spill file: what making room dropped and kept */
+    uint64_t replay_key_hits, replay_key_bad; /* direct (va,pa,flags) lookups answered / found but unusable: hash, plan parse or placement failed */
+    uint64_t replay_content_hits, replay_content_miss; /* same-bytes (content) lookups that placed the block / found nothing */
+    uint64_t replay_anchor0;  /* plans placed that were recorded before their boot's text anchor was known: indexed by raw VA, so slid kernels can only answer them through content */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[14];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
@@ -488,6 +492,8 @@ typedef struct HvMachine {
     uint64_t watch_pa;   /* debugging: the same by physical address */
     HvStats stats, last_stats;
     uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
+    uint64_t born_at;    /* host ticks when the machine's RAM was added (hv_vm_create): milestone lines are ms since this */
+    uint32_t milestones; /* one-shot milestone lines printed so far (HV_MS_* bits) */
     uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
     uint32_t proc_gen;        /* the same for the CPUs' procs */
     int login_screen_seen;    /* the login screen is up: SecurityAgent sampled or found on the process list since this boot (latched) */
@@ -631,6 +637,13 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
+
+/* One-shot milestone lines, ms since the machine's first RAM region (core/machine.c): which bit of
+   m->milestones marks it and its name. The dispatcher reports kernel entry (the first high-VA EL1
+   block, iBoot's exit) and the first user (EL0) code; a boot's log then has comparable phase
+   timestamps whatever the OS, CPU count or cache state. */
+enum { HV_MS_KERNEL = 0, HV_MS_USER = 1 };
+void hv_machine_milestone(HvMachine *m, unsigned bit, const char *name);
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
 /* Patch macOS 27's iBootStage1 (mBoot-20457) assert that usable RAM is at least 2 GB
