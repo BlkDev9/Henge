@@ -6,6 +6,22 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The cross-page branch thunk looks its target up in the indirect-branch cache's right set again
+- The log of build `f552490` has the guest slow in spots; the branch cache is one reason.
+  `f552490` made the indirect-branch cache eight ways in 32768 sets (128-byte sets, 15-bit set
+  index, `hv_ijc_set`/`HV_IJC_SET_SHIFT`), and translated blocks' own lookup was updated, but
+  `_hv_xjump_thunk` (`host/enter.S`) still computed the old two-way set: a 17-bit index
+  (`#(IJC_BITS - 1)`) shifted by 5 (32-byte sets). Every lookup it made read the wrong slot of the
+  table, missed (a tag only ever sits in its own set), and fell into `hv_ijc_resolve`'s C path — the
+  full save/restore, hash and fill — or the dispatcher, for every direct branch to another page
+  that was not chained and every chained exit whose page check missed. It now uses `IJC_SET_BITS`
+  (15) and `IJC_SET_SHIFT` (7), the same set `hv_ijc_set` picks.
+- Not a correctness bug: a miss resolves to the same block, so the guest behaved the same, only
+  slower. Built clean and `build/test_mmu` (426 checks), `build/test_boot27` (34 checks) and
+  `build/test_jit` (12 programs x 2 seeds, 0 failures) pass on the build Mac. Not booted in a guest:
+  the next log's `light branch-cache fills ... (lookup ...)` should be far lower and the blocks/s
+  steadier.
+
 ### Indirect-branch cache: eight ways a set (`core/cpu.h`, `core/mmu.h`, `core/mmu.c`, `core/translate.c`, `core/dispatch.c`, `host/enter.S`)
 - The per-flags indirect-branch cache was two ways in 131072 sets (256K entries, 4 MB a
   table): a third target hashing to a set evicted a live one, and the boot27 benchmark's

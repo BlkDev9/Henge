@@ -46,6 +46,13 @@
 #define CPU_IJC_RAW_THUNK 0x5c0
 #define IJC_BITS 18
 #define IJC_WAYS 8
+/* A set is IJC_WAYS {tag, code} pairs (128 bytes): its hash field is the low IJC_SET_BITS of
+   (tag ^ tag >> 16 ^ tag >> 46) >> 2, as hv_ijc_set computes it, and its byte offset the field
+   shifted by IJC_SET_SHIFT. The xjump thunk below used the old two-way layout (17 bits, lsl #5)
+   after the cache went to eight ways in 32768 sets: every lookup it made was at the wrong set,
+   missed, and resolved through hv_ijc_resolve. */
+#define IJC_SET_BITS (IJC_BITS - 3)
+#define IJC_SET_SHIFT 7
 
     .text
     .p2align 2
@@ -573,8 +580,8 @@ _hv_xjump_thunk:
     eor x7, x15, x7               // the tag
     eor x15, x7, x7, lsr #16
     eor x15, x15, x7, lsr #46
-    ubfx x15, x15, #2, #(IJC_BITS - 1)
-    add x6, x6, x15, lsl #5       // the set: two entries
+    ubfx x15, x15, #2, #IJC_SET_BITS
+    add x6, x6, x15, lsl #IJC_SET_SHIFT   // the set: eight ways
     ldr x15, [x6]
     eor x15, x15, x7
     cbnz x15, 6f
