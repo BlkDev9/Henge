@@ -704,14 +704,15 @@ static int init_rest(HvMachine *m) {
         const char *v = getenv("HV_TRANS_CACHE_MB");
         if (v && atoi(v) >= 4) mb = (size_t)atoi(v) > 4096 ? 4096 : (size_t)atoi(v);
         else if (bytes > (size_t)1536 << 20) mb = bytes >> 20;
-        /* An entry is 48 B and the mean plan in the 2026-12-26 logs was 420-424 B, so sizing the
-           table at 512 B a plan filled it at ~72-79% of the arena and turned over before the byte
-           gate could use the space (the turn-over then left it at 87.5% of the table, above the
-           gate's headroom). The compact plan format (16-byte header, 6-byte links, 24-byte exits)
-           shrank the mean by roughly 15%; 384 B a plan keeps that margin so the bytes gate and the
-           entry gate close together, with the entry table's memory still proportional to the arena
-           the app chose. The absolute ceiling stays 2^23 entries. */
-        size_t plans = (mb << 20) / 384;
+        /* An entry is 48 B and the mean plan in the 2026-12-27 log (build 4af7f0d, macOS 27) was
+           353.3 B (1342.3 MB for 3,984,714 plans): the compact format's 384 B a plan left the entry
+           table at 95% when the loaded file held 87.4% of the arena's bytes, so the warm gate was
+           closed at boot start on entry count and spilled/dropped 2.06M plans. 352 B a plan gives
+           4,575,604 entries at 1.5 GB (~219 MB), putting both gates at ~87% for that file so the
+           gate stays open through the first boot second (bytes and entries then close together).
+           If plans average larger than 352 B the arena fills first instead; make_room_locked then
+           drops a quarter of it, so the stall stays bounded. The absolute ceiling stays 2^23 entries. */
+        size_t plans = (mb << 20) / 352;
         if (plans < (1u << 16)) plans = 1u << 16;
         if (plans > (1u << 23)) plans = 1u << 23;
         if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;
@@ -1063,10 +1064,14 @@ void hv_cpu_kick(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
 }
 
-/* Return tables: nothing to return to. A tag is never 0: salts are not, and no VA has their bits. */
+/* Return tables: nothing to return to. A tag is never 0: salts are not, and no VA has their bits.
+   The user half keeps the current process's id (the top 16 bits of ijc_salt[0], or 1 when no
+   process id exists yet) with generation 0; the kernel half gets the ordinary counter salt. */
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
-    cpu->ret_salt[0] = cpu->ret_salt[1] = 1ull << 48;
+    uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
+    cpu->ret_salt[0] = pid ? pid : 1ull << 48;
+    cpu->ret_salt[1] = 1ull << 48;
 }
 
 /* Most wakes find the CPU running, and exit_req is all it needs: the lock and the signal are only

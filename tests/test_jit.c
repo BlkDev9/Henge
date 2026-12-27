@@ -722,7 +722,8 @@ static int test_evict_return(void) {
         const uint64_t *ent = (const uint64_t *)(cpu.ret_tab[flags[k] & (HV_IJC_TABLES - 1)] + (size_t)idx * 16);
         bad |= ent[0] != 0 || ent[1] != 0;
     }
-    bad |= cpu.ret_salt[0] != 1ull << 48 || cpu.ret_salt[1] != 1ull << 48;
+    uint64_t want_user = cpu.ijc_salt[0] & 0xffff000000000000ull;
+    bad |= want_user == 0 || cpu.ret_salt[0] != want_user || cpu.ret_salt[1] != 1ull << 48;
     hv_machine_free(&m);
     printf("an eviction clears the return tables again before it hands the segment back (%d visits): %s\n", visits,
            bad ? "FAIL" : "ok");

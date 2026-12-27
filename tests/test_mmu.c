@@ -556,6 +556,52 @@ int main(void) {
         hv_self = self;
     }
 
+    /* User return-table salts belong to the address space: a switch keeps each space's returns
+       (the salt's top 16 bits are the ASID's cid), switching back restores the same salt, and a
+       user range flush bumps the generation (bits 47..32) for every process so no stale return
+       matches. An ASID drop gives the space a fresh id. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        uint64_t ra = alloc_table(), rb = alloc_table();
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sa = cpu.ret_salt[0], ca = cpu.asid_cid[0x31];
+        checks++;
+        if (ca == 0 || (sa >> 48) != ca) printf("  FAIL return salt: not tied to the ASID's id\n"), failures++;
+        uint64_t kg = (sa >> 32) & 0xffff;
+        uint64_t ks = cpu.ret_salt[1];
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb = cpu.ret_salt[0];
+        checks += 2;
+        if ((sb >> 48) == (sa >> 48)) printf("  FAIL return salt: two processes share an id\n"), failures++;
+        if (cpu.ret_salt[1] != ks) printf("  FAIL return salt: a user switch moved the kernel salt\n"), failures++;
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switching back lost the process's entries\n"), failures++;
+        hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 0x32); /* a range in a non-current space */
+        uint64_t sg = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg >> 48) != (sa >> 48) || ((sg >> 32) & 0xffff) == kg)
+            printf("  FAIL return salt: a user range flush did not bump the generation\n"), failures++;
+        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
+        uint64_t sp = cpu.ret_salt[0];
+        checks += 2;
+        if ((sp >> 48) != (sa >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
+            printf("  FAIL return salt: a user page flush did not bump the generation\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        checks++;
+        if (cpu.ret_salt[0] != sp) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        hv_ijc_drop_asid(&cpu, 0x31);
+        checks++;
+        if (cpu.ret_salt[0] == sp || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+    }
+
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list
        (HvRam.xhead through slot_xnext), as chain() in dispatch.c makes it. */
     {

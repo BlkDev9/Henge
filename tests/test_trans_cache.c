@@ -1299,7 +1299,7 @@ int main(void) {
 
     /* The gate also reads the entry table: a warm cache whose entries reach the threshold sends
        first-seen plans past the arena even while the arena's bytes are below theirs. Plans average
-       less than the 512 bytes an entry is sized for, so the table can fill first. */
+       less than the 352 bytes an entry is sized for, so the table can fill first. */
     {
         HvTransCache gt;
         CHECK(hv_trans_cache_init(&gt, 10, 1 << 20) == 0);

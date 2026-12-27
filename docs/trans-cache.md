@@ -230,8 +230,10 @@ follows its blob.
 The cache holds 1.5 GB of plans per boot by default, whatever the code cache is, and the code
 cache's own size when that is above 1.5 GB (the 1.8 GB choice gets 1.8 GB; `HV_TRANS_CACHE_MB`
 names the arena exactly, up to 4 GB -- the most a 32-bit plan offset can address) and between 65536
-and 8M entries, sized from the arena at about one plan in 384 bytes (the compact plan format's
-measured mean is well under that; it was 448 before the header, link and exit records shrank). The entries used to stop at
+and 8M entries, sized from the arena at about one plan in 352 bytes (the compact plan format's
+measured mean was 353.3 B in the 2026-12-27 macOS 27 log, build 4af7f0d; it was 384 before and
+448 before the header, link and exit records shrank, which left the entry table at 95% when a loaded
+file held 87% of the arena's bytes). The entries used to stop at
 65536 whatever the arena was, which capped a boot at about 30 MB of plans however much room it had
 been given. The spill below is where a bigger cache really lives:
 it is the size of the code cache, and it is written as plans are dropped rather than copied whole at
@@ -239,12 +241,12 @@ a save.
 
 What making room drops is not lost: it goes to the spill file (see below). A boot that first fills it cannot keep anything more once full, so making room
 matters: a full cache drops the oldest plans **nothing replayed since the last turn-over**, then
-frees **half the arena**, and only if that was not enough does it drop the oldest of the ones it did
+frees **a quarter of the arena**, and only if that was not enough does it drop the oldest of the ones it did
 replay. It used to free a quarter and then compact the survivors down the arena, which is where a
-turn-over's seconds went; the drop is a run of set bits now (see below), so what the fraction buys
-is only how often a turn-over happens, and half trades half the retention window for half the
-turn-overs (`core/trans_cache.c`, `make_room_locked`; it was a quarter for the whole life of the
-compacting design, and the fraction is one number if a log says the window matters more). The mark is
+turn-over's seconds went; the drop is a run of set bits now (see below), and a half-arena drop was
+tried for fewer turn-overs, but the 2026-12-27 log spent 391-396 ms in the `free` phase of one
+1,048,577-plan quarter-drop under memory pressure, so a quarter keeps the guest-visible stall bounded
+and the retention window three quarters wide (`core/trans_cache.c`, `make_room_locked`). The mark is
 spent by the turn-over that honoured it: a plan kept by one turn-over is kept by the next only if it
 is replayed again in between.
 
@@ -280,7 +282,7 @@ room, and only then the whole map. A scattered arena whose holes were all outsid
 used to turn over on every allocation of a size the window had no run for; making room for that case
 drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, and the gate
 also reads the entry count against the same warm percentage as the arena's bytes (plans average under
-the 384 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
+the 352 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
 whole map cannot hold a run for is simply not recorded now, which the block pays for as a
 re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores the pass for a boot
 that would rather have the plan.

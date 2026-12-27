@@ -596,15 +596,17 @@ static int arena_take_locked(HvTransCache *c, size_t need, size_t *at, size_t sc
 static int make_room_locked(HvTransCache *c, size_t need) {
     if (!c->entries || !c->count) return -1;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    /* Free the new plan's bytes, and half the arena in one go: otherwise every single plan from here
-       on would pay for a turn-over. It was a quarter, because the other three quarters had to be
-       moved down afterwards and moving them was the cost; a drop sets bits now, so what is worth
-       trading here is the retention window -- half of it -- for half as many turn-overs. */
+    /* Free the new plan's bytes, and a quarter of the arena in one go: otherwise every single plan
+       from here on would pay for a turn-over. It was half: a turn-over's `free` phase scales with
+       the batch and the 2026-12-27 log (build 4af7f0d, macOS 27) spent 391-396 ms on it for a
+       quarter-drop of 1,048,577 plans under memory pressure, so a half-drop would double the guest-
+       visible stall. A quarter also matches the entry-table drop below and keeps three quarters of
+       the retention window. */
     size_t room = arena_free_locked(c);
     size_t target = need > room ? need - room : 0;
-    /* Only a full arena pays for half of it: a full entry table with room in the arena just frees
+    /* Only a full arena pays for a quarter of it: a full entry table with room in the arena just frees
        entries, or every plan would turn over a 24 MB arena. */
-    if (target && c->arena_capacity / 2 > target) target = c->arena_capacity / 2;
+    if (target && c->arena_capacity / 4 > target) target = c->arena_capacity / 4;
     /* And entries go in a batch, for the same reason. Zero when the table has room. A full table
        drops a quarter, not an eighth: with the gate at 90% of the table, dropping only 1/8 leaves
        the table at 87.5% -- only 2.5% above the gate -- so nearly every first-seen plan after a
@@ -1129,7 +1131,7 @@ int hv_trans_cache_spill_full(const HvTransCache *c) {
 /* The recording gate's policy: a cold cache records everything into the arena; a warm cache records
    first-seen plans into the arena while both its live plans and its entry count are below warm_pct of
    their capacities, and past either threshold only blocks that came back once (hv_trans_cache_hot).
-   The entry table fills before the bytes gate can when plans are smaller than the 512 bytes an entry is
+   The entry table fills before the bytes gate can when plans are smaller than the 352 bytes an entry is
    sized for (the 2026-12-26 Sequoia log filled all 3.1M entries at 80% of the arena live), so gating on
    both keeps the table from packing with first-seen plans and turning over on every allocation past it.
    What does not go into the arena goes to the spill until the boot's cold budget is spent, then is

@@ -39,7 +39,11 @@ translated block unchanged. Only these are rewritten:
   the dispatcher;
   and returns go through a per-CPU return table (32768 entries for each flags
   value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
-  at 0x801000; 4x the old table, which collided call sites 32 KB apart);
+  at 0x801000; 4x the old table, which collided call sites 32 KB apart). Its user
+  salt is the current address space's id plus a generation, so a process switch
+  keeps each process's returns and switching back finds them, while a user page
+  or range flush bumps the generation; the kernel salt is bumped on kernel
+  mapping changes;
 - system register access, exceptions, and barriers that touch guest state, which
   call helpers;
 - pointer-authentication instructions, which become a strip or a no-op, since the

@@ -6,6 +6,37 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The `4af7f0d` log: entry sizing aligned with compact plans, bounded turn-overs, and return salts that survive process switches
+- The 2026-12-27 log (build `0.3.5 (101) 4af7f0d72914`: two macOS 27 runs, one macOS 15 run) showed the
+  warm macOS 27 cache loading 3,984,714 plans (1342.3 MB, mean **353.3 B**) into a 4,194,304-entry table:
+  entries were at 95% while bytes were at 87.4%, so the 90% warm gate was closed from the first second
+  and spilled/dropped 2.06M plans (`gate spilled 1,445,611, dropped 2,056,917`). `core/machine.c` now
+  sizes the entry table at **352 B a plan** (1.5 GB arena -> 4,575,604 entries, ~219 MB), putting both
+  gates at ~87% for the same file so the gate stays open through the first boot second (where the
+  kernel entry and first user milestones are). If a boot's plans average larger than 352 B the arena
+  fills first instead; `make_room_locked` now frees a **quarter of the arena** rather than half, matching
+  the entry-table quarter-drop, so a byte-full turn-over cannot double the 391-396 ms `free` phase the
+  log measured for a 1,048,577-plan quarter-drop (`core/trans_cache.c`, `docs/trans-cache.md`).
+- The log's `light branch-cache fills` (499-822K/s, raw-return 177-461K/s) were mostly **return-table
+  misses caused by salt resets**: `hv_ijc_switch` called `ret_new(cpu, 0)` on every process switch
+  (95-170K/s in the macOS 15 run), wiping every process's return predictions, and user page/range TLBIs
+  wiped them again (`core/mmu.c`). The user return salt is now
+  `(process id << 48) | (generation << 32)`: the id is the current ASID's `ijc_salt[0]` cid, so switching
+  back to a process restores its salt (and its cached returns), and only a user page/range flush or
+  `hv_ijc_reset` bumps the generation (invalidating all user returns on that CPU, including the
+  non-current process's); the kernel salt keeps its previous counter. `ret_new_remote` bumps the
+  generation word atomically and `ret_user_switch` uses a CAS to preserve a concurrent remote bump;
+  `hv_ret_clear` now seeds the user salt with the current process id. `tests/test_mmu.c` adds a
+  switch/salt/generation/ASID-drop case (436 checks, 0 failures); `tests/test_jit.c`'s eviction-clear
+  check follows the new cleared user salt. The log's other findings (TTBR1 base+ASID burst still clears
+  the kernel half 17.7K times/s in the first second though user caches survive; warm early replay is low
+  because the first cold file was saved after it had already dropped its earliest plans; the 509 ms late
+  turn-over `free` phase; a one-off XNU debugger trap in run 1; `translated` still 40-60% of time) are
+  recorded in `/scratchpad/macos-27-performance-plan.md` §14.
+- Verification: `build/test_mmu` (436 checks), `test_boot27` (34), `test_exc` (110), `test_devices`
+  (742), `test_workload` (16), `test_trans_cache`, `test_jit`, `test_mem` all pass and `make
+  ios-sim-lib IOS_STUBS=1 -j4` is clean. Not booted in a guest.
+
 ### The cross-page branch thunk looks its target up in the indirect-branch cache's right set again
 - The log of build `f552490` has the guest slow in spots; the branch cache is one reason.
   `f552490` made the indirect-branch cache eight ways in 32768 sets (128-byte sets, 15-bit set

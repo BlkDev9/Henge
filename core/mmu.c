@@ -728,6 +728,7 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
 }
 
 /* A user id no tag in the tables uses yet; when they run out, empty the user tables and start over. */
+static void ret_new(HvCpu *cpu, int kernel);
 static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->next_cid == 0 || cpu->next_cid > 0xffff) {
         if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks, 0, 65536 * sizeof *cpu->pc_state->cid_chunks);
@@ -737,31 +738,62 @@ static uint16_t fresh_cid(HvCpu *cpu) {
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
         cpu->nasid_log = 0;
         cpu->next_cid = 1;
+        ret_new(cpu, 0); /* old ids repeat: no user return entry may answer under one */
     }
     if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks[cpu->next_cid], 0, sizeof cpu->pc_state->cid_chunks[0]);
     return (uint16_t)cpu->next_cid++;
 }
 
 /* Empty a half of the return tables by giving it a new salt. From the CPU's own thread;
-   the salts run out here, and it is the only one that may clear the tables. */
+   the salts run out here, and it is the only one that may clear the tables. The user half's
+   generation lives in bits 47..32 (the process id in bits 63..48 stays); the kernel half keeps
+   its bits 63..48 counter. A tag is VA ^ salt, so any change of either empties that half. */
 static void ret_new(HvCpu *cpu, int kernel) {
-    if (cpu->ret_salt[kernel] >> 48 >= 0xf000) {
-        hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
+    if (kernel) {
+        if (cpu->ret_salt[1] >> 48 >= 0xf000) {
+            hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
+            return;
+        }
+        __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
         return;
     }
-    __atomic_add_fetch(&cpu->ret_salt[kernel], 1ull << 48, __ATOMIC_RELAXED);
+    if (((cpu->ret_salt[0] >> 32) & 0xffff) >= 0xf000) {
+        hv_ret_clear(cpu);
+        return;
+    }
+    __atomic_add_fetch(&cpu->ret_salt[0], 1ull << 32, __ATOMIC_RELAXED);
 }
 
 /* The same from another CPU's thread. 0 if it is too near running out to do it here. */
 static int ret_new_remote(HvCpu *cpu, int kernel) {
-    if (__atomic_load_n(&cpu->ret_salt[kernel], __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
-    __atomic_add_fetch(&cpu->ret_salt[kernel], 1ull << 48, __ATOMIC_RELAXED);
+    if (kernel) {
+        if (__atomic_load_n(&cpu->ret_salt[1], __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
+        __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
+        return 1;
+    }
+    uint64_t s = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
+    if (((s >> 32) & 0xffff) >= 0xff00) return 0;
+    __atomic_add_fetch(&cpu->ret_salt[0], 1ull << 32, __ATOMIC_RELAXED);
     return 1;
+}
+
+/* Point the user return tables at the process now current: its id is the top 16 bits of
+   ijc_salt[0], and the generation is kept so a flush still invalidates every process's returns.
+   Switching away and back to an address space restores the same salt, so its return entries
+   (keyed by guest VA and its own tag) answer again; a different process's id never matches. */
+static void ret_user_switch(HvCpu *cpu) {
+    uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
+    if (!pid) pid = 1ull << 48;
+    /* A remote TLBI may bump the generation (bits 47..32) at the same time: keep its value. */
+    uint64_t old = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t nv = pid | (old & 0x0000ffff00000000ull);
+        if (__atomic_compare_exchange_n(&cpu->ret_salt[0], &old, nv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+    }
 }
 
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
-    ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     /* A low-VA EL1 block (iBootStage1/2) is cached under the TTBR0 mapping it ran with, as a user block is: a switch
        gives the EL1 half a new salt too, once, and the next low-VA EL1 block fill arms it again. */
     if (cpu->pc_state && cpu->pc_state->low_el1) {
@@ -777,6 +809,7 @@ void hv_ijc_switch(HvCpu *cpu) {
     }
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
+        ret_user_switch(cpu);
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
@@ -791,6 +824,7 @@ void hv_ijc_switch(HvCpu *cpu) {
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
     }
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
+    ret_user_switch(cpu);
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
@@ -1111,7 +1145,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
         const HvTlbEntry *t1 = hv_tlb_ent(cpu, sl, 1), *t2 = hv_tlb_ent(cpu, sl, 2);
         int el1_code = t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend);
-        int user_some = !kernel && (asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0);
+        int user_some = !kernel; /* returns of every process use the user generation: a page unmap of any space invalidates them */
         if (el1_code) { /* kernel half (high kernel VA, or low-VA EL1 code in iBoot) */
             if (!remote) ret_new(cpu, 1);
             else if (!ret_new_remote(cpu, 1)) return 0;
@@ -1217,7 +1251,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         hv_ijc_reset(cpu, 0);
         return;
     }
-    if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
+    ret_new(cpu, 0); /* the range's process may not be current: its returns are kept across switches now */
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
     if (!cid) return; /* nothing cached for it */
