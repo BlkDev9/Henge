@@ -1353,10 +1353,10 @@ private struct TabPill: View {
 
     /// One pill's label. On iPad it is the floating pill the Mac's pages have always had:
     /// the symbol beside the words, a 20-point row. On iPhone it follows the system's own
-    /// tab bar — icon above the words, a taller 40-point group in equal thirds across the
-    /// bar, so the three read as the device's tabs and their capsules sit concentric with
-    /// the bar round them. A pointer over any pill (chosen or not) lifts the whole label a
-    /// step, and lets it back down as it leaves.
+    /// tab bar — icon above the words, a taller 40-point group, each pill as wide as its
+    /// label so the bar itself hugs its three items the way the native floating tab bar
+    /// does, its capsules concentric with the bar round them. A pointer over any pill
+    /// (chosen or not) lifts the whole label a step, and lets it back down as it leaves.
     @ViewBuilder private func pillLabel(_ t: RootView.Tab) -> some View {
         if Device.isPad {
             HStack(spacing: 6) {
@@ -1394,8 +1394,8 @@ private struct TabPill: View {
             .foregroundStyle(Desk.dim)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            // Equal thirds across the bar, as the system's own tab bar lays its items out.
-            .frame(maxWidth: .infinity)
+            // Each pill hugs its label, so the bar is as wide as its three items and no
+            // more — the native tab bar's floating pill, not a rail across the window.
             // The frame is still the pill's own: the highlight and the accent copy are
             // measured from it, so a capsule stays concentric with the bar's.
             .background {

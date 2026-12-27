@@ -6,6 +6,13 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The iPhone tab pill bar hugs its items instead of spanning the window
+- Each iPhone pill label took `.frame(maxWidth: .infinity)`, so the three stretched into
+  equal thirds and the bar ran nearly the window's width. The pills now hug their labels,
+  so the bar is only as wide as its three items and the safe-area inset centres it — the
+  native floating tab bar's shape. The highlight, the accent copy and the drag still read
+  the pills' own measured frames, so nothing else in the bar changes (HengeApp.swift).
+
 ### User mappings' translation anchors, and a page pre-decode pass (the desktop's translation churn)
 - The 2026-12-27 log's desktop numbers (`/scratchpad/henge.log`: 25-95K blocks/s translated, translate
   ticks at 70-290% of wall time, the 512 MB ring turning over 5.5-7.4M blocks a session, the arena at
