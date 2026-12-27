@@ -6,7 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A port the driver leaves in polling trains on its own, and a reset already reported is not reported again
+- The `a314926d` run log's remaining xHCI storm was the boot's connect phase, not the desktop: a
+  port sat in PLS=polling from `port_connect` (or a connect) for ever — real hardware's link
+  training finishes on its own and the port asserts PLC in U0, and nothing here did that. The
+  guest polled PORTSC ~130K/s and retried port resets against the stuck port for seconds every
+  boot (58–65K port events/s against 5–10 commands/s; at desktop it was already quiet). Two fixes
+  (`devices/xhci.c`): `hv_xhci_poll` moves a connected port the controller is running out of
+  polling to U0 with PLC and one port-status event (re-checked against the port's state at apply
+  time, and only while `USBCMD.RS` — a halted controller's port is not being polled); and the
+  port-reset path follows QEMU's `xhci_port_notify`, reporting a change only when its bit is not
+  already pending, so a driver retrying the reset against a PRC it has not handled no longer
+  raises an event per write.
+- `tests/test_usb_touchscreen.c` runs the sequence: ports left polling by an HCRST train to U0
+  with one event each once the controller runs and nothing further after; a port reset reports
+  once, a retry with PRC pending reports nothing, and one handled and repeated reports again.
+
+### The boot veil's "guest isn't starting" judge waits fifteen seconds
+- A warm boot's iBoot ran past five seconds on the boot CPU alone and the app's judge logged
+  "only 1 of 2 CPUs on for 5 s with no frame drawn … the guest isn't starting" before starting
+  fine (build a314926d, boot 2). The window is now fifteen seconds, with the comment naming why
+  (`ios/Henge/SessionView.swift`).
+
 ### Warm-cache replay diagnostics, the entry table stops creeping, and comparable milestone lines
+- The `first user code` milestone fired before iBootStage1 (9.7 ms into every boot) because the
+  CPU's `el` field holds the reset value (0) for a boot's first blocks; it now waits for the
+  `kernel entry` milestone (`core/dispatch.c`). The `a314926d` run log caught it: `kernel entry at
+  946.5 ms` was right, `first user code at 9.7 ms` was not.
 - The plan's open items that needed no new diagnostics are in. The persistent cache's load no longer
   lets a warm file grow its own entry table: `hv_trans_cache_load` keeps the capacity the boot
   configured for its arena (`HV_TRANS_CACHE_MB / 512`) and takes the file's count plus an eighth only

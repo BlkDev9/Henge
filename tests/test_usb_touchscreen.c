@@ -165,6 +165,32 @@ int main(void) {
         x->pci.bar_write(&x->pci, 0, 0x470, (1u << 9) | (1u << 16) | (0u << 5), 4); /* still U0: no event */
         assert((uint32_t)x->dg.port_events == events_before + 1);
     }
+    /* A connected port the driver leaves in polling comes out of it on its own (the xHCI port
+       state machine's link training): U0 with PLC, one event, and not again. A port reset already
+       reported (PRC pending, the driver has not handled it) reports nothing on a retry. The
+       2026-12-27 boots' first seconds polled a polling port ~130K/s and retried resets, 58-65K
+       port events/s against 5-10 commands/s. */
+    {
+        x->pci.bar_write(&x->pci, 0, 0x40, 2, 4);   /* HCRST: port_connect puts the ports in polling */
+        assert(((x->pci.bar_read(&x->pci, 0, 0x440, 4) >> 5) & 0xf) == 7); /* port 1 polling */
+        x->pci.bar_write(&x->pci, 0, 0x40, 1, 4);   /* run */
+        uint32_t events_before = (uint32_t)x->dg.port_events;
+        hv_xhci_poll(x);
+        assert(((x->pci.bar_read(&x->pci, 0, 0x440, 4) >> 5) & 0xf) == 0); /* the link trained */
+        assert(x->pci.bar_read(&x->pci, 0, 0x440, 4) & (1u << 22));       /* PLC */
+        assert((uint32_t)x->dg.port_events == events_before + 4); /* ports 1-4 all trained (the touch bar is off) */
+        hv_xhci_poll(x);                            /* U0 now: nothing further */
+        assert((uint32_t)x->dg.port_events == events_before + 4);
+        x->pci.bar_write(&x->pci, 0, 0x440, (1u << 9) | (1u << 4), 4);  /* port reset: reported once */
+        assert(x->pci.bar_read(&x->pci, 0, 0x440, 4) & (1u << 21));     /* PRC */
+        assert((uint32_t)x->dg.port_events == events_before + 5);
+        x->pci.bar_write(&x->pci, 0, 0x440, (1u << 9) | (1u << 4), 4);  /* retried with PRC pending */
+        assert((uint32_t)x->dg.port_events == events_before + 5);
+        x->pci.bar_write(&x->pci, 0, 0x440, 1u << 21, 4);              /* the driver handles PRC */
+        x->pci.bar_write(&x->pci, 0, 0x440, (1u << 9) | (1u << 4), 4);  /* and resets again: reported */
+        assert((uint32_t)x->dg.port_events == events_before + 6);
+        x->pci.bar_write(&x->pci, 0, 0x40, 2, 4);   /* HCRST back to idle for the tests after */
+    }
     setenv("HV_USB_TOUCHSCREEN_DELAYED", "1", 1);
     HvXhci *delayed = hv_xhci_create(&machine, &bus);
     unsetenv("HV_USB_TOUCHSCREEN_DELAYED");

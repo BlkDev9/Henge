@@ -2437,7 +2437,11 @@ static int run_loop(HvCpu *cpu, int one) {
            as print_stats does: the host FPCR/FPSR hold the guest's here, so park them around it
            (an fprintf's FP use under the guest's FPCR/FPSR shows up as wrong results in it). */
         if (milestones_lazy()) {
-            int say = cpu->el == 1 ? (int)((cpu->pc >> 55) & 1) : !cpu->el;
+            /* "First user code" is only meaningful after the kernel is in: the CPU's el field is the
+               reset value (0) for a boot's first blocks, and iBoot runs before the guest raises EL1
+               -- without the gate the line fired at 9.7 ms into every boot, before iBootStage1. */
+            int say = cpu->el == 1 ? (int)((cpu->pc >> 55) & 1)
+                                   : !cpu->el && (m->milestones & (1u << HV_MS_KERNEL));
             if (say) {
                 hv_fp_leave(cpu);
                 uint64_t fpzero = 0;

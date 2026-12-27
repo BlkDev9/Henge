@@ -773,10 +773,12 @@ struct SessionView: View {
     /// its own panic trap — CPUs halting as they panic, one of three still not halted, and
     /// never reaching the stopped state the danger branch waits on, so "Mac is starting"
     /// would spin over a dead guest for ever. Fewer CPUs on than the boot was given, held
-    /// for five seconds with no frame drawn, is a failed boot, whatever the engine calls it.
-    /// The five seconds are the decision's grace: secondary CPUs come on one by one in a
+    /// for fifteen seconds with no frame drawn, is a failed boot, whatever the engine calls
+    /// it. The seconds are the decision's grace: secondary CPUs come on one by one in a
     /// healthy boot, and a shortfall that brief is start-up, not a panic — judging it at
-    /// three seconds killed boots that were still on their way up.
+    /// three seconds killed boots that were still on their way up. Five was not enough
+    /// either: a warm boot's iBoot ran past five seconds on the boot CPU alone (2026-12-27,
+    /// build a314926d) and logged "the guest isn't starting" before starting fine.
     private func watchFrames() async {
         screenIn = false
         veilOut = false
@@ -798,9 +800,9 @@ struct SessionView: View {
             let on = henge_vm_cpus_on()
             if expected > 0 && on < expected {
                 if shortSince == nil { shortSince = Date() }
-                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 5 {
+                if !bootFailed, let shortSince, Date().timeIntervalSince(shortSince) > 15 {
                     bootFailed = true
-                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 5 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
+                    HengeLog.log("session", "only \(on) of \(expected) CPUs on for 15 s with no frame drawn (state \(henge_vm_state())): the guest isn't starting")
                     henge_vm_note_stall()
                 }
             } else {

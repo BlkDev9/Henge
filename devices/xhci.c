@@ -1234,9 +1234,14 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
             x->portsc[p] = s;
             return;
         }
+        /* QEMU's xhci_port_notify reports a change only when its bit is not already pending: a
+           driver retrying the reset against a port whose PRC it has not handled yet must not get
+           an event per write (with the port stuck in polling this wrote ~161K PORTSCs/s and raised
+           58-65K port events/s through the 2026-12-27 boots' first seconds). */
+        int pending = (s & PORT_PRC) != 0;
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
         x->portsc[p] = s;
-        port_event(x, p);
+        if (!pending) port_event(x, p);
         return;
     }
     if ((v & PORT_LWS) && (s & PORT_CCS)) {
@@ -1928,7 +1933,19 @@ static void xhci_diag(HvXhci *x) {
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
     int changed = 0;
+    unsigned link_changed = 0;
     pthread_mutex_lock(&x->mu);
+    /* A connected port the driver has not brought out of polling comes out of it on its own: real
+       link training finishes and the port asserts PLC in U0 (xHCI's port state machine). Nothing
+       here did, so a port sat in PLS=polling from port_connect (or a connect) for ever: the guest
+       polled PORTSC ~130K/s and retried port resets against it for seconds every boot (the
+       2026-12-27 storms: 58-65K port events/s against 5-10 commands/s), quiet the moment the port
+       left polling. Only a running controller: the event has to be deliverable, and a halted
+       controller's port is not being polled. */
+    if (x->usbcmd & 1)
+        for (int p = 0; p < HV_XHCI_PORTS; p++)
+            if ((x->portsc[p] & PORT_CCS) && ((x->portsc[p] >> PORT_PLS_SHIFT) & 0xfu) == 7u)
+                link_changed |= 1u << p;
     uint64_t now = touchscreen_now();
     if (x->ts_connected && !x->ts_release_phase && x->ts_deadline_ns && now >= x->ts_deadline_ns) {
         for (unsigned i = 0; i < HV_TS_FINGERS; i++) {
@@ -2022,6 +2039,16 @@ void hv_xhci_poll(HvXhci *x) {
         }
         fprintf(stderr, "hengevm: touch bar: the panel is %s\n", x->tb_connected ? "on the bus" : "off the bus");
         port_event(x, 4);
+    }
+    if (link_changed) {
+        for (int p = 0; p < HV_XHCI_PORTS; p++) {
+            if (!(link_changed & (1u << p))) continue;
+            /* Re-check under the state this visit ends with: a connect or detach may have
+               rewritten the port (the connect itself put it in polling; a detach cleared CCS). */
+            if (!((x->portsc[p] & PORT_CCS) && ((x->portsc[p] >> PORT_PLS_SHIFT) & 0xfu) == 7u)) continue;
+            x->portsc[p] = (x->portsc[p] & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PLC;
+            port_event(x, p);
+        }
     }
     if (mapped && x->ts_ep0_waiting) {
         for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
