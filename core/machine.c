@@ -707,9 +707,11 @@ static int init_rest(HvMachine *m) {
         /* An entry is 48 B and the mean plan in the 2026-12-26 logs was 420-424 B, so sizing the
            table at 512 B a plan filled it at ~72-79% of the arena and turned over before the byte
            gate could use the space (the turn-over then left it at 87.5% of the table, above the
-           gate's headroom). 448 B a plan leaves a small margin over the measured mean and gives the
-           arena the entries its bytes can actually hold. The absolute ceiling stays 2^23 entries. */
-        size_t plans = (mb << 20) / 448;
+           gate's headroom). The compact plan format (16-byte header, 6-byte links, 24-byte exits)
+           shrank the mean by roughly 15%; 384 B a plan keeps that margin so the bytes gate and the
+           entry gate close together, with the entry table's memory still proportional to the arena
+           the app chose. The absolute ceiling stays 2^23 entries. */
+        size_t plans = (mb << 20) / 384;
         if (plans < (1u << 16)) plans = 1u << 16;
         if (plans > (1u << 23)) plans = 1u << 23;
         if (hv_trans_cache_init(&m->trans_cache, plans, mb << 20) != 0) return -1;

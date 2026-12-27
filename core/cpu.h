@@ -353,11 +353,23 @@ typedef struct HvCpu {
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
-/* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
-   indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
+/* Indirect-branch cache: one table per block-flags value, HV_IJC_WAYS ways to a set.
+   The table keeps 1 << HV_IJC_BITS entries of 16 bytes (4 MB a table): 8 ways in each of
+   32768 sets. The 2026-12-27 log still showed ~1M light fills/s, and two ways threw a live
+   target out on every collision with a third; the boot27 benchmark's 8 targets hashing to
+   one set missed every branch. Way 0 stays the single tag check translated code makes; a
+   miss scans the other ways in the shared thunk, and a fill puts the newest at way 0 and
+   shifts the rest down, dropping way 7. Same memory as the 2-way table it replaces. */
 #define HV_IJC_BITS 18
 #define HV_UCODE_BITS 18
+#define HV_IJC_WAYS 8
+#define HV_IJC_SET_BITS (HV_IJC_BITS - 3)
+#define HV_IJC_SET_BYTES (HV_IJC_WAYS * 16)
+#define HV_IJC_SET_U64S (HV_IJC_WAYS * 2)
+#define HV_IJC_SET_SHIFT 7 /* log2(HV_IJC_SET_BYTES), used by translated code's ADD #imm, LSL #shift */
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
+_Static_assert((1u << HV_IJC_SET_SHIFT) == HV_IJC_SET_BYTES, "the IBC set shift matches its size");
+_Static_assert((1u << HV_IJC_SET_BITS) * HV_IJC_WAYS == (1u << HV_IJC_BITS), "the IBC set count matches its ways and entries");
 #define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");

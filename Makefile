@@ -17,7 +17,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
              -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-          $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_workload $(B)/test_dt_fixup $(B)/test_shutdown \
+          $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_workload $(B)/test_boot27 $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
           $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
           $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram $(B)/test_vtdec $(B)/test_proc_scan

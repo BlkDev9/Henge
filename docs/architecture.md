@@ -31,7 +31,12 @@ translated block unchanged. Only these are rewritten:
 - PC-relative instructions and branches, which get the guest PC filled in;
   same-page branches chain directly to the target block, including conditional
   ones, and cross-page branches check that the page still maps the same code.
-  Indirect branches go through a small cache and fall back to the dispatcher,
+  Indirect branches go through a per-CPU cache of 16 flags tables, each 32768 sets of
+  eight ways (256K entries, 4 MB): translated code checks way 0 inline, the shared thunk
+  scans the other seven, and a fill puts the newest target at way 0 and shifts the rest
+  down (the old two-way layout threw a live target out on every third collision -- the
+  boot27 benchmark's 8 targets hashing to one set missed every branch), and fall back to
+  the dispatcher;
   and returns go through a per-CPU return table (32768 entries for each flags
   value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
   at 0x801000; 4x the old table, which collided call sites 32 KB apart);
@@ -72,7 +77,7 @@ translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its en
 invalid write tag: the inline check still sends every write to the slow path, while C paths read
 the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
 still there.
-`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 16384 sets of four ways per CPU (65536 entries, 4 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26/27 macOS 27 boots (`dc64c73b77bf`, `a314926d0d3c`) showed the 4096- and 8192-set caches at 22-44% hit rate late with 59-181K/s inserts into a full set, so the extra 2 MB and a per-set tree pseudo-LRU (replacing the global clock's arbitrary way choice) target both capacity and thrash. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 16384 sets of four ways per CPU (65536 entries, 4 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26/27 macOS 27 boots (`dc64c73b77bf`, `a314926d0d3c`) showed the 4096- and 8192-set caches at 22-44% hit rate late with 59-181K/s inserts into a full set, so the extra 2 MB and a per-set tree pseudo-LRU (replacing the global clock's arbitrary way choice) target both capacity and thrash. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer. `ram_of` and `ram_of_host` keep the last region on each thread, and a TLB-miss lookup checks the walk cache before the device TLB and computes its effective address, space, tag and set once for the lookup and the fill that follows.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
 names it for a process, the table base alone for the kernel, so two address spaces never see each

@@ -325,7 +325,7 @@ int main(void) {
         for (int i = 0; i < 3; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
-            ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
+            ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, vas[i] ^ salt);
         }
         hv_tlb_flush_va_asid(&cpu, 0x100004000ull, 7);
         int want[3] = {0, 0, 1};
@@ -346,8 +346,72 @@ int main(void) {
         hv_tlb_flush_va_asid(&cpu, 0x100008000ull, -1); /* all address spaces */
         checks++;
         uint64_t now = vas[2] ^ cpu.ijc_salt[0]; /* what a lookup would compare against now */
-        if (m.percpu[0].ijc[(size_t)hv_ijc_index(now) * 2] == now) {
+        if (hv_ijc_set_ptr(m.percpu[0].ijc, now)[0] == now) {
             printf("  FAIL an all-ASID TLBI kept the entry\n");
+            failures++;
+        }
+    }
+
+    /* The indirect-branch cache has eight ways a set: targets hashing to one set stay cached
+       until a ninth arrives, a fill of a cached target moves it back to way 0 without losing
+       another, and a kernel high-VA target (top 16 bits 0xffff) fills and is found the same. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        cpu.ttbr0_el1 = 7ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t salt = cpu.ijc_salt[0];
+        const uint64_t deltas[3] = {(1ull << 19) | (1ull << 3), (1ull << 20) | (1ull << 4),
+                                    (1ull << 21) | (1ull << 5)};
+        static uint64_t vas[9];
+        static HvBlock fake[9];
+        for (int k = 0; k < 8; k++) {
+            uint64_t a = 0x100000000ull;
+            for (int b = 0; b < 3; b++)
+                if ((k >> b) & 1) a ^= deltas[b];
+            vas[k] = a;
+            fake[k] = (HvBlock){.va = a, .flags = 0, .code = (uint32_t *)(uintptr_t)(0x1000 + k * 0x10)};
+        }
+        /* The first eight share one set (their hash terms cancel); bit 17 of a VA only reaches
+           hash bits outside the 15-bit set index, so this ninth does too. */
+        uint64_t want_set = hv_ijc_set(vas[0] ^ salt);
+        int same = 1;
+        for (int k = 0; k < 8; k++)
+            if (hv_ijc_set(vas[k] ^ salt) != want_set) same = 0;
+        vas[8] = 0x100020000ull;
+        fake[8] = (HvBlock){.va = vas[8], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1080};
+        if (hv_ijc_set(vas[8] ^ salt) != want_set) same = 0;
+        checks++;
+        if (!same) printf("  FAIL ibc ways: test targets do not collide\n"), failures++;
+        uint64_t *tab = m.percpu[0].ijc;
+        uint64_t *set = hv_ijc_set_ptr(tab, vas[0] ^ salt);
+        for (int k = 0; k < 8; k++) hv_ijc_fill(&cpu, &fake[k]);
+        int all = 1;
+        for (int k = 0; k < 8; k++) all &= hv_ijc_lookup(tab, vas[k] ^ salt) != NULL;
+        checks++;
+        if (!all || set[2 * (HV_IJC_WAYS - 1)] != (vas[0] ^ salt)) {
+            printf("  FAIL ibc ways: 8 colliding targets not all kept (all %d, oldest %llx)\n", all,
+                   (unsigned long long)set[2 * (HV_IJC_WAYS - 1)]);
+            failures++;
+        }
+        hv_ijc_fill(&cpu, &fake[3]); /* refresh an entry: moves to way 0, keeps the others */
+        all = hv_ijc_lookup(tab, vas[3] ^ salt) == set && set[0] == (vas[3] ^ salt);
+        for (int k = 0; k < 8; k++) all &= hv_ijc_lookup(tab, vas[k] ^ salt) != NULL;
+        checks++;
+        if (!all) printf("  FAIL ibc ways: refilling a cached target lost another\n"), failures++;
+        hv_ijc_fill(&cpu, &fake[8]); /* a ninth target drops one */
+        int n = 0;
+        for (int w = 0; w < HV_IJC_WAYS; w++) n += set[2 * w] != 0;
+        all = hv_ijc_lookup(tab, vas[8] ^ salt) != NULL && n == HV_IJC_WAYS;
+        checks++;
+        if (!all) printf("  FAIL ibc ways: ninth target or way count wrong (%d ways)\n", n), failures++;
+        HvBlock kb = {.va = 0xfffffe0010004010ull, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x5678};
+        hv_ijc_fill(&cpu, &kb);
+        uint64_t *tab1 = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+        uint64_t ktag = kb.va ^ cpu.ijc_salt[1];
+        checks++;
+        if (hv_ijc_set_ptr(tab1, ktag)[0] != ktag || hv_ijc_lookup(tab1, ktag) == NULL) {
+            printf("  FAIL ibc ways: kernel high-VA target not cached and found\n");
             failures++;
         }
     }
@@ -367,7 +431,7 @@ int main(void) {
         for (int i = 0; i < 2; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
-            ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
+            ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, vas[i] ^ salt);
         }
         hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 7);
         checks += 3;
@@ -387,7 +451,7 @@ int main(void) {
         const uint64_t va = 0x100004010ull; /* low VA, bit 55 clear, EL1 flags */
         uint64_t salt = cpu.ijc_salt[1];
         uint64_t *tab1 = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t *ent1 = tab1 + (size_t)hv_ijc_index(va ^ salt) * 2;
+        uint64_t *ent1 = hv_ijc_set_ptr(tab1, va ^ salt);
         HvBlock fake = {.va = va, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x1234};
         hv_ijc_fill(&cpu, &fake);
         checks++;
@@ -436,8 +500,8 @@ int main(void) {
         m.hash[h] = b;
         void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1, 0);
         uint64_t rsalt = cpu.ijc_salt[1];
-        uint64_t *rent = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) +
-                         (size_t)hv_ijc_index(rva ^ rsalt) * 2;
+        uint64_t *rent = hv_ijc_set_ptr(m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8),
+                                        rva ^ rsalt);
         checks += 2;
         if (code != b->code) {
             printf("  FAIL low-VA EL1 target did not resolve from the branch cache lookup\n");
@@ -472,7 +536,7 @@ int main(void) {
             for (int i = 0; i < 2; i++) {
                 fb[i] = (HvBlock){.va = (i ? Q + 0x20 : P + 0x10), .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
                 hv_ijc_fill(&cpu, &fb[i]);
-                ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(fb[i].va ^ salt) * 2;
+                ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, fb[i].va ^ salt);
             }
             r->code_pages[10] = 1;
             r->ijc_va[10] = cases[c].note;

@@ -405,16 +405,16 @@ static void put_ijc_jump(Emit *e, int check) {
         to_exit = e->n;
         put(e, 0x35000000u | 6);                            /* cbnz w6, exit (x15 still the VA) */
     }
-    /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
+    /* The tag, VA ^ salt, also picks the set (hv_ijc_set), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
     put(e, LDR_X(6, 28, salt));
     put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
-    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
+    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_SET_BITS - 1));       /* ubfx x7, x7, #2, #set bits: the set */
     put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
-    put(e, ADD_LSL(6, 6, 7, 5));
+    put(e, ADD_LSL(6, 6, 7, HV_IJC_SET_SHIFT));
     put(e, LDR_X(7, 6, 0));                                 /* way 0's tag */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
     uint32_t to_way1 = e->n;

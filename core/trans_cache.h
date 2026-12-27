@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 23u
+#define HV_TRANS_CACHE_VERSION 24u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -104,9 +104,14 @@
    HV_CPU_TLB 0x801000), and the shared chunk trampolines the cold stubs and helper calls now
    branch to (rel kind 3/4: a branch to a loader in the block's 1 MB chunk): a version 22
    plan's TLB and return-table immediates and out-of-line branches name the old layout and
-   targets. hv_translate_emitter_stamp (core/translate.c) is part of the fingerprint as well,
-   so a change to the emitter refuses the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-23"
+   targets. Version 24 follows the indirect-branch cache going from two ways in 131072 sets to
+   eight ways in 32768 (the inline lookup's set-index width and shift change in every
+   indirect branch and xjump), and the compact plan records: a 16-byte header with 16-bit
+   counts, 6-byte links and 24-byte exits (a version 23 plan's 28-byte header, 12-byte links
+   and 32-byte exits would be read at the wrong offsets). hv_translate_emitter_stamp
+   (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
+   the file even when nobody remembered this line. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-24"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -165,26 +170,34 @@
    anchor takes the whole image in and nothing else observed. */
 #define HV_TRANS_SLIDE_WINDOW   (1ull << 32)
 
-/* A branch between the block's two parts, a pool-entry relocation, or a branch to a shared
+/* A chainable exit: the machine keeps the slot and what it patched; the file keeps the rest. The
+   slot is handed out again on replay (a slot number means nothing across a boot), so it is
+   written as zero in a file. The record is 24 bytes: the guest target, the slot, three word
+   offsets (all fit the emitter's 16384-word limit), block flags and the four state bytes.
+   Fields are ordered for alignment and direct reading from a plan blob (parse_plan views it
+   as an array of these), so the offsets are asserted. */
+typedef struct HvTransCacheSite {
+    uint64_t target;
+    uint32_t slot;
+    uint16_t at, stub, cond_at;
+    uint8_t flags;
+    uint8_t cold, stub_cold, has_cond, patched;
+} HvTransCacheSite;
+_Static_assert(sizeof(HvTransCacheSite) == 24, "a site is one 24-byte record");
+_Static_assert(offsetof(HvTransCacheSite, at) == 12 && offsetof(HvTransCacheSite, stub) == 14 &&
+               offsetof(HvTransCacheSite, cond_at) == 16 && offsetof(HvTransCacheSite, flags) == 18 &&
+               offsetof(HvTransCacheSite, cold) == 19, "site record layout");
+/* A branch between the block's parts, a pool-entry relocation, or a branch to a shared
    loader of the block's 1 MB chunk (from_cold: 0 hot->cold, 1 cold->hot, 2 pool patch whose
    target is the retry word offset, 3 cold->chunk loader, 4 hot->chunk loader whose target is
-   the loader's word offset in chunk_tramp). */
+   the loader's word offset in chunk_tramp). Offsets and targets both fit a word's 16 bits;
+   the struct is read directly from a plan blob. */
 typedef struct HvTransCacheRel {
-    uint32_t at, target;
+    uint16_t at, target;
     uint8_t from_cold;
 } HvTransCacheRel;
-
-/* A chainable exit: the machine keeps the slot and what it patched; the file keeps the rest. The
-   slot is handed out again on replay (a slot number means nothing across a boot), so it is the
-   last field and stays zero in a file: the layout is exactly the 32 bytes of a record. */
-typedef struct HvTransCacheSite {
-    uint32_t at, flags, stub, cond_at;
-    uint64_t target;
-    uint8_t cold, stub_cold, has_cond, patched;
-    uint32_t slot;
-} HvTransCacheSite;
-_Static_assert(sizeof(HvTransCacheSite) == 32, "a site is one 32-byte record");
-_Static_assert(sizeof(HvTransCacheRel) == 12, "a link is one 12-byte record");
+_Static_assert(sizeof(HvTransCacheRel) == 6, "a link is one 6-byte record");
+_Static_assert(offsetof(HvTransCacheRel, from_cold) == 4, "link record layout");
 
 typedef struct HvTransCacheEntry {
     uint64_t va, pa;

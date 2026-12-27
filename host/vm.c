@@ -567,16 +567,15 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                     if (cpu->pc_state && cpu->pc_state->ijc) {
                         for (int t = 0; t < HV_IJC_TABLES && ishown < 8; t++) {
                             const uint64_t *tab = (const uint64_t *)(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
-                            for (size_t i = 0; i < HV_IJC_TABLE_BYTES / 8 && ishown < 8; i += 4) {
-                                for (int w = 0; w < 2 && ishown < 8; w++) {
-                                    uint64_t tag = tab[i + w * 2], host = tab[i + w * 2 + 1];
+                            for (size_t i = 0; i < HV_IJC_TABLE_BYTES / 8 / HV_IJC_SET_U64S && ishown < 8; i++)
+                                for (int w = 0; w < HV_IJC_WAYS && ishown < 8; w++) {
+                                    uint64_t tag = tab[i * HV_IJC_SET_U64S + w * 2], host = tab[i * HV_IJC_SET_U64S + w * 2 + 1];
                                     if (!tag || host < pg || host >= pg + 0x4000) continue;
                                     fprintf(stderr, "  ijc table %d set %zu way %d holds rx+%llx (tag %llx, salt now %llx)\n",
-                                            t, i / 4, w, (unsigned long long)(host - rx), (unsigned long long)tag,
+                                            t, i, w, (unsigned long long)(host - rx), (unsigned long long)tag,
                                             (unsigned long long)cpu->ijc_salt[(t & 1)]);
                                     ishown++;
                                 }
-                            }
                         }
                     }
                 }

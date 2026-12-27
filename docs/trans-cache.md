@@ -140,7 +140,11 @@ load in the reordered `HvTlbEntry` with its 4 KB-aligned base and 8-byte-access 
 (version 22), and the return tables moved before the TLB in `HvCpu` and widened to 15-bit entry
 indices (`HV_CPU_RET_TAB` 0x1000, `HV_CPU_TLB` 0x801000), with the shared chunk loaders the cold
 stubs and helper calls now branch to (a boot's version 22 file holds the old TLB and return-table
-immediates and out-of-line branches, version 23); an older
+immediates and out-of-line branches, version 23). Version 24 follows the indirect-branch cache
+going from two ways in 131072 sets to eight ways in 32768 (the inline set-index width and shift
+change in every indirect branch and xjump) and the compact plan records -- a 16-byte header with
+16-bit counts, 6-byte links and 24-byte exits -- so a version 23 file's plan blobs are read at the
+old offsets; an older
 file holds the larger or helper-calling words and is made again.
 
 ## When it is used
@@ -226,7 +230,8 @@ follows its blob.
 The cache holds 1.5 GB of plans per boot by default, whatever the code cache is, and the code
 cache's own size when that is above 1.5 GB (the 1.8 GB choice gets 1.8 GB; `HV_TRANS_CACHE_MB`
 names the arena exactly, up to 4 GB -- the most a 32-bit plan offset can address) and between 65536
-and 8M entries, sized from the arena at about one plan in 512 bytes. The entries used to stop at
+and 8M entries, sized from the arena at about one plan in 384 bytes (the compact plan format's
+measured mean is well under that; it was 448 before the header, link and exit records shrank). The entries used to stop at
 65536 whatever the arena was, which capped a boot at about 30 MB of plans however much room it had
 been given. The spill below is where a bigger cache really lives:
 it is the size of the code cache, and it is written as plans are dropped rather than copied whole at
@@ -275,7 +280,7 @@ room, and only then the whole map. A scattered arena whose holes were all outsid
 used to turn over on every allocation of a size the window had no run for; making room for that case
 drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, and the gate
 also reads the entry count against the same warm percentage as the arena's bytes (plans average under
-the 512 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
+the 384 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
 whole map cannot hold a run for is simply not recorded now, which the block pays for as a
 re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores the pass for a boot
 that would rather have the plan.
@@ -326,7 +331,10 @@ trans-cache stats and save lines.
 A boot started from a file is warm only when the file covered at least half the arena: a tiny
 leftover file (the logs' iBoot-only cache from failed boots) is a cold boot with somewhere to start.
 A warm cache records first-seen blocks into the arena while both they and its entry count fit below
-the warm threshold, and past either sends them to the spill while its cold budget lasts; once the
+the warm threshold, and past either sends them to the spill while its cold budget lasts; every first
+sighting is marked in the hot filter, even while the gate is open, so a block admitted once and asked
+for again after the gate closes is admitted to the arena as one that came back instead of waiting
+for a third sighting. Once the
 arena is full making room prefers plans not replayed this boot.
 
 What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something

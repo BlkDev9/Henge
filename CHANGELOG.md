@@ -6,6 +6,94 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Indirect-branch cache: eight ways a set (`core/cpu.h`, `core/mmu.h`, `core/mmu.c`, `core/translate.c`, `core/dispatch.c`, `host/enter.S`)
+- The per-flags indirect-branch cache was two ways in 131072 sets (256K entries, 4 MB a
+  table): a third target hashing to a set evicted a live one, and the boot27 benchmark's
+  eight targets hashing to one set missed every branch (50001 `hv_ijc_resolve` fills in
+  50000 branches). It is now eight ways in 32768 sets, the same 256K entries and 4 MB per
+  table. Translated code still checks way 0 with one tag load; a miss enters the shared
+  thunk, which now scans ways 1..7 before resolving; a fill moves a cached tag back to way 0
+  or shifts the older ways down and drops way 7. `ijc_clear_page` clears all eight ways, the
+  dispatcher lookup and the stats victim read use the same set helpers (`hv_ijc_set`,
+  `hv_ijc_set_ptr`, `hv_ijc_lookup`), and `host/vm.c`'s panic dump walks sets and ways. (The
+  old dead-salt demotion test only recognized low, non-kernel VAs, so kernel high-VA tables
+  effectively had one way; the eight-way replacement makes that moot.) `tests/test_mmu.c` adds
+  a unit case for eight colliding targets, refresh, ninth-target eviction and a kernel
+  high-VA fill; `tests/test_boot27.c` checks the benchmark's fill count drops from 50001 to
+  under 64. `build/test_boot27`: IBC 8 targets x 50000 branches 2.13 ms / 50001 fills ->
+  0.31-0.38 ms / 9 fills.
+
+### Compact plan records and the warm gate's second sighting (`core/trans_cache.h`, `core/trans_cache.c`, `core/machine.c`)
+- Plan blobs are smaller: the header is 16 bytes (16-bit counts and flags) instead of 28,
+  `HvTransCacheRel` is 6 bytes (16-bit word offsets and targets, which fit the emitter's
+  16384-word limit) instead of 12, and `HvTransCacheSite` is 24 bytes (fields reordered and
+  narrowed, slot still written as zero so replay hands out its own) instead of 32. The
+  on-disk struct layouts are asserted; `plan_bytes`/`plan_write`/`parse_plan` use them.
+  `HV_TRANS_CACHE_VERSION` is 24 and the format `henge-trans-24` (also required by the IBC
+  lookup's emitted set shift and width); `docs/trans-cache.md` updated. The entry table is
+  sized at 384 B a plan instead of 448 (`core/machine.c`), keeping its count aligned with
+  the smaller byte gate: a 1536 MB arena gets 4,194,304 entries instead of 3,595,117.
+- The warm recording gate now remembers every first sighting: `hv_trans_cache_admit` calls
+  `hv_trans_cache_hot` before checking the threshold (it used to mark only past the
+  threshold), so a plan admitted while the arena was below the gate and asked for again
+  after it closes is admitted on its second sighting instead of waiting for a third. The hot
+  filter is lock-free once allocated (atomic OR in `hv_trans_cache_hot`, atomic clear in
+  `hot_clear` on reset/turn-over), so marking adds no cache-lock traffic to the translation
+  path. `tests/test_trans_cache.c` covers a first-seen block admitted below the gate then
+  admitted past it as a return, and a first-seen block dropped with no spill.
+- `build/test_boot27` additions: warm slide replay of 4099 recorded blocks at a 1 MB slide
+  with moved PAs (4099/4099 replays through content hits, 0 key, 0 anchor0, result correct);
+  cache pressure 20000 plans into a 4096-entry/1 MB cache (2.4-2.8 ms, 16 turn-overs, 16400
+  evicted, 3600 held); warm gate from 70% live admits 937 first-seen plans before the 90%
+  gate closes. A warm replay's 4099 tiny blocks now total 295120 B (mean 72 B a plan).
+
+### MMU-on/process-switch benchmark and walk-cache/TLB path tuning (`tests/test_boot27.c`, `core/mmu.c`)
+- `tests/test_boot27.c` now builds two 16 KB-granule page tables with distinct ASIDs mapping
+  the program and stack identity and one data VA to two buffers, and times four more
+  macOS-27-shaped paths: `mmu mix` (EL1, MMU on, cold TLB: 4 x 1 MB in 0.40-0.45 ms, 64 TLB
+  refills, 65 walk misses), `mmu loop` (same-space live-TLB execution baseline: 49.5-50.5 us
+  per 1 MB pass), `mmu switch` (process switch between the two spaces with the stash keeping
+  TLB entries: 51 us/pass, 0 refills, 64 stash saves/hits), and `mmu switch+TLBI` (switch
+  plus dropping the user TLB and stashes while keeping the walk cache: 52-56 us/pass, 4096
+  refills, 4160 walk hits) -- about 33 ns of refill work per 16 KB page above the execution
+  baseline, and 0.5-1.5 us/pass for the switch itself.
+- `core/mmu.c`: a walk-cache lookup computes its effective VA, address space, generation,
+  register state, tag and set once (`WcKey`, `wc_key`, `wc_find_key`) instead of recomputing
+  them in four places; `walk_fill` checks the walk cache before the device TLB and performs
+  the walk, insert and TLB fill in one window; `ram_of` and `ram_of_host` keep the last RAM
+  region on the thread (page-table descriptor reads and slow-memory lookups); and
+  `hv_tlb_refill` reuses its TLB entry pointer across the fill. The walk cache's answers,
+  descriptor re-read, device TLB, and TLBI/walk_seq protocol are unchanged (test_mmu 426
+  checks, test_mem, test_jit pass). No emitted instruction words changed in this part;
+  `build/density` is unchanged at 6.93 words per guest instruction (hot 3.95, cold 1.70,
+  pool 1.28).
+- Verification this pass (build Mac): `test_boot27` 34 checks, `test_mmu` 426, `test_exc`
+  110, `test_devices` 742, `test_workload` 16, `test_trans_cache`, `test_jit`, `test_mem`,
+  `test_classify` (43 cases), `test_operands` (36 cases), `test_jit_region`, `test_dt_fixup`,
+  `test_shutdown`, `test_pvg_surface` (32), `test_usb_touchscreen`, `test_net_wait`,
+  `test_share` (63), `test_serial`, `test_platform`, `test_legacy_vmm` (183),
+  `test_aux_nvram`, `test_vtdec`, `test_proc_scan` all pass, and `make ios-sim-lib
+  IOS_STUBS=1 -j4` is clean. Not booted in a guest yet.
+
+### A macOS 27 boot-profile benchmark: `build/test_boot27`
+- There were already `build/density` (emitted words per guest instruction on dyld/ls/zsh), `build/test_bench`
+  (native vs JIT time for calls, memory, dispatch and loop code) and `build/test_workload` (the install-profile
+  hot sites: DC ZVA on code pages, TTBR0/TVAL/TLBI/AT helpers, with timings), but nothing that timed the
+  translation-cache lookup/replay, return-table and indirect-branch misses, kept code-page stores and grouped
+  memory path together as the macOS 27 boot log presented them. `tests/test_boot27.c` +
+  `tests/boot27_programs.S` add that benchmark (also in `make test`): it fills a trans cache with 128 plans
+  per 16 KB page and times key hit/miss and content hit/miss (the content miss was the page-chain walk behind
+  the 20–67% translate time); records 4099 plans, flushes the code cache and times the warm replay; runs a
+  call pair 32 KB apart (one return slot with an 8192-entry table) and asserts the layout collides while the
+  32768-entry table misses zero times; runs 8 targets whose VAs hash to one IBC set (one lookup fill per
+  branch); stores 50K times into a translated code page (50K MEM helpers, 50K `smc_kept`); and copies 4 x 1 MB
+  through grouped pair/single accesses checking the buffer. It prints ns/op, ms and the relevant counters, so
+  each future fix can be compared against the same workload in one command: `./build/test_boot27`.
+- Baseline when the benchmark was added on the build Mac: content hit 7.1 ns/op, content miss 5.2 ns/op, key hit 8.5 ns/op;
+  warm replay 4.4 ms cold / 2.4 ms warm (4099 replays); return pair 0.71 ms with 0 raw-return fills; IBC
+  thrash 2.1 ms / 50001 fills; kept writes 1.6 ms; memory mix 0.38 ms / 64 TLB refills. 17 checks, 0 failures.
+  (The next sections record the benchmarks added since and the current 34-check baseline.)
+
 ### The translation cache's content lookup is keyed by the block, not its page; return tables are 4x larger; chunk loaders shrink emitted code
 - **Why warm macOS 27 boots translated slowly (the `a314926d` log's 20-67% `of time` after ~47 s):**
   `hv_trans_cache_find_content` was keyed by the guest 16 KB page: one probe found the page's slot
@@ -143,6 +231,16 @@ Every change keeps its original author in the git history.
   `tests/test_mmu.c` covers base-only, base+ASID, ASID-only under A1=1 and A1=0.
 - Also fixed: the `promoted/s` column printed a huge number on the first interval of a new machine
   (`core/dispatch.c`'s function-local static outlived the machine the count belongs to).
+
+### The esc cap slides down instead of shrinking
+- A press shortened the esc cap's face (`faceHeight - depth`) and dropped it by twice the
+  depth, so the rectangle's height changed as it went down. It now slides down at full
+  height, by one depth, its bottom landing on the base's bottom edge with the lip covered
+  (TouchBar.swift).
+- The esc cap's and the glass popup's outlines were translucent white (`white.opacity(0.10)`
+  and `0.16`); both are now fully opaque, each a shade that follows its own face: the esc
+  cap's rim `escOutlineColor` (white 0.28, lighter than its 0.16 face) and the glass popup's
+  `glassOutlineColor` (white 0.18, dimmer over the black strip so it reads rather than glows).
 
 ### The Touch Bar's depth lip is darker than the esc key's
 - The shelf drew both faces' depth lip in one colour (white 0.24): under the black glass the

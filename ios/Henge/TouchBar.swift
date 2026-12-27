@@ -340,7 +340,7 @@ private struct TouchBarPopup: ViewModifier {
             .clipShape(shape)
             .overlay {
                 if landscape {
-                    shape.stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                    shape.stroke(TouchBarShelf.glassOutlineColor, lineWidth: 0.5)
                 }
             }
     }
@@ -379,11 +379,10 @@ private struct TouchBarEscapeKey: View {
                                          bottomTrailingRadius: radius, topTrailingRadius: 0,
                                          style: .continuous)
         let total = faceHeight + depth
-        // The cap compresses as it goes down: the face keeps its bottom on the base's
-        // bottom edge, so the lip is covered and the face itself gets shorter instead of
-        // sliding down at full height.
-        let shown = down ? faceHeight - depth : faceHeight
-        let drop = down ? 2 * depth : 0
+        // The cap slides down at full height: the face's top moves down by the depth, so
+        // its bottom lands on the base's bottom edge and covers the lip. The rectangle
+        // never changes how tall it is — only where it stands.
+        let drop = down ? depth : 0
         ZStack(alignment: .top) {
             lip.fill(TouchBarShelf.depthColor)
                 .frame(width: capWidth, height: depth + radius)
@@ -394,11 +393,11 @@ private struct TouchBarEscapeKey: View {
                 // The label sits at the cap's left edge, as the MacBook Pro's key prints it,
                 // not centred in the cap.
                 .padding(.leading, faceHeight * 0.3)
-                .frame(width: capWidth, height: shown, alignment: .leading)
+                .frame(width: capWidth, height: faceHeight, alignment: .leading)
                 .background(shape.fill(Color(white: down ? 0.10 : 0.16)))
                 .overlay {
                     if landscape {
-                        shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        shape.strokeBorder(TouchBarShelf.escOutlineColor, lineWidth: 0.5)
                     }
                 }
                 .clipShape(shape)
@@ -625,6 +624,12 @@ struct TouchBarShelf: View {
     /// The colour of the lip under the glass: darker than the esc's, so the black strip's
     /// base all but vanishes and the picture alone reads as the raised face.
     static let glassDepthColor = Color(white: 0.10)
+    /// The colour of the esc cap's outline: opaque, a step lighter than the cap's own face
+    /// (white 0.16), so the rim reads without any translucency.
+    static let escOutlineColor = Color(white: 0.28)
+    /// The colour of the glass popup's outline: opaque, but dimmer than the esc's — the
+    /// strip behind it is black, so a bright rim there would glow rather than read.
+    static let glassOutlineColor = Color(white: 0.18)
 
     /// The row's measurements for a strip shape (width / height): the whole shelf, the
     /// picture height, the face sizes including their padding, the 3D depth and the total

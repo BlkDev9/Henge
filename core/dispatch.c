@@ -1338,8 +1338,9 @@ static void *fast_resume(HvCpu *cpu) {
        clear like a user VA's. The old bit-55 EL check refused every kernel target there (SVC/ERET and returns). */
     if (va & 3) return NULL;
     uint64_t tag = va ^ cpu->ijc_salt[kernel];
-    uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
-    void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    uint64_t *tab = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+    uint64_t *ent = hv_ijc_lookup(tab, tag);
+    void *code = ent ? (void *)(uintptr_t)ent[1] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags, 0); /* made already but not cached: cache it */
     if (code) {
         cpu->exit_reason = HV_EXIT_BRANCH;
@@ -2498,8 +2499,9 @@ static int run_loop(HvCpu *cpu, int one) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
-            uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
-            if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
+            uint64_t *set = hv_ijc_set_ptr(t, tag);
+            uint64_t *ent = hv_ijc_lookup(t, tag);
+            if (why == 5 && ent) {
                 why = 4; /* it was cached: not a miss */
                 static int dbg = -1, shown;
                 if (dbg < 0) dbg = getenv("HV_IJC_DEBUG") != NULL;
@@ -2535,7 +2537,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 }
             }
             if (m->stats_interval) { /* what the fill replaces: nothing (cold), another salt's entry, or another target */
-                uint64_t old = ent[0];
+                uint64_t old = set[2 * (HV_IJC_WAYS - 1)];
                 int kind = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
                 if (kind == 1) { /* another salt: is it still in use, or dead (dropped address space, reset)? */
                     uint32_t c = (uint32_t)(old >> 48);

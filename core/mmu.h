@@ -73,11 +73,21 @@ void hv_tlb_stash_drop(HvCpu *cpu, int asid); /* asid -1: all */
 void hv_tlb_stash_drop_range(HvCpu *cpu, uint64_t va, uint64_t npages, int asid);
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
 void hv_ijc_reset(HvCpu *cpu, int kernel);
-/* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */
-/* The cache is two-way: a tag's set is two entries, this one (way 0, the one
-   filled last) and the next. */
-static inline uint32_t hv_ijc_index(uint64_t tag) {
-    return (uint32_t)(((tag ^ tag >> 16 ^ tag >> 46) >> 2) & ((1u << (HV_IJC_BITS - 1)) - 1)) << 1;
+/* The indirect-branch cache's set of a tag (VA ^ salt); translated code computes the same
+   hash and shifts it by HV_IJC_SET_SHIFT to the set's byte offset. */
+static inline uint32_t hv_ijc_set(uint64_t tag) {
+    return (uint32_t)(((tag ^ tag >> 16 ^ tag >> 46) >> 2) & ((1u << HV_IJC_SET_BITS) - 1));
+}
+/* The set's first {tag, code} pair: HV_IJC_WAYS of them, way 0 the one translated code checks. */
+static inline uint64_t *hv_ijc_set_ptr(uint64_t *table, uint64_t tag) {
+    return table + (size_t)hv_ijc_set(tag) * HV_IJC_SET_U64S;
+}
+/* Find a cached target in a set, way 0 first; returns its {tag, code} pair or NULL. */
+static inline uint64_t *hv_ijc_lookup(uint64_t *table, uint64_t tag) {
+    uint64_t *set = hv_ijc_set_ptr(table, tag);
+    for (int w = 0; w < HV_IJC_WAYS; w++)
+        if (set[2 * w] == tag) return &set[2 * w];
+    return NULL;
 }
 static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
     return (uint32_t)(((va >> 14) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);

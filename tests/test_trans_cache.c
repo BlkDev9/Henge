@@ -35,11 +35,11 @@ static uint32_t le32(const unsigned char *p) {
 
 /* The spill's record layout (core/trans_cache.c): a plan blob's length, and the record that holds it. */
 static size_t blob_bytes(const HvTransCachePlan *p) {
-    size_t n = 28 + p->npool;
+    size_t n = 16 + p->npool;
     n = (n + 7) & ~(size_t)7;
-    n += (size_t)p->npool * 8 + (size_t)p->nhot * 4 + (size_t)p->pool_at * 4 + (size_t)p->nrel * 12;
+    n += (size_t)p->npool * 8 + (size_t)p->nhot * 4 + (size_t)p->pool_at * 4 + (size_t)p->nrel * 6;
     n = (n + 7) & ~(size_t)7;
-    return n + (size_t)p->nsite * 32;
+    return n + (size_t)p->nsite * 24;
 }
 static size_t record_bytes(size_t blob) { return (56 + blob + 7) & ~(size_t)7; }
 
@@ -1208,9 +1208,11 @@ int main(void) {
         g.warm = 1;
         g.arena_live = 4096 * 89 / 100;
         HvTransCacheEntry e1 = { .va = 0x2000, .pa = 0x3000, .flags = 1, .ninsns = 5, .hash = 2 };
-        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 0);   /* below the gate */
+        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 0);   /* below the gate (and marked seen) */
         g.arena_live = (4096 * 90 + 99) / 100;
-        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 2);   /* no spill: dropped */
+        CHECK(hv_trans_cache_admit(&g, e1.va, e1.pa, e1.flags) == 0);   /* came back: admitted past the gate */
+        HvTransCacheEntry e1b = { .va = 0x2800, .pa = 0x3800, .flags = 1, .ninsns = 5, .hash = 22 };
+        CHECK(hv_trans_cache_admit(&g, e1b.va, e1b.pa, e1b.flags) == 2); /* first seen past the gate: no spill, dropped */
         CHECK(g.gate_dropped == 1);
         char gp[280], gf[288];
         snprintf(gp, sizeof gp, "%shenge-trans-cache-test-gate", fixture_root());
@@ -1329,12 +1331,12 @@ int main(void) {
         bt.arena_len = bt.arena_capacity; /* tail spent */
         bt.arena_live = 128 * 160;
         bt.free_units = 256; /* 2048 bytes in 16-byte gaps: enough bytes, no run of 400 */
-        static const uint32_t bhot[65] = { 0xd503201f }; /* plan_bytes = 400 */
+        static const uint32_t bhot[65] = { 0xd503201f }; /* plan_bytes = 376 */
         HvTransCachePlan bp = sample_plan();
         bp.nhot = 65, bp.hot = bhot;
         HvTransCacheEntry be = { .va = 0x99000, .pa = 0xa9000, .flags = 1, .ninsns = 8, .hash = 0x77 };
         unsetenv("HV_TRANS_CACHE_PACK");
-        CHECK(hv_trans_cache_add_plan(&bt, &be, &bp) == -1); /* no run of 400 anywhere, even after the drop */
+        CHECK(hv_trans_cache_add_plan(&bt, &be, &bp) == -1); /* no run of 376 anywhere, even after the drop */
         CHECK(bt.evicted == 128 / 32 + 1);                  /* the fragmentation branch's batch, not one */
         hv_trans_cache_free(&bt);
     }

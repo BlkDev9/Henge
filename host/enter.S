@@ -45,6 +45,7 @@
 #define CPU_IJC_EXIT_THUNK 0x5b8
 #define CPU_IJC_RAW_THUNK 0x5c0
 #define IJC_BITS 18
+#define IJC_WAYS 8
 
     .text
     .p2align 2
@@ -452,16 +453,29 @@ _hv_ijc_raw_thunk:
 // the host register at a block's branch.
 // Resolution goes through hv_ijc_resolve: its code jumps straight to the target block, or on a miss
 // exits to the dispatcher with pc = target VA and miss_site = the site's PC. No caller return.
+// A way of the indirect-branch cache's set beyond way 0 (which translated code checked):
+// x6 is the set, x15 the tag; a hit returns the block code in x7 with guest x30 restored.
+.macro IJC_CHECK_WAY off
+    ldr x7, [x6, #\off]
+    eor x7, x7, x15
+    cbnz x7, .Lijc_next\@
+    ldr x7, [x6, #(\off + 8)]
+    ldr x30, [x28, #240]
+    br x7
+.Lijc_next\@:
+.endm
+
 _hv_ijc_thunk:
     cbz x6, Lijc_raw
     sub x7, x6, #1
     cbz x7, Lijc_exit_only
-    ldr x7, [x6, #16]
-    eor x7, x7, x15
-    cbnz x7, Lijc_tag_miss
-    ldr x6, [x6, #24]
-    ldr x30, [x28, #240]
-    br x6
+    IJC_CHECK_WAY 16
+    IJC_CHECK_WAY 32
+    IJC_CHECK_WAY 48
+    IJC_CHECK_WAY 64
+    IJC_CHECK_WAY 80
+    IJC_CHECK_WAY 96
+    IJC_CHECK_WAY 112
 Lijc_tag_miss:
     ldr x7, [x30]
     lsr x7, x7, #48
@@ -566,11 +580,23 @@ _hv_xjump_thunk:
     cbnz x15, 6f
     ldr x6, [x6, #8]
     br x6
-6:  ldr x15, [x6, #16]
+6:  // the other ways of the set: x15 is the tag compare's scratch
+    .macro XJ_CHECK_WAY off
+    ldr x15, [x6, #\off]
     eor x15, x15, x7
-    cbnz x15, 1f
-    ldr x6, [x6, #24]
+    cbnz x15, .Lxj_next\@
+    ldr x6, [x6, #(\off + 8)]
     br x6
+.Lxj_next\@:
+    .endm
+    XJ_CHECK_WAY 16
+    XJ_CHECK_WAY 32
+    XJ_CHECK_WAY 48
+    XJ_CHECK_WAY 64
+    XJ_CHECK_WAY 80
+    XJ_CHECK_WAY 96
+    XJ_CHECK_WAY 112
+    .purgem XJ_CHECK_WAY
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
     str x30, [x28, #240]

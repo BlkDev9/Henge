@@ -18,11 +18,13 @@
 
 /* The format is written by hand, little-endian, fixed-width: no host pointers, no padding from
    the compiler, and the same bytes from the iOS build and the Mac bench. A plan blob is laid out
-   by plan_bytes() and read back by parse_plan(), which both use the same offsets: 28 bytes of
-   counts, npool kind bytes, then (8-aligned) the pool, the hot words, the cold words, the
-   cross-part branches and (8-aligned) the exits. */
+   by plan_bytes() and read back by parse_plan(), which both use the same offsets: 16 bytes of
+   counts and flags, npool kind bytes, then (8-aligned) the pool, the hot words, the cold words,
+   6-byte cross-part branches and (8-aligned) 24-byte exits. The site, link and count widths are
+   the emitter's own limits (MAX_WORDS 16384, MAX_OOL 1024); the old 28-byte header, 12-byte link
+   and 32-byte site cost every one of the millions of plans in a macOS boot enough to matter. */
 
-#define PLAN_HEADER 28u
+#define PLAN_HEADER 16u
 
 /* ---- The spill file: what making room drops, kept instead of lost ------------------------------
 
@@ -77,6 +79,11 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
                       const uint32_t *code, uint32_t avail, int any_pa, HvTransCachePlan *out, uint64_t *found_pa,
                       HvTransCacheEntry *found);
 
+static void put_u16(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)(v >> 8);
+}
+
 static void put_u32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xff);
     p[1] = (unsigned char)((v >> 8) & 0xff);
@@ -86,6 +93,10 @@ static void put_u32(unsigned char *p, uint32_t v) {
 
 static void put_u64(unsigned char *p, uint64_t v) {
     for (int i = 0; i < 8; i++) p[i] = (unsigned char)((v >> (i * 8)) & 0xff);
+}
+
+static uint16_t get_u16(const unsigned char *p) {
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
 
 static uint32_t get_u32(const unsigned char *p) {
@@ -105,8 +116,8 @@ static size_t plan_bytes(uint32_t nhot, uint32_t pool_at, uint32_t npool, uint32
     size_t n = PLAN_HEADER + npool;
     n = align8(n) + (size_t)npool * 8;
     n += (size_t)nhot * 4 + (size_t)pool_at * 4;
-    n += (size_t)nrel * 12;
-    n = align8(n) + (size_t)nsite * 32;
+    n += (size_t)nrel * sizeof(HvTransCacheRel);
+    n = align8(n) + (size_t)nsite * sizeof(HvTransCacheSite);
     return n;
 }
 
@@ -123,34 +134,37 @@ static int plan_counts_ok(const HvTransCachePlan *p) {
    arena path, and the spill's direct put for a plan the arena's gate did not keep), so the two cannot
    drift apart. `b` holds plan_bytes(...) bytes. */
 static void plan_write(unsigned char *b, const HvTransCachePlan *p) {
-    put_u32(b + 0, p->nhot);
-    put_u32(b + 4, p->ncold);
-    put_u32(b + 8, p->pool_at);
-    put_u32(b + 12, p->npool);
-    put_u32(b + 16, p->nrel);
-    put_u32(b + 20, p->nsite);
-    put_u32(b + 24, p->flat);
+    put_u16(b + 0, (uint16_t)p->nhot);
+    put_u16(b + 2, (uint16_t)p->ncold);
+    put_u16(b + 4, (uint16_t)p->pool_at);
+    put_u16(b + 6, (uint16_t)p->npool);
+    put_u16(b + 8, (uint16_t)p->nrel);
+    put_u16(b + 10, (uint16_t)p->nsite);
+    put_u32(b + 12, p->flat);
     if (p->npool) memcpy(b + PLAN_HEADER, p->kinds, p->npool);
     unsigned char *q = b + align8(PLAN_HEADER + p->npool);
     for (uint32_t k = 0; k < p->npool; k++, q += 8) put_u64(q, p->pool[k]);
     for (uint32_t k = 0; k < p->nhot; k++, q += 4) put_u32(q, p->hot[k]);
     for (uint32_t k = 0; k < p->pool_at; k++, q += 4) put_u32(q, p->cold[k]);
-    for (uint32_t k = 0; k < p->nrel; k++, q += 12) {
-        put_u32(q + 0, p->rel[k].at);
-        put_u32(q + 4, p->rel[k].target);
-        put_u32(q + 8, p->rel[k].from_cold);
+    for (uint32_t k = 0; k < p->nrel; k++, q += 6) {
+        put_u16(q + 0, p->rel[k].at);
+        put_u16(q + 2, p->rel[k].target);
+        q[4] = p->rel[k].from_cold;
+        q[5] = 0;
     }
     q = b + align8((size_t)(q - b));
-    for (uint32_t k = 0; k < p->nsite; k++, q += 32) {
-        put_u32(q + 0, p->site[k].at);
-        put_u32(q + 4, p->site[k].flags);
-        put_u32(q + 8, p->site[k].stub);
-        put_u32(q + 12, p->site[k].cond_at);
-        put_u64(q + 16, p->site[k].target);
-        q[24] = p->site[k].cold;
-        q[25] = p->site[k].stub_cold;
-        q[26] = p->site[k].has_cond;
-        q[27] = p->site[k].patched;
+    for (uint32_t k = 0; k < p->nsite; k++, q += 24) {
+        put_u64(q + 0, p->site[k].target);
+        put_u32(q + 8, 0);   /* slot: a number for one run only; replay hands out its own */
+        put_u16(q + 12, p->site[k].at);
+        put_u16(q + 14, p->site[k].stub);
+        put_u16(q + 16, p->site[k].cond_at);
+        q[18] = p->site[k].flags;
+        q[19] = p->site[k].cold;
+        q[20] = p->site[k].stub_cold;
+        q[21] = p->site[k].has_cond;
+        q[22] = p->site[k].patched;
+        q[23] = 0;
     }
 }
 
@@ -235,6 +249,16 @@ void hv_trans_cache_free(HvTransCache *c) {
     memset(c, 0, sizeof *c);
 }
 
+/* Clear the rate-limited hot-seen filter. Other CPUs set bits with atomic ORs while placement
+   runs (hv_trans_cache_hot is lock-free once the bitmap exists), so the clear uses atomic
+   stores: a bit set while this runs may be lost, which only costs a plan kept or not. */
+static void hot_clear(HvTransCache *c) {
+    uint64_t *h = __atomic_load_n(&c->hot_seen, __ATOMIC_ACQUIRE);
+    if (!h) return;
+    size_t words = c->hot_bits / 64;
+    for (size_t w = 0; w < words; w++) __atomic_store_n(&h[w], 0, __ATOMIC_RELAXED);
+}
+
 void hv_trans_cache_reset(HvTransCache *c) {
     if (!c) return;
     c->count = 0;
@@ -253,7 +277,7 @@ void hv_trans_cache_reset(HvTransCache *c) {
     free(c->content_next);
     c->content_next = NULL;
     c->index_next_size = 0;
-    if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
+    hot_clear(c);
     c->warm = 0;   /* an emptied arena is cold again: the next boot fills it */
     c->loaded_warm = 0;
     c->loaded_plans = 0;
@@ -692,7 +716,7 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        The `used` marks were spent above: the next turn-over's first pass drops what is not asked
        for again between the two. */
     c->warm = 1;
-    if (c->hot_seen) memset(c->hot_seen, 0, c->hot_bits / 8);
+    hot_clear(c);
     return 0;
 }
 
@@ -824,14 +848,14 @@ static int parse_plan(const unsigned char *b, size_t len, HvTransCachePlan *out)
     if (!b || !out || len < PLAN_HEADER) return -1;
     HvTransCachePlan p;
     memset(&p, 0, sizeof p);
-    p.nhot = get_u32(b + 0);
-    p.ncold = get_u32(b + 4);
-    p.pool_at = get_u32(b + 8);
-    p.npool = get_u32(b + 12);
-    p.nrel = get_u32(b + 16);
-    p.nsite = get_u32(b + 20);
-    p.flat = (uint8_t)get_u32(b + 24);
-    if (get_u32(b + 24) > 1u || !plan_counts_ok(&p)) return -1;
+    p.nhot = get_u16(b + 0);
+    p.ncold = get_u16(b + 2);
+    p.pool_at = get_u16(b + 4);
+    p.npool = get_u16(b + 6);
+    p.nrel = get_u16(b + 8);
+    p.nsite = get_u16(b + 10);
+    p.flat = (uint8_t)get_u32(b + 12);
+    if (get_u32(b + 12) > 1u || !plan_counts_ok(&p)) return -1;
     if (plan_bytes(p.nhot, p.pool_at, p.npool, p.nrel, p.nsite) != len) return -1;
     const unsigned char *q = b + PLAN_HEADER;
     p.kinds = p.npool ? q : NULL;
@@ -843,7 +867,7 @@ static int parse_plan(const unsigned char *b, size_t len, HvTransCachePlan *out)
     p.cold = (const uint32_t *)q;
     q += (size_t)p.pool_at * 4;
     p.rel = (const HvTransCacheRel *)q;
-    q = b + align8((size_t)(q - b) + (size_t)p.nrel * 12);
+    q = b + align8((size_t)(q - b) + (size_t)p.nrel * sizeof(HvTransCacheRel));
     p.site = (const HvTransCacheSite *)q;
     *out = p;
     return 0;
@@ -1111,13 +1135,17 @@ int hv_trans_cache_spill_full(const HvTransCache *c) {
    What does not go into the arena goes to the spill until the boot's cold budget is spent, then is
    dropped. The threshold is a percentage of the arena the app configured rather than a fixed half so
    the reserve for hot plans scales with the arena (1.5 GB by default): the 2026-12-26 log sat at 1104
-   MB of 1536 MB with `evicted 0` while fresh plans went to the spill or were dropped. */
+   MB of 1536 MB with `evicted 0` while fresh plans went to the spill or were dropped. Every first
+   sighting is marked in the hot filter, included while the gate is open: a plan admitted while the
+   arena was below the gate and asked for again after it closed is a block that came back and goes
+   into the arena then, instead of being spilled or dropped until its third sighting. */
 int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
     if (!c || !c->warm || !c->arena_capacity) return 0;
+    int hot = hv_trans_cache_hot(c, va, pa, flags);
     int bytes_below = c->arena_live * 100u < c->arena_capacity * (uint64_t)c->warm_pct;
     int entries_below = !c->capacity || c->count * 100u < c->capacity * (uint64_t)c->warm_pct;
     if (bytes_below && entries_below) return 0;
-    if (hv_trans_cache_hot(c, va, pa, flags)) return 0;
+    if (hot) return 0;
     if (hv_trans_cache_spill_full(c)) {
         __atomic_add_fetch(&c->gate_dropped, 1, __ATOMIC_RELAXED);
         return 2;
@@ -1373,20 +1401,23 @@ void hv_trans_cache_spill_close(HvTransCache *c) {
 
 int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags) {
     if (!c) return 0;
-    pthread_mutex_lock(&c->lock);
-    if (!c->hot_seen) {
-        c->hot_seen = calloc(HV_TRANS_CACHE_HOT_BITS / 64, sizeof *c->hot_seen);
-        if (!c->hot_seen) {
-            pthread_mutex_unlock(&c->lock);
-            return 0;
+    uint64_t *h = __atomic_load_n(&c->hot_seen, __ATOMIC_ACQUIRE);
+    if (!h) {
+        pthread_mutex_lock(&c->lock);
+        h = c->hot_seen;
+        if (!h) {
+            h = calloc(HV_TRANS_CACHE_HOT_BITS / 64, sizeof *h);
+            if (h) {
+                c->hot_bits = HV_TRANS_CACHE_HOT_BITS;
+                __atomic_store_n(&c->hot_seen, h, __ATOMIC_RELEASE);
+            }
         }
-        c->hot_bits = HV_TRANS_CACHE_HOT_BITS;
+        pthread_mutex_unlock(&c->lock);
+        if (!h) return 0;
     }
     size_t bit = (size_t)(key_of(va, pa, flags) >> 6) & (c->hot_bits - 1);
-    int seen = (int)((c->hot_seen[bit >> 6] >> (bit & 63)) & 1);
-    c->hot_seen[bit >> 6] |= 1ull << (bit & 63);
-    pthread_mutex_unlock(&c->lock);
-    return seen;
+    uint64_t old = __atomic_fetch_or(&h[bit >> 6], UINT64_C(1) << (bit & 63), __ATOMIC_RELAXED);
+    return (int)((old >> (bit & 63)) & 1);
 }
 
 int hv_trans_cache_index(HvTransCache *c) {
