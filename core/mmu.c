@@ -334,8 +334,38 @@ static void dtlb_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) 
     if (cpu->m->stats_interval) hv_cpu_stats(cpu)->dtlb_fills++;
 }
 
+static uint32_t wc_set_index(HvCpu *cpu, uint64_t va, HvAccess acc) {
+    return (uint32_t)((wc_va(cpu, va, acc) >> wc_granule(cpu, va)) & (HV_WC_SETS - 1));
+}
+
 static HvWalkCacheEntry *wc_set(HvCpu *cpu, uint64_t va, HvAccess acc) {
-    return cpu->wc[(wc_va(cpu, va, acc) >> wc_granule(cpu, va)) & (HV_WC_SETS - 1)];
+    return cpu->wc[wc_set_index(cpu, va, acc)];
+}
+
+/* Tree pseudo-LRU for four ways. Bit 0 picks the half a victim comes from (0: ways 0-1,
+   1: ways 2-3); bit 1 picks within ways 0-1 and bit 2 within ways 2-3 (0: the first way of
+   the pair, 1: the second). A hit or an insert points every bit on its path away from the
+   way it used, so the next replacement takes the least recently used way; an empty or spent
+   way is still taken first (the tree only decides between live ones). */
+static inline void wc_lru_touch(HvCpu *cpu, uint32_t set, int way) {
+    uint8_t *b = &cpu->wc_lru[set];
+    uint8_t v = *b;
+    if (way < 2) {
+        v |= 1u;
+        if (way == 0) v |= 2u;
+        else v &= (uint8_t)~2u;
+    } else {
+        v &= (uint8_t)~1u;
+        if (way == 2) v |= 4u;
+        else v &= (uint8_t)~4u;
+    }
+    *b = v;
+}
+
+static inline int wc_lru_victim(const HvCpu *cpu, uint32_t set) {
+    uint8_t v = cpu->wc_lru[set];
+    if (!(v & 1u)) return (v & 2u) ? 1 : 0;
+    return (v & 4u) ? 3 : 2;
 }
 
 /* A page and the space it was walked in, in one word: the set says which page, and two address
@@ -367,7 +397,10 @@ static const HvWalkCacheEntry *wc_find(HvCpu *cpu, uint64_t va, HvAccess acc) {
                still less than the walk's four. A table above the leaf changed is not seen here and
                is HV_WC_CHECK's to find. */
             uint64_t desc;
-            if (cpu->m && read_desc(cpu->m, s[w].desc_pa, &desc) == 0 && desc == s[w].desc) return &s[w];
+            if (cpu->m && read_desc(cpu->m, s[w].desc_pa, &desc) == 0 && desc == s[w].desc) {
+                wc_lru_touch(cpu, wc_set_index(cpu, va, acc), w);
+                return &s[w];
+            }
         }
     }
     return NULL;
@@ -399,6 +432,7 @@ static void wc_hit(HvCpu *cpu, const HvWalkCacheEntry *e, uint64_t va, HvAccess 
 
 static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
     HvWalkCacheEntry *s = wc_set(cpu, va, acc);
+    uint32_t set = wc_set_index(cpu, va, acc);
     uint32_t gen = __atomic_load_n(&cpu->wc_gen[(va >> 55) & 1], __ATOMIC_RELAXED);
     uint32_t bgen = wc_bgen_of(cpu, va);
     int way = -1, dead = -1;
@@ -407,15 +441,16 @@ static void wc_insert(HvCpu *cpu, uint64_t va, HvAccess acc, const HvWalk *w) {
         /* Made before the half was dropped: spent, whatever it says. A walk of a space dropped by
            ASID or by a switch away (its slot bumped) cannot be told from another space's in this
            set -- its bgen is that space's slot, not this one's -- and taking it for spent would
-           evict a live walk of another space: the clock takes it within a few inserts of the set. */
+           evict a live walk of another space: the tree takes it within a few inserts of the set. */
         if (s[i].gen != gen) dead = i;
     }
     if (way < 0) {
-        way = dead >= 0 ? dead : (int)(cpu->wc_clock++ & (HV_WC_WAYS - 1));
+        way = dead >= 0 ? dead : wc_lru_victim(cpu, set);
         /* No empty way and no spent half: this set was full, so the miss cost capacity (or the
            other spaces sharing the set), not a drop. HV_STATS counts them, so a run says which. */
         if (dead < 0 && cpu->m && cpu->m->stats_interval) hv_cpu_stats(cpu)->wc_replaced++;
     }
+    wc_lru_touch(cpu, set, way);
     HvWalkCacheEntry *e = &s[way];
     /* The tag goes first and comes back last: the page may be here already, and a reader that
        took its old tag for its new fields would read the mapping it just replaced. */
@@ -1725,7 +1760,13 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
     uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
-    if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
+    /* Keep both ways for this salt's live targets: only demote way 0 to way 1 when way 0 is
+       still under the current salt. An entry left from an earlier address space or kernel
+       generation is worth nothing to this process, and pushing it over way 1 evicted a live
+       target of the current salt on every collision with a dead one (the 2026-12-27 log's
+       light fills replaced a same-salt target ~667K times/s). */
+    if (ent[0] != tag && ent[0] && ((ent[0] ^ cpu->ijc_salt[kernel]) >> 48) == 0)
+        ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
     ent[1] = (uint64_t)(uintptr_t)b->code;
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
@@ -1847,13 +1888,13 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     return ok;
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
+static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw);
 
-void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
-    return ijc_resolve(cpu, va, flags);
+void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw) {
+    return ijc_resolve(cpu, va, flags, raw);
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
+static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = flags & HV_BLOCK_EL1;
@@ -1915,6 +1956,8 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         }
         hv_cpu_stats(cpu)->light_kind[k]++;
         hv_cpu_stats(cpu)->ijc_light++;
+        if (raw) hv_cpu_stats(cpu)->ijc_light_raw++;
+        else hv_cpu_stats(cpu)->ijc_light_lookup++;
         if (!kernel) hv_cpu_stats(cpu)->light_region[(va - 0x180000000ull) < 0x100000000ull ? 0 : 1]++;
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */

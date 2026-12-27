@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 22u
+#define HV_TRANS_CACHE_VERSION 23u
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -99,10 +99,14 @@
    the inline memory path's LDP tag/addend load in a reordered HvTlbEntry
    (read_tag, addend, write_tag, exec_tag), the 4 KB-aligned HV_CPU_TLB base
    and the HV_TLB_ADJ change to 7 for 8-byte accesses: a version 21 plan's TLB
-   offsets and page-check adjustments name the old layout. hv_translate_emitter_stamp
-   (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses the
-   file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-22"
+   offsets and page-check adjustments name the old layout. Version 23 follows the return table
+   moving before the TLB in HvCpu and growing to 15-bit entry indices (HV_CPU_RET_TAB 0x1000,
+   HV_CPU_TLB 0x801000), and the shared chunk trampolines the cold stubs and helper calls now
+   branch to (rel kind 3/4: a branch to a loader in the block's 1 MB chunk): a version 22
+   plan's TLB and return-table immediates and out-of-line branches name the old layout and
+   targets. hv_translate_emitter_stamp (core/translate.c) is part of the fingerprint as well,
+   so a change to the emitter refuses the file even when nobody remembered this line. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-23"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -161,7 +165,10 @@
    anchor takes the whole image in and nothing else observed. */
 #define HV_TRANS_SLIDE_WINDOW   (1ull << 32)
 
-/* A branch between the block's two parts, linked again once placement knows where they went. */
+/* A branch between the block's two parts, a pool-entry relocation, or a branch to a shared
+   loader of the block's 1 MB chunk (from_cold: 0 hot->cold, 1 cold->hot, 2 pool patch whose
+   target is the retry word offset, 3 cold->chunk loader, 4 hot->chunk loader whose target is
+   the loader's word offset in chunk_tramp). */
 typedef struct HvTransCacheRel {
     uint32_t at, target;
     uint8_t from_cold;
@@ -254,12 +261,13 @@ typedef struct HvTransCache {
     uint32_t *index;   /* (va, pa, flags) -> entry + 1, open addressing; built by hv_trans_cache_index */
     size_t index_size; /* a power of two, 0 when not built */
     size_t index_next_size; /* capacity of content_next (its length follows capacity/count) */
-    /* The content-addressed view: one table slot per guest page and flags, holding the head of that
-       page's chain of plans (entry number + 1), and content_next: the rest of the chain for each
-       entry (0 at the end). A page is one probe however many blocks the cache holds for it, and the
-       chain is built in O(entries). A turn-over rebuilds the index under the cache's lock; the old
-       layout put every one of a page's plans in the open-addressed run itself, so that rebuild cost
-       entries x blocks per page probes. A lookup still walks at most HV_TC_PAGE_PROBES entries, from
+    /* The content-addressed view: one table slot per exact block key (the invariant VA, which
+       space it is in and flags), holding the head of that key's chain of plans (entry number +
+       1), and content_next: the rest of the chain for each entry (0 at the end). It is keyed by
+       the block's own VA rather than its 16 KB page: a lookup for a block that is not cached
+       used to walk every other plan of the page (up to 128 entries of the entries array under
+       the cache lock), which dominated translation time on a warm boot. A page's blocks are
+       still written together by a dump. A lookup walks at most HV_TC_PAGE_PROBES entries, from
        the newest. The plan itself stays address-specific: it is only placed at the VA it was
        translated for. */
     uint32_t *content;

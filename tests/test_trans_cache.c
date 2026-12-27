@@ -172,9 +172,17 @@ int main(void) {
                                  .hash = hv_trans_cache_hash(code_b, sizeof code_b) };
         CHECK(hv_trans_cache_add_plan(&cc, &ea, &q) == 0);
         CHECK(hv_trans_cache_add_plan(&cc, &eb, &q) == 0);
+        /* Another block on the same 16 KB page (0x5000 and 0x7000 share 0x4000): the content
+           lookup is keyed by the block's exact VA, not its page, so neither answers for the other
+           and a third VA on the page misses without walking them. */
+        HvTransCacheEntry es = { .va = 0x5000, .pa = 0xB000, .flags = 1, .ninsns = 5,
+                                 .hash = hv_trans_cache_hash(code_b, sizeof code_b) };
+        CHECK(hv_trans_cache_add_plan(&cc, &es, &q) == 0);
         uint32_t n = 0;
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_a, 5, &n) == 0 && n == 5);
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 5, &n) == 1 && n == 5);
+        CHECK(hv_trans_cache_find_content(&cc, 0x5000, 1, code_b, 5, &n) == 2 && n == 5);
+        CHECK(hv_trans_cache_find_content(&cc, 0x6000, 1, code_b, 5, &n) == -1); /* nothing at this VA */
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_b, 4, &n) == -1); /* not enough words */
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 3, code_a, 5, &n) == -1); /* other flags */
         CHECK(hv_trans_cache_find_content(&cc, 0x7000, 1, code_c, 5, &n) == -1); /* other bytes */

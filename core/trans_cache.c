@@ -66,10 +66,10 @@ struct HvTransSpill {
     int fd;
 };
 
-/* The guest page whose plans one run of the content index holds together (core/machine.h
-   HV_TLB_PAGE_BITS, 16 KB -- as PLAN_PAGE_BITS, which decides how a dump groups blobs). */
-#define HV_TC_PAGE_MASK ((1ull << PLAN_PAGE_BITS) - 1)
-#define HV_TC_PAGE_PROBES 128u /* a page's run, bounded: past it the block is translated as usual */
+/* The content-addressed view's chain bound: a block key usually holds one plan, and past this
+   many variants for one (VA, flags) the rest are ignored and the block is translated as usual.
+   (The dump still groups blobs by 16 KB guest page, the order a boot's plans are written in.) */
+#define HV_TC_PAGE_PROBES 128u
 
 static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned char *blob, size_t len);
 static void spill_sync(HvTransCache *c);
@@ -264,21 +264,23 @@ void hv_trans_cache_reset(HvTransCache *c) {
 static uint64_t key_of(uint64_t va, uint64_t pa, uint32_t flags);
 static uint64_t entry_iv(const HvTransCacheEntry *e);
 
-/* The slot of the content table that names this guest page and flags: the first empty slot when the
-   page has no slot yet, or the slot that holds it. `ctable` holds the head of each page's chain as an
-   entry number + 1, and `entries` are where those heads are read from. `va` is already in the space
-   the caller is filing under (this boot's own, or the invariant): the head's entry answers only when
-   it is in the same space. */
+/* The slot of the content table that names this exact block key (the invariant VA, which
+   space it is in -- anchored or not -- and flags): the first empty slot when the key has no
+   slot yet, or the slot that holds it. `ctable` holds the head of each key's chain as an entry
+   number + 1, and `entries` are where those heads are read from. The key is the block's own VA
+   (entry_iv: va - anchor, or the raw va for a plan with no anchor), the same address a replay
+   looks the block up at; it used to be the 16 KB page, so a lookup for one block walked every
+   other block's plan on that page (up to 128 entries, each a random line of the entries array,
+   under the cache lock). `va` is already in the space the caller is filing under. */
 static size_t content_slot(const uint32_t *ctable, size_t csize, const HvTransCacheEntry *entries,
-                           uint64_t va, uint32_t flags) {
+                           uint64_t va, int space, uint32_t flags) {
     size_t mask = csize - 1;
-    uint64_t page = va & ~HV_TC_PAGE_MASK;
-    size_t slot = key_of(page, 0, flags) & mask;
+    size_t slot = key_of(va, (uint64_t)(space != 0), flags) & mask;
     for (size_t probe = 0; probe < csize; probe++) {
         uint32_t head = ctable[slot];
         if (!head) return slot;
         const HvTransCacheEntry *e = &entries[head - 1];
-        if ((entry_iv(e) & ~HV_TC_PAGE_MASK) == page && e->flags == flags) return slot;
+        if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == va) return slot;
         slot = (slot + 1) & mask;
     }
     return (size_t)-1;
@@ -773,8 +775,8 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
         size_t slot = key_of(entry_iv(&x), x.pa, x.flags) & mask;
         while (c->index[slot]) slot = (slot + 1) & mask;
         c->index[slot] = (uint32_t)c->count;   /* entry number + 1, as the index holds them */
-        /* The new plan goes to the head of its page's chain: the newest is what a replay wants first. */
-        size_t cslot = content_slot(c->content, c->content_size, c->entries, entry_iv(&x), x.flags);
+        /* The new plan goes to the head of its key's chain: the newest is what a replay wants first. */
+        size_t cslot = content_slot(c->content, c->content_size, c->entries, entry_iv(&x), x.anchor != 0, x.flags);
         if (cslot != (size_t)-1) {
             c->content_next[c->count - 1] = c->content[cslot];
             c->content[cslot] = (uint32_t)c->count;
@@ -1445,7 +1447,7 @@ int hv_trans_cache_index(HvTransCache *c) {
         size_t at = key_of(entry_iv(e), e->pa, e->flags) & mask;
         while (c->index[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
         c->index[at] = (uint32_t)i + 1u;
-        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->flags);
+        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->anchor != 0, e->flags);
         if (cat == (size_t)-1) return -1;
         c->content_next[i] = c->content[cat];
         c->content[cat] = (uint32_t)i + 1u;
@@ -1453,35 +1455,33 @@ int hv_trans_cache_index(HvTransCache *c) {
     return 0;
 }
 
-/* The content-addressed lookup, by guest page. One table probe names the page's chain of plans and
-   the newest HV_TC_PAGE_PROBES of them are walked: the chain is O(entries) to build, which is what a
-   turn-over pays with the lock held. Each candidate is hashed at its own length, so a page that
-   moved to another physical page still matches and a page whose bytes changed does not. The VA and
-   flags still have to match: the plan names guest addresses and is only placed where it was made. A
-   plan whose pool names the page it was made in is refused by the caller when the page differs. */
+/* The content-addressed lookup, by the block's exact VA and flags (the same key the index uses
+   without the physical page, so a plan recorded at these bytes in another physical page still
+   matches). The table slot names that key's chain of plans (usually one) and its newest few are
+   walked. Each candidate is hashed at its own length, so a page that moved to another physical
+   page still matches and a page whose bytes changed does not. The VA and flags still have to
+   match: the plan names guest addresses and is only placed where it was made. A plan whose
+   pool names the page it was made in is refused by the caller when the page differs. */
 int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t flags,
                                 const uint32_t *code, uint32_t avail, uint32_t *ninsns) {
     if (!c || !c->entries || !code || avail == 0) return -1;
     if (c->content && c->content_size && c->content_next) {
         size_t mask = c->content_size - 1;
-        uint64_t page = va & ~HV_TC_PAGE_MASK;
-        /* Two spaces, as the index: a page filed under this boot's space by its own address, one
-           from an earlier boot by the invariant page. The chain a slot names is entirely in one
+        /* Two spaces, as the index: a plan filed under this boot's space by its own address, one
+           from an earlier boot by the invariant address. The chain a slot names is entirely in one
            space; the other space is still asked after this one comes up empty. */
         for (int space = 0; space < 2; space++) {
             if (space && !c->anchor) return -1;
-            uint64_t qpage = space ? (va - c->anchor) & ~HV_TC_PAGE_MASK : page;
-            size_t slot = key_of(qpage, 0, flags) & mask;
+            uint64_t qva = space ? va - c->anchor : va;
+            size_t slot = key_of(qva, (uint64_t)space, flags) & mask;
             for (size_t probe = 0; probe < c->content_size; probe++) {
                 uint32_t head = c->content[slot];
                 if (!head) break;
                 const HvTransCacheEntry *e = &c->entries[head - 1];
-                if ((space ? e->anchor != 0 : e->anchor == 0) && e->flags == flags &&
-                    (entry_iv(e) & ~HV_TC_PAGE_MASK) == qpage) {
+                if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == qva) {
                     for (uint32_t walk = 0; walk < HV_TC_PAGE_PROBES && head; walk++) {
                         const HvTransCacheEntry *x = &c->entries[head - 1];
-                        if ((space ? x->anchor != 0 : x->anchor == 0) && x->flags == flags &&
-                            entry_iv(x) == (space ? va - c->anchor : va) &&
+                        if ((x->anchor != 0) == (space != 0) && x->flags == flags && entry_iv(x) == qva &&
                             x->plan_len && x->ninsns && x->ninsns <= avail &&
                             hv_trans_cache_hash(code, (size_t)x->ninsns * 4) == x->hash) {
                             if (ninsns) *ninsns = x->ninsns;
@@ -1489,7 +1489,7 @@ int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t fla
                         }
                         head = c->content_next[head - 1];
                     }
-                    break;   /* the chain answered for its page; the other space may hold it too */
+                    break;   /* the chain answered for its key; the other space may hold it too */
                 }
                 slot = (slot + 1) & mask;
             }

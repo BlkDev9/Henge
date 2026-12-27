@@ -470,11 +470,13 @@ Lijc_tag_miss:
     add x7, x7, x28
     ldr x7, [x7, #CPU_IJC_SALT]
     eor x7, x15, x7
+    mov w6, #0                    // a cache-lookup miss (not a raw return lookup)
     b Lijc_resolve
 Lijc_raw:
     ldr w7, [x28, #CPU_EXIT_REQ]
     cbnz w7, Lijc_exit_only
     mov x7, x15
+    mov w6, #1                    // raw-VA mode: a return table miss or a direct branch
 Lijc_resolve:
     str x30, [x28, #CPU_REFILL_RET]
     str x7, [x28, #0x130]   // spill[3]: free at a block's end, where these lookups are
@@ -497,6 +499,7 @@ Lijc_resolve:
     ldr x15, [x28, #CPU_REFILL_RET]
     ldr x2, [x15]
     lsr x2, x2, #48
+    mov w3, w6                    // raw mode flag, after guest x3 was saved above
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -591,6 +594,7 @@ _hv_xjump_thunk:
     and w2, w2, #0x3f
     lsl x1, x1, #16
     asr x1, x1, #16
+    mov w3, #0                    // a cache-lookup miss
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]

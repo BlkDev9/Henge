@@ -55,9 +55,15 @@ static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
            e->read_tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1));
 }
 #define HV_IJC_TABLES 16
-#define HV_RET_BITS 13 /* entries in a return table */
+/* Entries in one flags value's return table. 32768 (512 KB a table; 8 MB for all 16) is four
+   times the old 8192: the 2026-12-27 log of a busy warm boot showed ~979K light branch-cache
+   fills/s, and a return address's slot is its call site's position mod the table size, so
+   call sites 32 KB apart in the kernel collided constantly. The table sits at the start of
+   HvCpu (0x1000) and the TLB after it (0x801000) so both stay inside the 16 MB reach of the
+   translated code's ADD #imm, LSL #12. */
+#define HV_RET_BITS 15
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x801000 /* just past the widened TLB */
+#define HV_CPU_RET_TAB 0x1000 /* right after the fixed header, before the TLB */
 
 /* The walk cache: what a page-table walk last found for a page, so a TLB or fetch miss whose slots
    no longer hold the page does not walk four levels again. Keyed by the address space (for a process,
@@ -70,7 +76,7 @@ static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
    cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
    table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
    never a wrong answer. */
-#define HV_WC_BITS 13 /* 8192 sets of 4 ways: 32768 entries, 2 MB per CPU (the 2026-12-26 27 boot saw 22-44% hit rate and up to 181K/s inserts into a full 4096-set cache) */
+#define HV_WC_BITS 14 /* 16384 sets of 4 ways: 65536 entries, 4 MB per CPU (the 2026-12-27 27 log still had 59-149K/s inserts into a full 8192-set cache; the tree PLRU in HvCpu.wc_lru replaces the global clock's random way) */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
@@ -183,16 +189,17 @@ typedef struct HvCpu {
     uint64_t gic_ptr;        /* 0x5e8 */
     uint64_t gic_cpu_idx;    /* 0x5f0 */
     uint64_t gic_fast_fn;    /* 0x5f8 */
-    /* 0x1000: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    /* 0x1000: the return tables (HV_RET_BITS entries of {tag, host address} for each flags
+       value), and 0x801000: the TLB. Both are fixed offsets from x28 that translated code
+       reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
+       16 MB). */
+    uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES] __attribute__((aligned(4096)));
+    /* [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        Table-major unless HV_TLBT=0: the three tables sit at 0, 2 MB and 4 MB, and
        the base is 4 KB aligned so the translated pointer adds its table offset with
        one ADD. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(4096))); /* four tables; where an entry is: hv_tlb_code */
-    /* Each flags value's return table: {tag, host address} of the code after a call, by the
-       return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
-       translated code adds it with one ADD. */
-    uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
     struct HvMachine *m;
@@ -254,6 +261,7 @@ typedef struct HvCpu {
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
     /* The walk cache (HvWalkCacheEntry above). Last, past everything translated code addresses. */
     HvWalkCacheEntry wc[HV_WC_SETS][HV_WC_WAYS] __attribute__((aligned(128)));
+    uint8_t wc_lru[HV_WC_SETS]; /* tree PLRU bits per set: 3 bits, one byte a set */
     uint32_t wc_gen[2];      /* bumped to drop a whole half: [0] user, [1] kernel (another CPU may bump it) */
     /* Per-address-space generation, hashed on the TTBR0 value: a TLBI by ASID, or the same TTBR0
        rewritten, bumps one slot, so a switch away keeps a space's walks and the others' survive
@@ -309,7 +317,7 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x1000
+#define HV_CPU_TLB         0x801000 /* after the return tables */
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0

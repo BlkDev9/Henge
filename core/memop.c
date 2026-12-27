@@ -725,6 +725,51 @@ static void pred_stat(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t pc, i
     }
 }
 
+/* A plain store into a page of translated code whose blocks the write keeps (HV_SMC_FINE): the
+   inline write check's TLB tag is the code-page sentinel (HV_TLB_WRITE_CODE), so every such store
+   leaves the block for the helper even when the write touches none of the instructions a block
+   was made from. The helper already has the decoded operation and effective address; resolve the
+   page from the same TLB entry (the sentinel's read tag names it), do the store in place, and
+   make the same before/after code checks hv_phys_write does. Returns 1 when it handled the store;
+   0 leaves the generic path to do it (a page-end access, a mapping that is gone, read-only RAM). */
+static int kept_code_store(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t base, int el) {
+    if (!op->store || op->vec || op->align || (op->kind != HV_MEM_SINGLE && op->kind != HV_MEM_PAIR)) return 0;
+    HvMachine *m = cpu->m;
+    uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
+    if (inpage + op->bytes > (1ull << HV_TLB_PAGE_BITS)) return 0;
+    int table = el ? ((cpu->pstate_extra & HV_PSTATE_PAN) ? 2 : 1) : 0;
+    const HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    if (cpu->m->watch_va || cpu->m->watch_pa || !hv_tlb_write_code_for(e, va)) return 0;
+    const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+    HvRam *ram = NULL;
+    for (int i = 0; i < m->nram; i++)
+        if (host && m->ram[i].host && host >= m->ram[i].host && host < m->ram[i].host + m->ram[i].size) {
+            ram = &m->ram[i];
+            break;
+        }
+    if (!ram || ram->readonly) return 0;
+    uint64_t off = (uint64_t)(host - ram->host);
+    if (off + op->bytes > ram->size) return 0;
+    uint64_t pg = off >> HV_TLB_PAGE_BITS;
+    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE)) return 0;
+    uint8_t buf[32];
+    uint32_t esize = 1u << op->size;
+    uint64_t a = gpr(cpu, op->rt);
+    memcpy(buf, &a, esize);
+    if (op->kind == HV_MEM_PAIR) {
+        uint64_t b = gpr(cpu, op->rt2);
+        memcpy(buf + esize, &b, esize);
+    }
+    uint64_t pa = ram->pa + off;
+    int kept = !hv_code_written(m, ram, pa, op->bytes, 0);
+    memcpy((uint8_t *)ram->host + off, buf, op->bytes);
+    if (kept) hv_code_written(m, ram, pa, op->bytes, 1);
+    if (m->stats_interval) hv_cpu_stats(cpu)->slow_why[1]++;
+    if (op->mode == HV_ADDR_PRE) set_base(cpu, op->rn, va);
+    else if (op->mode == HV_ADDR_POST) set_base(cpu, op->rn, base + op->imm);
+    return 1;
+}
+
 int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     cpu->m->access_pc = pc;
     HvMemOp op;
@@ -756,6 +801,7 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         break;
     }
     if (hv_knob[HV_K_PREDSTAT]) pred_stat(cpu, &op, va, pc, el);
+    if (kept_code_store(cpu, &op, va, base, el)) return 0;
 
     int rc = 0;
     switch (op.kind) {

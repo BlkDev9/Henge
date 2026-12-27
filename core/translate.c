@@ -31,9 +31,17 @@
 #define WORDS_PER_INSN_MAX 96 /* stop the block before the buffer could overflow */
 #define MAX_RELS 8192
 #define JIT_CHUNK_WORDS (256u * 1024) /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
-#define CHUNK_TRAMP_WORDS 6u /* one shared chain-stub trampoline at the start of every 1 MB chunk */
+#define CHUNK_TRAMP_WORDS 20u /* shared loaders at the start of every 1 MB chunk (see chunk_tramp) */
 
 enum { FIX_LDR, FIX_ADR };
+/* A cross-part branch's record (HvTransCacheRel.from_cold): which part its branch is in and
+   where it goes. A branch to one of the chunk's shared loaders is a trampoline link: its
+   target is that loader's word in chunk_tramp. */
+enum {
+    REL_HOT_TO_COLD = 0, REL_COLD_TO_HOT = 1, REL_POOL_PATCH = 2, REL_TRAMP_COLD = 3, REL_TRAMP_HOT = 4,
+    TRAMP_CHAIN = 0, TRAMP_MEMSLOW = 6, TRAMP_HELPER = 8, TRAMP_IJC_MISS = 10, TRAMP_IJC_EXIT = 12,
+    TRAMP_XJUMP = 14, TRAMP_IJC_RAW = 16, TRAMP_EXIT = 18,
+};
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -188,7 +196,7 @@ static uint32_t put_tlb_slot(Emit *e, int T, int va, int table) {
         return 0;
     }
     put(e, ADD_LSL(T, 28, T, 7));
-    put(e, 0x91400000u | 1u << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #HV_CPU_TLB (1 << 12) */
+    put(e, 0x91400000u | (HV_CPU_TLB >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #HV_CPU_TLB, lsl #12 */
     return (uint32_t)table * HV_CPU_TLB_EL;
 }
 #define CBNZ_X(t) (0xb5000000u | (t))
@@ -365,13 +373,28 @@ static void put_adr_pool(Emit *e, int reg, uint32_t info) {
     put(e, 0x10000000u | (uint32_t)(reg & 31));
 }
 
+/* A branch at `at` in the part being written goes to a shared loader at word offset `target`
+   in its chunk's trampoline block (chunk_tramp). Placement patches the relative branch once
+   it knows which chunk the block landed in; the loader keeps every register the call site
+   left live and only reads the thunk's host address from the HvCpu. */
+static void add_tramp_rel(Emit *e, uint32_t at, uint32_t target) {
+    if (e->nrel >= MAX_RELS) {
+        e->overflow = 1;
+        return;
+    }
+    int cold = !e->flat && e->in_cold;
+    e->rel[e->nrel++] = (HvTransCacheRel){.at = at, .target = target,
+                                          .from_cold = (uint8_t)(cold ? REL_TRAMP_COLD : REL_TRAMP_HOT)};
+}
+
 static void put_ijc_jump(Emit *e, int check) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
         put(e, MOV_X(0, 15));
         put(e, STR_X(0, 28, HV_CPU_PC));
-        put(e, LDR_X(1, 28, HV_CPU_EXIT));
-        put(e, BR_X(1));
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_EXIT);
         return;
     }
     int p0 = e->in_cold;
@@ -404,14 +427,18 @@ static void put_ijc_jump(Emit *e, int check) {
        guest x30 first. x6 is the set pointer, x15 the tag; x7 is free. */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put_adr_pool(e, 30, info);
-    put(e, LDR_X(7, 28, HV_CPU_IJC_THUNK));
-    put(e, BR_X(7));
+    {
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_IJC_MISS);
+    }
     if (check) {
         /* exit_req seen before the lookup: leave at the target VA in x15, in mode 1. */
         link_here(e, to_exit, p0);
         put_adr_pool(e, 7, info);
-        put(e, LDR_X(6, 28, HV_CPU_IJC_EXIT_THUNK));
-        put(e, BR_X(6));
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_IJC_EXIT);
     }
     if (!p0) cold_off(e);
 }
@@ -440,14 +467,18 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         e->npool++;
         add_fix(e, e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat));
         put(e, 0x10000007u);             /* adr x7, data */
-        put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
-        put(e, BR_X(15));
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_XJUMP);
         return;
     }
     if (!(e->n & 1)) put(e, 0xd503201f); /* nop: the data after the br starts 8-byte aligned */
     put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
-    put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
-    put(e, BR_X(15));
+    {
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_XJUMP);
+    }
     put(e, (uint32_t)data);
     put(e, (uint32_t)(data >> 32));
     /* The target sits in the words, with no pool entry or site the cache could slide: such a block
@@ -460,8 +491,9 @@ static void put_exit(Emit *e, uint64_t target) {
     put(e, STP_X(0, 1, 28, 0));
     put_lit(e, 0, target);
     put(e, STR_X(0, 28, HV_CPU_PC));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
+    uint32_t at = e->n;
+    put(e, B_OP);
+    add_tramp_rel(e, at, TRAMP_EXIT);
 }
 
 /* A direct branch to target. Within the block's own 16 KB page the exit is
@@ -607,9 +639,19 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     if (xa) {
         /* The target page's fetch tag: its VA and addend, against what they were. */
         int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-        uint32_t off = HV_CPU_TLB + hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table) * (uint32_t)sizeof(HvTlbEntry) + (uint32_t)offsetof(HvTlbEntry, exec_tag);
-        put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);  /* add x7, x28, #off & ~0xfff */
-        put(e, LDR_X(7, 7, off & 0xfff));
+        uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        uint32_t off = HV_CPU_TLB + code * (uint32_t)sizeof(HvTlbEntry) + (uint32_t)offsetof(HvTlbEntry, exec_tag);
+        if (hv_tlb_tmajor) {
+            put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7); /* add x7, x28, #off >> 12, lsl #12 */
+            put(e, LDR_X(7, 7, off & 0xfff));
+        } else {
+            /* Slot-major's last 4 KB lies at 0x1000000 from x28, past one ADD's 16 MB reach: the
+               table base and the rest go in two. */
+            uint32_t rel = code * (uint32_t)sizeof(HvTlbEntry) + (uint32_t)offsetof(HvTlbEntry, exec_tag);
+            put(e, 0x91400000u | (HV_CPU_TLB >> 12) << 10 | 28 << 5 | 7);
+            put(e, 0x91400000u | (rel >> 12) << 10 | 7 << 5 | 7);
+            put(e, LDR_X(7, 7, rel & 0xfff));
+        }
         put_lit_key(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
         put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
         to_miss = e->n;
@@ -683,10 +725,13 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     e->pkind[info] = POD_HELPER;
     e->npool++;
     put(e, STR_X(30, 28, HV_CPU_X(30)));
-    put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
     add_fix(e, e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat));
     put(e, 0x10000006u); /* adr x6, info */
-    put(e, BLR_X(15));
+    {
+        uint32_t at = e->n;
+        put(e, 0x94000000u); /* bl chunk helper loader: patched by placement */
+        add_tramp_rel(e, at, TRAMP_HELPER);
+    }
     put(e, insn);        /* the instruction word, read through x30 and skipped on return */
 }
 
@@ -973,8 +1018,11 @@ static void put_return(Emit *e) {
     uint32_t info = put_site_data(e, e->flags, e->cur_pc);
     put(e, MOV_X(15, 30));                                                /* target VA */
     put_adr_pool(e, 7, info);
-    put(e, LDR_X(6, 28, HV_CPU_IJC_RAW_THUNK));
-    put(e, BR_X(6));
+    {
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_IJC_RAW);
+    }
     if (!p0) cold_off(e);
 }
 
@@ -990,8 +1038,9 @@ static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, gues
     put(e, STP_X(0, 1, 28, 0));
     put_lit(e, 0, va);
     put(e, STR_X(0, 28, HV_CPU_PC));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
+    uint32_t at = e->n;
+    put(e, B_OP);
+    add_tramp_rel(e, at, TRAMP_EXIT);
 }
 
 /* Asked to leave: the branch's condition again, and out to the dispatcher at whichever PC it picks. The two exits
@@ -2587,7 +2636,7 @@ static void emit_ool(Emit *e) {
            the retry -- with the legacy inline tail kept for the rest. */
         uint32_t jdist = o->join >= o->retry ? o->join - o->retry : 64u;
         int shared = refill && !hv_knob[HV_K_TEST3] && o->reload == 0 && jdist < 64u &&
-                     e->npool + 2 <= MAX_LITS && e->nfix + 1 <= MAX_FIXES && e->nrel + 1 <= MAX_RELS;
+                     e->npool + 2 <= MAX_LITS && e->nfix + 1 <= MAX_FIXES && e->nrel + 2 <= MAX_RELS;
         if (!shared && refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
@@ -2605,11 +2654,14 @@ static void emit_ool(Emit *e) {
             e->npool += 2;
             if (o->addr != 6) put(e, MOV_X(6, o->addr));
             put_adr_pool(e, 7, desc);
-            put(e, LDR_X(15, 28, HV_CPU_MEMSLOW_THUNK));
-            put(e, BR_X(15));
+            {
+                uint32_t at = e->n;
+                put(e, B_OP);
+                add_tramp_rel(e, at, TRAMP_MEMSLOW);
+            }
             e->rel[e->nrel].at = desc + 1;
             e->rel[e->nrel].target = o->retry;
-            e->rel[e->nrel].from_cold = 2;
+            e->rel[e->nrel].from_cold = REL_POOL_PATCH;
             e->nrel++;
             TALLY_WORDS();
             continue;
@@ -2924,8 +2976,13 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
     return 0;
 }
 
-/* A patchable BL for a chain stub's chunk trampoline: the target is inside the same 1 MB chunk
-   as the stub, so its 26-bit word offset always reaches. */
+/* The shared loaders at the start of every 1 MB chunk: each block's out-of-line paths and
+   its chain stubs reach them with one B (the chunk is within +-128 MB of everything placed in
+   it), instead of loading every thunk pointer from the HvCpu and branching through a
+   register. Each loader reads the pointer the HvCpu holds and branches to it, leaving every
+   register the call site had live untouched (a BL's x30 already points where the caller
+   expects; a B leaves guest x30 as it was). The first words are the chain stub's trampoline
+   (its BL lands at word 0 and selects one of the chain thunk's entries in x6). */
 static const uint32_t chunk_tramp[CHUNK_TRAMP_WORDS] = {
     0xb94003c7u, /* ldr w7, [x30]: the stub's slot number word */
     LDR_X(15, 28, HV_CPU_CHAIN_THUNK),
@@ -2933,6 +2990,20 @@ static const uint32_t chunk_tramp[CHUNK_TRAMP_WORDS] = {
     ADD_LSL(15, 15, 6, HV_CHAIN_ENTRY_SHIFT),
     BR_X(15),
     0xd503201f, /* nop: keep the chunk's hot part 8-byte aligned */
+    /* TRAMP_MEMSLOW: the shared TLB-miss stub (x7 = descriptor, x6 = address) */
+    LDR_X(15, 28, HV_CPU_MEMSLOW_THUNK), BR_X(15),
+    /* TRAMP_HELPER: a helper call's BL (x6 = record, x30 = the instruction word after it) */
+    LDR_X(15, 28, HV_CPU_HELPER_THUNK), BR_X(15),
+    /* TRAMP_IJC_MISS: the indirect-branch cache's way-1 miss (x6 = set, x15 = tag) */
+    LDR_X(7, 28, HV_CPU_IJC_THUNK), BR_X(7),
+    /* TRAMP_IJC_EXIT: exit_req seen before the lookup (x7 = site data, w6 = 1) */
+    LDR_X(6, 28, HV_CPU_IJC_EXIT_THUNK), BR_X(6),
+    /* TRAMP_XJUMP: a direct cross-page branch's shared lookup (x7 = site data) */
+    LDR_X(15, 28, HV_CPU_XJUMP_THUNK), BR_X(15),
+    /* TRAMP_IJC_RAW: a return's raw-VA lookup (x7 = site data, x15 = target) */
+    LDR_X(6, 28, HV_CPU_IJC_RAW_THUNK), BR_X(6),
+    /* TRAMP_EXIT: back to the dispatcher (x0 = pc) */
+    LDR_X(1, 28, HV_CPU_EXIT), BR_X(1),
 };
 static __thread struct {
     HvMachine *m;
@@ -3095,14 +3166,21 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
-        if (e->rel[k].from_cold == 2) {
+        uint8_t kind = e->rel[k].from_cold;
+        if (kind == REL_POOL_PATCH) {
             /* A shared TLB-miss slow-path descriptor: patch its low 32 bits with the retry site's word
                offset from jit.base. The high 32 bits hold the guest instruction, left as emitted. */
             if (at < e->npool) {
                 uint64_t off = (uint64_t)((dst + target) - m->jit.base);
                 e->pool[at] = (e->pool[at] & ~0xffffffffull) | (uint32_t)off;
             }
-        } else if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
+        } else if (kind >= REL_TRAMP_COLD) {
+            /* A branch in the block to one of its chunk's shared loaders: the loader's address is
+               the chunk base plus its word offset (TRAMP_*), within B's reach. */
+            int cold_part = kind == REL_TRAMP_COLD;
+            uint32_t *w = cold_part ? e->cold : e->hot;
+            patch_branch(&w[at], (tramp + target) - ((cold_part ? cold : dst) + at));
+        } else if (kind) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
     }
     /* The cross-page addend each exit chains with, which put_branch_exit gave the slot as the block was emitted:
@@ -3373,9 +3451,19 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
        the block is decoded again and the rest of the plan is not tried. */
     for (uint32_t k = 0; k < e->nrel; k++) {
         const HvTransCacheRel *r = &e->rel[k];
-        if (r->from_cold == 2) {
+        uint32_t lim = e->nhot;
+        if (r->from_cold == REL_POOL_PATCH) {
             if (r->at < e->npool) continue;   /* a pool entry of the block's descriptor */
-        } else if (r->at < (r->from_cold ? e->pool_at : e->nhot)) continue;
+        } else if (r->from_cold > REL_TRAMP_HOT) {
+            /* not a link kind this build makes: refused below */
+        } else if (r->from_cold == REL_TRAMP_COLD) {
+            lim = e->pool_at;
+        } else if (r->from_cold == REL_TRAMP_HOT || r->from_cold == REL_HOT_TO_COLD) {
+            lim = e->nhot;
+        } else {
+            lim = e->pool_at;
+        }
+        if (r->from_cold <= REL_TRAMP_HOT && r->from_cold != REL_POOL_PATCH && r->at < lim) continue;
         if (m->stats.plan_bad++ < 4)
             fprintf(stderr, "hengevm: trans cache: plan at va %llx: link %u at %u (cold %u) to %u, out of hot %u, cold %u; decoded again\n",
                     (unsigned long long)b->va, k, r->at, (unsigned)r->from_cold, r->target, e->nhot, e->pool_at);

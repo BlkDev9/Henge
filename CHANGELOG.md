@@ -6,6 +6,58 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translation cache's content lookup is keyed by the block, not its page; return tables are 4x larger; chunk loaders shrink emitted code
+- **Why warm macOS 27 boots translated slowly (the `a314926d` log's 20-67% `of time` after ~47 s):**
+  `hv_trans_cache_find_content` was keyed by the guest 16 KB page: one probe found the page's slot
+  and then walked its chain of plans (up to 128 entries of the 165 MB entries array, each a random
+  line, under the cache's lock). A block that was not cached (or missed on its PA, as slid kernel
+  text does every boot) paid that walk, and the other CPU's replay waited on the same lock, so the
+  two CPUs' `translate_ticks` summed to tens of a second per second while the emitting itself is
+  <1 us a block. The content table in `core/trans_cache.c` is now keyed by the exact block key --
+  the invariant VA (`va - anchor` or the raw VA), which space it is in and its flags -- with a
+  chain per key (normally one plan), so a miss is one probe and one compare. A new test in
+  `tests/test_trans_cache.c` has two blocks on one 16 KB page and a third VA that must miss.
+- **Return table 4x larger and moved ahead of the TLB (`core/cpu.h`, `core/translate.c`).** The log
+  showed ~979K/s light branch-cache fills, and `misses at RET` cannot show them: every return table
+  miss goes through the raw-VA path to `hv_ijc_resolve`. Each flags value's table had 8192 entries
+  (a call site's return address indexed by its instruction index mod 8192, so kernel call sites
+  32 KB apart collided constantly). `HV_RET_BITS` is now 15 (32768 entries a table, 8 MB for all
+  sixteen) and the table sits at `HV_CPU_RET_TAB` 0x1000 with the TLB after it at `HV_CPU_TLB`
+  0x801000, keeping both inside translated code's 16 MB `ADD #imm, LSL #12` reach (slot-major TLB
+  addressing uses two adds for its last pages). The stats line splits light fills into
+  `raw-return` and `lookup` so the next log says which path misses. `hv_ijc_fill` no longer pushes a
+  dead-salt way-0 entry over a live same-salt way 1 (it only demotes way 0 when way 0 is still under
+  the current salt). Translation cache format is `henge-trans-23`; the `HvCpu` layout change also
+  moves the snapshot fingerprint.
+- **Walk cache doubled and given a tree pseudo-LRU (`core/cpu.h`, `core/mmu.c`).** `HV_WC_BITS` is
+  now 14 (16384 sets x 4 ways = 65536 entries, 4 MB per CPU) and an 8 KB per-CPU `wc_lru` byte per
+  set chooses the replacement way (preferring empty/spent ways first) instead of the global clock's
+  arbitrary way. `tests/test_mmu.c` still passes all 421 checks.
+- **Shared chunk loaders cut emitted words by ~5% (`core/translate.c`, `core/trans_cache.h`).** Every
+  1 MB JIT chunk now starts with its chain-stub trampoline plus shared `LDR [x28, thunk]; BR`
+  loaders for the TLB-miss stub, helper calls, indirect-branch miss/exit, xjump, raw return and
+  dispatcher exit, reached with one `B` (or `BL` where x30 must be the return address) patched at
+  placement through two new relocation kinds (`from_cold` 3/4 in `HvTransCacheRel`). On
+  `build/density /usr/lib/dyld /bin/ls /bin/zsh` with `HV_SUPERBLOCKS=1 HV_GROUPS=1`, host words per
+  guest instruction fell 7.27 -> 6.93 (hot 4.03 -> 3.95, cold 1.95 -> 1.70, TLB-miss slow paths
+  0.60 -> 0.42); without groups 8.34 -> 7.94.
+- **Kept code-page writes take a direct helper path (`core/memop.c`).** A plain single/pair store to
+  a code page whose blocks the write keeps (`HV_SMC_FINE`; the inline check took the sentinel slow
+  path) now resolves the page from the sentinel's read tag and performs the store in place with the
+  same before/after `hv_code_written` checks, instead of the generic TLB lookup, chunk loop and
+  `hv_phys_write`. `tests/test_mmu.c` checks a kept 32-bit store leaves the page and its code,
+  writes the word and bumps `slow_why[1]`, and that a store on the block's instruction bits drops
+  the page and still writes.
+- Verified on the build Mac: `test_trans_cache`, `test_mem`, `test_mmu` (421 checks), `test_jit`,
+  `test_exc` (110), `test_devices` (742), `test_workload`, `test_bench`,
+  `test_classify`, `test_jit_region`, `test_operands`, `test_dt_fixup`, `test_shutdown`,
+  `test_pvg_surface`, `test_usb_touchscreen`, `test_net_wait`, `test_share`, `test_serial`,
+  `test_platform`, `test_legacy_vmm`, `test_aux_nvram`, `test_vtdec`, `test_proc_scan`,
+  `test_usb_touchbar` pass, and `make ios-sim-lib IOS_STUBS=1` is clean. Not booted in a guest; the
+  next log should show `translated ... % of time` back to single digits on a warm boot,
+  `light branch-cache fills ... (raw-return X, lookup Y)` with a much lower total, fewer
+  `walk cache ... into a full set` inserts, and lower `translated_words` per block.
+
 ### A port the driver leaves in polling trains on its own, and a reset already reported is not reported again
 - The `a314926d` run log's remaining xHCI storm was the boot's connect phase, not the desktop: a
   port sat in PLS=polling from `port_connect` (or a connect) for ever — real hardware's link

@@ -119,7 +119,7 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 22: in addition to version 13's shrunken exit stub (a slot number instead of
+The format is at version 23: in addition to version 13's shrunken exit stub (a slot number instead of
 inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
 with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
 NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
@@ -137,7 +137,10 @@ past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (versi
 shared TLB-miss slow path's two-word descriptor with its placement-patched retry offset in the
 first pool word (a pool-entry relocation, version 21), and the inline memory path's LDP tag+addend
 load in the reordered `HvTlbEntry` with its 4 KB-aligned base and 8-byte-access adjustment
-(version 22); an older
+(version 22), and the return tables moved before the TLB in `HvCpu` and widened to 15-bit entry
+indices (`HV_CPU_RET_TAB` 0x1000, `HV_CPU_TLB` 0x801000), with the shared chunk loaders the cold
+stubs and helper calls now branch to (a boot's version 22 file holds the old TLB and return-table
+immediates and out-of-line branches, version 23); an older
 file holds the larger or helper-calling words and is made again.
 
 ## When it is used
@@ -160,13 +163,17 @@ lookup (`hv_trans_cache_hash_memo_arm`), and it is computed eight bytes a round 
 a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordinary block, four times
 over, before the decoder had started.
 
-The content index is per **guest page**, not per virtual address: one probe names the page's slot in
-the table, and that slot heads a chain of the page's plans (`content_next`), walked newest first. A
-page the cache has nothing for says so in one compare. The walk is bounded (`HV_TC_PAGE_PROBES`), so
-a page that somehow holds thousands of plans costs a bounded walk and then translates as usual. The
-chain is O(entries) to build. The table used to put every plan of a page into the open-addressed
-probe run itself, which made each rebuild cost entries x blocks on one page probes -- the work a
-turn-over does with the cache's lock held.
+The content index is per **exact block key** -- the invariant VA (the block's VA less its boot's
+anchor, or its raw VA for a plan with none), which of the two spaces it is in, and its flags -- not per
+guest page: one probe names that key's slot in the table, and the slot heads a chain of the key's plans
+(`content_next`, usually one), walked newest first. Looking up a block that is not cached used to
+walk every other plan of its 16 KB page (up to 128 entries of the entries array, under the cache
+lock), which on the 2026-12-27 warm macOS 27 boot made translation and lock waits 5-10x slower than
+the emitting itself; a block that is absent now costs one probe and one compare. The walk is bounded
+(`HV_TC_PAGE_PROBES`), so a key that somehow holds thousands of plans costs a bounded walk and then
+translates as usual. The chain is O(entries) to build. The table used to put every plan of a page
+into the open-addressed probe run itself, which made each rebuild cost entries x blocks on one page
+probes -- the work a turn-over does with the cache's lock held.
 
 A plan the spill hands back is put into the arena on the way (`hv_trans_cache_promote`), marked as
 one that came back. The arena is a window of a few hundred thousand plans and the spill is a ring of

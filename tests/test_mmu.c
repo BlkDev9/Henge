@@ -434,7 +434,7 @@ int main(void) {
         *b = (HvBlock){.va = rva, .pa = rpa, .code = m.jit.base + 16, .ram = zram, .gen = gen, .flags = HV_BLOCK_EL1, .ninsns = 1};
         b->next = saved;
         m.hash[h] = b;
-        void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1);
+        void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1, 0);
         uint64_t rsalt = cpu.ijc_salt[1];
         uint64_t *rent = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) +
                          (size_t)hv_ijc_index(rva ^ rsalt) * 2;
@@ -617,6 +617,37 @@ int main(void) {
             printf("  FAIL sentinel: code-page write counted as a TLB miss (slow %llu, conflicts %llu)\n",
                    (unsigned long long)(after.slow_why[1] - before.slow_why[1]),
                    (unsigned long long)(after.tlb_miss_kind[3] - before.tlb_miss_kind[3])), failures++;
+        /* A plain store through the helper into a code page the write keeps (the sentinel's read tag
+           names the mapping) is performed in place: no walk, no code drop, and the kept count rises. */
+        {
+            const uint32_t str_w1_x0 = 0xb9000001u; /* str w1, [x0] */
+            cpu.x[0] = va + 0x80;
+            cpu.x[1] = 0xdeadbeefu;
+            uint64_t gen0 = __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED);
+            uint64_t kept0 = m.stats.smc_kept;
+            m.stats_interval = 1000000;
+            hv_stats_total(&m, &before);
+            rc = hv_mem_emulate(&cpu, str_w1_x0, 0x1000);
+            hv_stats_total(&m, &after);
+            m.stats_interval = 0;
+            checks++;
+            if (rc != 0 || *(uint32_t *)(ram->host + 0x80) != 0xdeadbeefu || !ram->code_pages[0] ||
+                __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED) != gen0 ||
+                after.slow_why[1] != before.slow_why[1] + 1 || m.stats.smc_kept != kept0 + 1)
+                printf("  FAIL kept store: kept write of a code page failed (bytes %08x, code %u)\n",
+                       *(uint32_t *)(ram->host + 0x80), ram->code_pages[0]), failures++;
+            /* A write that does land on a block's bytes drops the page and still writes the word. */
+            __atomic_store_n(&ram->code_mask[0], hv_code_bits(0x80, 4), __ATOMIC_SEQ_CST);
+            cpu.x[1] = 0x12345678u;
+            rc = hv_mem_emulate(&cpu, str_w1_x0, 0x1000);
+            checks++;
+            if (rc != 0 || *(uint32_t *)(ram->host + 0x80) != 0x12345678u || ram->code_pages[0] ||
+                __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED) == gen0)
+                printf("  FAIL kept store: store on a block's bytes did not drop the page\n"), failures++;
+            /* Put the page back as the sentinel checks below expect it. */
+            ram->code_pages[0] = 1;
+            hv_tlb_protect_code_page(&cpu, ram, 0);
+        }
         ram->code_pages[0] = 0;
         checks++;
         pa = 0;

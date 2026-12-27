@@ -32,7 +32,9 @@ translated block unchanged. Only these are rewritten:
   same-page branches chain directly to the target block, including conditional
   ones, and cross-page branches check that the page still maps the same code.
   Indirect branches go through a small cache and fall back to the dispatcher,
-  and returns go through a per-CPU return table;
+  and returns go through a per-CPU return table (32768 entries for each flags
+  value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
+  at 0x801000; 4x the old table, which collided call sites 32 KB apart);
 - system register access, exceptions, and barriers that touch guest state, which
   call helpers;
 - pointer-authentication instructions, which become a strip or a no-op, since the
@@ -45,12 +47,16 @@ Each block has a hot part and a cold part, so the paths rarely taken don't sit
 between the ones that are.
 
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
-and a three- or four-word stub that branches to `hv_memslow_thunk` in `host/enter.S`. The thunk tries
+and a two- or three-word stub (a MOV when the address is not already in x6, an ADR to the descriptor and a
+branch to the block's 1 MB chunk's shared `hv_memslow_thunk` loader). The chunk's trampoline block at its
+start also loads the helper, indirect-branch, xjump, raw-return and exit thunks, so those call sites lose
+their `LDR`/`BR` pair for one `B` (or `BL` when x30 must be the return address). The thunk tries
 `hv_tlb_refill` first and jumps straight to the access's retry site (a word offset from `m->jit.base`,
 patched at placement into the descriptor's second pool word), else calls `hv_helper` and jumps to the join
 site (retry + the distance stored in the descriptor). The older per-site helper tail stays for a live-base
 reload, `HV_K_TEST3` and joins more than 63 words away. That removes about 60% of the TLB-miss cold words and
-about 6% of all emitted code words (measured with `build/density`).
+about 6% of all emitted code words (measured with `build/density`); the chunk loaders take another ~5%
+(overall 7.27 -> 6.93 words per guest instruction with `HV_SUPERBLOCKS=1 HV_GROUPS=1` on dyld/ls/zsh).
 
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
@@ -66,7 +72,7 @@ translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its en
 invalid write tag: the inline check still sends every write to the slow path, while C paths read
 the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
 still there.
-`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 8192 sets of four ways per CPU (32768 entries, 2 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26 macOS 27 boot (`dc64c73b77bf`) showed the 4096-set cache at 22-44% hit rate late with up to 181K/s inserts into a full set, so the extra MB halves the set collisions and doubles the capacity. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 16384 sets of four ways per CPU (65536 entries, 4 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26/27 macOS 27 boots (`dc64c73b77bf`, `a314926d0d3c`) showed the 4096- and 8192-set caches at 22-44% hit rate late with 59-181K/s inserts into a full set, so the extra 2 MB and a per-set tree pseudo-LRU (replacing the global clock's arbitrary way choice) target both capacity and thrash. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
 names it for a process, the table base alone for the kernel, so two address spaces never see each

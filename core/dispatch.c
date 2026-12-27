@@ -1340,7 +1340,7 @@ static void *fast_resume(HvCpu *cpu) {
     uint64_t tag = va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
-    if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
+    if (!code) code = hv_ijc_resolve(cpu, va, flags, 0); /* made already but not cached: cache it */
     if (code) {
         cpu->exit_reason = HV_EXIT_BRANCH;
         hv_jit_use(&m->jit, (const uint32_t *)code); /* the guest runs there, and the ring's eviction keeps it */
@@ -1923,8 +1923,9 @@ static void print_stats(HvCpu *cpu) {
                 RATE(wfe_waits), RATE(wfe_idle), RATE(isr_waits), RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kicker %.0f (exit requests, one CPU each since the staggered kicker), own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
-        fprintf(stderr, "  light refills %.0fK/s (%.1f%% failed, helper emulates), light branch-cache fills %.0fK/s, chained to other pages %.0f/s, %llu chain site(s) not a B\n",
+        fprintf(stderr, "  light refills %.0fK/s (%.1f%% failed, helper emulates), light branch-cache fills %.0fK/s (raw-return %.0fK/s, lookup %.0fK/s), chained to other pages %.0f/s, %llu chain site(s) not a B\n",
                 RATE(refills) / 1e3, 100.0 * RATE(refill_failed) / (RATE(refills) + 1e-9), RATE(ijc_light) / 1e3,
+                RATE(ijc_light_raw) / 1e3, RATE(ijc_light_lookup) / 1e3,
                 RATE(xchained), (unsigned long long)s->chain_stale_site);
         fprintf(stderr, "  walk cache: hits %.0fK/s, misses %.0fK/s (%.0f%% hit, %.0fK/s into a full set, %.0f bad/s checked; HV_WC=0 would walk all of them)\n",
                 RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3,
