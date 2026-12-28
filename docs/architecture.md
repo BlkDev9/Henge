@@ -239,6 +239,17 @@ userspace finds the cut-out in the panel description that the DisplayID names. T
 mode list at +0x208/+0x210 is a separate table, so the resolution and the selected
 mode do not change.
 
+A device-shaped Mac screen also follows the host's rotation on this device: the app swaps its
+guest display's width and height (`henge_vm_set_display_swap` in `ios/Henge/Native/henge-vm.c`
+→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`),
+rewriting the page's physical size (+0x14, +0x24, +0x28) and mode ladder with the swapped
+dimensions, advancing the mode-list sequence (+0x200), marking the ack pending (+0xfa9, +0xfc0)
+and raising the mode-change event (+0x100 bit 4) with the GPU interrupt pended. A page first
+written while the host is already turned starts in the turned size, and a restored snapshot
+page takes the current orientation on resume. A fixed 16:9 screen and a Mac on an external
+display keep their own shape; the session's layout, pointer grid, loupe and previews read the
+live mode size (`displayAspect` / `displayPixels` in `ios/Henge/SessionView.swift`).
+
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the
 board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is

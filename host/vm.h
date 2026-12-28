@@ -70,6 +70,12 @@ HvCpu *hv_vm_cpu(int index);
 extern void (*hv_prof_register)(void); /* debugging: each thread that will run guest code calls this */
 /* Frames go to this CAMetalLayer, drawn by the GPU, instead of hv_vm_boot_display. */
 void hv_vm_set_display_layer(void *layer);
+/* The host's screen turned 90 degrees: the display's offered modes and physical size swap
+   width and height. set_display_swap updates a running guest live; desired only records it
+   for the next page the guest's display driver writes; apply re-syncs the page with it. */
+void hv_vm_set_display_swap(int swapped);
+void hv_vm_set_display_swap_desired(int swapped);
+void hv_vm_apply_display_swap(void);
 uint64_t hv_vm_gpu_frames(void);
 /* The guest's swaps and the display mode's refreshes so far: drawn, against what the screen could show. */
 uint64_t hv_vm_display_swaps(void);

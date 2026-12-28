@@ -6,6 +6,31 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A Mac screen shaped like this device turns with the host, on this device only
+
+- A Mac whose Screen Shape is This device (`VirtualMac.followsDeviceShape` in
+  `ios/Henge/Machines.swift`) now swaps its guest display's width and height with the host's
+  rotation, so a portrait host gets a portrait macOS desktop instead of a letterboxed
+  landscape one; a fixed 16:9 shape and a Mac shown on an external display keep their own
+  orientation (`ios/Henge/SessionView.swift`: `hostLandscape`, `displaySwapped`,
+  `displayAspect`, `displayPixels`; the host's rotations are not sent while `display.isExternal`).
+- The engine side is a live display-mode swap (`henge_vm_set_display_swap` in
+  `ios/Henge/Native/henge-vm.c`/`.h`, `hv_vm_set_display_swap` in `host/vm.c`, and
+  `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`/`.h`): the shared display page's physical
+  size and mode ladder are rewritten to the swapped dimensions, its sequence number
+  advances, the mode-change event bit is raised and the GPU interrupt pended, so a running
+  guest can switch to the portrait mode. The first page write uses the orientation in force
+  at start, and a restored snapshot's page is re-synced on resume.
+- The session's layout, pointer normalisation, typing loupe, preview captures and external
+  presentation follow `displayAspect` / `displayPixels` rather than the boot-time
+  `mac.aspect`; a portrait-shaped display fills the upright window like the landscape one
+  (floating controls, the Touch Bar over the lower edge, the typing loupe active), and
+  `MacPreview.save`/`saveNow` take the live aspect.
+  `tests/test_pvg_mapper.c` checks the swapped mode list, physical size, sequence number,
+  mode-change event and turning back. Not verified in a guest: the next rotation should log
+  `hengevm: display: mode WxH (W x H mm)` and macOS's AppleParavirtDisplay should switch its
+  mode to the new first entry.
+
 ### The code-page store island checks the TLB entry is for the accessed page
 - The 2026-12-28 macOS 15 log crashed in translated code (`signal 10`, `str w11, [x9, x15]`, host
   `far 0x11c8cbedb0`) because the new code-page store island accepted any TLB entry whose

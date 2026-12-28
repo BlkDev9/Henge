@@ -43,6 +43,7 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
 void hv_pvg_metal_destroy(HvPvgMetal *m) { if (m) hv_pvg_metal_quiesce(m), destroyed++; }
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {}
 void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {}
+void hv_pvg_metal_set_cursor_touch(HvPvgMetal *m, int touch) {}
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m) { return 0; }
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *p, uint32_t w, uint32_t h) { return -1; }
 int hv_pvg_metal_snapshot_region(HvPvgMetal *m, uint8_t *p, uint32_t w, uint32_t h, double x, double y, double rw, double rh, int with_cursor) { return -1; }
@@ -101,6 +102,43 @@ int main(void) {
     check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the second mode is the smaller one (2/3, even)", v == (uint32_t)(720 << 16 | 1280));
+    /* The host's screen turned: the live mode list and physical size swap, the sequence
+       number moves on for the guest's ack and the mode-change event is raised. */
+    *(uint32_t *)(dpage + 0x100) = 0; /* the guest took the first event */
+    hv_pvg_lite_apply_swap(lite, 1);
+    uint32_t sw = 0, sh = 0;
+    hv_pvg_lite_mode(&sw, &sh);
+    check("the turned display mode is the base size swapped", sw == 1080 && sh == 1920);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("the turned mode list starts with the flipped size", v == (uint32_t)(1920 << 16 | 1080));
+    hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
+    check("the turned ladder keeps the smaller mode's stride", v == (uint32_t)(1280 << 16 | 720));
+    hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the panel's physical width turns too", f == 225.0f); }
+    hv_phys_read(&machine, DPAGE_PA + 0x28, &v, 4);
+    { float f; memcpy(&f, &v, 4); check("the panel's physical height turns too", f == 400.0f); }
+    hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
+    check("the mode list's sequence number advances", v == 2);
+    hv_phys_read(&machine, DPAGE_PA + 0x100, &v, 4);
+    check("the mode-change event waits for the guest", (v & 4) == 4);
+    check("the update is pending the guest's ack", dpage[0xfa9] == 1);
+    hv_pvg_lite_apply_swap(lite, 1);
+    hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
+    check("asking for the same orientation again changes nothing", v == 2);
+    hv_pvg_lite_apply_swap(lite, 0);
+    hv_pvg_lite_mode(&sw, &sh);
+    check("turning back restores the base mode", sw == 1920 && sh == 1080);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("turning back restores the first mode", v == (uint32_t)(1080 << 16 | 1920));
+    hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
+    check("turning back advances the sequence again", v == 3);
+    /* A page written while the host is already turned starts in the turned size. */
+    hv_pvg_lite_set_orientation(1);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
+    hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
+    check("a turned first page starts at the flipped size", v == (uint32_t)(1920 << 16 | 1080));
+    hv_pvg_lite_set_orientation(0);
+    hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     hv_pvg_lite_set_model_display(3024, 1964, 302, 196, 370, 64);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);
     /* The cut-out has no place on the page: the 27-era driver reads no such field, and

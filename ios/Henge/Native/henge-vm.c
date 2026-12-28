@@ -381,6 +381,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
             return failed_start();
         }
     }
+    hv_vm_apply_display_swap(); /* a restored display page takes the host's current orientation */
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
     return started(err, errlen);
 }
@@ -707,9 +708,26 @@ int henge_vm_cpu_class(void) {
     return c;
 }
 
-void henge_vm_set_display(uint32_t width, uint32_t height) { hv_pvg_lite_set_mode(width, height); }
+void henge_vm_set_display(uint32_t width, uint32_t height) {
+    hv_pvg_lite_set_mode(width, height);
+    hv_vm_set_display_swap_desired(0);
+}
 void henge_vm_display_size(uint32_t *width, uint32_t *height) { hv_pvg_lite_mode(width, height); }
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lite_set_size_mm(width_mm, height_mm); }
+/* The host's screen turned 90 degrees: a running (or resumed) Mac's display is told its
+   offered modes changed; before the boot or while it is still starting this only records
+   the orientation for the page the guest's display driver writes. */
+void henge_vm_set_display_swap(int swapped) {
+    swapped = swapped != 0;
+    if (state != 1 && state != 4) {
+        hv_vm_set_display_swap_desired(swapped);
+        return;
+    }
+    pthread_rwlock_rdlock(&api_lock);
+    if (state == 1 || state == 4) hv_vm_set_display_swap(swapped);
+    else hv_vm_set_display_swap_desired(swapped);
+    pthread_rwlock_unlock(&api_lock);
+}
 
 void henge_vm_key(uint16_t code, int down) {
     if (!lock_running()) return;

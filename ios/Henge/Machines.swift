@@ -68,6 +68,14 @@ struct VirtualMac: Identifiable, Codable, Hashable {
         return isRetina ? Device.retinaMM : (0, 0)
     }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
+    /// The screen's shape follows this device (Settings › Screen › Shape: This device), so
+    /// its offered modes can turn with the host; a fixed 16:9 screen keeps its landscape shape.
+    var followsDeviceShape: Bool {
+        if retinaWide == true { return false }
+        let s = screen
+        return !((s.width == 1920 && s.height == 1080) ||
+                 (s.width == Device.performanceWidescreen.width && s.height == Device.performanceWidescreen.height))
+    }
 
     var directory: URL { Machines.directory(for: id) }
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }

@@ -165,6 +165,9 @@ static uint32_t display_w = 1920, display_h = 1080;
 /* The panel's real size, when known: macOS works out the pixel density from it and
    picks HiDPI (2x) for a Retina-dense panel, as on a real Mac. 0 = the old 400 mm. */
 static uint32_t display_mm_w, display_mm_h;
+/* The host's screen is on its side: the display's pixel and physical size swap width and
+   height, and the guest's mode list is rewritten for the new shape. */
+static int display_swapped;
 /* The display reports itself as the Mac's built-in one (an iMac or MacBook Pro identity), not an
    external one. Two places carry the answer, both read from AppleParavirtDisplay's binary in the
    guest's kernelcache (macOS 27.2.1):
@@ -252,96 +255,151 @@ void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm) {
 void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
     display_w = width;
     display_h = height;
+    __atomic_store_n(&display_swapped, 0, __ATOMIC_RELEASE);
+}
+
+void hv_pvg_lite_set_orientation(int swapped) {
+    __atomic_store_n(&display_swapped, swapped != 0, __ATOMIC_RELEASE);
+}
+
+static void page32(uint8_t *d, uint32_t off, uint32_t v) { memcpy(d + off, &v, 4); }
+static void pagef(uint8_t *d, uint32_t off, float v) { memcpy(d + off, &v, 4); }
+
+/* The display's pixel and physical size in the orientation the host is in: the size the
+   app set, turned 90 degrees while the host is on its side. The physical size turns with
+   it so the density macOS works out stays the same either way up. */
+static void display_geometry(uint32_t *w, uint32_t *h, uint32_t *mm_w, uint32_t *mm_h) {
+    int swapped = __atomic_load_n(&display_swapped, __ATOMIC_ACQUIRE);
+    uint32_t base_w = display_w ? display_w : 1920, base_h = display_h ? display_h : 1080;
+    uint32_t base_mm_w = 400, base_mm_h = (uint32_t)((uint64_t)400 * base_h / base_w);
+    /* The model's own panel, when the machine has one (hv_pvg_lite_set_model_display):
+       its physical size replaces the 400 mm assumption, so macOS works the density out of
+       the mode it is given -- the taller menu bar's density. (The panel's native pixels are
+       not offered as a mode: that changed nothing, and the island's identity is in /product
+       instead.) */
+    if (display_mm_w && display_mm_h) base_mm_w = display_mm_w, base_mm_h = display_mm_h;
+    else if (model_mm_w && model_mm_h) base_mm_w = model_mm_w, base_mm_h = model_mm_h;
+    if (swapped) {
+        if (w) *w = base_h;
+        if (h) *h = base_w;
+        if (mm_w) *mm_w = base_mm_h;
+        if (mm_h) *mm_h = base_mm_w;
+    } else {
+        if (w) *w = base_w;
+        if (h) *h = base_h;
+        if (mm_w) *mm_w = base_mm_w;
+        if (mm_h) *mm_h = base_mm_h;
+    }
 }
 
 /* The display mode's size: what the pointer's position (+0xe00) and its picture are measured in, whatever the size
    of the surface macOS scans out (a scaled resolution chosen in its Displays settings draws a bigger or smaller one). */
 void hv_pvg_lite_mode(uint32_t *width, uint32_t *height) {
-    *width = display_w;
-    *height = display_h;
+    display_geometry(width, height, NULL, NULL);
+}
+
+/* The mode list: the user's selected size first (the first entry is the mode
+   the guest boots in, so its pointer grid and its default scaling are the
+   ones the app chose), then the smaller modes (Larger Text), and after them
+   the larger modes (More Space), the largest offered last as its own max.
+   Entries are 16 bytes at +0x210 -- {u16 width, u16 height, u32 refresh as
+   16.16, u8 flags} -- the stride and the flags byte the guest's
+   createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4).
+   macOS takes the first entry's size as the display's native format and
+   presets it as the screen's maximum, scaling every other mode off it; the
+   larger max is therefore kept apart from that preset: the modes above the
+   selected size come after the smaller ones, so the selected size stays both
+   the boot mode and the native format, and the larger modes do not push the
+   ladder's head past what the guest presets.
+   (The model's panel-native pixels were also offered here, first and then
+   second, while chasing the taller menu bar / Dynamic Island: the menu bar
+   did not change either way, and the island's identity is in /product
+   instead -- see display_identity_prop in host/dt_fixup.c -- so offering
+   them only disturbed the user's selected resolution.)
+   No mode is above the panel's physical size's density: the panel's
+   physical size (above) is still the selected size's, so the density macOS
+   works out and the HiDPI options stay the ones the app chose. */
+static void display_write_modes(HvPvgLite *p, uint8_t *d) {
+    uint32_t w, h;
+    display_geometry(&w, &h, NULL, NULL);
+    const char *hzenv = getenv("HV_HZ");
+    uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
+    static const int scales[][2] = {{1, 1}, {2, 3}, {1, 2}, {6, 5}, {3, 2}};
+    size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
+    for (size_t k = 0; k < modes; k++) {
+        uint8_t *m = d + 0x210 + 16 * k;
+        uint32_t mw = w, mh = h;
+        if (scales[k][0] != 1 || scales[k][1] != 1) {
+            mw = (uint32_t)(((uint64_t)w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+            mh = (uint32_t)(((uint64_t)h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
+        }
+        *(uint16_t *)(m + 0) = (uint16_t)mw;
+        *(uint16_t *)(m + 2) = (uint16_t)mh;
+        *(uint32_t *)(m + 4) = hz << 16;
+        m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
+    }
+    page32(d, 0x208, (uint32_t)modes); /* the mode count, read as a u16 */
 }
 
 static void display_set_page(HvPvgLite *p, uint64_t pa) {
     uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
     if (!d) return;
     p->display_pa = pa;
-#define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
-#define PUTF(off, v) (*(float *)(d + (off)) = (v))
-    PUT32(0x00, 1);
-    uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
-    if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
-    /* The model's own panel, when the machine has one (hv_pvg_lite_set_model_display):
-       its physical size replaces the 400 mm assumption, so macOS works the density
-       out of the mode it is given -- the taller menu bar's density. (The panel's
-       native pixels are not offered as a mode: that changed nothing, and the
-       island's identity is in /product instead.) */
-    if (!display_mm_w && !display_mm_h && model_mm_w && model_mm_h)
-        width_mm = model_mm_w, height_mm = model_mm_h;
-    PUT32(0x14, height_mm << 16 | width_mm);
-    PUT32(0x18, 0x01000100);
-    PUT32(0x1c, 0x400);
-    PUT32(0x20, 3);
-    PUTF(0x24, (float)width_mm);
-    PUTF(0x28, (float)height_mm);
+    uint32_t width_mm, height_mm;
+    display_geometry(NULL, NULL, &width_mm, &height_mm);
+    page32(d, 0x00, 1);
+    page32(d, 0x14, height_mm << 16 | width_mm);
+    page32(d, 0x18, 0x01000100);
+    page32(d, 0x1c, 0x400);
+    page32(d, 0x20, 3);
+    pagef(d, 0x24, (float)width_mm);
+    pagef(d, 0x28, (float)height_mm);
     /* +0x60: the display's flags. Bit 0: this is the Mac's own display (createDisplayAttributes
        then publishes "primary" and never the external property); bit 1: it is an external one.
        Left 0 (the old behaviour) the guest publishes "external" = 1 itself. */
-    PUT32(0x60, builtin_display && !legacy_display(p) ? 1 : 0);
-    /* The mode list: the user's selected size first (the first entry is the mode
-       the guest boots in, so its pointer grid and its default scaling are the
-       ones the app chose), then the smaller modes (Larger Text), and after them
-       the larger modes (More Space), the largest offered last as its own max.
-       Entries are 16 bytes at +0x210 -- {u16 width, u16 height, u32 refresh as
-       16.16, u8 flags} -- the stride and the flags byte the guest's
-       createDisplayAttributes reads (macOS 27.2.1: entry = page + 0x210 + i << 4).
-       macOS takes the first entry's size as the display's native format and
-       presets it as the screen's maximum, scaling every other mode off it; the
-       larger max is therefore kept apart from that preset: the modes above the
-       selected size come after the smaller ones, so the selected size stays both
-       the boot mode and the native format, and the larger modes do not push the
-       ladder's head past what the guest presets.
-       (The model's panel-native pixels were also offered here, first and then
-       second, while chasing the taller menu bar / Dynamic Island: the menu bar
-       did not change either way, and the island's identity is in /product
-       instead -- see display_identity_prop in host/dt_fixup.c -- so offering
-       them only disturbed the user's selected resolution.)
-       No mode is above the panel's physical size's density: the panel's
-       physical size (above) is still the selected size's, so the density macOS
-       works out and the HiDPI options stay the ones the app chose. */
-    {
-        const char *hzenv = getenv("HV_HZ");
-        uint32_t hz = hzenv && atoi(hzenv) > 0 ? (uint32_t)atoi(hzenv) : 60;
-        static const int scales[][2] = {{1, 1}, {2, 3}, {1, 2}, {6, 5}, {3, 2}};
-        size_t modes = legacy_display(p) ? 1 : sizeof scales / sizeof scales[0];
-        for (size_t k = 0; k < modes; k++) {
-            uint8_t *m = d + 0x210 + 16 * k;
-            uint32_t w = display_w, h = display_h;
-            if (scales[k][0] != 1 || scales[k][1] != 1) {
-                w = (uint32_t)(((uint64_t)display_w * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
-                h = (uint32_t)(((uint64_t)display_h * scales[k][0] + scales[k][1] / 2) / scales[k][1]) & ~1u;
-            }
-            *(uint16_t *)(m + 0) = (uint16_t)w;
-            *(uint16_t *)(m + 2) = (uint16_t)h;
-            *(uint32_t *)(m + 4) = hz << 16;
-            m[8] = 0; /* a plain mode: neither flag checked against the driver's capabilities */
-        }
-        PUT32(0x208, (uint32_t)modes); /* the mode count, read as a u16 */
-    }
-    PUTF(0xa10, 1.0f); /* identity colour matrix */
-    PUTF(0xa24, 1.0f);
-    PUTF(0xa38, 1.0f);
+    page32(d, 0x60, builtin_display && !legacy_display(p) ? 1 : 0);
+    display_write_modes(p, d);
+    pagef(d, 0xa10, 1.0f); /* identity colour matrix */
+    pagef(d, 0xa24, 1.0f);
+    pagef(d, 0xa38, 1.0f);
     /* The built-in panel's cut-out is not a page field of its own: macOS finds it in the
        description of the panel whose DisplayID the attribute list names, so the list
        below carries that identity. (+0xa10 is the colour matrix's first word, not a
        cut-out: overwriting it corrupted the matrix.) */
     d[0xa73] = 1;
-    PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
-    d[0xfa9] = 1;    /* ack pending */
-    PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
+    page32(d, 0x200, 1); /* the mode list's sequence number, which the guest acks */
+    d[0xfa9] = 1;        /* ack pending */
+    page32(d, 0xfc0, 1); /* state: told the guest, waiting for the ack */
     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
-#undef PUT32
-#undef PUTF
     display_attributes(p);
+}
+
+/* The live side of the rotation: a guest already running has its mode list (and the page's
+   physical size) rewritten in place, then is told with the mode-change event and the page's
+   sequence number advanced for its ack. The guest's first mode is compared first: a page
+   restored from a snapshot in the same orientation is left alone. */
+void hv_pvg_lite_apply_swap(HvPvgLite *p, int swapped) {
+    hv_pvg_lite_set_orientation(swapped);
+    if (!p || !p->display_pa) return;
+    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+    if (!d) return;
+    uint32_t w, h, mm_w, mm_h;
+    display_geometry(&w, &h, &mm_w, &mm_h);
+    uint32_t first = *(const uint32_t *)(d + 0x210);
+    if ((uint32_t)(first & 0xffff) == w && (uint32_t)(first >> 16) == h) return;
+    page32(d, 0x14, mm_h << 16 | mm_w);
+    pagef(d, 0x24, (float)mm_w);
+    pagef(d, 0x28, (float)mm_h);
+    display_write_modes(p, d);
+    uint32_t seq = *(const uint32_t *)(d + 0x200) + 1;
+    if (!seq) seq = 1;
+    page32(d, 0x200, seq);
+    d[0xfa9] = 1;
+    page32(d, 0xfc0, 1);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_fetch_or((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);
+    if (p->gic) hv_gicv3_pend(p->gic, p->gfx_irq);
+    fprintf(stderr, "hengevm: display: mode %ux%u (%u x %u mm)\n", w, h, mm_w, mm_h);
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {

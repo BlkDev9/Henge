@@ -1791,14 +1791,16 @@ enum MacPreview {
     }
 
     /// Off the main thread.
-    static func save(for mac: VirtualMac) {
-        let url = file(for: mac), width = previewWidth, height = Int(CGFloat(previewWidth) / mac.aspect)
+    static func save(for mac: VirtualMac, aspect: CGFloat? = nil) {
+        let shape = aspect ?? mac.aspect
+        let url = file(for: mac), width = previewWidth, height = max(1, Int(CGFloat(previewWidth) / shape))
         Task.detached(priority: .utility) { write(to: url, width: width, height: height) }
     }
 
     /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) {
-        write(to: file(for: mac), width: previewWidth, height: Int(CGFloat(previewWidth) / mac.aspect))
+    static func saveNow(for mac: VirtualMac, aspect: CGFloat? = nil) {
+        let shape = aspect ?? mac.aspect
+        write(to: file(for: mac), width: previewWidth, height: max(1, Int(CGFloat(previewWidth) / shape)))
     }
 
     private static func write(to url: URL, width: Int, height: Int) {

@@ -35,6 +35,21 @@ enum Device {
         return screen.fixedCoordinateSpace.bounds.size
     }()
 
+    /// Whether this device is held sideways right now: what the Mac's first screen is set
+    /// from before the session's own layout has a size to read. The session follows its
+    /// geometry after that.
+    static var hostLandscape: Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            switch scene.interfaceOrientation {
+            case .landscapeLeft, .landscapeRight: return true
+            case .portrait, .portraitUpsideDown: return false
+            default: break
+            }
+        }
+        return UIScreen.main.bounds.width > UIScreen.main.bounds.height
+    }
+
     /// A Mac's screen that fills this device on its side: 1920 wide, as tall as the shape asks. iPads and
     /// squarer phones (iPhone Duo, about 1.46:1) would get bars above and below at 16:9. Phones wider
     /// than 16:9 come out at 1920×1080, as before.

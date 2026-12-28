@@ -53,6 +53,9 @@ struct SessionView: View {
     let close: () -> Void
 
     @StateObject private var display = DisplayRouter()
+    /// Whether the host window is on its side now: a Mac screen shaped like this device
+    /// turns its display with it (unless it is being shown on an external display).
+    @State private var hostLandscape = Device.hostLandscape
     @State private var bootFailure: BootFailure?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
@@ -221,7 +224,7 @@ struct SessionView: View {
             let full = CGSize(width: geo.size.width + insets.leading + insets.trailing,
                               height: geo.size.height + insets.top + insets.bottom)
             let landscape = full.width > full.height
-            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
+            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: displayAspect)
             // The danger veil's show: while it is up, the input layer stands down for
             // touches, so the veil's own buttons take the taps that would otherwise land
             // on the trackpad drawn over it.
@@ -335,7 +338,8 @@ struct SessionView: View {
                 // trackpad sit below the screen), and above the floating pill, which sits
                 // at a landscape window's bottom.
                 if touchBarOn && pastLoginScreen && (typing || !controlsHidden) {
-                    touchBarShelf(full: full, screen: layout.screen, landscape: landscape, insets: insets)
+                    touchBarShelf(full: full, screen: layout.screen, landscape: landscape,
+                                  fills: layout.fillsPhone, insets: insets)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
@@ -415,6 +419,7 @@ struct SessionView: View {
                 TouchBarRelay.shared.setWanted(touchBarOn)
             }
             .onChange(of: full) { _ in fullSize = full }
+            .onChange(of: landscape, initial: true) { _, isLandscape in setHostLandscape(isLandscape) }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
             .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
@@ -517,6 +522,9 @@ struct SessionView: View {
         }
         .onChange(of: display.isExternal) { _, external in
             if external { nativeTouch.stop() }
+            // The Mac on an external display keeps its own shape; back on this one it returns
+            // to the host's current orientation (if the screen follows this device).
+            syncDisplayOrientation(forceExternal: external)
         }
         .onChange(of: nativeTouch.requested) { _, _ in nativeTouch.changedRequest() }
         .onChange(of: pointerNeeded) { needed in
@@ -584,7 +592,7 @@ struct SessionView: View {
             VolumeClicks.shared.stop()
             MdnsBridge.shared.stop()
         }
-        .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+        .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: displayAspect)))
         .task(id: bootAttempt) { await run() }
         .task(id: bootAttempt) { await watchFrames() }
         .task(id: bootAttempt) { await watchBiometricUnlock() }
@@ -975,7 +983,7 @@ struct SessionView: View {
         // cannot read still asks. A resumed Mac's screen is already past its boot: its
         // picture needs no waiting for.
         if !macResumed {
-            let height = max(1, Int(CGFloat(64) / mac.aspect))
+            let height = max(1, Int(CGFloat(64) / displayAspect))
             var floor: Double?
             var waited = 0.0
             while !Task.isCancelled, !closing, state == 1, waited < 120 {
@@ -1082,7 +1090,7 @@ struct SessionView: View {
             try? await Task.sleep(for: .milliseconds(Int(settle * 1000)))
             return
         }
-        let height = max(1, Int(CGFloat(64) / mac.aspect))
+        let height = max(1, Int(CGFloat(64) / displayAspect))
         let started = Date()
         var previous: Double?
         var still = 0
@@ -1139,6 +1147,48 @@ struct SessionView: View {
         // A stopped Mac is not part of this: the card's spring is its own (`stoppedCard`),
         // so the stop does not move the screen's frame or the veil with it.
         return tag
+    }
+
+    // MARK: Display shape
+
+    /// The Mac screen turns with the host when its shape follows this device (Settings ›
+    /// Screen › Shape: This device): the guest swaps its display's width and height so a
+    /// portrait host draws a portrait desktop instead of a letterboxed landscape one. A
+    /// fixed 16:9 screen, or a screen sent to an external display, keeps its own orientation.
+    private var displaySwapped: Bool {
+        mac.followsDeviceShape && !display.isExternal && !hostLandscape
+    }
+
+    /// The Mac display's shape in this session: the pixel aspect the layout fits and the
+    /// loupe and previews read. Swapped with the guest's mode when the host has turned.
+    private var displayAspect: CGFloat {
+        displaySwapped ? 1 / mac.aspect : mac.aspect
+    }
+
+    /// The guest display's pixel grid as it is oriented now: the pointer is reported in it.
+    private var displayPixels: (width: Int, height: Int) {
+        let s = mac.screen
+        return displaySwapped ? (width: s.height, height: s.width) : (width: s.width, height: s.height)
+    }
+
+    /// Tells the guest display the host's orientation, when the Mac is running or paused (the
+    /// engine's own state; the session's polled `state` can be behind). Before a start,
+    /// `run()` puts the orientation into the engine itself. `forceExternal` carries the
+    /// display router's new external answer in the change that just announced it.
+    private func syncDisplayOrientation(forceExternal: Bool? = nil) {
+        let s = henge_vm_state()
+        guard s == 1 || s == 4 else { return }
+        let external = forceExternal ?? display.isExternal
+        let swapped = mac.followsDeviceShape && !external && !hostLandscape
+        henge_vm_set_display_swap(swapped ? 1 : 0)
+    }
+
+    /// The host window changed shape. External displays are left out: the Mac on an external
+    /// display keeps its own shape and is not turned by the host's rotations.
+    private func setHostLandscape(_ isLandscape: Bool) {
+        hostLandscape = isLandscape
+        guard mac.followsDeviceShape, !display.isExternal else { return }
+        syncDisplayOrientation()
     }
 
     // MARK: Layout
@@ -1225,7 +1275,21 @@ struct SessionView: View {
                 corner = hostCorner
                 toolsY = 0
                 pad = .zero
+            } else if aspect < 1 {
+                // The Mac's display has turned with the host and now has this device's
+                // shape: it fills the upright window as it does on its side, with the
+                // controls floating over it, instead of leaving room for a tool row the
+                // portrait display would not fit beside.
+                let height = min(full.height, full.width / aspect)
+                let width = height * aspect
+                screen = CGRect(x: (full.width - width) / 2, y: (full.height - height) / 2, width: width, height: height)
+                touch = CGRect(origin: .zero, size: full)
+                fillsPhone = true
+                corner = hostCorner
+                toolsY = 0
+                pad = .zero
             } else {
+                // Upright, a landscape-shaped Mac sits above the tool row with the pad below it.
                 let width = full.width - 16
                 let height = width / aspect
                 // Upright, the screen sits in the middle of the window — and stays there
@@ -1236,7 +1300,7 @@ struct SessionView: View {
                 let rest = (full.height - height) / 2
                 let covered = typing && rest + height > full.height - insets.bottom
                 let y = covered ? insets.top + 8 : rest
-                screen = CGRect(x: 8, y: y, width: width, height: height)
+                screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
                 touch = screen
                 fillsPhone = false
                 // Upright the display floats inside the window, smaller than the device's
@@ -1457,7 +1521,7 @@ struct SessionView: View {
     /// edge it stands at, carries the bar itself (the popup's own travel, `touchBarRise`) on
     /// the controls' bring-up curve, so the touchbar slides up with the row instead of
     /// riding a full-window container the move transition shifted offscreen.
-    private func touchBarShelf(full: CGSize, screen: CGRect, landscape: Bool, insets: EdgeInsets) -> some View {
+    private func touchBarShelf(full: CGSize, screen: CGRect, landscape: Bool, fills: Bool, insets: EdgeInsets) -> some View {
         let strip = touchBar.strip ?? touchBar.lastStrip
         let height = TouchBarShelf.height(full: full, strip: strip)
         let bottom: CGFloat
@@ -1470,6 +1534,10 @@ struct SessionView: View {
             // it: the shelf stands over the floating pill at the window's bottom instead
             // (the pill's 50 points, 9 from the safe bottom, and the 8-point gap).
             bottom = insets.bottom + 67
+        } else if fills {
+            // A portrait-shaped display turned with the host also fills the upright
+            // window: the shelf floats over its lower edge as it does on its side.
+            bottom = TouchBarShelf.side
         } else {
             bottom = full.height - screen.minY + 10
         }
@@ -1555,7 +1623,7 @@ struct SessionView: View {
 
     /// The whole screen, small, with where the zoomed view is on it.
     private func zoomMap(_ layout: Layout) -> some View {
-        let width: CGFloat = 112, height = width / mac.aspect
+        let width: CGFloat = 112, height = width / displayAspect
         let viewW = min(layout.touch.width / layout.screen.width, 1) * width
         let viewH = min(layout.touch.height / layout.screen.height, 1) * height
         let left = (-layout.screen.minX / layout.screen.width) * width
@@ -1581,9 +1649,9 @@ struct SessionView: View {
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             if henge_vm_pointer(&x, &y) == 0 {
-                moveZoom(toward: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width), y: CGFloat(y) / CGFloat(mac.screen.height)))
+                moveZoom(toward: CGPoint(x: CGFloat(x) / CGFloat(displayPixels.width), y: CGFloat(y) / CGFloat(displayPixels.height)))
             }
-            if tick % 60 == 0, let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) { map = UIImage(cgImage: image) }
+            if tick % 60 == 0, let image = MacPreview.capture(width: 224, height: Int(224 / displayAspect)) { map = UIImage(cgImage: image) }
             tick += 1
             try? await Task.sleep(nanoseconds: 33_000_000)
         }
@@ -1648,8 +1716,8 @@ struct SessionView: View {
         // checking the layout directly keeps the loupe out of portrait after any rotation.
         if layout.fillsPhone {
             let room = loupeRoom(layout)
-            let width = min(Self.loupeWidth(full: layout.touch.size, aspect: mac.aspect), room.height * mac.aspect)
-            let height = width / mac.aspect
+            let width = min(Self.loupeWidth(full: layout.touch.size, aspect: displayAspect), room.height * displayAspect)
+            let height = width / displayAspect
             let shown = loupeShown && loupeWanted
             ZStack(alignment: .topLeading) {
                 Color.black
@@ -1725,8 +1793,8 @@ struct SessionView: View {
             var x: Int32 = 0, y: Int32 = 0
             let havePointer = henge_vm_pointer(&x, &y) == 0
             let pointerPlace = havePointer
-                ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width),
-                                                y: CGFloat(y) / CGFloat(mac.screen.height)))
+                ? Self.loupeCentre(for: CGPoint(x: CGFloat(x) / CGFloat(displayPixels.width),
+                                                y: CGFloat(y) / CGFloat(displayPixels.height)))
                 : loupeCentre
             let login = loginLoupe
             if loupeActive {
@@ -1739,7 +1807,7 @@ struct SessionView: View {
                 // opened for this keyboard it stays for it, since typed text hides the
                 // cursor and the guest parks it at the screen's corner, and a later
                 // reading of that corner must not hide it again.
-                if login || !havePointer || CGFloat(y) >= CGFloat(mac.screen.height) / 2 {
+                if login || !havePointer || CGFloat(y) >= CGFloat(displayPixels.height) / 2 {
                     loupeWanted = true
                 }
                 // It stands still where it opened, not following the pointer: after the
@@ -1773,11 +1841,11 @@ struct SessionView: View {
                 }
                 // No frame is cropped while the loupe is hidden: not wanted (the
                 // pointer was above the lower half), or the page is not the one that
-                // draws it (portrait, or the zoom map in its corner). Its picture is
-                // taken again when it next shows, so nothing stale can appear. The
-                // window's size is not read until it has been laid out (zero), and
-                // then nothing is put away yet.
-                if loupeShown && loupeWanted && (fullSize == .zero || fullSize.width > fullSize.height) {
+                // draws it (an upright window whose display does not fill it, or the
+                // zoom map in its corner). Its picture is taken again when it next shows,
+                // so nothing stale can appear. The window's size is not read until it
+                // has been laid out (zero), and then nothing is put away yet.
+                if loupeShown && loupeWanted && (fullSize == .zero || fullSize.width > fullSize.height || displaySwapped) {
                     let drawn = henge_vm_gpu_frames()
                     let pan = loupePan
                     // A changed slide re-captures too, so the piece keeps moving while
@@ -1789,8 +1857,8 @@ struct SessionView: View {
                         // sampled at that many pixels and stays sharp. The slide moves
                         // the piece from its centre, held inside the screen like the
                         // centre itself is.
-                        let width = max(1, Int((Self.loupeWidth(full: fullSize, aspect: mac.aspect) * displayScale).rounded()))
-                        let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
+                        let width = max(1, Int((Self.loupeWidth(full: fullSize, aspect: displayAspect) * displayScale).rounded()))
+                        let height = max(1, Int((CGFloat(width) / displayAspect).rounded()))
                         let look = Self.loupeCentre(for: CGPoint(x: centre.x + pan.width,
                                                                  y: centre.y + pan.height))
                         let region = CGRect(x: look.x - Self.loupeShare.width / 2,
@@ -1872,7 +1940,7 @@ struct SessionView: View {
     private func followDetailsBackdrop() async {
         while !Task.isCancelled {
             let width = 192
-            let height = max(1, Int((CGFloat(width) / mac.aspect).rounded()))
+            let height = max(1, Int((CGFloat(width) / displayAspect).rounded()))
             let image = await Task.detached(priority: .utility) {
                 MacPreview.capture(width: width, height: height)
             }.value
@@ -2250,6 +2318,10 @@ struct SessionView: View {
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         let mm = mac.displayMM
         henge_vm_set_display_mm(UInt32(mm.width), UInt32(mm.height))
+        // A device-shaped screen starts in the host's current orientation: the guest's
+        // offered modes are swapped before its display driver reads the page.
+        let swapped = mac.followsDeviceShape && !display.isExternal && !hostLandscape
+        henge_vm_set_display_swap(swapped ? 1 : 0)
         // The display's corners are the device's own: the Mac is shown in its screen, so the
         // guest's /chosen/display-corner-radius takes the same radius the preview clips to.
         henge_vm_set_display_corner(UInt32(Device.screenCornerRadius))
@@ -2345,7 +2417,11 @@ struct SessionView: View {
         var tick = 0
         var placedPointer = false
         while !Task.isCancelled {
-            state = henge_vm_state()
+            let vmState = henge_vm_state()
+            if vmState != state {
+                state = vmState
+                if vmState == 1 { syncDisplayOrientation() }
+            }
             if state == 1, zoomMode == nil { zoomMode = henge_vm_pointer_mode() == HV_POINTER_TRACKPAD }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
@@ -2437,7 +2513,7 @@ struct SessionView: View {
                 }
             }
             if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
-            if tick % 60 == 0 { MacPreview.save(for: mac) }
+            if tick % 60 == 0 { MacPreview.save(for: mac, aspect: displayAspect) }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
@@ -2467,7 +2543,7 @@ struct SessionView: View {
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
         HardwareMouse.shared.releaseButtons()
-        MacPreview.saveNow(for: mac)
+        MacPreview.saveNow(for: mac, aspect: displayAspect)
         if henge_vm_power_button() != 0 {
             finish() /* the guest would not take the press: the old path is all that is left */
             return
@@ -2540,7 +2616,7 @@ struct SessionView: View {
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
         HardwareMouse.shared.releaseButtons()
-        MacPreview.saveNow(for: mac)
+        MacPreview.saveNow(for: mac, aspect: displayAspect)
         InstantResume.pauseAndRelease(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) { reason in
             if let reason {
                 pausing = false
@@ -2734,7 +2810,7 @@ struct SessionView: View {
         // detached utility task; the machine is still running while it reads, and the
         // close no longer waits on it. The periodic `save` in `run` already proves the
         // detached read is safe against a running guest.
-        if screenIn, state == 1 || state == 4 { MacPreview.save(for: mac) }
+        if screenIn, state == 1 || state == 4 { MacPreview.save(for: mac, aspect: displayAspect) }
         // The engine decides whether a Mac was running: a start may still be under way
         // while the view has not polled its state yet.
         henge_vm_stop()

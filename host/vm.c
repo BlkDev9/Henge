@@ -45,6 +45,8 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+/* The host's screen is on its side: the display's offered modes swap width and height. */
+static int display_swap_wanted;
 /* The walk cache's gate (HV_WC, mmu.c) was opened: this boot has drawn. */
 static int wc_gate_on;
 /* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
@@ -739,6 +741,25 @@ void hv_vm_set_display_layer(void *layer) {
     if (previous) CFRelease(previous);
 }
 
+void hv_vm_set_display_swap_desired(int swapped) {
+    swapped = swapped != 0;
+    __atomic_store_n(&display_swap_wanted, swapped, __ATOMIC_RELEASE);
+    hv_pvg_lite_set_orientation(swapped);
+}
+
+void hv_vm_apply_display_swap(void) {
+    int swapped = __atomic_load_n(&display_swap_wanted, __ATOMIC_ACQUIRE);
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_apply_swap(pvg, swapped);
+    else hv_pvg_lite_set_orientation(swapped);
+}
+
+void hv_vm_set_display_swap(int swapped) {
+    hv_vm_set_display_swap_desired(swapped);
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_apply_swap(pvg, swapped != 0);
+}
+
 uint64_t hv_vm_gpu_frames(void) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;
@@ -993,6 +1014,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
+    hv_vm_apply_display_swap(); /* the orientation the host asked for before the page is written */
     atomic_store(&input_stopping, 0);
     start_refresh();
     start_cache_saver();
@@ -1369,7 +1391,9 @@ int hv_vm_continue(void) {
     }
     atomic_store(&input_stopping, 0);
     set_pause_state(0);
-    return hv_vm_start(cpu0_ours, exit_cb);
+    int r = hv_vm_start(cpu0_ours, exit_cb);
+    if (r == 0) hv_vm_apply_display_swap(); /* the host may have turned while the Mac was paused */
+    return r;
 }
 
 static void *cpu0_thread(void *unused) {
