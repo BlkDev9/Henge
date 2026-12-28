@@ -282,6 +282,11 @@ typedef struct HvCpu {
     /* The panic dump (vmapple.c, hv_wc_dump): the last inserts, va and pa, newest at wc_log_at. */
     uint64_t wc_log[8], wc_log_pa[8];
     uint32_t wc_log_at;
+    /* Return-table generation of each user process id (cid), added to the user salt's bits 47..32
+       when the process is current: a TLBI of one address space bumps only that space's generation,
+       so other processes' return entries stay valid (see ret_user_drop_* in mmu.c). 16 bits; at
+       0xf000 the CPU clears the user half and starts again. */
+    uint16_t ret_gen[65536];
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

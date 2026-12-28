@@ -559,8 +559,9 @@ int main(void) {
 
     /* User return-table salts belong to the address space: a switch keeps each space's returns
        (the salt's top 16 bits are the ASID's cid), switching back restores the same salt, and a
-       user range flush bumps the generation (bits 47..32) for every process so no stale return
-       matches. An ASID drop gives the space a fresh id. */
+       page or range flush of one address space bumps only that space's generation; the current
+       process's salt is untouched until the next switch to it. An ASID drop gives the space a
+       fresh id. */
     {
         hv_cpu_reset(&cpu, &m);
         cpu.tcr_el1 = 0;
@@ -583,24 +584,43 @@ int main(void) {
         checks++;
         if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switching back lost the process's entries\n"), failures++;
         hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 0x32); /* a range in a non-current space */
-        uint64_t sg = cpu.ret_salt[0];
-        checks += 2;
-        if ((sg >> 48) != (sa >> 48) || ((sg >> 32) & 0xffff) == kg)
-            printf("  FAIL return salt: a user range flush did not bump the generation\n"), failures++;
-        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
-        uint64_t sp = cpu.ret_salt[0];
-        checks += 2;
-        if ((sp >> 48) != (sa >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
-            printf("  FAIL return salt: a user page flush did not bump the generation\n"), failures++;
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: a non-current range flush moved the current process's salt\n"), failures++;
         cpu.ttbr0_el1 = rb | 0x32ull << 48;
         hv_ijc_switch(&cpu);
+        uint64_t sg = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg >> 48) != (sb >> 48) || ((sg >> 32) & 0xffff) == ((sb >> 32) & 0xffff))
+            printf("  FAIL return salt: a range flush did not bump the space's generation\n"), failures++;
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: a non-current page flush moved the current process's salt\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sp = cpu.ret_salt[0];
+        checks += 2;
+        if ((sp >> 48) != (sb >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
+            printf("  FAIL return salt: a page flush did not bump the space's generation\n"), failures++;
         cpu.ttbr0_el1 = ra | 0x31ull << 48;
         hv_ijc_switch(&cpu);
         checks++;
-        if (cpu.ret_salt[0] != sp) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        uint64_t sr = cpu.ret_salt[0];
+        hv_tlb_flush_va_range(&cpu, 0x200000000ull, 64ull << 14, 0x31); /* 64 pages: one bump, not 64 */
+        uint64_t sr2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sr2 >> 48) != (sr >> 48) || ((sr2 >> 32) & 0xffff) != (((sr >> 32) & 0xffff) + 1))
+            printf("  FAIL return salt: a 64-page range did not bump the generation exactly once\n"), failures++;
+        hv_ijc_drop_va(&cpu, 0x200000010ull, -1); /* every address space */
+        uint64_t sg2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg2 >> 48) != (sa >> 48) || ((sg2 >> 32) & 0xffff) == kg)
+            printf("  FAIL return salt: an all-address-space page flush did not bump the current generation\n"), failures++;
         hv_ijc_drop_asid(&cpu, 0x31);
         checks++;
-        if (cpu.ret_salt[0] == sp || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+        if (cpu.ret_salt[0] == sg2 || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
     }
 
     /* A user mapping's translation anchor: the descent from a block's page finds the bottom of

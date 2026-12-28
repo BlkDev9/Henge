@@ -1098,6 +1098,7 @@ void hv_cpu_kick(HvCpu *cpu) {
    process id exists yet) with generation 0; the kernel half gets the ordinary counter salt. */
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
+    memset(cpu->ret_gen, 0, sizeof cpu->ret_gen);
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     cpu->ret_salt[0] = pid ? pid : 1ull << 48;
     cpu->ret_salt[1] = 1ull << 48;

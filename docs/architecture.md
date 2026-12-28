@@ -40,10 +40,12 @@ translated block unchanged. Only these are rewritten:
   and returns go through a per-CPU return table (32768 entries for each flags
   value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
   at 0x801000; 4x the old table, which collided call sites 32 KB apart). Its user
-  salt is the current address space's id plus a generation, so a process switch
-  keeps each process's returns and switching back finds them, while a user page
-  or range flush bumps the generation; the kernel salt is bumped on kernel
-  mapping changes;
+  salt is the current address space's id plus that process's generation
+  (`ret_gen[cid]`), so a process switch keeps each process's returns and switching
+  back finds them, while a user page or range flush bumps only the named address
+  space's generation, once per TLBI instruction (not page by page), so other
+  processes' returns stay valid; the kernel salt is bumped on kernel mapping
+  changes, once per range and only for a range holding EL1 code;
 - system register access, exceptions, and barriers that touch guest state, which
   call helpers;
 - pointer-authentication instructions, which become a strip or a no-op, since the
@@ -241,14 +243,22 @@ mode do not change.
 
 A device-shaped Mac screen also follows the host's rotation on this device: the app swaps its
 guest display's width and height (`henge_vm_set_display_swap` in `ios/Henge/Native/henge-vm.c`
-→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`),
-rewriting the page's physical size (+0x14, +0x24, +0x28) and mode ladder with the swapped
-dimensions, advancing the mode-list sequence (+0x200), marking the ack pending (+0xfa9, +0xfc0)
-and raising the mode-change event (+0x100 bit 4) with the GPU interrupt pended. A page first
-written while the host is already turned starts in the turned size, and a restored snapshot
-page takes the current orientation on resume. A fixed 16:9 screen and a Mac on an external
-display keep their own shape; the session's layout, pointer grid, loupe and previews read the
-live mode size (`displayAspect` / `displayPixels` in `ios/Henge/SessionView.swift`).
+→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`).
+The swap follows the host framework's unplug path (`PGDisplayDescriptor.optIntoUsingUnplugMethod`):
+the page's mode count (+0x208) is cleared and the unplug event (+0x100 bit 8) is raised, which
+makes the guest's AppleParavirtDisplay call `destroyDisplayAttributes` and tell its clients; about
+100 ms later (`swap_advance`, run from the refresh thread and CPU 0's tick) the turned physical
+size (+0x14, +0x24, +0x28) and mode ladder are written, the mode-list sequence (+0x200) advances,
+the configuration epoch (+0x58, read by `createDisplayAttributes` as `configEpoch`) is bumped,
+the ack is marked pending (+0xfa9, +0xfc0) and the mode-change event (+0x100 bit 4) is raised
+with the GPU interrupt pended. The refresh event (+0x100 bit 8, which Henge's vblank raises at
+the mode rate and whose guest handler also destroys the display attributes) is held off for a
+second afterwards (`vblank_hold_until`) so the rebuilt attributes stay up long enough for
+WindowServer to read the new mode list and switch the mode. A page first written while the host
+is already turned starts in the turned size, and a restored snapshot page takes the current
+orientation on resume. A fixed 16:9 screen and a Mac on an external display keep their own shape;
+the session's layout, pointer grid, loupe and previews read the live mode size (`displayAspect` /
+`displayPixels` in `ios/Henge/SessionView.swift`).
 
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Real mapper MMIO with a controllable GPU completion boundary: no sleeps or
    dependence on how quickly the host GPU happens to finish a command. */
@@ -102,36 +103,59 @@ int main(void) {
     check("the first mode is the selected size", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the second mode is the smaller one (2/3, even)", v == (uint32_t)(720 << 16 | 1280));
-    /* The host's screen turned: the live mode list and physical size swap, the sequence
-       number moves on for the guest's ack and the mode-change event is raised. */
+    /* The host's screen turned: the mode list is taken away (an unplug, the guest's
+       destroyDisplayAttributes), and about 100 ms later the turned ladder and physical size
+       are offered with the sequence number moved on for the guest's ack, the configuration
+       epoch bumped and the mode-change event raised. */
     *(uint32_t *)(dpage + 0x100) = 0; /* the guest took the first event */
     hv_pvg_lite_apply_swap(lite, 1);
     uint32_t sw = 0, sh = 0;
     hv_pvg_lite_mode(&sw, &sh);
     check("the turned display mode is the base size swapped", sw == 1080 && sh == 1920);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the turned page unplugs the mode list first", v == 0);
+    hv_phys_read(&machine, DPAGE_PA + 0x100, &v, 4);
+    check("the unplug event waits for the guest", (v & 8) == 8);
+    usleep(130000);
+    hv_pvg_lite_poll(lite);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("the turned mode list starts with the flipped size", v == (uint32_t)(1920 << 16 | 1080));
     hv_phys_read(&machine, DPAGE_PA + 0x220, &v, 4);
     check("the turned ladder keeps the smaller mode's stride", v == (uint32_t)(1280 << 16 | 720));
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("the turned ladder has its five modes back", v == 5);
     hv_phys_read(&machine, DPAGE_PA + 0x24, &v, 4);
     { float f; memcpy(&f, &v, 4); check("the panel's physical width turns too", f == 225.0f); }
     hv_phys_read(&machine, DPAGE_PA + 0x28, &v, 4);
     { float f; memcpy(&f, &v, 4); check("the panel's physical height turns too", f == 400.0f); }
     hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
     check("the mode list's sequence number advances", v == 2);
+    hv_phys_read(&machine, DPAGE_PA + 0x58, &v, 4);
+    check("the configuration epoch moves with it", v == 1);
     hv_phys_read(&machine, DPAGE_PA + 0x100, &v, 4);
     check("the mode-change event waits for the guest", (v & 4) == 4);
     check("the update is pending the guest's ack", dpage[0xfa9] == 1);
     hv_pvg_lite_apply_swap(lite, 1);
+    usleep(130000);
+    hv_pvg_lite_poll(lite);
     hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
     check("asking for the same orientation again changes nothing", v == 2);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("asking for the same orientation again keeps the modes", v == 5);
+    *(uint32_t *)(dpage + 0x100) = 0;
     hv_pvg_lite_apply_swap(lite, 0);
+    hv_phys_read(&machine, DPAGE_PA + 0x208, &v, 4);
+    check("turning back unplugs the turned modes first", v == 0);
+    usleep(130000);
+    hv_pvg_lite_poll(lite);
     hv_pvg_lite_mode(&sw, &sh);
     check("turning back restores the base mode", sw == 1920 && sh == 1080);
     hv_phys_read(&machine, DPAGE_PA + 0x210, &v, 4);
     check("turning back restores the first mode", v == (uint32_t)(1080 << 16 | 1920));
     hv_phys_read(&machine, DPAGE_PA + 0x200, &v, 4);
     check("turning back advances the sequence again", v == 3);
+    hv_phys_read(&machine, DPAGE_PA + 0x58, &v, 4);
+    check("turning back advances the configuration epoch again", v == 2);
     /* A page written while the host is already turned starts in the turned size. */
     hv_pvg_lite_set_orientation(1);
     hv_pvg_lite_command(lite, dcmd, sizeof dcmd);

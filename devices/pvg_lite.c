@@ -94,6 +94,15 @@ struct HvPvgLite {
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
     uint64_t mapper_seen;    /* mapper entries handed over already (their unmaps given to Metal) */
     uint32_t mapper_waiting; /* mapper completions waiting for the GPU (do_mapper) */
+    /* A live display swap (hv_pvg_lite_apply_swap): the display's modes are taken away
+       (event 8, the guest's destroyDisplayAttributes) and the turned ladder is offered about
+       100 ms later (event 4, its createDisplayAttributes), like a display plugging back in
+       with another shape. The refresh event stays quiet until vblank_hold_until so the
+       attributes the guest rebuilt are not destroyed again before WindowServer reads them. */
+    os_unfair_lock swap_lock;
+    int swap_unplugged;
+    uint64_t swap_plug_at;
+    uint64_t vblank_hold_until;
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -374,19 +383,18 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     display_attributes(p);
 }
 
-/* The live side of the rotation: a guest already running has its mode list (and the page's
-   physical size) rewritten in place, then is told with the mode-change event and the page's
-   sequence number advanced for its ack. The guest's first mode is compared first: a page
-   restored from a snapshot in the same orientation is left alone. */
-void hv_pvg_lite_apply_swap(HvPvgLite *p, int swapped) {
-    hv_pvg_lite_set_orientation(swapped);
-    if (!p || !p->display_pa) return;
-    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+/* The second half of a live rotation: the page gets the turned physical size and mode
+   ladder, the mode list's sequence number moves on for the guest's ack, the config epoch
+   moves (the display's configuration changed) and the mode-change event is raised with the
+   GPU interrupt pended. The refresh event is held off for a second afterwards: the guest's
+   refresh handler destroys its display attributes every time, and the ones it has just
+   rebuilt from the new mode ladder have to stay up long enough for WindowServer to read
+   them and switch the mode. */
+static void swap_plug(HvPvgLite *p) {
+    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
     if (!d) return;
     uint32_t w, h, mm_w, mm_h;
     display_geometry(&w, &h, &mm_w, &mm_h);
-    uint32_t first = *(const uint32_t *)(d + 0x210);
-    if ((uint32_t)(first & 0xffff) == w && (uint32_t)(first >> 16) == h) return;
     page32(d, 0x14, mm_h << 16 | mm_w);
     pagef(d, 0x24, (float)mm_w);
     pagef(d, 0x28, (float)mm_h);
@@ -394,12 +402,66 @@ void hv_pvg_lite_apply_swap(HvPvgLite *p, int swapped) {
     uint32_t seq = *(const uint32_t *)(d + 0x200) + 1;
     if (!seq) seq = 1;
     page32(d, 0x200, seq);
+    uint64_t epoch;
+    memcpy(&epoch, d + 0x58, 8); /* the display's configuration epoch (read by createDisplayAttributes) */
+    epoch++;
+    memcpy(d + 0x58, &epoch, 8);
     d[0xfa9] = 1;
     page32(d, 0xfc0, 1);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_fetch_or((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);
     if (p->gic) hv_gicv3_pend(p->gic, p->gfx_irq);
+    __atomic_store_n(&p->vblank_hold_until, mach_absolute_time() + 24000000ull, __ATOMIC_RELEASE);
     fprintf(stderr, "hengevm: display: mode %ux%u (%u x %u mm)\n", w, h, mm_w, mm_h);
+}
+
+/* Called from the refresh thread and CPU 0's tick: once the guest has had a moment to take
+   the unplug, the turned mode ladder is offered (swap_plug). */
+static void swap_advance(HvPvgLite *p) {
+    if (!__atomic_load_n(&p->swap_unplugged, __ATOMIC_ACQUIRE)) return;
+    if (mach_absolute_time() < __atomic_load_n(&p->swap_plug_at, __ATOMIC_ACQUIRE)) return;
+    os_unfair_lock_lock(&p->swap_lock);
+    if (__atomic_load_n(&p->swap_unplugged, __ATOMIC_ACQUIRE) &&
+        mach_absolute_time() >= __atomic_load_n(&p->swap_plug_at, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&p->swap_unplugged, 0, __ATOMIC_RELEASE);
+        swap_plug(p);
+    }
+    os_unfair_lock_unlock(&p->swap_lock);
+}
+
+/* The live side of the rotation: a guest already running is told its display went away
+   (the mode list emptied and the unplug event raised), then about 100 ms later is offered
+   the turned mode list and physical size with the mode-change event, as a display plugging
+   back in would. The guest's first mode is compared first: a page restored from a snapshot
+   in the same orientation is left alone. */
+void hv_pvg_lite_apply_swap(HvPvgLite *p, int swapped) {
+    hv_pvg_lite_set_orientation(swapped);
+    if (!p || !p->display_pa) return;
+    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+    if (!d) return;
+    os_unfair_lock_lock(&p->swap_lock);
+    uint32_t w, h;
+    display_geometry(&w, &h, NULL, NULL);
+    if (__atomic_load_n(&p->swap_unplugged, __ATOMIC_ACQUIRE)) { /* the plug is still due: it takes the orientation in force now */
+        __atomic_store_n(&p->swap_plug_at, mach_absolute_time() + 24000000ull / 10, __ATOMIC_RELEASE);
+        os_unfair_lock_unlock(&p->swap_lock);
+        return;
+    }
+    uint32_t first = *(const uint32_t *)(d + 0x210);
+    uint32_t count = *(const uint32_t *)(d + 0x208);
+    if (count && (uint32_t)(first & 0xffff) == w && (uint32_t)(first >> 16) == h) {
+        os_unfair_lock_unlock(&p->swap_lock);
+        return;
+    }
+    page32(d, 0x208, 0); /* no modes while unplugged */
+    page32(d, 0xfc0, 0);
+    __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE); /* display attributes removed */
+    if (p->gic) hv_gicv3_pend(p->gic, p->gfx_irq);
+    __atomic_store_n(&p->swap_plug_at, mach_absolute_time() + 24000000ull / 10, __ATOMIC_RELEASE); /* 100 ms later: the plug */
+    __atomic_store_n(&p->swap_unplugged, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->vblank_hold_until, 0, __ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&p->swap_lock);
+    fprintf(stderr, "hengevm: display: unplug for %ux%u\n", w, h);
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
@@ -408,6 +470,7 @@ static void display_ack(HvPvgLite *p, uint32_t seq) {
     *(uint32_t *)(d + 0xfbc) = seq;
     d[0xfa9] = 0;
     *(uint32_t *)(d + 0xfc0) = 2;
+    fprintf(stderr, "hengevm: display: guest ack %u\n", seq);
 }
 
 static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n);
@@ -1012,6 +1075,9 @@ static uint64_t vblank(HvPvgLite *p) {
     p->next_vblank = now + 24000000ull / (hz ? hz : 60);
     /* The time on the guest's own clock (its virtual counter, as mach_absolute_time reads it there), at this refresh. */
     __atomic_store_n((uint64_t *)(d + 0x68), now - p->m->cntvoff, __ATOMIC_RELEASE);
+    /* A live rotation's rebuilt display attributes stay up for a moment: the refresh event's
+       handler destroys them, so it stays quiet until the next plug has been read. */
+    if (__atomic_load_n(&p->vblank_hold_until, __ATOMIC_ACQUIRE) > now) return p->next_vblank;
     if (!(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return p->next_vblank;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
@@ -1026,10 +1092,11 @@ static uint64_t vblank(HvPvgLite *p) {
    much as translation took, and WindowServer, which times its frames from the time this writes at
    +68, presented 15-25 frames a second where the mode asked for 60 or 120. The refresh is a clock,
    not device work: it belongs to the thread that is not translating. */
-uint64_t hv_pvg_lite_refresh(HvPvgLite *p) { return p ? vblank(p) : 0; }
+uint64_t hv_pvg_lite_refresh(HvPvgLite *p) { if (!p) return 0; swap_advance(p); return vblank(p); }
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    swap_advance(p);
     display_attributes(p); /* the driver's start clears the count: put the list back */
     uint32_t chans = p->chan_pending;
     if (chans) {
@@ -1101,6 +1168,7 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    p->swap_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
     p->m = m;
     p->gic = gic;

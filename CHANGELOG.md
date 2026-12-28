@@ -6,6 +6,38 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Return tables: a page or range TLBI drops only the address space it names, once
+- The `cc5ceaf69212` log of a macOS 27 desktop was slow to draw frames with
+  `light branch-cache fills` at 10-20M/s, almost all `raw-return`: the return table missed on
+  nearly every return. The per-ASID return salt added with `56f5e96` bumped the one user
+  generation on every user page/range TLBI, and a range was walked page by page, so a small
+  unmap of a few hundred pages bumped the generation on this CPU and again on each other CPU
+  hundreds of times; every bump invalidated every process's returns, not just the flushed
+  space's. Each miss runs the full `hv_ijc_resolve` C path, so the returns alone ate the CPUs
+  and starved WindowServer and translation.
+- User return generations are now per process id (`HvCpu.ret_gen[65536]`): `put_call`/`put_return`
+  still read one `ret_salt[0]`, composed as `(cid << 48) | (ret_gen[cid] << 32)` on a switch,
+  but a TLBI bumps only the generation of the ASID it names (`ret_user_drop_local`/
+  `ret_user_drop_remote`); other processes' entries stay valid, and a dead ASID with no live
+  id costs nothing. Page and range paths (`hv_tlb_flush_va_range`, `hv_tlb_flush_kernel_range`,
+  `hv_tlbi_drop_remote_va`/`_range`, `hv_ijc_drop_range`) do one user bump and at most one
+  kernel bump per TLBI instruction instead of one per page, and remote drops bump the target
+  once per range. `hv_ijc_reset(cpu, 0)` relies on the fresh ids it hands out rather than
+  bumping the salt; `fresh_cid`'s wrap clears the user return half; `hv_ret_clear` clears
+  `ret_gen` too. All-ASID drops bump every live id (posted to the target if it has run more
+  than 8192 cids). `tests/test_mmu.c` covers non-current page/range flushes leaving the current
+  salt alone, a 64-page range bumping exactly once, all-ASID flushes and ASID drops (451
+  checks, 0 failures); `test_boot27` (45), `test_jit`, `test_trans_cache`, `test_mem`,
+  `test_exc` (110), `test_devices` (742), `test_workload` (16) and `make ios-sim-lib
+  IOS_STUBS=1` are clean. Not booted in a guest.
+
+### The tab pill's highlight stays a tinted fill when Liquid Glass is on
+
+- With Settings › Appearance's Liquid Glass enabled, the tab bar's background and the chosen
+  pill's highlight both drew `glassEffect`, so the highlight looked like a second glass slab
+  instead of a highlight. The highlight is always the accent's soft capsule now, and only the
+  bar behind it takes Liquid Glass (`ios/Henge/HengeApp.swift`).
+
 ### A Mac screen shaped like this device turns with the host, on this device only
 
 - A Mac whose Screen Shape is This device (`VirtualMac.followsDeviceShape` in
@@ -14,21 +46,32 @@ Every change keeps its original author in the git history.
   landscape one; a fixed 16:9 shape and a Mac shown on an external display keep their own
   orientation (`ios/Henge/SessionView.swift`: `hostLandscape`, `displaySwapped`,
   `displayAspect`, `displayPixels`; the host's rotations are not sent while `display.isExternal`).
-- The engine side is a live display-mode swap (`henge_vm_set_display_swap` in
+- The engine side is a live display swap (`henge_vm_set_display_swap` in
   `ios/Henge/Native/henge-vm.c`/`.h`, `hv_vm_set_display_swap` in `host/vm.c`, and
-  `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`/`.h`): the shared display page's physical
-  size and mode ladder are rewritten to the swapped dimensions, its sequence number
-  advances, the mode-change event bit is raised and the GPU interrupt pended, so a running
-  guest can switch to the portrait mode. The first page write uses the orientation in force
-  at start, and a restored snapshot's page is re-synced on resume.
+  `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`/`.h`). A single mode-change event
+  only rebuilt the guest's display attributes and never made WindowServer switch the
+  mode; the swap now follows the host framework's unplug path: the page's mode count is
+  cleared and the unplug event (+0x100 bit 8) raised (the guest's
+  `destroyDisplayAttributes`), then about 100 ms later (`swap_advance`, run from the
+  refresh thread and CPU 0's tick) the turned physical size and mode ladder are written,
+  the sequence number (+0x200) advanced for the guest's ack, the configuration epoch
+  (+0x58) bumped, the ack marked pending (+0xfa9, +0xfc0) and the mode-change event
+  (+0x100 bit 4) raised with the GPU interrupt pended. The refresh event (+0x100 bit 8
+  that Henge's vblank raises at the mode rate) is held off for a second afterwards
+  (`vblank_hold_until`) so the guest's rebuilt attributes stay up long enough for
+  WindowServer to read them; the guest's ack is logged (`hengevm: display: guest ack N`).
+  The first page write uses the orientation in force at start, and a restored snapshot's
+  page is re-synced on resume.
 - The session's layout, pointer normalisation, typing loupe, preview captures and external
   presentation follow `displayAspect` / `displayPixels` rather than the boot-time
   `mac.aspect`; a portrait-shaped display fills the upright window like the landscape one
   (floating controls, the Touch Bar over the lower edge, the typing loupe active), and
   `MacPreview.save`/`saveNow` take the live aspect.
-  `tests/test_pvg_mapper.c` checks the swapped mode list, physical size, sequence number,
-  mode-change event and turning back. Not verified in a guest: the next rotation should log
-  `hengevm: display: mode WxH (W x H mm)` and macOS's AppleParavirtDisplay should switch its
+  `tests/test_pvg_mapper.c` checks the unplug (cleared mode count, event 8), the delayed
+  turned mode list, physical size, configuration epoch, sequence number, mode-change
+  event, asking again for the same orientation and turning back. Not verified in a
+  guest yet: a rotation should log the unplug, then `hengevm: display: mode WxH (W x H mm)`
+  and `hengevm: display: guest ack N`, and macOS's AppleParavirtDisplay should switch its
   mode to the new first entry.
 
 ### The code-page store island checks the TLB entry is for the accessed page

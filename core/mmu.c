@@ -727,8 +727,15 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
     m->ucode_count++;
 }
 
+/* Empty the user half of the return tables. From the CPU's own thread. */
+static void ret_user_clear(HvCpu *cpu) {
+    for (int t = 0; t < HV_IJC_TABLES; t += 2) memset(cpu->ret_tab[t], 0, HV_RET_TAB_BYTES);
+    memset(cpu->ret_gen, 0, sizeof cpu->ret_gen);
+    uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
+    cpu->ret_salt[0] = pid ? pid : 1ull << 48;
+}
+
 /* A user id no tag in the tables uses yet; when they run out, empty the user tables and start over. */
-static void ret_new(HvCpu *cpu, int kernel);
 static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->next_cid == 0 || cpu->next_cid > 0xffff) {
         if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks, 0, 65536 * sizeof *cpu->pc_state->cid_chunks);
@@ -738,58 +745,141 @@ static uint16_t fresh_cid(HvCpu *cpu) {
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
         cpu->nasid_log = 0;
         cpu->next_cid = 1;
-        ret_new(cpu, 0); /* old ids repeat: no user return entry may answer under one */
+        ret_user_clear(cpu); /* old ids repeat: no user return entry may answer under one */
     }
     if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks[cpu->next_cid], 0, sizeof cpu->pc_state->cid_chunks[0]);
     return (uint16_t)cpu->next_cid++;
 }
 
-/* Empty a half of the return tables by giving it a new salt. From the CPU's own thread;
-   the salts run out here, and it is the only one that may clear the tables. The user half's
-   generation lives in bits 47..32 (the process id in bits 63..48 stays); the kernel half keeps
-   its bits 63..48 counter. A tag is VA ^ salt, so any change of either empties that half. */
+/* Empty the kernel half of the return tables by giving it a new salt. From the CPU's own thread;
+   the salts run out here, and it is the only one that may clear the tables. The kernel half keeps
+   its bits 63..48 counter. A tag is VA ^ salt, so any change of it empties that half. User returns
+   are per process (ret_gen[cid], below): a page or range flush bumps only the address space it names. */
 static void ret_new(HvCpu *cpu, int kernel) {
-    if (kernel) {
-        if (cpu->ret_salt[1] >> 48 >= 0xf000) {
-            hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
-            return;
-        }
-        __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
+    (void)kernel;
+    if (cpu->ret_salt[1] >> 48 >= 0xf000) {
+        hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
         return;
     }
-    if (((cpu->ret_salt[0] >> 32) & 0xffff) >= 0xf000) {
-        hv_ret_clear(cpu);
-        return;
-    }
-    __atomic_add_fetch(&cpu->ret_salt[0], 1ull << 32, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
 }
 
 /* The same from another CPU's thread. 0 if it is too near running out to do it here. */
 static int ret_new_remote(HvCpu *cpu, int kernel) {
-    if (kernel) {
-        if (__atomic_load_n(&cpu->ret_salt[1], __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
-        __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
-        return 1;
-    }
-    uint64_t s = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
-    if (((s >> 32) & 0xffff) >= 0xff00) return 0;
-    __atomic_add_fetch(&cpu->ret_salt[0], 1ull << 32, __ATOMIC_RELAXED);
+    (void)kernel;
+    if (__atomic_load_n(&cpu->ret_salt[1], __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
+    __atomic_add_fetch(&cpu->ret_salt[1], 1ull << 48, __ATOMIC_RELAXED);
     return 1;
 }
 
+/* Bring ret_salt[0]'s generation in line with ret_gen[cid] if cid is the process now current;
+   a remote TLBI may have bumped the generation while the process runs. */
+static void ret_user_sync(HvCpu *cpu, uint32_t cid) {
+    uint64_t s = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
+    while ((uint32_t)(s >> 48) == cid) {
+        uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
+        uint64_t nv = (s & 0xffff000000000000ull) | ((uint64_t)g << 32);
+        if (nv == s) break;
+        if (__atomic_compare_exchange_n(&cpu->ret_salt[0], &s, nv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+    }
+}
+
+/* Drop a user address space's return predictions (asid -1: every space). The entries of other
+   processes stay valid, and the space's new generation is used the next time it is current. */
+static void ret_user_drop_cid_local(HvCpu *cpu, uint32_t cid) {
+    if (!cid) return;
+    uint16_t g = cpu->ret_gen[cid];
+    if (g >= 0xf000) {
+        ret_user_clear(cpu);
+        return;
+    }
+    cpu->ret_gen[cid] = (uint16_t)(g + 1);
+    ret_user_sync(cpu, cid);
+}
+
+static void ret_user_drop_all_local(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    if (p && cpu->nasid_log <= HV_ASID_LOG) {
+        for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+            uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
+            if (!cid) continue;
+            uint16_t g = cpu->ret_gen[cid];
+            if (g >= 0xf000) {
+                ret_user_clear(cpu);
+                return;
+            }
+            cpu->ret_gen[cid] = (uint16_t)(g + 1);
+        }
+    } else {
+        for (uint32_t cid = 1; cid < cpu->next_cid && cid <= 0xffff; cid++) {
+            uint16_t g = cpu->ret_gen[cid];
+            if (g >= 0xf000) {
+                ret_user_clear(cpu);
+                return;
+            }
+            cpu->ret_gen[cid] = (uint16_t)(g + 1);
+        }
+    }
+    uint32_t cur = (uint32_t)(cpu->ijc_salt[0] >> 48);
+    if (cur) ret_user_sync(cpu, cur);
+}
+
+static void ret_user_drop_local(HvCpu *cpu, int asid) {
+    if (asid < 0) ret_user_drop_all_local(cpu);
+    else if (asid < 65536) {
+        /* Without ASIDs (TCR.A1) every switch has a fresh id, so only the current one is live. */
+        uint32_t cid = current_asid(cpu) < 0 ? (uint32_t)(cpu->ijc_salt[0] >> 48) : cpu->asid_cid[asid];
+        ret_user_drop_cid_local(cpu, cid);
+    }
+}
+
+/* The same from another CPU's thread; 0 if the target must do it (too near the generation limit,
+   or an all-address-space drop, which is posted and applied locally instead). */
+static int ret_user_drop_cid_remote(HvCpu *cpu, uint32_t cid) {
+    if (!cid) return 1;
+    uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
+    if (g >= 0xff00) return 0;
+    __atomic_add_fetch(&cpu->ret_gen[cid], 1, __ATOMIC_RELAXED);
+    ret_user_sync(cpu, cid);
+    return 1;
+}
+
+static int ret_user_drop_remote(HvCpu *cpu, int asid) {
+    if (asid < 0) {
+        /* Every address space: bump each id this CPU has given. Past a few thousand, let the
+           target do it (a posted TLBI) rather than walk them from here. */
+        if (cpu->next_cid > 8192) return 0;
+        for (uint32_t cid = 1; cid < cpu->next_cid && cid <= 0xffff; cid++)
+            if (!ret_user_drop_cid_remote(cpu, cid)) return 0;
+        uint32_t cur = (uint32_t)(__atomic_load_n(&cpu->ijc_salt[0], __ATOMIC_RELAXED) >> 48);
+        if (cur) ret_user_sync(cpu, cur);
+        return 1;
+    }
+    if (asid >= 65536) return 1;
+    if (current_asid(cpu) < 0) { /* no ASIDs: only the current id is live */
+        uint32_t cid = (uint32_t)(__atomic_load_n(&cpu->ijc_salt[0], __ATOMIC_RELAXED) >> 48);
+        return ret_user_drop_cid_remote(cpu, cid);
+    }
+    uint32_t cid = __atomic_load_n(&cpu->asid_cid[asid], __ATOMIC_RELAXED);
+    if (!cid) return 1;
+    return ret_user_drop_cid_remote(cpu, cid);
+}
+
 /* Point the user return tables at the process now current: its id is the top 16 bits of
-   ijc_salt[0], and the generation is kept so a flush still invalidates every process's returns.
-   Switching away and back to an address space restores the same salt, so its return entries
-   (keyed by guest VA and its own tag) answer again; a different process's id never matches. */
+   ijc_salt[0], and its generation is ret_gen[cid]. Switching away and back restores the same
+   salt, so its return entries answer again; a different process's id never matches. */
 static void ret_user_switch(HvCpu *cpu) {
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     if (!pid) pid = 1ull << 48;
-    /* A remote TLBI may bump the generation (bits 47..32) at the same time: keep its value. */
-    uint64_t old = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
+    uint32_t cid = (uint32_t)(pid >> 48);
     for (;;) {
-        uint64_t nv = pid | (old & 0x0000ffff00000000ull);
+        uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
+        uint64_t old = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
+        uint64_t nv = pid | ((uint64_t)g << 32);
         if (__atomic_compare_exchange_n(&cpu->ret_salt[0], &old, nv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
     }
+    /* A remote flush may have bumped the generation between the load above and the store. */
+    ret_user_sync(cpu, cid);
 }
 
 void hv_ijc_switch(HvCpu *cpu) {
@@ -836,7 +926,7 @@ void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
 
 void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[kernel ? 1 : 0]++;
-    ret_new(cpu, kernel);
+    if (kernel) ret_new(cpu, 1);
     if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
     /* Every entry of the half is dead now (new ids or kernel generation): so are their hints. */
     if (cpu->pc_state) memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
@@ -1019,7 +1109,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint64_t span = len + (va - first);
     wc_drop_range(cpu, va, span, 1);
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
-        for (uint64_t off = 0; off < span; off += 1ull << HV_TLB_PAGE_BITS) hv_tlb_flush_va_asid(cpu, first + off, -1);
+        hv_tlb_flush_va_range(cpu, first, span, -1);
         return;
     }
     uint64_t capture = hv_scroll_trace_active();
@@ -1131,6 +1221,22 @@ static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt,
     if (local && hk == key) h->key = 0, h->bits = 0;
 }
 
+/* A return may lead into the page. For the kernel only if it is code the CPU has run; xnu remaps
+   data all the time and its code hardly ever. */
+static int page_el1_code(HvCpu *cpu, uint64_t va) {
+    uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    const HvTlbEntry *t1 = hv_tlb_ent(cpu, sl, 1), *t2 = hv_tlb_ent(cpu, sl, 2);
+    return t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend);
+}
+
+/* Forget the return entries that page can answer: the TLBIs of an address space touch only that
+   space's generation (asid -1: all of them), and the kernel half only for a page holding EL1 code. */
+static void page_ret_drop_local(HvCpu *cpu, uint64_t va, int asid, int el1_code) {
+    if (el1_code) ret_new(cpu, 1);
+    if (!((va >> 55) & 1)) ret_user_drop_local(cpu, asid);
+}
+
 /* The page may hold cached branch targets even if its TLB entry is gone: forget
    them, if the filters say it has any. */
 /* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 0 instead of
@@ -1144,22 +1250,6 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     /* Low VAs also hold EL1 blocks (iBootStage1/2 at 0x700...): their branch entries are in the kernel half,
        with the kernel salt, even though the VA's bit 55 is clear. */
     int low_el1 = !kernel && p && p->low_el1 && (p->ijc_pages[1][h >> 6] >> (h & 63) & 1);
-    {   /* A return may lead into the page. For the kernel only if it is code the CPU has run;
-           xnu remaps data all the time and its code hardly ever. For a process only if it is the
-           one running: a switch forgets the returns of the others anyway. */
-        uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-        const HvTlbEntry *t1 = hv_tlb_ent(cpu, sl, 1), *t2 = hv_tlb_ent(cpu, sl, 2);
-        int el1_code = t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend);
-        int user_some = !kernel; /* returns of every process use the user generation: a page unmap of any space invalidates them */
-        if (el1_code) { /* kernel half (high kernel VA, or low-VA EL1 code in iBoot) */
-            if (!remote) ret_new(cpu, 1);
-            else if (!ret_new_remote(cpu, 1)) return 0;
-        }
-        if (user_some) {
-            if (!remote) ret_new(cpu, 0);
-            else if (!ret_new_remote(cpu, 0)) return 0;
-        }
-    }
     if (m && p) {
         int drop = 0;
         if (kernel) {
@@ -1190,15 +1280,19 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
 }
 
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid) {
+    int el1_code = page_el1_code(cpu, va);
     ijc_drop_va(cpu, va, asid, 0);
+    page_ret_drop_local(cpu, va, asid, el1_code);
 }
 
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid);
 
-void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
+/* The TLB slots, walk cache and cached targets of one page; the return-table drop is the
+   caller's, once per TLBI instruction (a range's pages must not bump it page by page). */
+static void tlb_flush_va_asid_raw(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-    hv_ijc_drop_va(cpu, va, asid);
+    ijc_drop_va(cpu, va, asid, 0);
     wc_drop_page(cpu, va);
     /* The stashes are the callers': this runs once per page of a range TLBI, and a
        whole-stash drop here made every multi-page unmap of a switched-out process
@@ -1213,18 +1307,40 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     }
 }
 
+void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
+    int el1_code = page_el1_code(cpu, va);
+    tlb_flush_va_asid_raw(cpu, va, asid);
+    page_ret_drop_local(cpu, va, asid, el1_code);
+}
+
+/* A range of user or kernel pages small enough to walk page by page: one return-table drop
+   for the whole range, not one per page. */
+void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    uint64_t first = va & ~(uint64_t)PAGE_MASK;
+    uint64_t end = va + len;
+    int el1_code = 0;
+    for (uint64_t p = first; p < end; p += 1ull << HV_TLB_PAGE_BITS) {
+        if (!el1_code) el1_code = page_el1_code(cpu, p);
+        tlb_flush_va_asid_raw(cpu, p, asid);
+    }
+    if (!((va >> 55) & 1)) ret_user_drop_local(cpu, asid);
+    if (el1_code) ret_new(cpu, 1);
+}
+
 /* One page (a TLBI by VA): as hv_tlb_flush_va_asid, but in the stashes only that page's entries go,
    not every entry of the address space (macOS 27 sends tens of thousands a second, and each made a
    process refill its whole TLB the next time it ran). */
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-    hv_ijc_drop_va(cpu, va, asid);
+    int el1_code = page_el1_code(cpu, va);
+    ijc_drop_va(cpu, va, asid, 0);
     wc_drop_page(cpu, va);
     if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid);
     for (int el = 0; el < 3; el++) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
         memset(e, 0x80, sizeof *e);
     }
+    page_ret_drop_local(cpu, va, asid, el1_code);
 }
 
 /* Low-VA EL1 cached targets (iBootStage1/2) in a range: their pages have no user chunk filter, so the
@@ -1256,7 +1372,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         hv_ijc_reset(cpu, 0);
         return;
     }
-    ret_new(cpu, 0); /* the range's process may not be current: its returns are kept across switches now */
+    ret_user_drop_local(cpu, asid);
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
     if (!cid) return; /* nothing cached for it */
@@ -1649,6 +1765,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
     if (!((va >> 55) & 1)) stash_drop_va(p, va, asid);
+    int el1_code = page_el1_code(target, va);
     /* Its walk of the page goes too, inside this window: a fill of it that raced the drop is what
        walk_seq is read for below. */
     wc_drop_page(target, va);
@@ -1676,10 +1793,12 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
              ijc_fills_elsewhere(target, c1, __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST), va, 1);
     if (!ok) {
         if (target->m->stats_interval) target->m->stats.race_kind[2]++;
-    } else if (fetched) {
-        hv_cpu_kick(target);
+        return 0;
     }
-    return ok;
+    if (el1_code && !ret_new_remote(target, 1)) return -1;
+    if (!((va >> 55) & 1) && !ret_user_drop_remote(target, asid)) return -1;
+    if (fetched) hv_cpu_kick(target);
+    return 1;
 }
 
 /* hv_tlbi_drop_remote_va for npages pages from va at once (big range TLBIs, HV_RANGE_DROP): one pass over the
@@ -1695,7 +1814,8 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; }
     if (!((va >> 55) & 1)) stash_drop_range(p, va, npages, asid);
     wc_drop_range(target, va, npages << HV_TLB_PAGE_BITS, (int)((va >> 55) & 1));
-    int fetched = 0;
+    int fetched = 0, el1_code = 0;
+    uint64_t span = npages << HV_TLB_PAGE_BITS;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) { /* past HV_TLB_SIZE pages the slots come round again */
         uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
         for (int t = 0; t < 3; t++) {
@@ -1706,7 +1826,10 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
             /* the slot whatever its tag, as for one page; fetched if it holds code from the range */
             if (x != HV_TLB_INVALID) {
                 uint64_t off = ((hv_exec_key(x, e->addend) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull;
-                if (off < (npages << HV_TLB_PAGE_BITS)) fetched = 1;
+                if (off < span) {
+                    fetched = 1;
+                    if (t >= 1) el1_code = 1;
+                }
             }
             if (r != HV_TLB_INVALID) __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
             if (w != HV_TLB_INVALID) __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
@@ -1721,10 +1844,12 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
              ijc_fills_elsewhere(target, c1, __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST), va, npages);
     if (!ok) {
         if (target->m->stats_interval) target->m->stats.race_kind[2]++;
-    } else if (fetched) {
-        hv_cpu_kick(target);
+        return 0;
     }
-    return ok;
+    if (el1_code && !ret_new_remote(target, 1)) return -1;
+    if (!((va >> 55) & 1) && !ret_user_drop_remote(target, asid)) return -1;
+    if (fetched) hv_cpu_kick(target);
+    return 1;
 }
 
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail) {
@@ -1969,7 +2094,7 @@ static int ijc_note_page(const HvBlock *b) {
 }
 
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
-    ret_new(cpu, 0);
+    ret_user_drop_all_local(cpu);
     ret_new(cpu, 1);
     if (v == 1 || !cpu->pc_state) return;
     uint64_t page = v & ~(uint64_t)PAGE_MASK;

@@ -92,8 +92,10 @@ void hv_pvg_lite_mode(uint32_t *width, uint32_t *height);
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
 /* The host's screen turned 90 degrees: the offered modes and the physical size swap width
    and height. set_orientation is for a page not yet written (before the guest's driver
-   starts); apply_swap sets it and, for a page already written, rewrites it and tells the
-   guest its mode list changed. */
+   starts); apply_swap sets it and, for a page already written, takes the mode list away
+   (the guest's unplug event) and offers the turned ladder about 100 ms later (its mode-change
+   event), with the refresh event held off for a second so WindowServer can read the new
+   attributes and switch the mode. */
 void hv_pvg_lite_set_orientation(int swapped);
 void hv_pvg_lite_apply_swap(HvPvgLite *p, int swapped);
 /* The display reports itself as the Mac's built-in one instead of an external one (see

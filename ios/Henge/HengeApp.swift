@@ -1534,35 +1534,27 @@ private struct TabPill: View {
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 if let drawn = slab {
-                    if #available(iOS 26.0, *), liquidGlass {
-                        // Liquid Glass on: the chosen pill takes the system's own glass, with no
-                        // custom fill behind it — its colour is left to iOS (`glassEffect`).
-                        Color.clear
-                            .glassEffect(.regular, in: Capsule())
-                            .frame(width: drawn.width, height: drawn.height)
-                            .offset(x: drawn.minX, y: drawn.minY)
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
-                                       value: slab)
-                    } else {
-                        Capsule()
-                            .fill((accentLight ?? Desk.accentLight).opacity(0.14))
-                            .frame(width: drawn.width, height: drawn.height)
-                            .offset(x: drawn.minX, y: drawn.minY)
-                            // Its colour rides the swap's blend: the blend arrives as the
-                            // flight's final colours in one shot — a body read, not an
-                            // animatable attribute — so without a run of its own the slab
-                            // snapped to the incoming accent at the tap while the Start
-                            // button was still travelling. The flight's own curve, gated
-                            // off while a finger is on the bar: there the slab answers the
-                            // hand alone, as the nil transaction above already insists.
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
-                                       value: accentLight)
-                            // Its place rides the hand while the hand is down, and lerps
-                            // home on the lift, on the panel spring — the same gate as the
-                            // colour's, and past the same nil transaction.
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
-                                       value: slab)
-                    }
+                    // The highlight is always the accent's own soft fill, never the
+                    // background's Liquid Glass: with that on, the bar takes the system glass
+                    // and the chosen pill is still marked by its colour alone.
+                    Capsule()
+                        .fill((accentLight ?? Desk.accentLight).opacity(0.14))
+                        .frame(width: drawn.width, height: drawn.height)
+                        .offset(x: drawn.minX, y: drawn.minY)
+                        // Its colour rides the swap's blend: the blend arrives as the
+                        // flight's final colours in one shot — a body read, not an
+                        // animatable attribute — so without a run of its own the slab
+                        // snapped to the incoming accent at the tap while the Start
+                        // button was still travelling. The flight's own curve, gated
+                        // off while a finger is on the bar: there the slab answers the
+                        // hand alone, as the nil transaction above already insists.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                                   value: accentLight)
+                        // Its place rides the hand while the hand is down, and lerps
+                        // home on the lift, on the panel spring — the same gate as the
+                        // colour's, and past the same nil transaction.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                   value: slab)
                 }
             }
             .transaction { $0.animation = nil }
