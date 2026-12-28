@@ -261,8 +261,10 @@ typedef struct HvTransCache {
        arena_len is only where the tail begins. */
     size_t arena_live;
     /* Where the bytes of the plans that went are: one bit per HV_TC_UNIT of arena, set when no plan
-       holds those bytes, so that a run's neighbours joining it needs nothing done beyond the bits
-       they already have. A plan is placed in the first run of its size and the bits are cleared.
+       holds those bytes. The bytes a plan takes and gives back are the same units. Exact-size free
+       lists over the map (c->free_alloc, core/trans_cache.c) answer a plan's size in O(1) and merge
+       runs beside one another as they are given back; the bit map stays as the fallback for marks
+       that did not go through the lists (a test) and as the counted record of every free unit.
        Making room used to compact the surviving plans down the arena instead -- in place, under the
        cache's lock, every plan above the hole moving -- and that move was the largest stall in the
        engine: 192.0 MB, `move 8743 ms` of a `making room took 8746 ms` in the log of 2026-12-23,
@@ -275,6 +277,12 @@ typedef struct HvTransCache {
     size_t map_units;          /* the units the map covers (0 until the arena is known) */
     size_t free_units;         /* of those, the ones no plan holds */
     size_t map_cursor;         /* the unit the search for a run starts at: the arena recycles from it */
+    /* Exact-size lists of the free runs the bit map holds, built as plans are dropped
+       (core/trans_cache.c): a plan asks for its own size in O(1) rather than scanning the map
+       under the lock on every translation after a turn-over. NULL until the first run is given
+       back; a bit-map scan still answers whatever the lists do not hold. */
+    void *free_alloc;
+    size_t free_tracked;       /* free units the lists hold (<= free_units; equal unless evicted) */
     /* A load maps the file's plans instead of reading 24 MB of them into the heap: the arena is
        then a view inside map_base and is unmapped, not freed. Recording appends into the tail or a
        free run inside the mapping, which is MAP_PRIVATE: a page that changes is copied, one that

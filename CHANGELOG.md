@@ -6,6 +6,37 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Translation-cache placement uses exact-size free lists instead of scanning the free map under the cache lock
+
+- The 2026-12-28 logs (`0.3.5 (101) 2bcb1036a582`, iPad16,3, 1.5 GB arena, 4.5M entries) turn over
+  once at 57 s (`turn-overs 1 (88 ms)`), then fill the arena with 10-40K translated blocks/s while
+  `translated` reports 113-195% of wall time and the process uses only 0.55 core: after the turn-over
+  the tail is spent and every `add_plan_locked` called `map_take` over the 24 MB `free_map` (a
+  bit-by-bit loop over every word): a 128 KB window, then a 2 MB window, then the whole 3M-word map -- all under
+  `c->lock`, which `hv_translate_replay` holds for every vCPU. Frame output stops (`GPU frames/10s`
+  244-280 at 43-53 s, 38 at 63 s, 0 from 73 s) while every guest thread waits on that lock.
+- `core/trans_cache.c`: the free map is still maintained, but runs are now kept on exact-size doubly
+  linked lists (one head per size in 8-byte units, sizes up to the 1 MB maximum plan, with a summary
+  bitmap for the next non-empty size) and merged with their neighbours as they are given back through
+  an open-addressing boundary table (start and end unit -> record). Placement is O(1) for a run of the
+  plan's own size, else splits the smallest larger run; no arena page is written to drop a plan. The
+  bit-map scan remains for units the lists do not hold (a test's direct marks, or a failed record
+  allocation: `free_units != free_tracked` clears the lists and falls back to the scan). `compact_locked`,
+  reset and load clear the lists. A randomized stress case in `tests/test_trans_cache.c` (4000 adds of
+  mixed plan sizes through turn-overs, splits and merges) checks every plan still parses, the index
+  still finds every entry, live bytes + free holes + unused tail equal the arena, and `free_units ==
+  free_tracked`.
+- Measured on the build Mac with `core/trans_cache.c` alone (temporary benchmark, 1.5 GB arena, 4.57M
+  entries, 3.5M mixed 12-680 B plans): the first turn-over runs at 0.92 s of fill, then 300K further
+  adds cost 0.5 microseconds each with `free_tracked == free_units` throughout (old code scanned the map
+  per add). `test_trans_cache`, `test_jit` (12 programs x 2 seeds), `test_mmu` (478 checks),
+  `test_boot27`, `test_mem`, `test_exc`, `test_workload`, `test_operands`, `test_classify` and
+  `make ios-sim-lib IOS_STUBS=1` all pass/build on the build Mac.
+- `docs/trans-cache.md` and the comments in `core/trans_cache.c`/`.h` describe the lists instead of the
+  window scan. The missing wallpaper has no separate change here: the log's VTDec sessions still open
+  and close without a `dsta`/`dfrm`, and the guest was heavily starved by this lock; the next boot log
+  says whether wallpaper decode completes once the lock no longer stalls the vCPUs.
+
 ### Replayed plans compute their return-table slot from the runtime return address
 
 - The 2026-12-28 log (`0.3.5 (101) 79bf5c5225ef`, session 2 with the warm translation cache)

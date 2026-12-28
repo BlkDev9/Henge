@@ -1341,6 +1341,41 @@ int main(void) {
         hv_trans_cache_free(&bt);
     }
 
+    /* Free-list stress: random plan sizes through many turn-overs, splits and merges. Every plan
+       that went in still parses at its entry, the index still names every entry, and the arena's
+       bytes are all accounted for (live plans + free holes + unused tail). */
+    {
+        HvTransCache st;
+        CHECK(hv_trans_cache_init(&st, 256, 1 << 16) == 0);
+        uint32_t hot[64], cold[8] = { 0 };
+        for (size_t i = 0; i < 64; i++) hot[i] = 0xd503201f;
+        HvTransCachePlan sp = sample_plan();
+        sp.hot = hot, sp.cold = cold, sp.ncold = 4, sp.pool_at = 2;
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        size_t added = 0, refused = 0;
+        for (int op = 0; op < 4000; op++) {
+            rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+            uint32_t r = (uint32_t)(rng >> 32);
+            sp.nhot = 5 + r % 60;
+            sp.nsite = (r >> 8) % 3;
+            HvTransCacheEntry se = { .va = 0x40000 + (uint64_t)op * 4, .pa = 0x50000 + (uint64_t)op * 4,
+                                     .flags = 1, .ninsns = 5, .hash = 0x1000 + (uint64_t)op };
+            if (hv_trans_cache_add_plan(&st, &se, &sp) == 0) added++;
+            else refused++;
+            if (op % 7 == 0 && st.count) hv_trans_cache_set_used(&st, r % st.count, 1);
+            if (op % 113 == 0) {
+                CHECK(st.free_units == st.free_tracked);
+                CHECK(st.arena_live + st.free_units * 8 + (st.arena_capacity - st.arena_len) == st.arena_capacity);
+                for (size_t i = 0; i < st.count; i++) {
+                    CHECK(hv_trans_cache_plan(&st, i, &back) == 0);
+                    CHECK(hv_trans_cache_find_key(&st, st.entries[i].va, st.entries[i].pa, st.entries[i].flags, 0, NULL) == (int)i);
+                }
+            }
+        }
+        CHECK(added + refused == 4000 && added > 500 && st.evicted > 0);
+        hv_trans_cache_free(&st);
+    }
+
     remove(tmp_path());
     printf("trans_cache: %d failures\n", failures);
     return failures != 0;

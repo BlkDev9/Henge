@@ -176,6 +176,245 @@ static void plan_write(unsigned char *b, const HvTransCachePlan *p) {
 
 static size_t map_words(const HvTransCache *c) { return (c->map_units + 63u) / 64u; }
 
+/* The exact-size free lists that sit over the free map. A run of free arena units is a record on
+   one list per exact size (its units), and the summary's bit for that size says the list is not
+   empty: a plan asks for its own size and gets a run in O(1), else the next non-empty size above
+   it is split. A map scan per plan under the cache's lock is what collapsed a boot after its first
+   turn-over: free_map was 24 MB for the 1.5 GB arena and every translation after it searched the
+   map bit by bit while every other CPU waited on the lock. Adjacent runs are merged on the give
+   path through a boundary table (start and end unit -> record), kept beside the records so no
+   arena page is written to free a plan; a mark given only to the bit map (a test) is still found
+   by the scan below when free_units != free_tracked. */
+#define HV_TC_MAX_UNITS (HV_TRANS_CACHE_MAX_PLAN / HV_TC_UNIT)
+#define HV_TC_BUCKETS (HV_TC_MAX_UNITS + 1u)
+#define HV_TC_SUMMARY_WORDS ((HV_TC_BUCKETS + 63u) / 64u)
+#define HV_TC_BMAP_END 0x80000000u
+#define HV_TC_BMAP_IDX 0x7fffffffu
+
+struct tc_free_rec {
+    uint32_t start;       /* first unit */
+    uint32_t units;       /* exact size, and its bucket; 0 when the slot is on free_head */
+    uint32_t next, prev;  /* the bucket's list, record index + 1 */
+};
+
+struct tc_free_map {
+    uint32_t *head;       /* one list per exact size in units, record index + 1 */
+    uint64_t *summary;    /* bit per size: head[size] is not empty */
+    struct tc_free_rec *rec;
+    size_t n, cap;        /* slots used so far; dead ones are on free_head (record index + 1) */
+    uint32_t free_head;
+    uint32_t *bmap;       /* open addressing: a run's start and end unit -> its record */
+    size_t bcap;          /* a power of two, 0 until the first record */
+    size_t live;          /* records on the lists */
+};
+
+static struct tc_free_map *free_map_of(HvTransCache *c) { return (struct tc_free_map *)c->free_alloc; }
+
+static struct tc_free_map *free_map_state(HvTransCache *c) {
+    struct tc_free_map *s = free_map_of(c);
+    if (s) return s;
+    s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->head = calloc(HV_TC_BUCKETS, sizeof *s->head);
+    s->summary = calloc(HV_TC_SUMMARY_WORDS, sizeof *s->summary);
+    if (!s->head || !s->summary) {
+        free(s->head);
+        free(s->summary);
+        free(s);
+        return NULL;
+    }
+    c->free_alloc = s;
+    return s;
+}
+
+/* Forget every free run the lists hold: the map is packed or replaced, so nothing is in them. */
+static void free_map_clear(HvTransCache *c) {
+    struct tc_free_map *s = free_map_of(c);
+    c->free_tracked = 0;
+    if (!s) return;
+    if (s->n) memset(s->head, 0, HV_TC_BUCKETS * sizeof *s->head);
+    memset(s->summary, 0, HV_TC_SUMMARY_WORDS * sizeof *s->summary);
+    if (s->bmap) memset(s->bmap, 0, s->bcap * sizeof *s->bmap);
+    s->n = 0;
+    s->live = 0;
+    s->free_head = 0;
+}
+
+static void free_map_release(HvTransCache *c) {
+    struct tc_free_map *s = free_map_of(c);
+    if (!s) return;
+    free(s->head);
+    free(s->summary);
+    free(s->rec);
+    free(s->bmap);
+    free(s);
+    c->free_alloc = NULL;
+    c->free_tracked = 0;
+}
+
+static size_t tc_bmap_hash(uint32_t off, int end, size_t cap) {
+    uint64_t x = ((uint64_t)off << 1) | (uint64_t)(end ? 1u : 0u);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return (size_t)x & (cap - 1);
+}
+
+static uint32_t tc_bmap_key(const struct tc_free_map *s, uint32_t e) {
+    const struct tc_free_rec *r = &s->rec[(e & HV_TC_BMAP_IDX) - 1];
+    return (e & HV_TC_BMAP_END) ? r->start + r->units : r->start;
+}
+
+static void tc_bmap_place(struct tc_free_map *s, uint32_t e) {
+    if (!s->bmap || !s->bcap) return;
+    size_t mask = s->bcap - 1;
+    size_t i = tc_bmap_hash(tc_bmap_key(s, e), (e & HV_TC_BMAP_END) != 0, s->bcap);
+    for (size_t k = 0; k < s->bcap; k++, i = (i + 1) & mask)
+        if (!s->bmap[i]) {
+            s->bmap[i] = e;
+            return;
+        }
+}
+
+static int tc_bmap_rehash(struct tc_free_map *s, size_t cap) {
+    uint32_t *nw = calloc(cap, sizeof *nw);
+    if (!nw) return -1;
+    uint32_t *old = s->bmap;
+    size_t oldcap = s->bcap;
+    s->bmap = nw;
+    s->bcap = cap;
+    if (old) {
+        for (size_t i = 0; i < oldcap; i++)
+            if (old[i]) tc_bmap_place(s, old[i]);
+        free(old);
+    }
+    return 0;
+}
+
+static uint32_t tc_bmap_find(const struct tc_free_map *s, uint32_t off, int end) {
+    if (!s->bmap || !s->bcap) return 0;
+    size_t mask = s->bcap - 1;
+    size_t i = tc_bmap_hash(off, end, s->bcap);
+    for (size_t k = 0; k < s->bcap; k++, i = (i + 1) & mask) {
+        uint32_t e = s->bmap[i];
+        if (!e) return 0;
+        if (((e & HV_TC_BMAP_END) != 0) == (end != 0) && tc_bmap_key(s, e) == off)
+            return e & HV_TC_BMAP_IDX;
+    }
+    return 0;
+}
+
+static void tc_bmap_erase_key(struct tc_free_map *s, uint32_t off, int end) {
+    if (!s->bmap || !s->bcap) return;
+    size_t mask = s->bcap - 1;
+    size_t i = tc_bmap_hash(off, end, s->bcap);
+    size_t k = 0;
+    for (; k < s->bcap; k++, i = (i + 1) & mask) {
+        uint32_t e = s->bmap[i];
+        if (!e) return;
+        if (((e & HV_TC_BMAP_END) != 0) == (end != 0) && tc_bmap_key(s, e) == off) break;
+    }
+    if (k == s->bcap) return;
+    /* Backward shift: the slot after an empty one is only moved if the empty slot lies on its
+       probe path, so no tombstones accumulate. */
+    size_t hole = i, j = (i + 1) & mask;
+    while (s->bmap[j]) {
+        uint32_t e = s->bmap[j];
+        size_t home = tc_bmap_hash(tc_bmap_key(s, e), (e & HV_TC_BMAP_END) != 0, s->bcap);
+        if (((hole - home) & mask) < ((j - home) & mask)) {
+            s->bmap[hole] = e;
+            hole = j;
+        }
+        j = (j + 1) & mask;
+    }
+    s->bmap[hole] = 0;
+}
+
+static void tc_bmap_insert(struct tc_free_map *s, uint32_t i) {
+    tc_bmap_place(s, i);
+    tc_bmap_place(s, i | HV_TC_BMAP_END);
+}
+
+static void tc_bmap_erase(struct tc_free_map *s, uint32_t i) {
+    const struct tc_free_rec *r = &s->rec[i - 1];
+    tc_bmap_erase_key(s, r->start, 0);
+    tc_bmap_erase_key(s, r->start + r->units, 1);
+}
+
+static uint32_t tc_rec_new(struct tc_free_map *s) {
+    if (s->bcap == 0 || (s->live + 1) * 4 > s->bcap) {
+        size_t nc = 1024;
+        while (nc < (s->live + 1) * 4 && nc < (size_t)1 << 28) nc <<= 1;
+        (void)tc_bmap_rehash(s, nc);   /* no table means no merging; the lists still answer */
+    }
+    if (s->free_head) {
+        uint32_t i = s->free_head;
+        s->free_head = s->rec[i - 1].next;
+        s->live++;
+        return i;
+    }
+    if (s->n >= HV_TC_BMAP_IDX) return 0;
+    if (s->n == s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 1024;
+        if (nc > HV_TC_BMAP_IDX) nc = HV_TC_BMAP_IDX;
+        struct tc_free_rec *p = realloc(s->rec, nc * sizeof *p);
+        if (!p) return 0;
+        s->rec = p;
+        s->cap = nc;
+    }
+    s->n++;
+    s->live++;
+    return (uint32_t)s->n;
+}
+
+static void tc_rec_put(struct tc_free_map *s, uint32_t i) {
+    struct tc_free_rec *r = &s->rec[i - 1];
+    r->units = 0;
+    r->next = s->free_head;
+    r->prev = 0;
+    s->free_head = i;
+    s->live--;
+}
+
+static void tc_bucket_add(struct tc_free_map *s, uint32_t i) {
+    struct tc_free_rec *r = &s->rec[i - 1];
+    uint32_t b = r->units;
+    r->prev = 0;
+    r->next = s->head[b];
+    if (s->head[b]) s->rec[s->head[b] - 1].prev = i;
+    s->head[b] = i;
+    s->summary[b >> 6] |= UINT64_C(1) << (b & 63);
+}
+
+static void tc_bucket_remove(struct tc_free_map *s, uint32_t i) {
+    struct tc_free_rec *r = &s->rec[i - 1];
+    uint32_t b = r->units;
+    if (r->prev) s->rec[r->prev - 1].next = r->next;
+    else s->head[b] = r->next;
+    if (r->next) s->rec[r->next - 1].prev = r->prev;
+    if (!s->head[b]) s->summary[b >> 6] &= ~(UINT64_C(1) << (b & 63));
+    r->next = r->prev = 0;
+}
+
+/* The lowest non-empty size at or above `from`, or 0. */
+static size_t tc_size_at_or_above(const struct tc_free_map *s, size_t from) {
+    if (from >= HV_TC_BUCKETS) return 0;
+    size_t w = from >> 6;
+    uint64_t bits = s->summary[w] & (~0ull << (from & 63));
+    for (;;) {
+        if (bits) {
+            size_t b = (w << 6) + (size_t)__builtin_ctzll(bits);
+            return b < HV_TC_BUCKETS ? b : 0;
+        }
+        if (++w >= HV_TC_SUMMARY_WORDS) return 0;
+        bits = s->summary[w];
+    }
+}
+
+static int map_bit_free(const HvTransCache *c, size_t unit) {
+    return (int)((c->free_map[unit >> 6] >> (unit & 63)) & 1u);
+}
+
 /* A map that claims a unit of free arena must be able to set its bit: a cache with too little arena
    for one unit has none. */
 static int map_open(HvTransCache *c, size_t arena_capacity) {
@@ -247,6 +486,7 @@ void hv_trans_cache_free(HvTransCache *c) {
     free(c->content_next);
     free(c->hot_seen);
     free(c->free_map);
+    free_map_release(c);
     memset(c, 0, sizeof *c);
 }
 
@@ -269,6 +509,7 @@ void hv_trans_cache_reset(HvTransCache *c) {
     if (c->free_map) memset(c->free_map, 0, map_words(c) * sizeof *c->free_map);
     c->free_units = 0;
     c->map_cursor = 0;
+    free_map_clear(c);
     free(c->index);
     c->index = NULL;
     c->index_size = 0;
@@ -354,16 +595,14 @@ static int spill_drops(void) {
     return v && (v[0] == '1' || v[0] == 'o' || v[0] == 'O' || v[0] == 'y' || v[0] == 'Y');
 }
 
-/* Whether the packing pass runs when no run of free units is the size of the plan that is waiting,
+/* Whether the packing pass runs when no free run is the size of the plan that is waiting,
    HV_TRANS_CACHE_PACK. Off unless asked. The pass moves the whole live arena under the cache's lock,
    and on a device it moves it by faulting: the log of 2026-12-22 (build 0929f69c968d) paid
    `packed a scattered arena in 3067 ms (192352 entries, 111.1 MB held)` once, and 25 and 27 ms twice
    after, for the same 111 MB. A plan that finds no run is worth a re-translation the next time its
-   block runs; three seconds of every guest CPU parked on this lock is not. Before the pass is even
-   asked for, the retry after making room looks over the whole free map (the second window in
-   map_take below): a run the 128 KB window missed is the ordinary shape of a scattered arena, and
-   finding it is a few hundred microseconds on a path that already ran a turn-over. What is left for
-   the pass is the plan no run anywhere can hold. HV_TRANS_CACHE_PACK=1 (or on) restores it. */
+   block runs; three seconds of every guest CPU parked on this lock is not. The exact-size lists
+   answer any run they hold; what reaches the pass is the plan whose size no free run anywhere holds.
+   HV_TRANS_CACHE_PACK=1 (or on) restores it. */
 static int pack_on(void) {
     const char *v = getenv("HV_TRANS_CACHE_PACK");   /* the failed-take path only: read it, do not cache it */
     return v && (v[0] == '1' || v[0] == 'o' || v[0] == 'O' || v[0] == 'y' || v[0] == 'Y');
@@ -471,11 +710,7 @@ static int tc_move_cmp(const void *a, const void *b) {
 #define HV_TC_SCAN_WORDS 256u
 #define HV_TC_SCAN_WIDE 4096u
 
-/* Give `len` bytes at `off` back to the arena. Word at a time: a plan is a few units, so this is a
-   couple of masks per plan rather than a bit per unit. */
-static void map_give_range(HvTransCache *c, size_t unit, size_t units) {
-    if (!c->free_map || !units) return;
-    if (unit + units > c->map_units) return;   /* not this arena's bytes: nothing to give back */
+static void map_set_range(HvTransCache *c, size_t unit, size_t units) {
     size_t end = unit + units;
     size_t first = unit >> 6, last = (end - 1) >> 6;
     if (first == last) {
@@ -486,7 +721,75 @@ static void map_give_range(HvTransCache *c, size_t unit, size_t units) {
         for (size_t w = first + 1; w < last; w++) c->free_map[w] = ~0ull;
         c->free_map[last] |= ~0ull >> (63 - ((end - 1) & 63));
     }
+}
+
+static void map_clear_range(HvTransCache *c, size_t unit, size_t units) {
+    size_t end = unit + units;
+    size_t first = unit >> 6, last = (end - 1) >> 6;
+    if (first == last) {
+        size_t lo = unit & 63, hi = (end - 1) & 63;
+        c->free_map[first] &= ~((~0ull << lo) & (~0ull >> (63 - hi)));
+    } else {
+        c->free_map[first] &= ~(~0ull << (unit & 63));
+        for (size_t w = first + 1; w < last; w++) c->free_map[w] = 0;
+        c->free_map[last] &= ~(~0ull >> (63 - ((end - 1) & 63)));
+    }
+}
+
+/* Give `len` bytes at `off` back to the arena. Word at a time: a plan is a few units, so this is a
+   couple of masks per plan rather than a bit per unit. The run is merged with the free runs beside
+   it (the boundary table names the record ending at its start and the one starting at its end) and
+   put on its exact-size list, split at the largest plan the format can ask for (a merged turn-over
+   range can be larger). A run the lists cannot hold (no memory for a record) is left to the map
+   scan. */
+static void map_give_range(HvTransCache *c, size_t unit, size_t units) {
+    if (!c->free_map || !units) return;
+    if (unit + units > c->map_units) return;   /* not this arena's bytes: nothing to give back */
+    size_t start = unit, end = unit + units;
+    struct tc_free_map *s = free_map_state(c);
+    if (s) {
+        while (start > 0 && map_bit_free(c, start - 1)) {
+            uint32_t i = tc_bmap_find(s, (uint32_t)start, 1);
+            if (!i) break;
+            struct tc_free_rec *r = &s->rec[i - 1];
+            size_t rs = r->start, ru = r->units;
+            if (rs + ru != start) break;
+            tc_bucket_remove(s, i);
+            tc_bmap_erase(s, i);
+            tc_rec_put(s, i);
+            c->free_tracked -= ru;
+            start = rs;
+        }
+        while (end < c->map_units && map_bit_free(c, end)) {
+            uint32_t i = tc_bmap_find(s, (uint32_t)end, 0);
+            if (!i) break;
+            struct tc_free_rec *r = &s->rec[i - 1];
+            size_t ru = r->units;
+            if (r->start != end) break;
+            tc_bucket_remove(s, i);
+            tc_bmap_erase(s, i);
+            tc_rec_put(s, i);
+            c->free_tracked -= ru;
+            end += ru;
+        }
+    }
+    map_set_range(c, unit, units);
     c->free_units += units;
+    if (!s) return;
+    size_t at = start, left = end - start;
+    while (left) {
+        size_t part = left > HV_TC_MAX_UNITS ? HV_TC_MAX_UNITS : left;
+        uint32_t i = tc_rec_new(s);
+        if (!i) break;
+        struct tc_free_rec *r = &s->rec[i - 1];
+        r->start = (uint32_t)at;
+        r->units = (uint32_t)part;
+        tc_bucket_add(s, i);
+        tc_bmap_insert(s, i);
+        c->free_tracked += part;
+        at += part;
+        left -= part;
+    }
 }
 
 static void arena_give_locked(HvTransCache *c, size_t off, size_t len) {
@@ -494,10 +797,53 @@ static void arena_give_locked(HvTransCache *c, size_t off, size_t len) {
     map_give_range(c, off / HV_TC_UNIT, align8(len) / HV_TC_UNIT);
 }
 
+/* Take a run from the exact-size lists: the request's own size if there is one, else the lowest
+   size above it split down. Returns 1 and the unit taken, 0 when no run the lists hold fits. */
+static int free_take(HvTransCache *c, struct tc_free_map *s, size_t units, size_t *unit_at) {
+    if (!units || units > HV_TC_MAX_UNITS) return 0;
+    uint32_t i = s->head[units];
+    if (!i) {
+        size_t b = tc_size_at_or_above(s, units + 1);
+        if (!b) return 0;
+        i = s->head[b];
+    }
+    struct tc_free_rec *r = &s->rec[i - 1];
+    size_t start = r->start, size = r->units;
+    tc_bucket_remove(s, i);
+    tc_bmap_erase(s, i);
+    map_clear_range(c, start, units);
+    c->free_units -= units;
+    c->free_tracked -= units;
+    if (size > units) {
+        r->start = (uint32_t)(start + units);
+        r->units = (uint32_t)(size - units);
+        tc_bucket_add(s, i);
+        tc_bmap_insert(s, i);
+    } else {
+        tc_rec_put(s, i);
+    }
+    c->map_cursor = start + units < c->map_units ? start + units : 0;
+    *unit_at = start;
+    return 1;
+}
+
 /* Take `units` consecutive free units, from the cursor onwards and round the end of the map back to
-   its start. Returns 0 and the first unit, or -1. */
+   its start. Returns 0 and the first unit, or -1. The exact-size lists answer first; the bit map
+   is scanned only for units the lists do not hold (a test's marks, or a run no record fit). */
 static int map_take(HvTransCache *c, size_t units, size_t *unit_at, size_t scan_words) {
     if (!c->free_map || !c->map_units || units > c->free_units) return -1;
+    struct tc_free_map *s = free_map_of(c);
+    if (s && c->free_tracked) {
+        size_t at = 0;
+        if (free_take(c, s, units, &at)) {
+            *unit_at = at;
+            return 0;
+        }
+    }
+    if (c->free_units == (s ? c->free_tracked : 0)) return -1;   /* every free unit is in the lists, none fits */
+    /* Free units the lists do not hold: scan the map for those, with the lists let go so a run
+       that spans a tracked block and an untracked one cannot leave the block in a bucket too. */
+    free_map_clear(c);
     size_t words = map_words(c), run = 0, start = 0;
     size_t limit = scan_words && scan_words < words ? scan_words : words;
     size_t begin = (c->map_cursor >> 6) % words;
@@ -505,30 +851,48 @@ static int map_take(HvTransCache *c, size_t units, size_t *unit_at, size_t scan_
     for (size_t scanned = 0; scanned < limit; scanned++) {
         size_t w = begin + scanned;
         if (w >= words) w -= words;
-        uint64_t bits = c->free_map[w];
         /* The word at the wrap is not next to the one before it: what is free at the map's end and at
            its start are two runs, not one. Only that one word breaks a run. */
         if (scanned == turn) run = 0;
-        if (!bits) { run = 0; continue; }
-        for (size_t b = 0; b < 64; b++) {
-            size_t unit = w * 64 + b;
-            if (unit >= c->map_units) break;
-            if ((bits >> b) & 1ull) {
-                if (!run) start = unit;
-                if (++run == units) {
-                    /* Clear what was found, with the masks arena_give_locked sets. */
-                    size_t last = unit, first = start;
-                    for (size_t x = first >> 6; x <= (last >> 6); x++) {
-                        size_t lo = x == (first >> 6) ? first & 63 : 0;
-                        size_t hi = x == (last >> 6) ? last & 63 : 63;
-                        c->free_map[x] &= ~((~0ull << lo) & (~0ull >> (63 - hi)));
-                    }
-                    c->free_units -= units;
-                    c->map_cursor = last + 1 < c->map_units ? last + 1 : 0;
-                    *unit_at = first;
-                    return 0;
-                }
-            } else run = 0;
+        uint64_t bits = c->free_map[w];
+        if (!bits) {
+            run = 0;
+            continue;
+        }
+        size_t base = w << 6;
+        size_t maxb = c->map_units > base ? c->map_units - base : 0;
+        if (maxb > 64) maxb = 64;
+        if (maxb < 64) bits &= (UINT64_C(1) << maxb) - 1;
+        size_t pos = 0;
+        while (pos < maxb) {
+            uint64_t avail = bits >> pos;
+            if (!avail) {
+                run = 0;
+                break;
+            }
+            size_t z = (size_t)__builtin_ctzll(avail);
+            if (z) {
+                run = 0;
+                pos += z;
+            }
+            uint64_t inv = ~(bits >> pos);
+            size_t len = inv ? (size_t)__builtin_ctzll(inv) : 64 - pos;
+            if (len > maxb - pos) len = maxb - pos;
+            if (!run) start = base + pos;
+            run += len;
+            if (run >= units) {
+                size_t first = start, last = first + units - 1;
+                map_clear_range(c, first, units);
+                c->free_units -= units;
+                c->map_cursor = last + 1 < c->map_units ? last + 1 : 0;
+                *unit_at = first;
+                return 0;
+            }
+            pos += len;
+            if (pos < maxb) {
+                run = 0;   /* the zero bit after the run */
+                pos++;
+            }
         }
     }
     /* A limited scan that finds nothing starts the next one where it ended: resetting the cursor to
@@ -574,6 +938,7 @@ static int compact_locked(HvTransCache *c) {
     if (c->free_map) memset(c->free_map, 0, map_words(c) * sizeof *c->free_map);
     c->free_units = 0;   /* the arena is packed: every hole there was is gone */
     c->map_cursor = 0;
+    free_map_clear(c);
     return 0;
 }
 
@@ -615,12 +980,12 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        (the 2026-12-26 log dropped 2.2-3.7M plans with the arena at 72-79% of 1.5 GB). A quarter
        leaves 25% of the table (and room for the arena's bytes) before the gate engages. */
     size_t need_entries = c->count < c->capacity ? 0 : c->count / 4 + 1;
-    /* Here with room to spare means the short scan found no run and the tail is spent: the window
-       may simply have missed one, which the retry after this answers by looking over the whole map
-       (add_plan_locked), before anything is asked to move. Dropping a batch rather than one plan
-       keeps that turn-over's index rebuild amortized: a single plan's bytes are often too few or
-       too scattered to hold the waiting plan anyway, and dropping one plan per allocation rebuilt a
-       multi-million-entry index every time. */
+    /* Here with room to spare means the free lists found no run of the size and the tail is spent:
+       the run may simply not exist, so the retry after this finds the newly freed blocks before
+       anything is asked to move. Dropping a batch rather than one plan keeps that turn-over's
+       index rebuild amortized: a single plan's bytes are often too few or too scattered to hold the
+       waiting plan anyway, and dropping one plan per allocation rebuilt a multi-million-entry index
+       every time. */
     if (!target && !need_entries) target = align8(need), need_entries = c->count / 32 + 1;
     unsigned char *drop = calloc(c->count, 1);
     if (!drop) return -1;
@@ -756,19 +1121,17 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
         plan_write(blob, p);
         int placed = 0;
         if (c->count < c->capacity && arena_free_locked(c) >= alloc) {
-            /* The table has room and the free bytes are there, just not in the short window: look
-               wider, then over the whole map, before paying for a turn-over. Without this a
-               scattered arena whose holes were all outside the window turned over on every
-               allocation of a size the window had no run for. */
+            /* The table has room and the free bytes are there, just not in one run the lists hold
+               (a mark only the bit map has, or a run split across tracked and untracked units):
+               let map_take scan for it before paying for a turn-over. */
             size_t words = map_words(c), wide = words > HV_TC_SCAN_WIDE ? HV_TC_SCAN_WIDE : words;
             if (arena_take_locked(c, alloc, &at, wide) == 0) placed = 1;
             else if (wide < words && arena_take_locked(c, alloc, &at, words) == 0) placed = 1;
         }
         if (!placed) {
             if (make_room_locked(c, alloc) != 0 || c->count >= c->capacity) return -1;
-            /* The short scan's miss is what asked for the turn-over; the retry looks over the whole
-               map, because a run that window skipped is the ordinary shape of a scattered arena and
-               finding it costs microseconds next to a turn-over that has already run. */
+            /* The lists' miss is what asked for the turn-over; the retry asks them again, now with
+               the dropped plans' runs merged and listed. */
             if (arena_take_locked(c, alloc, &at, map_words(c)) == 0) placed = 1;
         }
         if (!placed) {
@@ -1995,6 +2358,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     free(c->content);
     free(c->content_next);
     free(c->free_map);   /* the file is packed: its map is the one this load just made */
+    free_map_clear(c);
     c->free_map = n.free_map;
     c->map_units = n.map_units;
     c->free_units = n.free_units;

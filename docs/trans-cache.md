@@ -289,17 +289,21 @@ its coldest end, and the same 192 MB took under 100 ms earlier in the same sessi
 not change, the memory state did.
 
 `compact_locked` still exists and is still the only thing that moves a plan, but it is a knob now
-(`HV_TRANS_CACHE_PACK`, off by default). The retry that runs before it looks over the whole free map:
-the first take searches 128 KB around the cursor (which moves past a window that found nothing rather
-than looking at the front again), a wider 2 MB window is tried next while the entry table still has
-room, and only then the whole map. A scattered arena whose holes were all outside the first window
-used to turn over on every allocation of a size the window had no run for; making room for that case
-drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, and the gate
+(`HV_TRANS_CACHE_PACK`, off by default). Runs are taken from exact-size free lists over the bitmap
+(`core/trans_cache.c`): a plan asks for its own size in O(1), else splits the smallest larger run, and
+adjacent runs are merged as they are given back through a boundary table kept beside the records (no
+arena page is written to drop a plan). Before these lists, every allocation after the arena's first
+turn-over searched the 24 MB free map bit by bit under the cache's lock -- 128 KB around the cursor,
+then a 2 MB window, then the whole map -- while every other CPU waited on it; the 2026-12-28 log
+(build `2bcb1036a582`, 1.5 GB arena) shows one turn-over at 57 s and then 10-40K blocks/s translated
+with translate time at 113-195% of wall time and the host process using half a core. A mark only the
+bit map has is still found by the scan (when `free_units != free_tracked`, which the lists keep equal
+whenever every free unit is theirs). A scattered arena whose holes no run can hold turns over with a
+batch drop of the oldest entries (a thirty-second of the table) rather than one plan, and the gate
 also reads the entry count against the same warm percentage as the arena's bytes (plans average under
-the 352 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan the
-whole map cannot hold a run for is simply not recorded now, which the block pays for as a
-re-translation the next time it runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores the pass for a boot
-that would rather have the plan.
+the 352 bytes an entry is sized for, so the table can fill before the byte gate trips). A plan no free
+run can hold is simply not recorded now, which the block pays for as a re-translation the next time it
+runs; `HV_TRANS_CACHE_PACK=1` (or `on`) restores the pass for a boot that would rather have the plan.
 
 What gets recorded is filtered for the same reason. A boot translates about 4M blocks, and the 24 MB arena that came before this held about 46K plans -- a second or two of work -- so recording every block kept the newest sliver
 of the boot and dropped the rest (9.48M plans recorded and 9.48M dropped in five minutes). A block that
