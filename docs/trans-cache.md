@@ -148,7 +148,10 @@ decodes of code the last boot had already translated.
 User mappings are anchored now too (`core/anchor.c`). A block's anchor is the base of the contiguous
 mapped, readable run its page sits in, found by walking the guest's page tables down from the block's
 page until the run ends (a hole -- an image's PAGEZERO -- or an unreadable page) or the dyld shared
-cache header's magic shows. The same build lays the same mappings out the same way every boot, so the
+cache header's magic shows. A page whose access flag was cleared (xnu ages pages that way) is still
+part of the run: the descent accepts an access-flag fault as a mapped readable page, so an aged
+mapping does not split into one-page anchors and the shared cache's `dyld_v1` page is reached (and
+pinned) even with its access flag clear. The same build lays the same mappings out the same way every boot, so the
 invariant holds for them as it does for the kernel's, and it holds across processes too: two processes
 map the same binary at different slides, and both compute the same `VA less the base`. Discovery runs
 once per run per boot, on the translating CPU's thread (one `user mapping anchored at` line per

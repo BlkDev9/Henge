@@ -351,6 +351,11 @@ PROGRAM groups
     stp x22, x21, [sp, #-0x60]!
     stp x20, x19, [sp, #0x10]
     str x1, [sp, #0x20]
+    cmp x1, #0
+    tst x2, #7
+    sub sp, sp, #0x10
+    str x1, [sp, #8]
+    add sp, sp, #0x10
     stur w2, [sp, #0x29]
     ldrsb x3, [sp, #0x29]
     ldrsh w4, [sp, #0x2a]

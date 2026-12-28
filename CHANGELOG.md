@@ -6,6 +6,39 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Anchor descents cross pages whose access flag was cleared, so the shared cache is pinned and the registry holds real mappings
+- The 2026-12-28 Sequoia log (build `0.3.5 (101) 646b4a08c8e7`, iPad16,3, macOS 15 guest Mac14,2,
+  2 GB RAM, 3 vCPUs, 768 MB JIT, `HV_PIN_MB=512`) has all 2048 `user mapping anchored at` lines
+  filled by early boot and every one a single 16 KB page (`0 MB below it`), with no
+  `dyld shared cache: pinned` line at all. The pinned tier therefore held only the kernel's ~75 MB
+  of its 512 MB: `jit 331.0 used/768.0 region` means a 256 MB ring and 75 MB pinned, with 437 MB
+  of the region unused. The 256 MB ring evicted 2264 times in 418 s (`21.5 s` total, longest
+  35.4 ms), dropped 50.2M blocks and re-translated them, and `translated` sat at 50-174% of wall
+  time with `GPU frames/10s` down to 38-86 late in the session. The trans-cache free-list fix is
+  in this log and holds: 11 turn-overs in 1121 ms, no lock collapse.
+- `core/anchor.c`'s descent ended a run at any walk fault, including `HV_FSC_ACCESS(level)`: xnu
+  clears the access flag to age a page, so the valid page below each block looked unmapped. On
+  Sequoia the shared cache's header page itself had its access flag clear, so the descent stopped
+  one page above it, never saw the `dyld_v1` magic, and the registry filled with one-page runs.
+  The descent now steps over an access-flag fault (the page is mapped and `w.r` says whether it is
+  readable); `core/mmu.c` fills the permission fields before returning that fault, keeping the
+  fault code and all other walk results unchanged. The doc comments in `core/anchor.h` and
+  `docs/trans-cache.md` say so.
+- `tests/test_mmu.c` anchors a three-page run whose lower and middle pages have the access flag
+  clear and whose base page carries `dyld_v1`: it checks the anchor is the run's base and
+  `hv_anchor_pinned` is set. Verified on the build Mac: `test_mmu` (480 checks),
+  `test_jit` (12 programs x 2 seeds, 360 blocks), `test_boot27` (45 checks),
+  `test_trans_cache`, `test_mem`, `test_exc` (110 checks), `test_workload` (16 checks),
+  `test_operands` (36 cases), `test_classify` (43 cases) and `make ios-sim-lib IOS_STUBS=1`
+  all pass. Not booted in a guest: the next Sequoia log should show far fewer anchor lines, the
+  `dyld shared cache: pinned` lines, a JIT extent near the region size with far fewer evictions,
+  and warm-boot plans anchored for the shared cache and apps.
+
+### Grouped accesses keep their group across SP adjustments and flag-only instructions (upstream #262)
+- Ported the `plan_groups` part of Leviidev/Henge#262 (`core/translate.c`): `CMP`/`CMN`/`TST`/`CCMP`/`CCMN` with Rd=31 (XZR) no longer end the group they sit in (they modify flags only, not SP), and 64-bit `ADD/SUB Xd, Xd, #imm` update `delta[rd]` when the offset stays within `GROUP_SPAN` instead of killing the group, so stack prologue/epilogue adjustments and their accesses stay one group. Priority is `HV_GROUPS=1`, which the app already defaults to (`ios/Henge/EngineTuning.swift`).
+- The PR's other half -- moving `emit_group_copies` into the cold section and its `Ool.cold` plumbing -- is not ported: this fork removed `emit_group_copies` in favour of `HV_OP_GROUP` and `nogroup_once` plain retranslation (`core/translate.c`, `core/dispatch.c`).
+- `tests/mem_programs.S`'s `PROGRAM groups` gains the PR's `cmp`, `tst`, `sub sp`, `str`/`add sp` sequence (run by `test_mem`, which sets `HV_GROUPS=1`). Verified on the build Mac: `build/test_mem` (12 programs x 4 modes + mmio, 0 failures, groups `fast path` 0 slow-path accesses), `build/test_jit` (12 programs x 2 seeds, 0 failures) and `build/test_mmu` (478 checks, 0 failures). Not booted in a guest.
+
 ### Translation-cache placement uses exact-size free lists instead of scanning the free map under the cache lock
 
 - The 2026-12-28 logs (`0.3.5 (101) 2bcb1036a582`, iPad16,3, 1.5 GB arena, 4.5M entries) turn over

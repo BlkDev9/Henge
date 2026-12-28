@@ -16,7 +16,9 @@
    The kernel anchor's rule generalizes: every mapping slides as one piece too. A block's anchor
    is the base of the contiguous mapped run it executes in, found by walking the page tables
    down from the block's page until the run ends (a hole, an unreadable page) or the dyld shared
-   cache header's magic shows (the shared cache's first page). The same build lays the same
+   cache header's magic shows (the shared cache's first page). A page whose access flag xnu
+   cleared is mapped and readable, not the run's end, so an aged mapping stays one run and the
+   header page can still be reached. The same build lays the same
    mappings out the same way every boot, so va - anchor is the same value for the same block
    every boot -- and for every process that maps the same binary, whatever slide each chose.
    Plans recorded under it replay at the other boot's (or process's) addresses, moved by the

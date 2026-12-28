@@ -158,17 +158,19 @@ static void walk_page_tables(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWa
            or invalidating a PTE, no TLBI) is walked again. */
         out->desc_pa = base + idx * 8;
         out->desc = desc;
-        if (!(desc & (1u << 10))) {
-            out->fsc = HV_FSC_ACCESS(level);
-            return;
-        }
         /* What permissions are worked out from, kept so that the walk cache can work them out
-           again: the descriptor's own AP and the tables' aggregates. */
+           again: the descriptor's own AP and the tables' aggregates. Filled even when the access
+           flag is clear: the page is mapped, and an anchor descent has to see it as readable. */
         out->ap = (uint8_t)((desc >> 6) & 3);
         out->ap_table = (uint8_t)ap_table;
         out->uxn = (uint8_t)(((desc >> 54) & 1) | uxn_table);
         out->pxn = (uint8_t)(((desc >> 53) & 1) | pxn_table);
         out->level = (uint8_t)level;
+        if (!(desc & (1u << 10))) {
+            walk_perms(cpu, out, el, acc);
+            out->fsc = HV_FSC_ACCESS(level);
+            return;
+        }
         walk_perms(cpu, out, el, acc);
         return;
     }

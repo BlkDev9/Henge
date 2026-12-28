@@ -272,7 +272,12 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
     for (int steps = 0; steps < cap; steps++) {
         HvWalk w;
         hv_mmu_walk(cpu, cur, HV_ACC_READ, 0, &w);
-        if (w.fsc || !w.r) { anchor = cur + pg; break; }   /* the run ends here: its first page */
+        /* A page whose access flag is clear is mapped and readable like any other: xnu clears it to
+           age a page, and taking that fault as the run's end split every aged mapping into one-page
+           anchors -- the 2026-12-28 Sequoia log filled all 2048 slots that way, none pinned, never
+           reaching the shared cache's dyld_v1 page. Only an unmapped or unreadable page ends it. */
+        int mapped = !w.fsc || (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_ACCESS(3));
+        if (!mapped || !w.r) { anchor = cur + pg; break; }   /* the run ends here: its first page */
         /* The walk reached a page an extent already covers: the run below connects to that
            extent's confirmed run, so its base is this run's too, and the extent grows over what
            was just walked. Without this every block past an extent's top would walk the whole

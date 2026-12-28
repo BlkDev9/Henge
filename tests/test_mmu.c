@@ -698,6 +698,21 @@ int main(void) {
         checks++;
         if (hv_map_anchor_lookup(&m, last + 0x1000, 1) != last)
             printf("  FAIL anchor: a mapping past the old 24-slot registry is not found\n"), failures++;
+        /* A page whose access flag xnu cleared is still part of the run: the descent steps over it,
+           and finds the dyld_v1 magic on an aged page too, so the shared cache is pinned. The
+           2026-12-28 Sequoia log filled all 2048 slots with one-page anchors and pinned none. */
+        const uint64_t shared = 0x0000003000000000ull;
+        memcpy(zva_ram, "dyld_v1", 7);
+        map(r, 14, 48, shared, 3, 0xA0000000ull | PAGE | AP(1), 0);
+        map(r, 14, 48, shared + (1ull << 14), 3, 0xB0000000ull | PAGE | AP(1), 0);
+        map(r, 14, 48, shared + 2 * (1ull << 14), 3, 0xB0004000ull | PAGE | AF | AP(1), 0);
+        uint64_t top_shared = shared + 2 * (1ull << 14);
+        checks++;
+        if (hv_anchor_for_block(&cpu, top_shared, 1) != shared)
+            printf("  FAIL anchor: an access-flag-clear page split the shared cache run\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, top_shared))
+            printf("  FAIL anchor: the shared cache header on an access-flag-clear page was not pinned\n"), failures++;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list

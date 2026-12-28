@@ -2990,7 +2990,31 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_COPY && (insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
-        if (kind == HV_INSN_COPY || kind == HV_INSN_PCREL || kind == HV_INSN_LOAD_LITERAL) {
+        if (kind == HV_INSN_COPY) {
+            /* Flag-only instructions where Rd=31 is XZR (CMP/CMN/TST/CCMP/CCMN) never modify SP. */
+            int flags_only_xzr = ((insn & 0x3f80001fu) == 0x3100001fu) || /* ADDS/SUBS imm XZR */
+                                 ((insn & 0x3f00001fu) == 0x2b00001fu) || /* ADDS/SUBS reg XZR */
+                                 ((insn & 0x7f80001fu) == 0x7200001fu) || /* ANDS imm XZR */
+                                 ((insn & 0x7f00001fu) == 0x6a00001fu) || /* ANDS/BICS reg XZR */
+                                 ((insn & 0x3fe00000u) == 0x3a400000u);   /* CCMP/CCMN */
+            if (flags_only_xzr) continue;
+            /* 64-bit ADD/SUB Xd, Xd, #imm (including SP prologue/epilogue adjustments): keep the group alive. */
+            if ((insn & 0xbf800000u) == 0x91000000u) {
+                int rd = insn & 31, rn = (insn >> 5) & 31;
+                if (rd == rn && cur[rd] >= 0) {
+                    int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
+                    if ((insn >> 30) & 1) imm = -imm;
+                    int64_t next_d = delta[rd] + imm;
+                    if (next_d >= -GROUP_SPAN && next_d <= GROUP_SPAN) {
+                        delta[rd] = next_d;
+                        continue;
+                    }
+                }
+            }
+            KILL(insn);
+            continue;
+        }
+        if (kind == HV_INSN_PCREL || kind == HV_INSN_LOAD_LITERAL) {
             KILL(insn);
             continue;
         }
