@@ -8,6 +8,7 @@ DECLARE_PROGRAM(loop);
 DECLARE_PROGRAM(condbr);
 DECLARE_PROGRAM(csel_ops);
 DECLARE_PROGRAM(bl_sub);
+DECLARE_PROGRAM(callloop);
 DECLARE_PROGRAM(simd_fp);
 DECLARE_PROGRAM(stolen);
 DECLARE_PROGRAM(pcrel);
@@ -472,6 +473,77 @@ static int test_cross_slide_replay(void) {
     free(stack);
     free(buf);
     printf("a plan replays at the addresses the next boot moved its block to: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* A plan replayed at a slid VA (a user mapping moved between boots) must write its return-table
+   entry in the slot of the address the return will carry in x30, not the one baked into the
+   emitter's words from the recording boot: otherwise every return of a slid replay misses the
+   table and goes through hv_ijc_resolve (the 2026-12-28 log's raw-return storm, nearly all of it
+   in the dyld shared cache). The program calls and returns; the copy is made from plans. */
+static int test_cross_slide_returns(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    uint8_t *stack = aligned_alloc(16384, 65536), *buf = aligned_alloc(16384, 65536);
+    if (!stack || !buf) return 1;
+    if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
+                           (void *)jit_programs_begin, 1) != 0 ||
+        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)buf, 65536, buf, 1) != 0 ||
+        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0) != 0) return 1;
+    static const TestProgram bp = TEST_PROGRAM(callloop);
+    size_t len = (size_t)((const char *)bp.end - (const char *)bp.start);
+    /* A copy at the same offset in a page (the slide is whole pages), chosen so the return address's
+       table slot moves. */
+    uintptr_t off = (uintptr_t)bp.start & 0x3fffull;
+    uint8_t *copy = NULL;
+    uint64_t slide = 0;
+    for (int k = 0; k < 4 && !copy; k++) {
+        uint8_t *c = buf + (size_t)k * 0x4000 + off;
+        uint64_t sl = (uint64_t)(uintptr_t)c - (uint64_t)(uintptr_t)bp.start;
+        if (c + len <= buf + 65536 && ((sl >> 2) & ((1u << HV_RET_BITS) - 1)) != 0) copy = c, slide = sl;
+    }
+    if (!copy) return 1;
+    memcpy(copy, bp.start, len);
+    m.chain = 1; /* so a return-table miss resolves through hv_ijc_resolve and counts as a raw fill */
+    TestProgram moved = {"callloop-slide", bp.native, copy, copy + len};
+    uint64_t anchor_a = (uint64_t)(uintptr_t)bp.start & ~0x3fffull;
+    uint64_t anchor_b = anchor_a + slide;
+    static HvCpu init, native, jit, again;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    int bad = hv_trans_cache_init(&m.trans_cache, 64, 1u << 20) != 0 || anchor_a == 0 || anchor_b == 0;
+    if (!bad) m.trans_cache.recording = 1;
+    m.text_anchor = anchor_a;
+    if (!bad) hv_trans_cache_set_anchor(&m.trans_cache, anchor_a);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 7, sp);
+    run_native(&bp, &init, &native, NULL);
+    if (!bad) bad = run_jit(&m, &bp, &init, &jit, NULL);
+    bad |= m.trans_cache.count == 0;
+    /* the next boot: the original's bytes gone, every block flushed, the anchor moved by the slide */
+    memset((void *)bp.start, 0, len);
+    hv_flush_blocks(&m);
+    m.text_anchor = anchor_b;
+    hv_trans_cache_set_anchor(&m.trans_cache, anchor_b);
+    m.stats_interval = 1000000;   /* count raw-return fills and replays; never long enough to print */
+    m.stats.cache_replays = 0;
+    HvStats before, after;
+    hv_stats_total(&m, &before);
+    memset(&again, 0, sizeof again);
+    if (!bad) bad = run_jit(&m, &moved, &init, &again, NULL);
+    /* x30 holds the guest return address, which the slide moved; the answer in x0 does not. */
+    if (!bad && again.x[0] != native.x[0]) bad = 1;
+    hv_stats_total(&m, &after);
+    m.stats_interval = 0;
+    uint64_t raw = after.ijc_light_raw - before.ijc_light_raw;
+    bad |= m.stats.cache_replays == 0;   /* the copy ran from plans of the boot before */
+    bad |= raw != 0;                     /* every return found its call's entry in the table */
+    if (bad) printf("  cross slide returns: plans %zu, replays %llu, raw fills %llu, slide %llx\n", m.trans_cache.count,
+                    (unsigned long long)m.stats.cache_replays, (unsigned long long)raw, (unsigned long long)slide);
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    free(buf);
+    printf("a slid replay's returns find their return-table entries: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -956,7 +1028,7 @@ int main(void) {
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
                  test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
                  test_evict_late_sweep_slices() + test_evict_return() + test_replayed_chain() +
-                 test_plain_pool() + test_cross_slide_replay();
+                 test_plain_pool() + test_cross_slide_replay() + test_cross_slide_returns();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

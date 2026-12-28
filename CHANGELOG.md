@@ -6,6 +6,60 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Replayed plans compute their return-table slot from the runtime return address
+
+- The 2026-12-28 log (`0.3.5 (101) 79bf5c5225ef`, session 2 with the warm translation cache)
+  showed `light branch-cache fills` of 2.1M/s at 211 s (raw-return 2.0M/s) and 12.45M/s at 6 s
+  (raw-return 12.29M/s), `light fills into: dead salt 2061K/s` and `user light fills: shared
+  region 1995K/s, elsewhere 16K/s`, with translation at 98-99% of time; the last good build
+  `4af7f0d`'s log had 499-822K/s fills and 177-461K/s raw-return.
+- `put_call` (`core/translate.c`) took the return-table slot from the emitter's `ret` (the
+  recording boot's VA) and baked `add x7, x28, #off, lsl #12` and the `str` offsets into the
+  words, while `put_return` computes the slot from guest x30 at run time. A plan replayed at a
+  slid user VA (user anchors now replay user plans across boots, and the dyld shared cache moves
+  every boot) wrote its entry to the recording VA's slot while every return looked in the
+  runtime VA's slot, so every call in replayed shared-cache code missed into `hv_ijc_resolve`.
+- `put_call` now loads the return address into x6 with `put_lit` (POD_PC, so it slides on
+  replay) and computes the slot with the same `ubfx`/`add` sequence as `put_return`, then stores
+  H and the tag; x15 is left free for BLR's target. `HV_TRANS_CACHE_VERSION` is 26
+  (`henge-trans-26`), so version 25 plans with the old baked offsets are not replayed.
+- `tests/test_jit.c` adds a cross-slide return case (`callloop` in `tests/jit_programs.S`): the
+  program is copied to a slid VA and run from plans recorded at the original VA, and must make
+  0 raw-return fills; with the old `put_call` it made 49 for 50 calls. `test_mmu` (478 checks),
+  `test_jit` (12 programs x 2 seeds), `test_mem`, `test_exc` (110 checks), `test_boot27` (45
+  checks), `test_trans_cache`, `test_jit_region`, `test_operands` (36 cases), `test_classify`
+  (43 cases) and `test_workload` (16 checks) all pass on the build Mac, and
+  `make ios-sim-lib IOS_STUBS=1` builds.
+- The missing wallpaper is not addressed here: session 2 had no VTDec traffic after init and
+  the decoder path is unchanged since `4af7f0d`; the next boot log will say whether it follows
+  the translation load.
+
+### Machine settings' Biometrics heading wears this device's Touch ID or Face ID symbol
+
+- The Biometrics heading in machine settings always used `lock.open`; it now uses the
+  device's biometry symbol (`touchid` or `faceid`), matching the session overlay's unlock
+  button. The biometry lookup moved to `Device` (`ios/Henge/Hardware.swift`) and is shared
+  by `ios/Henge/SessionView.swift` and `ios/Henge/MacSettingsView.swift`.
+
+### Phone-width pages settle from their own width up, so descriptions keep their lines
+
+- `PageArrive` enlarged the page's frame by the scale as it settled from 0.9 to 1, which
+  kept wide (iPad) pages filling the slot, but in a phone-width slot it laid the content out
+  10% wider than the phone and changed that width on every animated frame: descriptions
+  re-wrapped line by line through the bring-up. The frame inflation now applies only when the
+  slot is wider than the 680-point page column (`ios/Henge/HengeApp.swift`); a narrower slot
+  keeps its layout width, starting at 0.9 of the phone's width and growing to it without
+  moving a line.
+
+### Biometrics' password note waits for Confirm, which acknowledges with a checkmark
+
+- The Biometrics card's "Saved" note followed the password field's text, so it switched as
+  soon as a character was typed, before anything was stored. The card now keeps the stored
+  password apart from the draft in the field (`savedPassword` in
+  `ios/Henge/MacSettingsView.swift`), and only Confirm — renamed from Save Password, and
+  still answered by the keyboard's Done — writes the Keychain and updates the note. A
+  checkmark shows beside Confirm for a moment after it saves or clears the password.
+
 ### A full anchor registry no longer makes every user translation scan it, and pays no further descent
 - The 2026-12-28 log (`0.3.5 (101) f7b355d96e0f`, macOS 15) has exactly 2048 `user mapping
   anchored at` lines, all by 86 s into the session and every one a span under 1 MB (none says

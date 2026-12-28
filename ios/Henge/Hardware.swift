@@ -1,11 +1,23 @@
 import SwiftUI
 import UIKit
 import GameController
+import LocalAuthentication
 
 /// What this device is, for what the app says and suggests.
 enum Device {
     static let isPad = UIDevice.current.userInterfaceIdiom == .pad
     static let name = isPad ? "iPad" : "iPhone"
+
+    /// This device's biometry kind, read once: the biometrics icon and wording follow the
+    /// face or fingerprint sensor the device actually has, not one fixed choice.
+    static let biometry: LABiometryType = {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType
+    }()
+    static var biometrySymbol: String { biometry == .touchID ? "touchid" : "faceid" }
+    static var biometryName: String { biometry == .touchID ? "Touch ID" : "Face ID" }
 
     /// The host screen's own corner radius: what the window is clipped by at the display's
     /// edge, and what the start's zoom ends on so the picture's corner lands exactly on the

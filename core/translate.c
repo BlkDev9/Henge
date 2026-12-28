@@ -1059,32 +1059,41 @@ static int go_on(Emit *e, uint64_t pc) {
    to go through memory from each to the next. One table per block-flags value, so what H
    assumes about the CPU's state still holds; tags are VA ^ ret_salt, which changes whenever
    what is in the table may have gone out of date (see ret_new in mmu.c). Host x6, x7 and x15
-   are free at a call and a return, and x30 is about to be set.
+   are free at a call and a return, and x30 is about to be set. The slot is taken from the
+   return address in the register, as put_return does, not from the ret the emitter was given:
+   a plan replayed at a slid VA (a user mapping moved between boots) has the runtime address
+   in the register while the emitter's ret is the recording boot's.
 
        bl   L
     H: (exit to the block after the call)
-    L: add  x7, x28, #entry, lsl #12
-       str  x30, [x7, #entry & 0xfff + 8]
-       ldr  x30, =return address
+    L: ldr  x6, =return address
+       ubfx x7, x6, #2, #bits
+       add  x7, x28, x7, lsl #4
+       add  x7, x7, #tab, lsl #12
+       str  x30, [x7, #8]
+       mov  x30, x6
        ldr  x6, [x28, #salt]
        eor  x6, x6, x30
-       str  x6, [x7, #entry & 0xfff]                                    */
+       str  x6, [x7, #0]                                                */
 static int use_ras(const Emit *e) {
     return !hv_knob[HV_K_NO_RAS] && !e->no_ijc; /* HV_NO_RAS: every return through the indirect-branch cache */
 }
 
 static void put_call(Emit *e, uint64_t ret) {
-    uint32_t off = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES + (((uint32_t)ret >> 2) & ((1u << HV_RET_BITS) - 1)) * 16;
+    uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
     uint32_t to_l = e->n;
     put(e, 0x94000000u); /* bl L */
     put_branch_exit(e, ret, 1);
     patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
-    put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);                /* add x7, x28, #off, lsl #12 */
-    put(e, STR_X(30, 7, (off & 0xfff) + 8));
-    put_lit(e, 30, ret);
+    put_lit(e, 6, ret);                                                   /* x6 = guest return address */
+    put(e, UBFM_X(7, 6, 2, 2 + HV_RET_BITS - 1));                         /* ubfx x7, x6, #2, #bits */
+    put(e, ADD_LSL(7, 28, 7, 4));
+    put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);                 /* add x7, x7, #tab, lsl #12 */
+    put(e, STR_X(30, 7, 8));
+    put(e, MOV_X(30, 6));
     put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
     put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                          /* eor x6, x6, x30 */
-    put(e, STR_X(6, 7, off & 0xfff));
+    put(e, STR_X(6, 7, 0));
 }
 
 /* The other half: a return. A miss goes through the shared indirect-branch thunk in its raw-VA mode:

@@ -633,11 +633,12 @@ struct RootView: View {
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
     /// spring the Home page arrives with, and comes up from 0.9 while it does. The scale is
-    /// anchored at the top-left and the page's frame is made larger by the same scale, so
-    /// the scaled page draws out of its bounds and still renders the whole slot: nothing
-    /// at the bottom of the screen is left bare until the settle finishes. Both are worked
-    /// out from one progress (`PageArrive`), so the rendered page is the slot's size at
-    /// every frame. The spring carries no bounce (`DeskMotion.arrive`): a bouncy one
+    /// anchored at the top-left and, on a slot wider than the 680-point page column, the
+    /// page's frame is made larger by the same scale, so the scaled page draws out of its
+    /// bounds and still renders the whole slot: nothing at the bottom of the screen is left
+    /// bare until the settle finishes. A phone-width slot keeps the frame at its own width
+    /// and starts 10% small, so descriptions keep one line wrap through the settle
+    /// (`PageArrive`). The spring carries no bounce (`DeskMotion.arrive`): a bouncy one
     /// carried the scale a few points past the page's own bounds, and the lower part of
     /// the incoming view was cut off by the window's edge for a moment.
     ///
@@ -664,14 +665,13 @@ struct RootView: View {
                 let size = geo.size
                 content
                     // The page fills its slot before the fade, so the layer always has the
-                    // whole page's bounds. Its settle (0.9 up to 1, anchored top-left) is
-                    // worked out with its frame made larger by the same scale — drawn out
-                    // of its bounds — so the scaled page always renders the whole slot:
-                    // a 0.9 page over a 100% frame left the bottom of the screen empty
-                    // until the settle finished. Both are one `Animatable` progress, so
-                    // the rendered size is the slot's at every frame of the spring. The
-                    // settle follows `pageOn`, not the pill's choice: the page arriving
-                    // is the one the screen has taken, once the one leaving has gone.
+                    // whole page's bounds. Its settle (0.9 up to 1, anchored top-left) keeps
+                    // a wide slot filled by enlarging the frame with the scale, while a
+                    // phone-width slot keeps its layout width and starts 10% small, so its
+                    // descriptions do not re-wrap mid-settle (`PageArrive`). Both are one
+                    // `Animatable` progress. The settle follows `pageOn`, not the pill's
+                    // choice: the page arriving is the one the screen has taken, once the
+                    // one leaving has gone.
                     .modifier(PageArrive(t: pageOn == t ? 1 : 0, size: size))
             }
         }
@@ -979,11 +979,14 @@ struct RootView: View {
 }
 
 /// A page's settle as one animatable progress `t` — 0 at rest for a tab not on (the page
-/// drawn 0.9, out of bounds by its frame, so the slot is still filled edge to edge), 1 on
-/// the tab on (full size) — so the frame and the scale are worked out together and the
-/// rendered page is always the slot's size: the bottom of the screen keeps its content
-/// through the whole settle instead of baring a strip of the page's own colour until the
-/// spring completes.
+/// drawn 0.9), 1 on the tab on (full size). In a slot wider than the page's 680-point
+/// column (`.deskColumn()`, an iPad) the frame is made larger by the scale so the scaled
+/// page still renders the whole slot edge to edge, and the column keeps one width
+/// throughout. A narrower slot (an iPhone upright) keeps the frame at the slot's own width
+/// instead: dividing it by the scale laid the content out wider than the phone at the start
+/// and changed its width on every frame, so descriptions wrapped to different lines through
+/// the settle. There the page starts at 0.9 of the phone's width and grows to it, its layout
+/// width fixed so no line moves.
 /// Not private: the session's Details page arrives the same way (`SessionView`'s overlay).
 struct PageArrive: ViewModifier, Animatable {
     var t: Double
@@ -997,8 +1000,11 @@ struct PageArrive: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         let scale = 0.9 + 0.1 * CGFloat(t)
+        let fillsSlot = size.width > 680
+        let frameWidth = fillsSlot ? size.width / scale : size.width
+        let frameHeight = fillsSlot ? size.height / scale : size.height
         return content
-            .frame(width: size.width / scale, height: size.height / scale,
+            .frame(width: frameWidth, height: frameHeight,
                    alignment: .topLeading)
             .scaleEffect(scale, anchor: .topLeading)
             .frame(width: size.width, height: size.height, alignment: .topLeading)

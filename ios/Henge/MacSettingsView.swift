@@ -16,6 +16,12 @@ struct MacSettingsView: View {
     @AppStorage("henge.cpus") private var cpus = 3
     @AppStorage("henge.biometricUnlock") private var biometricUnlock = false
     @State private var guestPassword = ""
+    /// The password actually stored in this device's Keychain: read when the page appears
+    /// and updated only by Confirm, so typing a character does not change the saved note.
+    @State private var savedPassword = ""
+    /// The Confirm tap's checkmark, shown briefly after the password is stored or removed.
+    @State private var confirmShown = false
+    @State private var confirmTask: Task<Void, Never>?
     /// The identity the Mac's machine identifier makes, for the SMBIOS fields to show where the user
     /// has not changed one: read from the engine when the screen appears.
     @State private var generated = MachineIdentity.Generated(serial: "", boardSerial: "", modelNumber: "", uuid: "", mac: "")
@@ -59,7 +65,9 @@ struct MacSettingsView: View {
             titlePinned = (info["mac-settings"]?.offset ?? 0) >= Desk.titleCollapse * Desk.titlePinFraction
         }
         .onAppear {
-            guestPassword = GuestPassword.load(for: mac.id) ?? ""
+            let stored = GuestPassword.load(for: mac.id) ?? ""
+            guestPassword = stored
+            savedPassword = stored
             generated = MachineIdentity.generated(mac)
         }
         .task {
@@ -71,7 +79,10 @@ struct MacSettingsView: View {
         }
         .onChange(of: mac.model) { _ in generated = MachineIdentity.generated(mac) }
         .onChange(of: mac.reportHostIdentity) { _ in generated = MachineIdentity.generated(mac) }
-        .onDisappear(perform: save)
+        .onDisappear {
+            confirmTask?.cancel()
+            save()
+        }
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
             case .success: machines.lastExport = nil
@@ -266,12 +277,12 @@ struct MacSettingsView: View {
 
     /// The Biometrics card: the Mac's password, for the biometric unlock at its login screen.
     /// The password lives in this device's Keychain (GuestPassword), never in UserDefaults;
-    /// the toggle only remembers that the feature is on. Saved with the Save button under
-    /// the field (or submit, Done) — the note says so, since a field edited and left
-    /// without saving keeps the old one.
+    /// the toggle only remembers that the feature is on. Saved with Confirm under the field
+    /// (or submit, Done) — the note follows the stored password, so it changes only when
+    /// confirmed, never as the field is typed in.
     private var unlockSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Biometrics", symbol: "lock.open")
+            DeskHeading("Biometrics", symbol: Device.biometrySymbol)
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: $biometricUnlock) {
                     Text("Unlock with Face ID or Touch ID").font(.system(size: 16))
@@ -286,18 +297,42 @@ struct MacSettingsView: View {
                     // password is Henge's own Keychain item, not an iCloud Keychain login,
                     // so keep Password AutoFill (and its strong-password fill) out of it.
                     .textContentType(.oneTimeCode)
-                    .onSubmit { GuestPassword.save(guestPassword, for: mac.id) }
+                    .onSubmit { confirmPassword() }
                 // The confirm below the field itself: a tap stores what is typed now, so
-                // saving does not rest on the keyboard's Done alone.
-                Button("Save Password") { GuestPassword.save(guestPassword, for: mac.id) }
-                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
-                Text(guestPassword.isEmpty
-                     ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Save Password to store it; clear the field and tap Save Password to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
+                // saving does not rest on the keyboard's Done alone. The checkmark beside
+                // it acknowledges the save for a moment.
+                HStack(spacing: 8) {
+                    Button("Confirm") { confirmPassword() }
+                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
+                    if confirmShown {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Desk.good)
+                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                            .accessibilityLabel("Saved")
+                    }
+                }
+                Text(savedPassword.isEmpty
+                     ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Confirm to store it; clear the field and tap Confirm to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
                      : "Saved. It is typed when the Mac shows its login screen, after Face ID or Touch ID. It is also typed when the Mac locks later, which unlocks it the same way.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }
             .padding(17)
             .deskCard()
+        }
+    }
+
+    /// Stores what the field holds in the Keychain (or removes it when empty), updates the
+    /// section's saved state, and shows the checkmark for a moment so the tap is answered.
+    private func confirmPassword() {
+        GuestPassword.save(guestPassword, for: mac.id)
+        savedPassword = guestPassword
+        confirmTask?.cancel()
+        withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmShown = true }
+        confirmTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : DeskMotion.panel) { confirmShown = false }
         }
     }
 

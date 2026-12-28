@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 25u
+#define HV_TRANS_CACHE_VERSION 26u
 /* A site whose slot field is this is not a chainable exit: it is a page unit's direct branch (HV_UNIT),
    linking one block of a page unit to another by a plain B; placement's unit linker patches its word,
    and its cold fallback (which the emitted words carry) exits to the target if the link is never made.
@@ -116,10 +116,14 @@
    and 32-byte exits would be read at the wrong offsets). Version 25 follows a site's slot
    field carrying HV_TC_SITE_UNIT for a page unit's direct branch (its word is a B to a cold
    fallback, not a chainable exit's stub), so a unit plan replays its links instead of taking
-   the marker for slot 0. hv_translate_emitter_stamp
+   the marker for slot 0. Version 26 follows put_call taking its return-table slot from the
+   guest return address in a register instead of baking the recording boot's VA into the
+   words: a version 25 plan replayed at a slid user VA keeps writing its return entry to the
+   old slot while put_return looks in the new one, and every return misses.
+   hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
    the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-25"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-26"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
