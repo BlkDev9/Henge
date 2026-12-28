@@ -6,6 +6,34 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Anchor descents step over lazily unpresent pages inside the shared region, so the dyld shared cache is pinned
+- The 2026-12-28 Sequoia log after `92a4330` (build `0.3.5 (101) 92a4330cbbd0`, iPad16,3, macOS 15 guest
+  Mac14,2, 2 GB RAM, 768 MB JIT, `HV_PIN_MB=512`) still has `anchors=2048` and `pinned=0`: 793 of the
+  2048 extents are shared-region pages and 1994 are one page long (46 two pages, 4 three, 2 four, 1 five,
+  1 seven). The pinned tier therefore holds only the kernel's 74 MB of its 512 MB while the 256 MB ring
+  is full and churns (`jit 330.0 used/768.0 region`, 965 evictions, 9.6 s total, 21.9 M blocks dropped in
+  191 s; shared-region light fills are 95% of user fills). Sequoia maps the shared cache's pages lazily,
+  so the pages between a block and the cache's `dyld_v1` header are usually unpresent and the descent
+  ended at the first hole, one page below each block; the shared cache's header page was only reached
+  when the pages happened to be present.
+- `core/anchor.c`: inside the macOS shared-region window (`0x180000000` to `0x280000000`, the range
+  `mmu.c` already counts as the shared region), `anchor_discover` now steps down one page at a time over
+  unpresent pages (and over present superpages, so the header page inside one is not skipped) instead of
+  ending the run at the first hole. A present leaf is recognised from any walk result (including a
+  permission fault, whose `w.pa` is known), its first bytes are read for `dyld_v1`, and the resulting
+  extent from the header page is pinned as before. A descent that reaches the bottom of the window
+  without finding the header records the whole window as unanchored, as it does for any run it cannot
+  anchor. The old contiguous descent is unchanged for every VA outside the shared region. `core/anchor.h`,
+  `docs/trans-cache.md` and `docs/architecture.md` say so.
+- `tests/test_mmu.c`: a shared-region run with the header page carrying `dyld_v1` and its access flag
+  clear, an unpresent page and a present page unreadable at EL0 between it and the block, checks that
+  the descent crosses them to the header, pins the extent, and grows it for a block above. Verified on
+  the build Mac: `test_mmu` (484 checks), `test_jit` (12 programs x 2 seeds, 360 blocks), `test_boot27`
+  (45 checks), `test_trans_cache`, `test_mem`, `test_exc` (110 checks), `test_workload` (16 checks),
+  `test_operands` (36 cases), `test_classify` (43 cases) and `make ios-sim-lib IOS_STUBS=1` all pass.
+  Not booted in a guest: the next Sequoia log should show a `dyld shared cache: pinned` line with the
+  shared cache in the pinned tier and far fewer ring evictions.
+
 ### Anchor descents cross pages whose access flag was cleared, so the shared cache is pinned and the registry holds real mappings
 - The 2026-12-28 Sequoia log (build `0.3.5 (101) 646b4a08c8e7`, iPad16,3, macOS 15 guest Mac14,2,
   2 GB RAM, 3 vCPUs, 768 MB JIT, `HV_PIN_MB=512`) has all 2048 `user mapping anchored at` lines
@@ -293,8 +321,9 @@ Every change keeps its original author in the git history.
 - The session's layout, pointer normalisation, typing loupe, preview captures and external
   presentation follow `displayAspect` / `displayPixels` rather than the boot-time
   `mac.aspect`; a portrait-shaped display fills the upright window like the landscape one
-  (floating controls, the Touch Bar over the lower edge, the typing loupe active), and
-  `MacPreview.save`/`saveNow` take the live aspect.
+  (the floating controls at the top, the typing loupe active), the Touch Bar shelf shows in
+  landscape only (`ios/Henge/SessionView.swift`), and `MacPreview.save`/`saveNow` take the
+  live aspect.
   `tests/test_pvg_mapper.c` checks the unplug (cleared mode count, event 8), the delayed
   turned mode list, physical size, configuration epoch, sequence number, mode-change
   event, asking again for the same orientation and turning back. Not verified in a

@@ -18,9 +18,12 @@
    down from the block's page until the run ends (a hole, an unreadable page) or the dyld shared
    cache header's magic shows (the shared cache's first page). A page whose access flag xnu
    cleared is mapped and readable, not the run's end, so an aged mapping stays one run and the
-   header page can still be reached. The same build lays the same
-   mappings out the same way every boot, so va - anchor is the same value for the same block
-   every boot -- and for every process that maps the same binary, whatever slide each chose.
+   header page can still be reached. In the macOS shared region, whose cache pages fault in
+   lazily, an unpresent page is stepped over too: the descent walks down through the holes to the
+   dyld_v1 header (or the window's bottom) instead of ending a run at the first hole. The same
+   build lays the same mappings out the same way every boot, so va - anchor is the same value
+   for the same block every boot -- and for every process that maps the same binary, whatever
+   slide each chose.
    Plans recorded under it replay at the other boot's (or process's) addresses, moved by the
    difference of the two bases, exactly as the kernel's plans are.
 

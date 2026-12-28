@@ -151,7 +151,11 @@ page until the run ends (a hole -- an image's PAGEZERO -- or an unreadable page)
 cache header's magic shows. A page whose access flag was cleared (xnu ages pages that way) is still
 part of the run: the descent accepts an access-flag fault as a mapped readable page, so an aged
 mapping does not split into one-page anchors and the shared cache's `dyld_v1` page is reached (and
-pinned) even with its access flag clear. The same build lays the same mappings out the same way every boot, so the
+pinned) even with its access flag clear. Inside the macOS shared region (`0x180000000` to
+`0x280000000`, where the dyld shared cache is mapped) the cache's pages fault in lazily: a page
+whose entry is not present yet is skipped as a hole, not taken as the mapping's end, so the
+descent reaches the `dyld_v1` header page from any block in the cache and publishes one pinned
+extent for it. The same build lays the same mappings out the same way every boot, so the
 invariant holds for them as it does for the kernel's, and it holds across processes too: two processes
 map the same binary at different slides, and both compute the same `VA less the base`. Discovery runs
 once per run per boot, on the translating CPU's thread (one `user mapping anchored at` line per

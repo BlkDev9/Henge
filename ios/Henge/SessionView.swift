@@ -333,13 +333,10 @@ struct SessionView: View {
                 // popup watches the relay itself, so a new strip redraws only it. It
                 // stands over the loupe, and the loupe gives way to its place
                 // (`loupeRoom`): the strip is what says the screen's word while it is up,
-                // the loupe what shows the screen's picture. With the controls on it
-                // clears them: over the Mac's display upright (the tool row and the
-                // trackpad sit below the screen), and above the floating pill, which sits
-                // at a landscape window's bottom.
-                if touchBarOn && pastLoginScreen && (typing || !controlsHidden) {
-                    touchBarShelf(full: full, screen: layout.screen, landscape: landscape,
-                                  fills: layout.fillsPhone, insets: insets)
+                // the loupe what shows the screen's picture. Landscape only: upright the
+                // Touch Bar is hidden.
+                if touchBarOn && pastLoginScreen && landscape && (typing || !controlsHidden) {
+                    touchBarShelf(full: full, insets: insets)
                 }
                 // The stopped card brings its own spring: the session's shared one used to
                 // animate every element the stop changed with it, and the screen's frame
@@ -1505,34 +1502,16 @@ struct SessionView: View {
         .accessibilityLabel(label)
     }
 
-    /// The Touch Bar's shelf for a window. Its popup's bottom edge stands a clearance above
-    /// the window's bottom: the keyboard plus `gap` while typing, a `side` margin in the
-    /// landscape overlay (the Mac's picture runs behind it to the edge there), and upright
-    /// above the Mac's display — the tool row and the trackpad sit below the screen, so the
-    /// shelf stands over its top edge and overlaps neither. Its own rise, from the bottom
-    /// edge it stands at, carries the bar itself (the popup's own travel, `touchBarRise`) on
-    /// the controls' bring-up curve, so the touchbar slides up with the row instead of
-    /// riding a full-window container the move transition shifted offscreen.
-    private func touchBarShelf(full: CGSize, screen: CGRect, landscape: Bool, fills: Bool, insets: EdgeInsets) -> some View {
+    /// The Touch Bar's shelf for a window. It shows in landscape only, its popup's bottom
+    /// edge at a `side` margin from the window's bottom, and a clearance above the keyboard
+    /// (`gap`) while typing. Its own rise, from the bottom edge it stands at, carries the bar
+    /// itself (the popup's own travel, `touchBarRise`) on the controls' bring-up curve, so the
+    /// touchbar slides up with the row instead of riding a full-window container the move
+    /// transition shifted offscreen.
+    private func touchBarShelf(full: CGSize, insets: EdgeInsets) -> some View {
         let strip = touchBar.strip ?? touchBar.lastStrip
         let height = TouchBarShelf.height(full: full, strip: strip)
-        let bottom: CGFloat
-        if typing {
-            bottom = insets.bottom + TouchBarShelf.gap
-        } else if landscape {
-            bottom = TouchBarShelf.side
-        } else if zoomed {
-            // Magnified upright the display fills the window, so there is no room above
-            // it: the shelf stands over the floating pill at the window's bottom instead
-            // (the pill's 50 points, 9 from the safe bottom, and the 8-point gap).
-            bottom = insets.bottom + 67
-        } else if fills {
-            // A portrait-shaped display turned with the host also fills the upright
-            // window: the shelf floats over its lower edge as it does on its side.
-            bottom = TouchBarShelf.side
-        } else {
-            bottom = full.height - screen.minY + 10
-        }
+        let bottom = typing ? insets.bottom + TouchBarShelf.gap : TouchBarShelf.side
         // No fade under the rise: the bar slides in and out as one piece with its
         // popup, and only Reduce Motion falls back to a plain fade.
         let rise: AnyTransition = reduceMotion
@@ -1583,9 +1562,9 @@ struct SessionView: View {
         // Settings › Appearance's Liquid Glass: on, the pill takes the system's glass
         // (`glassEffect`, iOS 26) in place of the thin material behind it.
         .deskGlass(in: Capsule(), liquid: liquidGlass)
-        // Where the pill sits: beside the Mac when there is room, at the top while
-        // landscape, and at the bottom upright.
-        let y = layout.barY ?? (landscape ? top + 25 : layout.touch.height - layout.insets.bottom - 34)
+        // Where the pill sits: beside the Mac when there is room, and at the top in both
+        // landscape and portrait.
+        let y = layout.barY ?? top + 25
         let gone = controlsHidden || typing
         if landscape {
             // The hide is the bring-up run backwards: the pill climbs back up out of the
@@ -1607,7 +1586,7 @@ struct SessionView: View {
             if !controlsHidden && !typing {
                 pill
                     .position(x: layout.touch.midX, y: y)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top))
             }
         }
         if zoomed { zoomMap(layout) }
@@ -1684,9 +1663,11 @@ struct SessionView: View {
     /// is laid out again as the bar arrives and the loupe moves up with it.
     private func loupeRoom(_ layout: Layout) -> CGRect {
         let relay = touchBar
+        let landscape = layout.touch.width > layout.touch.height
         // The popup's place held while the loupe fades out with the keyboard (`loupeShown`),
-        // so its last frames do not drop the popup's height in one step.
-        let bar = (typing || loupeShown) && touchBarOn && relay.ready
+        // so its last frames do not drop the popup's height in one step. The Touch Bar's
+        // shelf is hidden upright, so it only takes room in landscape.
+        let bar = landscape && (typing || loupeShown) && touchBarOn && relay.ready
             ? TouchBarShelf.height(full: layout.touch.size, strip: relay.strip ?? relay.lastStrip) + TouchBarShelf.gap + 8 : 0
         return CGRect(x: 0, y: layout.insets.top, width: layout.touch.width,
                       height: max(layout.touch.height - layout.insets.top - layout.insets.bottom - bar, 120))

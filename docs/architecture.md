@@ -75,7 +75,8 @@ The JIT region has two parts (`HV_PIN_MB`). Its tail is the pinned tier: code
 placed there is never evicted, and the ring's segment turn-over only walks the
 front. The kernel's high-address EL1 text (the kernel and its kexts) and the
 dyld shared cache's read-only mapping (an anchored run whose first page carries
-`dyld_v1`) are placed there (`hv_translate_block_pins`), with their own
+`dyld_v1`; in the shared region the descent steps over lazily unpresent cache
+pages to reach that header) are placed there (`hv_translate_block_pins`), with their own
 per-thread chunk and trampoline; a pinned block's exit refuses a direct chain
 into a ring block (the ring's turn-over would leave its B over rewritten code),
 so it either chains within the pinned tier or keeps its slot and stub. A full

@@ -713,6 +713,31 @@ int main(void) {
         checks++;
         if (!hv_anchor_pinned(&m, top_shared))
             printf("  FAIL anchor: the shared cache header on an access-flag-clear page was not pinned\n"), failures++;
+        /* The dyld shared cache's pages fault in lazily on Sequoia: the tables between a block's
+           page and the dyld_v1 header are holes, so the descent steps over them inside the
+           shared region and pins the header's extent -- the 2026-12-28 log's shared anchors
+           were all one page and none pinned. */
+        const uint64_t sh_base = 0x180008000ull;   /* two pages above the shared window's bottom */
+        const uint64_t sh_perm = sh_base + 2 * (1ull << 14); /* present, but not readable at EL0 */
+        const uint64_t sh_top = sh_base + 3 * (1ull << 14);
+        map(r, 14, 48, sh_base, 3, 0xA0000000ull | PAGE | AP(1), 0); /* AF clear, carries dyld_v1 */
+        map(r, 14, 48, sh_perm, 3, 0xB0000000ull | PAGE | AF | AP(2), 0);
+        map(r, 14, 48, sh_top, 3, 0xB0004000ull | PAGE | AF | AP(1), 0);
+        checks++;
+        if (hv_anchor_for_block(&cpu, sh_top, 1) != sh_base)
+            printf("  FAIL anchor: the descent did not cross lazy pages to the shared cache header\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, sh_top))
+            printf("  FAIL anchor: the lazily mapped shared cache extent was not pinned\n"), failures++;
+        /* A block above the extent walks through the holes to it and grows it. */
+        const uint64_t sh_above = sh_base + 5 * (1ull << 14);
+        map(r, 14, 48, sh_above, 3, 0xB0008000ull | PAGE | AF | AP(1), 0);
+        checks++;
+        if (hv_anchor_for_block(&cpu, sh_above, 1) != sh_base)
+            printf("  FAIL anchor: a block above the shared cache extent lost its base\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, sh_above) || hv_map_anchor_lookup(&m, sh_above + 0x1000, 1) != sh_base)
+            printf("  FAIL anchor: the shared cache extent did not grow and stay pinned\n"), failures++;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list

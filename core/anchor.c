@@ -252,6 +252,14 @@ static void nearest_anchor_below(HvMachine *m, uint64_t below, uint64_t *base, u
     if (idx) *idx = bi;
 }
 
+/* The macOS shared region's window: the dyld shared cache is mapped somewhere inside it, its
+   header page ("dyld_v1") at the bottom. Sequoia faults the cache's pages in lazily, so the
+   page tables between a block's page and that header are mostly unpresent and a contiguous
+   descent ends at the first hole; inside this window the descent steps over holes down to the
+   magic instead. mmu.c counts light fills in the same range. */
+#define ANCHOR_SHARED_BASE 0x180000000ull
+#define ANCHOR_SHARED_SIZE 0x100000000ull
+
 /* Walk down from the block's page to the run's base, at the mappings' own granularity: a block
    descriptor's size (8 MB and up where the guest maps them) is stepped over whole. The base is
    the first page of the contiguous mapped, readable run -- or the page whose first bytes are the
@@ -264,12 +272,15 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
     uint64_t cur = page, low = page;
     uint64_t anchor = 0;
     int pinned = 0, merged = 0;
+    int shared_region = page - ANCHOR_SHARED_BASE < ANCHOR_SHARED_SIZE;
+    int shared_done = 0;
     int cap = walk_steps();
     uint64_t known_base = 0, known_span = 0;
     uint8_t known_pinned = 0;
     uint32_t known_idx = 0;
     nearest_anchor_below(m, page, &known_base, &known_span, &known_pinned, &known_idx);
     for (int steps = 0; steps < cap; steps++) {
+        if (shared_region && cur < ANCHOR_SHARED_BASE) { shared_done = 1; break; }
         HvWalk w;
         hv_mmu_walk(cpu, cur, HV_ACC_READ, 0, &w);
         /* A page whose access flag is clear is mapped and readable like any other: xnu clears it to
@@ -277,7 +288,10 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
            anchors -- the 2026-12-28 Sequoia log filled all 2048 slots that way, none pinned, never
            reaching the shared cache's dyld_v1 page. Only an unmapped or unreadable page ends it. */
         int mapped = !w.fsc || (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_ACCESS(3));
-        if (!mapped || !w.r) { anchor = cur + pg; break; }   /* the run ends here: its first page */
+        /* A leaf was found (the page is mapped), even if only to fault on permissions or its
+           access flag: its physical page is known and its bytes can be read. */
+        int present = !w.fsc || (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_PERMISSION(3));
+        if (!shared_region && (!mapped || !w.r)) { anchor = cur + pg; break; } /* the run ends here: its first page */
         /* The walk reached a page an extent already covers: the run below connects to that
            extent's confirmed run, so its base is this run's too, and the extent grows over what
            was just walked. Without this every block past an extent's top would walk the whole
@@ -290,9 +304,15 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
         }
         if (known_span && cur < known_base)
             nearest_anchor_below(m, cur, &known_base, &known_span, &known_pinned, &known_idx);
-        const uint8_t *p = hv_phys_ptr(m, w.pa & ~pgmask, 8);
-        if (p && !memcmp(p, "dyld_v1", 7)) { anchor = cur; pinned = 1; break; }
-        uint64_t bs = w.block_size >= pg && !(w.block_size & (w.block_size - 1)) ? w.block_size : pg;
+        if (present) {
+            const uint8_t *p = hv_phys_ptr(m, w.pa & ~pgmask, 8);
+            if (p && !memcmp(p, "dyld_v1", 7)) { anchor = cur; pinned = 1; break; }
+        }
+        /* In the shared region a page that is not present yet is only waiting to be faulted in,
+           not the end of the mapping: step one page at a time through the holes (a present
+           superpage could hold the header page partway in). Everywhere else a hole ends the run
+           and a superpage is skipped whole. */
+        uint64_t bs = !shared_region && w.block_size >= pg && !(w.block_size & (w.block_size - 1)) ? w.block_size : pg;
         uint64_t base = cur & ~(bs - 1);
         if (base < pg) break;                              /* reached VA 0: no base below */
         low = base - pg;
@@ -300,8 +320,12 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
     }
     if (!anchor) {
         /* The walk ran out of steps (or reached VA 0) without an end: no anchor for this run,
-           and remember the range so the next block here does not walk it again. */
-        publish_noanchor(m, low, page + pg);
+           and remember the range so the next block here does not walk it again. A descent
+           through the whole shared-region window that found no header marks the window. */
+        if (shared_region && shared_done)
+            publish_noanchor(m, ANCHOR_SHARED_BASE, ANCHOR_SHARED_BASE + ANCHOR_SHARED_SIZE);
+        else
+            publish_noanchor(m, low, page + pg);
         anchor_cache_put(m, page, 0, 0, 0);
         return 0;
     }
