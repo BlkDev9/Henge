@@ -571,7 +571,6 @@ int main(void) {
         uint64_t sa = cpu.ret_salt[0], ca = cpu.asid_cid[0x31];
         checks++;
         if (ca == 0 || (sa >> 48) != ca) printf("  FAIL return salt: not tied to the ASID's id\n"), failures++;
-        uint64_t kg = (sa >> 32) & 0xffff;
         uint64_t ks = cpu.ret_salt[1];
         cpu.ttbr0_el1 = rb | 0x32ull << 48;
         hv_ijc_switch(&cpu);
@@ -613,14 +612,41 @@ int main(void) {
         checks += 2;
         if ((sr2 >> 48) != (sr >> 48) || ((sr2 >> 32) & 0xffff) != (((sr >> 32) & 0xffff) + 1))
             printf("  FAIL return salt: a 64-page range did not bump the generation exactly once\n"), failures++;
-        hv_ijc_drop_va(&cpu, 0x200000010ull, -1); /* every address space */
+        hv_ijc_drop_va(&cpu, 0x200000010ull, -1); /* every address space: one global generation */
         uint64_t sg2 = cpu.ret_salt[0];
         checks += 2;
-        if ((sg2 >> 48) != (sa >> 48) || ((sg2 >> 32) & 0xffff) == kg)
-            printf("  FAIL return salt: an all-address-space page flush did not bump the current generation\n"), failures++;
+        if ((sg2 >> 48) != (sa >> 48) || (sg2 >> 32) != (sr2 >> 32) || (uint32_t)sg2 == (uint32_t)sr2)
+            printf("  FAIL return salt: an all-address-space page flush did not bump the global generation alone\n"), failures++;
         hv_ijc_drop_asid(&cpu, 0x31);
         checks++;
         if (cpu.ret_salt[0] == sg2 || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sb2 >> 32) != (sp >> 32) || (uint32_t)sb2 != (uint32_t)sg2)
+            printf("  FAIL return salt: switching back after an all-address-space drop kept the old global generation\n"), failures++;
+    }
+
+    /* An all-address-space drop from another CPU's thread bumps one global generation for the
+       target, whatever number of process ids it has given out (it used to walk them all, and
+       past 8192 left the drop to the target as a posted TLBI). */
+    {
+        static HvCpu cpu8;
+        hv_cpu_reset_index(&cpu8, &m, 1);
+        uint64_t r = alloc_table();
+        cpu8.ttbr0_el1 = r | 0x21ull << 48;
+        cpu8.tcr_el1 = 16 | 2u << 14 | 5ull << 32;
+        hv_ijc_switch(&cpu8);
+        uint64_t s0 = cpu8.ret_salt[0];
+        cpu8.next_cid = 0xffff;
+        checks++;
+        if (hv_tlbi_drop_remote_va(&cpu8, 0x800000000ull, -1) != 1)
+            printf("  FAIL remote all-ASID drop past 8192 ids was left to the target\n"), failures++;
+        checks += 2;
+        uint64_t s1 = cpu8.ret_salt[0];
+        if ((s1 >> 48) != (s0 >> 48) || (s1 >> 32) != (s0 >> 32) || (uint32_t)s1 == (uint32_t)s0)
+            printf("  FAIL remote all-ASID drop did not bump the global generation in place\n"), failures++;
     }
 
     /* A user mapping's translation anchor: the descent from a block's page finds the bottom of

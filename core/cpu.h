@@ -151,10 +151,11 @@ typedef struct HvCpu {
     uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
        A new value empties that half of the tables without touching them. User salts are
-       (process id << 48) | (generation << 32): the process id is the current ASID's cid
-       (ijc_salt[0]'s top 16 bits), so a process switch keeps each process's returns and
-       switching back finds them again; the generation is bumped (bits 47..32) when a user
-       page or range is flushed. Kernel salts keep their counter in bits 63..48. */
+       (process id << 48) | (generation << 32) | (global generation): the process id is the
+       current ASID's cid (ijc_salt[0]'s top 16 bits), so a process switch keeps each process's
+       returns and switching back finds them again; the generation is bumped (bits 47..32) when
+       a user page or range is flushed, and the global one (bits 31..0) when every address space
+       is flushed at once. Kernel salts keep their counter in bits 63..48. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
     uint64_t memslow_thunk;  /* 0x518: hv_memslow_thunk (shared TLB-miss slow path) */
@@ -287,6 +288,11 @@ typedef struct HvCpu {
        so other processes' return entries stay valid (see ret_user_drop_* in mmu.c). 16 bits; at
        0xf000 the CPU clears the user half and starts again. */
     uint16_t ret_gen[65536];
+    /* The same for every address space at once, added to the user salt's bits 31..0: a TLBI of
+       every address space bumps this one counter instead of walking the process ids, whether it
+       runs on this CPU's thread or another's. 32 bits; near 0xfffffff0 the CPU clears the user
+       half and starts again. */
+    uint32_t ret_gen_all;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

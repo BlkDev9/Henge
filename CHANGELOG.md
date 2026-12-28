@@ -6,6 +6,40 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### An all-address-space TLBI bumps one global return generation, so it is no longer posted to every other CPU
+- The 2026-12-28 log after `2b283c3` (build `0.3.5 (101) 2b283c33ae64`, iPad16,3 iPadOS 27.3, macOS 27
+  guest Mac17,13, 4 CPUs, 3072 MB RAM, 768 MB JIT, `HV_PIN_MB=512`, `HV_TRANS_CACHE_MB=2048`,
+  `HV_TRANS_CACHE_SPILL_MB=1024`, `HV_STATS=1`) still finds the guest slow: the host process spends up to
+  65% of one CPU waiting for TLBI acks (51 s 49.1%, 81 s 57.7%, 94 s 65.3%, 106 s 64.2%, 109 s 62.9%, 110 s
+  50.4%) while the guest's vCPUs sit blocked, and `TLBIs left to other CPUs/s` shows `every address space's
+  cached targets` at 1000-4170/s late in the run (3 s 1056, 79 s 2643, 84 s 4170, 87 s 3235, 109 s 1458).
+  The anchor fix in this log works (the shared cache's pinned anchors appear), but the run is cold (the trans
+  cache file is from another build: 0 plans loaded), the pinned tier is full by ~39 s (`jit 768.0 used/768.0
+  region`), the ring evicts (255 evictions, 6628 ms, 5809K blocks dropped by 110 s) and host memory sits near
+  jetsam (`phys=8046.7 MiB`, 145.3 MiB available before the 8188 MB limit at 125 s).
+- `ret_user_drop_remote(cpu, -1)` (`core/mmu.c`) walked every user id the target CPU had given and gave up
+  past `next_cid > 8192`, returning 0 so `core/sysreg.c` posted the TLBI to every other CPU and
+  `hv_cpu_sync` waited for its acknowledgement: past the cliff every all-ASID TLBI (xnu's VAALE1IS/VAAE1IS)
+  became a synchronous cross-CPU exit. `core/mmu.c` now carries a 32-bit global user generation
+  (`HvCpu.ret_gen_all`, `core/cpu.h`) in bits 31..0 of the user return salt, which no process's salt
+  carries past: a local all-ASID drop bumps that one counter, and a remote one bumps it atomically from
+  the other CPU's thread, so the drop is done there with no posted TLBI and no walk over the process ids.
+  Near 0xfffffff0 the target clears the user half and starts again as before. `core/machine.c`'s
+  `hv_ret_clear` and `core/mmu.c`'s `ret_user_clear`/`ret_user_switch`/`ret_user_sync` use the same salt.
+- `hv_cpu_sync` (`core/machine.c`) checked its 100 us probe, 1 ms phase probe and 1 ms `HV_SYNC_BOOST`
+  nudge only when `!(spins & 63)`; with `HV_SYNC_WAIT=1` each turn past 64 spins sleeps up to 100 us in
+  `__ulock_wait`, so those checks came up to 6.4 ms apart and a 1-5 ms wait usually had no probe and no
+  nudge (the log's `sync nudges` mostly 0-11/s). The checks now run every turn once the loop sleeps.
+- `tests/test_mmu.c`: the return-salt block checks that an all-address-space page flush bumps only the
+  global generation and that switching back to another process after it carries the new global generation;
+  a new block sets `next_cid = 0xffff` and checks that `hv_tlbi_drop_remote_va(..., -1)` is done from here
+  (returns 1) and changes only the global generation. Verified on the build Mac: `test_mmu` (489 checks),
+  `test_jit` (12 programs x 2 seeds, 360 blocks), `test_boot27` (45 checks), `test_trans_cache`, `test_mem`,
+  `test_exc` (110 checks), `test_workload` (16 checks), `test_operands` (36 cases), `test_classify` (43
+  cases) and `make ios-sim-lib IOS_STUBS=1` all pass. Not booted in a guest: the next log should show
+  `every address space's cached targets` near zero and far less `tlbi acks` waiting.
+- `docs/architecture.md` says how the user return salt carries both generations.
+
 ### Anchor descents step over lazily unpresent pages inside the shared region, so the dyld shared cache is pinned
 - The 2026-12-28 Sequoia log after `92a4330` (build `0.3.5 (101) 92a4330cbbd0`, iPad16,3, macOS 15 guest
   Mac14,2, 2 GB RAM, 768 MB JIT, `HV_PIN_MB=512`) still has `anchors=2048` and `pinned=0`: 793 of the

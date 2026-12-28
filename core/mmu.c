@@ -733,6 +733,7 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
 static void ret_user_clear(HvCpu *cpu) {
     for (int t = 0; t < HV_IJC_TABLES; t += 2) memset(cpu->ret_tab[t], 0, HV_RET_TAB_BYTES);
     memset(cpu->ret_gen, 0, sizeof cpu->ret_gen);
+    cpu->ret_gen_all = 0;
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     cpu->ret_salt[0] = pid ? pid : 1ull << 48;
 }
@@ -756,7 +757,8 @@ static uint16_t fresh_cid(HvCpu *cpu) {
 /* Empty the kernel half of the return tables by giving it a new salt. From the CPU's own thread;
    the salts run out here, and it is the only one that may clear the tables. The kernel half keeps
    its bits 63..48 counter. A tag is VA ^ salt, so any change of it empties that half. User returns
-   are per process (ret_gen[cid], below): a page or range flush bumps only the address space it names. */
+   are per process (ret_gen[cid], below) plus a global generation (ret_gen_all) for a flush of every
+   address space: a page or range flush bumps only the address space it names. */
 static void ret_new(HvCpu *cpu, int kernel) {
     (void)kernel;
     if (cpu->ret_salt[1] >> 48 >= 0xf000) {
@@ -774,20 +776,28 @@ static int ret_new_remote(HvCpu *cpu, int kernel) {
     return 1;
 }
 
-/* Bring ret_salt[0]'s generation in line with ret_gen[cid] if cid is the process now current;
-   a remote TLBI may have bumped the generation while the process runs. */
+/* The salt of user process id cid under the generations in force now: the id in bits 63..48, the
+   space's own generation in bits 47..32, and the global generation in bits 31..0. */
+static uint64_t ret_salt_for(HvCpu *cpu, uint32_t cid) {
+    uint64_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
+    uint64_t ga = __atomic_load_n(&cpu->ret_gen_all, __ATOMIC_RELAXED);
+    return ((uint64_t)cid << 48) | (g << 32) | ga;
+}
+
+/* Bring ret_salt[0] in line with ret_gen[cid] and ret_gen_all if cid is the process now current;
+   a remote TLBI may have bumped either generation while the process runs. */
 static void ret_user_sync(HvCpu *cpu, uint32_t cid) {
     uint64_t s = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
     while ((uint32_t)(s >> 48) == cid) {
-        uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
-        uint64_t nv = (s & 0xffff000000000000ull) | ((uint64_t)g << 32);
+        uint64_t nv = ret_salt_for(cpu, cid);
         if (nv == s) break;
         if (__atomic_compare_exchange_n(&cpu->ret_salt[0], &s, nv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
     }
 }
 
-/* Drop a user address space's return predictions (asid -1: every space). The entries of other
-   processes stay valid, and the space's new generation is used the next time it is current. */
+/* Drop a user address space's return predictions (asid -1: every space, which bumps the global
+   generation). The entries of other processes stay valid, and the space's new generation is used
+   the next time it is current. */
 static void ret_user_drop_cid_local(HvCpu *cpu, uint32_t cid) {
     if (!cid) return;
     uint16_t g = cpu->ret_gen[cid];
@@ -800,28 +810,11 @@ static void ret_user_drop_cid_local(HvCpu *cpu, uint32_t cid) {
 }
 
 static void ret_user_drop_all_local(HvCpu *cpu) {
-    HvPerCpu *p = cpu->pc_state;
-    if (p && cpu->nasid_log <= HV_ASID_LOG) {
-        for (uint32_t k = 0; k < cpu->nasid_log; k++) {
-            uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
-            if (!cid) continue;
-            uint16_t g = cpu->ret_gen[cid];
-            if (g >= 0xf000) {
-                ret_user_clear(cpu);
-                return;
-            }
-            cpu->ret_gen[cid] = (uint16_t)(g + 1);
-        }
-    } else {
-        for (uint32_t cid = 1; cid < cpu->next_cid && cid <= 0xffff; cid++) {
-            uint16_t g = cpu->ret_gen[cid];
-            if (g >= 0xf000) {
-                ret_user_clear(cpu);
-                return;
-            }
-            cpu->ret_gen[cid] = (uint16_t)(g + 1);
-        }
+    if (__atomic_load_n(&cpu->ret_gen_all, __ATOMIC_RELAXED) >= 0xfffffff0) {
+        ret_user_clear(cpu);
+        return;
     }
+    __atomic_add_fetch(&cpu->ret_gen_all, 1, __ATOMIC_RELAXED);
     uint32_t cur = (uint32_t)(cpu->ijc_salt[0] >> 48);
     if (cur) ret_user_sync(cpu, cur);
 }
@@ -835,8 +828,7 @@ static void ret_user_drop_local(HvCpu *cpu, int asid) {
     }
 }
 
-/* The same from another CPU's thread; 0 if the target must do it (too near the generation limit,
-   or an all-address-space drop, which is posted and applied locally instead). */
+/* The same from another CPU's thread; 0 if the target must do it (too near a generation limit). */
 static int ret_user_drop_cid_remote(HvCpu *cpu, uint32_t cid) {
     if (!cid) return 1;
     uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
@@ -848,11 +840,10 @@ static int ret_user_drop_cid_remote(HvCpu *cpu, uint32_t cid) {
 
 static int ret_user_drop_remote(HvCpu *cpu, int asid) {
     if (asid < 0) {
-        /* Every address space: bump each id this CPU has given. Past a few thousand, let the
-           target do it (a posted TLBI) rather than walk them from here. */
-        if (cpu->next_cid > 8192) return 0;
-        for (uint32_t cid = 1; cid < cpu->next_cid && cid <= 0xffff; cid++)
-            if (!ret_user_drop_cid_remote(cpu, cid)) return 0;
+        /* Every address space: one global generation, which no user salt carries past, however
+           many process ids the CPU has given out. */
+        if (__atomic_load_n(&cpu->ret_gen_all, __ATOMIC_RELAXED) >= 0xfffffff0) return 0;
+        __atomic_add_fetch(&cpu->ret_gen_all, 1, __ATOMIC_RELAXED);
         uint32_t cur = (uint32_t)(__atomic_load_n(&cpu->ijc_salt[0], __ATOMIC_RELAXED) >> 48);
         if (cur) ret_user_sync(cpu, cur);
         return 1;
@@ -868,19 +859,19 @@ static int ret_user_drop_remote(HvCpu *cpu, int asid) {
 }
 
 /* Point the user return tables at the process now current: its id is the top 16 bits of
-   ijc_salt[0], and its generation is ret_gen[cid]. Switching away and back restores the same
-   salt, so its return entries answer again; a different process's id never matches. */
+   ijc_salt[0], its generation is ret_gen[cid] and the global generation is ret_gen_all. Switching
+   away and back restores the same salt, so its return entries answer again; a different process's
+   id never matches. */
 static void ret_user_switch(HvCpu *cpu) {
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     if (!pid) pid = 1ull << 48;
     uint32_t cid = (uint32_t)(pid >> 48);
     for (;;) {
-        uint16_t g = __atomic_load_n(&cpu->ret_gen[cid], __ATOMIC_RELAXED);
         uint64_t old = __atomic_load_n(&cpu->ret_salt[0], __ATOMIC_RELAXED);
-        uint64_t nv = pid | ((uint64_t)g << 32);
+        uint64_t nv = ret_salt_for(cpu, cid);
         if (__atomic_compare_exchange_n(&cpu->ret_salt[0], &old, nv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
     }
-    /* A remote flush may have bumped the generation between the load above and the store. */
+    /* A remote flush may have bumped a generation between the load above and the store. */
     ret_user_sync(cpu, cid);
 }
 

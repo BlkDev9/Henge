@@ -1012,26 +1012,33 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
         if (ack >= seq) break;
-        if (!probed && !(spins & 63) && mach_absolute_time() - t0 >= 2400) { /* 100 us: what is it doing? */
-            probed = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_probe[on ? 1 : 0]++;
-            if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
-            if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
-        }
-        if (probed && !probed_long && !(spins & 63) && mach_absolute_time() - t0 >= 24000) { /* 1 ms */
-            probed_long = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
-        }
-        if (sync_boost_on && t->thread && !(spins & 63) && mach_absolute_time() >= boost_at) {
-            boost_at = mach_absolute_time() + 120000; /* every 5 ms, while it is still off a core */
-            if (!boosting) boosting = sync_boost_join(target);
-            else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+        /* A spinning turn is short, so every 64 of them is often enough; once the loop sleeps
+           (HV_SYNC_WAIT, 100 us a turn past 64 spins), 64 spins are up to 6.4 ms, so check the
+           clock every turn: a wait of 1-5 ms otherwise gets no probe and no nudge. */
+        int sample = !(spins & 63) || (sleep && spins >= 64);
+        if (sample) {
+            uint64_t now = mach_absolute_time();
+            if (!probed && now - t0 >= 2400) { /* 100 us: what is it doing? */
+                probed = 1;
+                thread_basic_info_data_t ti;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
+                mm->stats.sync_probe[on ? 1 : 0]++;
+                if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
+                if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
+            }
+            if (probed && !probed_long && now - t0 >= 24000) { /* 1 ms */
+                probed_long = 1;
+                thread_basic_info_data_t ti;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
+                mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
+            }
+            if (sync_boost_on && t->thread && now >= boost_at) {
+                boost_at = now + 120000; /* every 5 ms, while it is still off a core */
+                if (!boosting) boosting = sync_boost_join(target);
+                else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+            }
         }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
@@ -1099,6 +1106,7 @@ void hv_cpu_kick(HvCpu *cpu) {
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
     memset(cpu->ret_gen, 0, sizeof cpu->ret_gen);
+    cpu->ret_gen_all = 0;
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     cpu->ret_salt[0] = pid ? pid : 1ull << 48;
     cpu->ret_salt[1] = 1ull << 48;

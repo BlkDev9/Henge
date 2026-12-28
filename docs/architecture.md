@@ -41,11 +41,13 @@ translated block unchanged. Only these are rewritten:
   value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
   at 0x801000; 4x the old table, which collided call sites 32 KB apart). Its user
   salt is the current address space's id plus that process's generation
-  (`ret_gen[cid]`), so a process switch keeps each process's returns and switching
-  back finds them, while a user page or range flush bumps only the named address
-  space's generation, once per TLBI instruction (not page by page), so other
-  processes' returns stay valid; the kernel salt is bumped on kernel mapping
-  changes, once per range and only for a range holding EL1 code;
+  (`ret_gen[cid]`) and a global generation (`ret_gen_all`), so a process switch keeps
+  each process's returns and switching back finds them, while a user page or range
+  flush bumps only the named address space's generation, once per TLBI instruction
+  (not page by page), so other processes' returns stay valid, and a flush of every
+  address space bumps the one global counter instead of walking the process ids (on
+  the CPU itself or from another CPU's thread); the kernel salt is bumped on kernel
+  mapping changes, once per range and only for a range holding EL1 code;
 - system register access, exceptions, and barriers that touch guest state, which
   call helpers;
 - pointer-authentication instructions, which become a strip or a no-op, since the
